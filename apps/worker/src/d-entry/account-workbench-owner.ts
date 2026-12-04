@@ -13,12 +13,18 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountBrowserRelease,
+  assertDEntryAccountHostReader,
+  assertDEntryBrandMediaCutoverAdmission,
   authorizeSessionHistoryOwner,
   DataAccessError,
+  DEntryAccountHostLeaseBusy,
   EmployeeInstanceError,
+  findExistingDEntryAccountThread,
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
+  observeAccountRead,
   openDEntryAccountThread,
+  publishDEntryBrandMediaBootstrap,
   readDEntryAccountDirectory,
   readDEntryDelegationTeam,
   requireDEntryNativeIdentity,
@@ -544,7 +550,11 @@ export function createStageAAccountWorkbenchOwner(input: {
           }, reconnectGraceMs).unref();
       }
 
-      async function assertCurrent(next: RequestContext, signal: AbortSignal) {
+      async function assertCurrent(
+        next: RequestContext,
+        signal: AbortSignal,
+        observe?: true,
+      ) {
         const active = AbortSignal.any([signal, revoked]);
         active.throwIfAborted();
         if (
@@ -558,7 +568,12 @@ export function createStageAAccountWorkbenchOwner(input: {
           throw denied();
         const currentControl = async () => {
           try {
-            return await runtime.runningControl(binding, active, control);
+            return await runtime.runningControl(
+              binding,
+              active,
+              control,
+              observe,
+            );
           } catch (error) {
             if (error instanceof AccountWorkbenchHostLost)
               documentStop.abort(error);
@@ -598,6 +613,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       let revision = 0;
       let selectionOrder = 0;
       let activeSelection: DEntrySelectionInput = initial;
+      let activeRoot = root;
       async function directory(next: RequestContext, signal: AbortSignal) {
         const mark = ++revision;
         await assertCurrent(next, signal);
@@ -610,6 +626,50 @@ export function createStageAAccountWorkbenchOwner(input: {
         );
         await assertCurrent(next, signal);
         return { revision: mark, ...result };
+      }
+      async function prepareRoot(
+        next: RequestContext,
+        selection: DEntrySelectionInput,
+        operationId: string | undefined,
+        signal: AbortSignal,
+        observer?: 'brand-media' | 'navigation',
+      ) {
+        let target = selection;
+        if (observer === 'brand-media' && !selection.threadId && !operationId) {
+          const threadId = await findExistingDEntryAccountThread(
+            next,
+            selection,
+            signal,
+          );
+          if (!threadId) throw new DataAccessError('not_found');
+          target = { ...selection, threadId };
+        }
+        const readThread = () =>
+          openDEntryAccountThread(next, target, operationId, signal);
+        const chosen =
+          observer === 'brand-media' && !operationId
+            ? await observeAccountRead(signal, readThread)
+            : await readThread();
+        const readIdentity = () => requireDEntryNativeIdentity(next, chosen);
+        const identity = observer
+          ? await observeAccountRead(signal, readIdentity)
+          : await readIdentity();
+        signal.throwIfAborted();
+        const root = await runtime.openWorkbenchRoot(
+          next,
+          binding,
+          identity,
+          signal,
+          observer ? true : undefined,
+        );
+        return { chosen, root };
+      }
+      function selectPrepared(
+        prepared: Awaited<ReturnType<typeof prepareRoot>>,
+      ) {
+        activeSelection = prepared.chosen;
+        activeRoot = prepared.root;
+        carrier.setSelection?.(prepared.root);
       }
 
       try {
@@ -642,41 +702,124 @@ export function createStageAAccountWorkbenchOwner(input: {
           retire,
           assertCurrent,
           directory,
-          async select(next, { selection, operationId }, signal) {
+          async select(
+            next,
+            { selection, operationId, navigation },
+            signal,
+            publish,
+          ) {
             const order = ++selectionOrder;
-            await assertCurrent(next, signal);
-            const chosen = await openDEntryAccountThread(
+            const observe = navigation ? true : undefined;
+            await assertCurrent(next, signal, observe);
+            const prepared = await prepareRoot(
               next,
               selection,
               operationId,
               signal,
+              navigation ? 'navigation' : undefined,
             );
-            const identity = await requireDEntryNativeIdentity(next, chosen);
-            const root = await runtime.openWorkbenchRoot(
-              next,
-              binding,
-              identity,
-              signal,
-            );
-            await assertCurrent(next, signal);
-            // Read by the newly authorized selection. Avoid returning a root
-            // for a later, concurrent change of focus. Reserve the revision
-            // before reading so a later title refresh outranks this snapshot.
+            await assertCurrent(next, signal, observe);
+            // Reserve before reading so a newer directory publication wins.
             const mark = ++revision;
             const snapshot = await readDEntryAccountDirectory(
               next,
-              chosen,
+              prepared.chosen,
               binding.vmId,
               signal,
             );
-            await assertCurrent(next, signal);
-            if (order !== selectionOrder) throw denied();
-            activeSelection = chosen;
-            carrier.setSelection?.(root);
-            return {
-              threadId: chosen.threadId,
+            await assertCurrent(next, signal, observe);
+            const receipt = {
+              threadId: prepared.chosen.threadId,
               directory: { revision: mark, ...snapshot },
             };
+            const commit = () => {
+              signal.throwIfAborted();
+              if (retiring || order !== selectionOrder) throw denied();
+              selectPrepared(prepared);
+            };
+            if (publish) await publish(receipt, commit);
+            else commit();
+            return receipt;
+          },
+          async brandMediaBootstrap(
+            next,
+            { selection, calendar },
+            signal,
+            publish,
+          ) {
+            const active = AbortSignal.any([signal, revoked]);
+            const original = activeSelection;
+            const focused =
+              selection.workspaceId === original.workspaceId &&
+              selection.employeeInstanceId === original.employeeInstanceId &&
+              (selection.threadId === undefined ||
+                selection.threadId === original.threadId);
+            const order = ++selectionOrder;
+            function assertFocus() {
+              active.throwIfAborted();
+              if (
+                retiring ||
+                order !== selectionOrder ||
+                original !== activeSelection
+              )
+                throw denied();
+            }
+            assertFocus();
+            const prepared = focused
+              ? undefined
+              : await prepareRoot(
+                  next,
+                  selection,
+                  undefined,
+                  active,
+                  'brand-media',
+                ).catch(async (error: unknown) => {
+                  if (accountNeedsPreparation(error))
+                    await assertCurrent(next, active, true);
+                  throw error;
+                });
+            const target = prepared?.root ?? activeRoot;
+            await assertCurrent(next, active, true);
+            let hostSnapshotConflict = false;
+            await publishDEntryBrandMediaBootstrap(
+              next,
+              target,
+              calendar,
+              active,
+              async (tx) => {
+                assertFocus();
+                await assertDEntryBrandMediaCutoverAdmission(tx);
+                try {
+                  await assertDEntryAccountHostReader(
+                    tx,
+                    control.host,
+                    control.jobId,
+                  );
+                } catch (error) {
+                  hostSnapshotConflict = Boolean(
+                    error &&
+                    typeof error === 'object' &&
+                    'code' in error &&
+                    error.code === '40001',
+                  );
+                  throw error;
+                }
+              },
+              (view, assertFresh) => {
+                assertFocus();
+                publish(view, () => {
+                  assertFocus();
+                  assertFresh();
+                  if (prepared) selectPrepared(prepared);
+                });
+              },
+            ).catch(async (error: unknown) => {
+              if (!hostSnapshotConflict) throw error;
+              // The failed snapshot no longer holds any row locks. Distinguish
+              // a replaced Host from a transient change on the same live job.
+              await assertCurrent(next, active, true);
+              throw new DEntryAccountHostLeaseBusy();
+            });
           },
           changeSession(next, { selection, change }, signal) {
             if (retiring) throw denied();

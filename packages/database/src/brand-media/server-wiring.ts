@@ -16,11 +16,14 @@ import {
   type SkillCapability,
   type EmployeeExecutionSnapshot,
   BrandMediaMutationResultSchema,
+  BrandMediaCalendarReadSchema,
+  BrandMediaPublicationPlatformSchema,
   BrandMediaReadInputSchema,
   BrandMediaReadResultSchema,
   BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,
   BrandMediaWorkspaceCommandSchema,
+  BrandMediaWorkspaceContextSchema,
   BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
   EmployeeModuleBindingSchema,
@@ -34,13 +37,17 @@ import {
   type BrandMediaReadInput,
   type BrandMediaReadResult,
   type BrandMediaTopic,
+  type BrandMediaWorkspaceBootstrapInput,
+  type BrandMediaWorkspaceBootstrapResult,
   type BrandMediaWorkspaceMutationResult,
   type BrandMediaWorkspaceReadResult,
   type DEntryIdentity,
+  type DEntryAccountWorkbenchRoot,
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import type { DEntryBusinessScope } from '../d-entry-business-authority.ts';
+import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
 import { assertLegacyBrandMediaWriter } from '../d-entry-release-policy.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
@@ -65,6 +72,7 @@ import {
   assertBrandContentSession,
   requireBrandContentScope,
 } from '../brand-content/authority.ts';
+import { readBrandContentBrandRows } from '../brand-content/reads.ts';
 import {
   BrandContentError,
   brandContentDigest,
@@ -75,14 +83,18 @@ import {
 } from '../reference-runtime.ts';
 import {
   applyBrandMediaUserCommand,
+  iterateBrandMediaCalendarIds,
   readBrandMediaRecords,
+  readArticle,
   readTopic,
   readBrandMediaWritingSource,
   submitBrandMediaArticleRecord,
   type BrandMediaScope,
 } from './repository.ts';
 import { brandMediaAiDeliveryPattern } from './account-root.ts';
+import { readBrandMediaSourceDeadline } from './delivery-access.ts';
 import { BrandMediaError, brandMediaFail as fail } from './errors.ts';
+import { observeAccountRead } from '../d-entry-account-observation.ts';
 import type postgres from 'postgres';
 import type { BrandContentIdentity } from '../brand-content/types.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
@@ -676,6 +688,23 @@ export async function commandBrandMediaUser(
     return result;
   });
 }
+function unavailableListSource(error: unknown) {
+  return (
+    error instanceof ReferenceRuntimeError ||
+    ((error instanceof BrandMediaError ||
+      error instanceof BrandContentError ||
+      error instanceof DataAccessError) &&
+      [
+        'not_found',
+        'authorization_denied',
+        'authority_denied',
+        'source_unavailable',
+        'source_changed',
+        'source_reference_invalid',
+      ].includes(error.code))
+  );
+}
+
 async function canReadBrandMediaListItem(
   validate: () => Promise<void>,
   hasPageAiSource?: () => Promise<boolean>,
@@ -684,21 +713,7 @@ async function canReadBrandMediaListItem(
     await validate();
     return true;
   } catch (error) {
-    if (
-      (error instanceof ReferenceRuntimeError ||
-        ((error instanceof BrandMediaError ||
-          error instanceof BrandContentError ||
-          error instanceof DataAccessError) &&
-          [
-            'not_found',
-            'authorization_denied',
-            'authority_denied',
-            'source_unavailable',
-            'source_changed',
-            'source_reference_invalid',
-          ].includes(error.code))) &&
-      (await hasPageAiSource?.())
-    )
+    if (unavailableListSource(error) && (await hasPageAiSource?.()))
       return false;
     throw error;
   }
@@ -870,19 +885,251 @@ export async function requireDEntryBrandMediaReadAccess(
   });
   if (!sameDEntryIdentity(identity, active))
     throw new DataAccessError('authorization_denied');
-  await requireEmployeeModuleBinding(
+  await readDEntryBrandMediaBinding(tx, identity, bindingRevision);
+  signal.throwIfAborted();
+}
+
+function readDEntryBrandMediaBinding(
+  tx: Tx,
+  identity: DEntryIdentity,
+  bindingRevision?: number,
+) {
+  return requireEmployeeModuleBinding(
     tx,
     {
       organizationId: identity.organizationId,
       ownerId: identity.personId,
-      workspaceId,
-      instanceId,
+      workspaceId: identity.workspaceId,
+      instanceId: identity.employeeInstanceId,
     },
     brandMediaRelease,
     bindingRevision,
     false,
   );
+}
+
+export function projectBrandMediaWorkspaceContext({
+  brands,
+  truncated,
+}: {
+  brands: readonly { id: string; name: string }[];
+  truncated: boolean;
+}) {
+  return BrandMediaWorkspaceContextSchema.parse({
+    brands: brands.map(({ id, name }) => ({ id, name })),
+    truncated,
+    publicationPlatforms: BrandMediaPublicationPlatformSchema.options,
+  });
+}
+
+/** Publish the first view while the exact login, binding, article and source
+ * rows are still held. Legacy GETs use the lock-free reader. */
+export async function publishDEntryBrandMediaBootstrap(
+  context: RequestContext,
+  root: DEntryAccountWorkbenchRoot,
+  calendar: BrandMediaWorkspaceBootstrapInput['calendar'],
+  signal: AbortSignal,
+  pinHost: (tx: Tx) => Promise<void>,
+  deliver: (
+    view: BrandMediaWorkspaceBootstrapResult,
+    assertFresh: () => void,
+  ) => undefined,
+  db: Db = getDatabase(),
+) {
+  const {
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  } = root;
+  const target = { workspaceId, instanceId: employeeInstanceId };
+  await withBrandMediaPublication(signal, db, async (tx, assertBudget) => {
+    await pinHost(tx);
+    signal.throwIfAborted();
+    const identity = await readLiveEmployeePanelIdentity(tx, context, {
+      workspaceId,
+      employeeInstanceId,
+      threadId,
+    });
+    if (
+      identity.personId !== personId ||
+      identity.organizationId !== organizationId
+    )
+      throw new DataAccessError('authorization_denied');
+    const binding = await readDEntryBrandMediaBinding(tx, identity);
+    await requireDEntryBrandMediaWriteAccess(
+      context,
+      { identity, bindingRevision: binding.revision, signal },
+      tx,
+    );
+    const scope = {
+      ...target,
+      organizationId: identity.organizationId,
+      ownerId: identity.personId,
+    };
+    const brands = await readBrandContentBrandRows(tx, scope);
+    const items: BrandMediaArticle[] = [];
+    const objects = new Set<string>();
+    const revisions = new Set<string>();
+    for await (const id of iterateBrandMediaCalendarIds(
+      tx,
+      scope,
+      calendar,
+      signal,
+    )) {
+      signal.throwIfAborted();
+      const candidate = await readArticle(tx, scope, id, false);
+      try {
+        await assertArticle(tx, context, scope, candidate, false);
+      } catch (error) {
+        if (
+          unavailableListSource(error) ||
+          (error instanceof ArtifactReviewError &&
+            error.code === 'artifact_not_found')
+        )
+          continue;
+        throw error;
+      }
+      const article = await readArticle(tx, scope, id, 'share');
+      await tx`select id from allrice_brand_media_topics where id=${article.topicId}
+          and organization_id=${organizationId} and workspace_id=${workspaceId}
+          and owner_id=${personId} and instance_id=${employeeInstanceId} for share`;
+      const topic = await readTopic(tx, scope, article.topicId, false);
+      await assertArticle(tx, context, scope, article);
+      if (article.body) objects.add(article.body.objectId);
+      for (const { file } of article.images) objects.add(file.objectId);
+      for (const pin of [...article.references, ...topic.references]) {
+        if (pin.origin === 'reference') revisions.add(pin.revisionId);
+        else objects.add(pin.file.objectId);
+      }
+      items.push(article);
+      // A full first page always permits a further read. Its response never
+      // depends on the existence or authority of an unreturned article.
+      if (items.length === 12) break;
+    }
+    const assertSources = await readBrandMediaSourceDeadline(
+      tx,
+      [...objects],
+      [...revisions],
+    );
+    const assertLogin = await readBrandMediaLoginDeadline(tx, context);
+    publishWhileBrandMediaCurrent(
+      () => {
+        assertBudget();
+        assertLogin();
+        assertSources?.();
+      },
+      (assertFresh) => {
+        deliver(
+          {
+            identity: { ...identity, threadId },
+            bindingRevision: binding.revision,
+            context: projectBrandMediaWorkspaceContext({
+              brands: brands.slice(0, 100),
+              truncated: brands.length > 100,
+            }),
+            calendar: {
+              ...BrandMediaCalendarReadSchema.parse({
+                view: 'calendar',
+                items,
+              }),
+              complete: items.length < 12,
+            },
+            root,
+          },
+          assertFresh,
+        );
+      },
+    );
+  });
+}
+
+export async function assertDEntryBrandMediaCutoverAdmission(tx: Tx) {
+  await assertDEntryCutoverAdmission(tx, 'account');
+  // A repeatable snapshot may predate acquisition of the advisory lock. A
+  // concurrent cutover changes the row and makes this pin fail in that snapshot.
+  const [marker] = await tx`select id from allrice_settings
+    where scope_type='system' and key='d_entry_account_cutover' for share nowait`;
+  if (!marker) throw new DataAccessError('authorization_denied');
+}
+
+async function withBrandMediaPublication(
+  signal: AbortSignal,
+  db: Db,
+  read: (tx: Tx, assertBudget: () => void) => Promise<void>,
+) {
   signal.throwIfAborted();
+  const transactionMs = 3000;
+  const deadline = performance.now() + transactionMs;
+  function assertBudget() {
+    signal.throwIfAborted();
+    if (performance.now() >= deadline)
+      throw new DOMException(
+        'BrandMedia bootstrap database deadline',
+        'TimeoutError',
+      );
+  }
+  await observeAccountRead(signal, (join) =>
+    db.begin('isolation level repeatable read', async (tx) => {
+      join();
+      assertBudget();
+      await tx`select set_config('transaction_timeout', ${`${transactionMs}ms`}, true)`;
+      await tx`set local lock_timeout = '400ms'`;
+      await tx`set local statement_timeout = '1200ms'`;
+      await read(tx, assertBudget);
+    }),
+  );
+}
+
+function publishWhileBrandMediaCurrent(
+  check: () => void,
+  deliver: (assertLive: () => void) => undefined,
+) {
+  let publishing = true;
+  function assertLive() {
+    if (!publishing) throw new DataAccessError('authorization_denied');
+    check();
+  }
+  try {
+    assertLive();
+    deliver(assertLive);
+  } finally {
+    publishing = false;
+  }
+}
+
+async function readBrandMediaLoginDeadline(tx: Tx, context: RequestContext) {
+  const checkedAt = performance.now();
+  const [login] = await tx<{ ms: number }[]>`select
+    extract(epoch from (expires_at-clock_timestamp()))::float8*1000 as ms
+    from allrice_sessions where id=${context.sessionId ?? null}
+      and user_id=${context.actor.id} and revoked_at is null`;
+  if (!login) throw new DataAccessError('authentication_required');
+  return () => {
+    if (performance.now() >= checkedAt + login.ms)
+      throw new DataAccessError('authentication_required');
+  };
+}
+
+/** The original login remains authoritative for detailed error and renewal
+ * receipts even when an employee or its module grant changes. */
+export async function publishDEntryBrandMediaLoginReceipt(
+  context: RequestContext,
+  signal: AbortSignal,
+  deliver: (assertLive: () => void) => undefined,
+  db: Db = getDatabase(),
+) {
+  if (!context.sessionId) throw new DataAccessError('authentication_required');
+  await withBrandMediaPublication(signal, db, async (tx, assertBudget) => {
+    if (!(await readContentPrincipal(context, tx, true)))
+      throw new DataAccessError('authentication_required');
+    const assertLogin = await readBrandMediaLoginDeadline(tx, context);
+    publishWhileBrandMediaCurrent(() => {
+      assertBudget();
+      assertLogin();
+    }, deliver);
+  });
 }
 
 /** Existing grants are computed before calling this adapter. Module Skill

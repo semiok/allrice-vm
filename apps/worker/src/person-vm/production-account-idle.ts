@@ -171,14 +171,14 @@ export function createProductionAccountIdle(input: {
     let disconnect: (() => void) | undefined;
     const carrier: DEntryAccountDocument = {
       ...document,
-      async assertCurrent(context, signal) {
+      async assertCurrent(...args) {
         const { personId, vmId } = document;
         if (upgradeBrowserFences.get(personId)?.vmId === vmId)
           throw new PersonVmError('LEASE_CONFLICT');
         const admission = { personId, vmId };
         admittingBrowsers.add(admission);
         try {
-          await document.assertCurrent(context, signal);
+          await document.assertCurrent(...args);
         } finally {
           // HTTP completes its 101 synchronously after the authority Promise
           // chain. Keep this attempt visible until that chain has resumed.

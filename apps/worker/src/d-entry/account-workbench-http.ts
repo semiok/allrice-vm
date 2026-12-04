@@ -1,11 +1,13 @@
 import { AsyncResource } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
   BrandMediaAiRunSchema,
   BrandMediaAiTicketSchema,
+  BrandMediaWorkspaceBootstrapInputSchema,
+  BrandMediaWorkspaceBootstrapResultSchema,
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
   DEntryDelegationTeamRequestSchema,
@@ -26,6 +28,7 @@ import {
   accountPreparationResult,
   accountFirstEntryResult,
   accountFramePrefix,
+  accountPortalDeadlineHeader,
   accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
   accountSelectReceiptSchema,
@@ -37,15 +40,25 @@ import {
   type DEntryAccountDirectory,
   type RequestContext,
   type BrandMediaAiTicket,
+  type BrandMediaWorkspaceBootstrapInput,
+  type BrandMediaWorkspaceBootstrapResult,
   UuidSchema,
 } from '@allrice/contracts';
 import {
   authenticateSession,
+  BrandContentError,
+  ArtifactReviewError,
+  EmployeeInstanceError,
   BrandMediaError,
   EmployeeModuleError,
   assertDEntryCutoverOpen,
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryAccountHostFenceError,
+  DEntryAccountHostLeaseBusy,
+  observeAccountRead,
+  publishDEntryBrandMediaLoginReceipt,
+  ReferenceRuntimeError,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
@@ -172,6 +185,11 @@ const inputs = {
     organizationId,
     ticket: BrandMediaAiTicketSchema,
   }),
+  'brand-media-bootstrap': BrandMediaWorkspaceBootstrapInputSchema.extend({
+    organizationId,
+    selection: DEntrySelectionInputSchema,
+    portalExpiresAt: z.int().positive().optional(),
+  }),
   bootstrap: z.strictObject({
     organizationId,
     selection: DEntrySelectionInputSchema,
@@ -184,7 +202,10 @@ const inputs = {
   prepare: accountPreparationRequest.extend({ organizationId }),
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
-  select: accountSelectSchema.extend({ organizationId }),
+  select: accountSelectSchema.extend({
+    organizationId,
+    portalExpiresAt: z.int().positive().optional(),
+  }),
   rpc: accountRpcSchema.safeExtend({
     organizationId,
     workspaceId: UuidSchema.optional(),
@@ -194,6 +215,11 @@ const inputs = {
 };
 type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
 type Scope = z.infer<typeof accountSocketQuerySchema>;
+
+function assertPortalDeadline(expiresAt: number | undefined) {
+  if (expiresAt !== undefined && Date.now() >= expiresAt)
+    throw new DataAccessError('authentication_required');
+}
 
 const unavailable = () => new DEntryNativeUnavailable();
 const denied = () => new DataAccessError('authorization_denied');
@@ -216,7 +242,11 @@ export function accountCarrierLost(reason: unknown) {
   );
 }
 
-class AccountDocumentRenewal extends Error {}
+class AccountDocumentRenewal extends Error {
+  constructor(readonly login: RequestContext) {
+    super('The account carrier needs renewal');
+  }
+}
 
 type DocumentAddress = Pick<
   DEntryAccountDocument,
@@ -243,7 +273,11 @@ export interface DEntryAccountDocument {
     ): Promise<void>;
   };
   retire?(): Promise<void>;
-  assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
+  assertCurrent(
+    context: RequestContext,
+    signal: AbortSignal,
+    observe?: true,
+  ): Promise<void>;
   directory(
     context: RequestContext,
     signal: AbortSignal,
@@ -266,7 +300,22 @@ export interface DEntryAccountDocument {
     context: RequestContext,
     input: z.infer<typeof accountSelectSchema>,
     signal: AbortSignal,
+    publish?: (
+      receipt: z.infer<typeof accountSelectReceiptSchema>,
+      commitSelection: () => void,
+    ) => Promise<void>,
   ): Promise<z.infer<typeof accountSelectReceiptSchema>>;
+  brandMediaBootstrap?(
+    context: RequestContext,
+    input: Pick<BrandMediaWorkspaceBootstrapInput, 'calendar'> & {
+      selection: z.infer<typeof DEntrySelectionInputSchema>;
+    },
+    signal: AbortSignal,
+    publish: (
+      result: BrandMediaWorkspaceBootstrapResult,
+      assertLive: () => void,
+    ) => void,
+  ): Promise<void>;
   changeSession?(
     context: RequestContext,
     input: z.infer<typeof accountSessionChangeSchema>,
@@ -385,6 +434,52 @@ function json(
   response.end(body);
 }
 
+function brandMediaFailure(
+  cause: unknown,
+  requestId: string,
+  bootstrap = false,
+) {
+  const archived =
+    bootstrap &&
+    cause instanceof EmployeeInstanceError &&
+    cause.code === 'instance_archived';
+  if (
+    !archived &&
+    !(cause instanceof BrandMediaError || cause instanceof EmployeeModuleError)
+  )
+    throw cause;
+  const revoked =
+    cause instanceof EmployeeModuleError && cause.code === 'module_unavailable';
+  const status = revoked ? 403 : 409;
+  let code = revoked ? 'AUTHORIZATION_DENIED' : 'CONFLICT';
+  if (archived) code = 'EMPLOYEE_INSTANCE_ARCHIVED';
+  else if (bootstrap && !revoked && cause instanceof EmployeeModuleError)
+    code = 'VERSION_CONFLICT';
+  const messages: Record<string, string> = {
+    generation_busy: '该选题或稿件还有一项生成未结清。',
+    image_channel_unavailable:
+      '当前员工没有可用的受管配图渠道。请确认平台已启用配图，并使用已授权的 Codex 渠道。',
+    source_too_long: '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
+    source_text_unavailable:
+      '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
+    source_unavailable: '原稿或参考资料已不可用，请重新选择。',
+    source_changed: '原稿或参考资料已更新，请核对最新版本。',
+    module_unavailable: '当前员工的品牌自媒体授权已撤回。',
+    instance_archived: 'AI 员工已归档，请恢复后继续。',
+  };
+  return {
+    status,
+    value: {
+      error: {
+        code,
+        message: messages[cause.code] ?? '选题或稿件已有更新，请刷新后重试。',
+        requestId,
+        retryable: false,
+      },
+    },
+  };
+}
+
 async function readBody(
   request: IncomingMessage,
   maxBytes: number,
@@ -428,7 +523,8 @@ export function createDEntryAccountWorkbenchHandlers(
   dependencies = {
     owner: () => activeOwner,
     authenticate: authenticateSession,
-    assertOpen: () => assertDEntryCutoverOpen('account'),
+    assertOpen: (signal?: AbortSignal) =>
+      assertDEntryCutoverOpen('account', signal),
   },
 ) {
   const closing = new AbortController();
@@ -439,6 +535,20 @@ export function createDEntryAccountWorkbenchHandlers(
     maxPayload: D_ENTRY_PAGE_UPLINK_BYTES,
   });
   const peers = new Map<string, WebSocket>();
+  let peerEpoch = 0;
+  const peerEpochs = new WeakMap<DEntryAccountDocument, number>();
+  const navigationPeers = new WeakMap<
+    WebSocket,
+    {
+      signal: AbortSignal;
+      connectionId: string;
+      scope: Scope;
+      document: DEntryAccountDocument;
+      loginDigest: string;
+      portalExpiresAt: number | undefined;
+      sequence: number;
+    }
+  >();
 
   function track<T>(task: Promise<T>) {
     pending.add(task);
@@ -487,13 +597,19 @@ export function createDEntryAccountWorkbenchHandlers(
     signal: AbortSignal,
     options?: {
       observe?: true;
+      cancellableReads?: true;
       renew?: { signal: AbortSignal; workspaceId?: string };
     },
   ) {
     const observation = options?.observe
       ? { observe: true as const }
       : undefined;
-    const login = await context(token, org, undefined, signal, observation);
+    const cancellableReads = options?.cancellableReads;
+    const read = <T>(active: AbortSignal, load: () => Promise<T>) =>
+      cancellableReads ? observeAccountRead(active, load) : load();
+    const login = await read(signal, () =>
+      context(token, org, undefined, signal, observation),
+    );
     function matchesLogin(
       facts: DocumentAddress | undefined,
     ): facts is DocumentAddress {
@@ -512,22 +628,9 @@ export function createDEntryAccountWorkbenchHandlers(
         (caller.workspaceId && caller.workspaceId !== facts.scope.workspaceId)
       )
         throw denied();
-      await dependencies.assertOpen();
-      const current = await context(
-        token,
-        org,
-        facts.scope.workspaceId,
-        caller.signal,
-        { observe: true },
-      );
-      if (
-        current.sessionId !== facts.loginSessionId ||
-        current.actor.id !== facts.personId
-      )
-        throw denied();
-      throw new AccountDocumentRenewal();
+      return renewDocument(token, facts, caller.signal, cancellableReads);
     }
-    const document = await owner.lookup(id);
+    const document = await read(signal, async () => owner.lookup(id));
     if (!document && options?.renew) {
       const expired = owner.expired?.(id);
       if (matchesLogin(expired)) await renew(expired);
@@ -541,24 +644,47 @@ export function createDEntryAccountWorkbenchHandlers(
       const check = AbortSignal.any([active, caller]);
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
-      await dependencies.assertOpen();
-      const current = await context(
-        token,
-        org,
-        document!.scope.workspaceId,
-        check,
-        options,
+      await dependencies.assertOpen(cancellableReads ? check : undefined);
+      const current = await read(check, () =>
+        context(token, org, document!.scope.workspaceId, check, options),
       );
       if (
         current.sessionId !== document!.loginSessionId ||
         current.actor.id !== document!.personId
       )
         throw denied();
-      await document!.assertCurrent(current, check);
+      await document!.assertCurrent(current, check, cancellableReads);
       check.throwIfAborted();
       return current;
     }
     return { document, active, current, renew: () => renew(document) };
+  }
+
+  async function renewDocument(
+    token: string,
+    facts: DocumentAddress,
+    signal: AbortSignal,
+    cancellableReads?: true,
+  ): Promise<never> {
+    signal.throwIfAborted();
+    await dependencies.assertOpen(cancellableReads ? signal : undefined);
+    const identify = () =>
+      context(
+        token,
+        facts.scope.organizationId,
+        facts.scope.workspaceId,
+        signal,
+        { observe: true },
+      );
+    const login = cancellableReads
+      ? await observeAccountRead(signal, identify)
+      : await identify();
+    if (
+      login.sessionId !== facts.loginSessionId ||
+      login.actor.id !== facts.personId
+    )
+      throw denied();
+    throw new AccountDocumentRenewal(login);
   }
 
   async function handle(
@@ -574,10 +700,19 @@ export function createDEntryAccountWorkbenchHandlers(
       (!pathname.startsWith(prefix) || !Object.hasOwn(inputs, operation))
     )
       return false;
+    const receivedAtPeerEpoch = peerEpoch;
     const attachmentRequestId = upload ? randomUUID() : undefined;
     const renewable =
-      operation === 'rpc' || operation === 'status' || operation === 'select';
+      operation === 'rpc' ||
+      operation === 'status' ||
+      operation === 'select' ||
+      operation === 'brand-media-bootstrap';
     let loss: { revoked: AbortSignal; renew: () => Promise<never> } | undefined;
+    let portalExpiresAt: number | undefined;
+    let assertRenewalIntent: (() => void) | undefined;
+    function assertPortal() {
+      assertPortalDeadline(portalExpiresAt);
+    }
     if (attachmentRequestId)
       response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
@@ -594,6 +729,10 @@ export function createDEntryAccountWorkbenchHandlers(
     };
     response.once('close', close);
     const signal = AbortSignal.any([service, stop.signal]);
+    const bootstrapSignal =
+      operation === 'brand-media-bootstrap'
+        ? AbortSignal.any([signal, AbortSignal.timeout(4000)])
+        : signal;
     const cancelBody = () => {
       if (!request.complete) request.destroy();
     };
@@ -603,7 +742,75 @@ export function createDEntryAccountWorkbenchHandlers(
       signal.throwIfAborted();
       if (stopping) throw unavailable();
       const token = dEntryBearer(request);
-      if (!(await dependencies.authenticate(token)))
+      const brandMedia =
+        operation === 'brand-media-bootstrap'
+          ? inputs[operation].parse(
+              await readBody(request, 4096, bootstrapSignal),
+            )
+          : undefined;
+      const selectionRequest =
+        operation === 'select'
+          ? inputs.select.parse(await readBody(request, 4096, signal))
+          : undefined;
+      const requestedNavigation = brandMedia ?? selectionRequest;
+      portalExpiresAt = requestedNavigation?.portalExpiresAt;
+      assertPortal();
+      const navigation = requestedNavigation?.navigation;
+      const intent = (() => {
+        if (!requestedNavigation || !navigation) return;
+        const { accountId, organizationId, selection } = requestedNavigation;
+        const peer = peers.get(accountId);
+        const grant = peer && navigationPeers.get(peer);
+        if (
+          !peer ||
+          !grant ||
+          peer.readyState !== WebSocket.OPEN ||
+          grant.signal.aborted ||
+          grant.connectionId !== navigation.connectionId ||
+          grant.scope.organizationId !== organizationId ||
+          grant.scope.workspaceId !== selection.workspaceId ||
+          grant.loginDigest !== createHash('sha256').update(token).digest('hex')
+        )
+          return;
+        assertPortalDeadline(grant.portalExpiresAt);
+        if (navigation.sequence <= grant.sequence) throw denied();
+        // A complete intent from the same authenticated socket takes priority
+        // while it waits for the fresh database and target permissions.
+        grant.sequence = navigation.sequence;
+        const assertCurrentIntent = () => {
+          assertPortalDeadline(grant.portalExpiresAt);
+          const latest = peers.get(accountId);
+          if (
+            grant.sequence !== navigation.sequence ||
+            (latest && latest !== peer)
+          )
+            throw denied();
+        };
+        assertRenewalIntent = assertCurrentIntent;
+        loss = {
+          revoked: grant.document.revoked,
+          renew: () =>
+            renewDocument(token, grant.document, bootstrapSignal, true),
+        };
+        return {
+          signal: grant.signal,
+          assert() {
+            assertCurrentIntent();
+            if (
+              peers.get(accountId) !== peer ||
+              peer.readyState !== WebSocket.OPEN
+            )
+              throw denied();
+          },
+        };
+      })();
+      if (navigation && !intent) throw denied();
+      const observedNavigation = Boolean(brandMedia || navigation);
+      if (
+        !brandMedia &&
+        !navigation &&
+        !(await dependencies.authenticate(token))
+      )
         throw new DataAccessError('authentication_required');
       if (attachmentRequestId) {
         if (request.headers['content-type'] !== accountAttachmentBinary)
@@ -650,15 +857,18 @@ export function createDEntryAccountWorkbenchHandlers(
       }
       // A bounded BrandMedia instruction can use more bytes than the
       // default account RPC, particularly after UTF-8 or JSON escaping.
-      const body = await readBody(
-        request,
-        operation === 'rpc'
-          ? 2 * accountPromptMaxEnvelopeBytes + 4096
-          : operation === 'brand-media-ai'
-            ? 64 * 1024
-            : 16384 + 4096,
-        signal,
-      );
+      const body =
+        brandMedia ??
+        selectionRequest ??
+        (await readBody(
+          request,
+          operation === 'rpc'
+            ? 2 * accountPromptMaxEnvelopeBytes + 4096
+            : operation === 'brand-media-ai'
+              ? 64 * 1024
+              : 16384 + 4096,
+          signal,
+        ));
       const owner = dependencies.owner();
       if (!owner) throw unavailable();
       if (operation === 'brand-media-ai') {
@@ -684,41 +894,9 @@ export function createDEntryAccountWorkbenchHandlers(
           if (!response.destroyed)
             json(response, BrandMediaAiRunSchema.parse(run));
         } catch (cause) {
-          if (!(
-            cause instanceof BrandMediaError ||
-            cause instanceof EmployeeModuleError
-          ))
-            throw cause;
-          const revoked =
-            cause instanceof EmployeeModuleError &&
-            cause.code === 'module_unavailable';
-          const messages: Record<string, string> = {
-            generation_busy: '该选题或稿件还有一项生成未结清。',
-            image_channel_unavailable:
-              '当前员工没有可用的受管配图渠道。请确认平台已启用配图，并使用已授权的 Codex 渠道。',
-            source_too_long:
-              '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
-            source_text_unavailable:
-              '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
-            source_unavailable: '原稿或参考资料已不可用，请重新选择。',
-            source_changed: '原稿或参考资料已更新，请核对最新版本。',
-            module_unavailable: '当前员工的品牌自媒体授权已撤回。',
-          };
+          const problem = brandMediaFailure(cause, login.requestId);
           if (!response.destroyed)
-            json(
-              response,
-              {
-                error: {
-                  code: revoked ? 'AUTHORIZATION_DENIED' : 'CONFLICT',
-                  message:
-                    messages[cause.code] ??
-                    '选题或稿件已有更新，请刷新后重试。',
-                  requestId: login.requestId,
-                  retryable: false,
-                },
-              },
-              revoked ? 403 : 409,
-            );
+            json(response, problem.value, problem.status);
         }
         return true;
       }
@@ -851,35 +1029,47 @@ export function createDEntryAccountWorkbenchHandlers(
       if (rpc?.endpoint === 'allrice-ant-collab/read')
         teamRead = { began: performance.now(), phase: 'document' };
       // Join admitted session and appearance writes even if the browser leaves.
-      const operationSignal =
-        operation === 'session-change' ||
-        (rpc && joinsAccountPresentationWrite(rpc))
+      const operationSignal = brandMedia
+        ? bootstrapSignal
+        : operation === 'session-change' ||
+            (rpc && joinsAccountPresentationWrite(rpc))
           ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
           : signal;
+      const observationSignal = intent
+        ? AbortSignal.any([operationSignal, intent.signal])
+        : operationSignal;
       signal.throwIfAborted();
       const requestedWorkspace =
         operation === 'status'
           ? inputs.status.parse(body).workspaceId
-          : operation === 'select'
-            ? inputs.select.parse(body).selection.workspaceId
-            : rpc?.workspaceId;
+          : (selectionRequest?.selection.workspaceId ??
+            brandMedia?.selection.workspaceId ??
+            rpc?.workspaceId);
       const { document, current, active, renew } = await enter(
         owner,
         token,
         organizationId,
         accountId,
-        operationSignal,
+        observationSignal,
         renewable
           ? {
+              ...(observedNavigation && {
+                observe: true as const,
+                cancellableReads: true as const,
+              }),
               renew: {
-                signal,
-                ...(requestedWorkspace && { workspaceId: requestedWorkspace }),
+                signal: brandMedia ? bootstrapSignal : signal,
+                ...(requestedWorkspace && {
+                  workspaceId: requestedWorkspace,
+                }),
               },
             }
           : undefined,
       );
       if (renewable) loss = { revoked: document.revoked, renew };
-      const login = await current(active);
+      const authorize = (checking: AbortSignal) =>
+        current(checking, observedNavigation ? { observe: true } : undefined);
+      const login = await authorize(active);
       if (
         requestedWorkspace &&
         requestedWorkspace !== document.scope.workspaceId
@@ -890,6 +1080,31 @@ export function createDEntryAccountWorkbenchHandlers(
         assertDirectory(result, document.scope, login.actor.id, document.vmId);
         return result;
       };
+      function bindNavigation() {
+        if (intent) {
+          const signal = AbortSignal.any([active, intent.signal]);
+          const assert = () => {
+            signal.throwIfAborted();
+            assertPortal();
+            intent.assert();
+          };
+          assert();
+          return { signal, assert };
+        }
+        if (navigation) throw denied();
+        const assert = () => {
+          active.throwIfAborted();
+          assertPortal();
+          const currentPeer = peers.get(accountId);
+          if (
+            (currentPeer && navigationPeers.has(currentPeer)) ||
+            (peerEpochs.get(document) ?? 0) > receivedAtPeerEpoch
+          )
+            throw denied();
+        };
+        assert();
+        return { signal: active, assert };
+      }
       if (operation === 'retire') {
         if (
           inputs.retire.parse(body).workspaceId !== document.scope.workspaceId
@@ -934,28 +1149,134 @@ export function createDEntryAccountWorkbenchHandlers(
           };
           await document.delegationTeam(login, input.threadId, active, publish);
         }
-      } else if (operation === 'select') {
-        const { accountId, selection, operationId } = inputs.select.parse(body);
-        const input = { accountId, selection, operationId };
+      } else if (brandMedia) {
+        if (!document.brandMediaBootstrap) throw unavailable();
+        const navigation = bindNavigation();
+        const { selection, calendar } = brandMedia;
+        function assertEligible() {
+          navigation.assert();
+          assertPortal();
+        }
+        assertEligible();
+        try {
+          await document.brandMediaBootstrap(
+            login,
+            { selection, calendar },
+            navigation.signal,
+            (result, assertLive) => {
+              if (response.destroyed) throw accountWorkbenchClientDisconnected;
+              navigation.assert();
+              const view =
+                BrandMediaWorkspaceBootstrapResultSchema.parse(result);
+              const { identity, root } = view;
+              if (
+                identity.personId !== document.personId ||
+                identity.organizationId !== document.scope.organizationId ||
+                identity.workspaceId !== document.scope.workspaceId ||
+                identity.employeeInstanceId !== selection.employeeInstanceId ||
+                (selection.threadId &&
+                  identity.threadId !== selection.threadId) ||
+                root.vmId !== document.vmId ||
+                root.organizationId !== identity.organizationId ||
+                root.workspaceId !== identity.workspaceId ||
+                root.personId !== identity.personId ||
+                root.employeeInstanceId !== identity.employeeInstanceId ||
+                root.threadId !== identity.threadId
+              )
+                throw denied();
+              json(response, view, 200, () => {
+                assertEligible();
+                assertLive();
+              });
+            },
+          );
+        } catch (cause) {
+          assertEligible();
+          if (
+            cause instanceof DEntryAccountHostFenceError &&
+            !(cause instanceof DEntryAccountHostLeaseBusy)
+          ) {
+            await renew().catch((error: unknown) => {
+              assertEligible();
+              throw error;
+            });
+          }
+          let error = cause;
+          if (
+            error instanceof BrandContentError &&
+            error.code === 'authority_denied'
+          )
+            throw denied();
+          if (
+            error instanceof ReferenceRuntimeError ||
+            error instanceof ArtifactReviewError
+          )
+            error = new BrandMediaError('source_unavailable');
+          if (
+            error instanceof BrandContentError &&
+            (error.code === 'source_unavailable' ||
+              error.code === 'source_changed' ||
+              error.code === 'source_reference_invalid')
+          )
+            error = new BrandMediaError(error.code);
+          const problem = brandMediaFailure(error, login.requestId, true);
+          await publishDEntryBrandMediaLoginReceipt(
+            login,
+            navigation.signal,
+            (assertLogin) => {
+              json(response, problem.value, problem.status, () => {
+                if (response.destroyed)
+                  throw accountWorkbenchClientDisconnected;
+                assertEligible();
+                assertLogin();
+              });
+            },
+          );
+        }
+      } else if (selectionRequest) {
+        const { accountId, selection, operationId } = selectionRequest;
+        const input = {
+          accountId,
+          selection,
+          operationId,
+          ...(navigation && { navigation }),
+        };
         if (input.selection.workspaceId !== document.scope.workspaceId)
           throw denied();
-        const result = accountSelectReceiptSchema.parse(
-          await document.select(login, input, active),
+        const focus = bindNavigation();
+        await document.select(
+          login,
+          input,
+          focus.signal,
+          async (receipt, commitSelection) => {
+            const result = accountSelectReceiptSchema.parse(receipt);
+            if (
+              (selection.threadId && selection.threadId !== result.threadId) ||
+              !result.directory.roots.some(
+                (root) =>
+                  root.threadId === result.threadId &&
+                  root.employeeInstanceId === selection.employeeInstanceId,
+              )
+            )
+              throw denied();
+            const selected = directory(result.directory);
+            await awaitAccountAuthorityRead(focus.signal, () =>
+              authorize(focus.signal),
+            );
+            json(
+              response,
+              { threadId: result.threadId, directory: selected },
+              200,
+              () => {
+                if (response.destroyed)
+                  throw accountWorkbenchClientDisconnected;
+                focus.assert();
+                commitSelection();
+              },
+            );
+          },
         );
-        if (
-          (input.selection.threadId &&
-            input.selection.threadId !== result.threadId) ||
-          !result.directory.roots.some(
-            (root) =>
-              root.threadId === result.threadId &&
-              root.employeeInstanceId === input.selection.employeeInstanceId,
-          )
-        )
-          throw denied();
-        const selected = directory(result.directory);
-        await awaitAccountAuthorityRead(active, () => current(active));
-        active.throwIfAborted();
-        json(response, { threadId: result.threadId, directory: selected });
+        if (!response.writableEnded && !response.destroyed) throw unavailable();
       } else if (operation === 'session-change') {
         const input = inputs['session-change'].parse(body);
         if (input.selection.workspaceId !== document.scope.workspaceId)
@@ -1065,14 +1386,39 @@ export function createDEntryAccountWorkbenchHandlers(
         // from an unauthorized document. No admitted write is replayed.
         failure = await loss.renew().catch((reason: unknown) => reason);
       }
+      try {
+        assertPortal();
+      } catch (cause) {
+        failure = cause;
+      }
       if (
         failure instanceof AccountDocumentRenewal &&
         !response.destroyed &&
         !response.headersSent
       ) {
-        response.setHeader('x-allrice-account-renew', '1');
-        json(response, { state: 'renew' }, 409);
-      } else if (!attachmentRequestId) {
+        try {
+          const publish = (assertLogin?: () => void): undefined => {
+            json(response, { state: 'renew' }, 409, () => {
+              if (response.destroyed) throw accountWorkbenchClientDisconnected;
+              assertPortal();
+              assertRenewalIntent?.();
+              assertLogin?.();
+              response.setHeader('x-allrice-account-renew', '1');
+            });
+          };
+          if (operation === 'brand-media-bootstrap' || assertRenewalIntent)
+            await publishDEntryBrandMediaLoginReceipt(
+              failure.login,
+              bootstrapSignal,
+              publish,
+            );
+          else publish();
+          return true;
+        } catch (reason) {
+          failure = reason;
+        }
+      }
+      if (!attachmentRequestId) {
         if (teamRead && failure instanceof DEntryA2WriteFrozenError)
           failure = unavailable();
         sendDEntryHttpProblem(response, failure);
@@ -1140,10 +1486,24 @@ export function createDEntryAccountWorkbenchHandlers(
       const query = new URL(request.url!, 'http://worker.invalid').searchParams;
       if ([...query.keys()].some((key) => query.getAll(key).length !== 1))
         throw new SyntaxError('Invalid account mux query');
-      const scope = accountSocketQuerySchema.parse(Object.fromEntries(query));
+      const scope = accountSocketQuerySchema
+        .extend({
+          brandMedia: z.literal('1').optional(),
+        })
+        .parse(Object.fromEntries(query));
+      const brandMediaConnectionId = scope.brandMedia && randomUUID();
+      const portalExpiresAt = z
+        .string()
+        .regex(/^\d+$/)
+        .transform(Number)
+        .pipe(z.int().positive())
+        .optional()
+        .parse(request.headers[accountPortalDeadlineHeader]);
+      assertPortalDeadline(portalExpiresAt);
+      const token = dEntryBearer(request);
       const admission = await enter(
         owner,
-        dEntryBearer(request),
+        token,
         scope.organizationId,
         scope.accountId,
         signal,
@@ -1177,6 +1537,7 @@ export function createDEntryAccountWorkbenchHandlers(
         active.addEventListener('abort', joined, { once: true });
         try {
           active.throwIfAborted();
+          assertPortalDeadline(portalExpiresAt);
           wss.handleUpgrade(request, socket, head, (opened) => {
             cleanup();
             if (active.aborted) {
@@ -1185,7 +1546,18 @@ export function createDEntryAccountWorkbenchHandlers(
               return;
             }
             admitted.setConnected?.(true);
+            if (brandMediaConnectionId)
+              navigationPeers.set(opened, {
+                signal: active,
+                connectionId: brandMediaConnectionId,
+                scope,
+                document: admitted,
+                loginDigest: createHash('sha256').update(token).digest('hex'),
+                portalExpiresAt,
+                sequence: 0,
+              });
             peers.set(scope.accountId, opened);
+            if (brandMediaConnectionId) peerEpochs.set(admitted, ++peerEpoch);
             resolve(opened);
           });
         } catch (error) {
@@ -1211,7 +1583,9 @@ export function createDEntryAccountWorkbenchHandlers(
         options?: { observe: true },
       ) {
         try {
-          return await current(caller, options);
+          const login = await current(caller, options);
+          assertPortalDeadline(portalExpiresAt);
+          return login;
         } catch (error) {
           if (!caller.aborted && !active.aborted) {
             closePeer(ws, dEntryHttpProblem(error).status, admitted.revoked);
@@ -1239,6 +1613,7 @@ export function createDEntryAccountWorkbenchHandlers(
           AbortSignal.timeout(accountBrowserPresenceCheckMs),
         ]);
         const assertPresenceDocument = async () => {
+          assertPortalDeadline(portalExpiresAt);
           if (dependencies.owner() !== owner) throw unavailable();
           if ((await owner.lookup(scope.accountId)) !== admitted)
             throw denied();
@@ -1270,6 +1645,7 @@ export function createDEntryAccountWorkbenchHandlers(
           });
       };
       function send(value: string) {
+        assertPortalDeadline(portalExpiresAt);
         return new Promise<void>((resolve, reject) =>
           ws.send(value, (error) => (error ? reject(error) : resolve())),
         );
@@ -1279,7 +1655,12 @@ export function createDEntryAccountWorkbenchHandlers(
         const directory = accountDirectorySchema.parse(value);
         assertDirectory(directory, scope, login.actor.id, admitted.vmId);
         await send(
-          accountFramePrefix + JSON.stringify({ type: 'directory', directory }),
+          accountFramePrefix +
+            JSON.stringify({
+              type: 'directory',
+              directory,
+              ...(brandMediaConnectionId && { brandMediaConnectionId }),
+            }),
         );
       }
       const incoming = (async function* () {
@@ -1346,9 +1727,11 @@ export function createDEntryAccountWorkbenchHandlers(
           );
       } else closePeer(peer, status, document?.revoked);
     } finally {
+      stop.abort();
       if (document && peer && peers.get(document.scope.accountId) === peer) {
         if (peer.readyState === WebSocket.OPEN) peer.close();
         peers.delete(document.scope.accountId);
+        if (navigationPeers.delete(peer)) peerEpochs.set(document, ++peerEpoch);
         document.setConnected?.(false);
       }
       socket.off('close', joined).off('error', joined);

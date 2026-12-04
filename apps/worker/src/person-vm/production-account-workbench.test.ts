@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import type { RequestContext } from '@allrice/contracts';
 import {
   PersonVmAccountAttestationFailed,
   PersonVmDiskPool,
@@ -7,6 +8,7 @@ import {
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { requireDEntryNativeIdentity } from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as workbenchHttp from '../d-entry/account-workbench-http.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 
 const fixture = vi.hoisted(() => ({
@@ -23,6 +25,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock('../native-web/account-runtime.js', () => ({
   createStageAAccountPersonVm: () => ({
     runtime: { afterAccountPhysicalStart: fixture.activate },
+    close: async () => {},
     service: {
       create: fixture.create,
       start: fixture.start,
@@ -34,7 +37,7 @@ vi.mock('../d-entry/account-workbench-owner.js', () => ({
   createStageAAccountWorkbenchOwner: fixture.owner,
 }));
 vi.mock('../d-entry/business-schedule-retirement.js', () => ({
-  createAccountScheduleRetirementOwner: vi.fn(),
+  createAccountScheduleRetirementOwner: () => ({ close: async () => {} }),
 }));
 
 vi.mock('@allrice/database', async (original) => ({
@@ -54,15 +57,14 @@ const identity = {
   employeeVersionId: 'version',
 };
 
-function startVm(
+function workbench(
+  lifetime: AbortSignal,
   diskPool?: PersonVmDiskPool,
   restoreEgress?: Parameters<
     typeof createProductionAccountWorkbench
   >[0]['restoreEgress'],
-  retainedOnly?: true,
 ) {
-  const lifetime = new AbortController();
-  createProductionAccountWorkbench({
+  return createProductionAccountWorkbench({
     providers: { native: { requireAccountLaunchProfile: vi.fn() }, disk: {} },
     vm: { store: { read: fixture.read }, diskPool },
     upgradeVmReader: { read: fixture.read },
@@ -71,8 +73,19 @@ function startVm(
     restoreEgress,
     store: { read: fixture.readHost },
     authority: { withCurrentSelection: fixture.withCurrentSelection },
-    lifetime: lifetime.signal,
+    lifetime,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
+}
+
+function startVm(
+  diskPool?: PersonVmDiskPool,
+  restoreEgress?: Parameters<
+    typeof createProductionAccountWorkbench
+  >[0]['restoreEgress'],
+  retainedOnly?: true,
+) {
+  const lifetime = new AbortController();
+  workbench(lifetime.signal, diskPool, restoreEgress);
   const { startVm: start, resumeRunningVm } = fixture.owner.mock.calls[0]![0];
   return (signal = lifetime.signal) =>
     retainedOnly
@@ -86,6 +99,46 @@ describe('production account workbench physical startup', () => {
     fixture.withCurrentSelection.mockImplementation(
       (_context, _identity, _signal, work: () => Promise<unknown>) => work(),
     );
+  });
+
+  it('preserves BrandMedia and legacy proof options through the published production carrier', async () => {
+    const login: RequestContext = {
+      ...context,
+      actor: { ...context.actor, type: 'user' },
+      workspaceId: identity.workspaceId,
+      requestId: 'request',
+      sessionId: 'login',
+      authenticatedAt: new Date(0).toISOString(),
+      memberships: [],
+    };
+    const assertCurrent =
+      vi.fn<workbenchHttp.DEntryAccountDocument['assertCurrent']>();
+    const signal = new AbortController().signal;
+    fixture.owner.mockReturnValueOnce({
+      lookup: () => ({
+        personId: identity.personId,
+        vmId: 'vm',
+        assertCurrent,
+      }),
+      close: async () => {},
+    });
+    const install = vi
+      .spyOn(workbenchHttp, 'installDEntryAccountWorkbench')
+      .mockReturnValue(() => {});
+    const mounted = workbench(signal);
+    try {
+      mounted.publish();
+      const carrier = await install.mock.lastCall![0].lookup('account');
+      await carrier!.assertCurrent(login, signal, true);
+      await carrier!.assertCurrent(login, signal);
+      expect(assertCurrent.mock.calls).toEqual([
+        [login, signal, true],
+        [login, signal],
+      ]);
+    } finally {
+      await mounted.close();
+      install.mockRestore();
+    }
   });
 
   it('reserves a missing account disk before starting the first VM', async () => {

@@ -20,6 +20,7 @@ import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
 import { accountDelegationPrepared } from './d-entry-delegation.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
+import { observeAccountRead } from './d-entry-account-observation.ts';
 import {
   readDEntryEmployeeDirectory,
   requireDEntryNativeIdentity,
@@ -178,13 +179,24 @@ function readExistingAccountThread(
 export async function findExistingDEntryAccountThread(
   context: RequestContext,
   selection: DEntrySelectionInput,
+  signal?: AbortSignal,
 ) {
-  const identity = await requireDEntryNativeIdentity(context, selection);
-  return getDatabase().begin(async (tx) => {
-    await assertDEntryCutoverAdmission(tx, 'account');
-    const [thread] = await readExistingAccountThread(tx, identity);
-    return thread?.id ?? null;
-  });
+  const identify = () => requireDEntryNativeIdentity(context, selection);
+  const identity = signal
+    ? await observeAccountRead(signal, identify)
+    : await identify();
+  const read = (join?: () => void) =>
+    getDatabase().begin(async (tx) => {
+      join?.();
+      signal?.throwIfAborted();
+      if (signal) await tx`set local lock_timeout = '400ms'`;
+      await assertDEntryCutoverAdmission(tx, 'account');
+      signal?.throwIfAborted();
+      const [thread] = await readExistingAccountThread(tx, identity);
+      signal?.throwIfAborted();
+      return thread?.id ?? null;
+    });
+  return signal ? observeAccountRead(signal, read) : read();
 }
 
 /** Resolve a business thread before exposing its A1 native address. The
