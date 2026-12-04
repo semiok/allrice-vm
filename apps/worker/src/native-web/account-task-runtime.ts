@@ -113,9 +113,12 @@ export function retryableAccountQueueConnection(error: unknown): boolean {
 function retryableAccountObservation(error: unknown): boolean {
   if (
     error instanceof AggregateError &&
-    error.message === 'D_ENTRY_TASK_OBSERVATION_FAILED'
+    (error.message === 'D_ENTRY_TASK_OBSERVATION_FAILED' ||
+      error.message === 'D_ENTRY_TASK_SETTLEMENT_FAILED')
   )
-    return error.errors.every(retryableAccountObservation);
+    return (
+      error.errors.length > 0 && error.errors.every(retryableAccountObservation)
+    );
   return (
     error instanceof DEntryAccountHostFenceError ||
     retryableAccountQueueConnection(error) ||

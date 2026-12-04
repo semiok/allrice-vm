@@ -34,6 +34,7 @@ import {
   nativePromptPreparationMs,
 } from './employee-session-authority.js';
 import { PersonVmError } from '@allrice/person-vm';
+import { ZodError } from 'zod';
 import { waitForPromptFact } from './prompt-observation.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
 import { AccountTeamReturnRevoked } from './account-team-return-authority.js';
@@ -409,7 +410,9 @@ export function createEmployeeTaskDispatcher(input: {
         (task.source === 'delegation' ||
           (task.source === 'prompt' &&
             attempt?.messageId &&
-            attempt.cursor !== null))
+            attempt.cursor !== null &&
+            !(error instanceof ZodError) &&
+            !isDenied(error)))
       )
         return null;
       // A failed read proves no native outcome. Keep the attempt active so
