@@ -550,15 +550,12 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           const thread = (employee: 'a' | 'b') =>
             page.locator(`[data-row-key="session:thread-${employee}"]`);
           async function selectThread(employee: 'a' | 'b') {
-            const row = thread(employee);
-            if (!(await row.isVisible()))
-              await page
-                .getByRole('treeitem', {
-                  name:
-                    employee === 'a' ? /产品策划.*个工作/ : /数据分析.*个工作/,
-                })
-                .click();
-            await row.click();
+            const header = page.getByRole('treeitem', {
+              name: employee === 'a' ? /产品策划.*个工作/ : /数据分析.*个工作/,
+            });
+            if ((await header.getAttribute('aria-expanded')) === 'false')
+              await header.click();
+            await thread(employee).click();
           }
           const send = async (id: string, text: string) => {
             await editor(id)
@@ -5323,8 +5320,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (!expanded || !name) continue;
               const target = resolve(process.env.HOME!, '..', 'evidence', name);
               await mkdir(target, { recursive: true });
-              for (const theme of ['light', 'dark'] as const) {
-                await page.emulateMedia({ colorScheme: theme });
+              // This account explicitly chose light earlier in the test.
+              for (const theme of ['dark', 'light'] as const) {
+                await accountReply(page, 'settings/mutate', () =>
+                  page.evaluate(
+                    (mode) => window.__a6Observed!.setTheme(mode),
+                    theme,
+                  ),
+                );
                 await page.waitForFunction(
                   (dark) =>
                     document.body.hasAttribute('data-ds-dark-theme') === dark,
@@ -5339,7 +5342,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   animations: 'disabled',
                 });
               }
-              await page.emulateMedia({ colorScheme: null });
             }
           } finally {
             page.off('request', recordSelection);
