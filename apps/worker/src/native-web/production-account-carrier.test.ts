@@ -105,11 +105,9 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
     const ordinaryRoots =
       peer.workspaceId === root.workspaceId ? [root, peer] : [root];
-    const directory = vi
-      .spyOn(database, 'readDEntryAccountDirectory')
-      .mockResolvedValue({
-        roots: ordinaryRoots,
-      } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
+      roots: ordinaryRoots,
+    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
     const lockDirectory = vi.fn(
       (roots: { threadId: string }[]) =>
         new Set(roots.map(({ threadId }) => threadId)),
