@@ -2,7 +2,7 @@
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: () => ({
-    inject: ['uiSession', 'theme', 'remote.schedule'],
+    inject: ['uiSession', 'theme', 'remote', 'remote.schedule'],
     apply(ctx) {
       const publishPending = ctx.uiSession.registerPendingInteraction(() => 1);
       let clear;
