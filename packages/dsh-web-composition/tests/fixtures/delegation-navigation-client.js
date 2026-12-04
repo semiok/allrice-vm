@@ -116,6 +116,11 @@ window.__ModuleLoader__.load({
         retained(id) {
           return ctx.sessions.retainInfo(id).getSnapshot().referenceCount;
         },
+        isSessionOpen(id) {
+          return (
+            ctx.sessions.binding(id)?.session.getSnapshot().openState === 'open'
+          );
+        },
         duplicateColleagueTab() {
           const tab = ctx.sidebarRight.active();
           if (tab?.kind !== 'allrice-team-conversation')
