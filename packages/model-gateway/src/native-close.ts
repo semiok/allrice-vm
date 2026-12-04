@@ -9,14 +9,14 @@ type RequestClose = {
   closed: Promise<void>;
   onSettled(): void;
   onSocketClose(): void;
-  onHeaders(socket: Socket): void;
+  onHeaders(socket: Socket, settled: Promise<void>): void;
   onBody(): void;
   onBodySent(): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
   owned?: { settled?: Promise<void> };
-  onHeaders(socket: Socket): void;
+  onHeaders(socket: Socket, settled: Promise<void>): void;
   onBody(): void;
   onBodySent(): void;
 };
@@ -76,7 +76,7 @@ export function installNativeCloseObserver(): () => void {
     const entry = requests.get(request);
     if (!entry) return;
     entry.socket = socket;
-    entry.onHeaders(socket);
+    entry.onHeaders(socket, entry.settled);
     if (socket.closed) entry.onSocketClose();
     else socket.once('close', entry.onSocketClose);
   };
@@ -138,7 +138,7 @@ export function observeNativeClose(
   };
   const observation: Observation = {
     requests: new Map(),
-    onHeaders(socket) {
+    onHeaders(socket, settled) {
       attachedSocket = true;
       if (assertFirstWrite || observation.owned) {
         const { write, uncork } = socket;
@@ -193,6 +193,10 @@ export function observeNativeClose(
           if (socket.write === guardedWrite) socket.write = write;
           if (socket.uncork === guardedUncork) socket.uncork = uncork;
         };
+        // EOF can return a live connection before the last write callback.
+        // Remove this request's guard before the next loan. The original
+        // write callback or joined close still decides the grant's outcome.
+        void settled.then(restoreSocket);
       }
       markReady();
     },

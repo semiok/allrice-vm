@@ -19,6 +19,7 @@ import {
   modelBinding,
 } from './gateway.fixture.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
+import { observeNativeClose } from './native-close.ts';
 import {
   createMeteredTransport,
   installScopedFetch,
@@ -517,6 +518,60 @@ it('holds full-upload authority until TCP closes when the upstream returns 413 o
   } finally {
     fixture.onConnect = undefined;
     await closeServer(server);
+  }
+});
+
+it('detaches a completed upload guard before the lane serves another request', async () => {
+  const requests: Net.Socket[] = [];
+  const server = createServer((request, response) => {
+    requests.push(request.socket);
+    request.resume();
+    request.once('end', () => response.end('complete'));
+  });
+  const origin = await listen(server);
+  const owner = createOwnedModelTransport('late-complete-write', 1);
+  const release = installScopedFetch();
+  const writeCallbacks = deferred();
+  let delayed = 0;
+  let allowed = true;
+  const wire = observeNativeClose(() => {
+    if (!allowed) throw new Error('the previous request grant ended');
+  }, true);
+  fixture.onConnect = (socket) => {
+    const write = socket.write;
+    socket.write = (...args: unknown[]) => {
+      const done = args.at(-1);
+      if (allowed && typeof done === 'function') {
+        delayed++;
+        args[args.length - 1] = (error?: Error | null) => {
+          void writeCallbacks.promise.then(() => done(error));
+        };
+      }
+      return Reflect.apply(write, socket, args);
+    };
+  };
+  try {
+    const first = await wire.run(() => streamPost(owner, origin, '/first'));
+    expect(await first.text()).toBe('complete');
+    expect(delayed).toBeGreaterThan(0);
+    allowed = false;
+    expect(await (await streamPost(owner, origin, '/next')).text()).toBe(
+      'complete',
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toBe(requests[0]);
+    writeCallbacks.resolve();
+    await wire.bodyCompleted;
+  } finally {
+    fixture.onConnect = undefined;
+    writeCallbacks.resolve();
+    wire.dispose();
+    release();
+    try {
+      await owner.close();
+    } finally {
+      await closeServer(server);
+    }
   }
 });
 

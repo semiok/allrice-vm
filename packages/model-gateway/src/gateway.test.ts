@@ -404,10 +404,7 @@ it.each([
     let connections = 0;
     upstream.server.on('connection', (socket) => {
       connections++;
-      socket.once('close', () => {
-        if (expires === 'reconnect') elapsed = true;
-        socketClosed.resolve();
-      });
+      socket.once('close', () => socketClosed.resolve());
     });
     let followCurrent = true;
     let loginChecks = 0;
@@ -511,11 +508,17 @@ it.each([
             signal.throwIfAborted();
           }
           if (expires === 'before-write') elapsed = true;
-          await write(undefined, () => {
-            if (++loginChecks !== 2) return;
-            if (expires === 'reconnect' || handshaking) followCurrent = false;
-            if (expires === 'socket-write') elapsed = true;
-          });
+          try {
+            await write(undefined, () => {
+              if (++loginChecks !== 2) return;
+              if (expires === 'reconnect' || handshaking) followCurrent = false;
+              if (expires === 'socket-write') elapsed = true;
+            });
+          } finally {
+            // Expire before re-admission without racing the peer's FIN event
+            // against the gateway's local socket close confirmation.
+            if (expires === 'reconnect') elapsed = true;
+          }
           budget.abort(expired);
           signal.throwIfAborted();
         },
