@@ -85,18 +85,12 @@ async function writeObservedSessionList(
   const frame = serverResponseSchema.parse(JSON.parse(bytes.toString('utf8')));
   if (!frame.result.ok) return false;
   const list = sessionListResult.parse(frame.result.value);
-  const rows = list.items.map((row) => ({
-    row,
-    root:
-      row.origin === 'subagent'
-        ? (row.parentSessionId ?? '')
-        : row.projections?.values.subagentCatalog?.length
-          ? row.sessionId
-          : undefined,
-  }));
-  const parents = new Set<string>(
-    rows.flatMap(({ root }) => (root === undefined ? [] : [root])),
-  );
+  const parents = new Set<string>();
+  for (const row of list.items) {
+    if (row.origin === 'subagent') parents.add(row.parentSessionId ?? '');
+    else if (row.projections?.values.subagentCatalog?.length)
+      parents.add(row.sessionId);
+  }
   if (!parents.size) return false;
   const { roots } = await awaitAccountAuthorityRead(signal, () =>
     readDirectory(signal),
@@ -110,9 +104,13 @@ async function writeObservedSessionList(
         result: {
           ...frame.result,
           value: {
-            items: rows.flatMap(({ row, root }) =>
-              root === undefined || visible.has(root) ? [row] : [],
-            ),
+            items: list.items.filter((row) => {
+              const root =
+                row.origin === 'subagent'
+                  ? (row.parentSessionId ?? '')
+                  : row.sessionId;
+              return !parents.has(root) || visible.has(root);
+            }),
           },
         },
       }),

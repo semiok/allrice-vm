@@ -375,10 +375,15 @@ it('refreshes the native catalog when another employee root returns', async () =
     f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
       ?.runningSubagentCount;
   expect(count()).toBe(1);
+  let rejectStaleRead!: (error: Error) => void;
+  const staleRead = new Promise<void>((_resolve, reject) => {
+    rejectStaleRead = reject;
+  });
   let reopenedReads = 0;
   const refresh = vi.fn(async () => {
-    if (f.getDirectory() === directory && ++reopenedReads === 2)
-      f.list.publish({ ...stale, ids: [], byId: {} });
+    if (f.getDirectory() !== directory) return;
+    if (++reopenedReads === 1) return staleRead;
+    f.list.publish({ ...stale, ids: [], byId: {} });
   });
   const changed = f.sidebar.refreshOnDirectoryChange(
     refresh,
@@ -393,6 +398,8 @@ it('refreshes the native catalog when another employee root returns', async () =
   await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   f.setDirectory(directory);
   changed();
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  rejectStaleRead(Error('The prior native catalog read was interrupted'));
   await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(3));
   expect(count()).toBe(0);
 });

@@ -224,10 +224,9 @@ export function createEmployeeSidebarStatus(
         pending = pending
           .then(async () => {
             if (signal.aborted || current !== previous) return;
-            await refresh();
             // The first call may join a catalog read made before the grant.
-            if (gained && !signal.aborted && current === previous)
-              await refresh();
+            if (gained) await refresh().catch(() => {});
+            if (!signal.aborted && current === previous) await refresh();
           })
           .catch(() => {
             if (!signal.aborted)

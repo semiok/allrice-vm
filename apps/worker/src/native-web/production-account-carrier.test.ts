@@ -182,12 +182,14 @@ describe('account browser directory', () => {
         };
       },
     );
-    vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
-      async () =>
-        ({ roots }) as Awaited<
-          ReturnType<typeof database.readDEntryAccountDirectory>
-        >,
-    );
+    const readDirectory = vi
+      .spyOn(database, 'readDEntryAccountDirectory')
+      .mockImplementation(
+        async () =>
+          ({ roots }) as Awaited<
+            ReturnType<typeof database.readDEntryAccountDirectory>
+          >,
+      );
     vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
       async ({ nativeSessionId }) => {
         if (
@@ -357,6 +359,9 @@ describe('account browser directory', () => {
         expect(reply.status).toBe(200);
         return (await reply.json()).result;
       };
+      readDirectory.mockRejectedValueOnce(
+        new DOMException('Temporary account directory timeout', 'TimeoutError'),
+      );
       expect(await catalog()).toEqual({
         ok: true,
         value: { items: [session, idleChild] },

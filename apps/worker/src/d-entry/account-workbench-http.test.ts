@@ -934,11 +934,12 @@ it('drops buffered preview bytes when the source authority is lost before public
 });
 
 it.each([
-  ['with child rows', true],
-  ['with parent projections only', false],
+  ['with plain parent rows', true, false],
+  ['with child rows and parent projections', true, true],
+  ['with parent projections only', false, true],
 ] as const)(
   'withholds a withdrawn root and child metadata %s',
-  async (_shape, includeChildren) => {
+  async (_shape, includeChildren, includeProjection) => {
     const f = await fixture({ onTestFinished });
     const makeRoot = (nativeSessionId: string) => ({
       organizationId: f.scope.organizationId,
@@ -994,19 +995,21 @@ it.each([
     const parent = (nativeSessionId: string) => ({
       ...row,
       sessionId: nativeSessionId,
-      projections: {
-        kind: 'cached',
-        asOfSeq: 1,
-        values: {
-          subagentCatalog: [
-            {
-              id: child(nativeSessionId).sessionId,
-              createdAt: 1,
-              mode: 'one-shot',
-            },
-          ],
+      ...(includeProjection && {
+        projections: {
+          kind: 'cached',
+          asOfSeq: 1,
+          values: {
+            subagentCatalog: [
+              {
+                id: child(nativeSessionId).sessionId,
+                createdAt: 1,
+                mode: 'one-shot',
+              },
+            ],
+          },
         },
-      },
+      }),
     });
     const aItems = [
       parent(a.nativeSessionId),

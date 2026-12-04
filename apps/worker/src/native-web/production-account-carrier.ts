@@ -525,12 +525,14 @@ export function createProductionAccountCarrier(
       await awaitAccountAuthorityRead(signal, () =>
         native.assertCurrent(context, signal),
       );
-      const current = await readDEntryAccountDirectory(
-        context,
-        selection,
-        native.host.vmId,
-        signal,
-        { allowArchivedAnchor: true },
+      const current = await awaitAccountAuthorityRead(signal, () =>
+        readDEntryAccountDirectory(
+          context,
+          selection,
+          native.host.vmId,
+          signal,
+          { allowArchivedAnchor: true },
+        ),
       );
       await awaitAccountAuthorityRead(signal, () =>
         native.assertCurrent(context, signal),
