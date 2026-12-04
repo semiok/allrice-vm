@@ -333,12 +333,18 @@ export function createAccountTaskRuntime(input: {
   const nativeReads = new Map<string, Promise<void>>();
   let nativeFailure: { cause: unknown } | undefined;
   function observeTask(taskId: string, observe: () => Promise<void>) {
-    if (lifetime.aborted || nativeReads.has(taskId)) return;
+    if (lifetime.aborted || nativeFailure || nativeReads.has(taskId)) return;
     const pending = observe()
       .catch((error: unknown) => {
-        if (lifetime.aborted || retryableAccountObservation(error)) return;
+        if (
+          lifetime.aborted ||
+          nativeFailure ||
+          retryableAccountObservation(error)
+        )
+          return;
+        // Keep the retirement boundary: join the reads already in progress.
         nativeFailure = { cause: error };
-        closing.abort(error);
+        observationWake.pulse();
       })
       .finally(() => {
         nativeReads.delete(taskId);
@@ -347,7 +353,7 @@ export function createAccountTaskRuntime(input: {
   }
   const nativeObservation = (async () => {
     try {
-      while (!lifetime.aborted) {
+      while (!lifetime.aborted && !nativeFailure) {
         const revision = observationWake.snapshot();
         const full = fullObservationAt <= performance.now();
         const tickets = [...observationTickets];
