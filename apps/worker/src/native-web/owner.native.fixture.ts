@@ -651,6 +651,12 @@ export async function setupNativeWebFixture(
                    return Response.json({
                      value: await readAccountNativeInbox(ctx, body.args, signal),
                    });
+                 if (${isolated.accountSubagentControl === true} && body.command === 'fixture-subagent-queue') {
+                   const agent = ctx.agents.get(id);
+                   if (!agent) return new Response(null, { status: 404 });
+                   return Response.json({ value: [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+                     .map(({ source }) => ({ kind: source?.kind, sender: source?.senderSessionId })) });
+                 }
                  if (body.command === 'read-delegation-result')
                    return Response.json({
                      value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
