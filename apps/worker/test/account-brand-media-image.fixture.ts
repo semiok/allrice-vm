@@ -25,7 +25,7 @@ export async function openBrandMediaImageFixture(input: {
       models: { getAuth(): Promise<{ auth: { apiKey: string } }> },
       params: unknown,
       request: (url: string, options: RequestInit) => Promise<Response>,
-    ): Promise<unknown>;
+    ): Promise<Record<string, unknown>>;
   };
   const { relayBrandMediaPost } = (await import(
     new URL('../dsh/allrice-brand-media-relay.mjs', import.meta.url).href

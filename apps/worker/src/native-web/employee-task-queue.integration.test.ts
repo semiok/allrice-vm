@@ -5884,6 +5884,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         revision: original.revision + 1,
         body: original.body,
       });
+      const sourceId = original.body?.objectId;
+      if (!sourceId) throw Error('Missing original BrandMedia draft file');
+      await db`update allrice_storage_objects set retention_until=clock_timestamp()-interval '1 second' where id=${sourceId}`;
+      try {
+        const expired = (await readBrandMediaAiRuns(context, access)).find(
+          ({ id }) => id === rewrite.receipt.id,
+        );
+        expect(expired).toMatchObject({ state: 'conflict' });
+        expect(expired?.draft).toBeUndefined();
+        await expect(
+          readBrandMediaAiRuns(context, access, { articleId }),
+        ).rejects.toMatchObject({ code: 'source_unavailable' });
+      } finally {
+        await db`update allrice_storage_objects set retention_until=null where id=${sourceId}`;
+      }
       const imageInput = {
         operation: 'image',
         articleId,
