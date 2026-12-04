@@ -930,9 +930,11 @@ export function createEmployeeTaskDispatcher(input: {
           if (commit) {
             // The Guest read can overlap a dispatch on this Host. A late
             // read does not apply again after its claim or evidence moved.
-            const [current] = await queue.readActiveAttempts(host, active, {
-              ticket: task,
-            });
+            const current = await queue.readObservationAttempt(
+              host,
+              task,
+              active,
+            );
             if (
               !current ||
               current.state !== task.state ||

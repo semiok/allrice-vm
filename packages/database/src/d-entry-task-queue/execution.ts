@@ -519,6 +519,30 @@ export function createExecutionMethods(
         : authority.withWriter(host, ({ tx }) => read(tx));
     },
 
+    /** Discard a late observation after another writer moved its ticket.
+     * This short snapshot grants no A3 authority. Each applied transition
+     * still acquires the real writer, then rechecks the claim and attempt. */
+    async readObservationAttempt(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      return transaction(async (tx) => {
+        await tx`select set_config('lock_timeout', '500ms', true),
+          set_config('statement_timeout', '1500ms', true)`;
+        const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
+          where id=${ticket.id} and person_id=${host.personId}
+            and organization_id=${host.organizationId} and vm_id=${host.vmId}
+            and claim_generation=${host.generation} and claim_epoch=${host.leaseEpoch}
+            and claim_instance_id=${host.instanceId} and claim_id=${ticket.claimId}
+            and native_attempt_id=${ticket.attempt?.attemptId ?? null}
+            and source<>'goal' and state in ${tx(active)}`;
+        signal.throwIfAborted();
+        return row ? claim(row) : null;
+      });
+    },
+
     reconcileUncertain(
       host: DEntryTaskHost,
       id: string,
