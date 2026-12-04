@@ -1,0 +1,233 @@
+import type { TransactionSql } from 'postgres';
+import type { DEntryTaskQueueState, RequestContext } from '@allrice/contracts';
+import { deny } from './errors.ts';
+import { matchesScheduleRootReceipt, nativeAttempt } from './receipts.ts';
+import type {
+  DEntryQueuedNativeAttempt,
+  DEntryTaskCheckpoint,
+  DEntryTaskClaim,
+  DEntryTaskHost,
+  DEntryTaskHostWriter,
+  DEntryTaskNativeAcceptance,
+  DEntryTaskScheduleTurn,
+  Row,
+} from './types.ts';
+
+// Inline only these enum literals. PostgreSQL can still infer the existing
+// partial index predicates when it chooses a generic prepared plan.
+const stateLiteral = {
+  queued: (tx: TransactionSql) => tx`'queued'`,
+  reserved: (tx: TransactionSql) => tx`'reserved'`,
+  dispatching: (tx: TransactionSql) => tx`'dispatching'`,
+  running: (tx: TransactionSql) => tx`'running'`,
+  recovering: (tx: TransactionSql) => tx`'recovering'`,
+  uncertain: (tx: TransactionSql) => tx`'uncertain'`,
+  succeeded: (tx: TransactionSql) => tx`'succeeded'`,
+  failed: (tx: TransactionSql) => tx`'failed'`,
+  cancelled: (tx: TransactionSql) => tx`'cancelled'`,
+};
+
+export function sqlState(tx: TransactionSql, state: DEntryTaskQueueState) {
+  return stateLiteral[state](tx);
+}
+
+export function sqlStateList(
+  tx: TransactionSql,
+  [first, ...rest]: readonly [DEntryTaskQueueState, ...DEntryTaskQueueState[]],
+) {
+  const states = rest.reduce(
+    (prior, state) => tx`${prior},${sqlState(tx, state)}`,
+    sqlState(tx, first),
+  );
+  return tx`(${states})`;
+}
+
+export function advance(
+  writer: DEntryTaskHostWriter,
+  previous: Row,
+  row: Row,
+  notAcceptedReceiptId: string | null = null,
+  acceptance: DEntryTaskNativeAcceptance | null = null,
+) {
+  return writer.advance({
+    source: row.source,
+    executionId: row.id,
+    nativeSessionId: row.native_session_id,
+    previousGeneration: previous.claim_generation!,
+    previousState: previous.state,
+    previousAttempt: nativeAttempt(previous),
+    priorNoAcceptance: previous.no_acceptance_retryable !== null,
+    notAcceptedReceiptId,
+    acceptance,
+    state: row.state,
+    attempt: nativeAttempt(row),
+    checkpoint: row.checkpoint,
+  });
+}
+
+export async function lockQuota(tx: TransactionSql, personId: string) {
+  const [row] = await tx<{ active_limit: number }[]>`select active_limit
+    from allrice_d_entry_task_quotas where person_id=${personId} for update`;
+  return row?.active_limit ?? null;
+}
+
+// After replacement, an unarmed old-VM reservation in this organization
+// can never write. Keep the record for the eventual Goal owner to reconcile.
+export function countsAgainstQuota(tx: TransactionSql, host: DEntryTaskHost) {
+  return tx`not (source='goal' and state='reserved'
+    and native_attempt_id is null and native_message_id is null and checkpoint is null
+    and organization_id=${host.organizationId} and vm_id<>${host.vmId})`;
+}
+
+export async function currentStopLease(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  ownerToken: string,
+) {
+  const [row] = await tx`select vm_id from person_virtual_machines
+    where person_id=${host.personId} and organization_id=${host.organizationId}
+      and vm_id=${host.vmId} and instance_id=${host.instanceId}
+      and lease_epoch=${host.leaseEpoch} and phase='running'
+      and disk_retained and lease_owner=${ownerToken} and lease_expires_at>clock_timestamp() for share`;
+  return Boolean(row);
+}
+
+export function visible(tx: TransactionSql, context: RequestContext) {
+  return tx`q.source<>'goal' and not (q.input ? 'brandMediaAi')
+    and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+    and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
+    and exists (select 1 from allrice_memberships m
+      where m.user_id=q.person_id and m.organization_id=q.organization_id and m.active
+        and (m.workspace_id is null or m.workspace_id=q.workspace_id))
+    and exists (select 1 from allrice_workspaces w
+      join allrice_employee_instances e on e.workspace_id=w.id and e.organization_id=w.organization_id
+      join allrice_employee_assignments a on a.id=e.assignment_id and a.active
+      join allrice_employees employee on employee.id=a.employee_id and employee.status='active'
+      join allrice_chat_sessions s on s.employee_instance_id=e.id and s.workspace_id=w.id
+      where w.id=q.workspace_id and w.organization_id=q.organization_id and w.archived_at is null
+        and e.id=q.employee_instance_id and e.owner_id=q.person_id and e.archived_at is null
+        and not exists(select 1 from allrice_platform_employee_tenant_assignments withdrawn
+          where withdrawn.organization_id=a.organization_id and withdrawn.workspace_id=a.workspace_id
+            and withdrawn.tenant_employee_id=a.employee_id and not withdrawn.active)
+        and s.id=q.thread_id and s.organization_id=q.organization_id and s.owner_id=q.person_id
+        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0')`;
+}
+
+export type TransitionOptions = {
+  arm?: DEntryQueuedNativeAttempt['operation'];
+  resetAttempt?: true;
+  receiptId?: string;
+  checkpoint?: DEntryTaskCheckpoint;
+  acceptance?: DEntryTaskNativeAcceptance;
+  missingAcceptance?: true;
+  delegationAcceptance?: true;
+  notAcceptedReceiptId?: string;
+  clearCheckpoint?: true;
+  matchAttemptOnly?: true;
+  confirmExternalEffects?: true;
+  postpone?: true;
+};
+
+export async function lockTransitionRow(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  ticket: DEntryTaskClaim,
+  from: readonly DEntryTaskQueueState[],
+  options: TransitionOptions,
+) {
+  const [previous] = await tx<Row[]>`select * from allrice_d_entry_task_queue
+    where id=${ticket.id} and person_id=${host.personId} and organization_id=${host.organizationId}
+      and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
+      and claim_generation=${host.generation} and state in ${tx(from)}
+      and source<>'goal'
+      ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
+      and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
+      ${options.missingAcceptance ? tx`and native_message_id is null` : tx``}
+    for update`;
+  return previous;
+}
+
+export async function writeTransitionRow(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  previous: Row,
+  to: DEntryTaskQueueState,
+  options: TransitionOptions,
+  release: boolean,
+) {
+  const [priority] = options.postpone
+    ? await tx<{ next_position: string }[]>`
+    update allrice_d_entry_task_quotas set next_position=next_position+1
+    where person_id=${host.personId} returning next_position`
+    : [];
+  const [row] = await tx<Row[]>`
+    update allrice_d_entry_task_queue set
+      ${
+        options.arm
+          ? tx`native_attempt_id=claim_id,native_instance_id=claim_instance_id,
+            native_epoch=claim_epoch,native_generation=claim_generation,
+            native_operation=${options.arm},native_receipt_id=null,native_message_id=null,native_cursor=null,`
+          : options.resetAttempt
+            ? tx`native_attempt_id=null,native_instance_id=null,native_epoch=null,native_generation=null,native_operation=null,native_receipt_id=null,native_message_id=null,native_cursor=null,`
+            : options.receiptId !== undefined
+              ? tx`native_receipt_id=${options.receiptId},`
+              : tx``
+      }
+      ${
+        options.acceptance
+          ? tx`native_message_id=${options.acceptance.messageId},native_cursor=${options.acceptance.cursor},`
+          : tx``
+      }
+      ${
+        options.arm === 'dispatch' && previous.source === 'delegation'
+          ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
+          : tx``
+      }
+      ${
+        options.arm || options.acceptance || release
+          ? tx`no_acceptance_retryable=null,no_acceptance_receipt=null,`
+          : tx``
+      }
+      ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}
+      ${
+        options.checkpoint
+          ? tx`checkpoint=${tx.json(options.checkpoint)},`
+          : options.clearCheckpoint || options.resetAttempt
+            ? tx`checkpoint=null,`
+            : tx``
+      }
+      ${priority ? tx`dispatch_position=${priority.next_position},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
+      state=${to}, updated_at=clock_timestamp()
+    where id=${previous.id}
+    returning *`;
+  if (!row) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
+  return row;
+}
+
+/** Each accepted schedule shares the existing A4 root slot. The original
+ * step ledger prevents a receipt from moving to a different task or turn. */
+export async function assertModelScheduleReceipts(
+  tx: TransactionSql,
+  root: Row,
+  schedule: DEntryTaskScheduleTurn,
+  ids: string[],
+) {
+  if (!matchesScheduleRootReceipt(root, schedule, ids)) return deny();
+  const [claimedElsewhere] = await tx`select id from allrice_d_entry_task_queue
+    where person_id=${root.person_id} and organization_id=${root.organization_id}
+      and id<>${root.id} and (native_message_id=any(${ids}::text[])
+        or (source='schedule' and request_id=any(${ids}::text[])))
+    limit 1 for share`;
+  if (claimedElsewhere) return deny();
+  const [recordedElsewhere] = await tx`select e.id
+    from allrice_run_events e join allrice_runs r on r.id=e.run_id
+    cross join lateral jsonb_array_elements(e.payload->'accountScheduleContributors') recorded(receipt)
+    join jsonb_array_elements(${tx.json(schedule.messages)}) wanted(receipt)
+      on wanted.receipt->>'messageId'=recorded.receipt->>'messageId'
+    where e.organization_id=${root.organization_id} and r.owner_id=${root.person_id}
+      and e.event_type='step.started' and e.payload->'scheduledMessageIds' ?| ${ids}::text[]
+      and (e.run_id<>${root.id} or e.payload->>'accountScheduleTurn' is distinct from ${String(schedule.turn)}
+        or recorded.receipt<>wanted.receipt)
+    limit 1`;
+  if (recordedElsewhere) return deny();
+}
