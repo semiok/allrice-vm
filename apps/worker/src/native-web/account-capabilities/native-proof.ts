@@ -4,7 +4,7 @@ import type {
   ToolSchema,
   UserMessage,
 } from '@deepseek-ai/dsh-llm';
-import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
 import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
 import { readAccountRecoveryCut } from '../account-pending-recovery.js';
 
@@ -203,8 +203,12 @@ export function nativeInboxFacts(
   };
 }
 
+type NativeJournalContext = Pick<Context, 'sessionPersistence'> & {
+  sessions: Pick<SessionStore, 'get' | 'flush'>;
+};
+
 export async function readNativeDelegationJournal(
-  ctx: Pick<Context, 'sessions' | 'sessionPersistence'>,
+  ctx: NativeJournalContext,
   id: SessionId,
   signal: AbortSignal,
 ) {
@@ -224,7 +228,7 @@ export async function readNativeDelegationJournal(
 }
 
 export async function readAccountNativeInbox(
-  ctx: Pick<Context, 'sessions' | 'sessionPersistence' | 'sessionController'>,
+  ctx: NativeJournalContext & Pick<Context, 'sessionController'>,
   args: NativeInboxLookup & { id: string },
   signal: AbortSignal,
 ) {
