@@ -16,6 +16,7 @@ import {
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import { createBrowserArtifacts } from './browser-artifacts';
+import { observeBrandInventory } from './fixtures/account-fixture-wait';
 import { startInstalledProfile } from './installed-profile';
 import { buildF0BrowserFixture } from './fixtures/account-selection-directory-browser';
 import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-fixture';
@@ -667,8 +668,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const focus = Promise.withResolvers<void>();
         const beforeReconnect = Promise.withResolvers<void>();
         const denyFocus = Promise.withResolvers<void>();
-        const inventory = Promise.withResolvers<void>();
-        const inventoryHeld = Promise.withResolvers<void>();
+        let disposeInventory: (() => Promise<void>) | undefined;
         const brandEvents = Promise.withResolvers<URL>();
         let checks = 0;
         const nextEmployee = next.root.employeeInstanceId;
@@ -731,17 +731,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             exact: true,
           });
           await brand.waitFor();
-          const inventoryUrl =
-            '**/employee-instances/' + nextEmployee + '/modules?*';
-          await page.route(
-            inventoryUrl,
-            async (route) => {
-              inventory.resolve();
-              await inventoryHeld.promise;
-              await route.fallback().catch(() => {});
-            },
-            { times: 1 },
+          const inventory = await observeBrandInventory(
+            brand,
+            '/api/v1/employee-instances/' + nextEmployee + '/modules',
           );
+          disposeInventory = () => inventory.close();
+          const held = await inventory.hold('opening');
+          disposeInventory = async () => {
+            await held.release();
+            await inventory.close();
+          };
           await page.route(
             '**/panels/' + nextEmployee + '/brand-media/workspace/events?*',
             async (route) => {
@@ -750,7 +749,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
           );
           await brand.click();
-          await inventory.promise;
+          await held.requested;
           denyFocus.resolve();
           await page.getByText('当前会话不可用。', { exact: true }).waitFor();
           expect(
@@ -760,23 +759,23 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await page.evaluate(() => window.__f0Document.hasAuthority()),
           ).toBe(true);
           if (intent === 'close') {
-            const aborted = page.waitForEvent('requestfailed', (request) =>
-              new URL(request.url()).pathname.endsWith(
-                '/' + nextEmployee + '/modules',
-              ),
+            const aborted = page.waitForEvent(
+              'requestfailed',
+              (request) =>
+                request.headers()['x-allrice-fixture-inventory-source'] ===
+                'opening',
             );
             await details
               .getByRole('button', { name: '关闭', exact: true })
               .click();
             await aborted;
-            inventoryHeld.resolve();
             await details.waitFor({ state: 'hidden' });
             expect(
               calls.filter((call) => call.employeeInstanceId === nextEmployee),
             ).toEqual([]);
             return;
           }
-          inventoryHeld.resolve();
+          await held.release();
           const observation = await brandEvents.promise;
           expect(observation.searchParams.get('threadId')).toBe(
             next.root.threadId,
@@ -784,75 +783,104 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           expect(
             calls.filter((call) => call.employeeInstanceId === nextEmployee),
           ).toEqual([next.selection]);
+          await details
+            .getByText('暂时无法打开品牌自媒体，请重试。', {
+              exact: true,
+            })
+            .waitFor();
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === next.root.threadId,
+          );
+          expect(await page.evaluate(() => window.__f0.selection())).toEqual({
+            native: next.root.nativeSessionId,
+            thread: next.root.threadId,
+          });
         } finally {
           beforeReconnect.resolve();
           denyFocus.resolve();
-          inventoryHeld.resolve();
-          await page.close();
+          try {
+            await disposeInventory?.();
+          } finally {
+            await page.close();
+          }
         }
       },
     );
 
-    it('retires protected reads when native account settings receives the logout receipt', async () => {
-      const { page, loginSessionId } = await open();
-      const requested = Promise.withResolvers<void>();
-      const receipt = Promise.withResolvers<void>();
-      let sessionChecks = 0;
-      try {
-        await page.route('**/api/v1/auth/session', (route) => {
-          sessionChecks++;
-          return route.fulfill({ status: 401 });
-        });
-        await page.route('**/api/v1/auth/logout', async (route) => {
-          expect(route.request().method()).toBe('POST');
+    it.each(['open', 'closed'] as const)(
+      'retires protected reads on the logout receipt with settings %s',
+      { timeout: 30_000 },
+      async (settings) => {
+        const { page, loginSessionId } = await open();
+        const requested = Promise.withResolvers<void>();
+        const receipt = Promise.withResolvers<void>();
+        let sessionChecks = 0;
+        try {
+          await page.route('**/api/v1/auth/session', (route) => {
+            sessionChecks++;
+            return route.fulfill({ status: 401 });
+          });
+          await page.route('**/api/v1/auth/logout', async (route) => {
+            expect(route.request().method()).toBe('POST');
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(loginSessionId);
+            requested.resolve();
+            await receipt.promise;
+            await route.fulfill({ status: 204 });
+          });
+          await page.evaluate(() => window.__f0.openReadScope());
+          const content = page.locator('[data-f0-query-content]');
+          await content.filter({ hasText: '当前受权业务资料' }).waitFor();
+          await page.waitForFunction(
+            () => window.__f0.queryStatus().pending === 1,
+          );
+          await page
+            .locator('#chat-sidebar')
+            .getByRole('button', { name: '设置', exact: true })
+            .click();
+          const dialog = page.getByRole('dialog', {
+            name: '设置',
+            exact: true,
+          });
+          await dialog
+            .getByRole('button', { name: '账号管理', exact: true })
+            .click();
+          await dialog
+            .getByRole('button', { name: '退出登录', exact: true })
+            .click();
+          await requested.promise;
+          if (settings === 'closed') {
+            await page.keyboard.press('Escape');
+            await dialog.waitFor({ state: 'hidden' });
+          }
           expect(
-            route.request().headers()['x-allrice-expected-session-id'],
-          ).toBe(loginSessionId);
-          requested.resolve();
-          await receipt.promise;
-          await route.fulfill({ status: 204 });
-        });
-        await page.evaluate(() => window.__f0.openReadScope());
-        const content = page.locator('[data-f0-query-content]');
-        await content.filter({ hasText: '当前受权业务资料' }).waitFor();
-        await page.waitForFunction(
-          () => window.__f0.queryStatus().pending === 1,
-        );
-        await page
-          .locator('#chat-sidebar')
-          .getByRole('button', { name: '设置', exact: true })
-          .click();
-        const dialog = page.getByRole('dialog', { name: '设置', exact: true });
-        await dialog
-          .getByRole('button', { name: '账号管理', exact: true })
-          .click();
-        await dialog
-          .getByRole('button', { name: '退出登录', exact: true })
-          .click();
-        await requested.promise;
-        expect(
-          await page.evaluate(() => window.__f0Document.hasAuthority()),
-        ).toBe(true);
-        const retired = page.waitForFunction(
-          () => !window.__f0Document.hasAuthority(),
-        );
-        receipt.resolve();
-        await retired;
-        const { aborted } = await page.evaluate(() => {
-          window.__f0.releaseLate();
-          return window.__f0.queryStatus();
-        });
-        expect(aborted).toBe(1);
-        expect(sessionChecks).toBe(0);
-        await content.waitFor({ state: 'detached' });
-        expect(
-          await page.getByText('迟到业务资料', { exact: true }).count(),
-        ).toBe(0);
-      } finally {
-        receipt.resolve();
-        await page.close();
-      }
-    }, 30_000);
+            await page.evaluate(() => window.__f0Document.hasAuthority()),
+          ).toBe(true);
+          const retired = page.waitForFunction(
+            () => !window.__f0Document.hasAuthority(),
+          );
+          receipt.resolve();
+          await retired;
+          const { aborted } = await page.evaluate(() => {
+            window.__f0.releaseLate();
+            return window.__f0.queryStatus();
+          });
+          expect(aborted).toBe(1);
+          expect(sessionChecks).toBe(0);
+          await content.waitFor({ state: 'detached' });
+          await expect
+            .poll(() => page.evaluate(() => window.__f0.queryStatus().settled))
+            .toEqual(['aborted']);
+          expect(
+            await page.getByText('迟到业务资料', { exact: true }).count(),
+          ).toBe(0);
+        } finally {
+          receipt.resolve();
+          await page.close();
+        }
+      },
+    );
 
     it.each(['revoked', 'sign-in', 'retired', 'module'] as const)(
       'hides admitted query data and retires a late read on %s',

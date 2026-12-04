@@ -891,17 +891,29 @@ export function bindEmployeeAccountWorkbench(
         const next = getSelected();
         if (!next || !matches(next) || request?.controller !== choosing)
           return null;
+        const isCurrent = () =>
+          !active.aborted &&
+          request?.controller === choosing &&
+          getSelected() === next;
+        const rememberSelection = (replace: boolean) => {
+          if (isCurrent())
+            observeFocus(
+              next.root,
+              port.onSelectionCommitted?.(next.root.target, replace),
+            );
+        };
         const restore = () => {
           if (
-            !focused ||
             focused === next ||
-            focused.root.signal.aborted ||
-            active.aborted ||
-            request?.controller !== choosing ||
-            getSelected() !== next ||
+            !isCurrent() ||
             native.layout.panelInfo.getSnapshot().activePanelId !== null
           )
             return;
+          // The acknowledged target stays open if the earlier root is gone.
+          if (!focused || focused.root.signal.aborted) {
+            rememberSelection(true);
+            return;
+          }
           const { workspaceId, employeeInstanceId, threadId } =
             focused.root.target;
           void select(
@@ -918,21 +930,7 @@ export function bindEmployeeAccountWorkbench(
             restore,
             confirm: admission
               ? () => {
-                  if (
-                    signal.aborted ||
-                    request?.controller !== choosing ||
-                    getSelected() !== next
-                  )
-                    return;
-                  const { workspaceId, employeeInstanceId, threadId } =
-                    next.root.target;
-                  observeFocus(
-                    next.root,
-                    port.onSelectionCommitted?.(
-                      { workspaceId, employeeInstanceId, threadId },
-                      false,
-                    ),
-                  );
+                  if (!signal.aborted) rememberSelection(false);
                 }
               : undefined,
           };
