@@ -4529,7 +4529,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             await page.route(teamRpcUrl, hold);
             return {
-              entered: whileFixtureOpen(entered.promise),
+              get entered() {
+                return waitForAccountFixture(
+                  'the intercepted Team RPC',
+                  whileFixtureOpen(entered.promise),
+                  7000,
+                );
+              },
               release: release.resolve,
               async dispose() {
                 release.resolve();
@@ -5280,9 +5286,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             await composerTeam.waitFor();
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+            const isTeamRead = (request: PlaywrightRequest) =>
+              request.url() === teamRpcUrl &&
+              request.method() === 'POST' &&
+              request.postDataJSON()?.endpoint === 'allrice-ant-collab/read';
+            const pendingTeamReads = new Set<PlaywrightRequest>();
+            const settleTeamRead = (request: PlaywrightRequest) => {
+              pendingTeamReads.delete(request);
+            };
             const requestedWrites: { enabled: boolean; revision: number }[] =
               [];
-            const recordWrite = (request: PlaywrightRequest) => {
+            const recordTeamRequest = (request: PlaywrightRequest) => {
+              if (isTeamRead(request)) pendingTeamReads.add(request);
               if (isTeamSave(request)) {
                 const { enabled, revision } = JSON.parse(
                   request.postDataJSON().envelope,
@@ -5290,7 +5305,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 requestedWrites.push({ enabled, revision });
               }
             };
-            page.on('request', recordWrite);
+            page.on('request', recordTeamRequest);
+            page.on('requestfinished', settleTeamRead);
+            page.on('requestfailed', settleTeamRead);
             try {
               phase = 'team-composer-write-failed';
               failTeamWrite = true;
@@ -5347,14 +5364,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const alternating = await holdTeamRpc(isTeamSave, 'lose-reply');
               let recovery: Awaited<ReturnType<typeof holdTeamRpc>> | undefined;
               try {
-                const closed = page.waitForResponse((response) => {
-                  const request = response.request();
-                  return (
-                    isTeamSave(request) &&
-                    JSON.parse(request.postDataJSON().envelope).payload.args
-                      .state.enabled === false
-                  );
-                });
                 await clickComposerFirstFrame(true);
                 await alternating.entered;
                 await clickComposerFirstFrame(false);
@@ -5365,25 +5374,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   enabled: true,
                   revision: 3,
                 });
-                const isTeamRead = (request: PlaywrightRequest) =>
-                  request.url() === teamRpcUrl &&
-                  request.method() === 'POST' &&
-                  request.postDataJSON()?.endpoint ===
-                    'allrice-ant-collab/read';
-                // The held write prevents new renewals. Join any read already
-                // on the wire before delivering the lost write reply.
-                await Promise.all(
-                  (await page.requests())
-                    .filter(isTeamRead)
-                    .map(async (request) => {
-                      await (await request.response())?.finished();
-                    }),
-                );
+                // The held write prevents new renewals. Join the reads
+                // still in flight before delivering the lost write reply.
+                await vi.waitFor(() => expect(pendingTeamReads.size).toBe(0));
                 recovery = await holdTeamRpc(isTeamRead, 'unavailable');
                 alternating.release();
                 const recoveryRequest = await recovery.entered;
                 await clickComposerFirstFrame(true);
                 await clickComposerFirstFrame(false);
+                const closed = page.waitForResponse((response) => {
+                  const request = response.request();
+                  return (
+                    isTeamSave(request) &&
+                    JSON.parse(request.postDataJSON().envelope).payload.args
+                      .state.enabled === false
+                  );
+                });
                 const rejectedRead = page.waitForResponse(
                   (response) => response.request() === recoveryRequest,
                 );
@@ -5401,7 +5407,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await recovery?.dispose();
               }
             } finally {
-              page.off('request', recordWrite);
+              page.off('request', recordTeamRequest);
+              page.off('requestfinished', settleTeamRead);
+              page.off('requestfailed', settleTeamRead);
             }
             await captureTeamComposer(false);
             if (pluginEvidence)
