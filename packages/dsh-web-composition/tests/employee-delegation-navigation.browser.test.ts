@@ -746,12 +746,6 @@ async function assertTeamRestored(
   const away = async () => {
     await row(unrelated.threadId).click();
     await composer(page, unrelated.nativeSessionId).waitFor();
-    // rc.2 can mount the composer before the native history baseline arrives.
-    // Wait for the unrelated conversation to open before switching back.
-    await page.waitForFunction(
-      (id) => window.__delegationNavigation.isSessionOpen(id),
-      unrelated.nativeSessionId,
-    );
     expect(new URL(page.url()).searchParams.get('threadId')).toBe(
       unrelated.threadId,
     );
@@ -764,6 +758,12 @@ async function assertTeamRestored(
         .count(),
     ).toBe(0);
     await expect.poll(retainCount).toBe(0);
+    // rc.2 can mount the composer before the native history baseline arrives.
+    // Wait for the unrelated conversation to open before switching back.
+    await page.waitForFunction(
+      (id) => window.__delegationNavigation.isSessionOpen(id),
+      unrelated.nativeSessionId,
+    );
   };
   const back = async () => {
     await row(first.threadId).click();
