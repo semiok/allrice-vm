@@ -111,11 +111,15 @@ export function useBrandMediaAiRuns(
   }, [enabled, refresh]);
 
   const pending = runs.some(brandMediaAiActive);
+  const uncertain = runs.some(({ state }) => state === 'uncertain');
   useEffect(() => {
-    if (!enabled || !pending) return;
-    const timer = window.setInterval(() => void refresh(), 1500);
+    if (!enabled || (!pending && !uncertain)) return;
+    const timer = window.setInterval(
+      () => void refresh(),
+      pending ? 1500 : 5000,
+    );
     return () => window.clearInterval(timer);
-  }, [enabled, pending, refresh]);
+  }, [enabled, pending, uncertain, refresh]);
 
   async function change(action: () => Promise<BrandMediaAiRun>) {
     if (!enabled || request.current) return false;

@@ -250,7 +250,7 @@ async function resolveWritingSources(
   sources: NonNullable<BrandMediaAiTicket['sources']>,
 ) {
   const readFile = async (
-    file: NonNullable<NonNullable<BrandMediaAiTicket['sources']>['body']>,
+    file: Parameters<typeof assertBrandContentFile>[3],
   ) => {
     await holdFileAuthority(tx, context, scope, file, true);
     return assertBrandContentFile(tx, context, scope, file);
@@ -452,7 +452,8 @@ function project(row: TaskRow, includeDraft = false): BrandMediaAiRun {
   ].includes(row.state);
   const imagePending =
     row.image_status === 'running' || row.image_status === 'unknown';
-  const cancelling = response?.state === 'cancelled' && active;
+  const cancelling =
+    response?.state === 'cancelled' && (active || row.state === 'uncertain');
   return BrandMediaAiRunSchema.parse({
     id: row.id,
     input,
@@ -467,7 +468,11 @@ function project(row: TaskRow, includeDraft = false): BrandMediaAiRun {
               ? 'failed'
               : row.state,
     ...(response && {
-      state: cancelling ? 'cancelling' : response.state,
+      state: cancelling
+        ? row.state === 'uncertain'
+          ? 'uncertain'
+          : 'cancelling'
+        : response.state,
       ...(response.articleId && { articleId: response.articleId }),
       ...(includeDraft && response.draft && { draft: response.draft }),
     }),
