@@ -376,6 +376,7 @@ export function createProductionAccountIdle(input: {
               )
                 return operation(null);
               const active = AbortSignal.any([signal, lease.signal]);
+              if (await lease.hasUnjoinedIdleStop?.(host)) throw unavailable();
               const sampleStillCurrent = () =>
                 input.enabled(host) &&
                 native.idleSampleCurrent?.(host, window.revision) &&

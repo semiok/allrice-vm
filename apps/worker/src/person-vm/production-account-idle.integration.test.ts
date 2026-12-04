@@ -1327,7 +1327,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     await expect(f.drain()).resolves.toBeUndefined();
   });
 
-  it('bounds a VM row lock after claim and reclaims only the joined local owner', async () => {
+  it('joins the blocked SQL backend before reclaiming the settled local owner', async () => {
     const f = await setup();
     const locked = deferred();
     const release = deferred();
@@ -1351,6 +1351,10 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       expect(lock).toBeDefined();
       expect(f.h.log).not.toContain('native:stop');
       expect((await f.store.read(f.host.personId))?.leaseOwner).toBeTruthy();
+      const [proof] = await f.db`select pg_try_advisory_xact_lock(
+        hashtextextended(${'person-vm:' + f.host.personId},0)
+      ) as joined`;
+      expect(proof?.joined).toBe(true);
     } finally {
       release.resolve();
       await lock;
@@ -1520,7 +1524,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     expect(await f.account.readPhysicalStop(f.host)).toBeNull();
   });
 
-  it('refuses a second stop when native join is unknown and failed state did not commit', async () => {
+  it('refuses another maintenance or idle stop when native join is unknown and failed state did not commit', async () => {
     const f = await setup();
     f.loseJoin();
     await f.db`alter table person_virtual_machines add constraint v1_decline_failed_save
@@ -1539,6 +1543,38 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     await expect(f.drain()).rejects.toMatchObject({
       code: 'CLEANUP_INCOMPLETE',
     });
+    let clock = 0;
+    const automatic = createProductionAccountIdle({
+      store: f.store,
+      account: f.account,
+      native: {
+        async readIdleSample() {
+          return { quiet: true, revision: 0 };
+        },
+        idleSampleCurrent: () => true,
+      },
+      service: () => f.vm,
+      enabled: () => true,
+      idleMs: 1000,
+      sampleIntervalMs: 1000,
+      leaseTtlMs: 30_000,
+      monotonic: () => clock,
+    });
+    const withLease = vi.spyOn(f.store, 'withLease');
+    try {
+      async function sample() {
+        return automatic.withIdleFence(f.host, vmSignal(), async (fence) => {
+          if (!fence) return 'declined';
+          return fence.stop(randomUUID(), vmSignal());
+        });
+      }
+      await expect(sample()).resolves.toBe('declined');
+      clock += 1000;
+      await expect(sample()).resolves.toBe('declined');
+      expect(withLease).toHaveBeenCalledTimes(1);
+    } finally {
+      withLease.mockRestore();
+    }
     expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
     expect(f.h.log).not.toContain('disk:detach');
     expect(f.h.mounts.has(f.host.vmId)).toBe(true);

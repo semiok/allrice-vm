@@ -27,7 +27,7 @@ export async function sampleAccountUpgrade<T>(
 }
 
 export async function withAccountUpgradeDatabase<T>(
-  database: Sql,
+  database: Pick<Sql, 'options'>,
   signal: AbortSignal,
   read: (sql: Sql) => Promise<T>,
   max = 1,
