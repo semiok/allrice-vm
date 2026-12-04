@@ -1331,7 +1331,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             firstError.promise,
           ]),
         ).resolves.toBe('ended');
-        if (delayedGrant) {
+        const expectedFrames = turn.expected ? 2 : turn.nativeCalls.length + 1;
+        if (delayedGrant || turn.frames !== expectedFrames) {
           const facts = await fixtureControl(
             'fixture-turn-facts',
             { id: root.nativeSessionId },
@@ -1353,9 +1354,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
           );
         }
-        expect(turn.frames).toBe(
-          turn.expected ? 2 : turn.nativeCalls.length + 1,
-        );
+        expect(turn.frames).toBe(expectedFrames);
 
         const journalOwner = {
           ...binding,
