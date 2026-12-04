@@ -68,9 +68,9 @@ it('joins a completed model operation without returning success after external p
 });
 
 it.each([
-  ['deepseek', DEEPSEEK_CHAT_URL, 'openai-chat-completions'],
-  ['deepseek', DEEPSEEK_RESPONSES_URL, 'openai-responses'],
-  ['openai', OPENAI_RESPONSES_URL, 'openai-responses'],
+  ['deepseek', DEEPSEEK_CHAT_URL, 'openai-chat-completions', 'base'],
+  ['deepseek', DEEPSEEK_RESPONSES_URL, 'openai-responses', 'base'],
+  ['openai', OPENAI_RESPONSES_URL, 'openai-responses', 'base'],
   ['openai', OPENAI_RESPONSES_URL, 'openai-responses', 'hosted-search'],
   ['openai', OPENAI_RESPONSES_URL, 'openai-responses', 'brand-media'],
   ['deepseek', DEEPSEEK_RESPONSES_URL, 'openai-responses', 'brand-media'],
@@ -78,6 +78,7 @@ it.each([
     'openai-codex',
     'https://chatgpt.com/backend-api/codex/responses',
     'openai-responses',
+    'base',
   ],
 ] as const)(
   'forwards only approved API fields for %s %s %s %s',
@@ -119,7 +120,7 @@ it.each([
       },
       provider: {
         classify: () => ({ kind: 'model', protocol }),
-        ...(mode && { hostedWebSearch: { provider, model } }),
+        ...(mode !== 'base' && { hostedWebSearch: { provider, model } }),
         async *stream(_binding, _input, signal) {
           const payload = JSON.stringify({
             ...wire,
