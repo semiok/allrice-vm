@@ -18,7 +18,6 @@ import {
   type RequestContext,
   type StorageObject,
   type StoragePort,
-  withPlatformImageTools,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
@@ -51,7 +50,10 @@ import {
 import { BrandMediaError } from './errors.ts';
 import { accountBrandMediaRoot } from './account-root.ts';
 import { readPlatformModelSettings } from '../providers/platform-model-settings.ts';
-import { readDEntryAccountModelSelection } from '../d-entry-account-model-selection.ts';
+import {
+  readDEntryAccountModelPool,
+  readDEntryAccountModelSelection,
+} from '../d-entry-account-model-selection.ts';
 
 const deny = () => new DataAccessError('authorization_denied');
 export const brandMediaReceipt = BrandMediaAiRunSchema.pick({
@@ -133,27 +135,27 @@ async function requireCapabilities(
     )
   )
     throw deny();
-  if (ticket.input.operation === 'image') {
-    const platformSettings = await readPlatformModelSettings(tx);
-    const selected = await readDEntryAccountModelSelection(ticket.identity, tx);
-    if (
-      manifest.schemaVersion !== 2 ||
-      (selected &&
-        selected.connectionId !==
-          platformSettings.configuration.connectionId) ||
-      !withPlatformImageTools(
-        manifest.capabilityBindings.toolNames,
-        manifest.capabilities,
-        {
-          harness: 'dsh',
-          provider: 'openai-codex',
-          authMode: 'chatgpt_subscription',
-          platformSettings,
-        },
-      ).includes('image.generate')
+  if (ticket.input.operation !== 'image') return;
+  // The installed plugin owns this write to its article. Only general
+  // assistant image tools need the manifest's generic workspace export tool.
+  const { configuration } = await readPlatformModelSettings(tx);
+  if (!configuration.imagesEnabled)
+    throw new BrandMediaError('image_channel_unavailable');
+  const selected = await readDEntryAccountModelSelection(ticket.identity, tx);
+  const pool = await readDEntryAccountModelPool(ticket.identity, tx);
+  if (
+    !pool.some(
+      ({ connectionId, provider, model, efforts }) =>
+        connectionId === configuration.connectionId &&
+        provider === 'openai-codex' &&
+        (selected
+          ? selected.connectionId === connectionId &&
+            selected.selected.model === model &&
+            efforts.includes(selected.selected.reasoningEffort)
+          : efforts.length > 0),
     )
-      throw deny();
-  }
+  )
+    throw new BrandMediaError('image_channel_unavailable');
 }
 
 export async function assertBrandMediaAiTicket(

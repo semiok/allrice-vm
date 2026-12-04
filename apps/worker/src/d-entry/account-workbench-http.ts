@@ -684,6 +684,8 @@ export function createDEntryAccountWorkbenchHandlers(
             cause.code === 'module_unavailable';
           const messages: Record<string, string> = {
             generation_busy: '该选题或稿件还有一项生成未结清。',
+            image_channel_unavailable:
+              '当前员工没有可用的受管配图渠道。请确认平台已启用配图，并使用已授权的 Codex 渠道。',
             source_too_long:
               '稿件正文超出单次 AI 改稿上限。请拆分原稿后再生成。',
             source_unavailable: '原稿或参考资料已不可用，请重新选择。',

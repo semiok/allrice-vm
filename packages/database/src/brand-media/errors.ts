@@ -5,6 +5,7 @@ export class BrandMediaError extends Error {
       | 'version_conflict'
       | 'request_conflict'
       | 'generation_busy'
+      | 'image_channel_unavailable'
       | 'source_too_long'
       | 'invalid_state'
       | 'source_unavailable'

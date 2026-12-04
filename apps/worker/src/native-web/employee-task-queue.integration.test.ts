@@ -5894,17 +5894,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         revision: original.revision + 1,
         body: original.body,
       });
+      const imageInput = {
+        operation: 'image',
+        articleId,
+        expectedRevision: original.revision + 1,
+        description: '冬季门店画面',
+        requestId: randomUUID(),
+      } satisfies BrandMediaAiInput;
+      await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','false') where singleton`;
+      await expect(enqueue(imageInput)).rejects.toMatchObject({
+        code: 'image_channel_unavailable',
+      });
+      expect(model).not.toHaveBeenCalled();
       await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
-      const image = await submit(
-        {
-          operation: 'image',
-          articleId,
-          expectedRevision: original.revision + 1,
-          description: '冬季门店画面',
-          requestId: randomUUID(),
-        },
-        { image: true },
-      );
+      const image = await submit(imageInput, { image: true });
       expect(image.receipt.state).toBe('succeeded');
       expect((await article()).images).toHaveLength(1);
       expect(
