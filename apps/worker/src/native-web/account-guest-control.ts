@@ -1305,6 +1305,23 @@ export async function readAccountAntCollabStatus(
   return ant.read(args.id, epoch, true);
 }
 
+export async function setAccountAntCollabStatus(
+  args: { id: string; state: AntCollabPreference; grantEpoch: string },
+  signal: AbortSignal,
+  ant: Pick<ReturnType<typeof createAccountAntCollab>, 'set'>,
+  z: typeof Zod,
+) {
+  if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+  const state = z
+    .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+    .parse(args.state);
+  signal.throwIfAborted();
+  // set rechecks this exact root's live grant before touching the preference.
+  // Its authenticated Worker reverse command rejects child sessions and
+  // checks writability, so a separate full session projection is redundant.
+  return ant.set(args.id, state, z.uuid().parse(args.grantEpoch), signal);
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
@@ -1744,20 +1761,10 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!preferences.available()) throw Error('ANT_COLLAB_UNAVAILABLE');
       return ant.read(id, grantEpoch);
     },
-    'set-ant-collab': async (
+    'set-ant-collab': (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },
       signal: AbortSignal,
-    ) => {
-      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
-      const target = await readSession(args.id, signal);
-      if (!target || target.binding.parentNativeSessionId !== null)
-        throw Error('ANT_COLLAB_UNAVAILABLE');
-      const state = z
-        .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
-        .parse(args.state);
-      signal.throwIfAborted();
-      return ant.set(args.id, state, z.uuid().parse(args.grantEpoch), signal);
-    },
+    ) => setAccountAntCollabStatus(args, signal, ant, z),
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>

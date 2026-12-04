@@ -4494,8 +4494,201 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             composerTeam.and(
               page.locator(`[aria-checked="${enabled}"]:enabled`),
             );
-          async function captureTeamComposer(enabled: boolean) {
+          const teamRpcUrl = origin + '/api/v1/d-entry/account/rpc';
+          const isTeamSave = (request: PlaywrightRequest) =>
+            request.url() === teamRpcUrl &&
+            request.method() === 'POST' &&
+            request.postDataJSON()?.endpoint === 'allrice-ant-collab/set';
+
+          const inFirstRoot = (request: PlaywrightRequest) =>
+            JSON.parse(request.postDataJSON().envelope).payload.args
+              .sessionId === roots[0]!.nativeSessionId;
+          const isTeamRead = (request: PlaywrightRequest) =>
+            request.url() === teamRpcUrl &&
+            request.method() === 'POST' &&
+            request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
+            inFirstRoot(request);
+          const pendingTeamReads = new Set<PlaywrightRequest>();
+          const trackTeamRead = (request: PlaywrightRequest) => {
+            if (isTeamRead(request)) pendingTeamReads.add(request);
+          };
+          const settleTeamRead = (request: PlaywrightRequest) => {
+            pendingTeamReads.delete(request);
+          };
+          page.on('request', trackTeamRead);
+          page.on('requestfinished', settleTeamRead);
+          page.on('requestfailed', settleTeamRead);
+
+          async function holdTeamRpc(
+            matches: (request: PlaywrightRequest) => boolean,
+            mode: 'before' | 'after' | 'lose-reply' | 'unavailable' = 'before',
+          ) {
+            const entered = Promise.withResolvers<PlaywrightRequest>();
+            void entered.promise.catch(() => {});
+            const release = Promise.withResolvers<void>();
+            let held = false;
+            const hold = async (route: Route) => {
+              if (held || !matches(route.request())) return route.fallback();
+              held = true;
+              try {
+                const reply =
+                  mode === 'before' || mode === 'unavailable'
+                    ? undefined
+                    : await route.fetch();
+                entered.resolve(route.request());
+                await release.promise;
+                if (mode === 'lose-reply') await route.abort();
+                else if (mode === 'unavailable')
+                  await route.fulfill({ status: 503, json: {} });
+                else if (reply) await route.fulfill({ response: reply });
+                else await route.fallback();
+              } catch (error) {
+                entered.reject(error);
+                await route.abort().catch(() => {});
+              }
+            };
+            await page.route(teamRpcUrl, hold);
+            return {
+              get entered() {
+                return waitForAccountFixture(
+                  'the intercepted Team RPC',
+                  whileFixtureOpen(entered.promise),
+                  7000,
+                );
+              },
+              release: release.resolve,
+              async dispose() {
+                release.resolve();
+                await page.unroute(teamRpcUrl, hold);
+              },
+            };
+          }
+
+          async function clickComposerAndWaitForSave(enabled: boolean) {
+            const response = page.waitForResponse((reply) =>
+              isTeamSave(reply.request()),
+            );
+            await composerTeam.click();
+            expect(await (await response).json()).toMatchObject({
+              result: { ok: true, value: { enabled } },
+            });
             await composerTeamState(enabled).waitFor();
+          }
+
+          async function clickComposerFirstFrame(enabled: boolean) {
+            const frame = await composerTeam.evaluate((element) => {
+              const button = element as HTMLButtonElement;
+              const label = button.parentElement!;
+              const color = getComputedStyle(label).color;
+              const before = performance.now();
+              button.click();
+              return new Promise<{
+                checked: string | null;
+                disabled: boolean;
+                dimmed: boolean;
+                ms: number;
+              }>((resolve) =>
+                requestAnimationFrame(() =>
+                  resolve({
+                    checked: button.getAttribute('aria-checked'),
+                    disabled: button.disabled,
+                    dimmed:
+                      getComputedStyle(label).color !== color ||
+                      getComputedStyle(button).opacity !== '1',
+                    ms: performance.now() - before,
+                  }),
+                ),
+              );
+            });
+            expect(frame).toMatchObject({
+              checked: String(enabled),
+              disabled: false,
+              dimmed: false,
+            });
+            return frame.ms;
+          }
+
+          async function verifyTeamComposerPalette() {
+            const colors = await composerTeam.evaluate((button) => {
+              const card = button.closest('[data-composer-card]')!;
+              const send = card.querySelector<HTMLButtonElement>(
+                'button[aria-label="发送消息"]',
+              )!;
+              const thumb = button.firstElementChild!;
+              const dark = document.body.hasAttribute('data-ds-dark-theme');
+              const canvas = new OffscreenCanvas(1, 1).getContext('2d')!;
+              const paint = (color: string, under = 'transparent') => {
+                canvas.clearRect(0, 0, 1, 1);
+                canvas.fillStyle = under;
+                canvas.fillRect(0, 0, 1, 1);
+                canvas.fillStyle = color;
+                canvas.fillRect(0, 0, 1, 1);
+                return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
+              };
+              const sendStyle = getComputedStyle(send);
+              const opacity = Number(sendStyle.opacity);
+              const surfaceColor = getComputedStyle(card).backgroundColor;
+              const surface = paint(surfaceColor);
+              const mix = (color: string) =>
+                paint(color).map((channel, i) =>
+                  Math.round(channel * opacity + surface[i]! * (1 - opacity)),
+                );
+              const track = paint(
+                getComputedStyle(button).backgroundColor,
+                surfaceColor,
+              );
+              const checked = button.getAttribute('aria-checked') === 'true';
+              const thumbStyle = getComputedStyle(thumb);
+              const expectedThumb = dark
+                ? mix(sendStyle.color)
+                : paint(sendStyle.color);
+              const outline = paint(
+                thumbStyle.boxShadow.slice(
+                  0,
+                  thumbStyle.boxShadow.indexOf(')') + 1,
+                ),
+              );
+              const luminance = (rgb: number[]) =>
+                rgb.reduce((sum, value, i) => {
+                  const channel = value / 255;
+                  const linear =
+                    channel <= 0.04045
+                      ? channel / 12.92
+                      : ((channel + 0.055) / 1.055) ** 2.4;
+                  return sum + linear * [0.2126, 0.7152, 0.0722][i]!;
+                }, 0);
+              const levels = [luminance(track), luminance(outline)].sort(
+                (a, b) => b - a,
+              );
+              return {
+                dark,
+                track,
+                expectedTrack: checked ? mix(sendStyle.backgroundColor) : track,
+                thumb: paint(thumbStyle.backgroundColor),
+                expectedThumb,
+                outlineContrast: (levels[0]! + 0.05) / (levels[1]! + 0.05),
+                sendDisabled: send.disabled,
+              };
+            });
+            expect(colors.sendDisabled).toBe(true);
+            for (const [actual, wanted] of [
+              [colors.track, colors.expectedTrack],
+              [colors.thumb, colors.expectedThumb],
+            ] as const)
+              actual.forEach((channel, i) =>
+                expect(Math.abs(channel - wanted[i]!)).toBeLessThanOrEqual(1),
+              );
+            expect(colors.outlineContrast).toBeGreaterThanOrEqual(3);
+            if (pluginEvidence)
+              console.info('Team composer palette:', JSON.stringify(colors));
+          }
+
+          async function captureTeamComposer(
+            enabled: boolean,
+            pending = false,
+          ) {
+            await composerTeamState(enabled).waitFor();
+            await verifyTeamComposerPalette();
             if (!pluginEvidence) return;
             const viewport = page.viewportSize()!;
             const dark = await page
@@ -4514,10 +4707,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     theme === 'dark',
                   );
                   await composerTeamState(enabled).waitFor();
+                  await verifyTeamComposerPalette();
                   await page.screenshot({
                     path: join(
                       pluginEvidence,
-                      `team-composer-${state}-${width}-${theme}.png`,
+                      `team-composer-${pending ? 'pending-' : ''}${state}-${width}-${theme}.png`,
                     ),
                     animations: 'disabled',
                   });
@@ -5112,17 +5306,159 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             await composerTeam.waitFor();
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
-            phase = 'team-composer-write-failed';
-            failTeamWrite = true;
-            await composerTeam.click();
-            await page
-              .getByText('暂时无法确认团队任务已关闭，请重试。')
-              .waitFor();
-            expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(true);
-            failTeamWrite = false;
-            phase = 'first';
-            await composerTeam.click();
-            await composerTeamState(false).waitFor();
+            const requestedWrites: { enabled: boolean; revision: number }[] =
+              [];
+            const recordTeamRequest = (request: PlaywrightRequest) => {
+              if (isTeamSave(request)) {
+                const { enabled, revision } = JSON.parse(
+                  request.postDataJSON().envelope,
+                ).payload.args.state;
+                requestedWrites.push({ enabled, revision });
+              }
+            };
+            page.on('request', recordTeamRequest);
+            try {
+              phase = 'team-composer-write-failed';
+              failTeamWrite = true;
+              const failing = await holdTeamRpc(isTeamSave);
+              try {
+                await clickComposerFirstFrame(false);
+                await failing.entered;
+                expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(
+                  true,
+                );
+                failing.release();
+                await page
+                  .getByText('暂时无法确认团队任务已关闭，请重试。')
+                  .waitFor();
+                await composerTeamState(true).waitFor();
+                expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(
+                  true,
+                );
+              } finally {
+                await failing.dispose();
+                failTeamWrite = false;
+              }
+              phase = 'first';
+              requestedWrites.length = 0;
+              const held = await holdTeamRpc(isTeamSave);
+              try {
+                const firstFrameMs = await clickComposerFirstFrame(false);
+                await held.entered;
+                await clickComposerFirstFrame(true);
+                await captureTeamComposer(true, true);
+                await clickComposerFirstFrame(false);
+                await captureTeamComposer(false, true);
+                expect(requestedWrites).toEqual([
+                  { enabled: false, revision: 1 },
+                ]);
+                expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(
+                  true,
+                );
+                console.info(
+                  'Team toggle optimistic first frame (ms):',
+                  firstFrameMs,
+                );
+                const saved = page.waitForResponse((reply) =>
+                  isTeamSave(reply.request()),
+                );
+                held.release();
+                expect(await (await saved).json()).toMatchObject({
+                  result: { ok: true, value: { enabled: false, revision: 2 } },
+                });
+              } finally {
+                await held.dispose();
+              }
+              requestedWrites.length = 0;
+              const alternating = await holdTeamRpc(
+                (request) => isTeamSave(request) && inFirstRoot(request),
+                'lose-reply',
+              );
+              let recovery: Awaited<ReturnType<typeof holdTeamRpc>> | undefined;
+              try {
+                await clickComposerFirstFrame(true);
+                await alternating.entered;
+                await clickComposerFirstFrame(false);
+                expect(requestedWrites).toEqual([
+                  { enabled: true, revision: 2 },
+                ]);
+                expect(antPreferences.get(employeeInstanceId)).toEqual({
+                  enabled: true,
+                  revision: 3,
+                });
+                // The held write prevents new renewals. Join the reads
+                // still in flight before delivering the lost write reply.
+                await vi.waitFor(() => expect(pendingTeamReads.size).toBe(0), {
+                  timeout: 7000,
+                });
+                recovery = await holdTeamRpc(isTeamRead, 'unavailable');
+                alternating.release();
+                const recoveryRequest = await recovery.entered;
+                await clickComposerFirstFrame(true);
+                await clickComposerFirstFrame(false);
+                const timeline: string[] = [];
+                const onReadback = (
+                  response: Awaited<ReturnType<Page['waitForResponse']>>,
+                ) => {
+                  if (
+                    isTeamRead(response.request()) &&
+                    response.status() === 200
+                  )
+                    timeline.push('readback');
+                };
+                const onFinalWrite = (request: PlaywrightRequest) => {
+                  if (isTeamSave(request) && inFirstRoot(request))
+                    timeline.push('write');
+                };
+                page.on('response', onReadback);
+                page.on('request', onFinalWrite);
+                try {
+                  const receipts = Promise.all([
+                    page.waitForResponse(
+                      (response) => response.request() === recoveryRequest,
+                    ),
+                    page.waitForResponse(
+                      (response) =>
+                        isTeamRead(response.request()) &&
+                        response.status() === 200,
+                    ),
+                    page.waitForResponse((response) => {
+                      const request = response.request();
+                      return isTeamSave(request) && inFirstRoot(request);
+                    }),
+                  ]);
+                  recovery.release();
+                  const [rejectedRead, readback, closed] = await receipts;
+                  expect(rejectedRead.status()).toBe(503);
+                  const restored = recordReply.parse(await readback.json());
+                  expect(restored).toMatchObject({
+                    result: { ok: true, value: { enabled: true, revision: 3 } },
+                  });
+                  expect(timeline.slice(0, 2)).toEqual(['readback', 'write']);
+                  expect(await closed.json()).toMatchObject({
+                    result: {
+                      ok: true,
+                      value: { enabled: false, revision: 4 },
+                    },
+                  });
+                  expect(requestedWrites).toEqual([
+                    { enabled: true, revision: 2 },
+                    { enabled: false, revision: 3 },
+                  ]);
+                } finally {
+                  page.off('response', onReadback);
+                  page.off('request', onFinalWrite);
+                }
+              } finally {
+                await alternating.dispose();
+                await recovery?.dispose();
+              }
+            } finally {
+              page.off('request', recordTeamRequest);
+              page.off('request', trackTeamRead);
+              page.off('requestfinished', settleTeamRead);
+              page.off('requestfailed', settleTeamRead);
+            }
             await captureTeamComposer(false);
             if (pluginEvidence)
               await page.screenshot({
@@ -5134,7 +5470,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await closeTeamGuide();
             expect(antPreferences.get(employeeInstanceId)).toEqual({
               enabled: false,
-              revision: 2,
+              revision: 4,
             });
             for (const action of ['switch', 'example'] as const) {
               await openTeamGuide();
@@ -5168,7 +5504,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'false',
               );
               await composerTeamState(false).waitFor();
-              expect(antPreferences.get(employeeInstanceId)?.revision).toBe(2);
+              expect(antPreferences.get(employeeInstanceId)?.revision).toBe(4);
               await page.keyboard.press('Escape');
               await teamGuide.waitFor({ state: 'hidden' });
               await closeDetails('产品策划');
@@ -7997,8 +8333,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const prompts = () =>
             calls.filter(({ method }) => method === 'session/prompt').length;
           const priorPrompts = prompts();
-          await composerTeam.click();
-          await composerTeamState(false).waitFor();
+          await clickComposerAndWaitForSave(false);
           const rpcUrl = origin + '/api/v1/d-entry/account/rpc';
           for (const invalidate of ['disable-mode', 'revoke-grant'] as const) {
             await composerTeamState(false).waitFor();
@@ -8176,8 +8511,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await clickSidebarSession(/产品策划.*个工作/, threadId);
           await editor(roots[0]!).waitFor();
           await guide.locator('[data-guide-pages="2"]').waitFor();
-          await composerTeamState(false).click();
-          await composerTeamState(true).waitFor();
+          await composerTeamState(false).waitFor();
+          await clickComposerAndWaitForSave(true);
           const oldReadStarted = Promise.withResolvers<void>();
           const releaseOldRead = Promise.withResolvers<void>();
           const accountRpcUrl = origin + '/api/v1/d-entry/account/rpc';
@@ -8425,8 +8760,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify(selectionEvents),
           );
           await closeTeamGuide();
-          await composerTeamState(true).click();
-          await composerTeamState(false).waitFor();
+          await composerTeamState(true).waitFor();
+          await clickComposerAndWaitForSave(false);
           expect(selections).toEqual([
             expect.objectContaining({ operationId: expect.any(String) }),
           ]);
@@ -8671,8 +9006,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await panel.release();
             hostSelection.mockRestore();
           }
-          await navigateTo(createdUrl);
-          await createdEditor.waitFor();
+          const heldPreference = await holdTeamRpc(isTeamSave, 'after');
+          try {
+            await clickComposerFirstFrame(true);
+            await heldPreference.entered;
+            const saved = antPreferences.get(employeeInstanceId)!;
+            expect(saved.enabled).toBe(true);
+            await clickComposerFirstFrame(false);
+            const applied = page.waitForResponse((response) => {
+              const request = response.request();
+              if (!isTeamSave(request)) return false;
+              const { sessionId, state } = JSON.parse(
+                request.postDataJSON().envelope,
+              ).payload.args;
+              return (
+                sessionId === created.nativeSessionId && state.enabled === false
+              );
+            });
+            await navigateTo(createdUrl);
+            await createdEditor.waitFor();
+            await composerTeam
+              .and(page.locator('[aria-checked="false"]:disabled'))
+              .waitFor();
+            heldPreference.release();
+            expect(await (await applied).json()).toMatchObject({
+              result: {
+                ok: true,
+                value: { enabled: false, revision: saved.revision + 1 },
+              },
+            });
+          } finally {
+            await heldPreference.dispose();
+          }
           phase = 'model-refresh';
           expect((await page.reload())?.status()).toBe(200);
           await createdEditor.waitFor();

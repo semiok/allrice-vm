@@ -519,7 +519,7 @@ export async function setupNativeWebFixture(
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
@@ -648,13 +648,14 @@ export async function setupNativeWebFixture(
                  if (request.headers.get('x-allrice-account-control') !== config.secret ||
                      body.generation !== config.host.generation)
                    return new Response(null, {status: 404});
-                 const { id, state, grantEpoch } = body.args;
+                 const { id, grantEpoch } = body.args;
                  const signal = request.signal;
                  if (body.command === 'read-ant-collab')
                    return Response.json({ value: await readAccountAntCollabStatus(
                      body.args, signal, antCollab, preferences.available, z) });
                  if (body.command === 'set-ant-collab')
-                   return Response.json({ value: await antCollab.set(id, state, grantEpoch, signal) });
+                   return Response.json({ value: await setAccountAntCollabStatus(
+                     body.args, signal, antCollab, z) });
                  if (body.command === 'read-ant-collab-preference')
                    return Response.json({ value: body.args.storedOnly === true
                      ? await antCollab.readReturnPreference(id, grantEpoch, signal)
