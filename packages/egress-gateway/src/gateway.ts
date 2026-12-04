@@ -629,14 +629,21 @@ export function createEgressGateway(
                     );
                   else throw new EgressError('POLICY_INVALID');
                 } catch (error) {
+                  let failure = error;
                   if (!dispatching) {
                     try {
-                      resolved?.onAuthorizationFailure?.(error, serviceSignal);
+                      if (
+                        resolved?.onAuthorizationFailure?.(
+                          error,
+                          serviceSignal,
+                        ) === 'DENIED'
+                      )
+                        failure = denied();
                     } catch {
-                      // Diagnostics cannot change the original gateway error.
+                      // A failed diagnostic must not replace the gateway error.
                     }
                   }
-                  throw error;
+                  throw failure;
                 } finally {
                   await resolved?.close?.();
                 }

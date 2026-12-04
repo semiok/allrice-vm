@@ -1199,6 +1199,36 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             }),
             signal: stop.signal,
           });
+        const idleStopId = randomUUID();
+        const restoreHost = () => db`update allrice_d_entry_account_hosts
+          set phase='running', stop_reason=null, stop_id=null, stop_freeze_owner=null
+          where person_id=${host.personId} and stop_id=${idleStopId}`;
+        const readHost = store.read.bind(store);
+        let hostReads = 0;
+        const idle = vi
+          .spyOn(store, 'read')
+          .mockImplementation(async (personId) => {
+            if (++hostReads === 4) await restoreHost();
+            const current = await readHost(personId);
+            if (hostReads === 3) {
+              // The outer reader has sampled a running Host. The shared reader
+              // sees the exact same job during an abandoned idle stop.
+              await db`update allrice_d_entry_account_hosts
+              set phase='stopping', stop_reason='idle',
+                stop_id=${idleStopId}, stop_freeze_owner=${idleStopId}
+              where person_id=${personId}`;
+            }
+            return current;
+          });
+        try {
+          const resumed = await readGrant(f.a.address.nativeSessionId);
+          expect(resumed.status).toBe(200);
+          await expect(resumed.json()).resolves.toEqual({ epoch: null });
+          expect(hostReads).toBeGreaterThanOrEqual(4);
+        } finally {
+          idle.mockRestore();
+          await restoreHost();
+        }
         const missingOrigin = await readGrant(randomUUID());
         expect(missingOrigin.status).toBe(403);
         await missingOrigin.text();
@@ -1209,7 +1239,10 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             clock_timestamp()+interval '1 minute')`;
         try {
           const frozen = await readGrant(f.a.address.nativeSessionId);
-          expect(frozen.status).toBe(502);
+          expect(frozen.status).toBe(503);
+          expect(frozen.headers.get('x-allrice-account-retry')).toBe(
+            'a2-write-frozen',
+          );
           await frozen.text();
         } finally {
           await db`delete from allrice_d_entry_a2_revocation_freezes

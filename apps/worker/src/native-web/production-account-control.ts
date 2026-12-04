@@ -17,6 +17,7 @@ import {
   resolveAccountModelRoute,
 } from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { ServerResponse } from 'node:http';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import {
   DEntryDelegationOriginSchema,
@@ -179,6 +180,15 @@ import {
 
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
+
+function sendAccountGuestWriteFrozen(response: ServerResponse) {
+  response
+    .writeHead(503, {
+      'x-allrice-account-retry': 'a2-write-frozen',
+      'cache-control': 'no-store',
+    })
+    .end();
+}
 const brandMediaReadRejected = '[person-vm] account BrandMedia read rejected';
 
 type BrandMediaReadStage =
@@ -3038,7 +3048,10 @@ export function createProductionStageAAccountControl(input: {
         if (waitsForReadAuthority)
           return readWithCurrentHost(active, (checking) =>
             assertExact(entry, checking, true),
-          );
+          ).catch((error: unknown) => {
+            logGuestReadFailure('exact-host', error, active);
+            throw error;
+          });
         if (!finishing) return assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
         // while the original Guest can still reach its authenticated egress.
@@ -3050,7 +3063,6 @@ export function createProductionStageAAccountControl(input: {
         await verify(signal);
       } catch (error) {
         if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
-        logGuestReadFailure('exact-host', error, signal);
         throw error;
       }
       const id =
@@ -3089,21 +3101,34 @@ export function createProductionStageAAccountControl(input: {
         context,
         assertCurrent: verify,
         ...((brandRead || waitsForReadAuthority) && {
-          onAuthorizationFailure(error: unknown, active: AbortSignal) {
+          onAuthorizationFailure(
+            error: unknown,
+            active: AbortSignal,
+          ): 'DENIED' | void {
             if (brandRead) logBrandMediaReadFailure('egress-admission', error);
             logGuestReadFailure('egress-admission', error, active);
+            if (
+              waitsForReadAuthority &&
+              error instanceof PersonVmError &&
+              error.code === 'AUTHORIZATION_DENIED'
+            )
+              return 'DENIED';
           },
         }),
         async dispatch(response, active) {
           if (pluginGrantRead) {
             if (!origin) throw denied();
             const transactionMs = 1_500;
+            let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
             let projectionFailure:
               { error: unknown; elapsedMs: number } | undefined;
             await readWithCurrentHost(active, async (checking) => {
+              stage = 'exact-host';
               await assertExact(entry, checking, true);
+              stage = 'projection';
               const transactionStarted = performance.now();
               const expiresAt = transactionStarted + transactionMs;
+              const settlement = new AbortController();
               await getDatabase()
                 .begin(async (tx) => {
                   const timeout = String(transactionMs);
@@ -3126,6 +3151,7 @@ export function createProductionStageAAccountControl(input: {
                       : await readAccountGuestSubagentGrant(origin.binding, tx);
                   const payload = JSON.stringify(grant);
                   checking.throwIfAborted();
+                  settlement.signal.throwIfAborted();
                   if (entries.get(personId) !== entry || entry.job !== job)
                     throw denied();
                   // PG can release the fence on its own deadline while the
@@ -3136,6 +3162,7 @@ export function createProductionStageAAccountControl(input: {
                       'TimeoutError',
                     );
                   // Queue the reply under the shared physical and Host fence.
+                  stage = 'delivery';
                   response.writeHead(200, {
                     'content-type': 'application/json',
                     'cache-control': 'no-store',
@@ -3143,6 +3170,7 @@ export function createProductionStageAAccountControl(input: {
                   response.end(payload);
                 })
                 .catch((error: unknown) => {
+                  settlement.abort(error);
                   const elapsedMs = Math.round(
                     performance.now() - transactionStarted,
                   );
@@ -3166,9 +3194,14 @@ export function createProductionStageAAccountControl(input: {
                 error === active.reason
               )
                 return;
+              if (error instanceof DEntryA2WriteFrozenError) {
+                active.throwIfAborted();
+                sendAccountGuestWriteFrozen(response);
+                return;
+              }
               if (projectionFailure)
                 logGuestReadFailure(
-                  'projection',
+                  projectionFailure.error === error ? stage : 'projection',
                   projectionFailure.error,
                   active,
                   {
@@ -3177,10 +3210,9 @@ export function createProductionStageAAccountControl(input: {
                   },
                 );
               if (projectionFailure?.error !== error)
-                logGuestReadFailure('delivery', error, active);
+                logGuestReadFailure(stage, error, active);
               if (
                 (error instanceof DataAccessError &&
-                  !(error instanceof DEntryA2WriteFrozenError) &&
                   error.code === 'authorization_denied') ||
                 (error instanceof DEntryAccountHostFenceError &&
                   !accountAuthorityTemporarilyUnavailable(error))
@@ -3225,12 +3257,7 @@ export function createProductionStageAAccountControl(input: {
               throw error;
             });
             if (!projection) {
-              response
-                .writeHead(503, {
-                  'x-allrice-account-retry': 'a2-write-frozen',
-                  'cache-control': 'no-store',
-                })
-                .end();
+              sendAccountGuestWriteFrozen(response);
               return;
             }
             response.writeHead(200, { 'content-type': 'application/json' });

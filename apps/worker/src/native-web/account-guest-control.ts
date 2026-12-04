@@ -846,6 +846,22 @@ function postAccountGuestControl(
   });
 }
 
+function isAccountGuestWriteFrozen(response: Response) {
+  return (
+    response.status === 503 &&
+    response.headers.get('x-allrice-account-retry') === 'a2-write-frozen'
+  );
+}
+
+function waitForAccountGuestWriteDrain(signal: AbortSignal) {
+  return delay(100, undefined, { signal, ref: false }).catch(
+    (error: unknown) => {
+      signal.throwIfAborted();
+      throw error;
+    },
+  );
+}
+
 async function readAccountGuestToolGrant(
   config: AccountGuestReverse,
   command: 'read-ant-collab-grant' | 'read-subagent-grant',
@@ -855,20 +871,24 @@ async function readAccountGuestToolGrant(
 ) {
   const read = async (deadline: AbortSignal) => {
     const signal = AbortSignal.any([caller, deadline]);
-    const response = await postAccountGuestControl(
-      config,
-      command,
-      args,
-      signal,
-    );
-    if (!response.ok) {
+    for (;;) {
+      const response = await postAccountGuestControl(
+        config,
+        command,
+        args,
+        signal,
+      );
+      if (response.ok) {
+        const value: unknown = await response.json();
+        signal.throwIfAborted();
+        return { ok: true as const, value };
+      }
       await response.body?.cancel().catch(() => {});
       caller.throwIfAborted();
-      return { ok: false as const, status: response.status };
+      if (!isAccountGuestWriteFrozen(response))
+        return { ok: false as const, status: response.status };
+      await waitForAccountGuestWriteDrain(signal);
     }
-    const value: unknown = await response.json();
-    signal.throwIfAborted();
-    return { ok: true as const, value };
   };
   const first = AbortSignal.timeout(firstTimeoutMs);
   try {
@@ -894,7 +914,10 @@ async function readAccountGuestToolGrant(
       throw error;
   }
   caller.throwIfAborted();
-  return read(AbortSignal.timeout(1_000));
+  return read(AbortSignal.timeout(1_000)).catch((error: unknown) => {
+    caller.throwIfAborted();
+    throw error;
+  });
 }
 
 export async function readAccountGuestTeamGrant(
@@ -1054,19 +1077,16 @@ export async function readAccountGuestSessionBinding(
         active.signal,
       );
     let response = await read();
+    let retriedGateway = false;
     while (
-      response.status === 503 &&
-      response.headers.get('x-allrice-account-retry') === 'a2-write-frozen'
+      isAccountGuestWriteFrozen(response) ||
+      (!retriedGateway && response.status === 502)
     ) {
-      await response.body?.cancel();
-      // A drain keeps this original read pending. Only the exact Host
-      // response can open it once the matching write authority returns.
-      await delay(100, undefined, { signal: active.signal, ref: false }).catch(
-        (error: unknown) => {
-          active.signal.throwIfAborted();
-          throw error;
-        },
-      );
+      await response.body?.cancel().catch(() => {});
+      active.signal.throwIfAborted();
+      if (isAccountGuestWriteFrozen(response))
+        await waitForAccountGuestWriteDrain(active.signal);
+      else retriedGateway = true;
       response = await read();
     }
     active.signal.throwIfAborted();

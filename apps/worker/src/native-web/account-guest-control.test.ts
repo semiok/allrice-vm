@@ -195,6 +195,11 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       binding: { nativeSessionId: id },
     });
     expect(send).toHaveBeenCalledTimes(attempts + 2);
+    send.mockResolvedValueOnce(new Response(null, { status: 502 }));
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 4);
     expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     const duringDrain = new AbortController();
@@ -348,6 +353,63 @@ it('makes a fresh subagent grant read after an unconfirmed egress reply', async 
         z,
       ),
     ).resolves.toBeNull();
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('waits through marked A2 drain responses without treating them as a revoked grant', async () => {
+  const frozen = () =>
+    new Response(null, {
+      status: 503,
+      headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
+    });
+  const epoch = 'caa5b2f5-7623-49c2-aa6c-5450605b7ce5';
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(frozen())
+    .mockResolvedValueOnce(frozen())
+    .mockResolvedValueOnce(Response.json({ epoch }));
+  try {
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        new AbortController().signal,
+        z,
+      ),
+    ).resolves.toBe(epoch);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[0]?.[1]?.signal).toBe(
+      send.mock.calls[2]?.[1]?.signal,
+    );
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it('preserves caller cancellation while decoding the retried grant response', async () => {
+  const caller = new AbortController();
+  const cancellation = Error('Caller retired the model turn');
+  const response = Response.json({ epoch: null });
+  vi.spyOn(response, 'json').mockImplementationOnce(async () => {
+    caller.abort(cancellation);
+    throw new DOMException('Response body aborted', 'AbortError');
+  });
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockResolvedValueOnce(response);
+  try {
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        caller.signal,
+        z,
+      ),
+    ).rejects.toBe(cancellation);
     expect(send).toHaveBeenCalledTimes(2);
   } finally {
     send.mockRestore();
