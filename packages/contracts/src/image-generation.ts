@@ -76,9 +76,9 @@ export const CodexImageReceiptSchema = z
     imageModel: z.enum(PLATFORM_IMAGE_MODELS),
     usage: z
       .object({
-        inputTokens: z.number().int().nonnegative(),
+        inputTokens: z.number().int().nonnegative().nullable(),
         cachedInputTokens: z.number().int().nonnegative().nullable(),
-        outputTokens: z.number().int().nonnegative(),
+        outputTokens: z.number().int().nonnegative().nullable(),
       })
       .strict()
       .nullable(),

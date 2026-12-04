@@ -70,6 +70,7 @@ import {
   getEmployeeInstance,
   hasUnsettledDEntryRootEffects,
   lockDEntryA2AttachmentOperation,
+  lockBrandMediaAiSettlement,
   lockDEntryAccountModelSelection,
   openDEntryAccountThread,
   pinDEntryEmployeeSession,
@@ -3452,6 +3453,7 @@ export function createProductionStageAAccountControl(input: {
                 memberships: [],
                 authenticatedAt: new Date().toISOString(),
               };
+              if (args.output) await lockBrandMediaAiSettlement(tx, task.id);
               const ticket = await assertBrandMediaAiTicket(
                 tx,
                 context,

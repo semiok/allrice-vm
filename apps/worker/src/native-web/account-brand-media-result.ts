@@ -7,7 +7,6 @@ import {
   type CodexImageReceipt,
 } from '@allrice/contracts';
 import {
-  assertBrandMediaImageArticle,
   BrandMediaError,
   brandMediaAiScope,
   brandMediaAiThread,
@@ -83,20 +82,30 @@ export async function deliverAccountBrandMedia(
     );
     return { state: receipt.state };
   }
-  const write = (bytes: Uint8Array, format: 'text' | 'png') =>
+  type Tx = Parameters<typeof settleBrandMediaAi>[0];
+  const write = (
+    bytes: Uint8Array,
+    format: 'text' | 'png',
+    apply: (
+      tx: Tx,
+      file: NonNullable<Parameters<typeof settleBrandMediaAi>[4]>,
+    ) => ReturnType<typeof settleBrandMediaAi>,
+  ) =>
     publishBrandMediaAiFile(
       ticket,
       runId,
       { bytes, format },
       accountBrandMediaStorage(),
       (tx) => current(tx, async () => signal.throwIfAborted()),
+      apply,
       signal,
     );
   if (ticket.input.operation !== 'image') {
     if (!output.draft) throw invalid();
-    const file = await write(Buffer.from(output.draft.text), 'text');
-    const receipt = await db.begin((tx) =>
-      current(tx, () => settleBrandMediaAi(tx, ticket, runId, output, file)),
+    const receipt = await write(
+      Buffer.from(output.draft.text),
+      'text',
+      (tx, file) => settleBrandMediaAi(tx, ticket, runId, output, file),
     );
     return { state: receipt.state };
   }
@@ -168,10 +177,10 @@ export async function deliverAccountBrandMedia(
   type ProviderReceipt = Pick<CodexImageReceipt, 'usage' | 'requestId'>;
   let providerResult: ProviderReceipt | undefined;
 
-  async function recordProvider(receipt: ProviderReceipt) {
+  async function recordProvider(tx: Tx, receipt: ProviderReceipt) {
     // Accounting evidence belongs to the provider effect already incurred,
     // even if access was withdrawn before results could be attached.
-    await db`update allrice_image_operations set usage=${receipt.usage ? db.json(receipt.usage) : null},
+    await tx`update allrice_image_operations set usage=${receipt.usage ? tx.json(receipt.usage) : null},
       provider_request_id=${receipt.requestId}
       where id=${operationId} and run_id=${runId} and organization_id=${scope.organizationId}
         and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and status='running'`;
@@ -250,27 +259,30 @@ export async function deliverAccountBrandMedia(
       },
     });
     providerResult = result;
-    await settleMeter({
-      usage: result.usage,
-      dispatchObserved,
-      terminal: 'completed',
-      outcome: 'closed',
-      relayJoined: true,
+    await db.begin(async (tx) => {
+      await lockBrandMediaAiSettlement(tx, runId);
+      await claim.meter(
+        {
+          usage: result.usage,
+          dispatchObserved,
+          terminal: 'completed',
+          outcome: 'closed',
+          relayJoined: true,
+        },
+        tx,
+      );
+      await recordProvider(tx, result);
     });
     settleMeter = undefined;
-    await recordProvider(result);
-    const file = await write(
+    const receipt = await write(
       decodeGeneratedPng(result.imageBase64).bytes,
       'png',
-    );
-    const receipt = await db.begin((tx) =>
-      current(tx, async (context) => {
-        await assertBrandMediaImageArticle(tx, context, ticket);
+      async (tx, file) => {
         await tx`update allrice_image_operations set status='succeeded',completed_at=now(),
         result=${tx.json({ modelContent: JSON.stringify(file), summary: '已生成配图' })}
         where id=${operationId} and run_id=${runId} and status='running'`;
         return settleBrandMediaAi(tx, ticket, runId, output, file, operationId);
-      }),
+      },
     );
     return { state: receipt.state };
   } catch (error) {
@@ -283,33 +295,40 @@ export async function deliverAccountBrandMedia(
     const code =
       error instanceof Error && 'code' in error ? String(error.code) : '';
     const joined =
-      receipt !== null ||
-      imageRefusalCodes.has(code) ||
-      code === 'IMAGE_RESULT_UNKNOWN' ||
-      code === 'IMAGE_CANCELED' ||
-      code === 'IMAGE_RESULT_INVALID';
+      error instanceof CodexImageOutcomeUnknownError
+        ? error.transportJoined
+        : receipt !== null ||
+          imageRefusalCodes.has(code) ||
+          code === 'IMAGE_RESULT_UNKNOWN' ||
+          code === 'IMAGE_CANCELED' ||
+          code === 'IMAGE_RESULT_INVALID';
     const known =
-      !providerResult &&
-      (dispatchObserved === false ||
-        failure !== null ||
-        imageRefusalCodes.has(code));
-    await settleMeter?.({
-      usage: receipt?.usage ?? null,
-      dispatchObserved,
-      terminal: providerResult ? 'completed' : failure ? 'failed' : null,
-      outcome: providerResult
-        ? 'closed'
-        : known && (joined || dispatchObserved === false)
-          ? 'failed'
-          : 'unknown',
-      relayJoined: joined,
+      providerResult !== undefined ||
+      dispatchObserved === false ||
+      failure !== null ||
+      imageRefusalCodes.has(code);
+    await db.begin(async (tx) => {
+      await lockBrandMediaAiSettlement(tx, runId);
+      await settleMeter?.(
+        {
+          usage: receipt?.usage ?? null,
+          dispatchObserved,
+          terminal: providerResult ? 'completed' : failure ? 'failed' : null,
+          outcome: providerResult
+            ? 'closed'
+            : known && (joined || dispatchObserved === false)
+              ? 'failed'
+              : 'unknown',
+          relayJoined: joined,
+        },
+        tx,
+      );
+      if (receipt) await recordProvider(tx, receipt);
+      await tx`update allrice_image_operations set status=${known ? 'failed' : 'unknown'},
+        completed_at=now(),error_code=${providerResult ? 'IMAGE_DELIVERY_FAILED' : known ? code : 'IMAGE_RESULT_UNKNOWN'}
+        where id=${operationId} and run_id=${runId} and status='running'`;
+      if (!known) await recordBrandMediaAiUnknown(tx, ticket, runId);
     });
-    if (receipt) await recordProvider(receipt);
-    await db`update allrice_image_operations set status=${known ? 'failed' : 'unknown'},
-      completed_at=now(),error_code=${known ? code : 'IMAGE_RESULT_UNKNOWN'}
-      where id=${operationId} and run_id=${runId} and status='running'`;
-    if (!known)
-      await db.begin((tx) => recordBrandMediaAiUnknown(tx, ticket, runId));
     throw error;
   }
 }

@@ -78,10 +78,10 @@ describe('Codex image transport', () => {
     expect(request).toHaveBeenCalledTimes(1);
     await expect(
       generateCodexImage(models, params, async () => stream([failedImage])),
-    ).rejects.toThrow('IMAGE_RESULT_UNKNOWN');
+    ).resolves.toMatchObject({ status: 'unknown', usage: null });
     await expect(
       generateCodexImage(models, params, async () => stream([completed])),
-    ).rejects.toThrow('IMAGE_RESULT_UNKNOWN');
+    ).resolves.toMatchObject({ status: 'unknown', requestId: 'synthetic' });
   });
   it('accepts a later successful image in the same response after a failed attempt', async () => {
     const request = vi.fn(async () => stream([failedImage, output, completed]));
@@ -147,12 +147,12 @@ describe('Codex image transport', () => {
   it('never accepts a partial image or a failed completion', async () => {
     await expect(
       generateCodexImage(models, params, async () => stream([output])),
-    ).rejects.toThrow('IMAGE_RESULT_UNKNOWN');
+    ).resolves.not.toHaveProperty('imageBase64');
     await expect(
       generateCodexImage(models, params, async () =>
         stream([output, { type: 'response.failed' }]),
       ),
-    ).rejects.toThrow('IMAGE_GENERATION_FAILED');
+    ).resolves.toMatchObject({ status: 'failed' });
   });
   it('rejects unavailable models and duplicate image results', async () => {
     const request = vi.fn();
@@ -168,6 +168,18 @@ describe('Codex image transport', () => {
       generateCodexImage(models, params, async () =>
         stream([output, output, completed]),
       ),
-    ).rejects.toThrow('IMAGE_RESULT_INVALID');
+    ).resolves.toMatchObject({ status: 'unknown', usage: null });
+  });
+  it.each([
+    [
+      { input_tokens: 3 },
+      { inputTokens: 3, outputTokens: null, cachedInputTokens: null },
+    ],
+    [{ input_tokens: 3, output_tokens: 2, total_tokens: 9 }, null],
+  ])('records known usage without guessing: %j', async (usage, expected) => {
+    const event = { type: 'response.completed', response: { usage } };
+    await expect(
+      generateCodexImage(models, params, async () => stream([output, event])),
+    ).resolves.toMatchObject({ usage: expected });
   });
 });

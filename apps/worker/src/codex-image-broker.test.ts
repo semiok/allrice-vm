@@ -74,6 +74,29 @@ describe('Codex image provider receipts', () => {
     },
   );
 
+  it.each(['success', 'unknown'])(
+    'keeps the observed %s receipt if closing the owned client fails',
+    async (status) => {
+      const close = vi.fn(async () => {
+        throw Error('fixture close failure');
+      });
+      vi.mocked(createCodexProviderClient).mockResolvedValue({
+        generateCodexImage: async () =>
+          status === 'success'
+            ? { ...metadata, imageBase64: 'cG5n' }
+            : { ...metadata, status },
+        close,
+      } as unknown as Awaited<ReturnType<typeof createCodexProviderClient>>);
+      await expect(requestCodexImage(input)).rejects.toMatchObject({
+        code: 'IMAGE_RESULT_UNKNOWN',
+        transportJoined: false,
+        retryable: false,
+        receipt: { ...metadata, status: 'unknown' },
+      });
+      expect(close).toHaveBeenCalledOnce();
+    },
+  );
+
   it('keeps observed usage if the stream ends after an image item without completion', async () => {
     const { generateCodexImage } = await import(
       new URL('../dsh/allrice-codex-images.mjs', import.meta.url).href

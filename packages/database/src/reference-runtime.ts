@@ -500,7 +500,7 @@ export async function retrieveReferenceKnowledgeInTransaction(
     if (!current.readCapabilities.text) continue;
     const rows =
       await tx`select c.id,c.content,c.locator,d.id as document_id,d.source_updated_at,
-      greatest(-1,least(1,1-(c.embedding<=>${vector}::vector))) as score,
+      greatest(-1,least(1,1-(c.embedding OPERATOR(public.<=>) ${vector}::public.vector))) as score,
       (select count(*) from unnest(${tx.array(terms)}::text[]) q(term)
         where strpos(lower(c.content),q.term)>0) as matches
       from allrice_knowledge_documents d join allrice_knowledge_chunks c on c.document_id=d.id

@@ -56,6 +56,24 @@ function publicHeaders(headers: IncomingHttpHeaders) {
   );
 }
 
+function assertProviderBearerCurrent(authorization: string | undefined) {
+  if (!authorization) return;
+  const payload = authorization.startsWith('Bearer ')
+    ? authorization.slice(7).split('.')[1]
+    : undefined;
+  if (!payload) throw Error('BRAND_MEDIA_PROVIDER_AUTHORITY_INVALID');
+  const grant = JSON.parse(
+    Buffer.from(payload, 'base64url').toString('utf8'),
+  ) as {
+    exp?: number;
+  };
+  if (
+    grant.exp !== undefined &&
+    (!Number.isSafeInteger(grant.exp) || grant.exp * 1000 <= Date.now())
+  )
+    throw Error('BRAND_MEDIA_PROVIDER_AUTHORITY_EXPIRED');
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -223,6 +241,7 @@ export async function openBrandMediaRelay(
           if (assertCurrent) {
             await Promise.race([connected.promise, completedWrite.promise]);
             signal.throwIfAborted();
+            assertProviderBearerCurrent(incoming.headers.authorization);
             assertCurrent();
             attempted = true;
             upstream.end(body);

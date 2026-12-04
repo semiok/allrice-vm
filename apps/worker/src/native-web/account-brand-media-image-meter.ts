@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   BrandMediaAiTicketSchema,
   type BrandMediaAiTicket,
+  type CodexImageReceipt,
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
@@ -122,11 +123,27 @@ export async function reconcileAdoptedBrandMediaImage(
           },
         });
     }
+    // Asset publication and the article receipt now commit together. A
+    // closed provider with a still-running operation lost delivery, not usage.
+    const terminal =
+      operation.predecessor && operation.receipt?.outcome !== 'unknown'
+        ? operation.receipt?.terminal
+        : null;
+    const knownFailure =
+      knownUnsent || terminal === 'failed' || terminal === 'completed';
     await tx`update allrice_image_operations
-      set status=${knownUnsent ? 'failed' : 'unknown'},completed_at=now(),
-        error_code=${knownUnsent ? brandMediaImageBeforeSend : 'IMAGE_RESULT_UNKNOWN'}
+      set status=${knownFailure ? 'failed' : 'unknown'},completed_at=now(),
+        error_code=${
+          knownUnsent
+            ? brandMediaImageBeforeSend
+            : terminal === 'completed'
+              ? 'IMAGE_DELIVERY_FAILED'
+              : terminal === 'failed'
+                ? 'IMAGE_GENERATION_FAILED'
+                : 'IMAGE_RESULT_UNKNOWN'
+        }
       where id=${operation.id} and status='running'`;
-    if (!knownUnsent) await recordBrandMediaAiUnknown(tx, ticket, task.id);
+    if (!knownFailure) await recordBrandMediaAiUnknown(tx, ticket, task.id);
   });
 }
 
@@ -164,11 +181,7 @@ export async function readBrandMediaImageModel(
   return { ...model.binding, ownerId: model.owner_id };
 }
 
-type Usage = {
-  inputTokens: number;
-  outputTokens: number;
-  cachedInputTokens: number | null;
-};
+type Usage = CodexImageReceipt['usage'];
 
 export async function openBrandMediaImageMeter(
   { ownerId, ...source }: ModelCallBinding & { ownerId: string },
@@ -178,7 +191,6 @@ export async function openBrandMediaImageMeter(
   signal: AbortSignal,
   transaction: Parameters<typeof assertDEntryAccountHostWriter>[0],
 ) {
-  const store = createPostgresModelGatewayStore(getDatabase());
   const reservation = createPostgresModelGatewayStore(
     getDatabase(),
     undefined,
@@ -218,18 +230,28 @@ export async function openBrandMediaImageMeter(
       '当前模型调用名额已满，请稍后重试。',
       false,
     );
-  return async (evidence: {
-    usage: Usage | null;
-    dispatchObserved: boolean | null;
-    terminal: ModelAttemptReceipt['terminal'];
-    outcome: ModelAttemptReceipt['outcome'];
-    relayJoined: boolean;
-  }) => {
+  return async (
+    evidence: {
+      usage: Usage;
+      dispatchObserved: boolean | null;
+      terminal: ModelAttemptReceipt['terminal'];
+      outcome: ModelAttemptReceipt['outcome'];
+      relayJoined: boolean;
+    },
+    tx: Parameters<typeof assertDEntryAccountHostWriter>[0],
+  ) => {
+    const store = createPostgresModelGatewayStore(getDatabase(), undefined, tx);
     const { usage, dispatchObserved, terminal, outcome, relayJoined } =
       evidence;
     const cache = usage?.cachedInputTokens ?? null;
+    const inputTokens = usage?.inputTokens ?? null;
+    const outputTokens = usage?.outputTokens ?? null;
+    const totalTokens =
+      inputTokens === null || outputTokens === null
+        ? null
+        : inputTokens + outputTokens;
     const cacheUsageKnown =
-      usage !== null && cache !== null && cache <= usage.inputTokens;
+      inputTokens !== null && cache !== null && cache <= inputTokens;
     await store.finishAttempt({
       ...attempt,
       dispatchObserved,
@@ -237,11 +259,11 @@ export async function openBrandMediaImageMeter(
       terminal,
       outcome,
       usage: {
-        inputTokens: usage?.inputTokens ?? null,
-        outputTokens: usage?.outputTokens ?? null,
-        totalTokens: usage ? usage.inputTokens + usage.outputTokens : null,
+        inputTokens,
+        outputTokens,
+        totalTokens,
         cachedInputTokens: cacheUsageKnown ? cache : null,
-        usageComplete: usage !== null,
+        usageComplete: totalTokens !== null,
         cacheUsageKnown,
       },
     });

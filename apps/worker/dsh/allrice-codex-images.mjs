@@ -109,6 +109,7 @@ export async function generateCodexImage(models, params, request = fetch) {
   let imageBase64;
   let imageFailed = false;
   let completed = false;
+  let providerFailed = false;
   let interrupted = false;
   let usage = null;
   let total = 0;
@@ -129,24 +130,38 @@ export async function generateCodexImage(models, params, request = fetch) {
       event.type === 'response.failed' ||
       event.type === 'response.incomplete';
     if (interruption || event.type === 'response.completed') {
+      providerFailed ||= event.type === 'response.failed';
       interrupted ||= interruption;
       completed ||= !interruption;
       const u = event.response?.usage;
-      if (
-        Number.isSafeInteger(u?.input_tokens) &&
-        u.input_tokens >= 0 &&
-        Number.isSafeInteger(u?.output_tokens) &&
-        u.output_tokens >= 0
-      ) {
-        usage = {
-          inputTokens: u.input_tokens,
-          outputTokens: u.output_tokens,
-          cachedInputTokens:
-            Number.isSafeInteger(u.input_tokens_details?.cached_tokens) &&
-            u.input_tokens_details.cached_tokens >= 0
-              ? u.input_tokens_details.cached_tokens
-              : null,
-        };
+      if (u) {
+        const count = (value) =>
+          Number.isSafeInteger(value) && value >= 0 ? value : null;
+        const inputTokens = count(u.input_tokens);
+        const outputTokens = count(u.output_tokens);
+        const cached = count(u.input_tokens_details?.cached_tokens);
+        const total =
+          inputTokens !== null && outputTokens !== null
+            ? count(inputTokens + outputTokens)
+            : null;
+        const contradictory =
+          inputTokens !== null &&
+          outputTokens !== null &&
+          (total === null ||
+            (u.total_tokens !== undefined && count(u.total_tokens) !== total));
+        usage =
+          contradictory || (inputTokens === null && outputTokens === null)
+            ? null
+            : {
+                inputTokens,
+                outputTokens,
+                cachedInputTokens:
+                  inputTokens !== null &&
+                  cached !== null &&
+                  cached <= inputTokens
+                    ? cached
+                    : null,
+              };
       }
     }
     if (interrupted) return;
@@ -187,11 +202,13 @@ export async function generateCodexImage(models, params, request = fetch) {
   }
   if (!completed || (!imageBase64 && !imageFailed)) interrupted = true;
   return {
-    ...(interrupted
-      ? { status: 'unknown' }
-      : imageBase64
-        ? { imageBase64 }
-        : { status: 'failed' }),
+    ...(providerFailed && !completed
+      ? { status: 'failed' }
+      : interrupted
+        ? { status: 'unknown' }
+        : imageBase64
+          ? { imageBase64 }
+          : { status: 'failed' }),
     workModel: params.workModel,
     imageModel: params.imageModel,
     requestId: response.headers.get('x-request-id')?.slice(0, 200) ?? null,

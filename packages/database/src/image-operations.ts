@@ -3,6 +3,7 @@ import {
   SessionModelSnapshotSchema,
   resolveImageModel,
   withPlatformImageTools,
+  type CodexImageReceipt,
   type ExecutionContext,
   type ImageToolInput,
   type RequestContext,
@@ -126,11 +127,7 @@ export async function claimImageOperation(input: {
 export async function recordImageReceipt(input: {
   context: ExecutionContext;
   operationId: string;
-  usage: {
-    inputTokens: number;
-    cachedInputTokens: number | null;
-    outputTokens: number;
-  } | null;
+  usage: CodexImageReceipt['usage'];
   requestId: string | null;
 }) {
   await getDatabase()`update allrice_image_operations set usage=${input.usage ? getDatabase().json(input.usage) : null},provider_request_id=${input.requestId}

@@ -115,16 +115,17 @@ export async function readTopic(
   if (!row) fail('not_found');
   return topicDto(row);
 }
-async function readArticle(
+export async function readArticle(
   tx: Tx,
   scope: BrandMediaScope,
   id: string,
-  lock: boolean,
+  lock: boolean | 'share',
 ) {
   const [row] = await tx<
     ArticleRow[]
   >`select *,${articleTimes(tx)} from allrice_brand_media_articles
-    where ${scopeWhere(tx, scope)} and id=${id} ${lock ? tx`for update` : tx``}`;
+    where ${scopeWhere(tx, scope)} and id=${id}
+      ${lock === 'share' ? tx`for share` : lock ? tx`for update` : tx``}`;
   if (!row) fail('not_found');
   return articleDto(row);
 }

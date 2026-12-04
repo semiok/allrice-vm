@@ -3,6 +3,7 @@ import {
   CodexImageFailureReceiptSchema,
   CodexImageUnknownReceiptSchema,
   type CodexImageFailureReceipt,
+  type CodexImageReceipt,
   type CodexImageUnknownReceipt,
   type PlatformModelConfiguration,
 } from '@allrice/contracts';
@@ -26,11 +27,16 @@ export class CodexImageGenerationFailedError extends HandlerError {
 }
 
 export class CodexImageOutcomeUnknownError extends HandlerError {
-  constructor(readonly receipt: CodexImageUnknownReceipt) {
+  constructor(
+    readonly receipt: CodexImageUnknownReceipt,
+    readonly transportJoined = true,
+    options?: ErrorOptions,
+  ) {
     super(
       'IMAGE_RESULT_UNKNOWN',
       '图片服务未返回完整回执，结果待核对。',
       false,
+      options,
     );
   }
 }
@@ -84,6 +90,11 @@ export async function requestCodexImage(
     void closeOnce().catch(() => undefined);
   };
   input.signal?.addEventListener('abort', cancel, { once: true });
+  let observed:
+    | CodexImageReceipt
+    | CodexImageFailureReceipt
+    | CodexImageUnknownReceipt
+    | undefined;
   return withDshClient({ close: closeOnce }, async () => {
     let relay: Awaited<ReturnType<typeof openBrandMediaRelay>> | undefined;
     try {
@@ -104,12 +115,17 @@ export async function requestCodexImage(
         ...(input.source ? { source: input.source } : {}),
       });
       const failure = CodexImageFailureReceiptSchema.safeParse(result);
-      if (failure.success)
+      if (failure.success) {
+        observed = failure.data;
         throw new CodexImageGenerationFailedError(failure.data);
+      }
       const uncertain = CodexImageUnknownReceiptSchema.safeParse(result);
-      if (uncertain.success)
+      if (uncertain.success) {
+        observed = uncertain.data;
         throw new CodexImageOutcomeUnknownError(uncertain.data);
-      return CodexImageReceiptSchema.parse(result);
+      }
+      observed = CodexImageReceiptSchema.parse(result);
+      return observed;
     } catch (error) {
       if (
         error instanceof CodexImageGenerationFailedError ||
@@ -146,5 +162,18 @@ export async function requestCodexImage(
       input.signal?.removeEventListener('abort', cancel);
       await relay?.close();
     }
+  }).catch((error: unknown) => {
+    if (
+      !observed ||
+      error instanceof CodexImageGenerationFailedError ||
+      error instanceof CodexImageOutcomeUnknownError
+    )
+      throw error;
+    const { workModel, imageModel, requestId, usage } = observed;
+    throw new CodexImageOutcomeUnknownError(
+      { status: 'unknown', workModel, imageModel, requestId, usage },
+      false,
+      { cause: error },
+    );
   });
 }

@@ -155,7 +155,7 @@ export async function employeeBrandMediaAi(
         ? {
             articleId: UuidSchema.parse(articleId),
             ...(before && { before: UuidSchema.parse(before) }),
-            draftReceipt: query.get('receipt') === 'draft',
+            receipts: query.get('receipt') === 'article',
           }
         : undefined;
       return Response.json(

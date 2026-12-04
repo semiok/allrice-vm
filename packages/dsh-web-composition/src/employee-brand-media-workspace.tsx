@@ -347,25 +347,40 @@ function ArticleDetail({
   const [rewriting, setRewriting] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [fileError, setFileError] = useState('');
-  const [draftReceipt, setDraftReceipt] = useState<BrandMediaAiRun>();
+  const [receipts, setReceipts] = useState<{
+    client: typeof client;
+    runs: BrandMediaAiRun[];
+  }>();
+  const [receiptError, setReceiptError] = useState(false);
+  const [receiptRetry, setReceiptRetry] = useState(0);
+  const articleReceipts = receipts?.client === client ? receipts.runs : [];
   const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     title.current?.focus({ preventScroll: true });
   }, [article.id]);
   useEffect(() => {
-    if (!aiEnabled || loadedDraft) return;
+    if (!aiEnabled) return;
     let active = true;
-    void client.aiDraftReceipt(article.id).then(
-      (receipt) => {
-        if (active) setDraftReceipt(receipt);
-      },
-      () => {},
-    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function readReceipts() {
+      try {
+        const runs = await client.aiArticleReceipts(article.id);
+        if (!active) return;
+        setReceipts({ client, runs });
+        setReceiptError(false);
+        if (runs.some(brandMediaAiActive))
+          timer = setTimeout(readReceipts, 5_000);
+      } catch {
+        if (active && !panel.signal.aborted) setReceiptError(true);
+      }
+    }
+    void readReceipts();
     return () => {
       active = false;
+      clearTimeout(timer);
     };
-  }, [aiEnabled, article.id, client, loadedDraft]);
+  }, [aiEnabled, article.id, client, panel.signal, receiptRetry]);
   const writable = article.publication.state !== 'published';
   async function copyBody() {
     if (!article.body) return;
@@ -471,7 +486,10 @@ function ArticleDetail({
         </span>
       </div>
       {fileError && <BrandMediaReadError message={fileError} />}
-      {aiStatus(aiRuns.find(({ input }) => input.operation === 'image'))}
+      {aiStatus(
+        aiRuns.find(({ input }) => input.operation === 'image') ??
+          articleReceipts.find(({ input }) => input.operation === 'image'),
+      )}
       <BrandMediaFiles article={article} client={client} panel={panel} />
       {writable && (
         <div className={css['reference-actions']}>
@@ -529,7 +547,16 @@ function ArticleDetail({
       {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
       {aiStatus(
         loadedDraft ??
-          (draftReceipt?.articleId === article.id ? draftReceipt : undefined),
+          articleReceipts.find(({ input }) => input.operation === 'draft'),
+      )}
+      {receiptError && (
+        <BrandMediaReadError
+          message="生成回执暂时无法读取。"
+          retry={() => {
+            setReceiptError(false);
+            setReceiptRetry((value) => value + 1);
+          }}
+        />
       )}
       {aiEnabled && (
         <BrandMediaAiHistory articleId={article.id} client={client} />

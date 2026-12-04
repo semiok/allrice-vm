@@ -37,6 +37,7 @@ import {
   commandBrandMediaUser,
   readBrandMedia,
   readBrandMediaAiRuns,
+  readArtifact,
   readWorkbenchFile,
   cancelBrandMediaAiRun,
   brandMediaAiThread,
@@ -5851,7 +5852,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         readBrandMediaAiRuns(context, access, {
           articleId,
-          draftReceipt: true,
+          receipts: true,
         }),
       ).resolves.toMatchObject([{ id: draft.receipt.id, state: 'succeeded' }]);
       async function article() {
@@ -5907,13 +5908,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       const sourceId = original.body?.objectId;
       if (!sourceId) throw Error('Missing original BrandMedia draft file');
-      const [derived] = await db<{ object_id: string }[]>`
-        select v.object_id from allrice_workbench_artifacts a
+      const [derived] = await db<{ id: string; object_id: string }[]>`
+        select v.id,v.object_id from allrice_workbench_artifacts a
         join allrice_deliverable_versions v on v.id=a.version_id
         where a.run_id=${rewrite.receipt.id}`;
       if (!derived) throw Error('Missing BrandMedia conflict file');
       await expect(
         readWorkbenchFile(context, derived.object_id, db),
+      ).resolves.toMatchObject({ object: { id: derived.object_id } });
+      await expect(
+        readArtifact(db, context, rewrite.binding.threadId, derived.id),
       ).resolves.toMatchObject({ object: { id: derived.object_id } });
       const imageInput = {
         operation: 'image',
@@ -6074,6 +6078,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         readWorkbenchFile(context, derived.object_id, db),
       ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        db.begin((tx) =>
+          readArtifact(tx, context, rewrite.binding.threadId, derived.id, true),
+        ),
+      ).rejects.toMatchObject({ code: 'artifact_not_found' });
       await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where instance_id=${root.employeeInstanceId} and module_id=${brandMediaRelease.moduleId}`;
       await expect(

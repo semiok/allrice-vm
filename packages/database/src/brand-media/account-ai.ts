@@ -48,6 +48,7 @@ import {
 } from './server-wiring.ts';
 import {
   applyBrandMediaUserCommand,
+  readArticle as readBrandMediaArticle,
   readBrandMediaRecords,
   readBrandMediaWritingSource,
   readTopic,
@@ -208,6 +209,8 @@ export async function assertBrandMediaAiTicket(
       throw deny();
     if (ticket.sources)
       await resolveWritingSources(tx, context, scope, ticket.sources);
+    if ('articleId' in ticket.input)
+      await assertBrandMediaAiArticle(tx, context, ticket);
   }
   signal.throwIfAborted();
   return ticket;
@@ -217,10 +220,20 @@ export async function assertBrandMediaAiTicket(
  * still moves with the clock, so the transport checks the deadline at write. */
 export async function readBrandMediaAiSourceDeadline(
   tx: TransactionSql,
-  { sources }: BrandMediaAiTicket,
+  ticket: BrandMediaAiTicket,
 ) {
+  const { input, sources } = ticket;
   if (!sources) return;
   const objects = sources.body ? [sources.body.objectId] : [];
+  if ('articleId' in input) {
+    const article = await readBrandMediaArticle(
+      tx,
+      brandMediaAiScope(ticket),
+      input.articleId,
+      'share',
+    );
+    objects.push(...article.images.map(({ file }) => file.objectId));
+  }
   const revisions: string[] = [];
   for (const pin of sources.references) {
     if (pin.origin === 'reference') revisions.push(pin.revisionId);
@@ -396,15 +409,20 @@ async function readArticle(
   return record.article;
 }
 
-export async function assertBrandMediaImageArticle(
+async function assertBrandMediaAiArticle(
   tx: TransactionSql,
   context: RequestContext,
   ticket: BrandMediaAiTicket,
 ) {
-  if (ticket.input.operation !== 'image')
+  if (!('articleId' in ticket.input))
     throw new BrandMediaError('source_reference_invalid');
   const scope = brandMediaAiScope(ticket);
-  const article = await readArticle(tx, scope, ticket.input.articleId);
+  const article = await readBrandMediaArticle(
+    tx,
+    scope,
+    ticket.input.articleId,
+    'share',
+  );
   await assertArticle(tx, context, scope, article);
   return article;
 }
@@ -473,10 +491,7 @@ export async function prepareBrandMediaAiInput(
       ),
     };
   }
-  const article =
-    input.operation === 'image'
-      ? await assertBrandMediaImageArticle(tx, context, ticket)
-      : await readArticle(tx, scope, input.articleId);
+  const article = await assertBrandMediaAiArticle(tx, context, ticket);
   assertRevision(article.revision, input.expectedRevision);
   if (article.publication.state === 'published')
     throw new BrandMediaError('invalid_state');
@@ -638,7 +653,7 @@ async function projectReadable(
 export function readBrandMediaAiRuns(
   context: RequestContext,
   access: DEntryBrandMediaAccess,
-  history?: { articleId: string; before?: string; draftReceipt?: boolean },
+  history?: { articleId: string; before?: string; receipts?: boolean },
 ) {
   return getDatabase().begin('isolation level repeatable read', async (tx) => {
     const { identity, bindingRevision } = access;
@@ -649,14 +664,25 @@ export function readBrandMediaAiRuns(
     if (history) {
       const article = await readArticle(tx, scope, history.articleId);
       await assertArticle(tx, context, scope, article, false);
+      if (history.receipts) {
+        const [draft] = await tx<TaskRow[]>`${rows(tx, scope, bindingRevision)}
+          and ledger.response->>'articleId'=${history.articleId}
+          and ledger.response->>'state'='succeeded'
+          and q.input#>>'{brandMediaAi,input,operation}'='draft'
+          order by q.position desc limit 1`;
+        const [image] = await tx<TaskRow[]>`${rows(tx, scope, bindingRevision)}
+          and q.input#>>'{brandMediaAi,input,articleId}'=${history.articleId}
+          and q.input#>>'{brandMediaAi,input,operation}'='image'
+          order by q.position desc limit 1`;
+        access.signal.throwIfAborted();
+        return [
+          ...(draft ? [project(draft)] : []),
+          ...(image ? [project(image)] : []),
+        ];
+      }
       const edits = await tx<TaskRow[]>`${rows(tx, scope, bindingRevision)}
         and ledger.response->>'articleId'=${history.articleId}
-        ${
-          history.draftReceipt
-            ? tx`and ledger.response->>'state'='succeeded'
-              and q.input#>>'{brandMediaAi,input,operation}'='draft'`
-            : tx`and ledger.response->>'state'='conflict' and ledger.response ? 'draft'`
-        }
+        and ledger.response->>'state'='conflict' and ledger.response ? 'draft'
         ${
           history.before
             ? tx`and q.position < (
@@ -666,7 +692,7 @@ export function readBrandMediaAiRuns(
         )`
             : tx``
         }
-        order by q.position desc limit ${history.draftReceipt ? 1 : 10}`;
+        order by q.position desc limit 10`;
       const result = await Promise.all(
         edits.map((row) => projectReadable(tx, context, scope, row)),
       );
@@ -925,12 +951,16 @@ export async function settleBrandMediaAi(
 
 /** Private immutable delivery under the real A5 Run. Both reservation and
  * registration share current authority and the existing tenant storage locks. */
-export async function publishBrandMediaAiFile(
+export async function publishBrandMediaAiFile<T>(
   ticket: BrandMediaAiTicket,
   runId: string,
   artifact: { bytes: Uint8Array; format: 'text' | 'png' },
   storage: StoragePort,
   current: (tx: TransactionSql) => Promise<void>,
+  apply: (
+    tx: TransactionSql,
+    file: z.infer<typeof BrandMediaFileSchema>,
+  ) => Promise<T>,
   signal: AbortSignal,
 ) {
   const scope = brandMediaAiScope(ticket);
@@ -976,28 +1006,23 @@ export async function publishBrandMediaAiFile(
     where v.organization_id=${organizationId} and v.workspace_id=${workspaceId}
       and v.owner_id=${ownerId} and v.session_id=${threadId} and v.object_id=${id}
       and a.run_id=${runId} and a.request_id=${requestId} and o.state='ready' and o.deleted_at is null`;
+  const finish = (tx: TransactionSql, versionId: string) =>
+    apply(
+      tx,
+      BrandMediaFileSchema.parse({ objectId: id, versionId, checksum }),
+    );
   const prior = await db.begin(async (tx) => {
     await freeze(tx);
     await reserveDEntryToolStorage(tx, object);
     const [row] = await existing(tx);
-    return row;
+    return row ? { result: await finish(tx, row.id) } : undefined;
   });
-  if (prior)
-    return BrandMediaFileSchema.parse({
-      objectId: id,
-      versionId: prior.id,
-      checksum,
-    });
+  if (prior) return prior.result;
   await writeDEntryToolStorage(storage, object, artifact.bytes, signal);
   return db.begin(async (tx) => {
     await freeze(tx);
     const [row] = await existing(tx);
-    if (row)
-      return BrandMediaFileSchema.parse({
-        objectId: id,
-        versionId: row.id,
-        checksum,
-      });
+    if (row) return finish(tx, row.id);
     const fileName = await allocateWorkbenchFileName(
       tx,
       scope,
@@ -1016,7 +1041,7 @@ export async function publishBrandMediaAiFile(
         ${requestId},${brandContentDigest({ runId, checksum })})`;
     await promoteDEntryToolStorage(tx, object);
     signal.throwIfAborted();
-    return BrandMediaFileSchema.parse({ objectId: id, versionId, checksum });
+    return finish(tx, versionId);
   });
 }
 
