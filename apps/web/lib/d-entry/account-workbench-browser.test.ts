@@ -266,8 +266,10 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
           latestDirectory.workspace.sessions.filter(
             ({ id }) => id !== hiddenThread,
           );
-      const notified = Promise.withResolvers<void>();
-      const off = workbench.subscribeDirectory(notified.resolve);
+      let notified = false;
+      const off = workbench.subscribeDirectory(() => {
+        notified = true;
+      });
       workbench.sidebar.management!.onSessionChanged({
         id: next.threadId,
         ownerId: viewerId,
@@ -279,7 +281,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
         archivedAt: null,
       });
       try {
-        await notified.promise;
+        await vi.waitFor(() => expect(notified).toBe(true));
         const now = workbench.getDirectory();
         expect(now?.roots.map(({ target }) => target)).toEqual(roots);
         expect(now?.workspace.sessions).toEqual(
