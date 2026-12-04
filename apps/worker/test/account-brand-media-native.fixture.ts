@@ -11,11 +11,12 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import { brandMediaAiTool } from '@allrice/contracts';
+import { readPlatformModelSettings } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect } from 'vitest';
 import type { GatewayProvider } from '@allrice/model-gateway';
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { z } from 'zod';
 import {
   closeServer,
@@ -209,6 +210,9 @@ export async function openBrandMediaNativeFixture(input: {
   try {
     const origin = await listen(server);
     cleanup.push(() => closeServer(server));
+    const managed = input.meter
+      ? (await readPlatformModelSettings()).configuration
+      : undefined;
     const cli = createRequire(
       new URL(
         '../../../packages/dsh-web-composition/package.json',
@@ -235,10 +239,19 @@ export async function openBrandMediaNativeFixture(input: {
         capability: relay.capability,
         provider: 'openai-codex',
         model: input.meter ? 'gpt-6.2-sol' : 'brand-media-fixture',
+        ...(managed && {
+          accountModelSelection: { connectionId: managed.connectionId },
+        }),
         modelInfo: {
           provider: 'openai-codex',
           id: input.meter ? 'gpt-6.2-sol' : 'brand-media-fixture',
           name: 'BrandMedia fixture',
+          ...(managed && {
+            reasoning: {
+              efforts: [{ id: ReasoningEffortId('high'), name: 'High' }],
+              defaultEffort: ReasoningEffortId('high'),
+            },
+          }),
         },
       },
     );

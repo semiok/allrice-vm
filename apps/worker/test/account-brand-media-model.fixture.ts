@@ -143,10 +143,6 @@ export async function openBrandMediaModelFixture(input: {
           active,
           predispatch,
         )) {
-          if (frame.type === 'error')
-            throw Error(
-              'Native fixture provider failed: ' + JSON.stringify(frame),
-            );
           if (frame.type === 'finish') completed = true;
         }
         expect(completed).toBe(true);

@@ -620,12 +620,16 @@ export async function nativeProviderFixture(
           baseURL: upstream + '/v1',
           transport: 'sse',
           retryPolicy: { mode: 'normal', maxRetries: 0 },
+          ...(options.codexModel && { reasoning: 'high' as const }),
           models: [
             {
               id: route.model,
               contextWindow: 4096,
               maxTokens: 512,
               input: ['text'],
+              ...(options.codexModel && {
+                reasoningEfforts: { high: 'high' as const },
+              }),
             },
           ],
         },
