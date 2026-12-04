@@ -1,0 +1,92 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { DEntryAccountHostLeaseBusy } from '@allrice/database';
+import type { ModelDispatchRetryBudget } from '@allrice/model-gateway';
+import { PersonVmError } from '@allrice/person-vm';
+
+export class AccountAuthorityLeaseBusy extends PersonVmError {
+  constructor(readonly retryBudget?: ModelDispatchRetryBudget) {
+    super('LEASE_CONFLICT');
+  }
+}
+
+function authorityConnectionBusy(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  if (!('code' in error)) {
+    // pg emits these code-less connection and query errors.
+    return [
+      'Connection terminated unexpectedly',
+      'timeout expired',
+      'Query read timeout',
+    ].includes(error.message);
+  }
+  const { code } = error;
+  return (
+    typeof code === 'string' &&
+    (code.startsWith('08') ||
+      [
+        '57P01',
+        '57P02',
+        '57P03',
+        '53300',
+        '55P03',
+        '57014',
+        '25P04',
+        'CONNECT_TIMEOUT',
+        'CONNECTION_CLOSED',
+        'ECONNREFUSED',
+        'ECONNRESET',
+        'EPIPE',
+      ].includes(code))
+  );
+}
+
+export function accountAuthorityTemporarilyUnavailable(error: unknown) {
+  const reason =
+    error instanceof Error && error.name === 'AbortError' ? error.cause : error;
+  return (
+    (reason instanceof DOMException && reason.name === 'TimeoutError') ||
+    error instanceof AccountAuthorityLeaseBusy ||
+    error instanceof DEntryAccountHostLeaseBusy ||
+    authorityConnectionBusy(reason)
+  );
+}
+
+export async function awaitAccountAuthorityRead<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+) {
+  let waiting = signal;
+  let budget: ModelDispatchRetryBudget | undefined;
+  for (;;) {
+    waiting.throwIfAborted();
+    budget?.assertCurrent();
+    try {
+      const result = await read();
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!accountAuthorityTemporarilyUnavailable(error)) throw error;
+      if (
+        !budget &&
+        error instanceof AccountAuthorityLeaseBusy &&
+        error.retryBudget
+      ) {
+        budget = error.retryBudget;
+        waiting = AbortSignal.any([signal, budget.signal]);
+        waiting.throwIfAborted();
+        budget.assertCurrent();
+      }
+      // These reads have no side effects. Recheck the exact grant after the
+      // temporary deadline or physical lease, without forwarding any bytes.
+      await delay(100, undefined, { signal: waiting }).catch(
+        (reason: unknown) => {
+          // timers/promises wraps the abort reason. Downstream document
+          // retirement needs the exact reason to authorize renewal.
+          waiting.throwIfAborted();
+          throw reason;
+        },
+      );
+    }
+  }
+}
