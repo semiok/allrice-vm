@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import postcss from 'prettier/plugins/postcss';
 
 const parser = postcss.parsers.css;
@@ -18,6 +19,23 @@ const keywords =
   /^(?:none|transparent|currentcolor|inherit|initial|revert(?:-layer)?|unset|auto|normal)$/i;
 const allowedToken =
   /^(?:--(?:dsw-|ar-)[\w-]+|--ds-font-family-code|--dsh-(?:content|code|terminal)-font-(?:size|delta)(?:-secondary)?)$/;
+// Existing token dictionaries supply the literals behind these semantics.
+// Only the byte-exact published sources earn this treatment. A local
+// override in a component stylesheet still follows the usual visual gate.
+const canonicalDefinitions = new Map([
+  [
+    '15716c3ca991a30e1d64481cda76fe3f7744725cd8e4a4add61116e7337078a1',
+    new Set([
+      '--dsw-static-neutral-1000',
+      '--dsw-static-red-100',
+      '--dsw-alias-bg-mask-1',
+    ]),
+  ],
+  [
+    '09a75fcb8bc0f3d53cf6ad56585b17c0f4fc6a3038733a98fd3f0497b5001b23',
+    new Set(['--ar-radius-pill']),
+  ],
+]);
 
 const visualProperty = (property) =>
   colors.test(property) ||
@@ -86,10 +104,10 @@ export function createVisualTracker(knownTokens) {
       references.push({ property, name, report });
   }
   return {
-    inspect(property, value, report) {
+    inspect(property, value, report, canonical = false) {
       if (property.startsWith('--')) {
         const declarations = definitions.get(property) ?? [];
-        declarations.push({ value, report });
+        declarations.push({ value, report, canonical });
         definitions.set(property, declarations);
       } else if (visualProperty(property)) {
         if (hardcodedVisual(property, value)) fail(report);
@@ -110,7 +128,12 @@ export function createVisualTracker(knownTokens) {
         if (seen.has(key)) continue;
         seen.add(key);
         for (const definition of definitions.get(name) ?? []) {
-          if (hardcodedVisual(property, definition.value))
+          const canonical =
+            definition.canonical &&
+            (name === '--ar-radius-pill'
+              ? property.endsWith('radius')
+              : colors.test(property));
+          if (!canonical && hardcodedVisual(property, definition.value))
             fail(definition.report);
           readTokens(property, definition.value, definition.report);
         }
@@ -171,16 +194,70 @@ function readClasses(node, local, classes, restore) {
   }
 }
 
+function* selectorSubjects(node, restore, parent) {
+  if (node.type === 'selector-selector') {
+    const children = node.nodes ?? [];
+    const boundary = children.findLastIndex(
+      (child) => child.type === 'selector-combinator',
+    );
+    if (boundary >= 0) yield '*';
+    for (const child of children.slice(boundary + 1))
+      yield* selectorSubjects(child, restore, parent);
+  } else if (
+    node.type === 'selector-root' ||
+    (node.type === 'selector-pseudo' &&
+      [':is', ':where', ':global', ':local'].includes(node.value))
+  ) {
+    for (const child of node.nodes ?? [])
+      yield* selectorSubjects(child, restore, parent);
+  } else if (node.type === 'selector-nesting') {
+    yield* parent;
+  } else if (node.type === 'selector-class') yield '.' + restore(node.value);
+  else if (node.type === 'selector-universal') yield '*';
+  else if (node.type === 'selector-tag') yield restore(node.value);
+  else if (node.type === 'selector-attribute')
+    yield `[${node.attribute}${node.operator ?? ''}${node.value ?? ''}]`;
+}
+
+function isLocalSelector(node) {
+  if (node.type === 'selector-selector') {
+    let local = true;
+    for (const child of node.nodes ?? []) {
+      if (child.type === 'selector-pseudo' && !child.nodes?.length) {
+        if (child.value === ':global') local = false;
+        if (child.value === ':local') local = true;
+      }
+      if (local && (child.type === 'selector-class' || isLocalSelector(child)))
+        return true;
+    }
+    return false;
+  }
+  return (
+    (node.type === 'selector-root' ||
+      (node.type === 'selector-pseudo' &&
+        [':is', ':where', ':local'].includes(node.value))) &&
+    !!node.nodes?.length &&
+    node.nodes.every(isLocalSelector)
+  );
+}
+
 export function scanCss(css, report = () => {}, tracker) {
   const visuals = tracker ?? createVisualTracker();
+  const canonical = canonicalDefinitions.get(
+    createHash('sha256').update(css).digest('hex'),
+  );
   const tree = parser.parse(css);
   const classes = new Set();
   const imports = [];
-  function visit(node, scope) {
+  const declarations = [];
+  function visit(node, scope, subjects, localSelector) {
     if (node.type === 'css-rule' && node.selector?.type === 'selector-root') {
       const { tree: selector, restore } = decodeSelector(css, node);
       readClasses(selector, true, classes, restore);
+      const selected = [...selectorSubjects(selector, restore, subjects)];
+      if (selected.length > 0) subjects = selected;
       const raw = selectorText(css, node).trim().replace(/\s+/g, ' ');
+      localSelector ||= raw === ':export' || isLocalSelector(selector);
       if (raw === ':export') {
         for (const child of node.nodes ?? []) {
           if (child.type === 'css-decl') classes.add(child.prop);
@@ -211,22 +288,35 @@ export function scanCss(css, report = () => {}, tracker) {
       const property = node.prop.startsWith('--')
         ? node.prop
         : node.prop.toLowerCase();
-      visuals.inspect(property, value, (unknown) =>
-        report(
-          'visual-token',
-          [...scope, node.prop, value],
-          node.source.start.line,
-          `${node.prop}: ${value}${unknown ? ` uses undefined token ${unknown}` : ''}`,
-        ),
+      declarations.push({
+        property,
+        value,
+        scope,
+        subjects,
+        localSelector,
+        line: node.source.start.line,
+      });
+      visuals.inspect(
+        property,
+        value,
+        (unknown) =>
+          report(
+            'visual-token',
+            [...scope, node.prop, value],
+            node.source.start.line,
+            `${node.prop}: ${value}${unknown ? ` uses undefined token ${unknown}` : ''}`,
+          ),
+        canonical?.has(property),
       );
       if (node.prop === 'composes' || node.prop === 'compose-with') {
         const specifier = value.match(/\bfrom\s+["']([^"']+)["']/)?.[1];
         if (specifier) imports.push(specifier);
       }
     }
-    for (const child of node.nodes ?? []) visit(child, scope);
+    for (const child of node.nodes ?? [])
+      visit(child, scope, subjects, localSelector);
   }
-  visit(tree, []);
+  visit(tree, [], [], false);
   if (!tracker) visuals.finish();
-  return { classes, imports };
+  return { classes, imports, declarations, canonical: !!canonical };
 }

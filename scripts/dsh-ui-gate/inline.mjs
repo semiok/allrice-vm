@@ -5,11 +5,40 @@ export function unwrapped(node) {
     node &&
     (ts.isParenthesizedExpression(node) ||
       ts.isAsExpression(node) ||
-      ts.isSatisfiesExpression(node))
+      ts.isSatisfiesExpression(node) ||
+      ts.isNonNullExpression(node) ||
+      ts.isTypeAssertionExpression(node) ||
+      ts.isExpressionWithTypeArguments(node))
   ) {
     node = node.expression;
   }
   return node;
+}
+
+function outerExpression(node) {
+  let expression = node;
+  while (unwrapped(expression.parent) === node) expression = expression.parent;
+  return expression;
+}
+
+function isAssignmentPattern(input) {
+  const expression = outerExpression(input);
+  const parent = expression.parent;
+  if (ts.isBinaryExpression(parent))
+    return (
+      parent.left === expression &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    );
+  if (ts.isForOfStatement(parent) || ts.isForInStatement(parent))
+    return parent.initializer === expression;
+  if (ts.isArrayLiteralExpression(parent)) return isAssignmentPattern(parent);
+  if (
+    (ts.isPropertyAssignment(parent) && parent.initializer === expression) ||
+    ts.isSpreadElement(parent) ||
+    ts.isSpreadAssignment(parent)
+  )
+    return isAssignmentPattern(parent.parent);
+  return false;
 }
 
 export function literal(node) {
@@ -33,6 +62,7 @@ export function nameOf(node, source) {
 function checkerFor(source) {
   const options = {
     jsx: ts.JsxEmit.Preserve,
+    allowJs: true,
     noLib: true,
     noResolve: true,
     types: [],
@@ -53,10 +83,12 @@ export function staticExpressions(source) {
     const parent = node.parent;
     const symbol = ts.isShorthandPropertyAssignment(parent)
       ? checker.getShorthandAssignmentValueSymbol(parent)
-      : checker.getSymbolAtLocation(node);
+      : ts.isExportSpecifier(parent) && !parent.parent.parent.moduleSpecifier
+        ? checker.getExportSpecifierLocalTargetSymbol(parent)
+        : checker.getSymbolAtLocation(node);
     return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
   }
-  function* values(input, visited = new Set()) {
+  function* values(input, visited = new Set(), objectSpread = false) {
     const node = unwrapped(input);
     if (!node || visited.has(node)) return;
     const ancestors = new Set(visited);
@@ -68,19 +100,24 @@ export function staticExpressions(source) {
         ts.isVariableDeclaration(decl) &&
         decl.parent.flags & ts.NodeFlags.Const
       ) {
-        yield* values(decl.initializer, ancestors);
+        yield* values(decl.initializer, ancestors, objectSpread);
       } else yield node;
     } else if (ts.isConditionalExpression(node)) {
-      yield* values(node.whenTrue, ancestors);
-      yield* values(node.whenFalse, ancestors);
+      yield* values(node.whenTrue, ancestors, objectSpread);
+      yield* values(node.whenFalse, ancestors, objectSpread);
     } else if (
       ts.isBinaryExpression(node) &&
       (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
         node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
         node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
     ) {
-      yield* values(node.left, ancestors);
-      yield* values(node.right, ancestors);
+      // The short-circuited branch of an object spread has no enumerable keys.
+      if (
+        !objectSpread ||
+        node.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken
+      )
+        yield* values(node.left, ancestors, objectSpread);
+      yield* values(node.right, ancestors, objectSpread);
     } else if (
       ts.isPropertyAccessExpression(node) ||
       ts.isElementAccessExpression(node)
@@ -91,7 +128,8 @@ export function staticExpressions(source) {
         return;
       }
       const { optional, assignments } = lookup(object, key, ancestors);
-      for (const [, value] of assignments) yield* values(value, ancestors);
+      for (const [, value] of assignments)
+        yield* values(value, ancestors, objectSpread);
       if (optional) yield node;
     } else yield node;
   }
@@ -158,7 +196,7 @@ export function staticExpressions(source) {
     for (const table of propertyTables(input))
       for (const entry of table.values()) yield* entry.assignments;
   }
-  function* styles(object) {
+  function* styles(object, includeDynamic = false) {
     for (const [property, initializer, key] of properties(object)) {
       if (!key) continue;
       const name = key.startsWith('--')
@@ -172,9 +210,108 @@ export function staticExpressions(source) {
             ts.isNumericLiteral(value.operand))
             ? value.getText(source)
             : undefined);
-        if (text !== undefined) yield { node: property, name, text };
+        if (text !== undefined || includeDynamic)
+          yield { node: property, name, text: text ?? value.getText(source) };
       }
     }
   }
-  return { declarationOf, values, lookup, styles };
+  const safeRestUses = new WeakMap();
+  function isStyleFreeRest(declaration) {
+    if (
+      !declaration ||
+      !ts.isBindingElement(declaration) ||
+      !declaration.dotDotDotToken ||
+      !ts.isIdentifier(declaration.name) ||
+      !ts.isObjectBindingPattern(declaration.parent)
+    )
+      return false;
+    if (safeRestUses.has(declaration)) return safeRestUses.get(declaration);
+    const removed = new Set(
+      declaration.parent.elements
+        .filter((item) => !item.dotDotDotToken)
+        .map((item) => nameOf(item.propertyName ?? item.name, source)),
+    );
+    function unsafeUse(node) {
+      if (
+        ts.isIdentifier(node) &&
+        node !== declaration.name &&
+        node.text === declaration.name.text &&
+        declarationOf(node) === declaration
+      ) {
+        const reference = outerExpression(node);
+        const use = reference.parent;
+        if (ts.isJsxSpreadAttribute(use) || ts.isTypeQueryNode(use)) return;
+        if (ts.isSpreadAssignment(use)) return isAssignmentPattern(use.parent);
+        if (
+          ts.isVariableDeclaration(use) &&
+          ts.isObjectBindingPattern(use.name)
+        )
+          return;
+        const [target, key] = member(use);
+        // Passing the object to a call or alias can put removed keys back.
+        // Non-style property reads do not expose the rest object itself.
+        const memberUse = outerExpression(use);
+        const invokesMember =
+          (ts.isCallExpression(memberUse.parent) &&
+            memberUse.parent.expression === memberUse) ||
+          (ts.isTaggedTemplateExpression(memberUse.parent) &&
+            memberUse.parent.tag === memberUse);
+        if (
+          target !== reference ||
+          !key ||
+          key === 'style' ||
+          key === 'className' ||
+          invokesMember
+        )
+          return true;
+      }
+      return ts.forEachChild(node, unsafeUse);
+    }
+    const safe =
+      removed.has('style') && removed.has('className') && !unsafeUse(source);
+    safeRestUses.set(declaration, safe);
+    return safe;
+  }
+
+  function hasKnownStyleKeys(
+    input,
+    { allowStyleFreeRest = false } = {},
+    seen = new Set(),
+  ) {
+    const candidates = [...values(input, new Set(), true)];
+    return (
+      candidates.length > 0 &&
+      candidates.every((node) => {
+        if (seen.has(node)) return false;
+        if (
+          allowStyleFreeRest &&
+          ts.isIdentifier(node) &&
+          isStyleFreeRest(declarationOf(node))
+        )
+          return true;
+        if (
+          node.kind === ts.SyntaxKind.NullKeyword ||
+          (ts.isIdentifier(node) && node.text === 'undefined')
+        )
+          return true;
+        if (!ts.isObjectLiteralExpression(node)) return false;
+        const next = new Set([...seen, node]);
+        return node.properties.every((property) => {
+          if (ts.isSpreadAssignment(property))
+            return hasKnownStyleKeys(
+              property.expression,
+              { allowStyleFreeRest },
+              next,
+            );
+          if (
+            !ts.isPropertyAssignment(property) &&
+            !ts.isShorthandPropertyAssignment(property)
+          )
+            return false;
+          return property.name && nameOf(property.name, source) !== undefined;
+        });
+      })
+    );
+  }
+  return { declarationOf, values, lookup, styles, hasKnownStyleKeys };
 }

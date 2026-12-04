@@ -1,0 +1,44 @@
+{
+  "capabilities": [
+    "packages/dsh-web-composition/src/employee-vocational-",
+    "packages/dsh-web-composition/src/employee-brand-media-shelf",
+    "packages/dsh-web-composition/src/employee-team-task-plugin",
+    "packages/dsh-web-composition/src/employee-new-session-guide",
+    "apps/web/app/chatflow/employee-capabilit",
+    "apps/web/app/chatflow/employee-scene-dialog",
+    "apps/web/app/chatflow/employee-skills-",
+    "apps/web/app/chatflow/employee-skill-source-form",
+    "apps/web/app/chatflow/brand-media/frontend-module-entry"
+  ],
+  "employees": [
+    "apps/web/app/chatflow/4.0/employee-first-start",
+    "apps/web/app/chatflow/4.0/employee-sidebar-management",
+    "apps/web/app/chatflow/employee-create",
+    "apps/web/app/chatflow/employee-entry-status",
+    "apps/web/app/chatflow/employee-details-dialog",
+    "apps/web/app/chatflow/employee-profile-",
+    "apps/web/app/chatflow/employee-persona-card",
+    "apps/web/app/chatflow/employee-archive",
+    "apps/web/app/chatflow/session-rename-dialog",
+    "apps/web/app/chatflow/session-archive",
+    "packages/dsh-web-composition/src/employee-detail-plugins"
+  ],
+  "operations": [
+    "packages/dsh-web-composition/src/employee-automations",
+    "packages/dsh-web-composition/src/employee-brand-media",
+    "packages/dsh-web-composition/src/employee-delegation-team",
+    "packages/dsh-web-composition/src/employee-settings",
+    "packages/dsh-web-composition/src/employee-workbench-settings",
+    "apps/web/app/chatflow/automation-tasks",
+    "apps/web/app/chatflow/once-tasks",
+    "apps/web/app/chatflow/sidebar-settings",
+    "apps/web/app/chatflow/bridge-dialog",
+    "apps/web/app/chatflow/account-password-settings",
+    "apps/web/app/chatflow/computer-settings",
+    "apps/web/app/chatflow/browser-login-settings",
+    "apps/web/app/chatflow/work-automation-settings",
+    "apps/web/app/chatflow/personal-preferences",
+    "apps/web/app/chatflow/brand-media/",
+    "apps/web/app/workspace/mcp/connected-apps"
+  ]
+}
