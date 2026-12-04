@@ -622,6 +622,13 @@ export function createProductionAccountModel(
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
     let subagentGrantRetryUntil: number | undefined;
+    const assertSubagentReadBudget = () => {
+      if (
+        subagentGrantRetryUntil !== undefined &&
+        performance.now() >= subagentGrantRetryUntil
+      )
+        throw Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+    };
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -636,6 +643,9 @@ export function createProductionAccountModel(
         signal.throwIfAborted();
       }
       if (wanted.subagentGrantEpoch) {
+        signal.throwIfAborted();
+        // The transport may have slept since the last contended attempt.
+        assertSubagentReadBudget();
         const grant = await (
           tx
             ? readSubagentPluginGrant(tx, teamEmployee, true)
@@ -643,6 +653,7 @@ export function createProductionAccountModel(
                 readSubagentPluginGrant(read, teamEmployee),
               )
         ).catch((error: unknown) => {
+          signal.throwIfAborted();
           if (error instanceof SubagentPluginReadBusy) {
             const now = performance.now();
             subagentGrantRetryUntil ??= now + 1_500;
@@ -654,8 +665,9 @@ export function createProductionAccountModel(
           }
           throw error;
         });
-        if (grant !== wanted.subagentGrantEpoch) return denied();
         signal.throwIfAborted();
+        if (grant !== wanted.subagentGrantEpoch) return denied();
+        assertSubagentReadBudget();
       }
       await assertTeamGrant(signal, tx);
       if (teamReturnTask && tx) {
