@@ -114,94 +114,91 @@ export function bindEmployeeDelegationSidebar(
     };
   };
 
-  ctx.inject(['sidebarRightTabs'], (scope) => {
-    scope.effect(() =>
-      scope.sidebarRightTabs.register({
-        id: tabKind,
-        kind: tabKind,
-        patterns: [resourcePrefix + '**'],
-        canOpen: (address) => !!resolve(address),
-        title(address) {
-          const target = resolve(address)?.target;
-          const workspace = port.getDirectory()?.workspace;
-          return (
-            (target && workspace
-              ? employeeChoice(workspace, target.employeeInstanceId)
-                  ?.currentVersion.manifest.name
-              : undefined) ?? '协作会话'
-          );
+  ctx.effect(() =>
+    ctx.sidebarRightTabs.register({
+      id: tabKind,
+      kind: tabKind,
+      patterns: [resourcePrefix + '**'],
+      canOpen: (address) => !!resolve(address),
+      title(address) {
+        const target = resolve(address)?.target;
+        const workspace = port.getDirectory()?.workspace;
+        return (
+          (target && workspace
+            ? employeeChoice(workspace, target.employeeInstanceId)
+                ?.currentVersion.manifest.name
+            : undefined) ?? '协作会话'
+        );
+      },
+    }),
+  );
+  ctx.slots.inject('sidebar.right.pane.tab', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.pane.tab',
+        key: tabKind,
+        children: {
+          'conversation.view': { kind: 'list', scope: 'session' },
         },
-      }),
-    );
-    scope.slots.inject('sidebar.right.pane.tab', () =>
-      scope.slots.register(
-        {
-          name: 'sidebar.right.pane.tab',
-          key: tabKind,
-          children: {
-            'conversation.view': { kind: 'list', scope: 'session' },
-          },
-        },
-        function DelegationTab({
-          useTabInfo,
-          ...slots
-        }: PropsRuntime<'sidebar.right.pane.tab'> &
-          PropsRenderSlots<'conversation.view'>) {
-          const { tab } = useTabInfo();
-          const root = useSyncExternalStore(subscribe, () =>
-            resolve(tab.contentId),
-          );
-          const [held, setHeld] = useState<
-            (AuthorizedTab & { reference: SessionReference }) | null
-          >(null);
-          const [failed, setFailed] = useState(false);
-          useEffect(() => {
-            const current = selected();
-            if (!root || !current) return;
-            const stop = new AbortController();
-            const signal = AbortSignal.any([
-              stop.signal,
-              tab.signal,
-              root.signal,
-              current.signal,
-              lifetime,
-            ]);
-            if (signal.aborted) return;
-            try {
-              const reference = scope.sessions.retain(
-                root.target.nativeSessionId as SessionReference['sessionId'],
-                {
-                  source: 'allriceTeamConversation',
-                  signal,
-                },
-              );
-              signal.addEventListener('abort', () => reference.release(), {
-                once: true,
-              });
-              setHeld({ root, signal, reference });
-              setFailed(false);
-            } catch {
-              setFailed(true);
-            }
-            return () => stop.abort();
-          }, [root, tab.signal]);
+      },
+      function DelegationTab({
+        useTabInfo,
+        ...slots
+      }: PropsRuntime<'sidebar.right.pane.tab'> &
+        PropsRenderSlots<'conversation.view'>) {
+        const { tab } = useTabInfo();
+        const root = useSyncExternalStore(subscribe, () =>
+          resolve(tab.contentId),
+        );
+        const [held, setHeld] = useState<
+          (AuthorizedTab & { reference: SessionReference }) | null
+        >(null);
+        const [failed, setFailed] = useState(false);
+        useEffect(() => {
+          const current = selected();
+          if (!root || !current) return;
+          const stop = new AbortController();
+          const signal = AbortSignal.any([
+            stop.signal,
+            tab.signal,
+            root.signal,
+            current.signal,
+            lifetime,
+          ]);
+          if (signal.aborted) return;
+          try {
+            const reference = ctx.sessions.retain(
+              root.target.nativeSessionId as SessionReference['sessionId'],
+              {
+                source: 'allriceTeamConversation',
+                signal,
+              },
+            );
+            signal.addEventListener('abort', () => reference.release(), {
+              once: true,
+            });
+            setHeld({ root, signal, reference });
+            setFailed(false);
+          } catch {
+            setFailed(true);
+          }
+          return () => stop.abort();
+        }, [root, tab.signal]);
 
-          if (!root || failed)
-            return <p role="status">暂时无法查看这段会话。</p>;
-          return (
-            <div className={css.transcript} data-team-conversation="">
-              <p className={css.readOnly} role="status">
-                只读会话
-              </p>
-              {held?.root === root && !held.signal.aborted && (
-                <Conversation {...slots} reference={held.reference} />
-              )}
-            </div>
-          );
-        },
-      ),
-    );
-  });
+        if (!root || failed) return <p role="status">暂时无法查看这段会话。</p>;
+        return (
+          <div className={css.transcript} data-team-conversation="">
+            <p className={css.readOnly} role="status">
+              只读会话
+            </p>
+            {held?.root === root && !held.signal.aborted && (
+              <Conversation {...slots} reference={held.reference} />
+            )}
+          </div>
+        );
+      },
+    ),
+  );
 
   return {
     canOpen: (target: DEntrySelectionInput) => !!findRoot(target),

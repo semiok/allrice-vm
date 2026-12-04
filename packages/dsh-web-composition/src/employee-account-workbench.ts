@@ -133,6 +133,7 @@ export function bindEmployeeAccountWorkbench(
       'workspaces',
       'uiWorkspace',
       'sidebarRight',
+      'sidebarRightTabs',
       'layout',
       'slots',
     ],
