@@ -4,6 +4,7 @@ import {
   closeDEntryAuthorityFeeds,
   createEmployeeInstance,
   createSession,
+  dEntryReleasePolicyKey,
   revokeSession,
   requireEmployeePanelsAccess,
 } from '@allrice/database';
@@ -151,6 +152,12 @@ suite('account stream authority on committed PostgreSQL changes', () => {
         requestId: randomUUID(),
         profile: { name: 'Team authority fixture' },
       });
+      await db`insert into allrice_settings (scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ personId: f.user, organizationId: f.org }],
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
       const identity = await requireEmployeePanelsAccess(
         context,
         { workspaceId: f.workspace, employeeInstanceId: employee.id },

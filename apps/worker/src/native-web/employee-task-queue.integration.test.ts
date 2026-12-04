@@ -3988,9 +3988,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       host,
       b.root.threadId,
       signal,
-      publish,
+      { write: publish },
     );
-    expect(publish).toHaveBeenCalledExactlyOnceWith(board);
+    expect(publish).toHaveBeenCalledExactlyOnceWith(board, new Set());
     expect(board).toMatchObject({
       lead: { employeeName: 'Queue A', threadId: f.a.threadId },
       leadRunning: true,

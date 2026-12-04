@@ -57,6 +57,7 @@ type ConversationTab = {
   root: AccountWorkbenchRoot | undefined;
   source: EmployeeAccountActiveRoot;
   label: string;
+  stop: AbortController;
 };
 type HeldConversation = {
   target: ConversationTab;
@@ -167,6 +168,7 @@ export function bindEmployeeDelegationSidebar(
     const tabs = opened.get(target.source);
     if (tabs?.get(target.member.threadId) === target) {
       tabs.delete(target.member.threadId);
+      target.stop.abort();
       publish();
     }
   }
@@ -284,6 +286,7 @@ export function bindEmployeeDelegationSidebar(
           const signal = AbortSignal.any([
             stop.signal,
             tab.signal,
+            target.stop.signal,
             target.source.signal,
             ...(target.root ? [target.root.signal] : []),
             lifetime,
@@ -403,6 +406,11 @@ export function bindEmployeeDelegationSidebar(
   );
 
   return {
+    releaseForMain(source: EmployeeAccountActiveRoot, nativeSessionId: string) {
+      for (const target of opened.get(source)?.values() ?? []) {
+        if (target.member.nativeSessionId === nativeSessionId) forget(target);
+      }
+    },
     update(source: EmployeeAccountActiveRoot, team: DEntryDelegationTeam) {
       const current = opened.get(source);
       if (!current) return;
@@ -450,6 +458,7 @@ export function bindEmployeeDelegationSidebar(
       opened.set(current, tabs);
       const existing = tabs.get(member.threadId);
       if (!existing || existing.root !== root) {
+        if (existing) forget(existing);
         const label = member.employeeName;
         const labels = new Set([...tabs.values()].map((tab) => tab.label));
         let unique = label;
@@ -460,6 +469,7 @@ export function bindEmployeeDelegationSidebar(
           root,
           source: current,
           label: unique,
+          stop: new AbortController(),
         });
         publish();
       }

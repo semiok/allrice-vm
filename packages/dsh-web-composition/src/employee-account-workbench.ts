@@ -148,6 +148,8 @@ export function bindEmployeeAccountWorkbench(
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
       let selected: EmployeeAccountActiveRoot | null = null;
+      let teamSidebar:
+        ReturnType<typeof bindEmployeeDelegationSidebar> | undefined;
       let request:
         | {
             controller: AbortController;
@@ -370,6 +372,10 @@ export function bindEmployeeAccountWorkbench(
         try {
           try {
             if (source === 'initial') native.layout.beginNavigation();
+            // Release the previous team's retain before rc.2 reuses this
+            // Session for the primary workspace.
+            if (previous.selected)
+              teamSidebar?.releaseForMain(previous.selected, nativeSessionId);
             native.uiWorkspace.openSession(id);
           } catch (reason) {
             clearNext();
@@ -786,18 +792,19 @@ export function bindEmployeeAccountWorkbench(
             ?.workspace.sessions.some(
               (thread) => thread.id === threadId && thread.teamSession,
             ) ?? false;
+        teamSidebar = bindEmployeeDelegationSidebar(
+          native,
+          port,
+          selection,
+          teamDock,
+          isTeamSession,
+          active,
+        );
         bindEmployeeDelegationTeam(
           native,
           teamDock,
           port.readDelegationTeam,
-          bindEmployeeDelegationSidebar(
-            native,
-            port,
-            selection,
-            teamDock,
-            isTeamSession,
-            active,
-          ),
+          teamSidebar,
           isTeamSession,
           (id) =>
             employeeFor(id)?.currentVersion.manifest.appearance?.accentColor,

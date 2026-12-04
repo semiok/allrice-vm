@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import {
   DEntryDelegationOriginSchema,
   DEntryDelegationTeamSchema,
+  hasDEntryPersonRelease,
+  type DEntryAccountDirectory,
   type DEntryAccountHostKey,
   type DEntryDelegationOrigin,
   type DEntryDelegationTeam,
@@ -15,6 +17,7 @@ import { DataAccessError } from './data.ts';
 import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
+import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import {
   EmployeeInstanceError,
   getEmployeeInstance,
@@ -160,14 +163,20 @@ export async function readDEntryDelegationEmployee(
   };
 }
 
-/** Account document read. It never opens a native scope or takes a Host
- * write lock, including while a colleague is running a model turn. */
+type TeamDelivery = {
+  targetThreadId?: string;
+  directoryRoots?: DEntryAccountDirectory['roots'];
+  write(team: DEntryDelegationTeam, ordinaryRoots: ReadonlySet<string>): void;
+};
+
+/** Read account delegation roots without opening a native scope. A delivery
+ * callback runs synchronously while its source and recipient are still pinned. */
 export async function readDEntryDelegationTeam(
   context: RequestContext,
   host: DEntryAccountHostKey,
   threadId: string,
   signal: AbortSignal,
-  publish?: (team: DEntryDelegationTeam) => void,
+  delivery?: TeamDelivery,
 ) {
   const deny = () => new DataAccessError('authorization_denied');
   if (
@@ -260,7 +269,7 @@ export async function readDEntryDelegationTeam(
           organizationId: host.organizationId,
           personId: host.personId,
         },
-        publish !== undefined,
+        delivery !== undefined,
       ))
     )
       throw deny();
@@ -272,7 +281,9 @@ export async function readDEntryDelegationTeam(
     const leadRoot = delegated ? upstream : selected;
     const lead = leadRoot && (await participant(leadRoot));
     if (!lead || !leadRoot) throw deny();
-    const [activity] = await tx<{ running: boolean }[]>`
+    const [activity] = delivery?.targetThreadId
+      ? []
+      : await tx<{ running: boolean }[]>`
       select exists (
         select 1 from allrice_d_entry_task_queue
         where person_id=${host.personId} and organization_id=${host.organizationId}
@@ -303,6 +314,7 @@ export async function readDEntryDelegationTeam(
       where q.person_id=${host.personId} and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
         and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
         and q.input->'delegation'->>'nativeSessionId'=${leadRoot.nativeSessionId}
+        ${delivery?.targetThreadId ? tx`and q.thread_id=${delivery.targetThreadId}` : tx``}
       order by q.position desc`;
     const tasks = [];
     for (const member of members) {
@@ -316,18 +328,31 @@ export async function readDEntryDelegationTeam(
           description: (member.description ?? '').slice(0, 1000),
         });
     }
-    // For a buffered HTTP response, share-lock the exact roots and their
-    // assignment rows through the synchronous bytes write. Revocation writes
-    // cannot commit between the final authorization read and that write.
-    if (publish) {
+    await assertDEntryAccountHostWriter(tx, host, true, true);
+    const board = DEntryDelegationTeamSchema.parse({
+      lead,
+      leadRunning: activity?.running === true,
+      tasks,
+    });
+    if (delivery) {
+      if (
+        !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
+      )
+        throw deny();
+
+      // Recheck both the team and any buffered ordinary catalog roots under the
+      // same locks. A removed ordinary session is simply omitted.
+      const required = [selected, lead, ...tasks];
       const rootsToPublish = [
-        ...new Set([
-          selected.threadId,
-          lead.threadId,
-          ...tasks.map((task) => task.threadId),
-        ]),
+        ...new Set(
+          [...required, ...(delivery.directoryRoots ?? [])].map(
+            ({ threadId }) => threadId,
+          ),
+        ),
       ];
-      const current = await tx`select n.thread_id
+      const rows = await tx<
+        { thread_id: string; native_session_id: string }[]
+      >`select n.thread_id,n.native_session_id
         from allrice_d_entry_employee_sessions n
         join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
           and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
@@ -345,17 +370,30 @@ export async function readDEntryDelegationTeam(
           and n.vm_id=${host.vmId} and n.parent_native_session_id is null
           and n.thread_id=any(${rootsToPublish}::uuid[])
         order by n.thread_id for share of n,s,i,a,e`;
-      if (current.length !== rootsToPublish.length) throw deny();
+      const locked = new Map(
+        rows.map((row) => [row.thread_id, row.native_session_id]),
+      );
+      const isLocked = (root: Pick<Root, 'threadId' | 'nativeSessionId'>) =>
+        locked.get(root.threadId) === root.nativeSessionId;
+      if (!required.every(isLocked)) throw deny();
+      const ordinary = new Set(
+        (delivery.directoryRoots ?? [])
+          .filter(isLocked)
+          .map(({ threadId }) => threadId),
+      );
+      // Capturing our monotonic time before the query conservatively includes
+      // transit delay when checking the existing login's natural expiry.
+      const checkedAt = performance.now();
+      const [login] = await tx<{ remaining: number }[]>`select
+        (1000 * extract(epoch from (expires_at - clock_timestamp())))::double precision as remaining
+        from allrice_sessions where id=${context.sessionId} and user_id=${host.personId}
+          and revoked_at is null`;
+      signal.throwIfAborted();
+      if (!login || performance.now() - checkedAt >= login.remaining)
+        throw deny();
+      delivery.write(board, ordinary);
     }
     signal.throwIfAborted();
-    await assertDEntryAccountHostWriter(tx, host, true, true);
-    signal.throwIfAborted();
-    const board = DEntryDelegationTeamSchema.parse({
-      lead,
-      leadRunning: activity?.running === true,
-      tasks,
-    });
-    publish?.(board);
     return board;
   });
 }

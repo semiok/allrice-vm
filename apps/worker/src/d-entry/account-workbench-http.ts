@@ -186,6 +186,7 @@ export interface DEntryAccountDocument {
       frame: string,
       assertObserved?: () => void,
       caller?: AbortSignal,
+      publish?: (write: () => void) => Promise<void>,
     ): Promise<void>;
     publish(directory: DEntryAccountDirectory): Promise<void>;
   }): Promise<void>;
@@ -1015,17 +1016,29 @@ export function createDEntryAccountWorkbenchHandlers(
           current: currentOrClose,
           incoming,
           publish,
-          async send(frame, assertObserved, caller) {
+          async send(frame, assertObserved, caller, publish) {
             const delivery = caller
               ? AbortSignal.any([active, caller])
               : active;
             if (!assertObserved)
               await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
-            delivery.throwIfAborted();
-            if (dependencies.owner() !== owner) throw unavailable();
-            assertObserved?.();
-            await send(frame);
+            const write = () => {
+              delivery.throwIfAborted();
+              if (dependencies.owner() !== owner) throw unavailable();
+              assertObserved?.();
+              return send(frame);
+            };
+            if (!publish) return write();
+            let pending: Promise<void> | undefined;
+            await publish(() => {
+              pending = write();
+              // Observe a transport failure while the read transaction is
+              // still releasing its locks.
+              void pending.catch(() => {});
+            });
+            if (!pending) throw denied();
+            await pending;
           },
         });
       } finally {

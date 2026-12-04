@@ -299,21 +299,26 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         });
       expect(acquire).toHaveBeenCalledTimes(dispatched);
 
-      const withdraw = () => {
+      const withdraw = (notify = true) => {
         if (changedScope !== 'target') {
           roster.mockRejectedValue(
             new database.DataAccessError('authorization_denied'),
           );
         } else {
           roster.mockImplementation(
-            async (_context, _host, _thread, _signal, publish) => {
+            async (_context, _host, _thread, _signal, delivery) => {
               const current = { ...team, tasks: [] };
-              publish?.(current);
+              delivery?.write(
+                current,
+                new Set(
+                  delivery.directoryRoots?.map(({ threadId }) => threadId),
+                ),
+              );
               return current;
             },
           );
         }
-        for (const change of authorityChanged) change();
+        if (notify) for (const change of authorityChanged) change();
       };
       // Commit the withdrawal while the final HTTP guard is pinning A1.
       const guarded = await teamHistory();
@@ -349,8 +354,13 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
           signal: stop.signal,
           current: async () => context,
           publish: async () => {},
-          send: async (frame) => {
-            frames.push(JSON.parse(frame));
+          send: async (frame, check, _caller, publish) => {
+            const write = () => {
+              check?.();
+              frames.push(JSON.parse(frame));
+            };
+            if (publish) await publish(write);
+            else write();
           },
           incoming: (async function* () {
             yield {
@@ -382,7 +392,8 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
           streamId: 'team-history',
           value: { marker: 'permitted' },
         });
-      withdraw();
+      // The database withdrawal commits before its LISTEN hint is received.
+      withdraw(false);
       nextFrame.resolve();
       await expect.poll(() => authorityChanged.size).toBe(0);
       expect(frames).not.toContainEqual({

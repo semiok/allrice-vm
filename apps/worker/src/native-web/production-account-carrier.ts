@@ -968,6 +968,39 @@ export function createProductionAccountCarrier(
       );
     type AccountInvocation = Awaited<ReturnType<typeof invocation>>;
 
+    async function publishTeamHistory(
+      context: RequestContext,
+      resource: AccountInvocation['resource'],
+      sourceThreadId: string,
+      signal: AbortSignal,
+      write: () => void,
+    ) {
+      await readDEntryDelegationTeam(
+        context,
+        native.host,
+        sourceThreadId,
+        signal,
+        {
+          targetThreadId: resource.target.threadId,
+          write(board) {
+            if (
+              !membersOf(board).some(
+                (member) =>
+                  member.nativeSessionId === resource.nativeSessionId &&
+                  member.threadId === resource.target.threadId &&
+                  member.workspaceId === resource.target.workspaceId &&
+                  member.employeeInstanceId ===
+                    resource.target.employeeInstanceId,
+              )
+            )
+              throw denied();
+            signal.throwIfAborted();
+            write();
+          },
+        },
+      );
+    }
+
     function confirmTeamRead(
       reply: Response,
       context: RequestContext,
@@ -997,25 +1030,13 @@ export function createProductionAccountCarrier(
             !sameDEntryIdentity(resource.proof.identity, first.proof.identity)
           )
             throw denied();
-          await readDEntryDelegationTeam(
+          if (!teamThreadId) throw denied();
+          await publishTeamHistory(
             context,
-            native.host,
-            selection.threadId,
+            resource,
+            teamThreadId,
             active,
-            (board) => {
-              if (
-                !membersOf(board).some(
-                  (member) =>
-                    member.nativeSessionId === resource.nativeSessionId &&
-                    member.threadId === resource.target.threadId &&
-                    member.workspaceId === resource.target.workspaceId &&
-                    member.employeeInstanceId ===
-                      resource.target.employeeInstanceId,
-                )
-              )
-                throw denied();
-              write();
-            },
+            write,
           );
         },
         release() {},
@@ -1157,7 +1178,7 @@ export function createProductionAccountCarrier(
               native.host,
               threadId,
               scoped,
-              deliver ? publish : undefined,
+              deliver ? { write: publish } : undefined,
             );
             if (!deliver) publish(board);
             return board;
@@ -1762,6 +1783,7 @@ export function createProductionAccountCarrier(
               DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
             );
             const selectedRoot = selection;
+            const selectedFocus = goalSelection.signal;
             if (method === 'settings/mutate') localeMutationArgs.parse(args);
             const catalogTarget =
               method === 'commands/list'
@@ -1860,14 +1882,22 @@ export function createProductionAccountCarrier(
                   const team = teamCatalog;
                   if (
                     current &&
-                    team?.sessions.size &&
+                    team?.signal === selectedFocus &&
+                    team.sessions.size &&
                     !result.attachments.length
                   )
                     accountResponseGuard.set(reply, {
                       async publish(write, final) {
                         const active = AbortSignal.any([signal, final]);
-                        const currentAtWrite = await directory(context, active);
-                        const publish = (peers?: ReadonlySet<string>) => {
+                        const focused = AbortSignal.any([
+                          active,
+                          selectedFocus,
+                        ]);
+                        const publish = (
+                          ordinary: DEntryAccountDirectory,
+                          peers?: ReadonlySet<string>,
+                        ) => {
+                          active.throwIfAborted();
                           write(
                             JSON.stringify({
                               type: 'server-response',
@@ -1877,7 +1907,7 @@ export function createProductionAccountCarrier(
                                 value: projectAccountCatalog(
                                   method,
                                   result.value,
-                                  currentAtWrite,
+                                  ordinary,
                                   undefined,
                                   peers,
                                 ),
@@ -1885,39 +1915,52 @@ export function createProductionAccountCarrier(
                             }),
                           );
                         };
-                        const focused = AbortSignal.any([active, team.signal]);
-                        if (focused.aborted) {
-                          active.throwIfAborted();
-                          publish();
-                          return;
-                        }
                         let published = false;
-                        try {
-                          await readDEntryDelegationTeam(
-                            context,
-                            native.host,
-                            selectedRoot.threadId,
-                            focused,
-                            (board) => {
-                              const peers = new Set(
-                                membersOf(board)
-                                  .filter(
-                                    (member) =>
-                                      member.workspaceId !==
-                                        input.workspaceId &&
-                                      team.sessions.has(member.nativeSessionId),
-                                  )
-                                  .map((member) => member.nativeSessionId),
-                              );
-                              published = true;
-                              publish(peers);
-                            },
-                          );
-                        } catch (error) {
-                          if (published) throw error;
-                          active.throwIfAborted();
-                          publish();
+                        if (!focused.aborted) {
+                          try {
+                            const ordinary = await directory(context, focused);
+                            await readDEntryDelegationTeam(
+                              context,
+                              native.host,
+                              selectedRoot.threadId,
+                              focused,
+                              {
+                                directoryRoots: ordinary.roots,
+                                write(board, locked) {
+                                  focused.throwIfAborted();
+                                  const peers = new Set(
+                                    membersOf(board)
+                                      .filter(
+                                        (member) =>
+                                          member.workspaceId !==
+                                            input.workspaceId &&
+                                          team.sessions.has(
+                                            member.nativeSessionId,
+                                          ),
+                                      )
+                                      .map((member) => member.nativeSessionId),
+                                  );
+                                  published = true;
+                                  publish(
+                                    {
+                                      ...ordinary,
+                                      roots: ordinary.roots.filter(
+                                        ({ threadId }) => locked.has(threadId),
+                                      ),
+                                    },
+                                    peers,
+                                  );
+                                },
+                              },
+                            );
+                            return;
+                          } catch (error) {
+                            if (published) throw error;
+                          }
                         }
+                        // Losing the independent team proof must not suppress
+                        // the regular same-workspace catalog.
+                        publish(await directory(context, active));
                       },
                       release() {},
                     });
@@ -2003,12 +2046,17 @@ export function createProductionAccountCarrier(
                 };
                 // Native failure still needs its own error frame. Only the
                 // browser's cancel may discard a pending scoped delivery.
-                const send = (value: unknown, assertObserved?: () => void) =>
+                const send = (
+                  value: unknown,
+                  assertObserved?: () => void,
+                  publish?: (write: () => void) => Promise<void>,
+                ) =>
                   socket
                     .send(
                       JSON.stringify(value),
                       assertObserved,
                       browserCancel.signal,
+                      publish,
                     )
                     .catch((error: unknown) => {
                       if (!browserCancel.signal.aborted) throw error;
@@ -2570,6 +2618,20 @@ export function createProductionAccountCarrier(
                                     throw new FollowAuthorityPending();
                                   guard(true);
                                 },
+                                checked?.resource.teamSource && teamThreadId
+                                  ? (write) =>
+                                      publishTeamHistory(
+                                        context,
+                                        checked.resource,
+                                        teamThreadId,
+                                        AbortSignal.any([
+                                          delivery,
+                                          browserCancel.signal,
+                                          checked.resource.teamSource!,
+                                        ]),
+                                        write,
+                                      )
+                                  : undefined,
                               );
                             }, delivery);
                           } else

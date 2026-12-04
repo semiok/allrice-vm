@@ -31,6 +31,8 @@ type Trace = {
   setTheme(value: 'light' | 'dark'): void;
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
   retained(nativeId: string): number;
+  captureSidebarSession(): void;
+  replacedSidebarSession(): boolean;
   refreshDirectory(): void;
   revokeTeamGrant(): void;
   inspect(): {
@@ -699,8 +701,9 @@ suite(
               'warmRootKnown',
               'cancelColdRootKnown',
               'teamSidebar',
+              'teamPromotion',
             ] as const) {
-              const roster = mode === 'teamSidebar';
+              const roster = mode === 'teamSidebar' || mode === 'teamPromotion';
               const fixture = accountFixture(
                 roster
                   ? [teamLead, roots[1]!, { ...roots[0]!, employee: 'c' }]
@@ -737,7 +740,7 @@ suite(
                 let serverThread = first.threadId;
                 let mismatchedRow = false;
                 const initial =
-                  mode === 'coldRootUnknown' || roster
+                  mode === 'coldRootUnknown' || mode === 'teamSidebar'
                     ? {
                         ...bootstrap,
                         directory: { ...bootstrap.directory, roots: [first] },
@@ -765,20 +768,21 @@ suite(
                         json: { ...bootstrap.directory, revision: 2 },
                       }),
                   );
-                  await page.route('**/api/session/list', async (route) => {
-                    if (waitForCatalog) {
-                      catalogReads++;
-                      await catalog.promise;
-                      return route.fallback();
-                    }
-                    const response = await route.fetch();
-                    const json = await response.json();
-                    json.result.value.items = json.result.value.items.filter(
-                      ({ sessionId }: { sessionId: string }) =>
-                        sessionId !== target.nativeSessionId,
-                    );
-                    await route.fulfill({ response, json });
-                  });
+                  if (mode === 'teamSidebar')
+                    await page.route('**/api/session/list', async (route) => {
+                      if (waitForCatalog) {
+                        catalogReads++;
+                        await catalog.promise;
+                        return route.fallback();
+                      }
+                      const response = await route.fetch();
+                      const json = await response.json();
+                      json.result.value.items = json.result.value.items.filter(
+                        ({ sessionId }: { sessionId: string }) =>
+                          sessionId !== target.nativeSessionId,
+                      );
+                      await route.fulfill({ response, json });
+                    });
                 }
                 await page.route(
                   '**/api/v1/d-entry/account/select',
@@ -892,6 +896,46 @@ suite(
                     { cause },
                   );
                 });
+                if (mode === 'teamPromotion') {
+                  release.resolve();
+                  await page
+                    .getByRole('button', { name: '智能体团队', exact: true })
+                    .click();
+                  await page
+                    .getByRole('dialog', { name: '智能体团队' })
+                    .getByRole('button', { name: /^数据分析/ })
+                    .click();
+                  await page
+                    .locator('[data-team-conversation]:visible')
+                    .getByText('A6-b-start A6-b-complete', { exact: true })
+                    .waitFor();
+                  await page.evaluate(() =>
+                    window.__delegationNavigation.captureSidebarSession(),
+                  );
+                  const targetThread = page.getByRole('treeitem', {
+                    name: /同事的独立复核/,
+                  });
+                  if (!(await targetThread.isVisible()))
+                    await page
+                      .getByRole('treeitem', { name: /^数据分析/ })
+                      .click();
+                  await targetThread.click();
+                  await composer(page, target.nativeSessionId).waitFor();
+                  expect(
+                    await page.evaluate(() =>
+                      window.__delegationNavigation.replacedSidebarSession(),
+                    ),
+                  ).toBe(true);
+                  expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                    target.threadId,
+                  );
+                  expect(
+                    await page
+                      .locator('[data-team-conversation]:visible')
+                      .count(),
+                  ).toBe(0);
+                  continue;
+                }
                 if (roster) {
                   expect(
                     await page.evaluate(

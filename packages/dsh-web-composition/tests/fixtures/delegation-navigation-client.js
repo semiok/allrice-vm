@@ -15,6 +15,7 @@ window.__ModuleLoader__.load({
       const selection = ctx.allriceEmployeeAccountSelection;
       let cold = { sessions: false, workspaces: false };
       const observedWaiters = new Set();
+      let sidebarSession;
 
       // Hold the two catalog projections back independently of HTTP select.
       // The Host, native UI and tool card still run in the installed profile.
@@ -112,6 +113,16 @@ window.__ModuleLoader__.load({
         },
         retained(id) {
           return ctx.sessions.retainInfo(id).getSnapshot().referenceCount;
+        },
+        captureSidebarSession() {
+          sidebarSession = ctx.sessions.binding(
+            target.nativeSessionId,
+          )?.session;
+          if (!sidebarSession) throw Error('Missing retained sidebar session');
+        },
+        replacedSidebarSession() {
+          const current = ctx.sessions.binding(target.nativeSessionId)?.session;
+          return !!current && current !== sidebarSession;
         },
         refreshDirectory() {
           workbench.sidebar.management.onSessionChanged();
