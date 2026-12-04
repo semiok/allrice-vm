@@ -80,7 +80,7 @@ export function createProductionAccountIdle(input: {
     host: DEntryAccountHostKey,
     connection: AbortSignal,
   ) {
-    if (connection.aborted || !input.enabled(host)) return;
+    if (connection.aborted) return;
     const { personId } = host;
     const pages =
       browsers.get(personId) ?? new Map<AbortSignal, BrowserPresence>();
@@ -118,6 +118,17 @@ export function createProductionAccountIdle(input: {
       else if (sameDEntryAccountHost(entry.host, host)) present = true;
     }
     return present;
+  }
+
+  function assertBrowserQuiet(host: DEntryAccountHostKey) {
+    if (hasBrowserPresence(host)) throw new PersonVmError('VM_ACTIVE');
+    if (
+      [...pending].some(
+        ({ host: checkingHost, checking }) =>
+          !checking.aborted && sameDEntryAccountHost(checkingHost, host),
+      )
+    )
+      throw unavailable();
   }
 
   function trackBrowserPresence(
@@ -387,6 +398,7 @@ export function createProductionAccountIdle(input: {
     withIdleFence,
     observeBrowserPresence,
     trackBrowserPresence,
+    assertBrowserQuiet,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };

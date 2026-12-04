@@ -89,6 +89,7 @@ import { renderEmployeeInstructions } from '../native-web/employee-instructions.
 import { createProductionAccountCarrier } from '../native-web/production-account-carrier.js';
 import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
+import { stopAccountForUpgrade } from './host-lifecycle/account-upgrade-drain.js';
 import type {
   ProductionAccountControlService,
   ProductionAccountModelOwner,
@@ -1146,23 +1147,22 @@ export function createProductionPersonVmHost(input: {
           waitForStartupMemory: input.account.waitForStartupMemory,
           recover: accountControl.recover,
           restoreEgress: restoreAccountEgress,
-          ...(providers.configuration.lifecycle.idleStopEnabled === true && {
-            idle: {
-              idleMs: providers.platform.idleMs,
-              sampleIntervalMs:
-                providers.configuration.lifecycle.idleSampleIntervalMs ??
-                DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
-              enabled: (binding) => {
-                const owned = ownedVms.get(binding.personId);
-                return (
-                  !pauseIdle &&
-                  Boolean(
-                    owned?.stopNative && sameVmBinding(owned.binding, binding),
-                  )
-                );
-              },
+          idle: {
+            idleMs: providers.platform.idleMs,
+            sampleIntervalMs:
+              providers.configuration.lifecycle.idleSampleIntervalMs ??
+              DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
+            enabled: (binding) => {
+              const owned = ownedVms.get(binding.personId);
+              return (
+                providers!.configuration.lifecycle.idleStopEnabled === true &&
+                !pauseIdle &&
+                Boolean(
+                  owned?.stopNative && sameVmBinding(owned.binding, binding),
+                )
+              );
             },
-          }),
+          },
           openCarrier: createProductionAccountCarrier(
             accountControl.openNativeDocument,
           ),
@@ -1988,6 +1988,14 @@ export function createProductionPersonVmHost(input: {
                 leaseEpoch: row.leaseEpoch,
               };
               const drain = async () => {
+                if (accountWorkbench)
+                  return stopAccountForUpgrade({
+                    vm,
+                    binding,
+                    signal: deadline,
+                    authorize,
+                    assertNoCommittedWake,
+                  });
                 const startup = requireStartup();
                 return vm.stopRunningForUpgrade(
                   binding,

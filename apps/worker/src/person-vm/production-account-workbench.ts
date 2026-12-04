@@ -18,6 +18,7 @@ import {
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   type PersonVmBinding,
+  type PersonVmService,
 } from '@allrice/person-vm';
 import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
@@ -33,6 +34,7 @@ import {
 import { accountControlDiagnostic } from '../native-web/startup-diagnostic.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
+import { createAccountUpgradeActivity } from './host-lifecycle/account-upgrade-drain.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
 import type { createProductionPersonVmAuthority } from './production-authority.js';
 
@@ -55,7 +57,7 @@ export function createProductionAccountWorkbench(input: {
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
   recover?: RuntimeOptions['recover'];
   restoreEgress?: RuntimeOptions['restoreEgress'];
-  idle?: {
+  idle: {
     idleMs: number;
     sampleIntervalMs: number;
     enabled(host: PersonVmBinding): boolean;
@@ -97,21 +99,27 @@ export function createProductionAccountWorkbench(input: {
     return proof;
   }
 
-  const idle: ReturnType<typeof createProductionAccountIdle> | undefined =
-    input.idle &&
-    createProductionAccountIdle({
-      native: input.control,
-      account: input.store,
-      store: input.vm.store,
-      idleMs: input.idle.idleMs,
-      sampleIntervalMs: input.idle.sampleIntervalMs,
-      enabled: input.idle.enabled,
-      leaseTtlMs: input.vm.leaseTtlMs,
-      now: input.vm.now,
-      service: () => runtime.service,
-    });
+  const idle = createProductionAccountIdle({
+    native: input.control,
+    account: input.store,
+    store: input.vm.store,
+    ...input.idle,
+    leaseTtlMs: input.vm.leaseTtlMs,
+    now: input.vm.now,
+    service: (): Pick<PersonVmService, 'stopIdleAccount'> => runtime.service,
+  });
   const runtime = createStageAAccountPersonVm(
-    { ...input.vm, native, disk },
+    {
+      ...input.vm,
+      native,
+      disk,
+      upgradeActivity: createAccountUpgradeActivity({
+        vmStore: input.vm.store,
+        accountStore: input.store,
+        native: input.control,
+        assertBrowserQuiet: idle.assertBrowserQuiet,
+      }),
+    },
     {
       resolveLaunchProfile,
       memoryGuestPlan,
@@ -120,7 +128,7 @@ export function createProductionAccountWorkbench(input: {
       control: input.control,
       lifetime: input.lifetime,
       readPhysicalStop,
-      withIdleFence: idle?.withIdleFence,
+      withIdleFence: idle.withIdleFence,
       recover: input.recover,
       restoreEgress: input.restoreEgress,
       onSupervisorError: report,
@@ -262,7 +270,7 @@ export function createProductionAccountWorkbench(input: {
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
     waitForStartupMemory: input.waitForStartupMemory,
-    trackBrowserPresence: idle?.trackBrowserPresence,
+    trackBrowserPresence: idle.trackBrowserPresence,
     startFirstVm: startFirstAccount,
     async resumeRunningVm(context, signal, identity) {
       if (!input.restoreEgress) return false;
@@ -360,7 +368,7 @@ export function createProductionAccountWorkbench(input: {
   let closing: Promise<void> | undefined;
   return {
     runtime,
-    stoppingIdle: () => idle?.stopping() ?? false,
+    stoppingIdle: idle.stopping,
     publish() {
       if (closing || uninstall)
         throw Error('D_ENTRY_ACCOUNT_WORKBENCH_NOT_PUBLISHABLE');
@@ -372,7 +380,7 @@ export function createProductionAccountWorkbench(input: {
       void runtime.watchAccount(personId, report).catch(report);
     },
     async confirmPhysicalStop(binding: PersonVmBinding, signal: AbortSignal) {
-      idle?.forget(binding.personId);
+      idle.forget(binding.personId);
       const row = await input.store.read(binding.personId);
       if (!row || !sameDEntryAccountVm(row.key, binding)) return;
       const proof = await readPhysicalStop(row.key, signal);
