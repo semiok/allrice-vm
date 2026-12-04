@@ -24,6 +24,10 @@ import {
   readAccountWorkbenchAppearance,
 } from './account-workbench-appearance';
 import {
+  accountWorkbenchEntryScript,
+  accountWorkbenchLoading,
+} from './account-workbench-loading';
+import {
   accountBootstrapSchema,
   accountDirectorySchema,
   accountBundleSchema,
@@ -531,7 +535,8 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       appearance,
       input.context.actor.id,
     );
-    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
+    const entry = accountWorkbenchEntryScript(assets.root + required.at(-1));
+    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlay}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
     return reply(
       new Response(html, {
         headers: {

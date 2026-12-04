@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AppearanceSchema, type Appearance } from '@allrice/contracts';
 import { z } from 'zod';
 import { accountWorkbenchAppearance } from '../theme/account-workbench-appearance';
+import { accountEntryWaitingPalette } from './account-entry-waiting-style';
 
 const settingsReply = z.object({
   type: z.literal('server-response'),
@@ -73,8 +74,8 @@ export function accountWorkbenchAppearanceMarkup(
       ? `document.body.toggleAttribute('data-ds-dark-theme', matchMedia('(prefers-color-scheme: dark)').matches);`
       : '';
   // Match rc.2's boot canvas until its original presenter installs tokens.
-  const canvas =
-    '<style>:root{--ar-account-boot-bg:#fff}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:#151517}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:#151517}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>';
+  const { light, dark } = accountEntryWaitingPalette;
+  const canvas = `<style>:root{--ar-account-boot-bg:${light.background}}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:${dark.background}}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:${dark.background}}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>`;
   return {
     root: appearance ? ` data-ds-theme-source="${appearance}"` : '',
     head: appearance
