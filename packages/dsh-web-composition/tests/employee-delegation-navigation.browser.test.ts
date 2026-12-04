@@ -230,7 +230,7 @@ async function accountBrowserBundle() {
             },
             antCollab: board ? async (_root, wanted) => {
               if (!granted) throw Error('Team plugin revoked');
-              if (wanted) teamState = { enabled: wanted.enabled, revision: teamState.revision + 1 };
+              if (wanted && 'enabled' in wanted) teamState = { enabled: wanted.enabled, revision: teamState.revision + 1 };
               return { ...teamState, grantEpoch, rootProof: 'A'.repeat(43) };
             } : undefined,
             loginSessionId: undefined,
@@ -1358,6 +1358,7 @@ suite(
                             enabled: false,
                             revision: 0,
                             grantEpoch: randomUUID(),
+                            rootProof: 'A'.repeat(43),
                           },
                         },
                       },
