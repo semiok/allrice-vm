@@ -48,6 +48,8 @@ suite('installed AllRice native Web composition', () => {
             id: 'agent-default-model',
             config: { provider: 'r2-browser-fixture', model: 'fixture-sol' },
           },
+          // The live-turn assertions below exercise the detailed statistics.
+          { id: 'ui-chat', config: { performanceUsage: 'detailed' } },
         ],
       },
     });

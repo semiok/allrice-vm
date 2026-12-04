@@ -286,7 +286,7 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   const { system, styles } = await coldProfile();
   const allrice = (await system.import('@allrice/dsh-web-composition')) as {
     inject: string[];
-    apply: (ctx: Cordis.Context) => void;
+    apply: (ctx: Cordis.Context) => Promise<void>;
     bindEmployeeSidebar: (
       ctx: Cordis.Context,
       port: EmployeeSidebarPort,
@@ -334,6 +334,10 @@ it('keeps one native settings shell and schedules while the real AllRice declara
     'remote.schedule': remote.schedule,
     configForms: {
       developerTools: { enabled: constant(false), setEnabled: vi.fn() },
+      describe: () => ({
+        ...constant({ status: 'ready' }),
+        ensure: () => Promise.resolve(),
+      }),
     },
     shortcuts: {
       catalog: constant([]),
