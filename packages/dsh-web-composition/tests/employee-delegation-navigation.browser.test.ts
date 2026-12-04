@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, type Page } from 'playwright-core';
+import { chromium, type Locator, type Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { AccountBootstrap } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import { createBrowserArtifacts } from './browser-artifacts';
@@ -641,6 +641,56 @@ async function assertTeamRestored(
     });
   if (output) console.info('Colleague viewer screenshots:', output);
 
+  const captureState = async (
+    state: string,
+    mode: string,
+    visible: Locator,
+  ) => {
+    if (!output) return;
+    await capture(`${state}-1440-${mode}`);
+    await page.setViewportSize({ width: 390, height: 650 });
+    try {
+      await visible.waitFor();
+      await capture(`${state}-390-${mode}`);
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  };
+  const status = async (text: string, loading = false) => {
+    const message = pane.getByText(text, { exact: true });
+    await message.waitFor();
+    expect(
+      await message.evaluate((element) => {
+        const state = element.closest('[role="status"]')!;
+        const bounds = state.getBoundingClientRect();
+        const panel = state.parentElement!.getBoundingClientRect();
+        const style = getComputedStyle(state);
+        const native = document.createElement('span');
+        native.style.color = 'var(--dsw-alias-label-secondary)';
+        state.append(native);
+        try {
+          return {
+            font: style.fontSize,
+            secondary: style.color === getComputedStyle(native).color,
+            centered:
+              style.justifyContent === 'center' &&
+              style.alignItems === 'center' &&
+              Math.abs(bounds.height - panel.height) < 1,
+            spinner: state.querySelector('svg') !== null,
+          };
+        } finally {
+          native.remove();
+        }
+      }),
+    ).toEqual({
+      font: '13px',
+      secondary: true,
+      centered: true,
+      spinner: loading,
+    });
+    return message;
+  };
+
   const row = (threadId: string) =>
     page.locator(`[data-row-key="session:${threadId}"]`);
   const show = async (name: string) => {
@@ -663,7 +713,7 @@ async function assertTeamRestored(
     );
     expect(await tab.count()).toBe(0);
     expect(await fallback.count()).toBe(0);
-    expect(await page.getByText(unavailable, { exact: true }).count()).toBe(0);
+    expect(await pane.getByText(unavailable, { exact: true }).count()).toBe(0);
     await expect.poll(retainCount).toBe(0);
   };
   const back = async () => {
@@ -672,7 +722,7 @@ async function assertTeamRestored(
     expect(new URL(page.url()).searchParams.get('threadId')).toBe(
       first.threadId,
     );
-    expect(await editor.textContent()).toBe(draft);
+    await expect.poll(() => editor.textContent()).toBe(draft);
   };
   await editor.fill(draft);
   await show('数据分析');
@@ -699,11 +749,11 @@ async function assertTeamRestored(
       await expect
         .poll(() => reads.sources.slice(before))
         .toEqual([first.threadId]);
-      await pane.getByText('正在读取会话', { exact: true }).waitFor();
+      const pending = await status('正在读取会话', true);
       expect(await fallback.count()).toBe(0);
       expect(await reply.count()).toBe(0);
       expect(await retainCount()).toBe(0);
-      await capture('loading-1440-' + mode);
+      await captureState('loading', mode, pending);
     } catch (cause) {
       await capture('first-restore-failure-1440-' + mode);
       throw Error(
@@ -725,23 +775,23 @@ async function assertTeamRestored(
     expect(await pane.locator('[contenteditable="true"]').count()).toBe(0);
     expect(await pane.getByText(unavailable, { exact: true }).count()).toBe(0);
     expect(await editor.textContent()).toBe(draft);
-    await capture('restored-1440-' + mode);
+    await captureState('restored', mode, reply);
 
     // The original native tab may be present even though the team's current
     // authorized roster has changed while the source conversation was hidden.
     await away();
     reads.removeColleague = true;
     await back();
-    await pane.getByText(unavailable, { exact: true }).waitFor();
+    const failed = await status(unavailable);
     expect(await tab.count()).toBe(0);
     expect(await reply.count()).toBe(0);
     expect(await retainCount()).toBe(0);
-    await capture('unavailable-1440-' + mode);
+    await captureState('unavailable', mode, failed);
 
     reads.removeColleague = false;
     await show('实验助理');
-    await pane.getByText('这段会话还没有消息。', { exact: true }).waitFor();
-    await capture('empty-1440-' + mode);
+    const empty = await status('这段会话还没有消息。');
+    await captureState('empty', mode, empty);
     const emptyTab = page.getByRole('tab', { name: '实验助理' });
     await emptyTab.getByRole('button', { name: '关闭', exact: true }).click();
     await show('数据分析');
@@ -776,575 +826,593 @@ suite(
           'restores colleague history and draft after switching the main session, subject to current team authority',
         modes: ['teamRestore'] as const,
       },
-    ])('$label', { timeout: 150_000 }, async ({ modes }) => {
-      const host = await startInstalledProfile(
-        new URL('./fixtures/delegation-navigation-client.js', import.meta.url),
-        {
-          stockLayout: true,
-          hostFixture: {
-            source: new URL(
-              './fixtures/account-workbench-host.js',
-              import.meta.url,
-            ),
-            patch: [
-              {
-                id: 'composition-test-fixture',
-                config: {
-                  thirdEmployee: true,
-                  teamLeadSession: processSession,
-                },
-              },
-              {
-                id: 'agent-default-model',
-                config: {
-                  provider: 'account-workbench-fixture',
-                  model: 'workbench-model',
-                },
-              },
-            ],
-          },
-        },
-      );
-      try {
-        await Promise.all(
-          ['a', 'c'].map((id) =>
-            writeFile(join(host.root, 'fixture-plugin/release-' + id), ''),
+    ])(
+      // Each case boots an isolated rc.2 Host and an independent browser.
+      '$label',
+      { timeout: 150_000 },
+      async ({ modes }) => {
+        const host = await startInstalledProfile(
+          new URL(
+            './fixtures/delegation-navigation-client.js',
+            import.meta.url,
           ),
-        );
-        const { roots, teamLead } = await vi.waitFor(
-          async () => {
-            const fixture = JSON.parse(
-              await readFile(
-                join(host.root, 'fixture-plugin/account-workbench.json'),
-                'utf8',
+          {
+            stockLayout: true,
+            hostFixture: {
+              source: new URL(
+                './fixtures/account-workbench-host.js',
+                import.meta.url,
               ),
-            ) as {
-              roots?: NativeRoot[];
-              teamLead?: NativeRoot;
-              error?: string;
-            };
-            if (
-              fixture.error ||
-              fixture.roots?.length !== 3 ||
-              !fixture.teamLead
-            )
-              throw Error(
-                fixture.error ?? 'Three native employee roots are required',
-              );
-            return { roots: fixture.roots, teamLead: fixture.teamLead };
+              patch: [
+                {
+                  id: 'composition-test-fixture',
+                  config: {
+                    thirdEmployee: true,
+                    teamLeadSession: processSession,
+                  },
+                },
+                {
+                  id: 'agent-default-model',
+                  config: {
+                    provider: 'account-workbench-fixture',
+                    model: 'workbench-model',
+                  },
+                },
+              ],
+            },
           },
-          { timeout: 15_000 },
         );
-        const browser = await chromium.launch({
-          headless: true,
-          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
-        });
         try {
-          const login = await browser.newPage();
-          await login.goto(host.authUrl);
-          const proceed = login.getByRole('button', {
-            name: /^(Continue|继续)$/,
-          });
-          if (await proceed.isVisible()) await proceed.click();
-          const storageState = await login.context().storageState();
-          await login.close();
-          const bundle = await accountBrowserBundle();
-
-          for (const mode of modes) {
-            const restoring = mode === 'teamRestore';
-            const roster =
-              restoring || mode === 'teamSidebar' || mode === 'teamPromotion';
-            const fixture = accountFixture(
-              roster
-                ? [
-                    teamLead,
-                    roots[1]!,
-                    {
-                      ...roots[0]!,
-                      employee: 'c',
-                      nativeSessionId: restoring
-                        ? roots[0]!.referenceNativeSessionId
-                        : roots[0]!.nativeSessionId,
-                    },
-                  ]
-                : roots,
-              roster,
-            );
-            const unrelated = {
-              ...fixture.first,
-              threadId: randomUUID(),
-              nativeSessionId: teamLead.referenceNativeSessionId,
-            };
-            const reads: TeamReads = { sources: [], removeColleague: false };
-            if (restoring) {
-              const directory = fixture.bootstrap.directory;
-              directory.roots.push(unrelated);
-              directory.workspace.sessions.push({
-                ...directory.workspace.sessions[0]!,
-                id: unrelated.threadId,
-                title: '整理内部资料',
-              });
-            }
-            if (mode === 'teamPromotion') {
-              const colleague = fixture.colleague;
-              fixture.bootstrap.directory.workspace.sessions =
-                fixture.bootstrap.directory.workspace.sessions.map((row) =>
-                  row.id === colleague.threadId
-                    ? { ...row, teamSession: false }
-                    : row,
-                );
-            }
-            const page = await browser.newPage({
-              storageState,
-              ...(roster && { viewport: { width: 1440, height: 900 } }),
-            });
-            const release = Promise.withResolvers<void>();
-            const catalog = Promise.withResolvers<void>();
-            let waitForCatalog = false;
-            let catalogReads = 0;
-            let teamEnabled = true;
-            const selects: unknown[] = [];
-            const teamStatuses: number[] = [];
-            const pageErrors: string[] = [];
-            if (roster) {
-              page.on('pageerror', (error) => pageErrors.push(error.message));
-              page.on('console', (message) => {
-                if (message.type() === 'error' || message.type() === 'warning')
-                  pageErrors.push(message.text());
-              });
-            }
-            try {
-              page.setDefaultTimeout(7000);
-              const { bootstrap, first, colleagues } = fixture;
-              const target = fixture.colleague;
-              const selection = fixture.selection(target);
-              let serverThread = first.threadId;
-              let mismatchedRow = false;
-              const initial =
-                mode === 'coldRootUnknown' || mode === 'teamSidebar'
-                  ? {
-                      ...bootstrap,
-                      directory: { ...bootstrap.directory, roots: [first] },
-                    }
-                  : bootstrap;
-              await page.addInitScript({
-                content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster});`,
-              });
-              if (roster) {
-                await page.route('**/team-task-plugin?*', (route) =>
-                  route.fulfill({
-                    json: {
-                      installed: teamEnabled,
-                      revision: 1,
-                      enabledEmployeeIds: teamEnabled
-                        ? [first.employeeInstanceId]
-                        : [],
-                    },
-                  }),
-                );
-                await page.route('**/api/v1/d-entry/account/status', (route) =>
-                  route.fulfill({
-                    json: { ...bootstrap.directory, revision: 2 },
-                  }),
-                );
-                if (mode === 'teamSidebar')
-                  await page.route('**/api/session/list', async (route) => {
-                    if (waitForCatalog) {
-                      catalogReads++;
-                      await catalog.promise;
-                      return route.fallback();
-                    }
-                    const response = await route.fetch();
-                    const json = await response.json();
-                    json.result.value.items = json.result.value.items.filter(
-                      ({ sessionId }: { sessionId: string }) =>
-                        sessionId !== target.nativeSessionId,
-                    );
-                    await route.fulfill({ response, json });
-                  });
-              }
-              await page.route(
-                '**/api/v1/d-entry/account/select',
-                async (route) => {
-                  const request = route.request().postDataJSON();
-                  selects.push(request);
-                  await release.promise;
-                  serverThread = request.selection.threadId;
-                  await route.fulfill({
-                    json: {
-                      threadId: serverThread,
-                      directory: {
-                        ...bootstrap.directory,
-                        revision: selects.length + 1,
-                      },
-                    },
-                  });
-                },
-              );
-              await page.route(
-                '**/api/v1/d-entry/account/delegation',
-                async (route) => {
-                  const request = route.request().postDataJSON();
-                  if (roster && request.threadId) {
-                    expect(request.threadId).toBe(first.threadId);
-                    if (restoring) {
-                      expect(serverThread).toBe(first.threadId);
-                      reads.sources.push(request.threadId);
-                      await reads.hold;
-                    }
-                    await route.fulfill({
-                      json: {
-                        lead: {
-                          ...bootstrap.initial,
-                          nativeSessionId: first.nativeSessionId,
-                          employeeName: '产品策划',
-                          accentColor: 'blue',
-                        },
-                        leadRunning: false,
-                        tasks: [
-                          ...(!reads.removeColleague
-                            ? [{ ...colleagues[0], state: 'running' }]
-                            : []),
-                          colleagues[1],
-                          ...(mismatchedRow
-                            ? [
-                                {
-                                  ...colleagues[0],
-                                  id: randomUUID(),
-                                  employeeInstanceId: randomUUID(),
-                                  employeeName: '会话归属不符',
-                                  description: '会话归属不符',
-                                },
-                              ]
-                            : []),
-                        ],
-                      },
-                    });
-                    return;
-                  }
-                  expect(request).toEqual({
-                    accountId: bootstrap.accountId,
-                    workspaceId: target.workspaceId,
-                    id: delegationId,
-                  });
-                  await route.fulfill({
-                    json: {
-                      ...selection,
-                      id: delegationId,
-                      state: 'succeeded',
-                      result: resultText,
-                    },
-                  });
-                },
-              );
-              await page.route(
-                '**/api/v1/d-entry/account/rpc',
-                async (route) => {
-                  const { endpoint, envelope } = route.request().postDataJSON();
-                  const { rpcId, payload } = JSON.parse(envelope);
-                  const status =
-                    serverThread === target.threadId &&
-                    endpoint === 'allrice-ant-collab/read' &&
-                    payload.args.sessionId === target.nativeSessionId
-                      ? 200
-                      : 404;
-                  teamStatuses.push(status);
-                  await route.fulfill({
-                    status,
-                    json: {
-                      rpcId,
-                      result: {
-                        ok: true,
-                        value: {
-                          enabled: false,
-                          revision: 0,
-                          grantEpoch: randomUUID(),
-                        },
-                      },
-                    },
-                  });
-                },
-              );
-              await page.goto(host.origin);
-              const firstComposer = composer(page, first.nativeSessionId);
-              await firstComposer.waitFor().catch(async (cause: unknown) => {
+          await Promise.all(
+            ['a', 'c'].map((id) =>
+              writeFile(join(host.root, 'fixture-plugin/release-' + id), ''),
+            ),
+          );
+          const { roots, teamLead } = await vi.waitFor(
+            async () => {
+              const fixture = JSON.parse(
+                await readFile(
+                  join(host.root, 'fixture-plugin/account-workbench.json'),
+                  'utf8',
+                ),
+              ) as {
+                roots?: NativeRoot[];
+                teamLead?: NativeRoot;
+                error?: string;
+              };
+              if (
+                fixture.error ||
+                fixture.roots?.length !== 3 ||
+                !fixture.teamLead
+              )
                 throw Error(
-                  mode +
-                    ' ' +
-                    JSON.stringify({
-                      errors: pageErrors,
-                      markup: (await page.locator('body').ariaSnapshot()).slice(
-                        0,
-                        3000,
-                      ),
-                    }),
-                  { cause },
+                  fixture.error ?? 'Three native employee roots are required',
                 );
-              });
+              return { roots: fixture.roots, teamLead: fixture.teamLead };
+            },
+            { timeout: 15_000 },
+          );
+          const browser = await chromium.launch({
+            headless: true,
+            executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+          });
+          try {
+            const login = await browser.newPage();
+            await login.goto(host.authUrl);
+            const proceed = login.getByRole('button', {
+              name: /^(Continue|继续)$/,
+            });
+            if (await proceed.isVisible()) await proceed.click();
+            const storageState = await login.context().storageState();
+            await login.close();
+            const bundle = await accountBrowserBundle();
+
+            for (const mode of modes) {
+              const restoring = mode === 'teamRestore';
+              const roster =
+                restoring || mode === 'teamSidebar' || mode === 'teamPromotion';
+              const fixture = accountFixture(
+                roster
+                  ? [
+                      teamLead,
+                      roots[1]!,
+                      {
+                        ...roots[0]!,
+                        employee: 'c',
+                        nativeSessionId: restoring
+                          ? roots[0]!.referenceNativeSessionId
+                          : roots[0]!.nativeSessionId,
+                      },
+                    ]
+                  : roots,
+                roster,
+              );
+              const unrelated = {
+                ...fixture.first,
+                threadId: randomUUID(),
+                nativeSessionId: teamLead.referenceNativeSessionId,
+              };
+              const reads: TeamReads = { sources: [], removeColleague: false };
               if (restoring) {
-                release.resolve();
-                await writeFile(
-                  join(host.root, 'fixture-plugin/release-b'),
-                  '',
-                );
-                await assertTeamRestored(page, fixture, unrelated, reads);
-                expect(pageErrors).toEqual([]);
-                continue;
+                const directory = fixture.bootstrap.directory;
+                directory.roots.push(unrelated);
+                directory.workspace.sessions.push({
+                  ...directory.workspace.sessions[0]!,
+                  id: unrelated.threadId,
+                  title: '整理内部资料',
+                });
               }
               if (mode === 'teamPromotion') {
-                release.resolve();
-                await page
-                  .getByRole('button', { name: '智能体团队', exact: true })
-                  .click();
-                await page
-                  .getByRole('dialog', { name: '智能体团队' })
-                  .getByRole('button', { name: /^数据分析/ })
-                  .click();
-                await page
-                  .locator('[data-team-conversation]:visible')
-                  .getByText('A6-b-start A6-b-complete', { exact: true })
-                  .waitFor();
-                await page.evaluate(() =>
-                  window.__delegationNavigation.captureSidebarSession(),
+                const colleague = fixture.colleague;
+                fixture.bootstrap.directory.workspace.sessions =
+                  fixture.bootstrap.directory.workspace.sessions.map((row) =>
+                    row.id === colleague.threadId
+                      ? { ...row, teamSession: false }
+                      : row,
+                  );
+              }
+              const page = await browser.newPage({
+                storageState,
+                ...(roster && { viewport: { width: 1440, height: 900 } }),
+              });
+              const release = Promise.withResolvers<void>();
+              const catalog = Promise.withResolvers<void>();
+              let waitForCatalog = false;
+              let catalogReads = 0;
+              let teamEnabled = true;
+              const selects: unknown[] = [];
+              const teamStatuses: number[] = [];
+              const pageErrors: string[] = [];
+              if (roster) {
+                page.on('pageerror', (error) => pageErrors.push(error.message));
+                page.on('console', (message) => {
+                  if (
+                    message.type() === 'error' ||
+                    message.type() === 'warning'
+                  )
+                    pageErrors.push(message.text());
+                });
+              }
+              try {
+                page.setDefaultTimeout(7000);
+                const { bootstrap, first, colleagues } = fixture;
+                const target = fixture.colleague;
+                const selection = fixture.selection(target);
+                let serverThread = first.threadId;
+                let mismatchedRow = false;
+                const initial =
+                  mode === 'coldRootUnknown' || mode === 'teamSidebar'
+                    ? {
+                        ...bootstrap,
+                        directory: { ...bootstrap.directory, roots: [first] },
+                      }
+                    : bootstrap;
+                await page.addInitScript({
+                  content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster});`,
+                });
+                if (roster) {
+                  await page.route('**/team-task-plugin?*', (route) =>
+                    route.fulfill({
+                      json: {
+                        installed: teamEnabled,
+                        revision: 1,
+                        enabledEmployeeIds: teamEnabled
+                          ? [first.employeeInstanceId]
+                          : [],
+                      },
+                    }),
+                  );
+                  await page.route(
+                    '**/api/v1/d-entry/account/status',
+                    (route) =>
+                      route.fulfill({
+                        json: { ...bootstrap.directory, revision: 2 },
+                      }),
+                  );
+                  if (mode === 'teamSidebar')
+                    await page.route('**/api/session/list', async (route) => {
+                      if (waitForCatalog) {
+                        catalogReads++;
+                        await catalog.promise;
+                        return route.fallback();
+                      }
+                      const response = await route.fetch();
+                      const json = await response.json();
+                      json.result.value.items = json.result.value.items.filter(
+                        ({ sessionId }: { sessionId: string }) =>
+                          sessionId !== target.nativeSessionId,
+                      );
+                      await route.fulfill({ response, json });
+                    });
+                }
+                await page.route(
+                  '**/api/v1/d-entry/account/select',
+                  async (route) => {
+                    const request = route.request().postDataJSON();
+                    selects.push(request);
+                    await release.promise;
+                    serverThread = request.selection.threadId;
+                    await route.fulfill({
+                      json: {
+                        threadId: serverThread,
+                        directory: {
+                          ...bootstrap.directory,
+                          revision: selects.length + 1,
+                        },
+                      },
+                    });
+                  },
                 );
-                const targetThread = page.locator(
-                  `[data-row-key="session:${target.threadId}"]`,
+                await page.route(
+                  '**/api/v1/d-entry/account/delegation',
+                  async (route) => {
+                    const request = route.request().postDataJSON();
+                    if (roster && request.threadId) {
+                      expect(request.threadId).toBe(first.threadId);
+                      if (restoring) {
+                        expect(serverThread).toBe(first.threadId);
+                        reads.sources.push(request.threadId);
+                        await reads.hold;
+                      }
+                      await route.fulfill({
+                        json: {
+                          lead: {
+                            ...bootstrap.initial,
+                            nativeSessionId: first.nativeSessionId,
+                            employeeName: '产品策划',
+                            accentColor: 'blue',
+                          },
+                          leadRunning: false,
+                          tasks: [
+                            ...(!reads.removeColleague
+                              ? [{ ...colleagues[0], state: 'running' }]
+                              : []),
+                            colleagues[1],
+                            ...(mismatchedRow
+                              ? [
+                                  {
+                                    ...colleagues[0],
+                                    id: randomUUID(),
+                                    employeeInstanceId: randomUUID(),
+                                    employeeName: '会话归属不符',
+                                    description: '会话归属不符',
+                                  },
+                                ]
+                              : []),
+                          ],
+                        },
+                      });
+                      return;
+                    }
+                    expect(request).toEqual({
+                      accountId: bootstrap.accountId,
+                      workspaceId: target.workspaceId,
+                      id: delegationId,
+                    });
+                    await route.fulfill({
+                      json: {
+                        ...selection,
+                        id: delegationId,
+                        state: 'succeeded',
+                        result: resultText,
+                      },
+                    });
+                  },
                 );
-                if (!(await targetThread.isVisible()))
+                await page.route(
+                  '**/api/v1/d-entry/account/rpc',
+                  async (route) => {
+                    const { endpoint, envelope } = route
+                      .request()
+                      .postDataJSON();
+                    const { rpcId, payload } = JSON.parse(envelope);
+                    const status =
+                      serverThread === target.threadId &&
+                      endpoint === 'allrice-ant-collab/read' &&
+                      payload.args.sessionId === target.nativeSessionId
+                        ? 200
+                        : 404;
+                    teamStatuses.push(status);
+                    await route.fulfill({
+                      status,
+                      json: {
+                        rpcId,
+                        result: {
+                          ok: true,
+                          value: {
+                            enabled: false,
+                            revision: 0,
+                            grantEpoch: randomUUID(),
+                          },
+                        },
+                      },
+                    });
+                  },
+                );
+                await page.goto(host.origin);
+                const firstComposer = composer(page, first.nativeSessionId);
+                await firstComposer.waitFor().catch(async (cause: unknown) => {
+                  throw Error(
+                    mode +
+                      ' ' +
+                      JSON.stringify({
+                        errors: pageErrors,
+                        markup: (
+                          await page.locator('body').ariaSnapshot()
+                        ).slice(0, 3000),
+                      }),
+                    { cause },
+                  );
+                });
+                if (restoring) {
+                  release.resolve();
+                  await writeFile(
+                    join(host.root, 'fixture-plugin/release-b'),
+                    '',
+                  );
+                  await assertTeamRestored(page, fixture, unrelated, reads);
+                  expect(pageErrors).toEqual([]);
+                  continue;
+                }
+                if (mode === 'teamPromotion') {
+                  release.resolve();
                   await page
-                    .getByRole('treeitem', { name: /数据分析.*个工作/ })
+                    .getByRole('button', { name: '智能体团队', exact: true })
                     .click();
-                await targetThread.click();
-                await composer(page, target.nativeSessionId).waitFor();
-                expect(
-                  await page.evaluate(() =>
-                    window.__delegationNavigation.replacedSidebarSession(),
-                  ),
-                ).toBe(true);
-                expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-                  target.threadId,
-                );
-                expect(
+                  await page
+                    .getByRole('dialog', { name: '智能体团队' })
+                    .getByRole('button', { name: /^数据分析/ })
+                    .click();
                   await page
                     .locator('[data-team-conversation]:visible')
-                    .count(),
-                ).toBe(0);
-                const visibleMain = page
-                  .locator(
-                    `[data-conversation-session="${target.nativeSessionId}"]:visible`,
-                  )
-                  .filter({
-                    has: page.locator(
-                      '[data-composer-input][contenteditable="true"]',
-                    ),
-                  });
-                const reply = visibleMain
-                  .getByText('A6-b-start A6-b-complete', { exact: true })
-                  .filter({ visible: true });
-                await expect.poll(() => reply.count()).toBe(1);
-                await composer(page, target.nativeSessionId).fill(
-                  '验证主会话收到新回复',
-                );
-                await page
-                  .getByRole('button', { name: '发送消息', exact: true })
-                  .click();
-                await expect.poll(() => reply.count()).toBe(2);
-                continue;
-              }
-              if (roster) {
-                expect(
-                  await page.evaluate(
-                    () => window.__delegationNavigation.inspect().nativeSession,
-                  ),
-                ).toBe(false);
-                await assertTeamSidebar(
-                  page,
-                  fixture,
-                  () =>
-                    writeFile(join(host.root, 'fixture-plugin/release-b'), ''),
-                  () => {
-                    waitForCatalog = true;
-                  },
-                  async () => {
-                    await expect.poll(() => catalogReads).toBeGreaterThan(0);
-                    catalog.resolve();
-                  },
-                  () => {
-                    mismatchedRow = true;
-                  },
-                  async () => {
-                    teamEnabled = false;
+                    .getByText('A6-b-start A6-b-complete', { exact: true })
+                    .waitFor();
+                  await page.evaluate(() =>
+                    window.__delegationNavigation.captureSidebarSession(),
+                  );
+                  const targetThread = page.locator(
+                    `[data-row-key="session:${target.threadId}"]`,
+                  );
+                  if (!(await targetThread.isVisible()))
+                    await page
+                      .getByRole('treeitem', { name: /数据分析.*个工作/ })
+                      .click();
+                  await targetThread.click();
+                  await composer(page, target.nativeSessionId).waitFor();
+                  expect(
                     await page.evaluate(() =>
-                      window.__delegationNavigation.revokeTeamGrant(),
+                      window.__delegationNavigation.replacedSidebarSession(),
+                    ),
+                  ).toBe(true);
+                  expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                    target.threadId,
+                  );
+                  expect(
+                    await page
+                      .locator('[data-team-conversation]:visible')
+                      .count(),
+                  ).toBe(0);
+                  const visibleMain = page
+                    .locator(
+                      `[data-conversation-session="${target.nativeSessionId}"]:visible`,
+                    )
+                    .filter({
+                      has: page.locator(
+                        '[data-composer-input][contenteditable="true"]',
+                      ),
+                    });
+                  const reply = visibleMain
+                    .getByText('A6-b-start A6-b-complete', { exact: true })
+                    .filter({ visible: true });
+                  await expect.poll(() => reply.count()).toBe(1);
+                  await composer(page, target.nativeSessionId).fill(
+                    '验证主会话收到新回复',
+                  );
+                  await page
+                    .getByRole('button', { name: '发送消息', exact: true })
+                    .click();
+                  await expect.poll(() => reply.count()).toBe(2);
+                  continue;
+                }
+                if (roster) {
+                  expect(
+                    await page.evaluate(
+                      () =>
+                        window.__delegationNavigation.inspect().nativeSession,
+                    ),
+                  ).toBe(false);
+                  await assertTeamSidebar(
+                    page,
+                    fixture,
+                    () =>
+                      writeFile(
+                        join(host.root, 'fixture-plugin/release-b'),
+                        '',
+                      ),
+                    () => {
+                      waitForCatalog = true;
+                    },
+                    async () => {
+                      await expect.poll(() => catalogReads).toBeGreaterThan(0);
+                      catalog.resolve();
+                    },
+                    () => {
+                      mismatchedRow = true;
+                    },
+                    async () => {
+                      teamEnabled = false;
+                      await page.evaluate(() =>
+                        window.__delegationNavigation.revokeTeamGrant(),
+                      );
+                    },
+                  );
+                  expect(selects).toEqual([]);
+                  expect(teamStatuses).toEqual([]);
+                  continue;
+                }
+                if (mode === 'coldRootKnown') {
+                  const send = page.getByRole('button', {
+                    name: '发送消息',
+                    exact: true,
+                  });
+                  // The native first turn includes session setup in its prompt.
+                  await firstComposer.fill('开始复核');
+                  await send.click();
+                  await page
+                    .getByText('A6-a-start A6-a-complete', { exact: true })
+                    .waitFor();
+                  await firstComposer.fill('把这一项委派给同事');
+                  await send.click();
+                }
+                const link = await delegationLink(page).catch(
+                  async (cause: unknown) => {
+                    throw new Error(
+                      `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
+                      { cause },
                     );
                   },
                 );
-                expect(selects).toEqual([]);
-                expect(teamStatuses).toEqual([]);
-                continue;
-              }
-              if (mode === 'coldRootKnown') {
-                const send = page.getByRole('button', {
-                  name: '发送消息',
-                  exact: true,
-                });
-                // The native first turn includes session setup in its prompt.
-                await firstComposer.fill('开始复核');
-                await send.click();
-                await page
-                  .getByText('A6-a-start A6-a-complete', { exact: true })
-                  .waitFor();
-                await firstComposer.fill('把这一项委派给同事');
-                await send.click();
-              }
-              const link = await delegationLink(page).catch(
-                async (cause: unknown) => {
-                  throw new Error(
-                    `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
-                    { cause },
+                const inspect = () =>
+                  page.evaluate(() => window.__delegationNavigation.inspect());
+                const events = () =>
+                  page.evaluate(() => window.__delegationNavigation.events);
+                const setCold = (value: typeof ready) =>
+                  page.evaluate(
+                    (next) => window.__delegationNavigation.setCold(next),
+                    value,
                   );
-                },
-              );
-              const inspect = () =>
-                page.evaluate(() => window.__delegationNavigation.inspect());
-              const events = () =>
-                page.evaluate(() => window.__delegationNavigation.events);
-              const setCold = (value: typeof ready) =>
-                page.evaluate(
-                  (next) => window.__delegationNavigation.setCold(next),
-                  value,
-                );
-              await expect.poll(inspect).toMatchObject({
-                nativeSession: true,
-                nativeWorkspace: true,
-                selected: first.threadId,
-                waiters: noWaiters,
-              });
-              const cold = mode !== 'warmRootKnown';
-              await setCold({ sessions: cold, workspaces: cold });
-              expect(await inspect()).toEqual({
-                rootKnown: mode !== 'coldRootUnknown',
-                nativeSession: !cold,
-                nativeWorkspace: !cold,
-                selected: first.threadId,
-                waiters: noWaiters,
-              });
-              await link.click();
-              try {
-                await expect
-                  .poll(() => selects.length, { timeout: 5000 })
-                  .toBe(1);
-              } catch (error) {
-                throw new Error(
-                  `${mode} issued no immediate account select; ${JSON.stringify(await inspect())}`,
-                  { cause: error },
-                );
-              }
-              expect(selects).toEqual([
-                { accountId: bootstrap.accountId, selection },
-              ]);
-              expect(teamStatuses).toEqual([]);
-              if (cold)
-                expect(await inspect()).toMatchObject({
+                await expect.poll(inspect).toMatchObject({
+                  nativeSession: true,
+                  nativeWorkspace: true,
                   selected: first.threadId,
                   waiters: noWaiters,
                 });
-              release.resolve();
-              if (cold) {
-                await expect.poll(inspect).toMatchObject({
+                const cold = mode !== 'warmRootKnown';
+                await setCold({ sessions: cold, workspaces: cold });
+                expect(await inspect()).toEqual({
+                  rootKnown: mode !== 'coldRootUnknown',
+                  nativeSession: !cold,
+                  nativeWorkspace: !cold,
                   selected: first.threadId,
-                  waiters: waiting,
+                  waiters: noWaiters,
                 });
-                expect(teamStatuses).toEqual([]);
-                if (mode === 'cancelColdRootKnown') {
-                  await page
-                    .getByRole('treeitem', { name: /新品产品方案/ })
-                    .click();
+                await link.click();
+                try {
                   await expect
-                    .poll(events)
-                    .toEqual([
-                      'select:sent',
-                      'select:200',
-                      'select:sent',
-                      'select:200',
-                    ]);
-                  expect(selects).toEqual([
-                    { accountId: bootstrap.accountId, selection },
-                    {
-                      accountId: bootstrap.accountId,
-                      selection: bootstrap.initial,
-                    },
-                  ]);
-                  expect(serverThread).toBe(first.threadId);
-                  await setCold(ready);
-                  await firstComposer.waitFor();
+                    .poll(() => selects.length, { timeout: 5000 })
+                    .toBe(1);
+                } catch (error) {
+                  throw new Error(
+                    `${mode} issued no immediate account select; ${JSON.stringify(await inspect())}`,
+                    { cause: error },
+                  );
+                }
+                expect(selects).toEqual([
+                  { accountId: bootstrap.accountId, selection },
+                ]);
+                expect(teamStatuses).toEqual([]);
+                if (cold)
                   expect(await inspect()).toMatchObject({
                     selected: first.threadId,
                     waiters: noWaiters,
                   });
+                release.resolve();
+                if (cold) {
+                  await expect.poll(inspect).toMatchObject({
+                    selected: first.threadId,
+                    waiters: waiting,
+                  });
                   expect(teamStatuses).toEqual([]);
-                  console.info(
-                    mode +
-                      ' restored A on the Host and cleared all three subscriptions',
-                  );
-                  continue;
+                  if (mode === 'cancelColdRootKnown') {
+                    await page
+                      .getByRole('treeitem', { name: /新品产品方案/ })
+                      .click();
+                    await expect
+                      .poll(events)
+                      .toEqual([
+                        'select:sent',
+                        'select:200',
+                        'select:sent',
+                        'select:200',
+                      ]);
+                    expect(selects).toEqual([
+                      { accountId: bootstrap.accountId, selection },
+                      {
+                        accountId: bootstrap.accountId,
+                        selection: bootstrap.initial,
+                      },
+                    ]);
+                    expect(serverThread).toBe(first.threadId);
+                    await setCold(ready);
+                    await firstComposer.waitFor();
+                    expect(await inspect()).toMatchObject({
+                      selected: first.threadId,
+                      waiters: noWaiters,
+                    });
+                    expect(teamStatuses).toEqual([]);
+                    console.info(
+                      mode +
+                        ' restored A on the Host and cleared all three subscriptions',
+                    );
+                    continue;
+                  }
+                  const workspaceFirst = mode === 'coldRootKnown';
+                  await setCold({
+                    sessions: workspaceFirst,
+                    workspaces: !workspaceFirst,
+                  });
+                  expect(await inspect()).toMatchObject({
+                    nativeSession: !workspaceFirst,
+                    nativeWorkspace: workspaceFirst,
+                    selected: first.threadId,
+                    waiters: waiting,
+                  });
+                  expect(teamStatuses).toEqual([]);
+                  await setCold(ready);
                 }
-                const workspaceFirst = mode === 'coldRootKnown';
-                await setCold({
-                  sessions: workspaceFirst,
-                  workspaces: !workspaceFirst,
-                });
+                await composer(page, target.nativeSessionId).waitFor();
+                await expect.poll(events).toContain('team:ok');
                 expect(await inspect()).toMatchObject({
-                  nativeSession: !workspaceFirst,
-                  nativeWorkspace: workspaceFirst,
-                  selected: first.threadId,
-                  waiters: waiting,
+                  selected: target.threadId,
+                  waiters: noWaiters,
                 });
-                expect(teamStatuses).toEqual([]);
-                await setCold(ready);
+                const trace = await events();
+                expect(trace.indexOf('team:ok')).toBeGreaterThan(
+                  trace.indexOf('select:200'),
+                );
+                expect(trace.indexOf('team:ok')).toBeGreaterThan(
+                  trace.indexOf('committed'),
+                );
+                if (cold)
+                  expect(trace).toEqual([
+                    'select:sent',
+                    'select:200',
+                    'committed',
+                    'team:ok',
+                  ]);
+                expect(teamStatuses).toEqual([200]);
+                expect(selects).toHaveLength(1);
+                expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                  target.threadId,
+                );
+                console.info(
+                  mode +
+                    ' ' +
+                    JSON.stringify({ trace, teamStatuses, waiters: noWaiters }),
+                );
+              } finally {
+                release.resolve();
+                catalog.resolve();
+                await page.context().close();
               }
-              await composer(page, target.nativeSessionId).waitFor();
-              await expect.poll(events).toContain('team:ok');
-              expect(await inspect()).toMatchObject({
-                selected: target.threadId,
-                waiters: noWaiters,
-              });
-              const trace = await events();
-              expect(trace.indexOf('team:ok')).toBeGreaterThan(
-                trace.indexOf('select:200'),
-              );
-              expect(trace.indexOf('team:ok')).toBeGreaterThan(
-                trace.indexOf('committed'),
-              );
-              if (cold)
-                expect(trace).toEqual([
-                  'select:sent',
-                  'select:200',
-                  'committed',
-                  'team:ok',
-                ]);
-              expect(teamStatuses).toEqual([200]);
-              expect(selects).toHaveLength(1);
-              expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-                target.threadId,
-              );
-              console.info(
-                mode +
-                  ' ' +
-                  JSON.stringify({ trace, teamStatuses, waiters: noWaiters }),
-              );
-            } finally {
-              release.resolve();
-              catalog.resolve();
-              await page.context().close();
             }
+          } finally {
+            await browser.close();
           }
         } finally {
-          await browser.close();
+          await host.close();
         }
-      } finally {
-        await host.close();
-      }
-    });
+      },
+    );
   },
 );
