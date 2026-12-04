@@ -7,6 +7,7 @@ import {
   DEntryDelegationToolName,
   dEntryEmployeeAgentPresetId,
   employeeSkillAuthorTool,
+  vocationalManagedTools,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import {
@@ -22,8 +23,10 @@ import {
   dEntryReleasePolicyKey,
   isDEntryNativeRunJournalCurrent,
   listDEntryNativeRunCandidates,
+  manageOfficialVocationalSkill,
   publishDEntryNativeRunTerminal,
   readPlatformModelSettings,
+  readOfficialSkillSources,
   saveDEntryAccountModelSelection,
   withDEntryAccountFirstModelDispatch,
   withDEntryAccountModelPoolDispatch,
@@ -36,6 +39,7 @@ import {
   readSubagentPlugin,
   readSubagentPluginGrant,
 } from '@allrice/database/subagent-plugin';
+import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
   createModelGateway,
@@ -66,6 +70,7 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import type { ProductionAccountModelOwner } from '../person-vm/production-account-model.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
 import { resolveAccountModelRoute } from './account-model-selection.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
@@ -75,11 +80,12 @@ import {
   AccountGuestReadSessionRequestSchema,
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
+  readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
 } from './production-account-control.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'runs two concurrent native subagents under the account Host and revokes their tools live',
+  'runs concurrent native subagents and completes a new child relay after reinstall on the same account Host',
   { timeout: 120_000 },
   async () => {
     const signal = AbortSignal.timeout(110_000);
@@ -172,6 +178,45 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         employeeInstanceId: employee.id,
         threadId: thread.id,
       });
+      const { skills } = await readOfficialSkillSources(
+        signal,
+        vocationalManagedTools,
+      );
+      const market = skills.find(({ name }) => name === 'market-data');
+      if (!market) throw Error('Missing official market-data fixture Skill');
+      let skillRevision = 0;
+      for (const operation of ['install', 'enable'] as const) {
+        const updated = await manageOfficialVocationalSkill(
+          context,
+          {
+            source: 'official',
+            workspaceId: workspace,
+            installationId: market.id,
+            requestId: randomUUID(),
+            expectedRevision: skillRevision,
+            operation,
+            ...(operation === 'enable' && { instanceId: employee.id }),
+          },
+          async (current, tx) => {
+            await requireEmployeePanelsAccess(
+              current,
+              {
+                workspaceId: workspace,
+                employeeInstanceId: employee.id,
+                threadId: thread.id,
+              },
+              tx,
+              { activeThread: true },
+            );
+          },
+          vocationalManagedTools,
+        );
+        skillRevision = updated.revision;
+      }
+      const marketNames = vocationalTools
+        .filter(({ ref }) => market.requiredToolRefs.includes(ref))
+        .map(({ name }) => name);
+      expect(marketNames).toHaveLength(2);
       const capability = randomBytes(32).toString('base64url');
       const controlSecret = '3'.repeat(64);
       const provider = 'openai-codex' as const;
@@ -215,6 +260,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       cleanup.push(() => transport.close());
       const names = { first: '第一路报数', second: '第二路报数' };
       const children = new Map<string, DEntryEmployeeSessionBinding>();
+      const registrationGrants: string[] = [];
       const bothCalling = deferred();
       const result = deferred<number>();
       const calls = new Map<string, ModelCallBinding>();
@@ -227,6 +273,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let startChildren = false;
       let dispatchedChildren = false;
       let summary = '';
+      const reinstallation = {
+        active: false,
+        rootCalls: 0,
+        childCalls: 0,
+        listId: '',
+        childRelayed: deferred(),
+        finishChild: deferred(),
+        result: deferred<number>(),
+        childId: '',
+      };
+      const restoredReply = '热重装最终答案：4';
+      function toolCall(
+        name: string,
+        args: object,
+        id: string = randomUUID(),
+      ): StreamChunk {
+        return {
+          type: 'tool-call-delta',
+          index: 0,
+          id: ToolCallId(id),
+          name,
+          argumentsDelta: JSON.stringify(args),
+        };
+      }
       const gatewayStore = createPostgresModelGatewayStore(db);
       const server = createServer((request, response) => {
         const lifetime = new AbortController();
@@ -308,6 +378,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               });
               children.set(id, child);
+              registrationGrants.push(subagentGrantEpoch);
               return json(child);
             }
             const origin = await readCurrentAccountGuestSessionOrigin(
@@ -332,12 +403,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   request:
                     AccountGuestReadSessionRequestSchema.parse(body).args,
                   session: origin.binding,
+                  adapter: { vocationalTools },
                   requestId: randomUUID(),
                   signal: active,
                 }),
               );
             if (body.command === 'read-ant-collab-grant')
-              return json({ epoch: null });
+              return json(
+                await readAccountGuestTeamGrant(
+                  origin.binding,
+                  body.args.forExecution,
+                ),
+              );
             throw Error('Unexpected native control command ' + body.command);
           }
           throw Error('Unexpected fixture request');
@@ -374,6 +451,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ...fallback,
           capability,
           modelInfo: modelInfo(fallback.model),
+          vocationalTools,
           accountModelSelection: option,
           scoped: {
             rules: [],
@@ -607,24 +685,137 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(call.native.parentSessionId).toBe(root.nativeSessionId);
               expect(children.has(call.native.sessionId)).toBe(true);
               childCalls.push(call);
-              if (childCalls.length === 2) bothCalling.resolve();
-              await waitForPromptFact(
-                bothCalling.promise,
-                AbortSignal.any([active, AbortSignal.timeout(8_000)]),
-              );
-              const [slots] = await db<{ count: number }[]>`
+              if (reinstallation.active) {
+                const phase = reinstallation;
+                phase.childId = call.native.sessionId;
+                expect(
+                  vocationalTools.some(({ name }) => schemas.includes(name)),
+                ).toBe(false);
+                if (++phase.childCalls === 1) {
+                  expect(schemas).toContain('send_message');
+                  chunks = [
+                    toolCall('send_message', {
+                      agent_id: root.nativeSessionId,
+                      message: '热重装子级中继：4',
+                    }),
+                  ];
+                } else {
+                  expect(phase.childCalls).toBe(2);
+                  expect(messages).toContain('热重装子级中继：4');
+                  phase.childRelayed.resolve();
+                  await waitForPromptFact(
+                    phase.finishChild.promise,
+                    AbortSignal.any([active, AbortSignal.timeout(15_000)]),
+                  );
+                  chunks = [
+                    { type: 'text-delta', index: 0, text: '热重装子级完成：4' },
+                  ];
+                }
+              } else {
+                if (childCalls.length === 2) bothCalling.resolve();
+                await waitForPromptFact(
+                  bothCalling.promise,
+                  AbortSignal.any([active, AbortSignal.timeout(8_000)]),
+                );
+                const [slots] = await db<{ count: number }[]>`
               select count(*)::int count from allrice_model_gateway_slots slot
               join allrice_model_gateway_attempts a on a.id=slot.attempt_id
               join allrice_model_gateway_calls c on c.id=a.call_id
               where c.person_id=${user} and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}`;
-              peakChildSlots = Math.max(peakChildSlots, slots?.count ?? 0);
-              const number = messages.includes(names.first) ? 17 : 25;
-              chunks = [
-                { type: 'text-delta', index: 0, text: '报数结果：' + number },
-              ];
+                peakChildSlots = Math.max(peakChildSlots, slots?.count ?? 0);
+                const number = messages.includes(names.first) ? 17 : 25;
+                chunks = [
+                  { type: 'text-delta', index: 0, text: '报数结果：' + number },
+                ];
+              }
             } else {
               rootTools.push(schemas);
-              if (startChildren && !dispatchedChildren) {
+              if (reinstallation.active) {
+                const phase = reinstallation;
+                switch (++phase.rootCalls) {
+                  case 1:
+                    expect(schemas).toEqual(
+                      expect.arrayContaining([
+                        'subagent',
+                        'send_message',
+                        'interrupt_agent',
+                        'list_agents',
+                        ...marketNames,
+                      ]),
+                    );
+                    chunks = [
+                      toolCall('subagent', {
+                        description: '热重装独立计算',
+                        prompt:
+                          '计算 2+2。先用 send_message 告知主会话，再给出最终结果。',
+                      }),
+                    ];
+                    break;
+                  case 2:
+                    expect(schemas).toContain('list_agents');
+                    await waitForPromptFact(
+                      phase.childRelayed.promise,
+                      AbortSignal.any([active, AbortSignal.timeout(15_000)]),
+                    );
+                    phase.listId = randomUUID();
+                    chunks = [toolCall('list_agents', {}, phase.listId)];
+                    break;
+                  default:
+                    expect(input.messages).toEqual(
+                      expect.arrayContaining([
+                        expect.objectContaining({
+                          role: 'tool',
+                          toolCallId: phase.listId,
+                          isError: false,
+                        }),
+                      ]),
+                    );
+                    expect(messages).toContain('热重装子级中继：4');
+                    expect(
+                      vocationalTools.some(({ name }) =>
+                        schemas.includes(name),
+                      ),
+                    ).toBe(false);
+                    if (phase.rootCalls === 3) {
+                      phase.finishChild.resolve();
+                      await vi.waitFor(
+                        async () => {
+                          const trace = await readControl(
+                            'fixture-subagent-queue',
+                            { id },
+                            active,
+                          );
+                          expect(trace).toEqual(
+                            expect.arrayContaining([
+                              {
+                                kind: 'subagent-settled',
+                                sender: phase.childId,
+                              },
+                            ]),
+                          );
+                        },
+                        { timeout: 8_000 },
+                      );
+                      chunks = [
+                        {
+                          type: 'text-delta',
+                          index: 0,
+                          text: '已收到热重装子级中继。',
+                        },
+                      ];
+                    } else {
+                      expect(messages).toContain('热重装子级完成：4');
+                      chunks = [
+                        {
+                          type: 'text-delta',
+                          index: 0,
+                          text: restoredReply,
+                        },
+                      ];
+                      phase.result.resolve(4);
+                    }
+                }
+              } else if (startChildren && !dispatchedChildren) {
                 expect(schemas).toContain('subagent');
                 dispatchedChildren = true;
                 chunks = Object.values(names).map((name, index) => ({
@@ -714,7 +905,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       if (!resolve) throw Error('Missing production reference route');
       const resolveReference = resolve;
 
-      async function prompt(text: string, withChildren = false) {
+      async function prompt(
+        text: string,
+        expected?: { value: number; completion: Promise<number> },
+      ) {
         const rootRequests = rootTools.length;
         const requestId = randomUUID();
         const input = {
@@ -772,14 +966,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           Promise.race([waitForPromptFact(ack.settled, signal), error.promise]),
         ).resolves.toBe('ended');
-        if (withChildren)
+        if (expected)
           await expect(
             waitForPromptFact(
-              Promise.race([result.promise, error.promise]),
+              Promise.race([expected.completion, error.promise]),
               AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
             ),
             `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
-          ).resolves.toBe(42);
+          ).resolves.toBe(expected.value);
         expect(
           rootTools.length,
           JSON.stringify({
@@ -861,6 +1055,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(true);
       }
       const pluginScope = { ...identity, threadId: null };
+      await changeTeamTaskPlugin(
+        context,
+        pluginScope,
+        { operation: 'install', revision: 0, employeeIds: [employee.id] },
+        signal,
+        db,
+      );
+      const { epoch: teamEpoch } = await readAccountGuestTeamGrant(root);
+      expect(teamEpoch).toEqual(expect.any(String));
+      await expect(
+        readControl(
+          'set-ant-collab',
+          {
+            id,
+            state: { enabled: true, revision: 0 },
+            grantEpoch: teamEpoch,
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ enabled: true });
       const initialView = await readSubagentPlugin(context, pluginScope);
       expect(initialView).toEqual({
         installed: true,
@@ -874,7 +1088,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await prompt('第一条热身');
       await prompt('第二条热身');
       startChildren = true;
-      await prompt('派两个子智能体各报一个数，然后你加总', true);
+      await prompt('派两个子智能体各报一个数，然后你加总', {
+        value: 42,
+        completion: result.promise,
+      });
       startChildren = false;
       expect(summary).toBe('合计：42');
       expect(
@@ -961,16 +1178,33 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       expect(reinstalled).toEqual(expect.any(String));
       expect(reinstalled).not.toBe(initial);
-      await prompt('重新安装后的普通对话');
-      expect(rootTools.at(-1)).toEqual(
-        expect.arrayContaining([
-          'subagent',
-          'send_message',
-          'interrupt_agent',
-          'list_agents',
-        ]),
+      reinstallation.active = true;
+      await prompt('重新安装后派一个子智能体算 2+2，检查清单并汇总。', {
+        value: 4,
+        completion: reinstallation.result.promise,
+      });
+      expect(children.size).toBe(3);
+      expect(registrationGrants).toEqual([initial, initial, reinstalled]);
+      expect(await readControl('fixture-subagent-reply', { id }, signal)).toBe(
+        restoredReply,
       );
-      expect(children.size).toBe(2);
+      const restoredChild = childCalls.filter(
+        ({ native }) => native.sessionId === reinstallation.childId,
+      );
+      expect(restoredChild).toHaveLength(2);
+      expect(
+        await db`select origin->'source' source from allrice_d_entry_business_run_origins
+          where run_id=${restoredChild[0]!.execution.runId}`,
+      ).toEqual([
+        {
+          source: {
+            kind: 'child',
+            parentSessionId: root.nativeSessionId,
+            parentRunId: armed!.id,
+            inheritedRequestIds: [armed!.requestId],
+          },
+        },
+      ]);
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();
