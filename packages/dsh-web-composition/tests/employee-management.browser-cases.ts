@@ -204,6 +204,18 @@ async function preset(
   expect(box.overflow).toBe(false);
 }
 
+async function keepDraftOnModifiedEscape(dialog: Locator, field: Locator) {
+  await field.fill('正在编辑的员工名字');
+  await field.press('Shift+Escape');
+  expect(await dialog.isVisible()).toBe(true);
+  await field.dispatchEvent('compositionstart');
+  await field.press('Escape');
+  expect(await dialog.isVisible()).toBe(true);
+  expect(await field.inputValue()).toBe('正在编辑的员工名字');
+  await field.dispatchEvent('compositionend');
+  await field.dispatchEvent('keyup', { key: 'Escape' });
+}
+
 export function registerEmployeeManagementBrowserCases() {
   const suite =
     process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -313,6 +325,7 @@ export function registerEmployeeManagementBrowserCases() {
             await create.getByRole('button', { name: '确认创建' }).isDisabled(),
           ).toBe(true);
           await shot('create');
+          await keepDraftOnModifiedEscape(create, name);
           await escape(create);
           await expect
             .poll(() =>
@@ -414,6 +427,7 @@ export function registerEmployeeManagementBrowserCases() {
             )
             .toBe(true);
           await shot('edit');
+          await keepDraftOnModifiedEscape(edit, nameField);
           await edit.getByRole('button', { name: '取消' }).click();
           await details.getByRole('button', { name: '归档这个员工' }).click();
           const confirmation = dialog('归档“Rice”？');

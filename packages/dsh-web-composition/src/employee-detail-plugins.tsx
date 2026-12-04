@@ -34,6 +34,7 @@ import {
 } from '@allrice/contracts';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
+import { useEmployeeDialogKeyboard } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import type { AccountWorkbenchPrincipal } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
   EmployeeAccountActiveRoot,
@@ -539,6 +540,7 @@ export function bindEmployeeDetailPlugins(
       ownsTeam &&
       teamState?.root === teamRoot &&
       (teamState.granted || teamState.busy || teamState.retryable);
+    const { ignoreEscape } = useEmployeeDialogKeyboard(canShowTeam);
     useEffect(() => {
       if (!teamRoot) return;
       if (!ownsTeam) closeTeam();
@@ -795,8 +797,10 @@ export function bindEmployeeDetailPlugins(
                 <Dialog
                   open
                   disablePointerDismissal
-                  onOpenChange={(open) => {
-                    if (!open) closeTeam();
+                  onOpenChange={(open, event) => {
+                    if (open) return;
+                    if (ignoreEscape(event.reason, event.event)) event.cancel();
+                    else closeTeam();
                   }}
                 >
                   <DialogContent aria-modal="true" container={teamLayer}>

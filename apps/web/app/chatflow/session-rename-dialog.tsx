@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   Button,
   Dialog,
@@ -14,8 +14,8 @@ import {
 import {
   Input,
   IconCloseOutlineRegular,
-  observeComposition,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
 import styles from './session-rename-dialog.module.css';
 
 export function SessionRenameDialog({
@@ -35,14 +35,8 @@ export function SessionRenameDialog({
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
-  const composition = useRef<ReturnType<typeof observeComposition>>(null);
+  const { composing, ignoreEscape } = useEmployeeDialogKeyboard();
   const [value, setValue] = useState(title);
-
-  const attachField = useCallback((field: HTMLInputElement | null) => {
-    composition.current?.dispose();
-    input.current = field;
-    composition.current = field && observeComposition(field.ownerDocument);
-  }, []);
   useLayoutEffect(
     () => () => {
       if (returnFocus) queueMicrotask(returnFocus);
@@ -57,18 +51,7 @@ export function SessionRenameDialog({
         disablePointerDismissal={busy}
         onOpenChange={(open, event) => {
           if (open) return;
-          const key = event.event;
-          if (
-            busy ||
-            (event.reason === 'escape-key' &&
-              key instanceof KeyboardEvent &&
-              (key.repeat ||
-                key.altKey ||
-                key.ctrlKey ||
-                key.metaKey ||
-                key.shiftKey ||
-                composition.current?.guards(key)))
-          ) {
+          if (busy || ignoreEscape(event.reason, event.event)) {
             event.cancel();
             return;
           }
@@ -98,7 +81,7 @@ export function SessionRenameDialog({
             >
               <label htmlFor={id + '-title'}>会话名称</label>
               <Input
-                ref={attachField}
+                ref={input}
                 id={id + '-title'}
                 data-modal-autofocus
                 maxLength={160}
@@ -107,10 +90,7 @@ export function SessionRenameDialog({
                 disabled={busy}
                 aria-describedby={error ? id + '-error' : undefined}
                 onKeyDown={(event) => {
-                  if (
-                    event.key === 'Enter' &&
-                    composition.current?.guards(event.nativeEvent)
-                  )
+                  if (event.key === 'Enter' && composing(event.nativeEvent))
                     event.preventDefault();
                 }}
                 onChange={(event) => setValue(event.target.value)}

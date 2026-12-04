@@ -23,6 +23,7 @@ import {
   IconCloseOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { NativeDocumentPreview } from './native-document-preview';
+import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
 import { DocumentToolbar } from './document-reader';
 import {
   workbenchJson,
@@ -55,6 +56,7 @@ export function EmployeeDetailsModal({
   const portal = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const dismiss = useRef<HTMLButtonElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const editing = !!onBack;
   useLayoutEffect(() => {
     const dialog = popup.current;
@@ -72,7 +74,8 @@ export function EmployeeDetailsModal({
         disablePointerDismissal={closeDisabled}
         onOpenChange={(open, event) => {
           if (open) return;
-          if (closeDisabled) event.cancel();
+          if (closeDisabled || ignoreEscape(event.reason, event.event))
+            event.cancel();
           else onClose();
         }}
       >

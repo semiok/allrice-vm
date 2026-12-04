@@ -2270,6 +2270,20 @@ suite('U1 employee archive lifecycle', () => {
       await f.page.keyboard.press('Shift+Escape');
       expect(await menu.isVisible()).toBe(true);
       expect(await dialog.isVisible()).toBe(true);
+      expect(
+        await actions.evaluate((button) => {
+          const event = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            keyCode: 229,
+            bubbles: true,
+            cancelable: true,
+          });
+          button.dispatchEvent(event);
+          return event.keyCode;
+        }),
+      ).toBe(229);
+      expect(await menu.isVisible()).toBe(true);
+      expect(await dialog.isVisible()).toBe(true);
       await f.page.keyboard.press('Escape');
       await menu.waitFor({ state: 'hidden' });
       expect(await dialog.isVisible()).toBe(true);

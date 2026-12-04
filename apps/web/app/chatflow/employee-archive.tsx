@@ -36,6 +36,7 @@ import {
 } from './employee-instances';
 import type { useEmployeeArchive } from './use-employee-archive';
 import { useSessionArchive } from './use-session-archive';
+import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
 import css from './employee-archive.module.css';
 
 type Archive = ReturnType<typeof useEmployeeArchive>;
@@ -83,6 +84,7 @@ export function EmployeeArchiveConfirmation({
       : undefined;
   const currentTarget = mutation?.target ?? target;
   const cancel = useRef<HTMLButtonElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const busy = Boolean(mutation?.busy);
   const close = () => {
     if (!busy) onCancel();
@@ -96,7 +98,7 @@ export function EmployeeArchiveConfirmation({
       disablePointerDismissal={busy}
       onOpenChange={(open, event) => {
         if (open) return;
-        if (busy) event.cancel();
+        if (busy || ignoreEscape(event.reason, event.event)) event.cancel();
         else close();
       }}
     >
@@ -167,6 +169,7 @@ export function EmployeeArchiveDialog({
 }) {
   const listRoot = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const sessionArchive = useSessionArchive({
     listRoot,
     workspace,
@@ -232,18 +235,7 @@ export function EmployeeArchiveDialog({
           if (open) return;
           // The native row menu portals to the document and may leave focus on
           // its trigger. Let that menu consume Escape before closing the list.
-          const key = event.event;
-          if (
-            event.reason === 'escape-key' &&
-            (key.defaultPrevented ||
-              (key instanceof KeyboardEvent &&
-                (key.shiftKey ||
-                  key.altKey ||
-                  key.ctrlKey ||
-                  key.metaKey ||
-                  key.repeat ||
-                  key.isComposing)))
-          ) {
+          if (ignoreEscape(event.reason, event.event)) {
             event.cancel();
             event.allowPropagation();
             return;

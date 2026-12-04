@@ -23,6 +23,7 @@ import {
   type EmployeeProfileFormValues,
 } from './employee-profile-form';
 import { readJson } from './chatflow-utils';
+import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
 import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 
 async function personalEmployeeCapacityMessage(response: Response) {
@@ -80,6 +81,7 @@ export function EmployeeCreateDialog({
       )?.id;
   const canCreate = personal === true || Boolean(assignmentId);
   const opener = useRef<HTMLElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<{ payload: string; id: string } | null>(null);
@@ -185,7 +187,8 @@ export function EmployeeCreateDialog({
         disablePointerDismissal={busy}
         onOpenChange={(open, event) => {
           if (open) return;
-          if (active.current) event.cancel();
+          if (active.current || ignoreEscape(event.reason, event.event))
+            event.cancel();
           else close();
         }}
       >

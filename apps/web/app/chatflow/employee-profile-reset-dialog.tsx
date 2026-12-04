@@ -16,6 +16,7 @@ import {
   IconChevronLeftOutlineRegular,
   IconWarningOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
 import css from './employee-profile-reset-dialog.module.css';
 
 interface EmployeeProfileResetDialogProps {
@@ -38,6 +39,7 @@ export function EmployeeProfileResetDialog({
 }: EmployeeProfileResetDialogProps) {
   const primary = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const pending = phase === 'pending';
   const success = phase === 'success';
   useLayoutEffect(() => {
@@ -51,7 +53,7 @@ export function EmployeeProfileResetDialog({
       disablePointerDismissal={pending}
       onOpenChange={(open, event) => {
         if (open) return;
-        if (pending) event.cancel();
+        if (pending || ignoreEscape(event.reason, event.event)) event.cancel();
         else (success ? onReturn : onCancel)();
       }}
     >
