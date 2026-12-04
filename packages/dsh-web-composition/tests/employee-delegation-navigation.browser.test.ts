@@ -706,7 +706,10 @@ async function assertTeamRestored(
       const stored = localStorage.getItem('dsh.sidebar-right.v1.' + session);
       if (!stored) return null;
       return Object.values(
-        JSON.parse(stored).layout.tabs as Record<string, { kind: string }>,
+        JSON.parse(stored).bySession[session].layout.tabs as Record<
+          string,
+          { kind: string }
+        >,
       ).filter((record) => record.kind === 'allrice-team-conversation').length;
     }, id);
   const retainCount = () =>
@@ -762,7 +765,12 @@ async function assertTeamRestored(
     ({ source, other }) => {
       const layout = localStorage.getItem('dsh.sidebar-right.v1.' + source);
       if (layout === null) throw Error('Missing original sidebar layout');
-      localStorage.setItem('dsh.sidebar-right.v1.' + other, layout);
+      localStorage.setItem(
+        'dsh.sidebar-right.v1.' + other,
+        JSON.stringify({
+          bySession: { [other]: JSON.parse(layout).bySession[source] },
+        }),
+      );
     },
     { source: first.nativeSessionId, other: unrelated.nativeSessionId },
   );
