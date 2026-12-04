@@ -8,6 +8,7 @@ import {
   assertDEntryCutoverAdmission,
   DataAccessError,
   DEntryA2WriteFrozenError,
+  isAccountBrandMediaAiRoot,
   type DEntryAccountHostStore,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -58,6 +59,8 @@ export async function runAccountTeamTaskControl(input: {
       async ({ origin }, tx) => {
         if (!state) await assertDEntryCutoverAdmission(tx, 'account');
         if (origin.session.parentNativeSessionId !== null) throw denied();
+        if (state && (await isAccountBrandMediaAiRoot(tx, origin.session)))
+          throw denied();
         await assertDEntryA2WriteOpen(tx, origin.session);
         const grant = await readTeamTaskPluginGrant(
           tx,

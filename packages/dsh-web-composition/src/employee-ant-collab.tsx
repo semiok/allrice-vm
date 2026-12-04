@@ -6,6 +6,7 @@ import {
   requestTeamTaskPlugin,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
+import { VocationalSkillRequestError } from './employee-vocational-skills-http';
 import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import type {
   EmployeeAccountActiveRoot,
@@ -18,6 +19,14 @@ const header = 'conversation.session.header.actions';
 const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
+
+function teamTaskDenied(error: unknown) {
+  return (
+    (error instanceof DOMException && error.name === 'NotAllowedError') ||
+    (error instanceof VocationalSkillRequestError &&
+      [401, 403, 404].includes(error.status))
+  );
+}
 
 export interface EmployeeTeamTaskDock {
   getSnapshot(): {
@@ -55,7 +64,7 @@ export function bindEmployeeAntCollab(
     stop: AbortController;
     signal: AbortSignal;
     writing: boolean;
-    needsRead: boolean;
+    unconfirmed?: boolean;
   };
   const employeeViews = new Map<string, Verified>();
   const composerIntents = new Map<string, ComposerIntent>();
@@ -101,6 +110,7 @@ export function bindEmployeeAntCollab(
       ...snapshot,
       enabled: intent?.enabled ?? state?.enabled ?? composerPreview?.enabled,
       canToggle: !!intent || (granted && !!state && !snapshot.busy),
+      pending: !!intent,
       preview: composerPreview,
       failure: employee ? composerFailures.get(employee) : undefined,
     };
@@ -117,6 +127,13 @@ export function bindEmployeeAntCollab(
     if (composerIntents.get(id) !== intent) return;
     composerIntents.delete(id);
     intent.stop.abort();
+  }
+
+  function failComposerIntent(intent: ComposerIntent) {
+    composerFailures.set(intent.root.target.employeeInstanceId, {
+      enabled: intent.enabled,
+    });
+    clearComposerIntent(intent);
   }
 
   function forgetEmployee(id: string) {
@@ -187,10 +204,25 @@ export function bindEmployeeAntCollab(
         state = response;
         const intent = selectedIntent();
         if (intent) {
-          if (intent.preference.grantEpoch === response.grantEpoch) {
+          const attempted = intent.unconfirmed;
+          if (intent.preference.grantEpoch !== response.grantEpoch) {
+            clearComposerIntent(intent);
+          } else if (
+            attempted !== undefined &&
+            intent.enabled === attempted &&
+            response.enabled !== attempted
+          ) {
+            failComposerIntent(intent);
+          } else if (
+            attempted === undefined &&
+            intent.preference.enabled === intent.enabled
+          ) {
+            // This write already has a receipt. The new view owns the read.
+            clearComposerIntent(intent);
+          } else {
             intent.preference = response;
-            intent.needsRead = false;
-          } else clearComposerIntent(intent);
+            intent.unconfirmed = undefined;
+          }
         }
         composerPreview = undefined;
         remember(owns);
@@ -212,17 +244,9 @@ export function bindEmployeeAntCollab(
         retryEntitlement = true;
         return;
       }
-      retryable =
-        checkedGrant &&
-        !(error instanceof DOMException && error.name === 'NotAllowedError');
-      const intent = selectedIntent();
-      if (intent) {
-        clearComposerIntent(intent);
-        if (retryable)
-          composerFailures.set(target.employeeInstanceId, {
-            enabled: intent.enabled,
-          });
-      }
+      const denied = teamTaskDenied(error);
+      retryable = checkedGrant && !denied;
+      if (denied) forgetEmployee(target.employeeInstanceId);
       // Keep a previously verified preference for presentation while retrying
       // a failed read. It cannot authorize either entry until revalidated.
       composerPreview = retryable
@@ -440,7 +464,6 @@ export function bindEmployeeAntCollab(
         stop,
         signal,
         writing: false,
-        needsRead: false,
       };
       composerIntents.set(id, pending);
       signal.addEventListener(
@@ -460,12 +483,16 @@ export function bindEmployeeAntCollab(
   }
 
   async function writeComposerIntent(intent: ComposerIntent) {
-    if (intent.writing || intent.needsRead || intent.signal.aborted) return;
     const target = intent.root.target;
     const id = target.employeeInstanceId;
     const { signal } = intent;
-    const isDenied = (error: unknown) =>
-      error instanceof DOMException && error.name === 'NotAllowedError';
+    if (
+      intent.writing ||
+      intent.unconfirmed !== undefined ||
+      signal.aborted ||
+      (selectedEmployee() === id && busy)
+    )
+      return;
     let reload = false;
     intent.writing = true;
     try {
@@ -481,7 +508,7 @@ export function bindEmployeeAntCollab(
         const reply = await readOrWrite(target, wanted, request).catch(
           async (error: unknown) => {
             if (signal.aborted) return;
-            denied = isDenied(error);
+            denied = teamTaskDenied(error);
             const view = current;
             // Recover an uncertain receipt from a currently admitted root of
             // this employee. Reads still follow the foreground selection.
@@ -499,7 +526,7 @@ export function bindEmployeeAntCollab(
                 AbortSignal.timeout(teamGrantResponseMs),
               ]),
             ).catch((error: unknown) => {
-              if (!viewSignal.aborted) denied = isDenied(error);
+              if (!viewSignal.aborted) denied = teamTaskDenied(error);
               return undefined;
             });
             if (!viewSignal.aborted) return recovered;
@@ -512,13 +539,9 @@ export function bindEmployeeAntCollab(
           return;
         }
         if (!reply) {
-          // A lost reply leaves the revision uncertain. Revalidate on the
-          // employee's next selection before sending a newer intent.
-          if (intent.enabled !== wanted.enabled) intent.needsRead = true;
-          else {
-            composerFailures.set(id, { enabled: intent.enabled });
-            clearComposerIntent(intent);
-          }
+          // Keep the provisional value through navigation. Read it back from
+          // this employee's foreground root before confirming or rolling back.
+          intent.unconfirmed = wanted.enabled;
           reload = true;
           return;
         }
@@ -530,11 +553,8 @@ export function bindEmployeeAntCollab(
         };
         employeeViews.set(id, verified);
         if (selectedEmployee() === id) {
-          if (current?.root === intent.root) {
+          if (granted && state?.grantEpoch === reply.grantEpoch) {
             state = reply;
-            granted = true;
-            installed = true;
-            retryable = false;
             composerPreview = undefined;
           } else composerPreview = verified;
         }
@@ -543,11 +563,10 @@ export function bindEmployeeAntCollab(
           reply.enabled !== wanted.enabled &&
           intent.enabled === wanted.enabled
         ) {
-          composerFailures.set(id, { enabled: intent.enabled });
-          clearComposerIntent(intent);
+          failComposerIntent(intent);
         }
       }
-      clearComposerIntent(intent);
+      if (selectedEmployee() !== id || granted) clearComposerIntent(intent);
     } finally {
       intent.writing = false;
       if (selectedEmployee() === id) {
@@ -583,7 +602,8 @@ export function bindEmployeeAntCollab(
           return null;
         return (
           <>
-            {(active.granted ||
+            {(active.pending ||
+              active.granted ||
               active.retryable ||
               (active.preview?.installed && active.preview.granted)) && (
               <label

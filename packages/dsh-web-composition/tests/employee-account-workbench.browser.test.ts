@@ -2899,8 +2899,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     const root = directory.roots.find(
                       (root) => root.nativeSessionId === id,
                     );
-                    if (!root)
-                      throw new DataAccessError('authorization_denied');
+                    if (!root) throw Error('Unexpected collaboration root');
                     const epoch = await db.begin((tx) =>
                       readTeamTaskPluginGrant(tx, {
                         organizationId,
@@ -2909,8 +2908,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         employeeInstanceId: root.employeeInstanceId,
                       }),
                     );
-                    if (!epoch || (state && state.grantEpoch !== epoch))
+                    if (state && state.grantEpoch !== epoch)
                       throw new DataAccessError('authorization_denied');
+                    if (!epoch) throw Error('Team Task is unavailable');
                     const employeeId = root.employeeInstanceId;
                     const stored =
                       antEpochs.get(employeeId) === epoch
@@ -4666,31 +4666,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const expectedThumb = dark
                 ? mix(sendStyle.color)
                 : paint(sendStyle.color);
-              const outline = paint(
-                thumbStyle.boxShadow.slice(
-                  0,
-                  thumbStyle.boxShadow.indexOf(')') + 1,
-                ),
-              );
-              const luminance = (rgb: number[]) =>
-                rgb.reduce((sum, value, i) => {
-                  const channel = value / 255;
-                  const linear =
-                    channel <= 0.04045
-                      ? channel / 12.92
-                      : ((channel + 0.055) / 1.055) ** 2.4;
-                  return sum + linear * [0.2126, 0.7152, 0.0722][i]!;
-                }, 0);
-              const levels = [luminance(track), luminance(outline)].sort(
-                (a, b) => b - a,
-              );
+              const native = document.createElement('span');
+              native.style.boxShadow = 'var(--dsw-shadow-lv1)';
+              card.append(native);
+              const nativeShadow = getComputedStyle(native).boxShadow;
+              native.remove();
               return {
                 dark,
                 track,
                 expectedTrack: checked ? mix(sendStyle.backgroundColor) : track,
                 thumb: paint(thumbStyle.backgroundColor),
                 expectedThumb,
-                outlineContrast: (levels[0]! + 0.05) / (levels[1]! + 0.05),
+                shadow: thumbStyle.boxShadow,
+                nativeShadow,
+                border: thumbStyle.borderTopWidth,
+                outline: thumbStyle.outlineStyle,
                 sendDisabled: send.disabled,
               };
             });
@@ -4702,7 +4692,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               actual.forEach((channel, i) =>
                 expect(Math.abs(channel - wanted[i]!)).toBeLessThanOrEqual(1),
               );
-            expect(colors.outlineContrast).toBeGreaterThanOrEqual(3);
+            expect(colors.thumb).not.toEqual(colors.track);
+            expect(colors).toMatchObject({ border: '0px', outline: 'none' });
+            expect(colors.shadow).toBe(colors.nativeShadow);
+            expect(colors.shadow).not.toBe('none');
             if (pluginEvidence)
               console.info('Team composer palette:', JSON.stringify(colors));
           }
@@ -4720,6 +4713,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .evaluate((body) => body.hasAttribute('data-ds-dark-theme'));
             const state = enabled ? 'on' : 'off';
             try {
+              await page.mouse.move(5, 5);
               for (const width of [1440, 390]) {
                 await page.setViewportSize({ width, height: 900 });
                 for (const theme of ['light', 'dark'] as const) {
@@ -8628,10 +8622,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
 
           phase = 'team-write-across-employees';
-          const isSecondEmployeeSave = (request: PlaywrightRequest) =>
-            isTeamSave(request) &&
+          const teamRpcHeaders = {
+            'x-allrice-organization-id': organizationId,
+            'x-allrice-workspace-id': workspaceId,
+            'x-allrice-expected-viewer-id': viewerId,
+          };
+          const inSecondEmployee = (request: PlaywrightRequest) =>
             JSON.parse(request.postDataJSON().envelope).payload.args
               .sessionId === pendingB.nativeSessionId;
+          const isSecondEmployeeSave = (request: PlaywrightRequest) =>
+            isTeamSave(request) && inSecondEmployee(request);
+          const isSecondEmployeeRead = (request: PlaywrightRequest) =>
+            request.url() === teamRpcUrl &&
+            request.method() === 'POST' &&
+            request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
+            inSecondEmployee(request);
           const issued = Promise.withResolvers<void>();
           const sendB = Promise.withResolvers<void>();
           const savedB = Promise.withResolvers<APIResponse>();
@@ -8681,6 +8686,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerTeamState(true).waitFor();
             await clickComposerAndWaitForSave(false);
             expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(false);
+            phase = 'team-retired-read';
+            const readEndpoint = 'allrice-ant-collab/read';
+            const retired = await page.request.post(accountRpcUrl, {
+              headers: teamRpcHeaders,
+              data: {
+                accountId: state.bootstrap.accountId,
+                endpoint: readEndpoint,
+                envelope: JSON.stringify({
+                  type: 'client-request',
+                  method: readEndpoint,
+                  rpcId: randomUUID(),
+                  payload: { args: { sessionId: pendingB.nativeSessionId } },
+                }),
+              },
+            });
+            expect(retired.status()).toBe(404);
+            phase = 'team-write-across-employees';
             // B reaches the real Worker only after A has committed its own write.
             sendB.resolve();
             const saved = await whileFixtureOpen(savedB.promise);
@@ -8692,21 +8714,88 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               enabled: true,
               revision: 1,
             });
+            await page.evaluate(
+              async ({ scope, employee }) => {
+                const topic = `allrice.team-task-preference:${JSON.stringify(scope)}`;
+                const sender = new BroadcastChannel(topic);
+                const observer = new BroadcastChannel(topic);
+                try {
+                  const delivered = new Promise((resolve) =>
+                    observer.addEventListener('message', resolve, {
+                      once: true,
+                    }),
+                  );
+                  sender.postMessage(employee);
+                  await delivered;
+                } finally {
+                  observer.close();
+                  sender.close();
+                }
+              },
+              {
+                scope: [organizationId, viewerId, workspaceId],
+                employee: pendingB.employeeInstanceId,
+              },
+            );
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
-            // B's browser still has no write receipt when its switch reappears.
+            // The cross-tab notification removed B's cached view. Its own
+            // pending intent remains visible without the write receipt.
             await composerTeamState(true).waitFor();
-            const delivered = page.waitForResponse((response) =>
-              isSecondEmployeeSave(response.request()),
-            );
-            acknowledgeB.resolve();
-            expect((await delivered).status()).toBe(200);
+            const freshGrant = await holdTeamRpc(isSecondEmployeeRead);
+            try {
+              const delivered = page.waitForResponse((response) =>
+                isSecondEmployeeSave(response.request()),
+              );
+              acknowledgeB.resolve();
+              expect((await delivered).status()).toBe(200);
+              await freshGrant.entered;
+              await composerTeamState(true).waitFor();
+              expect(await nativeTeam.count()).toBe(0);
+              freshGrant.release();
+              await nativeTeam.waitFor();
+            } finally {
+              await freshGrant.dispose();
+            }
           } finally {
             sendB.resolve();
             acknowledgeB.resolve();
             await page.unroute(accountRpcUrl, holdB);
           }
 
+          const lostReceipt = await holdTeamRpc(
+            isSecondEmployeeSave,
+            'lose-reply',
+          );
+          try {
+            await clickComposerFirstFrame(false);
+            const saved = await lostReceipt.entered;
+            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual({
+              enabled: false,
+              revision: 2,
+            });
+            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await editor(roots[0]!).waitFor();
+            const failed = page.waitForEvent('requestfailed', {
+              predicate: (request) => request === saved,
+            });
+            lostReceipt.release();
+            await failed;
+            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await editor(roots[1]!).waitFor();
+            await composerTeamState(false).waitFor();
+            await nativeTeam.waitFor();
+            expect(
+              await page
+                .getByText('暂时无法确认团队任务已关闭，请重试。')
+                .count(),
+            ).toBe(0);
+            await clickComposerAndWaitForSave(true);
+          } finally {
+            await lostReceipt.dispose();
+          }
+
+          const beforeRevoke = antPreferences.get(pendingB.employeeInstanceId);
           const revokedSave = await holdTeamRpc(isSecondEmployeeSave);
           try {
             await clickComposerFirstFrame(false);
@@ -8752,22 +8841,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             );
             await cancelled;
+            phase = 'team-revoked-write';
             const rejected = await page.request.post(accountRpcUrl, {
               data: request.postDataJSON(),
-              headers: {
-                'x-allrice-organization-id': organizationId,
-                'x-allrice-workspace-id': workspaceId,
-                'x-allrice-expected-viewer-id': viewerId,
-              },
+              headers: teamRpcHeaders,
             });
             expect(rejected.status()).toBe(404);
+            phase = 'team-write-across-employees';
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await composerTeam.waitFor({ state: 'hidden' });
-            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual({
-              enabled: true,
-              revision: 1,
-            });
+            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual(
+              beforeRevoke,
+            );
             await changeTeamTaskPlugin(
               context,
               employeeB,
@@ -9074,6 +9160,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   phase === 'team-composer-write-failed' &&
                   method === 'allrice-ant-collab/set' &&
                   status === 503
+                ) &&
+                !(
+                  status === 404 &&
+                  ((phase === 'team-retired-read' &&
+                    method === 'allrice-ant-collab/read') ||
+                    (phase === 'team-revoked-write' &&
+                      method === 'allrice-ant-collab/set'))
                 ) &&
                 // The account queue already proved that the submission
                 // queued and cancelled. The concurrent native reply can

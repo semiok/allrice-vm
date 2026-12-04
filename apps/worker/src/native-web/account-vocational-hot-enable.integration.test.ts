@@ -2782,6 +2782,44 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
         }
       }
+      const peerId = receiver.root.nativeSessionId;
+      const beforePeer = await teamControl(undefined, peerId);
+      const beforeLead = await teamControl(undefined, siblingId);
+      const [lead, peer] = await Promise.all([
+        teamControl({ ...beforeLead, enabled: true }, siblingId),
+        teamControl({ ...beforePeer, enabled: false }, peerId),
+      ]);
+      expect(lead).toEqual({
+        ...beforeLead,
+        enabled: true,
+        revision: beforeLead.revision + 1,
+      });
+      expect(peer).toEqual({
+        ...beforePeer,
+        enabled: false,
+        revision: beforePeer.revision + 1,
+      });
+      for (const [id, { grantEpoch, ...preference }] of [
+        [sessionId, lead],
+        [peerId, peer],
+      ] as const) {
+        expect(
+          await nativeTeamControl(
+            'read-ant-collab-preference',
+            { id, grantEpoch, storedOnly: true },
+            signal,
+          ),
+        ).toMatchObject(preference);
+      }
+      await db`insert into allrice_audit_events
+        (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
+        values (${siblingRoot.organizationId},${siblingRoot.workspaceId},${siblingRoot.personId},
+          'session.brand_media.prepare','chat_session',${siblingRoot.threadId},'recorded','fixture')`;
+      // Even the correct employee grant and revision cannot target this root.
+      await expect(
+        teamControl({ ...lead, enabled: false }, siblingId),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(await teamControl()).toEqual(lead);
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();
