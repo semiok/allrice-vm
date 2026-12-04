@@ -1161,6 +1161,7 @@ export function createProductionStageAAccountControl(input: {
     entry: Entry,
     signal: AbortSignal,
     allowStarting = false,
+    guestReadJobId?: string,
   ) {
     entry.stop.signal.throwIfAborted();
     let busy: AccountAuthorityLeaseBusy | undefined;
@@ -1182,11 +1183,15 @@ export function createProductionStageAAccountControl(input: {
       !row ||
       !sameDEntryAccountHost(entry.host, row.key) ||
       row.jobId !== entry.job.jobId ||
+      (guestReadJobId !== undefined && row.jobId !== guestReadJobId) ||
       (row.phase !== 'running' &&
         !(allowStarting && row.phase === 'starting') &&
         !stopping)
-    )
+    ) {
+      if (guestReadJobId !== undefined)
+        throw new PersonVmError('AUTHORIZATION_DENIED');
       throw unavailable();
+    }
     signal.throwIfAborted();
     if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
   }
@@ -3034,6 +3039,19 @@ export function createProductionStageAAccountControl(input: {
         );
         return new EgressError('DENIED');
       }
+      function guestReadFailure(error: unknown) {
+        if (
+          (error instanceof PersonVmError &&
+            error.code === 'AUTHORIZATION_DENIED') ||
+          (error instanceof DataAccessError &&
+            !(error instanceof DEntryA2WriteFrozenError) &&
+            error.code === 'authorization_denied') ||
+          (error instanceof DEntryAccountHostFenceError &&
+            !accountAuthorityTemporarilyUnavailable(error))
+        )
+          return new EgressError('DENIED');
+        return error;
+      }
       if (!job || body.generation !== entry.host.generation) {
         if (brandRead) logBrandMediaReadFailure('guest-generation');
         if (waitsForReadAuthority) throw rejectGuestRead('exact-host');
@@ -3055,10 +3073,10 @@ export function createProductionStageAAccountControl(input: {
       const verify = async (active: AbortSignal) => {
         if (waitsForReadAuthority)
           return readWithCurrentHost(active, (checking) =>
-            assertExact(entry, checking, true),
+            assertExact(entry, checking, true, job.jobId),
           ).catch((error: unknown) => {
             logGuestReadFailure('exact-host', error, active);
-            throw error;
+            throw guestReadFailure(error);
           });
         if (!finishing) return assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
@@ -3089,7 +3107,7 @@ export function createProductionStageAAccountControl(input: {
               : lookupOrigin()
           ).catch((error: unknown) => {
             logGuestReadFailure('root-origin', error, signal);
-            throw error;
+            throw waitsForReadAuthority ? guestReadFailure(error) : error;
           });
       if (!finishing && !origin) {
         if (brandRead) logBrandMediaReadFailure('root-origin');
@@ -3132,7 +3150,7 @@ export function createProductionStageAAccountControl(input: {
               { error: unknown; elapsedMs: number } | undefined;
             await readWithCurrentHost(active, async (checking) => {
               stage = 'exact-host';
-              await assertExact(entry, checking, true);
+              await assertExact(entry, checking, true, job.jobId);
               stage = 'projection';
               const transactionStarted = performance.now();
               const expiresAt = transactionStarted + transactionMs;
@@ -3219,14 +3237,7 @@ export function createProductionStageAAccountControl(input: {
                 );
               if (projectionFailure?.error !== error)
                 logGuestReadFailure(stage, error, active);
-              if (
-                (error instanceof DataAccessError &&
-                  error.code === 'authorization_denied') ||
-                (error instanceof DEntryAccountHostFenceError &&
-                  !accountAuthorityTemporarilyUnavailable(error))
-              )
-                throw new EgressError('DENIED');
-              throw error;
+              throw guestReadFailure(error);
             });
             return;
           }
@@ -3238,7 +3249,7 @@ export function createProductionStageAAccountControl(input: {
               active,
               async (checking) => {
                 stage = 'exact-host';
-                await assertExact(entry, checking, true);
+                await assertExact(entry, checking, true, job.jobId);
                 stage = 'projection';
                 const result = await readAccountGuestSession({
                   session: origin.binding,
@@ -3252,7 +3263,7 @@ export function createProductionStageAAccountControl(input: {
                   throw error;
                 });
                 stage = 'delivery';
-                await assertExact(entry, checking, true);
+                await assertExact(entry, checking, true, job.jobId);
                 return result;
               },
             ).catch((error: unknown) => {
@@ -3262,7 +3273,7 @@ export function createProductionStageAAccountControl(input: {
               )
                 logGuestReadFailure('projection', projectionFailure, active);
               logGuestReadFailure(stage, error, active);
-              throw error;
+              throw guestReadFailure(error);
             });
             if (!projection) {
               sendAccountGuestWriteFrozen(response);

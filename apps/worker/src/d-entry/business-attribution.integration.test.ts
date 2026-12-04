@@ -1251,6 +1251,35 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             errorCode: 'AUTHORIZATION_DENIED',
           }),
         );
+        let archiveChecks = 0;
+        const archived = vi
+          .spyOn(store, 'read')
+          .mockImplementation(async (personId) => {
+            const current = await readHost(personId);
+            if (++archiveChecks === 3)
+              await db`update allrice_chat_sessions set archived_at=clock_timestamp()
+              where id=${f.a.address.threadId}`;
+            return current;
+          });
+        try {
+          const deniedBinding = await readGrant(
+            f.a.address.nativeSessionId,
+            'read-session',
+          );
+          expect(deniedBinding.status).toBe(403);
+          await deniedBinding.text();
+          expect(readWarnings).toHaveBeenCalledWith(
+            '[person-vm] account Guest session read failed',
+            expect.objectContaining({
+              stage: 'projection',
+              errorCode: 'AUTHORIZATION_DENIED',
+            }),
+          );
+        } finally {
+          archived.mockRestore();
+          await db`update allrice_chat_sessions set archived_at=null
+            where id=${f.a.address.threadId}`;
+        }
         const { organizationId, workspaceId, employeeInstanceId } = f.a.address;
         await db`insert into allrice_d_entry_a2_revocation_freezes
           (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)

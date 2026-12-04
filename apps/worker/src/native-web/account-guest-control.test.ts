@@ -217,6 +217,17 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       binding: { nativeSessionId: id },
     });
     expect(send).toHaveBeenCalledTimes(attempts + 8);
+    send.mockRejectedValueOnce(
+      new TypeError('fetch failed', {
+        cause: Object.assign(Error('Connection refused'), {
+          code: 'ECONNREFUSED',
+        }),
+      }),
+    );
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 10);
     expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     const duringDrain = new AbortController();

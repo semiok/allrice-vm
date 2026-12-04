@@ -869,9 +869,14 @@ function accountGuestReadTransportFailed(error: unknown) {
     (cause instanceof Error &&
       'code' in cause &&
       typeof cause.code === 'string' &&
-      ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET'].includes(
-        cause.code,
-      ))
+      [
+        'ECONNREFUSED',
+        'ECONNRESET',
+        'EPIPE',
+        'ETIMEDOUT',
+        'UND_ERR_CONNECT_TIMEOUT',
+        'UND_ERR_SOCKET',
+      ].includes(cause.code))
   );
 }
 

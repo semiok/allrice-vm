@@ -116,6 +116,8 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
     }
     if (reason instanceof Error) {
       const code = Object.getOwnPropertyDescriptor(reason, 'code')?.value;
+      if (code === 'authorization_denied')
+        return { errorType: 'Error', errorCode: 'AUTHORIZATION_DENIED' };
       if (code === 'CONNECTION_CLOSED' || code === 'CONNECT_TIMEOUT')
         return { errorType: 'PostgresConnectionError', errorCode: code };
       if (
