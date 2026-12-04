@@ -269,7 +269,9 @@ export function createAccountWorkbenchBrowser(
       (prior && !sameAccountWorkbenchRoot(prior.target, confirmed))
     )
       throw Error('Session unavailable');
-    if (!directory.publish(receipt.directory))
+    // A directory notification can overtake a create receipt. The current
+    // directory must still name the exact Host-confirmed root below.
+    if (!directory.publish(receipt.directory) && !options.create)
       throw Error('Session unavailable');
     const current = knownRoot(confirmed);
     signal.throwIfAborted();
