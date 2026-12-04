@@ -724,6 +724,46 @@ function promptFixture(capture = false, tools = new Map()) {
   };
 }
 
+it('attests vocational declarations only for the exact current direct human claim', () => {
+  const f = promptFixture(true);
+  const { session } = f.agent;
+  const human = f.message(f.issue());
+  const occurrence = nativePromptOccurrence(session, human, 1);
+  const origin = {
+    request: { human: { occurrence } },
+    delegated: false,
+    inherited: [],
+  };
+  const allows = (value) => f.observe.hasVocationalClaim(session, value);
+  const step = () =>
+    f.events.emit('session/event', session, {
+      type: 'step/start',
+      data: { turn: 1 },
+    });
+  try {
+    f.emit('claimed', human, 1);
+    step();
+    f.events.emit('agent/assistant-stream', {
+      agent: f.agent,
+      frame: { type: 'start', attemptId: 'active', turn: 1, step: 1 },
+    });
+    expect(allows(origin)).toBe(true);
+    expect(allows({ ...origin, scheduled: [{}] })).toBe(false);
+    expect(allows({ ...origin, delegated: true })).toBe(false);
+    expect(allows({ ...origin, inherited: [occurrence] })).toBe(false);
+    f.emit(
+      'claimed',
+      { id: 'relay', source: { kind: 'agent-message', form: 'relay' } },
+      1,
+    );
+    step();
+    expect(allows(origin)).toBe(false);
+    expect(allows({ ...origin, request: { human: null } })).toBe(false);
+  } finally {
+    f.lifetime.abort();
+  }
+});
+
 it('only attests the sealed tool selected by this native prompt assembly, even with same-schema replacement', async () => {
   const schema = {
     name: 'mcp__allrice__memory_read',
