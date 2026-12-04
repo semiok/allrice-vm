@@ -268,7 +268,7 @@ export function bindEmployeeDelegationSidebar(
               });
           }
           return () => stop.abort();
-        }, [target, id, known, tab.signal]);
+        }, [target, id, known, tab.signal, tab.navigation.revision]);
 
         if (!target || failed)
           return <p role="status">暂时无法查看这段会话。</p>;

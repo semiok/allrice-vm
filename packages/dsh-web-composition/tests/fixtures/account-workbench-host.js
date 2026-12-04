@@ -23,8 +23,9 @@ export const inject = [
 
 async function publish(file, value) {
   const path = join(fixture, file);
-  await writeFile(path + '.tmp', JSON.stringify(value));
-  await rename(path + '.tmp', path);
+  const pending = path + '.' + randomUUID();
+  await writeFile(pending, JSON.stringify(value));
+  await rename(pending, path);
 }
 
 export function apply(ctx, { thirdEmployee = false, teamLeadSession } = {}) {

@@ -284,8 +284,10 @@ async function assertTeamSidebar(
     menu.getByRole('menuitem').filter({ hasText: name });
   const otherTask = () =>
     menu.getByRole('menuitem', { name: /独立整理并核对实验记录.*查看会话/ });
-  const closeTab = (name: string) =>
-    tab(name).getByRole('button', { name: '关闭', exact: true }).click();
+  const closeTab = async (name: string) => {
+    await tab(name).hover();
+    await tab(name).getByRole('button', { name: '关闭', exact: true }).click();
+  };
   const confirmMain = async () => {
     expect(page.url()).toBe(main);
     expect(await leadEditor.textContent()).toBe(draft);
@@ -372,7 +374,21 @@ async function assertTeamSidebar(
     await confirmMain();
     await show();
     await otherTask().click();
-    await pane.getByText('A6-c-start A6-c-complete', { exact: true }).waitFor();
+    await pane
+      .getByText('A6-c-start A6-c-complete', { exact: true })
+      .waitFor()
+      .catch(async (cause: unknown) => {
+        await capture('first-peer-failure-' + mode);
+        throw Error(
+          JSON.stringify({
+            errors,
+            tabs: await page.getByRole('tab').allTextContents(),
+            pane: await pane.allTextContents(),
+            nativeRetain: await retained(secondColleague.nativeSessionId),
+          }),
+          { cause },
+        );
+      });
     await tab('实验助理').waitFor();
     await tab('数据分析').click();
     await pane.getByText('A6-b-start', { exact: true }).waitFor();
