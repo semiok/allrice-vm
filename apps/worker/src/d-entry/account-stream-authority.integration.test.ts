@@ -5,7 +5,12 @@ import {
   createEmployeeInstance,
   createSession,
   revokeSession,
+  requireEmployeePanelsAccess,
 } from '@allrice/database';
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -118,6 +123,95 @@ suite('account stream authority on committed PostgreSQL changes', () => {
         expect(activity?.unchanged).toBe(true);
       } finally {
         clearInterval(writer);
+        caller.abort();
+        await authority.close();
+      }
+    },
+  );
+
+  it.each(['source session', 'target session', 'source plugin'] as const)(
+    'fences a queued team frame after committed %s withdrawal',
+    async (change) => {
+      const { db } = fixture;
+      const f = await createRunAuthorityFixture(db, { configure: false });
+      const login = await createSession(f.user);
+      const context = await authenticateSession(login.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      });
+      if (!context?.sessionId) throw Error('missing fixture login');
+      const employee = await createEmployeeInstance(context, {
+        assignmentId: f.assignment,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name: 'Team authority fixture' },
+      });
+      const identity = await requireEmployeePanelsAccess(
+        context,
+        { workspaceId: f.workspace, employeeInstanceId: employee.id },
+        db,
+      );
+      const actual = { ...identity, threadId: f.session };
+      const other = {
+        ...actual,
+        workspaceId: randomUUID(),
+        employeeInstanceId: randomUUID(),
+        threadId: randomUUID(),
+      };
+      const source = change === 'target session' ? other : actual;
+      const target = change === 'target session' ? actual : other;
+      const caller = new AbortController();
+      const plugin = change === 'source plugin';
+      if (plugin) {
+        await changeTeamTaskPlugin(
+          context,
+          identity,
+          { operation: 'install', revision: 0, employeeIds: [employee.id] },
+          caller.signal,
+          db,
+        );
+      }
+      const withdrawn = Error(change);
+      const authority = await openAccountStreamAuthority(
+        target,
+        context.sessionId,
+        caller.signal,
+        async (signal) => {
+          const allowed = plugin
+            ? await readTeamTaskPluginGrant(db, source)
+            : (
+                await db`select id from allrice_chat_sessions
+                where id=${f.session} and archived_at is null`
+              ).length;
+          signal.throwIfAborted();
+          if (!allowed) throw withdrawn;
+        },
+        undefined,
+        { workbenchDelivery: true, teamSource: source },
+      );
+      const writes: string[] = [];
+      const deliver = (marker: string) =>
+        authority.deliver(async (assertObserved) => {
+          assertObserved();
+          writes.push(marker);
+        }, caller.signal);
+      try {
+        await deliver('before');
+        if (plugin) {
+          await changeTeamTaskPlugin(
+            context,
+            identity,
+            { operation: 'uninstall', revision: 1 },
+            caller.signal,
+            db,
+          );
+        } else {
+          await db`update allrice_chat_sessions set archived_at=now()
+            where id=${f.session}`;
+        }
+        await expect(deliver('after')).rejects.toBe(withdrawn);
+        expect(writes).toEqual(['before']);
+      } finally {
         caller.abort();
         await authority.close();
       }

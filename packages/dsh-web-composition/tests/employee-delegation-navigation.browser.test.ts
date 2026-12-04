@@ -390,7 +390,7 @@ async function assertTeamSidebar(
           { cause },
         );
       });
-    await pane.getByText('已受理，排队中', { exact: true }).waitFor({
+    await pane.getByText('已受理', { exact: true }).waitFor({
       state: 'attached',
     });
     expect(

@@ -129,7 +129,7 @@ export function bindEmployeeDelegationCard(
     );
     if (id.success && !block.isError)
       return readOnly ? (
-        <Tag>{labels.queued}</Tag>
+        <Tag>已受理</Tag>
       ) : (
         <Receipt key={id.data} id={id.data} />
       );

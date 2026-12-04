@@ -4,6 +4,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as profile from '../d-entry/released-profile.js';
 import { accountResponseGuard } from './account-response-guard.js';
 import {
@@ -72,7 +73,7 @@ it.each(['source', 'target'] as const)(
           : { messages: [] },
       attachments: [],
     }));
-    const nextFrame = Promise.withResolvers<void>();
+    const nextFrame = deferred<void>();
     const authorityChanged = new Map<string, () => void>();
     const closeAuthority = vi.fn();
     const acquire = vi.fn(({ scopeId }: { scopeId: string }) => ({
@@ -161,7 +162,12 @@ it.each(['source', 'target'] as const)(
       sessionId: 'login',
     } as RequestContext;
     type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
-    const host = { ...root, generation: 'epoch' };
+    const host = {
+      ...root,
+      instanceId: 'fixture-host',
+      leaseEpoch: 1,
+      generation: 'epoch',
+    };
     const open = createProductionAccountCarrier(
       async () =>
         ({
@@ -201,7 +207,7 @@ it.each(['source', 'target'] as const)(
     const history = (sessionId: string) =>
       response('session/page', historyArgs(sessionId));
     const catalog = () => response('session/list', { _request: {} });
-    const socketEnd = Promise.withResolvers<void>();
+    const socketEnd = deferred<void>();
     let mux: Promise<unknown> | undefined;
     try {
       await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
