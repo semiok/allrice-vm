@@ -40,10 +40,8 @@ import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { continuingProjectServiceIds } from './project-services.ts';
-import {
-  dEntryGoalRoundFromModelReceipt,
-  readLockedDEntryGoalModelAdmission,
-} from './d-entry-task-queue.ts';
+import { dEntryGoalRoundFromModelReceipt } from './d-entry-goal-evidence.ts';
+import { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import {

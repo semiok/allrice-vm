@@ -5,7 +5,6 @@ import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   DEntryDelegationOriginSchema,
   DEntryGoalCloseReceiptSchema,
-  DEntryGoalModelReceiptSchema,
   DEntryGoalMutationReceiptSchema,
   DEntryGoalMutationSchema,
   DEntryGoalRoundReceiptSchema,
@@ -28,29 +27,10 @@ import {
   type DEntryGoalScope,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
-  type DEntryTaskSource,
   type RequestContext,
 } from '@allrice/contracts';
-import type { PersonVmBinding } from '@allrice/person-vm';
-import {
-  readCurrentPersonVmWakeEmployee,
-  readPersonVmWakeRoster,
-} from './capabilities/person-vm-scheduled-wake.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
-import {
-  assertDEntryA2WriteOpen,
-  DEntryA2WriteFrozenError,
-  hasUnfinishedDEntryA2Writes,
-  hasUnfinishedDEntryTaskWrites,
-} from './d-entry-a2-write-revocation.ts';
-import {
-  assertDEntryAccountHostWriter,
-  DEntryAccountHostLeaseBusy,
-} from './d-entry-account-host.ts';
-import { hasUnsettledDEntryRootEffects } from './d-entry-business-authority.ts';
-import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
-import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import {
   appendsGoalRound,
   closedGoalEvidence,
@@ -60,211 +40,70 @@ import {
   matchesGoalMutation,
   newGoalEvidence,
   sameGoalScope,
-  splitGoalAttempt,
   type DEntryGoalPauseIntent,
   type GoalEvidence,
 } from './d-entry-goal-evidence.ts';
 import { DataAccessError } from './data.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
-import { requireDEntryDelegationIssuer } from './d-entry-delegation.ts';
+import type { DEntryTeamReturn } from './d-entry-team-returns.ts';
+
+import { deny } from './d-entry-task-queue/errors.ts';
 import {
-  dEntryTeamReturnContext,
-  dEntryTeamReturnRequestId,
-  readDEntryTeamReturns,
-  type DEntryTeamReturn,
-} from './d-entry-team-returns.ts';
+  assertGoalLogin,
+  exactGoalClaim,
+  exactGoalScope,
+  readGoalModelRow,
+  readLockedDEntryGoalModelAdmission,
+} from './d-entry-task-queue/goal-admission.ts';
 import {
-  EmployeeInstanceError,
-  getEmployeeInstance,
-} from './employees/employee-instances.ts';
-import {
-  lockTeamTaskEmployee,
-  readTeamTaskPluginGrant,
-  TeamTaskPluginConflict,
-} from './team-task-plugin.ts';
+  assertDEntryTaskNativeAcceptance,
+  claim,
+  hasGoalFirstAcceptance,
+  isCurrentDEntryInboxDispatch,
+  nativeAttempt,
+} from './d-entry-task-queue/receipts.ts';
+import { active, type Active } from './d-entry-task-queue/transitions.ts';
+import type {
+  DEntryGoalActivation,
+  DEntryGoalSettlement,
+  DEntryQueuedNativeAttempt,
+  DEntryTaskCheckpoint,
+  DEntryTaskClaim,
+  DEntryTaskHost,
+  DEntryTaskHostAuthority,
+  DEntryTaskHostWriter,
+  DEntryTaskNativeAcceptance,
+  DEntryTaskNoAcceptance,
+  DEntryTaskScheduleTurn,
+  Row,
+  Source,
+} from './d-entry-task-queue/types.ts';
+
+export { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';
+export {
+  assertDEntryTaskNativeAcceptance,
+  isCurrentDEntryInboxDispatch,
+} from './d-entry-task-queue/receipts.ts';
+export type {
+  DEntryGoalActivation,
+  DEntryGoalSettlement,
+  DEntryQueuedNativeAttempt,
+  DEntryTaskCheckpoint,
+  DEntryTaskClaim,
+  DEntryTaskExecutionTransition,
+  DEntryTaskHost,
+  DEntryTaskHostAuthority,
+  DEntryTaskHostWriter,
+  DEntryTaskNativeAcceptance,
+  DEntryTaskNoAcceptance,
+  DEntryTaskScheduleTurn,
+} from './d-entry-task-queue/types.ts';
 
 export {
   dEntryGoalRoundFromModelReceipt,
   dEntryGoalRunId,
   type DEntryGoalPauseIntent,
 } from './d-entry-goal-evidence.ts';
-
-type Source = DEntryTaskSource;
-type Row = {
-  id: string;
-  position: string;
-  person_id: string;
-  organization_id: string;
-  workspace_id: string;
-  employee_instance_id: string;
-  thread_id: string;
-  vm_id: string;
-  native_session_id: string;
-  source: Source;
-  request_id: string;
-  login_session_id: string | null;
-  input: DEntryTaskEnqueue['input'];
-  state: DEntryTaskQueueState;
-  claim_id: string | null;
-  claim_instance_id: string | null;
-  claim_epoch: string | null;
-  claim_generation: string | null;
-  native_attempt_id: string | null;
-  native_operation: 'dispatch' | 'resume' | null;
-  native_instance_id: string | null;
-  native_epoch: string | null;
-  native_generation: string | null;
-  checkpoint: DEntryTaskCheckpoint | null;
-  native_receipt_id: string | null;
-  native_message_id: string | null;
-  native_cursor: string | null;
-  no_acceptance_retryable: boolean | null;
-  no_acceptance_receipt: string | null;
-  enqueued_at: Date;
-};
-
-const active = [
-  'reserved',
-  'dispatching',
-  'running',
-  'recovering',
-  'uncertain',
-] as const;
-type Active = (typeof active)[number];
-
-type Ticket = Readonly<{ id: string; claimId: string }>;
-export type DEntryQueuedNativeAttempt = Readonly<{
-  attemptId: string;
-  operation: 'dispatch' | 'resume';
-  instanceId: string;
-  leaseEpoch: number;
-  generation: string;
-  receiptId: string | null;
-  messageId: string | null;
-  cursor: number | null;
-}>;
-export type DEntryTaskCheckpoint = Readonly<{
-  checkpointId: string;
-  source: DEntryQueuedNativeAttempt;
-  evidenceId: string;
-}>;
-export type DEntryTaskHost = PersonVmBinding & Readonly<{ generation: string }>;
-
-export type DEntryTaskExecutionTransition = Readonly<{
-  source: Source;
-  executionId: string;
-  nativeSessionId: string;
-  previousGeneration: string;
-  previousState: DEntryTaskQueueState;
-  previousAttempt: DEntryQueuedNativeAttempt | null;
-  priorNoAcceptance: boolean;
-  notAcceptedReceiptId: string | null;
-  acceptance: DEntryTaskNativeAcceptance | null;
-  state: DEntryTaskQueueState;
-  attempt: DEntryQueuedNativeAttempt | null;
-  checkpoint: DEntryTaskCheckpoint | null;
-}>;
-
-/** This adapter uses A3's exact writer. advance records the execution fence
- * in that same transaction using only evidence already held by the caller. */
-export interface DEntryTaskHostWriter {
-  tx: TransactionSql;
-  touch(): void;
-  advance(transition: DEntryTaskExecutionTransition): Promise<void>;
-}
-
-export interface DEntryTaskHostAuthority {
-  withEvidenceWriter<T>(
-    host: DEntryTaskHost,
-    operation: (tx: TransactionSql) => Promise<T>,
-    signal?: AbortSignal,
-  ): Promise<T>;
-  withWriter<T>(
-    host: DEntryTaskHost,
-    operation: (writer: DEntryTaskHostWriter) => Promise<T>,
-    assertCommit?: () => void,
-  ): Promise<T>;
-}
-
-export type DEntryTaskNativeAcceptance = Readonly<{
-  receiptId: string;
-  messageId: string;
-  cursor: number;
-}>;
-
-export type DEntryTaskScheduleTurn = Readonly<{
-  turn: number;
-  messages: readonly (DEntryTaskNativeAcceptance & {
-    readonly scheduleIds: readonly string[];
-  })[];
-}>;
-
-export type DEntryTaskNoAcceptance = Readonly<{
-  retryable: boolean;
-  receiptId: string | null;
-}>;
-
-/** The original Goal activation remains the owner even after Host rollover. */
-export type DEntryGoalActivation = Readonly<{
-  scope: DEntryGoalScope;
-  requestId: string;
-  request: DEntryGoalMutation;
-  state: DEntryTaskQueueState;
-  mutation: DEntryGoalMutationReceipt | null;
-  rounds: readonly DEntryGoalRoundReceipt[];
-  pause: DEntryGoalPauseIntent | null;
-}>;
-export type DEntryGoalSettlement = 'settled' | 'pending' | 'unverified';
-
-export type DEntryTaskClaim = Ticket &
-  DEntryEmployeeSessionAddress &
-  Readonly<{
-    workspaceId: string;
-    employeeInstanceId: string;
-    threadId: string;
-    source: Source;
-    requestId: string;
-    loginSessionId: string | null;
-    input: DEntryTaskEnqueue['input'];
-    state: Active;
-    generation: string;
-    attempt: DEntryQueuedNativeAttempt | null;
-    noAcceptance: DEntryTaskNoAcceptance | null;
-    checkpoint: DEntryTaskCheckpoint | null;
-  }>;
-
-/** Only an ordinary dispatch still owned by its original Host can settle
- * independently of a browser PTY. Adoption changes the claim, not the attempt. */
-export function isCurrentDEntryInboxDispatch(
-  host: DEntryTaskHost,
-  task: DEntryTaskClaim,
-): boolean {
-  return (
-    (task.source === 'prompt' || task.source === 'delegation') &&
-    task.state === 'running' &&
-    task.generation === host.generation &&
-    task.attempt?.operation === 'dispatch' &&
-    sameDEntryAccountHost(host, { ...task, ...task.attempt })
-  );
-}
-
-function deny(): never {
-  throw new DataAccessError('authorization_denied');
-}
-
-function nativeAttempt(row: Row): DEntryQueuedNativeAttempt | null {
-  if (!row.native_attempt_id) return null;
-  return {
-    attemptId: row.native_attempt_id,
-    operation: row.native_operation!,
-    instanceId: row.native_instance_id!,
-    leaseEpoch: Number(row.native_epoch),
-    generation: row.native_generation!,
-    receiptId: row.native_receipt_id,
-    messageId: row.native_message_id,
-    cursor: row.native_cursor === null ? null : Number(row.native_cursor),
-  };
-}
 
 function advance(
   writer: DEntryTaskHostWriter,
@@ -287,22 +126,6 @@ function advance(
     attempt: nativeAttempt(row),
     checkpoint: row.checkpoint,
   });
-}
-
-export function assertDEntryTaskNativeAcceptance(
-  acceptance: DEntryTaskNativeAcceptance,
-) {
-  if (
-    typeof acceptance.receiptId !== 'string' ||
-    !acceptance.receiptId ||
-    acceptance.receiptId.length > 256 ||
-    typeof acceptance.messageId !== 'string' ||
-    !acceptance.messageId ||
-    acceptance.messageId.length > 256 ||
-    !Number.isSafeInteger(acceptance.cursor) ||
-    acceptance.cursor < 0
-  )
-    throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
 }
 
 function assertScheduleTurn(proof: DEntryTaskScheduleTurn, cursor: number) {
@@ -364,37 +187,6 @@ async function assertModelScheduleReceipts(
         or recorded.receipt<>wanted.receipt)
     limit 1`;
   if (recordedElsewhere) return deny();
-}
-
-function claim(row: Row): DEntryTaskClaim {
-  if (!row.claim_id || !active.some((state) => state === row.state))
-    throw Error('D_ENTRY_TASK_QUEUE_INVALID_CLAIM');
-  return {
-    id: row.id,
-    personId: row.person_id,
-    organizationId: row.organization_id,
-    vmId: row.vm_id,
-    nativeSessionId: row.native_session_id,
-    workspaceId: row.workspace_id,
-    employeeInstanceId: row.employee_instance_id,
-    threadId: row.thread_id,
-    source: row.source,
-    requestId: row.request_id,
-    loginSessionId: row.login_session_id,
-    input: row.input,
-    state: row.state as Active,
-    claimId: row.claim_id,
-    generation: row.claim_generation!,
-    attempt: nativeAttempt(row),
-    noAcceptance:
-      row.no_acceptance_retryable === null
-        ? null
-        : {
-            retryable: row.no_acceptance_retryable,
-            receiptId: row.no_acceptance_receipt,
-          },
-    checkpoint: row.checkpoint,
-  };
 }
 
 async function lockQuota(tx: TransactionSql, personId: string) {
@@ -461,7 +253,9 @@ export async function assertDEntryTeamReturnDisclosures(
   signal: AbortSignal,
   allowRedaction = false,
 ) {
-  const context = dEntryTeamReturnContext(host, delivery);
+  const context = (
+    await import('./d-entry-team-returns.ts')
+  ).dEntryTeamReturnContext(host, delivery);
   const authorized: string[] = [];
   const workspaces = new Set<string>();
   for (const id of disclosedMemberIds) {
@@ -479,9 +273,13 @@ export async function assertDEntryTeamReturnDisclosures(
         workspaces.add(member.workspaceId);
       }
       signal.throwIfAborted();
-      await getEmployeeInstance(scope, member.employeeInstanceId, tx);
+      await (
+        await import('./employees/employee-instances.ts')
+      ).getEmployeeInstance(scope, member.employeeInstanceId, tx);
       signal.throwIfAborted();
-      const origin = await readDEntryEmployeeSessionOrigin(
+      const origin = await (
+        await import('./d-entry-employee-session.ts')
+      ).readDEntryEmployeeSessionOrigin(
         { ...host, nativeSessionId: member.nativeSessionId },
         tx,
       );
@@ -493,7 +291,9 @@ export async function assertDEntryTeamReturnDisclosures(
         origin.binding.parentNativeSessionId !== null
       )
         deny();
-      await assertDEntryA2WriteOpen(tx, origin.binding);
+      await (
+        await import('./d-entry-a2-write-revocation.ts')
+      ).assertDEntryA2WriteOpen(tx, origin.binding);
       signal.throwIfAborted();
       const [thread] = await tx`select t.id from allrice_chat_sessions t
       join allrice_employee_instances e on e.id=t.employee_instance_id and e.archived_at is null
@@ -508,11 +308,15 @@ export async function assertDEntryTeamReturnDisclosures(
     } catch (error) {
       if (
         !allowRedaction ||
-        error instanceof DEntryA2WriteFrozenError ||
+        error instanceof
+          (await import('./d-entry-a2-write-revocation.ts'))
+            .DEntryA2WriteFrozenError ||
         !(
           (error instanceof DataAccessError &&
             ['authorization_denied', 'not_found'].includes(error.code)) ||
-          (error instanceof EmployeeInstanceError &&
+          (error instanceof
+            (await import('./employees/employee-instances.ts'))
+              .EmployeeInstanceError &&
             error.code === 'instance_archived')
         )
       )
@@ -554,7 +358,9 @@ export async function readLockedDEntryTaskModelAdmission(
     );
     if (
       !proof.success ||
-      (await readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch
+      (await (
+        await import('./team-task-plugin.ts')
+      ).readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch
     )
       return null;
   }
@@ -600,22 +406,6 @@ function goalActivation(row: Row): DEntryGoalActivation | null {
     : null;
 }
 
-function exactGoalScope(tx: TransactionSql, scope: DEntryGoalScope) {
-  const { host } = scope;
-  return tx`q.id=${scope.executionId} and q.source='goal'
-    and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-    and q.vm_id=${host.vmId} and q.native_session_id=${scope.nativeSessionId}
-    and q.employee_instance_id=${scope.employeeInstanceId} and q.login_session_id=${scope.loginSessionId}
-    and q.native_attempt_id=${scope.attemptId} and q.native_operation='dispatch'
-    and q.native_instance_id=${host.instanceId} and q.native_epoch=${host.leaseEpoch}
-    and q.native_generation=${host.generation}`;
-}
-
-function exactGoalClaim(tx: TransactionSql, scope: DEntryGoalScope) {
-  return tx`q.claim_id=${scope.attemptId} and q.claim_generation=${scope.host.generation}
-    and q.claim_instance_id=${scope.host.instanceId} and q.claim_epoch=${scope.host.leaseEpoch}`;
-}
-
 async function lockGoal(tx: TransactionSql, scope: DEntryGoalScope) {
   const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
     where ${exactGoalScope(tx, scope)} and ${exactGoalClaim(tx, scope)}
@@ -631,124 +421,6 @@ async function writeGoalEvidence(
   await tx`update allrice_d_entry_task_queue
     set input=jsonb_set(input, '{goal}', ${tx.json(evidence)}), updated_at=clock_timestamp()
     where id=${id}`;
-}
-
-async function assertGoalLogin(
-  tx: TransactionSql,
-  host: DEntryTaskHost,
-  binding: DEntryEmployeeSessionBinding,
-  loginSessionId: string,
-) {
-  if (
-    binding.parentNativeSessionId !== null ||
-    binding.personId !== host.personId ||
-    binding.organizationId !== host.organizationId ||
-    binding.vmId !== host.vmId
-  )
-    return deny();
-  await tx`set local lock_timeout = '500ms'`;
-  await tx`set local statement_timeout = '1500ms'`;
-  const context = {
-    actor: { type: 'user', id: host.personId } as const,
-    organizationId: host.organizationId,
-    workspaceId: binding.workspaceId,
-    sessionId: loginSessionId,
-  };
-  if (!(await readContentPrincipal(context, tx, true))?.writable) return deny();
-  const employee = await readCurrentPersonVmWakeEmployee(
-    tx,
-    host,
-    binding.employeeInstanceId,
-  );
-  if (
-    employee?.workspaceId !== binding.workspaceId ||
-    !(await readPersonVmWakeRoster(tx, host, [employee], 'dispatch'))
-  )
-    return deny();
-  const [thread] = await tx`select id from allrice_chat_sessions
-    where id=${binding.threadId} and organization_id=${binding.organizationId}
-      and workspace_id=${binding.workspaceId} and owner_id=${binding.personId}
-      and employee_instance_id=${binding.employeeInstanceId}
-      and archived_at is null and visibility='private' and execution_generation='4.0'
-    for share`;
-  if (!thread) return deny();
-  await assertDEntryA2WriteOpen(tx, binding);
-}
-
-function hasGoalFirstAcceptance(row: Row, evidence: GoalEvidence) {
-  const first = evidence.rounds[0];
-  return (
-    row.native_receipt_id === (first?.receiptId ?? null) &&
-    row.native_message_id === (first?.messageId ?? null) &&
-    (row.native_cursor === null ? null : Number(row.native_cursor)) ===
-      (first?.cursor ?? null)
-  );
-}
-
-async function readGoalModelRow(
-  tx: TransactionSql,
-  host: DEntryTaskHost,
-  binding: DEntryEmployeeSessionBinding,
-  receipt: DEntryGoalModelReceipt,
-  lockForRecord = false,
-) {
-  const { scope } = receipt;
-  if (
-    !sameDEntryAccountHost(host, scope.host) ||
-    binding.parentNativeSessionId !== null ||
-    binding.personId !== host.personId ||
-    binding.organizationId !== host.organizationId ||
-    binding.vmId !== host.vmId ||
-    scope.nativeSessionId !== binding.nativeSessionId ||
-    scope.employeeInstanceId !== binding.employeeInstanceId ||
-    receipt.nativeAttemptCursor < receipt.cursor
-  )
-    return null;
-  const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
-    join allrice_d_entry_account_execution_fences f
-      on f.person_id=q.person_id and f.organization_id=q.organization_id
-      and f.execution_id=q.id and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
-      and f.generation=q.claim_generation and f.message_id=q.native_message_id and f.cursor=q.native_cursor
-    join allrice_d_entry_account_hosts h
-      on h.person_id=q.person_id and h.organization_id=q.organization_id
-      and h.vm_id=q.vm_id and h.generation=q.claim_generation
-      and h.instance_id=q.claim_instance_id and h.lease_epoch=q.claim_epoch
-    where ${exactGoalScope(tx, scope)} and ${exactGoalClaim(tx, scope)}
-      and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
-      and q.state='running' and f.stage in ('accepted','streaming') and f.superseded_by is null
-      and h.phase='running' and h.job_id=${receipt.nativeInstanceId}
-    ${lockForRecord ? tx`for update of q for share of f,h` : tx`for share of q,f,h`}`;
-  const evidence = row && goalEvidence.safeParse(row.input.goal).data;
-  if (
-    !row ||
-    !evidence ||
-    evidence.close ||
-    !hasGoalFirstAcceptance(row, evidence)
-  )
-    return null;
-  const { round, attempt } = splitGoalAttempt(receipt);
-  if (!isDeepStrictEqual(evidence.rounds.at(-1), round)) return null;
-  const recorded = evidence.modelAttempts.find(
-    (entry) => entry.nativeAttemptId === attempt.nativeAttemptId,
-  );
-  if (recorded ? !isDeepStrictEqual(recorded, attempt) : !lockForRecord)
-    return null;
-  await assertGoalLogin(tx, host, binding, scope.loginSessionId);
-  return { row, evidence, attempt, recorded };
-}
-
-/** Match the durable receipt for this exact native attempt in the A5 transaction. */
-export async function readLockedDEntryGoalModelAdmission(
-  tx: TransactionSql,
-  host: DEntryTaskHost,
-  binding: DEntryEmployeeSessionBinding,
-  proof: DEntryGoalModelReceipt,
-  requireCutover = false,
-) {
-  const receipt = DEntryGoalModelReceiptSchema.parse(proof);
-  await assertDEntryAccountHostWriter(tx, host, requireCutover);
-  const current = await readGoalModelRow(tx, host, binding, receipt);
-  return current ? claim(current.row) : null;
 }
 
 async function currentGoal(
@@ -784,7 +456,9 @@ async function assertGoalRowLogin(
   scope: DEntryGoalScope,
   row: Row,
 ) {
-  const origin = await readDEntryEmployeeSessionOrigin(
+  const origin = await (
+    await import('./d-entry-employee-session.ts')
+  ).readDEntryEmployeeSessionOrigin(
     { ...host, nativeSessionId: scope.nativeSessionId },
     tx,
   );
@@ -826,8 +500,12 @@ async function settleGoalEvidence(
     threadId: row.thread_id,
   };
   const release =
-    !(await hasUnsettledDEntryRootEffects(tx, root)) &&
-    !(await hasUnfinishedDEntryA2Writes(scope.host, tx));
+    !(await (
+      await import('./d-entry-business-authority.ts')
+    ).hasUnsettledDEntryRootEffects(tx, root)) &&
+    !(await (
+      await import('./d-entry-a2-write-revocation.ts')
+    ).hasUnfinishedDEntryA2Writes(scope.host, tx));
   const receiptId = first?.receiptId ?? row.native_receipt_id;
   const messageId = first?.messageId ?? row.native_message_id;
   const cursor = first?.cursor ?? row.native_cursor;
@@ -909,7 +587,8 @@ export function createDEntryTaskQueue(
     } catch (error) {
       if (
         options?.reportLeaseBusy &&
-        error instanceof DEntryAccountHostLeaseBusy
+        error instanceof
+          (await import('./d-entry-account-host.ts')).DEntryAccountHostLeaseBusy
       )
         throw error;
       if (
@@ -937,8 +616,12 @@ export function createDEntryTaskQueue(
     const input = DEntryTaskEnqueueSchema.parse(submitted);
     return transaction(async (tx) => {
       if (options.requireCutover)
-        await assertDEntryCutoverAdmission(tx, 'account');
-      const origin = await readDEntryEmployeeSessionOrigin(address, tx);
+        await (
+          await import('./d-entry-account-cutover.ts')
+        ).assertDEntryCutoverAdmission(tx, 'account');
+      const origin = await (
+        await import('./d-entry-employee-session.ts')
+      ).readDEntryEmployeeSessionOrigin(address, tx);
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return deny();
       const binding = origin.binding;
@@ -985,7 +668,9 @@ export function createDEntryTaskQueue(
       // Member, Session and quota contention precede the Host fence.
       // Do not wait on a Host writer already holding the usual lock order.
       if (teamReturnHost)
-        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
+        await (
+          await import('./d-entry-account-host.ts')
+        ).assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -1084,7 +769,9 @@ export function createDEntryTaskQueue(
           current.noAcceptance?.retryable === false &&
           current.noAcceptance.receiptId === options.receiptId;
         if (
-          (await hasUnsettledDEntryRootEffects(
+          (await (
+            await import('./d-entry-business-authority.ts')
+          ).hasUnsettledDEntryRootEffects(
             tx,
             current,
             to === 'succeeded' &&
@@ -1093,7 +780,9 @@ export function createDEntryTaskQueue(
               previous.state === 'running',
           )) ||
           (!rejectedBeforeAcceptance &&
-            (await hasUnfinishedDEntryTaskWrites(
+            (await (
+              await import('./d-entry-a2-write-revocation.ts')
+            ).hasUnfinishedDEntryTaskWrites(
               tx,
               host,
               current,
@@ -1196,8 +885,12 @@ export function createDEntryTaskQueue(
       return authority.withWriter(host, async (writer) => {
         const { tx } = writer;
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
-        const origin = await readDEntryEmployeeSessionOrigin(address, tx);
+          await (
+            await import('./d-entry-account-cutover.ts')
+          ).assertDEntryCutoverAdmission(tx, 'account');
+        const origin = await (
+          await import('./d-entry-employee-session.ts')
+        ).readDEntryEmployeeSessionOrigin(address, tx);
         if (
           !origin ||
           (context.workspaceId !== null &&
@@ -1290,7 +983,11 @@ export function createDEntryTaskQueue(
       } catch (error) {
         // A temporary physical lease is no evidence that the Goal was revoked.
         // Let the observer leave this activation alone until its next read.
-        if (error instanceof DEntryAccountHostLeaseBusy) throw error;
+        if (
+          error instanceof
+          (await import('./d-entry-account-host.ts')).DEntryAccountHostLeaseBusy
+        )
+          throw error;
         if (
           (error instanceof Error &&
             error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE') ||
@@ -1640,11 +1337,9 @@ export function createDEntryTaskQueue(
         : db.begin(async (tx) => {
             await tx`select set_config('lock_timeout', '500ms', true),
               set_config('statement_timeout', '1500ms', true)`;
-            await assertDEntryAccountHostWriter(
-              tx,
-              host,
-              options.requireCutover,
-            );
+            await (
+              await import('./d-entry-account-host.ts')
+            ).assertDEntryAccountHostWriter(tx, host, options.requireCutover);
             return read(tx);
           });
     },
@@ -1794,7 +1489,9 @@ export function createDEntryTaskQueue(
             )?.writable
           )
             return deny();
-          await getEmployeeInstance(
+          await (
+            await import('./employees/employee-instances.ts')
+          ).getEmployeeInstance(
             { ...context, workspaceId: binding.workspaceId },
             binding.employeeInstanceId,
             tx,
@@ -1822,8 +1519,12 @@ export function createDEntryTaskQueue(
         input,
         'delegation',
         async (tx, binding) => {
-          await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
-          const issuer = await requireDEntryDelegationIssuer(tx, host, origin);
+          await (
+            await import('./d-entry-account-host.ts')
+          ).assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+          const issuer = await (
+            await import('./d-entry-delegation.ts')
+          ).requireDEntryDelegationIssuer(tx, host, origin);
           await authorizeIssuer?.(tx, issuer.binding);
           if (
             binding.vmId !== host.vmId ||
@@ -1838,14 +1539,16 @@ export function createDEntryTaskQueue(
           };
           if (!(await readContentPrincipal(context, tx, true))?.writable)
             return deny();
-          await getEmployeeInstance(context, binding.employeeInstanceId, tx);
+          await (
+            await import('./employees/employee-instances.ts')
+          ).getEmployeeInstance(context, binding.employeeInstanceId, tx);
           return context.sessionId;
         },
         signal,
       );
     },
 
-    enqueueTeamReturn(
+    async enqueueTeamReturn(
       host: DEntryTaskHost,
       delivery: DEntryTeamReturn,
       text: string,
@@ -1854,7 +1557,9 @@ export function createDEntryTaskQueue(
       confirmPreference: (signal: AbortSignal) => Promise<boolean>,
       signal: AbortSignal,
     ) {
-      const requestId = dEntryTeamReturnRequestId(delivery.runId);
+      const requestId = (
+        await import('./d-entry-team-returns.ts')
+      ).dEntryTeamReturnRequestId(delivery.runId);
       return enqueue(
         { ...host, nativeSessionId: delivery.nativeSessionId },
         {
@@ -1880,8 +1585,14 @@ export function createDEntryTaskQueue(
         async (tx, binding) => {
           await tx`set local lock_timeout = '500ms'`;
           await tx`set local statement_timeout = '1500ms'`;
-          if (!(await lockTeamTaskEmployee(tx, binding)))
-            throw new TeamTaskPluginConflict();
+          if (
+            !(await (
+              await import('./team-task-plugin.ts')
+            ).lockTeamTaskEmployee(tx, binding))
+          )
+            throw new (
+              await import('./team-task-plugin.ts')
+            ).TeamTaskPluginConflict();
           // Check the Guest preference before taking the Host row fence.
           if (
             !(await confirmPreference(
@@ -1889,11 +1600,9 @@ export function createDEntryTaskQueue(
             ))
           )
             return deny();
-          const [current] = await readDEntryTeamReturns(
-            tx,
-            host,
-            delivery.runId,
-          );
+          const [current] = await (
+            await import('./d-entry-team-returns.ts')
+          ).readDEntryTeamReturns(tx, host, delivery.runId);
           if (
             !current ||
             !isDeepStrictEqual(current, delivery) ||
@@ -1903,14 +1612,22 @@ export function createDEntryTaskQueue(
             grantEpoch !== current.authorization.grantEpoch
           )
             return deny();
-          const context = dEntryTeamReturnContext(host, current);
+          const context = (
+            await import('./d-entry-team-returns.ts')
+          ).dEntryTeamReturnContext(host, current);
           if (
             !(await readContentPrincipal(context, tx, true))?.writable ||
-            (await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch
+            (await (
+              await import('./team-task-plugin.ts')
+            ).readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch
           )
             return deny();
-          await assertDEntryA2WriteOpen(tx, binding);
-          await getEmployeeInstance(context, binding.employeeInstanceId, tx);
+          await (
+            await import('./d-entry-a2-write-revocation.ts')
+          ).assertDEntryA2WriteOpen(tx, binding);
+          await (
+            await import('./employees/employee-instances.ts')
+          ).getEmployeeInstance(context, binding.employeeInstanceId, tx);
           await assertDEntryTeamReturnDisclosures(
             tx,
             host,
@@ -1934,13 +1651,17 @@ export function createDEntryTaskQueue(
         await tx`set local lock_timeout = '500ms'`;
         await tx`set local statement_timeout = '1500ms'`;
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
+          await (
+            await import('./d-entry-account-cutover.ts')
+          ).assertDEntryCutoverAdmission(tx, 'account');
         signal.throwIfAborted();
         await tx`update allrice_d_entry_task_queue
           set input=jsonb_set(input,'{teamReturnDismissed}','true'::jsonb)
           where id=${runId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and source='prompt' and state in ('succeeded','failed')`;
-        await assertDEntryAccountHostWriter(tx, host, false, true);
+        await (
+          await import('./d-entry-account-host.ts')
+        ).assertDEntryAccountHostWriter(tx, host, false, true);
         signal.throwIfAborted();
       });
     },
@@ -1962,7 +1683,9 @@ export function createDEntryTaskQueue(
       const taskId = UuidSchema.parse(id);
       return transaction(async (tx) => {
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
+          await (
+            await import('./d-entry-account-cutover.ts')
+          ).assertDEntryCutoverAdmission(tx, 'account');
         const [row] = await tx<
           Pick<Row, 'workspace_id' | 'state' | 'native_message_id'>[]
         >`
@@ -2364,7 +2087,11 @@ export function createDEntryTaskQueue(
             and organization_id=${host.organizationId} and vm_id=${host.vmId}`;
         await tx`set local statement_timeout = '1500ms'`;
         const pendingReturn =
-          (await readDEntryTeamReturns(tx, host)).length > 0;
+          (
+            await (
+              await import('./d-entry-team-returns.ts')
+            ).readDEntryTeamReturns(tx, host)
+          ).length > 0;
         return { ...row!, queued: row!.queued + Number(pendingReturn) };
       }
       if (!freezeOwner) {
