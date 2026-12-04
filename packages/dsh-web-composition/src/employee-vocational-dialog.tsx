@@ -44,6 +44,7 @@ export function EmployeeVocationalDialog({
       }}
     >
       <DialogContent
+        aria-modal="true"
         size={size}
         initialFocus={initialFocus}
         finalFocus={returnFocus}

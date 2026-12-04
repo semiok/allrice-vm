@@ -11,7 +11,7 @@ import {
   TabsTrigger,
 } from '@allrice/ui/workbench';
 import { Input } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { EmployeeSkillLayer } from '../../../apps/web/app/chatflow/employee-skills-host';
 import { focusEmployeeSkillDialog } from '../../../apps/web/app/chatflow/employee-skill-source-form';
 import { EmployeeVocationalDialog } from './employee-vocational-dialog';
@@ -144,6 +144,19 @@ export function EmployeeVocationalSkillLayer({
   layer: EmployeeSkillLayer;
   returnFocus(): HTMLElement | null;
 }) {
+  useEffect(
+    () => () => {
+      // A Host read can dismiss the layer and disable its opener in one update.
+      requestAnimationFrame(() => {
+        if (
+          document.activeElement === document.body &&
+          !document.querySelector('[role="dialog"][aria-modal="true"]')
+        )
+          returnFocus()?.focus({ preventScroll: true });
+      });
+    },
+    [returnFocus],
+  );
   if (layer.vocationalSource)
     return (
       <AddSkill
@@ -163,6 +176,7 @@ export function EmployeeVocationalSkillLayer({
       }}
     >
       <DialogContent
+        aria-modal="true"
         size={layer.detail ? 'default' : 'confirm'}
         finalFocus={returnFocus}
       >

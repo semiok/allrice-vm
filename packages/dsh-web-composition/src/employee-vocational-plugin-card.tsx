@@ -1,3 +1,4 @@
+import { Button } from '@allrice/ui/workbench';
 import {
   IconAgentPresetOutlineRegular,
   IconEditOutlineRegular,
@@ -29,22 +30,19 @@ export function EmployeeVocationalPluginCard({
 }) {
   const open = actions.find(({ label }) => label === '打开');
   const install = actions.find(({ label }) => label === '安装');
-  const action = open
-    ? { status: 'enabled' as const, run: open.onClick, busy: open.disabled }
-    : install
-      ? {
-          status: 'available' as const,
-          run: install.onClick,
-          busy: install.disabled,
-        }
-      : actions.length
-        ? // The details dialog owns the named enable action for both plugin hosts.
-          {
-            status: 'installed' as const,
-            run: onDetails,
-            busy: actions[0]?.disabled,
-          }
-        : undefined;
+  const configure = actions.find(({ label }) => label === '启用到员工…');
+  const primary = open ?? install ?? configure;
+  const action = actions.length
+    ? {
+        status: open
+          ? ('enabled' as const)
+          : install
+            ? ('available' as const)
+            : ('installed' as const),
+        run: primary?.onClick ?? onDetails,
+        busy: primary?.disabled ?? actions[0]?.disabled,
+      }
+    : undefined;
   const Icon =
     title === '品牌自媒体'
       ? IconEditOutlineRegular
@@ -55,7 +53,23 @@ export function EmployeeVocationalPluginCard({
     <EmployeeVocationalCatalogCard
       title={title}
       description={description}
-      source="AllRice 官方"
+      source={
+        <>
+          <span>AllRice 官方</span>
+          {actions
+            .filter((item) => item !== primary)
+            .map(({ label, disabled, onClick }) => (
+              <Button
+                key={label}
+                variant="outline"
+                disabled={disabled}
+                onClick={onClick}
+              >
+                {label}
+              </Button>
+            ))}
+        </>
+      }
       statusLabel={status}
       icon={<Icon size={16} />}
       action={action}

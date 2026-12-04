@@ -15,7 +15,7 @@ import {
   type PersonalSkillPreviewResponse,
 } from '@allrice/contracts';
 import { chromium, type Locator, type Page } from 'playwright-core';
-import { describe, expect, it, vi } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   skillTestConfirmed,
@@ -24,11 +24,6 @@ import {
 import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
 import { routeManagedAccountEntry } from './managed-account-boot.fixture';
-
-const suite =
-  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
-    ? describe
-    : describe.skip;
 
 const uuid = (sequence: number) =>
   'd3020000-0000-4000-8000-' + String(sequence).padStart(12, '0');
@@ -94,7 +89,7 @@ async function capture(
   await page.setViewportSize({ width: 1440, height: 900 });
 }
 
-suite('vocational catalog on the installed rc.2 AppFrame', () => {
+export function registerVocationalCatalogTests() {
   it(
     'renders the U1 directory and preserves the scoped writes and native draft',
     { timeout: 180_000 },
@@ -312,6 +307,7 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
             }),
           );
           let canManage = true;
+          let teamEnabled = false;
           const writes: unknown[] = [];
           const workflowWrite = Promise.withResolvers<void>();
           const previewWrite = Promise.withResolvers<void>();
@@ -442,7 +438,13 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
               });
             } else if (url.pathname.endsWith('/team-task-plugin')) {
               await route.fulfill({
-                json: { revision: 0, installed: false, enabledEmployeeIds: [] },
+                json: teamEnabled
+                  ? {
+                      revision: 1,
+                      installed: true,
+                      enabledEmployeeIds: [target.employeeInstanceId],
+                    }
+                  : { revision: 0, installed: false, enabledEmployeeIds: [] },
               });
             } else if (url.pathname.endsWith('/subagent-plugin')) {
               await route.fulfill({
@@ -485,6 +487,13 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
               async () => (await window.__a6Runtime.started).state,
             ),
           ).toBe('ready');
+          const readSession = () =>
+            page.evaluate(() => {
+              const observed = window.__a6Observed!;
+              const { account, active } = observed.inspect();
+              return { account, active, generation: observed.generation() };
+            });
+          const originalSession = await readSession();
           const draft = page.locator(
             '[data-composer-input][contenteditable="true"]',
           );
@@ -587,12 +596,20 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
 
           await add.click();
           const sourceDialog = dialog('添加技能');
+          expect(await sourceDialog.getAttribute('aria-modal')).toBe('true');
           const repo = sourceDialog.getByLabel('GitHub 仓库地址');
           await expect
             .poll(() =>
               repo.evaluate((node) => document.activeElement === node),
             )
             .toBe(true);
+          const sidebarCollapsed = () =>
+            page.locator('[data-sidebar-collapsed]').count();
+          if (process.platform === 'darwin') {
+            const before = await sidebarCollapsed();
+            await repo.press('Meta+Alt+KeyB');
+            expect(await sidebarCollapsed()).toBe(before);
+          }
           await capture(page, sourceDialog, out, 'add-skill', {
             dialogWidth: 528,
           });
@@ -635,6 +652,13 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
             .waitFor();
           await page.keyboard.press('Escape');
           await sourceDialog.waitFor({ state: 'hidden' });
+          if (process.platform === 'darwin') {
+            const before = await sidebarCollapsed();
+            await page.keyboard.press('Meta+Alt+KeyB');
+            await expect.poll(sidebarCollapsed).not.toBe(before);
+            await page.keyboard.press('Meta+Alt+KeyB');
+            await expect.poll(sidebarCollapsed).toBe(before);
+          }
           await expect
             .poll(() => add.evaluate((node) => document.activeElement === node))
             .toBe(true);
@@ -646,6 +670,7 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
             .click();
           const confirmation = dialog('确认添加');
           await confirmation.getByText('翻译校对', { exact: true }).waitFor();
+          expect(await confirmation.getAttribute('aria-modal')).toBe('true');
           expect(confirmations).toBe(0);
           await confirmation
             .getByRole('button', { name: '确认添加', exact: true })
@@ -682,6 +707,9 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
             .getByRole('button', { name: '安装…', exact: true })
             .click();
           const installFlow = dialog('安装品牌选题');
+          await expect
+            .poll(async () => (await installFlow.boundingBox())?.width)
+            .toBe(528);
           try {
             await installFlow
               .getByRole('button', { name: '仅安装', exact: true })
@@ -700,6 +728,15 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
           await flow
             .getByRole('button', { name: '启用到员工…', exact: true })
             .waitFor();
+          await flow.getByRole('button', { name: '卸载', exact: true }).click();
+          const uninstall = dialog('卸载“品牌选题”？');
+          await expect
+            .poll(async () => (await uninstall.boundingBox())?.width)
+            .toBe(528);
+          await uninstall
+            .getByRole('button', { name: '取消', exact: true })
+            .click();
+          await flow.waitFor();
           await page.keyboard.press('Escape');
           await flow.waitFor({ state: 'hidden' });
 
@@ -732,6 +769,33 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
           ).not.toBeNull();
           await page.keyboard.press('Escape');
           await plugin.waitFor({ state: 'hidden' });
+          await media
+            .getByRole('button', { name: '为当前员工启用', exact: true })
+            .waitFor();
+          const configure = dialog('启用到员工');
+          await card('子智能体')
+            .getByRole('button', { name: '已安装', exact: true })
+            .click();
+          await configure.waitFor();
+          await configure
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await configure.waitFor({ state: 'hidden' });
+          teamEnabled = true;
+          await select(/^通用技能 /);
+          await select(/^应用插件 /);
+          const team = card('团队任务');
+          await team
+            .getByRole('button', { name: '打开', exact: true })
+            .waitFor();
+          await team
+            .getByRole('button', { name: '启用到员工…', exact: true })
+            .click();
+          await configure.waitFor();
+          await configure
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await configure.waitFor({ state: 'hidden' });
 
           await select(/^员工启停 /);
           const peerDisclosure = shelf.getByRole('button', {
@@ -763,12 +827,46 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
           await expect.poll(() => a.getAttribute('aria-checked')).toBe('false');
           expect(await b.getAttribute('aria-checked')).toBe('true');
 
+          await select(/^通用技能 /);
+          await page.setViewportSize({ width: 390, height: 844 });
+          await add.click();
+          await sourceDialog
+            .getByRole('tab', { name: '让员工创建', exact: true })
+            .click();
+          await sourceDialog
+            .getByRole('button', { name: '去创建', exact: true })
+            .click();
+          await shelf
+            .getByText('当前对话有草稿或正在提交，原输入已保留。', {
+              exact: true,
+            })
+            .waitFor();
+          await add.click();
+          await repo.fill(repository);
+          canManage = false;
+          await sourceDialog
+            .getByRole('button', { name: '读取仓库', exact: true })
+            .click();
+          await sourceDialog.waitFor({ state: 'hidden' });
+          expect(previews).toBe(2);
+          await expect
+            .poll(() =>
+              page.evaluate(() => ({
+                tag: document.activeElement?.tagName,
+                text: document.activeElement?.firstChild?.textContent?.slice(
+                  0,
+                  40,
+                ),
+              })),
+            )
+            .toEqual({ tag: 'H1', text: '职业技能' });
+          await page.setViewportSize({ width: 1440, height: 900 });
           await shelf
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
           await draft.waitFor();
           expect(await draft.innerText()).toBe('请保留这段原输入。');
-          canManage = false;
+          expect(await readSession()).toEqual(originalSession);
           await openCatalog(page);
           await card('前端设计').getByText('已安装', { exact: true }).waitFor();
           expect(await add.count()).toBe(0);
@@ -822,4 +920,4 @@ suite('vocational catalog on the installed rc.2 AppFrame', () => {
       }
     },
   );
-});
+}

@@ -27,6 +27,7 @@ import {
   type PersonalSkillItem,
 } from '@allrice/contracts';
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -462,8 +463,13 @@ function VocationalView({
   const actionInFlight = useRef(false);
   const dialogOpener = useRef<HTMLElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const returnFocus = () =>
-    dialogOpener.current?.isConnected ? dialogOpener.current : heading.current;
+  const returnFocus = useCallback(() => {
+    const opener = dialogOpener.current;
+    return opener?.isConnected &&
+      !opener.matches(':disabled, [aria-disabled="true"]')
+      ? opener
+      : heading.current;
+  }, []);
   const id = useId();
   const employeeName = employees.find(
     ({ id }) => id === scope.employeeInstanceId,
@@ -1308,6 +1314,7 @@ function VocationalView({
       <EmployeeVocationalDialog
         blocked={pending}
         returnFocus={returnFocus}
+        size={uninstalling ? 'confirm' : 'default'}
         title={uninstalling ? `卸载“${selection.title}”？` : selection.title}
         onClose={() => {
           if (!pending) {
@@ -1717,7 +1724,7 @@ function VocationalView({
             ? item.title
             : `工作流程 · AllRice 官方 · ${item.version} · /${item.name}`
         }
-        size={uninstalling ? 'confirm' : 'wide'}
+        size={skillEditing ? 'confirm' : 'wide'}
         onClose={closeSkillDetails}
         footer={
           uncertain ? (
