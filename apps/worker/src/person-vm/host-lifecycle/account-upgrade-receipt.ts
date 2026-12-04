@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { addAbortListener } from 'node:events';
 import type { DEntryAccountHostKey } from '@allrice/contracts';
 import {
   createDedicatedDatabase,
@@ -15,6 +16,7 @@ import {
   type PersonVmBinding,
   type PersonVmDiskPort,
   type PersonVmLeaseFencePort,
+  type PersonVmSqlFactory,
 } from '@allrice/person-vm';
 import { withAccountUpgradeDatabase } from './account-upgrade-read.js';
 
@@ -27,23 +29,13 @@ const stop = new AsyncLocalStorage<{
 }>();
 type Sql = ReturnType<typeof getDatabase>;
 type VmLease = Parameters<Parameters<PostgresPersonVmStore['recover']>[2]>[0];
-const claimingLease = new AsyncLocalStorage<{ reset?: () => Promise<void> }>();
+const claimingLease = new AsyncLocalStorage<{ client: Sql; opened: boolean }>();
 
 export function openAccountPhysicalSql(database: Sql) {
   const claim = claimingLease.getStore();
-  if (!claim || claim.reset) return createDedicatedDatabase(database);
-  const client = createDedicatedDatabase(database, {
-    max: 1,
-    lockTimeoutMs: 500,
-    statementTimeoutMs: 1500,
-  });
-  const { lock_timeout: lock, statement_timeout: statement } =
-    database.options.connection;
-  claim.reset = async () => {
-    await client`select set_config('lock_timeout', ${String(lock ?? 0)}, false),
-      set_config('statement_timeout', ${String(statement ?? 0)}, false)`;
-  };
-  return client;
+  if (!claim || claim.opened) return createDedicatedDatabase(database);
+  claim.opened = true;
+  return claim.client;
 }
 
 export function isAccountUpgradeStop() {
@@ -164,48 +156,89 @@ export function createAccountUpgradeLeaseFence(
 
 /** Find an A3 confirmation by its exact terminal binding even after the
  * physical lease has cleared. Physical publication and A3 are separate commits. */
-export function reconcileAccountUpgradeReceipts(
+export async function reconcileAccountUpgradeReceipts(
   database: Sql,
   signal: AbortSignal,
 ) {
-  return withAccountUpgradeDatabase(database, signal, async (sql) => {
-    const pending = await sql<DEntryAccountHostKey[]>`select
+  const pending = await withAccountUpgradeDatabase(
+    database,
+    signal,
+    (sql) => sql<DEntryAccountHostKey[]>`select
         host.person_id as "personId",host.organization_id as "organizationId",
         host.vm_id as "vmId",host.instance_id as "instanceId",
         host.lease_epoch as "leaseEpoch",host.generation
       from allrice_d_entry_account_hosts host
-      join person_virtual_machines vm using (person_id,organization_id,vm_id,instance_id,lease_epoch)
-      where host.phase<>'stopped' and vm.phase in ('stopped','cold') and vm.stopped_at is not null
-        and vm.disk_retained and vm.egress_receipt is null and vm.lease_owner is null`;
-    const account = createDEntryAccountHostStore(sql);
-    for (const row of pending) {
-      signal.throwIfAborted();
-      const host = { ...row, leaseEpoch: Number(row.leaseEpoch) };
-      const proof = await account.readPhysicalStop(host);
-      if (!proof || !(await account.confirmStopped(proof)))
-        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      join person_virtual_machines vm using (person_id,organization_id,vm_id)
+      where host.phase<>'stopped' and vm.disk_retained and vm.lease_owner is null and (
+        (vm.instance_id=host.instance_id and vm.lease_epoch=host.lease_epoch
+          and vm.phase in ('stopped','cold') and vm.stopped_at is not null and vm.egress_receipt is null)
+        or (vm.lease_epoch>host.lease_epoch and vm.instance_id is distinct from host.instance_id)
+      ) order by host.person_id`,
+  );
+  const failures: unknown[] = [];
+  for (const row of pending) {
+    signal.throwIfAborted();
+    const host = { ...row, leaseEpoch: Number(row.leaseEpoch) };
+    try {
+      await withAccountUpgradeDatabase(database, signal, async (sql) => {
+        const account = createDEntryAccountHostStore(sql);
+        const proof = await account.readPhysicalStop(host);
+        if (!proof || !(await account.confirmStopped(proof)))
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+      });
+    } catch (error) {
+      failures.push(error);
     }
-  });
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1)
+    throw new PersonVmError('CLEANUP_INCOMPLETE', {
+      cause: new AggregateError(failures),
+    });
 }
 
 /** The store has proved the prior owner settled before running this callback.
  * Both local and cross-process recovery of a joined stop use the new lease
  * token for any detach receipt. */
 export class AccountUpgradeVmStore extends PostgresPersonVmStore {
+  constructor(
+    private readonly openAccountSql: PersonVmSqlFactory,
+    fence?: PersonVmLeaseFencePort,
+    maxResidentVms?: number,
+  ) {
+    super(openAccountSql, fence, maxResidentVms);
+  }
+
   private async withBoundedClaim<T>(
     run: (work: (lease: VmLease) => Promise<T>) => Promise<T>,
     work: (lease: VmLease) => Promise<T>,
   ) {
-    const claim: { reset?: () => Promise<void> } = {};
+    const client = claimingLease.exit(this.openAccountSql);
+    const claim = { client, opened: false };
+    const setup = AbortSignal.timeout(2500);
+    const abort = addAbortListener(
+      setup,
+      () => void client.end({ timeout: 0 }).catch(() => {}),
+    );
     let entered = false;
     try {
+      const [defaults] = await client<
+        { lock: string; statement: string }[]
+      >`select
+        current_setting('lock_timeout') as lock, current_setting('statement_timeout') as statement`;
+      if (!defaults) throw new PersonVmError('PROVIDER_FAILED');
+      await client`select set_config('lock_timeout', '500ms', false),
+        set_config('statement_timeout', '1500ms', false)`;
+      setup.throwIfAborted();
+      abort[Symbol.dispose]();
       return await claimingLease.run(claim, () =>
         run(async (lease) => {
           entered = true;
-          if (!claim.reset) throw new PersonVmError('PROVIDER_FAILED');
+          if (!claim.opened) throw new PersonVmError('PROVIDER_FAILED');
           // The token is now published. Never apply a short claim timeout to
           // the physical cleanup or its eventual release.
-          await claim.reset();
+          await client`select set_config('lock_timeout', ${defaults.lock}, false),
+            set_config('statement_timeout', ${defaults.statement}, false)`;
           return work(lease);
         }),
       );
@@ -219,6 +252,9 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
       )
         throw new PersonVmError('LEASE_CONFLICT', { cause });
       throw cause;
+    } finally {
+      abort[Symbol.dispose]();
+      if (!claim.opened) await client.end({ timeout: 0 });
     }
   }
   private async replayJoinedStop<T>(

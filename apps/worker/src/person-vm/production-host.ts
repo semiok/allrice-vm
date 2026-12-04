@@ -1009,6 +1009,12 @@ export function createProductionPersonVmHost(input: {
           });
         },
         async observeOwnedStop(binding) {
+          const entry = ownedVms.get(binding.personId);
+          if (entry && sameVmBinding(entry.binding, binding))
+            ownedVms.delete(binding.personId);
+          const retired = retiredReceipts.get(binding.personId);
+          if (retired && sameVmBinding(retired.binding, binding))
+            retiredReceipts.delete(binding.personId);
           if (accountWorkbench)
             await accountWorkbench.confirmPhysicalStop(
               binding,
@@ -1016,12 +1022,6 @@ export function createProductionPersonVmHost(input: {
                 providers!.configuration.lifecycle.cleanupTimeoutMs,
               ),
             );
-          const entry = ownedVms.get(binding.personId);
-          if (entry && sameVmBinding(entry.binding, binding))
-            ownedVms.delete(binding.personId);
-          const retired = retiredReceipts.get(binding.personId);
-          if (retired && sameVmBinding(retired.binding, binding))
-            retiredReceipts.delete(binding.personId);
         },
         ownsEgressReceipt(receipt) {
           const retired = retiredReceipts.get(receipt.binding.personId);
@@ -1787,7 +1787,7 @@ export function createProductionPersonVmHost(input: {
                 if (accountWorkbench)
                   await reconcileAccountUpgradeReceipts(
                     trustedDatabase,
-                    AbortSignal.any([lifetime, AbortSignal.timeout(3000)]),
+                    lifetime,
                   );
               }
             } catch {

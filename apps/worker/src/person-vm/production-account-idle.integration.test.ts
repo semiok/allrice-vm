@@ -1326,9 +1326,16 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     await expect(f.drain()).resolves.toBeUndefined();
   });
 
-  it('retries A3 confirmation after a terminal physical receipt and lease release', async () => {
-    const f = await setup({ confirmHost: false });
+  it('retries a locked A3 confirmation and confirms other hosts using their exact stop receipts', async () => {
+    const left = await setup({ confirmHost: false });
+    const right = await setup({ confirmHost: false });
+    const [f, advanced] =
+      left.host.personId < right.host.personId ? [left, right] : [right, left];
     await f.drain();
+    await advanced.drain();
+    await advanced.db`update person_virtual_machines
+      set instance_id=${randomUUID()}, lease_epoch=lease_epoch+1
+      where person_id=${advanced.host.personId}`;
     expect(await f.store.read(f.host.personId)).toMatchObject({
       phase: 'stopped',
       leaseOwner: null,
@@ -1350,14 +1357,22 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         phase: 'running',
       });
       expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+      expect(await advanced.account.read(advanced.host.personId)).toMatchObject(
+        {
+          phase: 'stopped',
+          key: advanced.host,
+        },
+      );
     } finally {
       release.resolve();
       await lock;
     }
     const operations = f.h.log.length;
+    const advancedOperations = advanced.h.log.length;
     await retry();
     await retry();
     expect(f.h.log).toHaveLength(operations);
+    expect(advanced.h.log).toHaveLength(advancedOperations);
     expect(await f.account.read(f.host.personId)).toMatchObject({
       phase: 'stopped',
     });
