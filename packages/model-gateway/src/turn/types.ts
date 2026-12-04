@@ -1,0 +1,74 @@
+import type { Sql } from 'postgres';
+import type { ModelGatewayError } from '../contract.ts';
+import type {
+  ModelCallBinding,
+  ModelGatewayAuthority,
+  ModelGatewayAdmission,
+  ModelGatewayStore,
+  GatewayModelInput,
+  GatewayProvider,
+  ModelDispatchAuthority,
+} from '../contract.ts';
+import type {
+  PersonVmAdmissionPermit,
+  PersonVmBinding,
+} from '@allrice/person-vm';
+
+export type PreparedModelReferences = {
+  messages: GatewayModelInput['messages'];
+  withCurrent(
+    signal: AbortSignal,
+    authority: ModelDispatchAuthority | void,
+    dispatch: (transaction?: Sql) => Promise<void>,
+    transaction?: Sql,
+  ): Promise<void>;
+};
+
+export type ModelGatewayOptions = {
+  ownerId: string;
+  authority: ModelGatewayAuthority;
+  store: ModelGatewayStore;
+  provider: GatewayProvider | ((binding: ModelCallBinding) => GatewayProvider);
+  admission: ModelGatewayAdmission;
+  /** Host-owned context selected for the authenticated, redeemed attempt. */
+  readTrustedContext?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    phase: 'seal' | 'dispatch',
+  ): Promise<string | undefined>;
+  withTrustedContext?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    authority: ModelDispatchAuthority | void,
+    dispatch: (document: string, transaction?: Sql) => Promise<void>,
+  ): Promise<void>;
+  prepareReferences?(
+    binding: ModelCallBinding,
+    messages: GatewayModelInput['messages'],
+    signal: AbortSignal,
+  ): Promise<PreparedModelReferences | undefined>;
+  confirmTransportStopped?(
+    ownerId: string,
+    signal: AbortSignal,
+  ): Promise<string>;
+};
+
+export type ActiveModelTurn = {
+  key: string;
+  controller: AbortController;
+  done: Promise<void>;
+};
+
+export type UnconfirmedModelJoin = {
+  binding: PersonVmBinding;
+  failures: ModelGatewayError[];
+};
+
+export type TurnLifecycle = {
+  active: Set<ActiveModelTurn>;
+  isClosed(): boolean;
+
+  revoked: ReadonlySet<string>;
+  unfinishedPermits: Set<PersonVmAdmissionPermit>;
+  unconfirmedJoins: Map<string, UnconfirmedModelJoin>;
+};
