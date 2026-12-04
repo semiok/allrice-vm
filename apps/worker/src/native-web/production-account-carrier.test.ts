@@ -115,10 +115,13 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       _host,
       _threadId,
       signal,
-      publish,
+      delivery,
     ) => {
       signal.throwIfAborted();
-      publish?.(team);
+      delivery?.write(
+        team,
+        new Set(delivery.directoryRoots?.map(({ threadId }) => threadId)),
+      );
       return team;
     };
     const roster = vi
