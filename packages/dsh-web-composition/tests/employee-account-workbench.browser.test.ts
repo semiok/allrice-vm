@@ -1679,6 +1679,9 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await expectExpanded(false, true);
         await otherEmployee.click();
         await expectExpanded(false, false);
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
+        await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
+        await expectExpanded(false, false);
         await selectedEmployee.click();
         await expectExpanded(true, false);
         expect(await cardHeight(otherEmployee)).toBe(collapsedHeight);

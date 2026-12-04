@@ -1218,12 +1218,6 @@ function VocationalView({
             if (next === section) return;
             if (next === 'workflows' && publishedWorkflows !== undefined)
               setWorkflowRead((read) => read + 1);
-            if (next === 'employees')
-              setExpanded((current) =>
-                employees.some(({ id }) => current.has(id))
-                  ? current
-                  : new Set([scope.employeeInstanceId]),
-              );
             setSection(next);
           }}
           label="职业技能类型"
