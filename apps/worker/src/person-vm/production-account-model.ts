@@ -42,6 +42,7 @@ import type { ManagedHostService } from '@allrice/egress-gateway';
 import {
   ModelGatewayError,
   type ModelCallBinding,
+  type ModelDispatchRetryBudget,
 } from '@allrice/model-gateway';
 import type { PersonVmBinding } from '@allrice/person-vm';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
@@ -621,15 +622,7 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
-    let subagentGrantRetry:
-      { expiresAt: number; signal: AbortSignal } | undefined;
-    const assertSubagentReadBudget = () => {
-      if (
-        subagentGrantRetry &&
-        performance.now() >= subagentGrantRetry.expiresAt
-      )
-        throw Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
-    };
+    let subagentGrantRetry: ModelDispatchRetryBudget | undefined;
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -646,7 +639,7 @@ export function createProductionAccountModel(
       if (wanted.subagentGrantEpoch) {
         signal.throwIfAborted();
         // The transport may have slept since the last contended attempt.
-        assertSubagentReadBudget();
+        subagentGrantRetry?.assertCurrent();
         const grant = await (
           tx
             ? readSubagentPluginGrant(tx, teamEmployee, true)
@@ -664,20 +657,23 @@ export function createProductionAccountModel(
                   cause: error,
                 },
               );
+              const expiresAt = performance.now() + 1_500;
               subagentGrantRetry = {
-                expiresAt: performance.now() + 1_500,
                 signal: stop.signal,
+                assertCurrent() {
+                  if (performance.now() >= expiresAt) throw unavailable;
+                },
               };
               setTimeout(() => stop.abort(unavailable), 1_500).unref();
             }
-            assertSubagentReadBudget();
-            throw new AccountAuthorityLeaseBusy(subagentGrantRetry.signal);
+            subagentGrantRetry.assertCurrent();
+            throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
           }
           throw error;
         });
         signal.throwIfAborted();
         if (grant !== wanted.subagentGrantEpoch) return denied();
-        assertSubagentReadBudget();
+        subagentGrantRetry?.assertCurrent();
       }
       await assertTeamGrant(signal, tx);
       if (teamReturnTask && tx) {

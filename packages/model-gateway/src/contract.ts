@@ -22,6 +22,11 @@ export const isModelCallReference = (value: unknown): value is string =>
 
 export type ModelRouteKey = Readonly<{ provider: string; model: string }>;
 
+export interface ModelDispatchRetryBudget {
+  readonly signal: AbortSignal;
+  assertCurrent(): void;
+}
+
 /** HOST ONLY. Shapes do not authenticate. The authority must resolve every
  * field from its managed connection/current identity/native descriptor owner. */
 export type ModelCallBinding = ModelRouteKey &
@@ -120,8 +125,10 @@ export interface ModelGatewayAuthority {
         readonly signal: AbortSignal;
         /** False holds the first wire body until a fresh delivery proof. */
         canDispatch?(): boolean;
-        /** A signal bounds the retry wait before the first body write. */
-        retryBeforeDispatch?(error: unknown): boolean | AbortSignal;
+        /** A budget bounds the retry wait before the first body write. */
+        retryBeforeDispatch?(
+          error: unknown,
+        ): boolean | ModelDispatchRetryBudget;
         /** Guard the synchronous response write after pending proof settles. */
         deliver?(
           signal: AbortSignal,

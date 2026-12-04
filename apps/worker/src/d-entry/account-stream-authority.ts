@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DEntryIdentity } from '@allrice/contracts';
+import type { ModelDispatchRetryBudget } from '@allrice/model-gateway';
 import {
   DEntryAccountHostLeaseBusy,
   subscribeDEntryScopedChanges,
@@ -10,7 +11,7 @@ import { openFollowAuthority } from './follow-authority.js';
 const deliveryLeaseMs = 950;
 
 export class AccountAuthorityLeaseBusy extends PersonVmError {
-  constructor(readonly retrySignal?: AbortSignal) {
+  constructor(readonly retryBudget?: ModelDispatchRetryBudget) {
     super('LEASE_CONFLICT');
   }
 }
@@ -62,8 +63,10 @@ export async function awaitAccountAuthorityRead<T>(
   read: () => Promise<T>,
 ) {
   let waiting = signal;
+  let budget: ModelDispatchRetryBudget | undefined;
   for (;;) {
     waiting.throwIfAborted();
+    budget?.assertCurrent();
     try {
       const result = await read();
       signal.throwIfAborted();
@@ -71,8 +74,16 @@ export async function awaitAccountAuthorityRead<T>(
     } catch (error) {
       signal.throwIfAborted();
       if (!accountAuthorityTemporarilyUnavailable(error)) throw error;
-      if (error instanceof AccountAuthorityLeaseBusy && error.retrySignal)
-        waiting = AbortSignal.any([signal, error.retrySignal]);
+      if (
+        !budget &&
+        error instanceof AccountAuthorityLeaseBusy &&
+        error.retryBudget
+      ) {
+        budget = error.retryBudget;
+        waiting = AbortSignal.any([signal, budget.signal]);
+        waiting.throwIfAborted();
+        budget.assertCurrent();
+      }
       // These reads have no side effects. Recheck the exact grant after the
       // temporary deadline or physical lease, without forwarding any bytes.
       await delay(100, undefined, { signal: waiting }).catch(

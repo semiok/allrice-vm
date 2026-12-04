@@ -347,7 +347,14 @@ it.each([
     ]);
   },
 );
-it.each(['backoff', 'proof', 'grant', 'acquired'] as const)(
+it.each([
+  'backoff',
+  'proof',
+  'grant',
+  'before-write',
+  'reconnect',
+  'acquired',
+] as const)(
   'bounds predispatch recovery without canceling an authorized write (%s)',
   async (expires) => {
     const upstream = await upstreamFixture();
@@ -357,6 +364,15 @@ it.each(['backoff', 'proof', 'grant', 'acquired'] as const)(
     const busy = Error('fixture grant busy');
     const budget = new AbortController();
     const expired = Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+    const socketClosed = deferred();
+    let connections = 0;
+    upstream.server.on('connection', (socket) => {
+      connections++;
+      socket.once('close', () => socketClosed.resolve());
+    });
+    let elapsed = false;
+    let followCurrent = true;
+    let loginChecks = 0;
     let grants = 0;
     let observedRetry = false;
     const f = await gatewayFixture({
@@ -368,8 +384,16 @@ it.each(['backoff', 'proof', 'grant', 'acquired'] as const)(
         },
         openDelivery: () => ({
           signal: new AbortController().signal,
+          canDispatch: () => followCurrent,
           retryBeforeDispatch: (error) =>
-            error === busy ? budget.signal : false,
+            error === busy
+              ? {
+                  signal: budget.signal,
+                  assertCurrent() {
+                    if (elapsed) throw expired;
+                  },
+                }
+              : false,
           async deliver(_signal, write) {
             await write(() => {});
           },
@@ -397,12 +421,17 @@ it.each(['backoff', 'proof', 'grant', 'acquired'] as const)(
             throw busy;
           }
           if (expires === 'grant') {
-            const stopped = once(signal, 'abort');
             budget.abort(expired);
-            await stopped;
+            await socketClosed.promise;
             signal.throwIfAborted();
           }
-          await write();
+          if (expires === 'before-write') elapsed = true;
+          await write(undefined, () => {
+            if (expires === 'reconnect' && ++loginChecks === 2) {
+              followCurrent = false;
+              elapsed = true;
+            }
+          });
           budget.abort(expired);
           signal.throwIfAborted();
         },
@@ -424,8 +453,9 @@ it.each(['backoff', 'proof', 'grant', 'acquired'] as const)(
       type: 'finish',
       reason: { kind: completed ? 'stop' : 'error' },
     });
-    expect(grants).toBe(completed || expires === 'grant' ? 2 : 1);
+    expect(grants).toBe(completed || expires === 'grant' || elapsed ? 2 : 1);
     expect(upstream.requests).toHaveLength(completed ? 1 : 0);
+    if (expires === 'reconnect') expect(connections).toBe(1);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: completed },
     ]);

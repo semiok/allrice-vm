@@ -3697,8 +3697,8 @@ export function createProductionNativeModelExecution(
             },
             retryBeforeDispatch(error) {
               return error instanceof AccountAuthorityLeaseBusy &&
-                error.retrySignal
-                ? error.retrySignal
+                error.retryBudget
+                ? error.retryBudget
                 : accountAuthorityTemporarilyUnavailable(error);
             },
             async deliver(active, write) {

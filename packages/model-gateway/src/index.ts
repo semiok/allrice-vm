@@ -14,6 +14,7 @@ export type {
   GatewayModelInput,
   GatewayProvider,
   ModelDispatchAuthority,
+  ModelDispatchRetryBudget,
   GatewayFetchClassification,
   ModelAttemptStart,
   ModelAttemptReceipt,
