@@ -1,0 +1,161 @@
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
+import {
+  vocationalManagedTools,
+  accountVocationalToolRefs,
+  employeeSkillAuthorRef,
+  type DEntryAccountHostKey,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
+import {
+  assertDEntryA2WriteOpen,
+  getDatabase,
+  readActiveOfficialSkills,
+  readCurrentPersonVmWakeEmployee,
+  readDEntryEmployeeSessionOrigin,
+} from '@allrice/database';
+import type { z } from 'zod';
+import type { NativeWebModelAdapter } from '../launch.js';
+import { denied, type Entry } from './state.js';
+import type { AccountGuestReadSessionRequestSchema } from './wire.js';
+
+export async function readCurrentAccountGuestSessionOrigin(
+  host: DEntryAccountHostKey,
+  nativeSessionId: string,
+) {
+  const origin = await readDEntryEmployeeSessionOrigin({
+    organizationId: host.organizationId,
+    personId: host.personId,
+    vmId: host.vmId,
+    nativeSessionId,
+  });
+  if (!origin) return null;
+  const row = origin.binding;
+  // The immutable A1 preset may be older than the employee's current
+  // revision. Join current business ownership and the independent pin.
+  const [current] = await getDatabase()<{ id: string }[]>`
+      select id from allrice_chat_sessions s
+      where s.id=${row.threadId} and s.organization_id=${row.organizationId}
+        and s.workspace_id=${row.workspaceId} and s.owner_id=${row.personId}
+        and s.employee_instance_id=${row.employeeInstanceId}
+        and s.archived_at is null and s.visibility='private'
+        and s.execution_generation='4.0'`;
+  if (!current) return null;
+  const employee = await getDatabase().begin((tx) =>
+    readCurrentPersonVmWakeEmployee(tx, host, row.employeeInstanceId),
+  );
+  return employee?.workspaceId === row.workspaceId ? origin : null;
+}
+
+export async function hasActiveDelegation(
+  tx: Parameters<typeof assertDEntryA2WriteOpen>[0],
+  session: DEntryEmployeeSessionBinding,
+) {
+  const [delegated] = await tx`select id from allrice_d_entry_task_queue
+      where person_id=${session.personId} and organization_id=${session.organizationId}
+        and vm_id=${session.vmId} and native_session_id=${session.nativeSessionId}
+        and source='delegation' and state in ('dispatching','running','recovering','uncertain')
+      limit 1`;
+  return delegated !== undefined;
+}
+
+export function readAccountGuestTeamGrant(
+  session: DEntryEmployeeSessionBinding,
+  forExecution?: true,
+  transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
+) {
+  if (session.parentNativeSessionId !== null) throw denied();
+  const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
+    await assertDEntryA2WriteOpen(tx, session);
+    // Keep the user's opt-in while the receiver is running a delegated turn.
+    const blocked = forExecution && (await hasActiveDelegation(tx, session));
+    const epoch = await readTeamTaskPluginGrant(tx, session);
+    return {
+      epoch,
+      ...(epoch && blocked && { delegationActive: true as const }),
+    };
+  };
+  return transaction ? read(transaction) : getDatabase().begin(read);
+}
+
+export function readAccountGuestSubagentGrant(
+  session: DEntryEmployeeSessionBinding,
+  transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
+) {
+  const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
+    await assertDEntryA2WriteOpen(tx, session);
+    // An A4 Team delivery or return reserves a delegation Run. A native
+    // subagent can wake the root after that Run's turn has ended.
+    if (await hasActiveDelegation(tx, session)) return { epoch: null };
+    return { epoch: await readSubagentPluginGrant(tx, session) };
+  };
+  return transaction ? read(transaction) : getDatabase().begin(read);
+}
+
+export async function readAccountGuestSession(input: {
+  session: DEntryEmployeeSessionBinding;
+  request: z.infer<typeof AccountGuestReadSessionRequestSchema>['args'];
+  adapter?: Pick<NativeWebModelAdapter, 'vocationalTools'>;
+  requestId: string;
+  signal: AbortSignal;
+}) {
+  const { session, request, signal } = input;
+  if (session.nativeSessionId !== request.id) throw denied();
+  return getDatabase().begin(async (tx) => {
+    await assertDEntryA2WriteOpen(tx, session);
+    const currentPeers = await Promise.all(
+      [...new Set(request.peers)]
+        .filter((id) => id !== session.employeeInstanceId)
+        .map((id) => readCurrentPersonVmWakeEmployee(tx, session, id)),
+    );
+    const peerEmployeeIds = currentPeers.flatMap((peer) =>
+      peer ? [peer.employeeInstanceId] : [],
+    );
+    const binding = session;
+    if (!request.vocational) return { binding, peerEmployeeIds };
+    if (
+      !input.adapter?.vocationalTools?.length ||
+      session.parentNativeSessionId !== null
+    )
+      return { binding, peerEmployeeIds, vocational: [] };
+    // These managed tools require a directly adopted human prompt. A queued
+    // colleague turn uses its own narrower authority and must not advertise them.
+    if (await hasActiveDelegation(tx, session))
+      return { binding, peerEmployeeIds, vocational: [] };
+    const { skills } = await readActiveOfficialSkills(
+      // The authenticated Host already proved the native session. Project
+      // the owner's enabled tools without fabricating a browser login.
+      {
+        actor: { type: 'user', id: session.personId },
+        organizationId: session.organizationId,
+        workspaceId: session.workspaceId,
+        requestId: input.requestId,
+      },
+      session.employeeInstanceId,
+      signal,
+      tx,
+      vocationalManagedTools,
+    );
+    return {
+      binding,
+      peerEmployeeIds,
+      vocational: [
+        ...new Set(
+          skills.flatMap(({ source }) =>
+            accountVocationalToolRefs(source).filter(
+              (ref) =>
+                ref !== employeeSkillAuthorRef ||
+                input.adapter?.vocationalTools?.some(
+                  (tool) => tool.ref === ref,
+                ),
+            ),
+          ),
+        ),
+      ],
+    };
+  });
+}
+
+export function currentOrigin(entry: Entry, nativeSessionId: string) {
+  return readCurrentAccountGuestSessionOrigin(entry.host, nativeSessionId);
+}
