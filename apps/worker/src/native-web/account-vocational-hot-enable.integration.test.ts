@@ -1320,12 +1320,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             { id: root.nativeSessionId },
             signal,
           );
-          console.info('Team pre-dispatch grant recovery', {
-            ...delayedTeamGrant,
-            referenceReached: turn.accepted === true,
-            gatewayFrames: turn.frames,
-            facts,
-          });
+          const [rows] = await db`
+            select (select count(*)::int from allrice_model_gateway_calls
+                      where binding->'execution'->>'runId'=${armed.id}) as calls,
+                   (select count(*)::int from allrice_run_events
+                      where run_id=${armed.id}) as events`;
+          console.info(
+            'Team pre-dispatch grant recovery',
+            JSON.stringify({
+              ...delayedTeamGrant,
+              referenceReached: turn.accepted === true,
+              gatewayFrames: turn.frames,
+              pg: rows,
+              facts,
+            }),
+          );
         }
         expect(turn.frames).toBe(
           turn.expected ? 2 : turn.nativeCalls.length + 1,
