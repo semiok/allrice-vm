@@ -2987,6 +2987,7 @@ export function createProductionStageAAccountControl(input: {
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
+      const waitsForReadAuthority = pluginGrantRead || sessionRead;
       const received = performance.now();
       function logGuestReadFailure(
         stage:
@@ -2998,7 +2999,7 @@ export function createProductionStageAAccountControl(input: {
         error: unknown,
         active: AbortSignal,
       ) {
-        if (!sessionRead && !pluginGrantRead) return;
+        if (!waitsForReadAuthority) return;
         console.warn(
           sessionRead
             ? '[person-vm] account Guest session read failed'
@@ -3029,7 +3030,7 @@ export function createProductionStageAAccountControl(input: {
         return awaitAccountAuthorityRead(checking, () => read(checking));
       };
       const verify = async (active: AbortSignal) => {
-        if (pluginGrantRead || sessionRead)
+        if (waitsForReadAuthority)
           return readWithCurrentHost(active, (checking) =>
             assertExact(entry, checking, true),
           );
@@ -3054,9 +3055,14 @@ export function createProductionStageAAccountControl(input: {
             ? body.args.parent
             : body.args.id;
       const { personId, organizationId } = entry.host;
+      const lookupOrigin = () => currentOrigin(entry, id);
       const origin = finishing
         ? null
-        : await currentOrigin(entry, id).catch((error: unknown) => {
+        : await (
+            waitsForReadAuthority
+              ? readWithCurrentHost(signal, lookupOrigin)
+              : lookupOrigin()
+          ).catch((error: unknown) => {
             logGuestReadFailure('root-origin', error, signal);
             throw error;
           });
@@ -3076,7 +3082,7 @@ export function createProductionStageAAccountControl(input: {
       return {
         context,
         assertCurrent: verify,
-        ...((brandRead || sessionRead || pluginGrantRead) && {
+        ...((brandRead || waitsForReadAuthority) && {
           onAuthorizationFailure(error: unknown, active: AbortSignal) {
             if (brandRead) logBrandMediaReadFailure('egress-admission', error);
             logGuestReadFailure('egress-admission', error, active);

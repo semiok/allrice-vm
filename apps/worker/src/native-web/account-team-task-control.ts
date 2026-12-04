@@ -99,7 +99,11 @@ export async function runAccountTeamTaskControl(input: {
   } catch (error) {
     if (!state) {
       const elapsedMs = Math.round(performance.now() - began);
-      if (signal.reason === accountWorkbenchClientDisconnected)
+      if (
+        signal.reason === accountWorkbenchClientDisconnected &&
+        (error === signal.reason ||
+          (error instanceof Error && error.cause === signal.reason))
+      )
         console.info('[person-vm] account Team read cancelled', {
           phase,
           elapsedMs,
