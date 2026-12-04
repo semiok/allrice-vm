@@ -517,8 +517,14 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
       origin: `http://127.0.0.1:${port}`,
       capability: 'retained-credential-fixture',
     };
-    const entered = Promise.withResolvers<void>();
-    const claim = Promise.withResolvers<void>();
+    let entered!: () => void;
+    const listening = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let releaseClaim!: () => void;
+    const claim = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
     const f = await fixture({
       vm: { async assertAdmissionBinding() {} },
       provisioner: {
@@ -532,7 +538,7 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
         },
         async install() {},
         async readRetained() {
-          return { access, claim: () => claim.promise, abandon() {} };
+          return { access, claim: () => claim, abandon() {} };
         },
         async remove() {},
       },
@@ -545,7 +551,7 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
       },
       f.mount,
       signal(),
-      async () => entered.resolve(),
+      async () => entered(),
     );
     const read = (capability = access.capability) =>
       fetch(
@@ -555,12 +561,12 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
         },
       );
     try {
-      await entered.promise;
+      await listening;
       expect((await read()).status).toBe(502);
       expect((await read('wrong-credential')).status).toBe(403);
       expect(f.upstream).not.toHaveBeenCalled();
     } finally {
-      claim.resolve();
+      releaseClaim();
       const receipt = await restoring;
       cleanup.push(() => f.gateway.revoke(receipt, 'stop', signal()));
     }
