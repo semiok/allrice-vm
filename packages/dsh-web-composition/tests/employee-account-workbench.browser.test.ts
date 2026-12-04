@@ -9242,10 +9242,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await editor(roots[1]!).isVisible()).toBe(true);
             expect(await editor(created).count()).toBe(0);
             expect(
-              await page.evaluate(
-                () => window.__a6Observed?.selections.at(-1)?.threadId,
-              ),
-            ).toBe(roots[1]!.threadId);
+              await page.evaluate(() => window.__a6Observed?.inspect()),
+            ).toMatchObject({
+              active: roots[1]!.nativeSessionId,
+              account: roots[1]!.threadId,
+            });
             releaseRecheck.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
