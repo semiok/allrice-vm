@@ -378,7 +378,7 @@ it('keeps the longer subagent read deadline for assembly and a shorter deadline 
         true,
       ),
     ).resolves.toBeNull();
-    expect(timeout.mock.calls).toEqual([[2_000], [1_000]]);
+    expect(timeout.mock.calls).toEqual([[2_000], [500]]);
     expect(send).toHaveBeenCalledTimes(2);
   } finally {
     send.mockRestore();

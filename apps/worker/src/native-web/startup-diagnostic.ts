@@ -94,6 +94,7 @@ export function nativeSetupError(error: unknown, status?: number): Failure {
 const postgresControlCodes = new Set([
   '55P03', // lock_not_available
   '57014', // query_canceled
+  '25P04', // transaction_timeout
   '40P01', // deadlock_detected
   '40001', // serialization_failure
   '53300', // too_many_connections

@@ -3097,6 +3097,7 @@ export function createProductionStageAAccountControl(input: {
                 .begin(async (tx) => {
                   await tx`set local lock_timeout = '500ms'`;
                   await tx`set local statement_timeout = '1500ms'`;
+                  await tx`set local transaction_timeout = '1500ms'`;
                   await assertDEntryAccountHostReader(
                     tx,
                     entry.host,
@@ -3122,8 +3123,14 @@ export function createProductionStageAAccountControl(input: {
                   response.end(JSON.stringify(grant));
                 })
                 .catch((error: unknown) => {
-                  if (!response.headersSent) throw error;
-                  logGuestReadFailure('delivery', error, checking);
+                  if (response.headersSent) {
+                    if (error !== checking.reason)
+                      logGuestReadFailure('delivery', error, checking);
+                    return;
+                  }
+                  if (checking.aborted && error !== checking.reason)
+                    logGuestReadFailure('projection', error, checking);
+                  throw error;
                 });
             }).catch((error: unknown) => {
               // Egress closes its per-request signal after a delivered reply.

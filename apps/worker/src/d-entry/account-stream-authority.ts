@@ -36,6 +36,7 @@ function authorityConnectionBusy(error: unknown) {
         '53300',
         '55P03',
         '57014',
+        '25P04',
         'CONNECT_TIMEOUT',
         'CONNECTION_CLOSED',
         'ECONNREFUSED',

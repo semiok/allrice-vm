@@ -938,7 +938,9 @@ export async function readAccountGuestSubagentGrant(
     'read-subagent-grant',
     { id },
     caller,
-    forExecution ? 1_000 : 2_000,
+    // The running tool renews partway through its lease. Leave time for a
+    // fresh attempt even after the employee binding read.
+    forExecution ? 500 : 2_000,
   );
   caller.throwIfAborted();
   if (!response.ok) {
