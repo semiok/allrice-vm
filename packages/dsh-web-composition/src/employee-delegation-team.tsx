@@ -1,32 +1,48 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
-  IconChevronRightOutlineRegular,
-  IconCloseOutlineRegular,
+  IconChevronDownOutlineRegular,
+  IconUserOutlineRegular,
   IconUsersOutlineRegular,
-  MenuSurface,
   StateDot,
+  Tag,
+  Tooltip,
+  useAnchoredPosition,
+  useDismissOnOutsidePointer,
   type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
-  employeeColorForeground,
   employeeColorPalette,
   resolveEmployeeAccent,
   type DEntryDelegationTeam,
-  type DEntrySelectionInput,
   type DEntryTaskQueueState,
+  type EmployeeAccentColor,
 } from '@allrice/contracts';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
-import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
+import type {
+  EmployeeAccountActiveRoot,
+  EmployeeAccountWorkbenchPort,
+} from './employee-account-workbench';
+import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import css from './employee-delegation-team.module.css';
 
 const header = 'conversation.session.header.actions';
-const statuses: Record<DEntryTaskQueueState, [string, StateDotState]> = {
-  queued: ['排队中', 'idle'],
-  reserved: ['排队中', 'idle'],
-  dispatching: ['运行中', 'ongoing'],
+const panelGap = 5;
+const panelMargin = 16;
+const status: Record<DEntryTaskQueueState, [string, StateDotState]> = {
+  queued: ['待处理', 'idle'],
+  reserved: ['准备中', 'ongoing'],
+  dispatching: ['准备中', 'ongoing'],
   running: ['运行中', 'ongoing'],
   recovering: ['正在恢复', 'ongoing'],
   uncertain: ['结果待核对', 'warning'],
@@ -35,63 +51,168 @@ const statuses: Record<DEntryTaskQueueState, [string, StateDotState]> = {
   cancelled: ['已取消', 'idle'],
 };
 
-type Person = DEntryDelegationTeam['lead'];
+type Member = DEntryDelegationTeam['lead'];
+type Task = DEntryDelegationTeam['tasks'][number];
 
-function memberTaskPriority(state: DEntryTaskQueueState) {
-  if (statuses[state][1] === 'ongoing') return 2;
-  if (state === 'queued' || state === 'reserved' || state === 'uncertain')
-    return 1;
-  return 0;
+function teamMembers(view: DEntryDelegationTeam, threadId: string) {
+  const colleagues = new Map<string, Task>();
+  for (const task of view.tasks) {
+    const saved = colleagues.get(task.employeeInstanceId);
+    if (
+      !saved ||
+      task.threadId === threadId ||
+      (saved.threadId !== threadId &&
+        status[task.state][1] === 'ongoing' &&
+        status[saved.state][1] !== 'ongoing')
+    )
+      colleagues.set(task.employeeInstanceId, task);
+  }
+  return [
+    {
+      member: view.lead,
+      label: view.leadRunning ? '运行中' : '未运行',
+      dot: view.leadRunning ? ('ongoing' as const) : undefined,
+    },
+    ...[...colleagues.values()].map((member) => {
+      const [label, dot] = status[member.state];
+      return { member, label, dot };
+    }),
+  ];
 }
 
-function Status({ status: [label, dot] }: { status: [string, StateDotState] }) {
+function MemberCard({
+  member,
+  label,
+  dot,
+  current,
+  highlight,
+  accent,
+  disabled,
+  onOpen,
+}: {
+  member: Member;
+  label: string;
+  dot?: StateDotState;
+  current: boolean;
+  highlight: boolean;
+  accent?: EmployeeAccentColor;
+  disabled: boolean;
+  onOpen(): void;
+}) {
+  const currentStyle = current
+    ? ({
+        '--dsw-alias-state-business-primary':
+          employeeColorPalette[
+            resolveEmployeeAccent(
+              member.employeeName,
+              accent ?? member.accentColor,
+            )
+          ].value,
+      } as CSSProperties)
+    : undefined;
   return (
-    <span className={css.status}>
-      <StateDot state={dot} />
-      {label}
-    </span>
+    <Tooltip
+      label="打开成员会话"
+      side="bottom"
+      gap={4}
+      disabled={current || disabled}
+    >
+      <Button
+        className={
+          highlight ? css.member + ' ' + css.memberCurrent : css.member
+        }
+        variant="ghost"
+        size="sm"
+        style={currentStyle}
+        disabled={disabled}
+        onClick={onOpen}
+      >
+        <span className={css.memberDot}>
+          {dot ? (
+            <StateDot state={dot} />
+          ) : (
+            <IconUserOutlineRegular size={14} className={css.inactiveIcon} />
+          )}
+        </span>
+        <span className={css.memberText}>
+          <span className={css.memberName}>
+            <span className={css.memberNameText}>{member.employeeName}</span>
+            {current && (
+              <Tag tone="info" className={css.currentTag}>
+                当前会话
+              </Tag>
+            )}
+          </span>
+          <small>{label}</small>
+        </span>
+      </Button>
+    </Tooltip>
   );
 }
 
-function MemberRow({
-  member,
-  status,
-  lead,
-  open,
+function TaskCard({
+  task,
+  disabled,
+  onOpen,
 }: {
-  member: Person;
-  status: [string, StateDotState];
-  lead?: boolean;
-  open(): void;
+  task: Task;
+  disabled: boolean;
+  onOpen(): void;
 }) {
-  const accent = resolveEmployeeAccent(member.employeeName, member.accentColor);
+  const [label, dot] = status[task.state];
+  const summary = useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [clamped, setClamped] = useState(false);
+  useLayoutEffect(() => {
+    const paragraph = summary.current;
+    if (expanded || !paragraph) return;
+    const measure = () =>
+      setClamped(paragraph.scrollHeight > paragraph.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(paragraph);
+    return () => observer.disconnect();
+  }, [expanded, task.description]);
   return (
-    <Button
-      className={css.member}
-      onClick={open}
-      aria-label={
-        lead
-          ? '打开' + member.employeeName + '的发起会话'
-          : '查看' + member.employeeName + '的执行过程'
-      }
-    >
-      <span
-        className={css.avatar}
-        style={{
-          backgroundColor: employeeColorPalette[accent].value,
-          color: employeeColorForeground(accent),
-        }}
-        aria-hidden="true"
-      >
-        {Array.from(member.employeeName)[0]}
-      </span>
-      <span className={css.identity}>
-        <strong>{member.employeeName}</strong>
-        <small>{lead ? '发起员工' : '协作员工'}</small>
-      </span>
-      <Status status={status} />
-      <IconChevronRightOutlineRegular size={14} />
-    </Button>
+    <article className={css.task}>
+      <div className={css.taskTitle}>
+        <strong>{task.employeeName}</strong>
+        <span className={css.taskState}>
+          <StateDot state={dot} /> {task.state === 'running' ? '进行中' : label}
+        </span>
+      </div>
+      {task.description && (
+        <p
+          ref={summary}
+          className={expanded ? undefined : css.clampedDescription}
+        >
+          {task.description}
+        </p>
+      )}
+      <div className={css.meta}>
+        {(clamped || expanded) && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className={css.taskAction}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? '收起' : '展开'}
+            <IconChevronDownOutlineRegular size={12} />
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          className={css.taskAction}
+          disabled={disabled}
+          onClick={onOpen}
+        >
+          查看会话
+        </Button>
+      </div>
+    </article>
   );
 }
 
@@ -99,234 +220,276 @@ export function bindEmployeeDelegationTeam(
   ctx: Context,
   dock: EmployeeTeamTaskDock,
   read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
-  navigate: (target: DEntrySelectionInput & { threadId: string }) => void,
+  sidebar: ReturnType<typeof bindEmployeeDelegationSidebar>,
   isTeamSession: (threadId: string) => boolean,
+  employeeAccent: (
+    employeeInstanceId: string,
+  ) => EmployeeAccentColor | undefined,
 ) {
-  return ctx.slots.inject(header, () =>
-    ctx.slots.register(
-      { name: header, id: 'allrice-delegation-team', order: 5 },
-      function TeamAction({ sessionId }) {
-        const state = useSyncExternalStore(dock.subscribe, dock.getSnapshot);
-        const root = state.root;
-        const owner =
-          root &&
-          root.root.target.nativeSessionId === sessionId &&
-          (state.granted || isTeamSession(root.root.target.threadId))
-            ? root
-            : null;
-        const [opened, setOpened] = useState<typeof owner>(null);
-        const [view, setView] = useState<DEntryDelegationTeam>();
-        const [failed, setFailed] = useState(false);
-        const [retry, setRetry] = useState(0);
-        const [top, setTop] = useState(0);
-        const trigger = useRef<HTMLButtonElement>(null);
-        const panel = useRef<HTMLDivElement>(null);
-        const active = !!owner && owner === opened && !owner.signal.aborted;
+  // The upstream TeamAction is registered as a closed component and jumps
+  // between native child sessions. Use its public primitives and layout for
+  // the account's delegation roots, with this tab destination.
+  function TeamAction({ owner }: { owner: EmployeeAccountActiveRoot }) {
+    const [open, setOpen] = useState(false);
+    const [view, setView] = useState<DEntryDelegationTeam>();
+    const [failed, setFailed] = useState(false);
+    const [retry, setRetry] = useState(0);
+    const pinned = useRef(false);
+    const hover = useRef<number>(undefined);
+    const root = useRef<HTMLDivElement>(null);
+    const trigger = useRef<HTMLButtonElement>(null);
+    const label = useRef<HTMLSpanElement>(null);
+    const panel = useRef<HTMLDivElement>(null);
+    const [roomBelow, setRoomBelow] = useState<number>();
+    useLayoutEffect(() => {
+      if (!open) return;
+      const measure = () => {
+        const bounds = trigger.current?.getBoundingClientRect();
+        if (bounds)
+          setRoomBelow(
+            Math.max(
+              0,
+              Math.floor(innerHeight - bounds.bottom - panelGap - panelMargin),
+            ),
+          );
+      };
+      measure();
+      window.addEventListener('resize', measure);
+      window.addEventListener('scroll', measure, true);
+      return () => {
+        window.removeEventListener('resize', measure);
+        window.removeEventListener('scroll', measure, true);
+      };
+    }, [open]);
+    const position = useAnchoredPosition({
+      open,
+      anchorRef: trigger,
+      panelRef: panel,
+      gap: panelGap,
+      margin: panelMargin,
+    });
+    const positioned = position !== null;
+    const threadId = owner.root.target.threadId;
+    const stopHover = useCallback(() => window.clearTimeout(hover.current), []);
+    const close = useCallback(() => {
+      stopHover();
+      pinned.current = false;
+      setOpen(false);
+    }, [stopHover]);
 
-        useEffect(() => {
-          if (!owner) setOpened(null);
-        }, [owner]);
-
-        useEffect(() => {
-          if (!active || !owner) return;
-          const stop = new AbortController();
-          const signal = AbortSignal.any([stop.signal, owner.signal]);
-          let timer: number | undefined;
-          async function refresh() {
-            if (signal.aborted) return;
-            try {
-              if (!owner) return;
-              const current = await read(owner.root.target, signal);
-              if (signal.aborted) return;
-              setView(current);
-              setFailed(false);
-            } catch {
-              if (signal.aborted) return;
-              setFailed(true);
-            }
-            timer = window.setTimeout(refresh, 2_000);
-          }
-          void refresh();
-          return () => {
-            stop.abort();
-            window.clearTimeout(timer);
-          };
-        }, [active, owner, retry]);
-
-        useEffect(() => {
-          if (!active) return;
-          panel.current?.focus();
-          const place = () =>
-            setTop(trigger.current?.getBoundingClientRect().bottom ?? 0);
-          const outside = (event: PointerEvent) => {
-            const target = event.target;
-            if (!(target instanceof Node)) return;
-            if (
-              !panel.current?.contains(target) &&
-              !trigger.current?.contains(target)
-            )
-              setOpened(null);
-          };
-          window.addEventListener('resize', place);
-          document.addEventListener('pointerdown', outside, true);
-          return () => {
-            window.removeEventListener('resize', place);
-            document.removeEventListener('pointerdown', outside, true);
-          };
-        }, [active]);
-
-        if (!owner) return null;
-        function close() {
-          setOpened(null);
+    useEffect(() => stopHover, [stopHover]);
+    useDismissOnOutsidePointer(
+      root,
+      open,
+      (next) => {
+        if (!next) close();
+      },
+      panel,
+    );
+    useLayoutEffect(() => {
+      if (open && positioned && pinned.current) panel.current?.focus();
+    }, [open, positioned]);
+    useEffect(() => {
+      if (!open) return;
+      const escape = (event: KeyboardEvent) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        if (panel.current?.contains(document.activeElement))
           trigger.current?.focus();
-        }
-        function open(member: Person) {
-          setOpened(null);
-          navigate({
-            workspaceId: member.workspaceId,
-            employeeInstanceId: member.employeeInstanceId,
-            threadId: member.threadId,
-          });
-        }
-        const members = new Map<
-          string,
-          DEntryDelegationTeam['tasks'][number]
-        >();
-        for (const task of view?.tasks ?? []) {
-          const current = members.get(task.employeeInstanceId);
-          if (
-            !current ||
-            memberTaskPriority(task.state) > memberTaskPriority(current.state)
-          )
-            members.set(task.employeeInstanceId, task);
-        }
+        close();
+      };
+      document.addEventListener('keydown', escape);
+      return () => document.removeEventListener('keydown', escape);
+    }, [open, close]);
 
-        return (
-          <>
-            <Button
-              ref={trigger}
-              size="sm"
-              variant={active ? 'outline' : 'ghost'}
-              icon={<IconUsersOutlineRegular size={14} />}
-              aria-haspopup="dialog"
-              aria-expanded={active}
-              onClick={() => {
-                if (active) return close();
-                setView(undefined);
-                setFailed(false);
-                setTop(trigger.current?.getBoundingClientRect().bottom ?? 0);
-                setOpened(owner);
+    useEffect(() => {
+      if (!open) return;
+      const stop = new AbortController();
+      const signal = AbortSignal.any([stop.signal, owner.signal]);
+      let timer: number | undefined;
+      async function refresh() {
+        try {
+          const current = await read(owner.root.target, signal);
+          if (signal.aborted) return;
+          sidebar.update(owner, current);
+          setView(current);
+          setFailed(false);
+        } catch {
+          if (signal.aborted) return;
+          setView(undefined);
+          setFailed(true);
+        }
+        timer = window.setTimeout(refresh, 2000);
+      }
+      void refresh();
+      return () => {
+        stop.abort();
+        window.clearTimeout(timer);
+      };
+    }, [open, owner, retry]);
+
+    function reveal() {
+      stopHover();
+      if (open || owner.signal.aborted) return;
+      setView(undefined);
+      setFailed(false);
+      setOpen(true);
+    }
+    function scheduleOpen() {
+      stopHover();
+      if (
+        open ||
+        !label.current ||
+        getComputedStyle(label.current).display === 'none'
+      )
+        return;
+      hover.current = window.setTimeout(reveal, 150);
+    }
+    function scheduleClose() {
+      stopHover();
+      if (!pinned.current) hover.current = window.setTimeout(close, 120);
+    }
+    function openConversation(member: Member) {
+      close();
+      sidebar.open(member);
+    }
+
+    const members = view ? teamMembers(view, threadId) : [];
+    const compact = members.length === 1 && view?.tasks.length === 0;
+    return (
+      <div className={css.root} ref={root} onMouseLeave={scheduleClose}>
+        <Button
+          ref={trigger}
+          className={css.trigger}
+          variant="ghost"
+          size="sm"
+          aria-label="智能体团队"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onMouseEnter={scheduleOpen}
+          onClick={() => {
+            stopHover();
+            pinned.current = true;
+            if (open) panel.current?.focus();
+            else reveal();
+          }}
+        >
+          <IconUsersOutlineRegular size={14} />
+          <span ref={label} className={css.triggerLabel}>
+            智能体团队
+          </span>
+        </Button>
+        {open &&
+          createPortal(
+            <div
+              className={
+                compact ? css.panel + ' ' + css.panelCompact : css.panel
+              }
+              ref={panel}
+              style={{
+                ...(position ?? { visibility: 'hidden', left: 0, top: 0 }),
+                maxBlockSize:
+                  roomBelow === undefined
+                    ? undefined
+                    : Math.min(680, roomBelow),
               }}
+              role="dialog"
+              tabIndex={-1}
+              aria-label="智能体团队"
+              onMouseEnter={stopHover}
+              onMouseLeave={scheduleClose}
             >
-              智能体团队
-            </Button>
-            {active &&
-              createPortal(
-                <MenuSurface
-                  className={css.panel}
-                  style={{ insetBlockStart: top }}
-                  ref={panel}
-                  tabIndex={-1}
-                  role="dialog"
-                  aria-label="智能体团队"
-                  onKeyDown={(event) => {
-                    if (event.key !== 'Escape') return;
-                    event.stopPropagation();
-                    close();
-                  }}
-                >
-                  <header className={css.heading}>
-                    <strong>智能体团队</strong>
+              <div className={css.body}>
+                {failed ? (
+                  <div className={css.notice} role="alert">
+                    <StateDot state="error" /> 暂时无法读取团队进展。
                     <Button
                       size="sm"
-                      variant="ghost"
-                      aria-label="关闭智能体团队"
-                      onClick={close}
+                      onClick={() => setRetry((value) => value + 1)}
                     >
-                      <IconCloseOutlineRegular size={16} />
+                      重试
                     </Button>
-                  </header>
-                  {failed ? (
-                    <div className={css.notice} role="alert">
-                      暂时无法读取团队进展。
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setRetry((previous) => previous + 1)}
-                      >
-                        重试
-                      </Button>
-                    </div>
-                  ) : !view ? (
-                    <p className={css.notice} role="status">
-                      <StateDot state="ongoing" />
-                      正在读取团队进展
-                    </p>
-                  ) : (
-                    <>
-                      <section className={css.section}>
-                        <h3>
-                          成员 <span>{members.size + 1}</span>
-                        </h3>
-                        <MemberRow
-                          member={view.lead}
-                          lead
-                          status={
-                            view.leadRunning
-                              ? statuses.running
-                              : ['未运行', 'idle']
-                          }
-                          open={() => open(view.lead)}
-                        />
-                        {[...members.values()].map((member) => (
-                          <MemberRow
-                            key={member.employeeInstanceId}
+                  </div>
+                ) : view ? (
+                  <>
+                    <section>
+                      <h3>
+                        成员{' '}
+                        {members.length > 1 && <span>{members.length}</span>}
+                      </h3>
+                      <div className={css.roster}>
+                        {members.map(({ member, label, dot }) => (
+                          <MemberCard
+                            key={member.threadId}
                             member={member}
-                            status={statuses[member.state]}
-                            open={() => open(member)}
+                            label={label}
+                            dot={dot}
+                            current={member.threadId === threadId}
+                            highlight={
+                              member.threadId === threadId && members.length > 1
+                            }
+                            accent={
+                              member.threadId === threadId
+                                ? employeeAccent(member.employeeInstanceId)
+                                : undefined
+                            }
+                            disabled={!sidebar.canOpen(member)}
+                            onOpen={() => openConversation(member)}
                           />
                         ))}
-                      </section>
-                      <section className={css.section}>
-                        <h3>
-                          共享任务 <span>{view.tasks.length}</span>
-                        </h3>
-                        {view.tasks.length === 0 && (
-                          <p className={css.notice}>还没有委派任务。</p>
-                        )}
-                        {view.tasks.map((task) => (
-                          <article className={css.task} key={task.id}>
-                            <div className={css.taskTitle}>
-                              <strong>
-                                {task.description.length > 24
-                                  ? task.description.slice(0, 24) + '…'
-                                  : task.description || '委派任务'}
-                              </strong>
-                              <Status status={statuses[task.state]} />
-                            </div>
-                            {task.description.length > 24 && (
-                              <p>{task.description}</p>
-                            )}
-                            <div className={css.taskFooter}>
-                              <small>负责员工 {task.employeeName}</small>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => open(task)}
-                              >
-                                查看会话
-                              </Button>
-                            </div>
-                          </article>
-                        ))}
-                      </section>
-                    </>
-                  )}
-                </MenuSurface>,
-                document.body,
-              )}
-          </>
-        );
+                      </div>
+                    </section>
+                    <section>
+                      {view.tasks.length ? (
+                        <>
+                          <h3>
+                            共享任务 <span>{view.tasks.length}</span>
+                          </h3>
+                          <div className={css.tasks}>
+                            {view.tasks.map((task) => (
+                              <TaskCard
+                                key={task.id}
+                                task={task}
+                                disabled={!sidebar.canOpen(task)}
+                                onOpen={() => openConversation(task)}
+                              />
+                            ))}
+                          </div>
+                        </>
+                      ) : (
+                        <p className={css.emptyNotice}>
+                          暂无共享任务，可以通过对话创建
+                        </p>
+                      )}
+                    </section>
+                  </>
+                ) : (
+                  <div className={css.notice} role="status">
+                    <StateDot state="ongoing" /> 正在加载团队…
+                  </div>
+                )}
+              </div>
+            </div>,
+            document.body,
+          )}
+      </div>
+    );
+  }
+
+  return ctx.slots.inject(header, () =>
+    ctx.slots.register(
+      { name: header, id: 'allrice-delegation-team', order: -20 },
+      function DelegationTeam({ sessionId }) {
+        const state = useSyncExternalStore(dock.subscribe, dock.getSnapshot);
+        const owner = state.root;
+        if (
+          !owner ||
+          owner.signal.aborted ||
+          owner.root.target.nativeSessionId !== sessionId ||
+          (!state.granted && !isTeamSession(owner.root.target.threadId))
+        )
+          return null;
+        return <TeamAction key={owner.root.target.threadId} owner={owner} />;
       },
     ),
   );

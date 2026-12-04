@@ -14,7 +14,7 @@ import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
 import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
-import { previewRelease } from '../native-web/account-preview-release.js';
+import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
@@ -966,47 +966,55 @@ it('admits large prompt envelopes while keeping the ordinary RPC budget', async 
   expect(f.rpc).toHaveBeenCalledOnce();
 });
 
-it('drops buffered preview bytes when the source authority is lost before publication', async (t) => {
-  const f = await fixture(t);
-  const started = deferred<void>();
-  const permit = deferred<void>();
-  let authorized = true;
-  const release = vi.fn();
-  const reply = new Response(
-    new ReadableStream({
-      async start(controller) {
-        started.resolve();
-        await permit.promise;
-        controller.enqueue(Buffer.from('synthetic private preview bytes'));
-        controller.close();
+it.each([
+  'workspaceFiles/readBytes',
+  'session/list',
+  'session/page',
+  'session/attachment',
+])(
+  'drops buffered %s bytes when authority is lost before publication',
+  async (endpoint) => {
+    const f = await fixture({ onTestFinished });
+    const started = deferred<void>();
+    const permit = deferred<void>();
+    let authorized = true;
+    const release = vi.fn();
+    const reply = new Response(
+      new ReadableStream({
+        async start(controller) {
+          started.resolve();
+          await permit.promise;
+          controller.enqueue(Buffer.from('synthetic private resource bytes'));
+          controller.close();
+        },
+      }),
+      { headers: { 'content-type': 'multipart/form-data; boundary=fixture' } },
+    );
+    accountResponseGuard.set(reply, {
+      async verify() {
+        if (!authorized) throw new DataAccessError('authorization_denied');
       },
-    }),
-    { headers: { 'content-type': 'multipart/form-data; boundary=fixture' } },
-  );
-  previewRelease.set(reply, {
-    async verify() {
-      if (!authorized) throw new DataAccessError('authorization_denied');
-    },
-    release,
-  });
-  f.rpc.mockResolvedValueOnce(reply);
-  const result = f.post('rpc', {
-    endpoint: 'workspaceFiles/readBytes',
-    envelope: JSON.stringify({
-      type: 'client-request',
-      rpcId: randomUUID(),
-      method: 'workspaceFiles/readBytes',
-      payload: { args: {} },
-    }),
-  });
-  await started.promise;
-  await vi.waitFor(() => expect(f.rpc).toHaveBeenCalledOnce());
-  authorized = false;
-  permit.resolve();
-  const withheld = await result;
-  expect(withheld.status).toBe(404);
-  expect(await withheld.text()).not.toContain(
-    'synthetic private preview bytes',
-  );
-  expect(release).toHaveBeenCalledOnce();
-});
+      release,
+    });
+    f.rpc.mockResolvedValueOnce(reply);
+    const result = f.post('rpc', {
+      endpoint,
+      envelope: JSON.stringify({
+        type: 'client-request',
+        rpcId: randomUUID(),
+        method: endpoint,
+        payload: { args: {} },
+      }),
+    });
+    await started.promise;
+    await vi.waitFor(() => expect(f.rpc).toHaveBeenCalledOnce());
+    authorized = false;
+    permit.resolve();
+    const withheld = await result;
+    expect(withheld.status).toBe(404);
+    expect(await withheld.text()).not.toContain(
+      'synthetic private resource bytes',
+    );
+    expect(release).toHaveBeenCalledOnce();
+  },
+);

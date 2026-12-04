@@ -6,7 +6,8 @@ import {
   UuidSchema,
   type DEntryDelegationStatus,
 } from '@allrice/contracts';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useState, useSyncExternalStore } from 'react';
+import { EmployeeDelegationReadOnly } from './employee-delegation-sidebar';
 
 const labels = {
   queued: '已受理，排队中',
@@ -117,6 +118,7 @@ export function bindEmployeeDelegationCard(
     );
   }
   function Card(props: ToolCallViewProps) {
+    const readOnly = useContext(EmployeeDelegationReadOnly);
     const { phase, block } = props;
     if (phase !== 'result') return <Tag>正在受理</Tag>;
     const meta = block.meta;
@@ -126,7 +128,11 @@ export function bindEmployeeDelegationCard(
         : undefined,
     );
     if (id.success && !block.isError)
-      return <Receipt key={id.data} id={id.data} />;
+      return readOnly ? (
+        <Tag>已受理</Tag>
+      ) : (
+        <Receipt key={id.data} id={id.data} />
+      );
     if (
       meta &&
       typeof meta === 'object' &&
