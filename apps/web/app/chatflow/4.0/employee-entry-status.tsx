@@ -2,8 +2,7 @@
 
 import { useLayoutEffect, useRef } from 'react';
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
-import { employeeAccentStyle } from '../employee-navigation';
-import profileStyles from '../employee-profile-form.module.css';
+import { accountEntryWaitingCss } from '../../../lib/d-entry/account-entry-waiting-style';
 import styles from './employee-native-page.module.css';
 
 export type EmployeeEntryStatus =
@@ -32,7 +31,7 @@ const messages = {
   warming: ['正在打开对话', '马上就好。'],
   'account-preparing': ['云端环境准备中', '准备好后会自动继续。'],
   'first-employee-creating': [
-    '正在创建小 A',
+    'AI 员工创建中',
     '正在创建第一段对话，完成后会自动打开。',
   ],
   'first-employee-failed': ['暂时无法创建小 A', '点重试，继续完成首次设置。'],
@@ -96,6 +95,7 @@ export function EntryStatus({
     status === 'account-preparing' ||
     status === 'first-employee-creating' ||
     failedCreation;
+  const setupWaiting = setup && !failedCreation;
   const resumable =
     status === 'cancelled' ||
     status === 'restart-confirmation' ||
@@ -121,23 +121,19 @@ export function EntryStatus({
         setup ? `${styles.status} ${styles.setupStatus}` : styles.status
       }
       ref={surface}
+      data-allrice-account-wait-surface={setupWaiting || undefined}
     >
+      {setupWaiting && <style>{accountEntryWaitingCss}</style>}
       <section>
-        <div role={attention ? 'alert' : 'status'} aria-atomic="true">
+        <div
+          role={attention ? 'alert' : 'status'}
+          aria-atomic="true"
+          data-allrice-account-wait={setupWaiting || undefined}
+        >
           {starting && <StateDot state="ongoing" size={28} />}
-          {status === 'account-preparing' && (
-            <div className={styles.setupIndicator}>
+          {setupWaiting && (
+            <div data-allrice-account-wait-indicator>
               <StateDot state="ongoing" size={28} />
-            </div>
-          )}
-          {status === 'first-employee-creating' && (
-            <div className={styles.setupIndicator} aria-hidden="true">
-              <span
-                className={`${profileStyles.avatar} ${styles.setupAvatar}`}
-                style={employeeAccentStyle('小 A', 'blue')}
-              >
-                小
-              </span>
             </div>
           )}
           <h1>{title}</h1>

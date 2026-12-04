@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import type { Locator, Page, Request, Response, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import { deferred } from '../../d-entry-principal/test/host-fixture';
+import { accountWorkbenchEntryScript } from '../../../apps/web/lib/d-entry/account-workbench-loading';
 import { waitForAccountFixture } from './fixtures/account-fixture-wait';
 
 export function accountReply(
@@ -36,23 +37,263 @@ export async function chooseAccountLightAppearance(page: Page) {
   await page.waitForFunction(() =>
     document.body.hasAttribute('data-ds-dark-theme'),
   );
+  await chooseAccountAppearance(page, '浅色', '跟随系统');
+}
+
+export async function chooseAccountAppearance(
+  page: Page,
+  option: '浅色' | '深色',
+  previous?: '跟随系统',
+) {
   await page
     .locator('#chat-sidebar')
     .getByRole('button', { name: '设置', exact: true })
     .click();
   const settings = page.locator('[data-shortcut-modal="settings"]');
   await settings.getByRole('button', { name: '通用设置', exact: true }).click();
-  const system = settings.getByRole('button', {
-    name: '跟随系统',
-    exact: true,
-  });
-  await expect.poll(() => system.getAttribute('aria-pressed')).toBe('true');
-  const light = settings.getByRole('button', { name: '浅色', exact: true });
-  await accountReply(page, 'settings/mutate', () => light.click());
-  await expect.poll(() => light.getAttribute('aria-pressed')).toBe('true');
-  await expectAccountSurfaceLight(page);
+  if (previous) {
+    const current = settings.getByRole('button', {
+      name: previous,
+      exact: true,
+    });
+    await expect.poll(() => current.getAttribute('aria-pressed')).toBe('true');
+  }
+  const choice = settings.getByRole('button', { name: option, exact: true });
+  await accountReply(page, 'settings/mutate', () => choice.click());
+  await expect.poll(() => choice.getAttribute('aria-pressed')).toBe('true');
+  await page.waitForFunction(
+    (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+    option === '深色',
+  );
   await page.keyboard.press('Escape');
   await settings.waitFor({ state: 'hidden' });
+}
+
+function workbenchLoading(page: Page) {
+  return page.getByRole('status').filter({ hasText: '正在加载工作台…' });
+}
+
+async function expectLoadingRing(page: Page, spinner: Locator) {
+  await spinner.waitFor();
+  expect(await spinner.getAttribute('width')).toBe('28');
+  const durations = () =>
+    spinner.evaluate((element) =>
+      element
+        .getAnimations({ subtree: true })
+        .map(({ effect }) => effect?.getTiming().duration),
+    );
+  const reduced = await page.evaluate(
+    () => matchMedia('(prefers-reduced-motion: reduce)').matches,
+  );
+  if (reduced) {
+    expect(await durations()).toEqual([]);
+    const still = await spinner
+      .locator('circle')
+      .last()
+      .evaluate((circle) => {
+        const style = getComputedStyle(circle);
+        const length = (circle as SVGCircleElement).getTotalLength();
+        return [
+          Number.parseFloat(style.strokeDasharray) / length,
+          Number.parseFloat(style.strokeDashoffset) / length,
+        ];
+      });
+    expect(still[0]).toBeCloseTo(0.3, 2);
+    expect(still[1]).toBeCloseTo(-0.05, 2);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+  }
+  try {
+    expect(await durations()).toEqual([1500, 1500]);
+    const arc = await spinner
+      .locator('circle')
+      .last()
+      .evaluate((element) => {
+        const circle = element as SVGCircleElement;
+        const effect = circle.getAnimations()[0]?.effect as KeyframeEffect;
+        const peak = effect.getKeyframes().find(({ offset }) => offset === 0.5);
+        return {
+          cap: getComputedStyle(circle).strokeLinecap,
+          peakFraction:
+            Number.parseFloat(String(peak?.strokeDasharray)) /
+            circle.getTotalLength(),
+        };
+      });
+    expect(arc.cap).toBe('round');
+    expect(arc.peakFraction).toBeCloseTo(0.4, 2);
+  } finally {
+    if (reduced) await page.emulateMedia({ reducedMotion: 'reduce' });
+  }
+}
+
+async function expectAccountLoading(page: Page, theme: 'light' | 'dark') {
+  const loading = workbenchLoading(page);
+  await loading.waitFor();
+  expect(await page.locator('body').innerText()).not.toMatch(
+    /HARNESS|Loading plugins/,
+  );
+  expect(
+    await loading
+      .getByRole('heading', { name: '正在加载工作台…', exact: true })
+      .isVisible(),
+  ).toBe(true);
+  expect(
+    await loading
+      .getByText('准备好后会自动继续。', { exact: true })
+      .isVisible(),
+  ).toBe(true);
+  expect(
+    await page.locator('#allrice-workbench-loading').evaluate((element) => ({
+      dark: document.body.hasAttribute('data-ds-dark-theme'),
+      background: getComputedStyle(element).backgroundColor,
+      title: getComputedStyle(element.querySelector('h1')!).color,
+      caption: getComputedStyle(element.querySelector('p')!).color,
+      ring: getComputedStyle(element.querySelector('svg')!).stroke,
+    })),
+  ).toEqual({
+    dark: theme === 'dark',
+    background: theme === 'dark' ? 'rgb(21, 21, 23)' : 'rgb(255, 255, 255)',
+    title: theme === 'dark' ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)',
+    caption: theme === 'dark' ? 'rgb(207, 211, 214)' : 'rgb(97, 102, 107)',
+    ring: theme === 'dark' ? 'rgb(173, 178, 184)' : 'rgb(129, 133, 140)',
+  });
+  const [title, caption] = await loading
+    .locator('h1, p')
+    .evaluateAll((elements) =>
+      elements.map((element) => {
+        const style = getComputedStyle(element);
+        return {
+          size: style.fontSize,
+          weight: style.fontWeight,
+          line: style.lineHeight,
+          family: style.fontFamily,
+        };
+      }),
+    );
+  expect(title).toMatchObject({ size: '20px', weight: '600', line: '28px' });
+  expect(caption).toMatchObject({ size: '14px', weight: '400', line: '22px' });
+  expect(title!.family).toBe(caption!.family);
+}
+
+async function openBeforeAccountEntry(
+  page: Page,
+  navigate: () => Promise<unknown>,
+  theme: 'light' | 'dark',
+) {
+  const release = deferred();
+  const module = '**/managed/employee-account-entry.js';
+  const hold = async (route: Route) => {
+    await release.promise;
+    await route.fallback();
+  };
+  await page.route(module, hold);
+  try {
+    await navigate();
+    await expectAccountLoading(page, theme);
+    expect(await page.locator('#app').innerHTML()).toBe('');
+    const spinner = workbenchLoading(page).locator(
+      'svg.allrice-loading-spinner',
+    );
+    await expectLoadingRing(page, spinner);
+    await spinner.evaluate((element) =>
+      element.setAttribute('data-first-paint-ring', ''),
+    );
+  } finally {
+    release.resolve();
+    await page.unroute(module, hold);
+  }
+}
+
+async function expectAccountPluginLoading(
+  page: Page,
+  theme: 'light' | 'dark',
+  artifacts?: string,
+) {
+  const boot = page.locator('#app > [data-dsh-boot]');
+  await boot.waitFor({ state: 'attached' });
+  expect(await boot.isVisible()).toBe(false);
+  await expectAccountLoading(page, theme);
+  const loading = workbenchLoading(page);
+  await expectLoadingRing(page, loading.locator('svg[data-first-paint-ring]'));
+  if (!artifacts) return;
+  const viewport = page.viewportSize();
+  try {
+    for (const width of [1440, 390]) {
+      const height = 900;
+      await page.setViewportSize({ width, height });
+      expect(
+        await page.locator('#allrice-workbench-loading').boundingBox(),
+      ).toEqual({
+        x: 0,
+        y: 0,
+        width,
+        height,
+      });
+      await page.screenshot({
+        animations: 'disabled',
+        path: join(artifacts, `account-loading-${width}-${theme}.png`),
+      });
+    }
+  } finally {
+    if (viewport) await page.setViewportSize(viewport);
+  }
+}
+
+export async function expectFailedAccountEntryModule(page: Page) {
+  const origin = 'http://account-loading.test';
+  const entryModule = '/managed/employee-account-entry.js';
+  await page.route(origin + '/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === entryModule) return route.fulfill({ status: 404 });
+    return route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: url.pathname.endsWith('/account')
+        ? accountWorkbenchEntryScript(entryModule)
+        : '<h1>暂时打不开工作台</h1>',
+    });
+  });
+  await page.goto(origin + '/chatflow/4.0/account?threadId=fixture', {
+    waitUntil: 'commit',
+  });
+  await page.waitForURL(
+    origin + '/chatflow/4.0?threadId=fixture&openError=failed',
+  );
+  await page.getByRole('heading', { name: '暂时打不开工作台' }).waitFor();
+}
+
+export async function expectAccountBootLoading(
+  page: Page,
+  navigate: () => Promise<unknown>,
+  editor: Locator,
+  theme: 'light' | 'dark',
+  artifacts?: string,
+) {
+  const pending = deferred();
+  const release = deferred();
+  const rpc = '**/api/v1/d-entry/account/rpc';
+  const hold = async (route: Route) => {
+    if (route.request().postDataJSON()?.endpoint === 'settings/describe') {
+      pending.resolve();
+      await release.promise;
+    }
+    await route.fallback();
+  };
+  await page.route(rpc, hold);
+  try {
+    await openBeforeAccountEntry(page, navigate, theme);
+    await waitForAccountFixture(
+      'native settings boot',
+      pending.promise,
+      10_000,
+    );
+    await expectAccountPluginLoading(page, theme, artifacts);
+    expect(await editor.isVisible()).toBe(false);
+    release.resolve();
+    await editor.waitFor();
+    await workbenchLoading(page).waitFor({ state: 'hidden' });
+  } finally {
+    release.resolve();
+    await page.unroute(rpc, hold);
+  }
 }
 
 export async function expectStableLightReload(
@@ -139,7 +380,11 @@ export async function expectStableLightReload(
   await page.route(rpc, hold);
   page.on('response', record);
   try {
-    await page.reload({ waitUntil: 'commit', timeout: 10_000 });
+    await openBeforeAccountEntry(
+      page,
+      () => page.reload({ waitUntil: 'commit', timeout: 10_000 }),
+      'light',
+    );
     await waitForAccountFixture(
       'browser theme settings request',
       pending.promise,
@@ -161,6 +406,7 @@ export async function expectStableLightReload(
     before = await probe();
     expect(before).toEqual(first);
     expect(new URL(page.url()).pathname).toBe('/chatflow/4.0/account');
+    await expectAccountPluginLoading(page, 'light', artifacts);
     if (artifacts)
       await page.screenshot({
         path: join(artifacts, 'light-reload-settings-pending.png'),
@@ -183,6 +429,7 @@ export async function expectStableLightReload(
       },
     });
     await editor.waitFor();
+    await workbenchLoading(page).waitFor({ state: 'hidden' });
     const after = await probe();
     expect(after).toEqual(before);
     expect(statuses.slice(0, 5)).toEqual([503, 503, 503, 503, 200]);

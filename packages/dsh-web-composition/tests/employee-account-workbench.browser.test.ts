@@ -79,6 +79,10 @@ import {
   readAccountWorkbenchAppearance,
 } from '../../../apps/web/lib/d-entry/account-workbench-appearance';
 import {
+  accountWorkbenchEntryScript,
+  accountWorkbenchLoading,
+} from '../../../apps/web/lib/d-entry/account-workbench-loading';
+import {
   appearanceScript,
   themeScript,
 } from '../../../apps/web/lib/theme/theme-script';
@@ -103,8 +107,11 @@ import {
 } from './fixtures/account-fixture-wait';
 import {
   accountReply,
+  chooseAccountAppearance,
   chooseAccountLightAppearance,
   expectAccountSurfaceLight,
+  expectAccountBootLoading,
+  expectFailedAccountEntryModule,
   expectRenamedAccountSession,
   expectStableLightReload,
   renameAccountSessionFromConversation,
@@ -3582,7 +3589,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   viewerId,
                 );
                 return send(
-                  `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css">${theme.canvas}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
+                  `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css">${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlay}<script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script>${accountWorkbenchEntryScript('/managed/employee-account-entry.js')}</body></html>`,
                   'text/html; charset=utf-8',
                 );
               }
@@ -8258,6 +8265,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor(roots[1]!),
             themeArtifacts,
           );
+          await chooseAccountAppearance(page, '深色');
+          await page.emulateMedia({ colorScheme: 'light' });
+          const commit = { waitUntil: 'commit', timeout: 10_000 } as const;
+          await expectAccountBootLoading(
+            page,
+            () => page.reload(commit),
+            editor(roots[1]!),
+            'dark',
+            themeArtifacts,
+          );
+          await chooseAccountAppearance(page, '浅色');
+          await page.emulateMedia({ colorScheme: 'dark' });
           const canvas = await browser.newPage();
           try {
             for (const [preference, scheme, color] of [
@@ -8271,14 +8290,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 viewerId,
               );
               await canvas.setContent(
-                `<!doctype html><html${boot.root}><head>${boot.head}<style>body{background:var(--dsw-alias-bg-base,#fff)}</style>${boot.canvas}</head><body${boot.body}>${boot.beforeApp}</body></html>`,
+                `<!doctype html><html${boot.root}><head>${boot.head}<style>body{background:var(--dsw-alias-bg-base,#fff)}</style>${boot.canvas}${accountWorkbenchLoading.styles}</head><body${boot.body}>${boot.beforeApp}<div id="app"></div>${accountWorkbenchLoading.overlay}</body></html>`,
               );
-              expect(
-                await canvas.evaluate(
-                  () => getComputedStyle(document.body).backgroundColor,
-                ),
-              ).toBe(color);
+              const backgroundColors = () =>
+                canvas
+                  .locator('#allrice-workbench-loading')
+                  .evaluate((overlay) => [
+                    getComputedStyle(document.body).backgroundColor,
+                    getComputedStyle(overlay).backgroundColor,
+                  ]);
+              expect(await backgroundColors()).toEqual([color, color]);
+              if (preference === 'system') {
+                const next = scheme === 'dark' ? 'light' : 'dark';
+                await canvas.emulateMedia({ colorScheme: next });
+                const expected =
+                  next === 'dark' ? 'rgb(21, 21, 23)' : 'rgb(255, 255, 255)';
+                expect(await backgroundColors()).toEqual([expected, expected]);
+              }
             }
+            await expectFailedAccountEntryModule(canvas);
           } finally {
             await canvas.close();
           }
@@ -8314,8 +8344,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
           ).toEqual([]);
           phase = 'appearance-cold-resume';
-          await page.goto(workbenchUrl);
-          await editor(roots[1]!).waitFor();
+          await expectAccountBootLoading(
+            page,
+            () => page.goto(workbenchUrl, commit),
+            editor(roots[1]!),
+            'light',
+          );
           await expectAccountSurfaceLight(page);
           expect(
             await page.evaluate(() =>

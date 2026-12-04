@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import type { chromium as Chromium } from '../../../../worker/node_modules/playwright-core/index.js';
+import { appearanceScript } from '../../../lib/theme/theme-script';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -71,7 +72,12 @@ suite('4.1 single-document workbench entry', () => {
       for (const width of [1440, 390]) {
         const page = await browser.newPage({
           viewport: { width, height: 800 },
+          colorScheme: 'light',
         });
+        const background = () =>
+          page
+            .locator('[data-allrice-account-wait-surface]')
+            .evaluate((element) => getComputedStyle(element).backgroundColor);
         page.setDefaultTimeout(5_000);
         let phase = 'loading the fixture';
         const errors: string[] = [];
@@ -91,8 +97,16 @@ suite('4.1 single-document workbench entry', () => {
         };
         const originalProof = '44444444-4444-4444-8444-444444444444';
         const renewedProof = '55555555-5555-4555-8555-555555555555';
+        const beforeHydrationUrl =
+          'http://entry.test/chatflow/4.0?before-hydration';
         try {
-          await page.addInitScript(() => {
+          await page.addInitScript((waitingUrl) => {
+            if (location.href === waitingUrl) {
+              localStorage.setItem(
+                'allrice:account-workbench-appearance:fixture',
+                'system',
+              );
+            }
             const originalFetch = window.fetch.bind(window);
             window.fetch = async (...args) => {
               const response = await originalFetch(...args);
@@ -109,9 +123,11 @@ suite('4.1 single-document workbench entry', () => {
                 { status: response.status },
               );
             };
-          });
+          }, beforeHydrationUrl);
           await page.route('http://entry.test/**', async (route) => {
-            const path = new URL(route.request().url()).pathname;
+            const url = new URL(route.request().url());
+            const path = url.pathname;
+            const beforeHydration = url.href === beforeHydrationUrl;
             if (path === '/api/v1/d-entry/account/first-entry') {
               const body = route.request().postDataJSON();
               expect(
@@ -175,7 +191,7 @@ suite('4.1 single-document workbench entry', () => {
                 body: '<!doctype html><h1>员工工作台</h1>',
               });
             }
-            if (path === '/chatflow/4.0') {
+            if (path === '/chatflow/4.0' && !beforeHydration) {
               const target =
                 '/chatflow/4.0/account?' +
                 new URLSearchParams(recoveredSelection);
@@ -198,7 +214,9 @@ suite('4.1 single-document workbench entry', () => {
               contentType: 'text/html; charset=utf-8',
               body: `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
                 <style>::-webkit-scrollbar { width: 15px }</style>
-                <link rel="stylesheet" href="/entry.css"><div id="root"></div>
+                <link rel="stylesheet" href="/entry.css"><body>
+                ${beforeHydration ? `<script>${appearanceScript({ choice: null, viewer: 'fixture' })}</script>` : ''}
+                <div id="root"></div>
                 ${path === '/scrollbar-baseline' ? '' : '<script type="module" src="/entry.js"></script>'}`,
             });
           });
@@ -211,7 +229,11 @@ suite('4.1 single-document workbench entry', () => {
           ).toBe(15);
           for (const stage of ['portal', 'before-hydration']) {
             phase = 'measuring ' + stage;
-            await page.goto('http://entry.test/' + stage);
+            await page.goto(
+              stage === 'before-hydration'
+                ? beforeHydrationUrl
+                : 'http://entry.test/portal',
+            );
             const heading = page.getByRole('heading', {
               name: '云端环境准备中',
             });
@@ -229,6 +251,17 @@ suite('4.1 single-document workbench entry', () => {
             expect(viewport.gutter).toBe('auto');
             expect(viewport.width).toBe(width);
             expect(page.frames()).toHaveLength(1);
+            if (stage === 'before-hydration') {
+              expect(errors).toEqual([]);
+              expect(
+                await page.locator('html').getAttribute('data-appearance'),
+              ).toBe('system');
+              expect(await background()).toBe('rgb(255, 255, 255)');
+              await page.emulateMedia({ colorScheme: 'dark' });
+              expect(await background()).toBe('rgb(21, 21, 23)');
+              await page.emulateMedia({ colorScheme: 'light' });
+              expect(await background()).toBe('rgb(255, 255, 255)');
+            }
           }
           expect(requests).toBe(0);
           phase = 'checking the approved first-entry states';
@@ -236,8 +269,21 @@ suite('4.1 single-document workbench entry', () => {
           await page.goto('http://entry.test/portal');
           const preparing = page.getByRole('status');
           await preparing.getByText('准备好后会自动继续。').waitFor();
+          expect(await background()).toBe('rgb(255, 255, 255)');
+          const readTypography = (element: Element) =>
+            Array.from(element.querySelectorAll('h1, p'), (child) => {
+              const { fontFamily, fontSize, fontWeight, lineHeight } =
+                getComputedStyle(child);
+              return { fontFamily, fontSize, fontWeight, lineHeight };
+            });
+          const preparingTypography = await preparing.evaluate(readTypography);
+          expect(preparingTypography).toMatchObject([
+            { fontSize: '20px', fontWeight: '600', lineHeight: '28px' },
+            { fontSize: '14px', fontWeight: '400', lineHeight: '22px' },
+          ]);
           const spinner = preparing.locator('[data-state="ongoing"]');
           expect(await spinner.count()).toBe(1);
+          const preparingRing = await spinner.boundingBox();
           expect(
             await spinner.evaluate(
               (el) => el.getAnimations({ subtree: true }).length,
@@ -246,10 +292,33 @@ suite('4.1 single-document workbench entry', () => {
           await page.goto('http://entry.test/creating');
           const creating = page.getByRole('status');
           await creating
-            .getByRole('heading', { name: '正在创建小 A' })
+            .getByRole('heading', { name: 'AI 员工创建中' })
             .waitFor();
+          expect(await background()).toBe('rgb(255, 255, 255)');
+          await page.evaluate(() =>
+            document.body.setAttribute('data-ds-dark-theme', ''),
+          );
+          expect(await background()).toBe('rgb(21, 21, 23)');
+          await page.evaluate(() =>
+            document.body.removeAttribute('data-ds-dark-theme'),
+          );
+          expect(await creating.evaluate(readTypography)).toEqual(
+            preparingTypography,
+          );
+          const creatingRing = creating.locator('[data-state="ongoing"]');
+          const creatingBox = await creatingRing.boundingBox();
+          expect(creatingBox).toMatchObject({
+            width: preparingRing!.width,
+            height: preparingRing!.height,
+            x: preparingRing!.x,
+          });
+          expect(
+            await creatingRing.evaluate(
+              (el) => el.getAnimations({ subtree: true }).length,
+            ),
+          ).toBe(0);
           expect(await creating.getByText('小', { exact: true }).count()).toBe(
-            1,
+            0,
           );
           expect(await page.getByRole('button').count()).toBe(0);
           await page.goto('http://entry.test/failed');
@@ -286,7 +355,7 @@ suite('4.1 single-document workbench entry', () => {
           ).toBeLessThan(0.5);
           expect(Math.abs(actions.gap - 8)).toBeLessThan(0.5);
           expect(requests).toBe(0);
-          await page.goto('http://entry.test/before-hydration');
+          await page.goto(beforeHydrationUrl);
           phase = 'opening the returned account document';
           await page.evaluate(() => {
             (
@@ -303,7 +372,11 @@ suite('4.1 single-document workbench entry', () => {
           await page.getByRole('alert').getByText('暂时无法创建小 A').waitFor();
           expect(attempts).toEqual(['prepare']);
           await page.getByRole('button', { name: '重试', exact: true }).click();
-          await page.getByRole('heading', { name: '正在创建小 A' }).waitFor();
+          await page.getByRole('heading', { name: 'AI 员工创建中' }).waitFor();
+          await page
+            .getByRole('status')
+            .locator('[data-state="ongoing"]')
+            .waitFor();
           releaseCreation!();
           await page
             .getByRole('heading', { name: '员工工作台' })

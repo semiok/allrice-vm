@@ -6,6 +6,10 @@ import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap
 import { GET as account, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
 import { controlAccountWorkbench } from '../../../../lib/d-entry/account-workbench-http';
+import {
+  accountWorkbenchEntryScript,
+  accountWorkbenchLoading,
+} from '../../../../lib/d-entry/account-workbench-loading';
 import { DEntryWorkerTransportUnavailable } from '../../../../lib/d-entry/native-worker';
 import type * as NativeWorker from '../../../../lib/d-entry/native-worker';
 import type * as SessionIdentity from '../../../../lib/identity/session';
@@ -448,9 +452,22 @@ it('requires the current login scope and sealed assets before publishing the top
   const html = await response.text();
   expect(html).toContain('data-ds-theme-source="light"');
   expect(html).toContain('<meta name="color-scheme" content="light">');
-  expect(html).not.toContain('data-ds-dark-theme');
+  expect(html).not.toMatch(/<body\b[^>]*\sdata-ds-dark-theme(?:[\s=>])/);
   expect(html).not.toContain('only for the native settings UI');
-  expect(html).toContain('/managed/employee-account-entry.js');
+  expect(html).toContain(
+    '<div id="app" style="height:100%"></div><div id="allrice-workbench-loading" data-allrice-account-wait-surface><section role="status" data-allrice-account-wait',
+  );
+  expect(html).toContain('<h1>正在加载工作台…</h1>');
+  expect(html).toContain('<p>准备好后会自动继续。</p>');
+  expect(html).not.toMatch(/HARNESS|Loading plugins/);
+  expect(html.split('</head>')[0]).toContain(accountWorkbenchLoading.styles);
+  expect(html).toContain(
+    accountWorkbenchEntryScript(
+      '/_next/static/dsh-profile/' +
+        stamp +
+        '/managed/employee-account-entry.js',
+    ),
+  );
   expect(html).toContain(
     '<link rel="modulepreload" href="/_next/static/dsh-profile/' +
       stamp +
