@@ -105,6 +105,20 @@ const createdAt = (tx: Tx) => tx`
 const articleTimes = (tx: Tx) => tx`${createdAt(tx)},
   to_char(planned_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as planned_at_iso`;
 type RecordPredicate = ReturnType<typeof scopeWhere>;
+
+function sameReferencePins(
+  current: BrandMediaArticle['references'],
+  requested: BrandMediaArticle['references'],
+) {
+  if (current.length !== requested.length) return false;
+  const unmatched = [...requested];
+  for (const pin of current) {
+    const index = unmatched.findIndex((item) => isDeepStrictEqual(item, pin));
+    if (index === -1) return false;
+    unmatched.splice(index, 1);
+  }
+  return true;
+}
 export async function readTopic(
   tx: Tx,
   scope: BrandMediaScope,
@@ -156,8 +170,12 @@ const assertRevision = (actual: number, expected: number) => {
 };
 const pageSize = 100;
 type Cursor = { createdAt: string; id: string };
-async function visiblePage<Item extends Cursor>(
-  load: (before: Cursor | undefined) => Promise<Item[]>,
+async function visiblePage<
+  Row extends Pick<TopicRow, 'id' | 'created_at_iso'>,
+  Item extends Cursor,
+>(
+  load: (before: Cursor | undefined) => Promise<Row[]>,
+  parse: (row: Row) => Item,
   initial: Cursor | undefined,
   canRead: ((item: Item) => Promise<boolean>) | undefined,
 ) {
@@ -165,7 +183,7 @@ async function visiblePage<Item extends Cursor>(
   let before = initial;
   for (;;) {
     const rows = await load(before);
-    for (const item of rows) {
+    for (const row of rows) {
       if (items.length === pageSize) {
         const last = items[pageSize - 1]!;
         return {
@@ -173,11 +191,12 @@ async function visiblePage<Item extends Cursor>(
           nextCursor: { createdAt: last.createdAt, id: last.id },
         };
       }
+      const item = parse(row);
       if (!canRead || (await canRead(item))) items.push(item);
     }
     const last = rows.at(-1);
     if (!last || rows.length <= pageSize) return { items, nextCursor: null };
-    before = { createdAt: last.createdAt, id: last.id };
+    before = { createdAt: last.created_at_iso, id: last.id };
   }
 }
 
@@ -233,17 +252,14 @@ export async function readBrandMediaRecords(
       : tx``;
   if (input.view === 'topics') {
     const page = await visiblePage(
-      async (before) => {
-        const rows = await tx<
-          TopicRow[]
-        >`select *,${createdAt(tx)} from allrice_brand_media_topics
+      (before) =>
+        tx<TopicRow[]>`select *,${createdAt(tx)} from allrice_brand_media_topics
         where ${scopeWhere(tx, scope)} ${cursor(before)}
           ${includeManualTopics ? tx`` : tx`and source_run_id is not null`}
           ${options.topicPredicate ? tx`and (${options.topicPredicate})` : tx``}
           and not exists(select 1 from allrice_brand_media_articles a where a.topic_id=allrice_brand_media_topics.id)
-        order by created_at desc,id desc limit ${pageSize + 1}`;
-        return rows.map(topicDto);
-      },
+        order by created_at desc,id desc limit ${pageSize + 1}`,
+      topicDto,
       input.cursor,
       options.canReadTopic,
     );
@@ -253,15 +269,14 @@ export async function readBrandMediaRecords(
     };
   }
   const page = await visiblePage(
-    async (before) => {
-      const rows = await tx<
+    (before) =>
+      tx<
         ArticleRow[]
       >`select *,${articleTimes(tx)} from allrice_brand_media_articles
       where ${scopeWhere(tx, scope)} ${cursor(before)} ${allowedArticle}
         ${input.state ? tx`and state=${input.state}` : tx``}
-      order by created_at desc,id desc limit ${pageSize + 1}`;
-      return rows.map(articleDto);
-    },
+      order by created_at desc,id desc limit ${pageSize + 1}`,
+    articleDto,
     input.cursor,
     options.canReadArticle,
   );
@@ -348,7 +363,7 @@ export async function applyBrandMediaUserCommand(
   } else if (action.operation === 'article.references') {
     if (
       keepUnchangedReferenceVersion &&
-      isDeepStrictEqual(article.references, action.references)
+      sameReferencePins(article.references, action.references)
     )
       return { kind: 'article', article };
     references = action.references;

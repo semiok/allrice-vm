@@ -17,6 +17,7 @@ import {
 } from 'vitest';
 import {
   BrandMediaReadResultSchema,
+  BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
   EmployeeDefinitionSchema,
   allRiceToolManifest,
@@ -839,16 +840,45 @@ suite(
         route,
       );
       expect(manualArticle.status).toBe(200);
-      expect(await manualArticle.json()).toMatchObject({
-        result: {
-          kind: 'article',
-          article: {
-            topicId: manualTopic.id,
-            title: manual.candidate.title,
-            requirements: '目标栏目：小红书',
-          },
-        },
+      const manualRecord = BrandMediaWorkspaceMutationResultSchema.parse(
+        (await manualArticle.json()).result,
+      );
+      if (manualRecord.kind !== 'article') throw Error('Expected manual draft');
+      expect(manualRecord.article).toMatchObject({
+        topicId: manualTopic.id,
+        title: manual.candidate.title,
+        requirements: '目标栏目：小红书',
       });
+      const pins = [await reference(a), await reference(a)];
+      const fileUpdate = {
+        operation: 'article.references',
+        articleId: manualRecord.article.id,
+        expectedRevision: manualRecord.article.revision,
+        references: pins,
+        requestId: randomUUID(),
+      };
+      const attached = await nativeBusiness.POST(
+        nativeRequest('', fileUpdate),
+        route,
+      );
+      expect(attached.status).toBe(200);
+      const withPins = BrandMediaWorkspaceMutationResultSchema.parse(
+        (await attached.json()).result,
+      );
+      if (withPins.kind !== 'article') throw Error('Expected draft with pins');
+      expect(withPins.article.references).toEqual(pins);
+      expect(withPins.article.revision).toBe(fileUpdate.expectedRevision + 1);
+      const reordered = await nativeBusiness.POST(
+        nativeRequest('', {
+          ...fileUpdate,
+          references: pins.toReversed(),
+          expectedRevision: withPins.article.revision,
+          requestId: randomUUID(),
+        }),
+        route,
+      );
+      expect(reordered.status).toBe(200);
+      expect(await reordered.json()).toMatchObject({ result: withPins });
       const withdrawn = await reference(a);
       const createdTopic = await nativeBusiness.POST(
         nativeRequest('', {
@@ -1919,7 +1949,8 @@ suite(
         ...topicInput(a),
         references: [{ origin: 'file', file: pinned }],
       };
-      await command(a, input);
+      const { result: saved } = await command(a, input);
+      if (saved.kind !== 'topic') throw Error('Expected saved topic');
       await command(a, input);
       // Immutable bytes cannot be tombstoned in-place. Change the current file
       // ACL instead, so both read and cached replay must see that denial.
@@ -1943,6 +1974,9 @@ suite(
         { view: 'topics', cursor: JSON.stringify(first.nextCursor) },
         403,
       );
+      await f.db`update allrice_brand_media_topics set candidate='{"title":"旧版不完整选题"}'
+        where id=${saved.topic.id}`;
+      await expect(read(a, { view: 'topics' })).resolves.toEqual(first);
       const [count] =
         await f.db`select count(*)::int n from allrice_brand_content_requests
       where instance_id=${a.scope.instanceId} and request_id=${'brand-media:' + input.requestId}`;
