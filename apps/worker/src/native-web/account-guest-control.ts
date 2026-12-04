@@ -911,6 +911,7 @@ async function readAccountGuestToolGrant(
   const liveTeam = command === 'read-ant-collab-grant' && args.forExecution;
   const lastAttempt = liveTeam ? 2 : 1;
   let deadline = AbortSignal.timeout(firstTimeoutMs);
+  let recoveryStarted = 0;
   for (let attempt = 0; ; attempt++) {
     try {
       const result = await read(deadline);
@@ -931,14 +932,18 @@ async function readAccountGuestToolGrant(
     if (attempt === 0) {
       // A live Team recheck can contend with native child startup and
       // settlement. Let the Worker complete its bounded 1.5 s shared read.
+      recoveryStarted = performance.now();
       deadline = AbortSignal.timeout(liveTeam ? 2_000 : 1_000);
     }
     // Concurrent streams can lose several replies in the same short burst.
-    // Pace both recovery reads within the one deadline for this grant.
-    if (liveTeam)
+    // Space recovery attempts from the start of the window so an already
+    // slow reply leaves the remaining time available for one fresh read.
+    const waitMs =
+      recoveryStarted + (attempt === 0 ? 100 : 500) - performance.now();
+    if (liveTeam && waitMs > 0)
       await waitForAccountGuestControlRetry(
         AbortSignal.any([caller, deadline]),
-        attempt === 0 ? 100 : 400,
+        waitMs,
       );
   }
 }

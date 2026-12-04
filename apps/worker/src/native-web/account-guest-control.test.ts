@@ -379,6 +379,34 @@ it('lets concurrent live Team reads recover after a timed Host interruption', as
   }
 });
 
+it('uses the remaining Team retry time after a slow unconfirmed reply', async () => {
+  const epoch = 'caa5b2f5-7623-49c2-aa6c-5450605b7ce5';
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockImplementationOnce(async () => {
+      await delay(1_600);
+      return new Response(null, { status: 502 });
+    })
+    .mockResolvedValueOnce(Response.json({ epoch }));
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestTeamGrant(
+        accountReverse,
+        signal,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).resolves.toBe(epoch);
+    expect(send).toHaveBeenCalledTimes(3);
+  } finally {
+    send.mockRestore();
+  }
+});
+
 it('does not open a third Team grant read after the retry deadline', async () => {
   const retry = new AbortController();
   const expired = new DOMException('Grant read deadline', 'TimeoutError');
