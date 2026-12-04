@@ -355,6 +355,30 @@ it('preserves an explicit Team revocation after two unconfirmed replies', async 
   }
 });
 
+it('lets concurrent live Team reads recover after a timed Host interruption', async () => {
+  const epoch = 'caa5b2f5-7623-49c2-aa6c-5450605b7ce5';
+  const unavailableUntil = performance.now() + 250;
+  let lostReplies = 0;
+  const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    if (performance.now() < unavailableUntil) {
+      lostReplies++;
+      return new Response(null, { status: 502 });
+    }
+    return Response.json({ epoch });
+  });
+  try {
+    const signal = new AbortController().signal;
+    const reads = ['parent', 'next-step', 'other-session'].map((id) =>
+      readAccountGuestTeamGrant(accountReverse, signal, id, signal, z, true),
+    );
+    await expect(Promise.all(reads)).resolves.toEqual([epoch, epoch, epoch]);
+    expect(lostReplies).toBeGreaterThanOrEqual(reads.length);
+    expect(send.mock.calls.length).toBeLessThanOrEqual(reads.length * 3);
+  } finally {
+    send.mockRestore();
+  }
+});
+
 it('does not open a third Team grant read after the retry deadline', async () => {
   const retry = new AbortController();
   const expired = new DOMException('Grant read deadline', 'TimeoutError');

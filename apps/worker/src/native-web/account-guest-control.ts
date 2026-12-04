@@ -853,8 +853,8 @@ function isAccountGuestWriteFrozen(response: Response) {
   );
 }
 
-function waitForAccountGuestControlRetry(signal: AbortSignal) {
-  return delay(100, undefined, { signal, ref: false }).catch(
+function waitForAccountGuestControlRetry(signal: AbortSignal, waitMs = 100) {
+  return delay(waitMs, undefined, { signal, ref: false }).catch(
     (error: unknown) => {
       signal.throwIfAborted();
       throw error;
@@ -932,11 +932,14 @@ async function readAccountGuestToolGrant(
       // A live Team recheck can contend with native child startup and
       // settlement. Let the Worker complete its bounded 1.5 s shared read.
       deadline = AbortSignal.timeout(liveTeam ? 2_000 : 1_000);
-    } else {
-      // If the retry also lost its reply, wait for that contention to clear
-      // and reuse the same deadline for one fresh read.
-      await waitForAccountGuestControlRetry(AbortSignal.any([caller, deadline]));
     }
+    // Concurrent streams can lose several replies in the same short burst.
+    // Pace both recovery reads within the one deadline for this grant.
+    if (liveTeam)
+      await waitForAccountGuestControlRetry(
+        AbortSignal.any([caller, deadline]),
+        attempt === 0 ? 100 : 400,
+      );
   }
 }
 
