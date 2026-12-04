@@ -592,7 +592,13 @@ return module.exports.createCarrierProbe(require);
       );
       expect(input.occurrences).toHaveLength(1);
       await openPanel();
-      await panel.getByText('纸间小岛', { exact: false }).first().waitFor();
+      await panel.getByRole('button', { name: '使用说明' }).click();
+      await workbench
+        .getByRole('dialog', { name: '使用说明' })
+        .getByText('已关联品牌 纸间小岛', { exact: true })
+        .waitFor();
+      await page.keyboard.press('Escape');
+      await workbench.getByRole('dialog').waitFor({ state: 'hidden' });
       await panel.getByRole('tab', { name: '选题库' }).click();
       await panel.getByRole('button', { name: '创建稿件' }).click();
       await workbench
@@ -606,7 +612,7 @@ return module.exports.createCarrierProbe(require);
         mimeType: 'text/plain',
         buffer: Buffer.from('授权预览只能读取这份私有品牌参考。'),
       };
-      await panel.getByRole('button', { name: '上传参考资料' }).click();
+      await panel.getByRole('button', { name: '添加参考资料' }).click();
       const uploadDialog = workbench.getByRole('dialog');
       await uploadDialog
         .locator('input[type="file"]')
@@ -620,7 +626,7 @@ return module.exports.createCarrierProbe(require);
       await panel
         .getByRole('button', { name: topicTitle, exact: true })
         .click();
-      await panel.getByRole('button', { name: '上传参考资料' }).click();
+      await panel.getByRole('button', { name: '添加参考资料' }).click();
       await uploadDialog
         .locator('input[type="file"]')
         .setInputFiles(privateFile);
@@ -653,7 +659,7 @@ return module.exports.createCarrierProbe(require);
         mimeType: 'application/pdf',
         buffer: privatePdf(),
       };
-      await panel.getByRole('button', { name: '上传参考资料' }).click();
+      await panel.getByRole('button', { name: '添加参考资料' }).click();
       await uploadDialog.locator('input[type="file"]').setInputFiles(pdf);
       api.expireNextUpload();
       await uploadDialog.getByRole('button', { name: '添加' }).click();
@@ -802,13 +808,21 @@ return module.exports.createCarrierProbe(require);
     'renders BrandMedia on the real main slot at %ipx %s and restores keyboard focus',
     async (width, theme) => {
       const api = await startBrandMediaBrowserApi();
-      const { context, page, frame, panel, editor, launcher, openCapability } =
-        await openWorkbench(width, theme, processSession, api).catch(
-          async (error) => {
-            await api.close();
-            throw error;
-          },
-        );
+      const {
+        context,
+        page,
+        frame,
+        panel,
+        editor,
+        launcher,
+        openCapability,
+        workbench,
+      } = await openWorkbench(width, theme, processSession, api).catch(
+        async (error) => {
+          await api.close();
+          throw error;
+        },
+      );
       try {
         await openCapability();
         await launcher.focus();
@@ -821,17 +835,28 @@ return module.exports.createCarrierProbe(require);
           name: '使用说明',
           exact: true,
         });
+        const selectedTab = panel.getByRole('tab', { selected: true });
         const focused = (node: Element) => node === document.activeElement;
         await expect.poll(() => back.evaluate(focused)).toBe(true);
         await page.keyboard.press('Tab');
+        expect(await selectedTab.evaluate(focused)).toBe(true);
+        await page.keyboard.press('Tab');
         expect(await help.evaluate(focused)).toBe(true);
+        await page.keyboard.press('Enter');
+        await workbench
+          .getByRole('dialog', { name: '使用说明' })
+          .getByText('发布平台 微信公众号 · 小红书', { exact: true })
+          .waitFor();
+        await page.keyboard.press('Escape');
+        await expect.poll(() => help.evaluate(focused)).toBe(true);
+        await page.keyboard.press('Shift+Tab');
+        expect(await selectedTab.evaluate(focused)).toBe(true);
         await page.keyboard.press('Shift+Tab');
         expect(await back.evaluate(focused)).toBe(true);
         await frame.waitForFunction(
           (mode) => document.documentElement.style.colorScheme === mode,
           theme,
         );
-        await panel.getByText('微信公众号 · 小红书').waitFor();
         await panel
           .getByRole('button', {
             name: '从一页笔记开始，把年末的生活重新理一遍',

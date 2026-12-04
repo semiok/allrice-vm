@@ -175,6 +175,21 @@
   font-size: var(--dsw-font-xxs-12-font-size);
   line-height: var(--dsw-font-xxs-12-line-height);
 }
+.surface .publication-tag[data-tone] {
+  --ar-brand-media-tag-accent: var(--dsw-alias-state-business-primary);
+  color: color-mix(
+    in srgb,
+    var(--ar-brand-media-tag-accent) 55%,
+    var(--dsw-alias-label-primary)
+  );
+  border-color: var(--ar-brand-media-tag-accent);
+}
+.surface .publication-tag[data-tone='warning'] {
+  --ar-brand-media-tag-accent: var(--dsw-alias-state-warn-primary);
+}
+.surface .publication-tag[data-tone='success'] {
+  --ar-brand-media-tag-accent: var(--dsw-alias-state-success-primary);
+}
 .platform-link[data-platform='wechat'] {
   color: var(--dsw-alias-state-success-primary);
   background: var(--dsw-alias-state-success-tertiary);
@@ -465,12 +480,20 @@
     border: 0;
   }
   .surface-header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     padding: 8px 10px;
     gap: 5px;
   }
+  .surface-header h1 {
+    grid-column: 2 / -1;
+  }
   .surface-header .navigation {
-    order: 1;
-    flex-basis: 100%;
+    grid-column: 1 / 3;
+    flex-wrap: wrap;
+  }
+  .surface-header .help {
+    grid-column: 3;
   }
   .surface-header > button {
     padding-inline: 7px;
