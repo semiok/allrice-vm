@@ -505,7 +505,7 @@ export async function setupNativeWebFixture(
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
+       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
        import { createAccountAntCollab } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
@@ -656,6 +656,14 @@ export async function setupNativeWebFixture(
                    if (!agent) return new Response(null, { status: 404 });
                    return Response.json({ value: [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
                      .map(({ source }) => ({ kind: source?.kind, sender: source?.senderSessionId })) });
+                 }
+                 if (${isolated.accountSubagentControl === true} && body.command === 'fixture-subagent-reply') {
+                   const journal = await readNativeDelegationJournal(ctx, id, signal);
+                   const reply = journal.events.slice(journal.inheritedEventCount).findLast(
+                     event => event.type === 'assistant/message' && !event.data.interrupted,
+                   );
+                   return Response.json({ value: reply?.data.message.content
+                     .filter(block => block.type === 'text').map(block => block.text).join('') ?? null });
                  }
                  if (body.command === 'read-delegation-result')
                    return Response.json({

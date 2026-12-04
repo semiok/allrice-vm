@@ -39,6 +39,7 @@ import {
   readSubagentPlugin,
   readSubagentPluginGrant,
 } from '@allrice/database/subagent-plugin';
+import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
   createModelGateway,
@@ -79,11 +80,12 @@ import {
   AccountGuestReadSessionRequestSchema,
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
+  readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
 } from './production-account-control.js';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'runs two concurrent native subagents under the account Host and revokes their tools live',
+  'runs concurrent native subagents and completes a new child relay after reinstall on the same account Host',
   { timeout: 120_000 },
   async () => {
     const signal = AbortSignal.timeout(110_000);
@@ -258,6 +260,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       cleanup.push(() => transport.close());
       const names = { first: '第一路报数', second: '第二路报数' };
       const children = new Map<string, DEntryEmployeeSessionBinding>();
+      const registrationGrants: string[] = [];
       const bothCalling = deferred();
       const result = deferred<number>();
       const calls = new Map<string, ModelCallBinding>();
@@ -280,6 +283,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         result: deferred<number>(),
         childId: '',
       };
+      const restoredReply = '热重装最终答案：4';
       function toolCall(
         name: string,
         args: object,
@@ -374,6 +378,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               });
               children.set(id, child);
+              registrationGrants.push(subagentGrantEpoch);
               return json(child);
             }
             const origin = await readCurrentAccountGuestSessionOrigin(
@@ -404,7 +409,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }),
               );
             if (body.command === 'read-ant-collab-grant')
-              return json({ epoch: null });
+              return json(
+                await readAccountGuestTeamGrant(
+                  origin.binding,
+                  body.args.forExecution,
+                ),
+              );
             throw Error('Unexpected native control command ' + body.command);
           }
           throw Error('Unexpected fixture request');
@@ -678,6 +688,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (reinstallation.active) {
                 const phase = reinstallation;
                 phase.childId = call.native.sessionId;
+                expect(
+                  vocationalTools.some(({ name }) => schemas.includes(name)),
+                ).toBe(false);
                 if (++phase.childCalls === 1) {
                   expect(schemas).toContain('send_message');
                   chunks = [
@@ -753,8 +766,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     expect(messages).toContain('热重装子级中继：4');
                     expect(
-                      marketNames.every((name) => !schemas.includes(name)),
-                    ).toBe(true);
+                      vocationalTools.some(({ name }) =>
+                        schemas.includes(name),
+                      ),
+                    ).toBe(false);
                     if (phase.rootCalls === 3) {
                       phase.finishChild.resolve();
                       await vi.waitFor(
@@ -783,11 +798,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         },
                       ];
                     } else {
+                      expect(messages).toContain('热重装子级完成：4');
                       chunks = [
                         {
                           type: 'text-delta',
                           index: 0,
-                          text: '热重装最终答案：4',
+                          text: restoredReply,
                         },
                       ];
                       phase.result.resolve(4);
@@ -1033,6 +1049,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(true);
       }
       const pluginScope = { ...identity, threadId: null };
+      await changeTeamTaskPlugin(
+        context,
+        pluginScope,
+        { operation: 'install', revision: 0, employeeIds: [employee.id] },
+        signal,
+        db,
+      );
+      const { epoch: teamEpoch } = await readAccountGuestTeamGrant(root);
+      expect(teamEpoch).toEqual(expect.any(String));
+      await expect(
+        readControl(
+          'set-ant-collab',
+          {
+            id,
+            state: { enabled: true, revision: 0 },
+            grantEpoch: teamEpoch,
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ enabled: true });
       const initialView = await readSubagentPlugin(context, pluginScope);
       expect(initialView).toEqual({
         installed: true,
@@ -1142,6 +1178,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         completion: reinstallation.result.promise,
       });
       expect(children.size).toBe(3);
+      expect(registrationGrants).toEqual([initial, initial, reinstalled]);
+      expect(await readControl('fixture-subagent-reply', { id }, signal)).toBe(
+        restoredReply,
+      );
+      const restoredChild = childCalls.filter(
+        ({ native }) => native.sessionId === reinstallation.childId,
+      );
+      expect(restoredChild).toHaveLength(2);
+      expect(
+        await db`select origin->'source' source from allrice_d_entry_business_run_origins
+          where run_id=${restoredChild[0]!.execution.runId}`,
+      ).toEqual([
+        {
+          source: {
+            kind: 'child',
+            parentSessionId: root.nativeSessionId,
+            parentRunId: armed!.id,
+            inheritedRequestIds: [armed!.requestId],
+          },
+        },
+      ]);
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();
