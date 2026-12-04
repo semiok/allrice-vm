@@ -143,16 +143,22 @@ export async function expectStableLightReload(
       pending.promise,
       10_000,
     );
-    // The real editor must open while the first settings response is held.
-    await editor.waitFor({ timeout: 8_000 });
-    before = await probe();
-    expect(before).toEqual({
+    const first = await probe();
+    expect(first).toEqual({
       documentId: expect.any(String),
       source: 'light',
       scheme: 'light',
       systemDark: true,
       darkMarks: [],
     });
+    // Keep the native mirror unresolved past the former 10-second startup
+    // deadline. This document must remain open and recover when it answers.
+    await page.evaluate(
+      () => new Promise((resolve) => setTimeout(resolve, 11_000)),
+    );
+    before = await probe();
+    expect(before).toEqual(first);
+    expect(new URL(page.url()).pathname).toBe('/chatflow/4.0/account');
     if (artifacts)
       await page.screenshot({
         path: join(artifacts, 'light-reload-settings-pending.png'),

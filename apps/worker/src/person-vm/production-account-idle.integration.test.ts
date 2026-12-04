@@ -451,8 +451,9 @@ suite('production account idle ownership', () => {
       const crossesDeadline = configured !== undefined;
       if (crossesDeadline) await delay(physicalDeadlineFirst ? 500 : 3_000);
       socket.peer.ping(accountBrowserPresencePing);
-      await vi.waitFor(() => expect(readingHeartbeat).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(socket.track).toHaveBeenCalledOnce());
       finishUnknownHeartbeat.resolve();
+      await vi.waitFor(() => expect(readingHeartbeat).toHaveBeenCalledOnce());
       expect(
         await Promise.race([
           stopping.then(() => 'settled'),

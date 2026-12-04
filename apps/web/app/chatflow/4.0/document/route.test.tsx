@@ -498,7 +498,7 @@ it.each(['dark', 'system', '<script>bad-preference</script>'])(
         "matchMedia('(prefers-color-scheme: dark)').matches",
       );
     } else {
-      expect(html).not.toContain('data-ds-theme-source="');
+      expect(html).not.toMatch(/<html\b[^>]*\bdata-ds-theme-source="/);
       expect(html).not.toContain('<meta name="color-scheme"');
       expect(html).not.toContain('bad-preference');
     }

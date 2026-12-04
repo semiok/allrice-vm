@@ -101,14 +101,16 @@ export async function assertAccountBrowserRelease(
   signal: AbortSignal,
 ) {
   if (context.actor.type !== 'user' || !context.workspaceId) throw denied();
-  const [policy, principal] = await Promise.all([
+  const [policy, principal] = await Promise.allSettled([
     readDEntryReleasePolicy(undefined, false, signal),
     readContentPrincipal(context, undefined, false, signal),
   ]);
   signal.throwIfAborted();
+  if (policy.status === 'rejected') throw policy.reason;
+  if (principal.status === 'rejected') throw principal.reason;
   if (
-    !principal?.writable ||
-    !hasDEntryPersonRelease(policy, {
+    !principal.value?.writable ||
+    !hasDEntryPersonRelease(policy.value, {
       organizationId: context.organizationId,
       personId: context.actor.id,
     })
