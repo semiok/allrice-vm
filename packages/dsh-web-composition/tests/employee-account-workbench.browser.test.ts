@@ -9165,6 +9165,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             expect(created.employeeInstanceId).toBe(employeeInstanceId);
             expect(created.threadId).not.toBe(threadId);
+            // Deliver the newer authoritative directory while the creation
+            // receipt is still held, then require exactly one root recheck.
+            if (!publishFixtureDirectory)
+              throw Error('Missing account mux publisher');
+            directory.revision++;
+            await publishFixtureDirectory(browserDirectory());
+            await page.waitForFunction(
+              (id) =>
+                window.__ALLRICE_ACCOUNT_WORKBENCH__
+                  ?.getDirectory()
+                  ?.roots.some(({ target }) => target.threadId === id),
+              created.threadId,
+            );
             await page.evaluate(() => {
               window.dispatchEvent(new Event('focus'));
               window.__a6SlowSelection!.events.push({ kind: 'focus' });
@@ -9265,7 +9278,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await composerTeamState(true).waitFor();
           await clickComposerAndWaitForSave(false);
           expect(selections).toEqual([
-            expect.objectContaining({ operationId: expect.any(String) }),
+            {
+              accountId: state.bootstrap.accountId,
+              selection: { workspaceId, employeeInstanceId },
+              operationId: created.threadId,
+            },
+            {
+              accountId: state.bootstrap.accountId,
+              selection: {
+                workspaceId,
+                employeeInstanceId,
+                threadId: created.threadId,
+              },
+            },
           ]);
           expect(await guestSessions()).toEqual(
             [...originalGuestSessions, created.nativeSessionId].sort(),
