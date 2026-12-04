@@ -116,6 +116,7 @@ function neutralValue(value, tokenRule, definitions, seen = new Set()) {
   )
     return false;
   for (const [, token] of text.matchAll(/var\(\s*(--[\w-]+)/g)) {
+    if (tokenRule.test(token)) continue;
     if (seen.has(token)) return false;
     const candidates = definitions.get(token);
     if (candidates) {
@@ -126,7 +127,7 @@ function neutralValue(value, tokenRule, definitions, seen = new Set()) {
         )
       )
         return false;
-    } else if (!tokenRule.test(token)) return false;
+    } else return false;
   }
   const remainder = text.replace(/var\(\s*--[\w-]+\s*,?/g, '(');
   if (tokenRule === typography)
@@ -240,7 +241,11 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
     const identity = [target, property, value];
     const emit = (rule, remedy) =>
       report(file, rule, identity, line, `${property}: ${value} → ${remedy}`);
-    if (/^--(?:dsw-|ar-workbench-)/.test(property))
+    if (
+      /^--(?:dsw-|ar-workbench-)/.test(property) ||
+      neutral.test(property) ||
+      typography.test(property)
+    )
       emit('ui-token-override', '使用工作台组件公开属性');
     if (role && sizes[role].test(property))
       emit(
@@ -575,8 +580,10 @@ export function collectWorkbenchIssues(root, roots, scope, graph) {
     });
   }
 
-  for (const [file, { declarations }] of css) {
+  for (const [file, { declarations, canonical }] of css) {
     if (!isOwned(file) || (!governs(file) && !styledRoles.has(file))) continue;
+    if (canonical && file === 'apps/web/app/dsh-upstream/design-platform.css')
+      continue;
     for (const {
       property,
       value,

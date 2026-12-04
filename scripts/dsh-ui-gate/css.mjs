@@ -289,5 +289,5 @@ export function scanCss(css, report = () => {}, tracker) {
   }
   visit(tree, [], []);
   if (!tracker) visuals.finish();
-  return { classes, imports, declarations };
+  return { classes, imports, declarations, canonical: !!canonical };
 }

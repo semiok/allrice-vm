@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -81,15 +81,17 @@ async function startNext(directory: string) {
   await writeFile(
     join(app, 'layout.jsx'),
     [
-      ...cssPaths.map((path) => `import ${JSON.stringify(path)};`),
+      ...cssPaths.map(
+        (path) => `import ${JSON.stringify(relative(app, path))};`,
+      ),
       "import './gallery.css';",
       `export default function Layout({children}) { return <html lang="zh-CN"><body>${'{children}'}</body></html> }`,
     ].join('\n'),
   );
   await writeFile(
     join(app, 'page.jsx'),
-    `import {WorkbenchGallery} from ${JSON.stringify(join(fixture, 'gallery.tsx'))};
-import {QueryProbe} from ${JSON.stringify(join(fixture, 'query-probe.tsx'))};
+    `import {WorkbenchGallery} from ${JSON.stringify(relative(app, join(fixture, 'gallery.tsx')))};
+import {QueryProbe} from ${JSON.stringify(relative(app, join(fixture, 'query-probe.tsx')))};
 export default function Page() { return <><WorkbenchGallery/><QueryProbe/></> }
 `,
   );
@@ -113,7 +115,7 @@ export default function Page() { return <><WorkbenchGallery/><QueryProbe/></> }
     join(directory, 'tsconfig.json'),
     JSON.stringify({
       ...tsconfig,
-      extends: join(repo, 'tsconfig.base.json'),
+      extends: relative(directory, join(repo, 'tsconfig.base.json')),
     }),
   );
   const next = createRequire(join(web, 'package.json')).resolve(
@@ -190,7 +192,8 @@ async function bundleGallery(
     define: { 'process.env.NODE_ENV': '"production"' },
     target: 'es2022',
     metafile: true,
-    minify: true,
+    minifyWhitespace: true,
+    minifySyntax: true,
     // The installed profile has a separate, prebuilt CSS Modules graph.
     // Keep this fixture's module names instead of reusing its short names.
     minifyIdentifiers: !native,
@@ -294,12 +297,14 @@ async function nativeGallery(
     (window as GalleryWindow).__workbenchGallery!.open(),
   );
   const collisions = await page.evaluate(() => {
-    const classes = (sheet: CSSStyleSheet) =>
-      [...sheet.cssRules].flatMap((rule) =>
-        [...rule.cssText.matchAll(/\.([\w-]+)(?=[\s,{.:[>+~])/g)].map(
-          ([, name]) => name,
-        ),
-      );
+    const classes = (rules: CSSRuleList): string[] =>
+      [...rules].flatMap((rule) => {
+        if (rule instanceof CSSStyleRule)
+          return [...rule.selectorText.matchAll(/\.([\w-]+)/g)].map(
+            ([, name]) => name!,
+          );
+        return rule instanceof CSSGroupingRule ? classes(rule.cssRules) : [];
+      });
     const sheets = [...document.styleSheets];
     const fixture = sheets.find(
       ({ ownerNode }) =>
@@ -308,9 +313,11 @@ async function nativeGallery(
     );
     if (!fixture) throw Error('Missing gallery CSS Modules');
     const original = new Set(
-      sheets.filter((sheet) => sheet !== fixture).flatMap(classes),
+      sheets
+        .filter((sheet) => sheet !== fixture)
+        .flatMap((sheet) => classes(sheet.cssRules)),
     );
-    return classes(fixture).filter((name) => original.has(name));
+    return classes(fixture.cssRules).filter((name) => original.has(name));
   });
   expect(collisions).toEqual([]);
 }
