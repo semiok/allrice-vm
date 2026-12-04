@@ -75,6 +75,11 @@ type SourceTeam = {
   roster?: readonly Member[];
   reading?: TeamRead;
 };
+type ObservedGrant = {
+  epoch?: string;
+  retired: Set<string>;
+  generation: number;
+};
 type TeamHistory = {
   reference: SessionReference;
   stop: AbortController;
@@ -159,6 +164,7 @@ export function bindEmployeeDelegationSidebar(
   read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
 ) {
   const teams = new WeakMap<EmployeeAccountActiveRoot, SourceTeam>();
+  const grants = new WeakMap<EmployeeAccountActiveRoot, ObservedGrant>();
   const histories = new WeakMap<ConversationTab, TeamHistory>();
   const attachments = 'conversation.input.attachments';
   const attachmentEntry = () =>
@@ -441,9 +447,9 @@ export function bindEmployeeDelegationSidebar(
     const target = useSyncExternalStore(subscribe, () =>
       resolve(contentId, sessionId),
     );
-    const team = useSyncExternalStore(
+    const generation = useSyncExternalStore(
       subscribe,
-      () => source && teams.get(source),
+      () => source && grantGeneration(source),
     );
     useEffect(() => {
       if (!source || signal.aborted) return;
@@ -451,15 +457,27 @@ export function bindEmployeeDelegationSidebar(
       if (!threadId) actions.close();
       else if (visible && target === undefined)
         void restore(source, threadId, signal);
-    }, [source, contentId, signal, visible, actions, target, team]);
+    }, [source, contentId, signal, visible, actions, target, generation]);
     return target;
   }
 
-  function withdrawTeam(source: EmployeeAccountActiveRoot, renew = false) {
+  function grantFor(source: EmployeeAccountActiveRoot) {
+    const existing = grants.get(source);
+    if (existing) return existing;
+    const grant: ObservedGrant = { retired: new Set(), generation: 0 };
+    grants.set(source, grant);
+    return grant;
+  }
+
+  function grantGeneration(source: EmployeeAccountActiveRoot) {
+    return grants.get(source)?.generation ?? 0;
+  }
+
+  function withdrawTeam(source: EmployeeAccountActiveRoot) {
     const state = teams.get(source);
     if (!state) return;
     teams.delete(source);
-    if (renew) teamFor(source);
+    grantFor(source).generation++;
     state.stop.abort();
     for (const target of state.tabs.values())
       if (target && target !== 'read-failed') target.stop.abort();
@@ -472,13 +490,9 @@ export function bindEmployeeDelegationSidebar(
       if (current && !hasTeam(current)) withdrawTeam(current);
     };
     const offDock = dock.subscribe(() => {
-      const { root, granted, busy } = dock.getSnapshot();
+      const { root } = dock.getSnapshot();
       if (!root || root.signal.aborted || lifetime.aborted) return;
-      // A settled dock publication may reflect a new grant epoch even when
-      // `granted` stays true. Use the dock's accepted updates, including for
-      // the owning root of a visible native child.
-      if (granted && !busy) withdrawTeam(root, true);
-      else if (!hasTeam(root)) withdrawTeam(root);
+      if (!hasTeam(root)) withdrawTeam(root);
     });
     const offDirectory = port.subscribeDirectory(withdraw);
     return () => {
@@ -718,6 +732,18 @@ export function bindEmployeeDelegationSidebar(
 
   return {
     readTeam,
+    subscribe,
+    grantGeneration,
+    observeGrant(source: EmployeeAccountActiveRoot, epoch: string) {
+      const grant = grantFor(source);
+      const previous = grant.epoch;
+      if (epoch === previous || grant.retired.has(epoch)) return;
+      grant.epoch = epoch;
+      if (previous !== undefined) {
+        grant.retired.add(previous);
+        withdrawTeam(source);
+      }
+    },
     releaseForMain(source: EmployeeAccountActiveRoot, nativeSessionId: string) {
       for (const target of teams.get(source)?.tabs.values() ?? []) {
         if (

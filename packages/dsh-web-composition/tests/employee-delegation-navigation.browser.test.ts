@@ -204,6 +204,7 @@ async function accountBrowserBundle() {
           );
           let granted = true;
           let grantEpoch = bootstrap.accountId;
+          let teamState = { enabled: true, revision: 1 };
           window.__delegationNavigation = {
             target, workbench, events, directoryListeners, roster: board,
             setTeamGrant(enabled) {
@@ -226,9 +227,10 @@ async function accountBrowserBundle() {
                 off();
               };
             },
-            antCollab: board ? async () => {
+            antCollab: board ? async (_root, wanted) => {
               if (!granted) throw Error('Team plugin revoked');
-              return { enabled: true, revision: 1, grantEpoch };
+              if (wanted) teamState = { enabled: wanted.enabled, revision: teamState.revision + 1 };
+              return { ...teamState, grantEpoch };
             } : undefined,
             loginSessionId: undefined,
             sidebar: { openEmployeeSettings() {} },
@@ -922,6 +924,27 @@ async function assertTeamRestored(
   await closeMenu();
   await reply.waitFor();
 
+  // A write within the same grant must keep already-open history visible.
+  const teamSwitch = page.getByRole('switch', {
+    name: '当前员工的团队任务',
+    exact: true,
+  });
+  const beforeToggle = reads.sources.length;
+  const duringToggle = Promise.withResolvers<void>();
+  reads.hold = duringToggle.promise;
+  try {
+    await teamSwitch.click();
+    await expect
+      .poll(() => teamSwitch.getAttribute('aria-checked'))
+      .toBe('false');
+    expect(await reply.isVisible()).toBe(true);
+    expect(await retainCount()).toBe(1);
+    expect(reads.sources.length).toBe(beforeToggle);
+  } finally {
+    reads.hold = undefined;
+    duringToggle.resolve();
+  }
+
   // A grant renewal also retires a still-pending restore from the same root.
   await away();
   const staleRoster = Promise.withResolvers<void>();
@@ -951,12 +974,28 @@ async function assertTeamRestored(
   await reply.waitFor();
 
   // A revoke/regrant pair can be observed only as a new grant epoch.
-  reads.removeColleague = true;
-  before = reads.sources.length;
-  await page.evaluate(() => window.__delegationNavigation.rotateTeamGrant());
-  await expect
-    .poll(() => reads.sources.slice(before))
-    .toEqual([first.threadId]);
+  await trigger.click();
+  const listedColleague = menu.getByRole('button', { name: /^数据分析/ });
+  await listedColleague.waitFor();
+  const newRoster = Promise.withResolvers<void>();
+  reads.hold = newRoster.promise;
+  try {
+    reads.removeColleague = true;
+    before = reads.sources.length;
+    await page.evaluate(() => window.__delegationNavigation.rotateTeamGrant());
+    await expect
+      .poll(() => reads.sources.slice(before), { timeout: 5000 })
+      .toEqual([first.threadId]);
+    await listedColleague.waitFor({ state: 'hidden' });
+    await menu.getByText('正在加载团队…', { exact: true }).waitFor();
+    expect(await tab.count()).toBe(0);
+  } finally {
+    reads.hold = undefined;
+    newRoster.resolve();
+  }
+  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+  expect(await listedColleague.count()).toBe(0);
+  await closeMenu();
   await status(unavailable);
   expect(await tab.count()).toBe(0);
   await expect.poll(retainCount).toBe(0);
