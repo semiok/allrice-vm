@@ -63,7 +63,7 @@ function startVm(
 ) {
   const lifetime = new AbortController();
   createProductionAccountWorkbench({
-    providers: { native: { requireAccountLaunchProfile: vi.fn() } },
+    providers: { native: { requireAccountLaunchProfile: vi.fn() }, disk: {} },
     vm: { store: { read: fixture.read }, diskPool },
     control: {},
     idle: { idleMs: 1_200_000, sampleIntervalMs: 60_000, enabled: () => false },

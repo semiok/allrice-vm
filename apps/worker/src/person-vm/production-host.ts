@@ -90,6 +90,7 @@ import { createProductionAccountCarrier } from '../native-web/production-account
 import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 import { stopAccountForUpgrade } from './host-lifecycle/account-upgrade-drain.js';
+import { createAccountUpgradeLeaseFence } from './host-lifecycle/account-upgrade-receipt.js';
 import type {
   ProductionAccountControlService,
   ProductionAccountModelOwner,
@@ -860,20 +861,25 @@ export function createProductionPersonVmHost(input: {
         throw new PersonVmError('PROVIDER_FAILED');
       // Existing VM rows do not record their launch cap. Charge the maximum
       // supported guest size plus overhead through confirmed physical release.
-      const store =
-        budget === undefined
-          ? new PostgresPersonVmStore(openSql)
-          : new PostgresPersonVmStore(
-              openSql,
-              undefined,
-              Math.floor(budget / (4096 + 512)),
-            );
+      const diskRoot = providers.configuration.disk.root;
+      const accountDisk = providers.disk;
+      const store = new PostgresPersonVmStore(
+        openSql,
+        input.account &&
+          createAccountUpgradeLeaseFence(
+            trustedDatabase,
+            async (disk, active) => {
+              await assertNoPreviousWorker(diskRoot, active);
+              await accountDisk.verifyDeletionDetached(disk, active);
+            },
+          ),
+        budget === undefined ? undefined : Math.floor(budget / (4096 + 512)),
+      );
       if (budget !== undefined) capacityStore = store;
       const employeeRuntime = createProductionEmployeeRuntime(
         providers.employeeRuntimeSettings,
         providers.platform.employeePortSlots,
       );
-      const diskRoot = providers.configuration.disk.root;
       const diskPool = new PersonVmDiskPool(
         diskRoot,
         store.diskPoolLocks(diskRoot),
@@ -1994,6 +2000,17 @@ export function createProductionPersonVmHost(input: {
                     binding,
                     signal: deadline,
                     authorize,
+                    withDispatchAuthority: (checking, dispatch) =>
+                      withOwnedPersonVmAuthorityTransaction(
+                        trustedDatabase,
+                        'isolation level read committed',
+                        checking,
+                        async (tx, locked) => {
+                          await tx`set local statement_timeout = '2000ms'`;
+                          await requireCurrentPlatformAdmin(context, tx);
+                          await dispatch(locked);
+                        },
+                      ),
                     assertNoCommittedWake,
                   });
                 const startup = requireStartup();
@@ -2117,6 +2134,7 @@ export function createProductionPersonVmHost(input: {
                   break;
                 } catch (error) {
                   if (
+                    accountWorkbench ||
                     !(error instanceof PersonVmError) ||
                     ![
                       'VM_ACTIVE',

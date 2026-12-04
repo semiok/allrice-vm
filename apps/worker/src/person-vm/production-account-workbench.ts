@@ -8,6 +8,7 @@ import {
   DEntryAccountHostLeaseBusy,
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
+  getDatabase,
   isDEntryFirstEmployee,
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
@@ -20,7 +21,10 @@ import {
   type PersonVmBinding,
   type PersonVmService,
 } from '@allrice/person-vm';
-import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
+import {
+  installDEntryAccountWorkbench,
+  type DEntryAccountDocument,
+} from '../d-entry/account-workbench-http.js';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import {
   createStageAAccountWorkbenchOwner,
@@ -35,6 +39,7 @@ import { accountControlDiagnostic } from '../native-web/startup-diagnostic.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import { createAccountUpgradeActivity } from './host-lifecycle/account-upgrade-drain.js';
+import { withAccountUpgradeDetachReceipt } from './host-lifecycle/account-upgrade-receipt.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
 import type { createProductionPersonVmAuthority } from './production-authority.js';
 
@@ -112,7 +117,7 @@ export function createProductionAccountWorkbench(input: {
     {
       ...input.vm,
       native,
-      disk,
+      disk: withAccountUpgradeDetachReceipt(disk, getDatabase),
       upgradeActivity: createAccountUpgradeActivity({
         vmStore: input.vm.store,
         accountStore: input.store,
@@ -267,14 +272,7 @@ export function createProductionAccountWorkbench(input: {
   }
   const workbench = createStageAAccountWorkbenchOwner({
     runtime,
-    async openCarrier(opening) {
-      const carrier = await input.openCarrier(opening);
-      return {
-        ...carrier,
-        mux: (request) =>
-          idle.withBrowserCarrier(opening.host, () => carrier.mux(request)),
-      };
-    },
+    openCarrier: input.openCarrier,
     lifetime: input.lifetime,
     waitForStartupMemory: input.waitForStartupMemory,
     trackBrowserPresence: idle.trackBrowserPresence,
@@ -371,6 +369,10 @@ export function createProductionAccountWorkbench(input: {
       );
     },
   });
+  const connectedDocuments = new WeakMap<
+    DEntryAccountDocument,
+    DEntryAccountDocument
+  >();
   let uninstall: (() => void) | undefined;
   let closing: Promise<void> | undefined;
   return {
@@ -380,7 +382,31 @@ export function createProductionAccountWorkbench(input: {
       if (closing || uninstall)
         throw Error('D_ENTRY_ACCOUNT_WORKBENCH_NOT_PUBLISHABLE');
       input.lifetime.throwIfAborted();
-      uninstall = installDEntryAccountWorkbench(workbench);
+      uninstall = installDEntryAccountWorkbench({
+        ...workbench,
+        async lookup(id) {
+          const document = await workbench.lookup(id);
+          if (!document) return undefined;
+          const existing = connectedDocuments.get(document);
+          if (existing) return existing;
+          let disconnect: (() => void) | undefined;
+          const carrier: DEntryAccountDocument = {
+            ...document,
+            setConnected(connected) {
+              document.setConnected?.(connected);
+              if (connected)
+                disconnect ??= idle.connectBrowserCarrier(document);
+              else {
+                disconnect?.();
+                disconnect = undefined;
+              }
+            },
+          };
+          // The HTTP authority compares object identity when renewing a socket.
+          connectedDocuments.set(document, carrier);
+          return carrier;
+        },
+      });
     },
     watch(personId: string) {
       // The runtime owns and joins the actual observation task at close.

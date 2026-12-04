@@ -56,6 +56,10 @@ import {
   createAccountUpgradeActivity,
   stopAccountForUpgrade,
 } from './host-lifecycle/account-upgrade-drain.js';
+import {
+  createAccountUpgradeLeaseFence,
+  withAccountUpgradeDetachReceipt,
+} from './host-lifecycle/account-upgrade-receipt.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -801,6 +805,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     });
     const vm = new PersonVmService({
       ...h.options,
+      disk: withAccountUpgradeDetachReceipt(h.disk, () => db),
       native: {
         ...h.native,
         async stopIdle(binding, signal, assertCurrent, dispatch) {
@@ -818,16 +823,20 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         native,
         assertBrowserQuiet: idle.assertBrowserQuiet,
       }),
-      async observeOwnedStop() {
-        const proof = await account.readPhysicalStop(host);
-        expect(proof).toMatchObject({ kind: 'vm-stopped', host });
-        expect(await account.confirmStopped(proof!)).toBe(true);
-      },
+      observeOwnedStop: confirmStop,
     });
+    async function confirmStop() {
+      const proof = await account.readPhysicalStop(host);
+      expect(proof).toMatchObject({ kind: 'vm-stopped', host });
+      expect(await account.confirmStopped(proof!)).toBe(true);
+    }
     vm.createAdmissionHost({ openSql });
     async function drain(options?: {
       authorize?: () => Promise<void>;
       beforeDispatch?: () => void;
+      withDispatchAuthority?: Parameters<
+        typeof stopAccountForUpgrade
+      >[0]['withDispatchAuthority'];
     }) {
       const reopen = vm.fenceWorkerStartup();
       try {
@@ -836,6 +845,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           binding,
           signal: vmSignal(),
           authorize: options?.authorize ?? (async () => {}),
+          withDispatchAuthority:
+            options?.withDispatchAuthority ?? ((signal, work) => work(signal)),
           async assertNoCommittedWake() {
             options?.beforeDispatch?.();
           },
@@ -851,6 +862,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       host,
       jobId,
       binding,
+      confirmStop,
       tenant,
       idle,
       store,
@@ -873,14 +885,12 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
 
   it('declines live and pending browser presence, enabled schedules and a changed proof, then retains the disk without an idle window', async () => {
     const f = await setup();
-    const disconnect = deferred();
-    const carrier = f.idle.withBrowserCarrier(f.host, () => disconnect.promise);
+    const disconnect = f.idle.connectBrowserCarrier(f.host);
     try {
       await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
       expect(f.native.readIdleSample).not.toHaveBeenCalled();
     } finally {
-      disconnect.resolve();
-      await carrier;
+      disconnect();
     }
     const browser = new AbortController();
     try {
@@ -943,12 +953,37 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     const audits = await f.db`select action,request_id from person_vm_audit
       where person_id=${f.host.personId} and vm_id=${f.host.vmId}
         and lease_epoch=${f.host.leaseEpoch} and result='succeeded'
-        and action in ('stop.upgrade-dispatch','stop.upgrade') order by id`;
+        and action in ('stop.idle-dispatch','stop') order by id`;
     expect(audits.map(({ action }) => action)).toEqual([
-      'stop.upgrade-dispatch',
-      'stop.upgrade',
+      'stop.idle-dispatch',
+      'stop',
     ]);
     expect(audits[1]!.request_id).toBe(audits[0]!.request_id);
+  });
+
+  it('refuses a once schedule which delivers between native activity and the inactive catalog row', async () => {
+    const f = await setup();
+    f.native.readIdleSample
+      .mockResolvedValueOnce({ quiet: true, revision: 0 })
+      .mockResolvedValueOnce({ quiet: false, revision: 0 });
+    await expect(f.drain()).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
+    expect(f.native.readIdleSample).toHaveBeenCalledTimes(2);
+    expect(f.h.log).not.toContain('native:stop');
+    expect(f.h.mounts.has(f.host.vmId)).toBe(true);
+  });
+
+  it('does not dispatch when current maintenance authority is revoked at the last check', async () => {
+    const f = await setup();
+    await expect(
+      f.drain({
+        async withDispatchAuthority() {
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    expect(f.native.readIdleSample).toHaveBeenCalledTimes(2);
+    expect(f.h.log).not.toContain('native:stop');
+    expect(f.h.mounts.has(f.host.vmId)).toBe(true);
   });
 
   it('rejects live A2 and A4, and accepts exact join evidence while mutation admission is frozen', async () => {
@@ -1026,5 +1061,67 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       phase: 'failed',
     });
     expect(await f.account.readPhysicalStop(f.host)).toBeNull();
+  });
+
+  it('recovers an interrupted terminal save only with evidence from the detached disk lease', async () => {
+    const f = await setup();
+    await f.db`create function v1_drop_terminal_connection() returns trigger language plpgsql as $$
+      begin
+        perform pg_terminate_backend(pg_backend_pid());
+        return new;
+      end;
+    $$`;
+    await f.db`create trigger v1_drop_terminal_connection before update on person_virtual_machines
+      for each row when (old.phase='running' and new.phase='stopped') execute function v1_drop_terminal_connection()`;
+    try {
+      await expect(f.drain()).rejects.toBeDefined();
+    } finally {
+      await f.db`drop trigger v1_drop_terminal_connection on person_virtual_machines`;
+      await f.db`drop function v1_drop_terminal_connection()`;
+    }
+
+    const orphan = await f.store.read(f.host.personId);
+    expect(orphan).toMatchObject({ phase: 'running', diskRetained: true });
+    expect(orphan?.leaseOwner).toBeTruthy();
+    expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+    expect(f.h.disks.has(f.host.vmId)).toBe(true);
+    expect(
+      await f.db`select request_id from person_vm_audit
+      where vm_id=${f.host.vmId} and action='stop.account-upgrade-detach'`,
+    ).toEqual([{ request_id: orphan!.leaseOwner }]);
+    expect(await f.account.readPhysicalStop(f.host)).toBeNull();
+
+    const verifyDetached = vi.fn(async () => {
+      expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+    });
+    const store = new PostgresPersonVmStore(
+      () => database.createDedicatedDatabase(f.db),
+      createAccountUpgradeLeaseFence(f.db, verifyDetached),
+    );
+    const successor = new PersonVmService({
+      ...f.h.options,
+      store,
+      observeOwnedStop: f.confirmStop,
+    });
+    const recover = () =>
+      successor.recoverJoinedIdleStop(f.binding, vmSignal());
+    const unrelated = randomUUID();
+    await f.db`update person_virtual_machines set lease_owner=${unrelated},lease_expires_at=now()-interval '1 minute'
+      where person_id=${f.host.personId}`;
+    await expect(recover()).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+    expect(verifyDetached).not.toHaveBeenCalled();
+    await f.db`update person_virtual_machines set lease_owner=${orphan!.leaseOwner} where person_id=${f.host.personId}`;
+    const events = f.h.log.length;
+    await expect(recover()).resolves.toBe(true);
+    expect(verifyDetached).toHaveBeenCalledExactlyOnceWith(
+      { vmId: f.host.vmId, tier: 'warm' },
+      expect.any(AbortSignal),
+    );
+    expect(f.h.log.slice(events)).not.toContain('native:stop');
+    expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+    expect(await f.account.readPhysicalStop(f.host)).toMatchObject({
+      kind: 'vm-stopped',
+      host: f.host,
+    });
   });
 });

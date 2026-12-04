@@ -72,7 +72,8 @@ export function createProductionAccountIdle(input: {
     settled: Promise<void>;
   };
   const pending = new Set<PendingBrowserCheck>();
-  const browserCarriers = new Set<{ host: DEntryAccountHostKey }>();
+  type BrowserCarrier = Pick<DEntryAccountHostKey, 'personId' | 'vmId'>;
+  const browserCarriers = new Set<BrowserCarrier>();
   let taskQueue: ReturnType<typeof createDEntryTaskQueue> | undefined;
 
   function observeBrowserPresence(
@@ -122,8 +123,9 @@ export function createProductionAccountIdle(input: {
   function assertBrowserQuiet(host: DEntryAccountHostKey) {
     if (
       hasBrowserPresence(host) ||
-      [...browserCarriers].some(({ host: connected }) =>
-        sameDEntryAccountHost(connected, host),
+      [...browserCarriers].some(
+        (connected) =>
+          connected.personId === host.personId && connected.vmId === host.vmId,
       )
     )
       throw new PersonVmError('VM_ACTIVE');
@@ -136,19 +138,12 @@ export function createProductionAccountIdle(input: {
       throw unavailable();
   }
 
-  /** Count the authenticated mux until it joins, including before its first
+  /** Count the authenticated socket until it joins, including before its first
    * keepalive. The ordinary 20-minute idle policy still uses presence proofs. */
-  async function withBrowserCarrier<T>(
-    host: DEntryAccountHostKey,
-    work: () => Promise<T>,
-  ) {
-    const connection = { host };
+  function connectBrowserCarrier({ personId, vmId }: BrowserCarrier) {
+    const connection = { personId, vmId };
     browserCarriers.add(connection);
-    try {
-      return await work();
-    } finally {
-      browserCarriers.delete(connection);
-    }
+    return () => browserCarriers.delete(connection);
   }
 
   function trackBrowserPresence(
@@ -426,7 +421,7 @@ export function createProductionAccountIdle(input: {
     observeBrowserPresence,
     trackBrowserPresence,
     assertBrowserQuiet,
-    withBrowserCarrier,
+    connectBrowserCarrier,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };
