@@ -3472,6 +3472,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page.locator(
               `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
             );
+          const employeeHeader = (name: RegExp) =>
+            page.getByRole('treeitem', { name });
+          const sessionRow = (id: string) =>
+            page.locator(`[data-row-key="session:${id}"]`);
+          async function clickSidebarSession(name: RegExp, threadId: string) {
+            const row = sessionRow(threadId);
+            if (!(await row.isVisible())) await employeeHeader(name).click();
+            await row.click();
+          }
           const guide = blankSessionGuide(page);
           const guideCard = guide.getByRole('button', { name: /^使用指南/ });
           const appsCard = guide.getByRole('button', { name: /^流程与插件/ });
@@ -3530,9 +3539,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 `/api/v1/d-entry/panels/${otherId}/modules`,
           );
           try {
-            await page
-              .getByRole('treeitem', { name: /数据分析.*个工作/ })
-              .click();
+            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await otherEmployee.requested;
             await otherModuleReply;
@@ -4962,9 +4969,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .waitFor();
           emitNativeStatus!(roots[0]!.nativeSessionId, false);
           async function reopenFirstEmployee() {
-            await page
-              .getByRole('treeitem', { name: /数据分析.*个工作/ })
-              .click();
+            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await page.evaluate(() => history.back());
             await editor(roots[0]!).waitFor();
@@ -5230,7 +5235,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '设置',
             exact: true,
           });
-          await settings.getByText('外观', { exact: true }).waitFor();
+          const usage = settings
+            .getByText('性能与用量', { exact: true })
+            .locator('../..');
+          await usage
+            .getByRole('button', { name: '简洁', exact: true })
+            .click();
+          await accountReply(page, 'settings/mutate', () =>
+            page.getByRole('menuitem', { name: '详细', exact: true }).click(),
+          );
+          await usage
+            .getByRole('button', { name: '详细', exact: true })
+            .waitFor();
+          await expect(
+            guestRpc('settings/describe', {}),
+          ).resolves.toMatchObject({
+            namespaces: expect.arrayContaining([
+              expect.objectContaining({
+                ns: 'ui-chat',
+                value: expect.objectContaining({
+                  performanceUsage: 'detailed',
+                }),
+              }),
+            ]),
+          });
+          await usage
+            .getByRole('button', { name: '详细', exact: true })
+            .click();
+          await accountReply(page, 'settings/mutate', () =>
+            page.getByRole('menuitem', { name: '简洁', exact: true }).click(),
+          );
           await page.keyboard.press('Escape');
           await settings.waitFor({ state: 'hidden' });
           phase = 'plugin';
@@ -5249,9 +5283,61 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
           phase = 'switch';
-          await page
-            .getByRole('treeitem', { name: /数据分析.*个工作/ })
-            .click();
+          const otherHeader = employeeHeader(/数据分析.*个工作/);
+          const otherThread = sessionRow(pendingB.threadId);
+          if (await otherThread.isVisible()) await otherHeader.click();
+          await otherThread.waitFor({ state: 'hidden' });
+          const selectionRequests: string[] = [];
+          const recordSelection = (request: { url(): string }) => {
+            if (
+              new URL(request.url()).pathname ===
+              '/api/v1/d-entry/account/select'
+            )
+              selectionRequests.push(request.url());
+          };
+          page.on('request', recordSelection);
+          const previousDraft = await editor(roots[0]!).innerText();
+          const draft = '点击员工展开时，这条草稿留在原来的会话。';
+          await editor(roots[0]!).fill(draft);
+          try {
+            for (const expanded of [true, false]) {
+              await otherHeader.click();
+              await otherThread.waitFor({
+                state: expanded ? 'visible' : 'hidden',
+              });
+              expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                threadId,
+              );
+              expect(await editor(roots[0]!).innerText()).toBe(draft);
+              expect(selectionRequests).toEqual([]);
+              const name = process.env.ALLRICE_RUN_BRAND_EVIDENCE;
+              if (!expanded || !name) continue;
+              const target = resolve(process.env.HOME!, '..', 'evidence', name);
+              await mkdir(target, { recursive: true });
+              for (const theme of ['light', 'dark'] as const) {
+                await page.emulateMedia({ colorScheme: theme });
+                await page.waitForFunction(
+                  (dark) =>
+                    document.body.hasAttribute('data-ds-dark-theme') === dark,
+                  theme === 'dark',
+                );
+                await page.evaluate(() => document.fonts.ready);
+                await page.screenshot({
+                  path: join(
+                    target,
+                    `sidebar-stable-session-1440-${theme}.png`,
+                  ),
+                  animations: 'disabled',
+                });
+              }
+              await page.emulateMedia({ colorScheme: null });
+            }
+          } finally {
+            page.off('request', recordSelection);
+            if (await editor(roots[0]!).isVisible())
+              await editor(roots[0]!).fill(previousDraft);
+          }
+          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
           await editor(roots[1]!).waitFor();
           await openModelChoices();
           await page
@@ -5434,9 +5520,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 db,
               );
               // Stay on A while opening B's details and both B-only entries.
-              await sidebar
-                .getByRole('treeitem', { name: /产品策划.*个工作/ })
-                .click();
+              await clickSidebarSession(/产品策划.*个工作/, threadId);
               await editor(roots[0]!).waitFor();
               const aDetails = await openDetails('产品策划');
               await aDetails.getByText('暂无可在此打开的应用插件。').waitFor();
@@ -5566,9 +5650,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               expect(antPreferences).toEqual(teamPreferencesBefore);
               await closeTeamGuide('数据分析');
-              await sidebar
-                .getByRole('treeitem', { name: /产品策划.*个工作/ })
-                .click();
+              await clickSidebarSession(/产品策划.*个工作/, threadId);
               await editor(roots[0]!).waitFor();
 
               if (pluginEvidence) {
@@ -7227,9 +7309,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
-          await page
-            .getByRole('treeitem', { name: /产品策划.*个工作/ })
-            .click();
+          await clickSidebarSession(/产品策划.*个工作/, threadId);
           await editor(roots[0]!).waitFor();
           await guide.locator('[data-guide-pages="2"]').waitFor();
           await page.evaluate(() => history.back());

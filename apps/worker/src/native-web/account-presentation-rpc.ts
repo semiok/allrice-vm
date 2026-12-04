@@ -17,17 +17,30 @@ import { z } from 'zod';
 
 export const accountRpcFailures = new WeakMap<Response, unknown>();
 
-export const accountThemeMutationArgs = z.strictObject({
-  ns: z.literal('ui-theme'),
-  ops: z.tuple([
-    z.strictObject({
-      op: z.literal('set'),
-      path: z.tuple([z.literal('preference')]),
-      value: AppearanceSchema,
-    }),
-  ]),
-  expectedRevision: z.number().int().nonnegative().optional(),
-});
+export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
+  z.strictObject({
+    ns: z.literal('ui-theme'),
+    ops: z.tuple([
+      z.strictObject({
+        op: z.literal('set'),
+        path: z.tuple([z.literal('preference')]),
+        value: AppearanceSchema,
+      }),
+    ]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-chat'),
+    ops: z.tuple([
+      z.strictObject({
+        op: z.literal('set'),
+        path: z.tuple([z.literal('performanceUsage')]),
+        value: z.enum(['compact', 'detailed']),
+      }),
+    ]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+]);
 
 export function joinsAccountPresentationWrite(request: {
   endpoint: string;
@@ -42,7 +55,7 @@ export function joinsAccountPresentationWrite(request: {
     );
     return (
       message.method === request.endpoint &&
-      accountThemeMutationArgs.safeParse(args).success
+      accountPresentationMutationArgs.safeParse(args).success
     );
   } catch {
     // Invalid writes follow ordinary admission and its existing error path.
@@ -50,8 +63,8 @@ export function joinsAccountPresentationWrite(request: {
   }
 }
 
-export const accountThemeInvalidationArgs = z.tuple([
-  z.literal('ui-theme'),
+export const accountPresentationInvalidationArgs = z.tuple([
+  z.enum(['ui-theme', 'ui-chat']),
   z.number().int().nonnegative(),
 ]);
 
@@ -59,10 +72,10 @@ const rename = TYPERT_REMOTE.methods['session/rename'];
 const renameInput = rename.input({ strict: true }).create();
 const renameResult = rename.result.create();
 
-export async function writeAccountTheme(
+export async function writeAccountPresentation(
   context: RequestContext,
   identity: DEntryIdentity,
-  args: z.infer<typeof accountThemeMutationArgs>,
+  args: z.infer<typeof accountPresentationMutationArgs>,
   scope: DEntryPrincipalControlScope,
   scopeId: string,
   signal: AbortSignal,

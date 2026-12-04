@@ -177,8 +177,9 @@ it('assembles the independent profile with native question, document and catalog
     expect(entry(id)?.disabled, id).not.toBe(true);
   }
   expect(entry('locale')?.config).toMatchObject({ preference: 'zh-x-allrice' });
-  expect(entry('ui-chat')).toBeDefined();
-  expect(entry('ui-chat')?.config ?? {}).not.toHaveProperty('performanceUsage');
+  expect(entry('ui-chat')?.config).toMatchObject({
+    performanceUsage: 'compact',
+  });
   for (const id of ['ui-model-selection', 'session-stats']) {
     expect(entry(id), id).toBeDefined();
     expect(entry(id)?.disabled, id).not.toBe(true);

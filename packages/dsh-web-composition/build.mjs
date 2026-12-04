@@ -74,6 +74,7 @@ ${js}
       return module.exports;
     })();
     const baseApply = exports.apply;
+    exports.inject = [...exports.inject, 'configForms'];
     exports.apply = (ctx) => {
       baseApply(ctx);
       ctx.effect(() => {
@@ -98,6 +99,9 @@ ${js}
       ctx.inject(['sidebarRight', 'sessions'], (scope) => {
         childPane.registerChildPane(scope, require('react'));
       });
+      // Join the native settings read during plugin boot so Chat paints with
+      // the accepted Host preference on its first render.
+      return ctx.configForms.describe().ensure();
     };
     exports.ChatSidebarFrame = sidebar.ChatSidebarFrame;
     exports.EmployeeSidebarView = sidebar.EmployeeSidebarView;
