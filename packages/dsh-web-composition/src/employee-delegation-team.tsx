@@ -29,10 +29,7 @@ import {
   type EmployeeAccentColor,
 } from '@allrice/contracts';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
-import type {
-  EmployeeAccountActiveRoot,
-  EmployeeAccountWorkbenchPort,
-} from './employee-account-workbench';
+import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import css from './employee-delegation-team.module.css';
 
@@ -219,7 +216,6 @@ function TaskCard({
 export function bindEmployeeDelegationTeam(
   ctx: Context,
   dock: EmployeeTeamTaskDock,
-  read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
   sidebar: ReturnType<typeof bindEmployeeDelegationSidebar>,
   isTeamSession: (threadId: string) => boolean,
   employeeAccent: (
@@ -231,8 +227,20 @@ export function bindEmployeeDelegationTeam(
   // the account's delegation roots, with this tab destination.
   function TeamAction({ owner }: { owner: EmployeeAccountActiveRoot }) {
     const [open, setOpen] = useState(false);
-    const [view, setView] = useState<DEntryDelegationTeam>();
-    const [failed, setFailed] = useState(false);
+    const [receipt, setReceipt] = useState<{
+      owner: EmployeeAccountActiveRoot;
+      generation: number;
+      team?: DEntryDelegationTeam;
+    }>();
+    const generation = useSyncExternalStore(sidebar.subscribe, () =>
+      sidebar.grantGeneration(owner),
+    );
+    const currentReceipt =
+      receipt?.owner === owner && receipt.generation === generation
+        ? receipt
+        : undefined;
+    const view = currentReceipt?.team;
+    const failed = !!currentReceipt && !view;
     const [retry, setRetry] = useState(0);
     const pinned = useRef(false);
     const hover = useRef<number>(undefined);
@@ -309,15 +317,14 @@ export function bindEmployeeDelegationTeam(
       let timer: number | undefined;
       async function refresh() {
         try {
-          const current = await read(owner.root.target, signal);
-          if (signal.aborted) return;
-          sidebar.update(owner, current);
-          setView(current);
-          setFailed(false);
+          const current = await sidebar.readTeam(owner, signal);
+          if (signal.aborted || sidebar.grantGeneration(owner) !== generation)
+            return;
+          setReceipt({ owner, generation, team: current });
         } catch {
-          if (signal.aborted) return;
-          setView(undefined);
-          setFailed(true);
+          if (signal.aborted || sidebar.grantGeneration(owner) !== generation)
+            return;
+          setReceipt({ owner, generation });
         }
         timer = window.setTimeout(refresh, 2000);
       }
@@ -326,13 +333,12 @@ export function bindEmployeeDelegationTeam(
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [open, owner, retry]);
+    }, [open, owner, retry, generation]);
 
     function reveal() {
       stopHover();
       if (open || owner.signal.aborted) return;
-      setView(undefined);
-      setFailed(false);
+      setReceipt(undefined);
       setOpen(true);
     }
     function scheduleOpen() {

@@ -793,22 +793,46 @@ export function bindEmployeeAccountWorkbench(
       };
       const employeeName = (id: string) =>
         employeeFor(id)?.currentVersion.manifest.name;
-      const teamDock = port.antCollab
-        ? bindEmployeeAntCollab(native, port.antCollab, {
-            subscribe,
-            getSnapshot() {
-              const root = activeRoot();
-              const id = nativeSelection.selected();
-              if (!root || !id) return null;
-              if (id === root.target.nativeSessionId) return selected;
-              const child = native.sessions.binding(id)?.session.getSnapshot()
-                .subagent?.address;
-              return child?.parentSessionId === root.target.nativeSessionId &&
-                child.childSessionId === id
-                ? selected
-                : null;
+      const antCollab = port.antCollab;
+      const teamDock = antCollab
+        ? bindEmployeeAntCollab(
+            native,
+            async (root, wanted, signal, beforeDispatch) => {
+              const source = selected;
+              const result = await antCollab(
+                root,
+                wanted,
+                signal,
+                beforeDispatch,
+              );
+              // A write already requires its input grant epoch to match. A late
+              // write receipt cannot update the viewer's grant observation.
+              if (
+                !wanted &&
+                source?.root.target === root &&
+                !signal.aborted &&
+                selected === source &&
+                activeRoot() === source.root
+              )
+                teamSidebar?.observeGrant(source, result.grantEpoch);
+              return result;
             },
-          })
+            {
+              subscribe,
+              getSnapshot() {
+                const root = activeRoot();
+                const id = nativeSelection.selected();
+                if (!root || !id) return null;
+                if (id === root.target.nativeSessionId) return selected;
+                const child = native.sessions.binding(id)?.session.getSnapshot()
+                  .subagent?.address;
+                return child?.parentSessionId === root.target.nativeSessionId &&
+                  child.childSessionId === id
+                  ? selected
+                  : null;
+              },
+            },
+          )
         : undefined;
       if (teamDock && port.readDelegationTeam) {
         const isTeamSession = (threadId: string) =>
@@ -824,11 +848,11 @@ export function bindEmployeeAccountWorkbench(
           teamDock,
           isTeamSession,
           active,
+          port.readDelegationTeam,
         );
         bindEmployeeDelegationTeam(
           native,
           teamDock,
-          port.readDelegationTeam,
           teamSidebar,
           isTeamSession,
           (id) =>

@@ -265,6 +265,19 @@
   overflow: auto;
 }
 
+.conversationStatus {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ar-space-2);
+  margin: 0;
+  padding: var(--ar-space-6);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  text-align: center;
+}
+
 .readOnly {
   margin: 0;
   padding: var(--ar-space-2);

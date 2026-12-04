@@ -5,6 +5,8 @@ window.__ModuleLoader__.load({
     inject: [
       'sessions',
       'workspaces',
+      'uiWorkspace',
+      'sidebarRight',
       'theme',
       'slots',
       'allriceEmployeeAccountSelection',
@@ -113,6 +115,32 @@ window.__ModuleLoader__.load({
         },
         retained(id) {
           return ctx.sessions.retainInfo(id).getSnapshot().referenceCount;
+        },
+        isSessionOpen(id) {
+          return (
+            ctx.sessions.binding(id)?.session.getSnapshot().openState === 'open'
+          );
+        },
+        duplicateColleagueTab() {
+          const tab = ctx.sidebarRight.active();
+          if (tab?.kind !== 'allrice-team-conversation')
+            throw Error('No colleague tab to duplicate');
+          ctx.sidebarRight.openResource(tab.contentId, {
+            kind: tab.kind,
+            revealIfOpened: false,
+            preferNewPane: false,
+          });
+        },
+        failNextPromotion() {
+          const workspace = ctx.uiWorkspace;
+          const open = workspace.openSession;
+          workspace.openSession = function (id) {
+            if (id === target.nativeSessionId) {
+              workspace.openSession = open;
+              throw Error('Test native open failure');
+            }
+            return open.call(workspace, id);
+          };
         },
         captureSidebarSession() {
           sidebarSession = ctx.sessions.binding(
