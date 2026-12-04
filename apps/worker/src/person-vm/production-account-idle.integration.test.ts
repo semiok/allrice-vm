@@ -52,6 +52,7 @@ suite('production account idle ownership', () => {
     const signal = new AbortController().signal;
     const browsers = [new AbortController(), new AbortController()];
     const finishHeartbeat = deferred();
+    const finishUnknownHeartbeat = deferred();
     let closeBrowser: (() => Promise<void>) | undefined;
     const real = Date.now();
     let ms = 0;
@@ -327,8 +328,9 @@ suite('production account idle ownership', () => {
       };
       await db`insert into allrice_settings(scope_type,key,value)
         values ('system',${dEntryReleasePolicyKey},${db.json(policy)})`;
+      const readingUnknown = vi.fn();
       const readingHeartbeat = vi.fn();
-      const socket = await openBrowser({
+      const browserInput = {
         host,
         signal,
         idle,
@@ -336,28 +338,49 @@ suite('production account idle ownership', () => {
           if ((await store.read(host.personId))?.leaseOwner)
             throw new AccountAuthorityLeaseBusy();
         },
+        unexpected,
+      };
+      const uncertain = await openBrowser({
+        ...browserInput,
+        async assertEligible() {
+          readingUnknown();
+          await finishUnknownHeartbeat.promise;
+          throw Error('fixture release policy briefly unavailable');
+        },
+      });
+      closeBrowser = uncertain.close;
+      const socket = await openBrowser({
+        ...browserInput,
         async assertEligible(context, active) {
           readingHeartbeat();
           await finishHeartbeat.promise;
           await assertAccountBrowserRelease(context, active);
         },
-        unexpected,
       });
-      closeBrowser = socket.close;
+      closeBrowser = async () => {
+        await Promise.all([uncertain.close(), socket.close()]);
+      };
       const beforeStop = native.readIdleSample.getMockImplementation()!;
       native.readIdleSample.mockImplementation(async (key, active, frozen) => {
         if (frozen?.stopId) {
           native.readIdleSample.mockImplementation(beforeStop);
-          socket.peer.ping(accountBrowserPresencePing);
-          await vi.waitFor(() =>
-            expect(readingHeartbeat).toHaveBeenCalledOnce(),
-          );
+          uncertain.peer.ping(accountBrowserPresencePing);
+          await vi.waitFor(() => expect(readingUnknown).toHaveBeenCalledOnce());
         }
         return beforeStop(key, active, frozen);
       });
       const stopping = at(withoutPage + idleMs);
-      await vi.waitFor(() => expect(readingHeartbeat).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(readingUnknown).toHaveBeenCalledOnce());
       expect((await store.read(host.personId))?.leaseOwner).toBeTruthy();
+      expect(
+        await Promise.race([
+          stopping.then(() => 'settled'),
+          delay(100, 'checking'),
+        ]),
+      ).toBe('checking');
+      socket.peer.ping(accountBrowserPresencePing);
+      await vi.waitFor(() => expect(readingHeartbeat).toHaveBeenCalledOnce());
+      finishUnknownHeartbeat.resolve();
       expect(
         await Promise.race([
           stopping.then(() => 'settled'),
@@ -376,7 +399,7 @@ suite('production account idle ownership', () => {
       });
       socket.peer.ping(accountBrowserPresencePing);
       expect((await closed)[0]).toBe(4403);
-      await socket.close();
+      await closeBrowser();
       closeBrowser = undefined;
 
       // Losing pongs without closing the TCP peer also expires its evidence.
@@ -418,6 +441,7 @@ suite('production account idle ownership', () => {
       expect(idle.stopping()).toBe(false);
     } finally {
       finishHeartbeat.resolve();
+      finishUnknownHeartbeat.resolve();
       await closeBrowser?.();
       for (const browser of browsers) browser.abort();
       mockedDb.mockRestore();
@@ -476,7 +500,8 @@ async function openBrowser(input: {
       roots: [],
     }),
     async mux({ incoming }) {
-      for await (const _ of incoming) throw Error('unexpected RPC');
+      const message = await incoming[Symbol.asyncIterator]().next();
+      expect(message.done).toBe(true);
     },
     bundle: input.unexpected,
     rpc: input.unexpected,

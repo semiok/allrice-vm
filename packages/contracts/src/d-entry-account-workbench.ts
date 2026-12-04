@@ -119,6 +119,7 @@ export const accountSocketQuerySchema = z.strictObject({
 /** Web relay to Worker control frame after a verified browser Pong. */
 export const accountBrowserPresencePing = 'allrice-account-browser-present';
 export const accountBrowserPresenceMs = 60_000;
+export const accountBrowserPresenceCheckMs = 5_000;
 
 export const accountAttachmentUploadPath = 'api/session/uploadFileBinary';
 export const accountAttachmentBinary = 'application/octet-stream';

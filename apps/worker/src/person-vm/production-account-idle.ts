@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import {
+  accountBrowserPresenceCheckMs,
   accountBrowserPresenceMs,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
@@ -142,6 +143,32 @@ export function createProductionAccountIdle(input: {
     return verified;
   }
 
+  async function joinBrowserPresenceChecks(
+    host: DEntryAccountHostKey,
+    checking: AbortSignal,
+  ) {
+    const deadline = AbortSignal.any([
+      checking,
+      AbortSignal.timeout(accountBrowserPresenceCheckMs),
+    ]);
+    let expire!: () => void;
+    const expired = new Promise<void>((resolve) => {
+      expire = resolve;
+    });
+    deadline.addEventListener('abort', expire, { once: true });
+    try {
+      while (!deadline.aborted && !hasBrowserPresence(host)) {
+        const checks = [...pending]
+          .filter((proof) => sameDEntryAccountHost(proof.host, host))
+          .map((proof) => proof.settled);
+        if (!checks.length) return;
+        await Promise.race([Promise.all(checks), expired]);
+      }
+    } finally {
+      deadline.removeEventListener('abort', expire);
+    }
+  }
+
   const withIdleFence: DEntryAccountHostProcessPort['withIdleFence'] = async (
     host,
     signal,
@@ -265,11 +292,7 @@ export function createProductionAccountIdle(input: {
                 // A newly echoed Pong may be reading login and rollout. These
                 // checks do not acquire this lease. Only a confirmed proof can
                 // interrupt the idle window.
-                await Promise.all(
-                  [...pending]
-                    .filter((proof) => sameDEntryAccountHost(proof.host, host))
-                    .map((proof) => proof.settled),
-                );
+                await joinBrowserPresenceChecks(host, checking);
                 checking.throwIfAborted();
                 if (
                   !native.idleSampleCurrent?.(host, window.revision) ||

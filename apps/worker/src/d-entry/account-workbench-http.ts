@@ -15,6 +15,7 @@ import {
   accountAttachmentQuerySchema,
   accountAttachmentRequestIdHeader,
   accountBootstrapSchema,
+  accountBrowserPresenceCheckMs,
   accountBrowserPresencePing,
   accountBundleSchema,
   accountDirectorySchema,
@@ -1140,7 +1141,7 @@ export function createDEntryAccountWorkbenchHandlers(
           return;
         const checking = AbortSignal.any([
           presence,
-          AbortSignal.timeout(5_000),
+          AbortSignal.timeout(accountBrowserPresenceCheckMs),
         ]);
         const proof = current(
           checking,
