@@ -97,10 +97,13 @@ import {
   captureNewSessionGuide,
   clearGuideDraft,
   collectGuidePaints,
+  composerBottom,
   expectGuideDirectoryPending,
   exerciseGuideDraft,
   installGuideBrandMedia,
+  recordComposerFrames,
   recordGuidePaints,
+  verifyComposerFrames,
 } from './new-session-guide.browser-cases';
 import {
   expectPluginCardLayout,
@@ -650,6 +653,37 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await editor(b.nativeSessionId).waitFor();
           expect(await bubble(b.nativeSessionId)).not.toBe(firstBubble);
           await selectThread('a');
+          await editor(a.nativeSessionId).waitFor();
+          await page.getByRole('button', { name: '设置', exact: true }).click();
+          const settings = page.getByRole('dialog', {
+            name: '设置',
+            exact: true,
+          });
+          await settings
+            .getByRole('button', { name: '通用设置', exact: true })
+            .click();
+          const performanceUsage = settings
+            .getByText('性能与用量', { exact: true })
+            .locator('xpath=../..');
+          await performanceUsage
+            .getByRole('button', { name: '简洁', exact: true })
+            .click();
+          await page
+            .getByRole('menuitem', { name: '详细', exact: true })
+            .click();
+          await performanceUsage
+            .getByRole('button', { name: '详细', exact: true })
+            .click();
+          await page
+            .getByRole('menuitem', { name: '简洁', exact: true })
+            .click();
+          await performanceUsage
+            .getByRole('button', { name: '简洁', exact: true })
+            .waitFor();
+          await page.keyboard.press('Escape');
+          await settings.waitFor({ state: 'hidden' });
+          const emptyBottom = await composerBottom(page);
+          const firstSendFrames = await recordComposerFrames(page);
           await send(a.nativeSessionId, '发送给员工 A');
           const modelRequests = async () => {
             try {
@@ -751,6 +785,34 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await writeFile(join(fixture, 'release-b'), '');
           await writeFile(join(fixture, 'release-a'), '');
           await visibleText(page, 'A6-a-start A6-a-complete');
+          const usage = page.locator('[data-composer-stat="usage"]');
+          await usage.waitFor();
+          expect(await usage.getByRole('button').count()).toBe(0);
+          expect(
+            await page
+              .locator('[data-composer-dock]')
+              .evaluate((dock) => dock.getBoundingClientRect().height),
+          ).toBeCloseTo(26, 0);
+          const composerFrames = (await firstSendFrames()).filter(
+            (frame) => frame.sessionId === a.nativeSessionId,
+          );
+          // This admission omits the guide, so it always exercises the native
+          // hero before there can be any guide markup or guide-injected CSS.
+          expect(composerFrames[0]).toMatchObject({
+            phase: 'hero',
+            hasGuide: false,
+            hasBrandBox: false,
+          });
+          const activeFrames = composerFrames.filter(
+            ({ phase }) => phase === 'active',
+          );
+          expect(activeFrames[0]?.hasStats).toBe(false);
+          expect(activeFrames.at(-1)?.hasStats).toBe(true);
+          await verifyComposerFrames(
+            composerFrames,
+            emptyBottom,
+            'first-send-compact',
+          );
           await selectThread('b');
           await visibleText(page, 'A6-b-start A6-b-complete');
           expect(await modelRequests()).toEqual(['a', 'b']);
@@ -789,10 +851,15 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           );
           expect(docRequests).toHaveLength(1);
 
-          const artifacts = resolve(
-            process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
-              join(tmpdir(), 'allrice-a6-evidence'),
-          );
+          const guideArtifacts = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
+          const artifacts = guideArtifacts
+            ? await createBrowserArtifacts(
+                join(process.env.HOME!, '..', 'evidence', guideArtifacts),
+              )
+            : resolve(
+                process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
+                  join(tmpdir(), 'allrice-a6-evidence'),
+              );
           await mkdir(artifacts, { recursive: true });
           for (const width of [1440, 390]) {
             await page.setViewportSize({
@@ -7411,6 +7478,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           phase = 'explicit-new';
           await page.evaluate(recordGuidePaints);
           const newDirectory = holdGuideDirectory(employeeInstanceId);
+          const previousBottom = await composerBottom(page);
+          const newSessionFrames = await recordComposerFrames(page);
           let created: (typeof explicitCreates)[number];
           try {
             await page
@@ -7439,6 +7508,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               (await collectGuidePaints(page, created.nativeSessionId)).home,
             ).toEqual([doubleGuide]);
+            const frames = await newSessionFrames();
+            const newFrames = frames.filter(
+              (frame) => frame.sessionId === created.nativeSessionId,
+            );
+            expect(newFrames.at(-1)).toMatchObject({
+              phase: 'hero',
+              hasGuide: true,
+            });
+            await verifyComposerFrames(
+              frames,
+              previousBottom,
+              'new-session-click',
+            );
           } catch (cause) {
             throw new Error(
               JSON.stringify({
