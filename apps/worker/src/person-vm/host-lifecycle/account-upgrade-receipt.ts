@@ -36,13 +36,14 @@ const claimingLease = new AsyncLocalStorage<{
   opened: boolean;
   enterPhysical: () => Promise<void>;
 }>();
+const boundedLookup = new AsyncLocalStorage<boolean>();
 
 export function openAccountPhysicalSql(database: Sql) {
   const claim = claimingLease.getStore();
   if (!claim || claim.opened)
     return createDedicatedDatabase(
       database,
-      isAccountUpgradeStop() ? sqlLimits : undefined,
+      boundedLookup.getStore() ? sqlLimits : undefined,
     );
   claim.opened = true;
   return claim.client;
@@ -224,11 +225,23 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
     super(openAccountSql, fence, maxResidentVms);
   }
 
+  override read(personId: string) {
+    return boundedLookup.run(isAccountUpgradeStop(), () =>
+      super.read(personId),
+    );
+  }
+
+  override idleStopReceipt(binding: PersonVmBinding) {
+    return boundedLookup.run(isAccountUpgradeStop(), () =>
+      super.idleStopReceipt(binding),
+    );
+  }
+
   private async withBoundedClaim<T>(
     run: (work: (lease: VmLease) => Promise<T>) => Promise<T>,
     work: (lease: VmLease) => Promise<T>,
   ) {
-    const client = stop.exit(() => claimingLease.exit(this.openAccountSql));
+    const client = claimingLease.exit(this.openAccountSql);
     const setup = AbortSignal.timeout(sqlJoinMs);
     const abort = addAbortListener(
       setup,

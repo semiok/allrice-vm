@@ -865,9 +865,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       expect(proof).toMatchObject({ kind: 'vm-stopped', host });
       expect(await account.confirmStopped(proof!)).toBe(true);
     }
-    vm.createAdmissionHost({
-      openSql: () => database.createDedicatedDatabase(db),
-    });
+    vm.createAdmissionHost({ openSql });
     async function drain(options?: {
       authorize?: () => Promise<void>;
       beforeDispatch?: () => void | Promise<void>;

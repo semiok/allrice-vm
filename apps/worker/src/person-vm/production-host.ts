@@ -855,7 +855,10 @@ export function createProductionPersonVmHost(input: {
         // Keep the current scheduler responsible for any committed wake.
         if (wakeAt !== null) throw new PersonVmError('ACTIVITY_UNKNOWN');
       };
-      const openSql = () => createDedicatedDatabase(trustedDatabase);
+      const openSql = () =>
+        input.account
+          ? openAccountPhysicalSql(trustedDatabase)
+          : createDedicatedDatabase(trustedDatabase);
       const storeModel = createPostgresModelGatewayStore(
         trustedDatabase,
         (notify, onListen) => {
@@ -880,7 +883,7 @@ export function createProductionPersonVmHost(input: {
         ? AccountUpgradeVmStore
         : PostgresPersonVmStore;
       const store = new Store(
-        input.account ? () => openAccountPhysicalSql(trustedDatabase) : openSql,
+        openSql,
         input.account &&
           createAccountUpgradeLeaseFence(
             trustedDatabase,
