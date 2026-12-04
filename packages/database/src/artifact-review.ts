@@ -38,6 +38,10 @@ import type { TransactionSql } from 'postgres';
 import { businessDeliverablePredicate } from './organization-dashboard.ts';
 import { isBusinessDeliverable } from './workbench-file-personal.ts';
 import {
+  brandMediaAiDeliveryPattern,
+  brandMediaAiDeliveryPrefix,
+} from './brand-media/account-root.ts';
+import {
   requireTenantAdministrationAuthority,
   requireTenantAdministrationTarget,
 } from './tenant-administration.ts';
@@ -242,6 +246,7 @@ async function artifactRows(
     includeUnavailable?: boolean;
     businessOnly?: boolean;
     lockObjects?: boolean;
+    allowBrandMedia?: boolean;
   },
 ) {
   return db<
@@ -260,6 +265,7 @@ async function artifactRows(
         and (o.retention_until is null or o.retention_until>clock_timestamp())))
       and (${!delivery?.ownedRunIds} or a.run_id=any(${[...(delivery?.ownedRunIds ?? [])]}::uuid[]))
       and (${!delivery?.businessOnly} or a.version_id is null or a.kind in ('document','plan','file','changeset'))
+      and (${delivery?.allowBrandMedia === true} or coalesce(a.request_id,'') not like ${brandMediaAiDeliveryPattern})
       and (${artifactId}::uuid is null or v.id=${artifactId}::uuid)
       and (${runId}::uuid is null or a.run_id=${runId}::uuid)
       and (${includeToolResults} or coalesce(a.provenance->>'kind','') <> 'project_snapshot')
@@ -945,21 +951,8 @@ export async function listWorkbenchArtifacts(
     );
     const pageRows = rows.slice(0, 50),
       last = pageRows.at(-1);
-    const visible = [];
-    for (const row of pageRows) {
-      if (
-        !row.publication_call_id?.startsWith('brand-media:ai-delivery:') ||
-        (await artifactFileReadable(
-          tx,
-          context,
-          row.publication_call_id,
-          row.object_id,
-        ))
-      )
-        visible.push(mapArtifact(row));
-    }
     return {
-      artifacts: visible,
+      artifacts: pageRows.map(mapArtifact),
       nextCursor:
         rows.length > 50 && last
           ? { createdAt: last.cursor_created_at, id: last.id }
@@ -973,6 +966,7 @@ export async function readArtifact(
   sessionId: string,
   id: string,
   lockRead = false,
+  allowBrandMedia = false,
 ) {
   UuidSchema.parse(id);
   const [row] = await artifactRows(
@@ -988,7 +982,7 @@ export async function readArtifact(
     undefined,
     null,
     true,
-    { lockObjects: lockRead },
+    { lockObjects: lockRead, allowBrandMedia },
   );
   if (!row) fail('artifact_not_found');
   const artifact = mapArtifact(row);
@@ -1012,7 +1006,7 @@ async function artifactFileReadable(
   objectId: string,
   lockRead = false,
 ) {
-  if (publicationCallId?.startsWith('brand-media:ai-delivery:'))
+  if (publicationCallId?.startsWith(brandMediaAiDeliveryPrefix))
     return (await workbenchOriginFileAccess(context, objectId, db, lockRead))
       .canRead;
   const access = await workbenchFileAccess(context, objectId, db, lockRead);

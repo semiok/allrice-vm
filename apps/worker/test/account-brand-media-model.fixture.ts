@@ -40,6 +40,7 @@ export async function openBrandMediaModelFixture(input: {
   origin: string;
   signal: AbortSignal;
   stream: GatewayProvider['stream'];
+  verifyWireInput: (text: string) => void;
 }) {
   const { context, host, binding, runId, fixture, cleanup, signal } = input;
   const db = getDatabase();
@@ -68,7 +69,6 @@ export async function openBrandMediaModelFixture(input: {
     () => transport.close(),
   );
   const upstream = input.origin + '/fixture-brand-media-upstream';
-  const expectedRequests: { model: string; input: string }[] = [];
   const gateway = createModelGateway({
     ownerId: randomUUID(),
     authority: {
@@ -145,7 +145,6 @@ export async function openBrandMediaModelFixture(input: {
             )
             .join('\n'),
         };
-        expectedRequests.push(body);
         const response = await fetch(upstream, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -229,12 +228,14 @@ export async function openBrandMediaModelFixture(input: {
       if (request.url === '/fixture-brand-media-upstream') {
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(Buffer.from(chunk));
-        const body: unknown = JSON.parse(
-          Buffer.concat(chunks).toString('utf8'),
-        );
-        const expected = expectedRequests.shift();
-        expect(expected?.input).toBeTruthy();
-        expect(body).toEqual(expected);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          model?: unknown;
+          input?: unknown;
+        };
+        expect(body.model).toBe(model.model);
+        if (typeof body.input !== 'string' || !body.input)
+          throw Error('Missing input at the test model endpoint');
+        input.verifyWireInput(body.input);
         const event = JSON.stringify({
           type: 'response.completed',
           response: {

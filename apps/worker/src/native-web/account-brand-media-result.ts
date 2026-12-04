@@ -317,7 +317,12 @@ export async function deliverAccountBrandMedia(
         {
           usage: receipt?.usage ?? null,
           dispatchObserved,
-          httpStatus: failure?.httpStatus,
+          httpStatus:
+            receipt &&
+            'httpStatus' in receipt &&
+            typeof receipt.httpStatus === 'number'
+              ? receipt.httpStatus
+              : undefined,
           terminal: providerResult ? 'completed' : failure ? 'failed' : null,
           outcome:
             providerResult && joined

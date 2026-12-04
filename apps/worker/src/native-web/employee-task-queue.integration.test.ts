@@ -32,7 +32,6 @@ import {
 import {
   addEmployeeInstanceModule,
   assertDEntryAccountHostWriter,
-  assertBrandMediaToolSources,
   authenticateSession,
   closeDEntryAuthorityFeeds,
   commandBrandMediaUser,
@@ -41,6 +40,7 @@ import {
   readArtifact,
   listWorkbenchArtifacts,
   readWorkbenchFile,
+  listWorkspaceFiles,
   cancelBrandMediaAiRun,
   brandMediaAiThread,
   createChatSession,
@@ -117,6 +117,8 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import { readBrandMediaRecords } from '../../../../packages/database/src/brand-media/repository.ts';
+import { listDeliverableVersions } from '../../../../packages/database/src/execution/tool-broker.ts';
 import { readOfficialSkillSources } from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
 import {
   closeServer,
@@ -5634,21 +5636,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(readNative()).resolves.toMatchObject({
           body: { result: { items: [{ id: result.topic.id }] } },
         });
-        await db.begin(async (tx) => {
-          const current = await assertBrandMediaToolSources(
-            tx,
-            context,
-            root,
-            active.id,
-          );
-          current?.();
-        });
         await enterprise.revoke();
-        await expect(
-          db.begin((tx) =>
-            assertBrandMediaToolSources(tx, context, root, active.id),
-          ),
-        ).rejects.toThrow();
+        await expect(readNative()).resolves.toMatchObject({
+          body: { result: { view: 'topics', items: [] } },
+        });
         await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
           and owner_id=${root.personId} and instance_id=${root.employeeInstanceId}
@@ -5727,6 +5718,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       outputTokens: 21,
     });
     const enterprise = await publishBrandMediaReference(isolated, context);
+    const unselected = await publishBrandMediaReference(isolated, context, {
+      fileName: '另一项活动资料.txt',
+      text: '从未选中的企业资料：鹦鹉螺展品移交清单。',
+    });
     async function enqueue(input: BrandMediaAiInput) {
       const ticket = BrandMediaAiTicketSchema.parse({
         identity,
@@ -5787,6 +5782,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             output,
             expectedState: before ? 'conflict' : 'succeeded',
             attemptId: inbox.attemptId,
+            wireMaterials: {
+              include:
+                input.operation !== 'image' &&
+                (input.operation !== 'draft' || input.references?.length !== 0)
+                  ? [enterprise.text]
+                  : [],
+              exclude:
+                input.operation === 'draft' && input.references?.length === 0
+                  ? [enterprise.text, unselected.text]
+                  : [unselected.text],
+            },
           },
         );
         await prepared.finish(native.watch);
@@ -5876,6 +5882,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         sourceRunId: topics.receipt.id,
         references: [enterprise.pin],
       });
+      const modelScope = {
+        ...scope,
+        organizationId: root.organizationId,
+        ownerId: root.personId,
+      };
+      await expect(
+        db.begin((tx) =>
+          readBrandMediaRecords(
+            tx,
+            modelScope,
+            { ...scope, view: 'topics' },
+            false,
+            { ordinaryTool: true },
+          ),
+        ),
+      ).resolves.toMatchObject({ items: [], nextCursor: null });
       const draft = await submit(
         {
           operation: 'draft',
@@ -5905,6 +5927,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const original = await article();
       expect(original.references).toEqual([enterprise.pin]);
+      await expect(
+        db.begin((tx) =>
+          readBrandMediaRecords(
+            tx,
+            modelScope,
+            { ...scope, view: 'article', articleId },
+            false,
+            { ordinaryTool: true },
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'not_found' });
       const omitted = await submit(
         {
           operation: 'draft',
@@ -5993,8 +6026,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         readWorkbenchFile(context, derived.object_id, db),
       ).resolves.toMatchObject({ object: { id: derived.object_id } });
       await expect(
-        readArtifact(db, context, rewrite.binding.threadId, derived.id),
+        readArtifact(
+          db,
+          context,
+          rewrite.binding.threadId,
+          derived.id,
+          false,
+          true,
+        ),
       ).resolves.toMatchObject({ object: { id: derived.object_id } });
+      await expect(
+        readArtifact(db, context, rewrite.binding.threadId, derived.id),
+      ).rejects.toMatchObject({ code: 'artifact_not_found' });
+      const files = await listWorkspaceFiles(context, root.workspaceId);
+      expect(files.some(({ id }) => id === derived.object_id)).toBe(false);
+      await expect(
+        listDeliverableVersions({
+          context,
+          workspaceId: root.workspaceId,
+          objectId: derived.object_id,
+        }),
+      ).rejects.toMatchObject({ code: 'not_found' });
       const imageInput = {
         operation: 'image',
         articleId,
@@ -6182,7 +6234,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).rejects.toMatchObject({ code: 'not_found' });
       await expect(
         db.begin((tx) =>
-          readArtifact(tx, context, rewrite.binding.threadId, derived.id, true),
+          readArtifact(
+            tx,
+            context,
+            rewrite.binding.threadId,
+            derived.id,
+            true,
+            true,
+          ),
         ),
       ).rejects.toMatchObject({ code: 'artifact_not_found' });
       await expect(

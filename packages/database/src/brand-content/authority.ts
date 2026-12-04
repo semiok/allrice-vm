@@ -87,6 +87,7 @@ export async function assertBrandContentFile(
   file: BrandContentFileRef,
   image = false,
   lock = true,
+  purpose?: 'brand-media',
 ) {
   const [locked] = await tx`select id from allrice_storage_objects
     where id=${file.objectId} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
@@ -139,6 +140,8 @@ export async function assertBrandContentFile(
       brandContentPrincipal(context, scope),
       version.session_id,
       version.id,
+      false,
+      purpose === 'brand-media',
     );
     if (
       artifact.object.id !== file.objectId ||
@@ -188,9 +191,18 @@ export async function assertBrandContentImages(
   scope: Scope,
   images: BrandContentImage[],
   lock = true,
+  purpose?: 'brand-media',
 ) {
   for (const image of images) {
-    await assertBrandContentFile(tx, context, scope, image.file, true, lock);
+    await assertBrandContentFile(
+      tx,
+      context,
+      scope,
+      image.file,
+      true,
+      lock,
+      purpose,
+    );
     if (image.sourceKind === 'generated') {
       const [operation] = await tx<
         { result: { modelContent?: string }; session_id: string }[]

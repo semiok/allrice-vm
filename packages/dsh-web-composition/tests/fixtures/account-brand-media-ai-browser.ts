@@ -132,6 +132,15 @@ export async function openBrandMediaAiBrowserRunner(input: {
               output,
               expectedState: conflict ? 'conflict' : 'succeeded',
               attemptId: inbox.attemptId,
+              ...(operation !== 'image' && {
+                wireMaterials: {
+                  include: [
+                    input.referenceText,
+                    '本次门店活动的暗号是山茶拿铁。',
+                  ],
+                  exclude: [],
+                },
+              }),
             },
           );
           await prepared.finish(native.watch);

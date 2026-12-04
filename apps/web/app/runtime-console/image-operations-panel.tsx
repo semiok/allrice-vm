@@ -1,6 +1,7 @@
 'use client';
 import { AdminButton } from '../../components/admin/admin-ui';
 import { useState } from 'react';
+import type { CodexImageReceipt } from '@allrice/contracts';
 import styles from './image-operations-panel.module.css';
 type ImageOperation = {
   id: string;
@@ -10,12 +11,15 @@ type ImageOperation = {
   organizationName: string;
   createdAt: string;
   errorCode: string | null;
-  usage: {
-    inputTokens: number;
-    outputTokens: number;
-    cachedInputTokens: number | null;
-  } | null;
+  usage: CodexImageReceipt['usage'];
 };
+function knownTokens(usage: ImageOperation['usage']) {
+  if (!usage) return null;
+  if (usage.totalTokens !== undefined) return usage.totalTokens;
+  return usage.inputTokens !== null && usage.outputTokens !== null
+    ? usage.inputTokens + usage.outputTokens
+    : null;
+}
 const statusLabels = {
   running: '处理中',
   succeeded: '已完成',
@@ -91,11 +95,7 @@ export function ImageOperationsPanel() {
                   </td>
                   <td>{item.imageModel}</td>
                   <td>
-                    {item.usage
-                      ? (
-                          item.usage.inputTokens + item.usage.outputTokens
-                        ).toLocaleString()
-                      : '待核对'}
+                    {knownTokens(item.usage)?.toLocaleString() ?? '待核对'}
                   </td>
                   <td>{new Date(item.createdAt).toLocaleString('zh-CN')}</td>
                 </tr>

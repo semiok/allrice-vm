@@ -37,6 +37,7 @@ import {
   readArtifactBytes,
 } from './artifact-review.ts';
 import { businessDeliverablePredicate } from './organization-dashboard.ts';
+import { brandMediaAiObject } from './brand-media/account-root.ts';
 import {
   accountRunRootScope,
   isDEntryNativeDeliveryAttempt,
@@ -692,8 +693,9 @@ export async function prepareReferenceUpload(
         throw new ReferenceLibraryError('invalid_content');
       const [origin] = await tx<
         { owner_id: string }[]
-      >`select owner_id from allrice_storage_objects
-        where id=${binding.originObjectId} and organization_id=${context.organizationId} for share`;
+      >`select o.owner_id from allrice_storage_objects o
+        where o.id=${binding.originObjectId} and o.organization_id=${context.organizationId}
+          and not ${brandMediaAiObject(tx, 'o')} for share of o`;
       if (!origin) throw new DataAccessError('not_found');
       sourceOwnership = {
         scope: 'personal',

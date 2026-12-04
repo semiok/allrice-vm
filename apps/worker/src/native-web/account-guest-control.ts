@@ -1052,7 +1052,13 @@ export function createAccountGuestBrandMedia(
           'read-brand-media-grant',
           { id: agent.id },
           active,
-        );
+        ).catch((error: unknown) => {
+          active.throwIfAborted();
+          if (!(error instanceof TypeError)) throw error;
+          logAccountBrandMediaUnavailable('grant-http');
+          return null;
+        });
+        if (!response) return null;
         if (!response.ok) {
           await response.body?.cancel();
           logAccountBrandMediaUnavailable('grant-http', response.status);

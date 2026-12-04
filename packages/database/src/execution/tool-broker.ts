@@ -19,6 +19,7 @@ import {
 } from '@allrice/contracts';
 
 import { DataAccessError } from '../data.ts';
+import { brandMediaAiObject } from '../brand-media/account-root.ts';
 import { parseOfficeDeliveryReceiptForObject } from '../office-delivery-receipt.ts';
 import { getDatabase } from '../core/client.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
@@ -847,6 +848,7 @@ export async function listDeliverableVersions(input: {
       and version.organization_id = ${input.context.organizationId}
       and version.workspace_id = ${workspaceId}
       and object.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'object')}
   `;
   const anchor = anchors[0];
   if (!anchor) throw new DataAccessError('not_found');
@@ -867,6 +869,7 @@ export async function listDeliverableVersions(input: {
       and version.workspace_id = ${workspaceId}
       and version.series_id = ${anchor.series_id}
       and object.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'object')}
       and (
         version.owner_id = ${input.context.actor.id}
         or object.visibility <> 'private'

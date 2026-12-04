@@ -7,6 +7,7 @@ import {
   type WorkbenchFileSharing,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import { brandMediaAiDeliveryPattern } from './brand-media/account-root.ts';
 import {
   readContentPrincipal,
   getContentAccess,
@@ -198,7 +199,7 @@ export async function workbenchOriginFileAccess(
       left join allrice_d_entry_task_queue q on q.id=a.run_id and q.source='prompt'
         and q.organization_id=a.organization_id and q.workspace_id=a.workspace_id and q.person_id=a.owner_id
       where v.object_id=o.id and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
-        and v.owner_id=o.owner_id and a.request_id like 'brand-media:ai-delivery:%'
+        and v.owner_id=o.owner_id and a.request_id like ${brandMediaAiDeliveryPattern}
       limit 1
     ) as brand_media from allrice_storage_objects o
     join allrice_workspaces w on w.id=o.workspace_id and w.archived_at is null

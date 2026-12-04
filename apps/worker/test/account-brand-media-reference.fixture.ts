@@ -18,6 +18,7 @@ import {
 export async function publishBrandMediaReference(
   fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>,
   viewer: RequestContext,
+  document?: { fileName: string; text: string },
 ) {
   const { db } = fixture;
   const { organizationId, workspaceId } = viewer;
@@ -33,8 +34,9 @@ export async function publishBrandMediaReference(
     workspaceId,
   });
   if (!publisher) throw Error('Missing reference fixture publisher login');
-  const fileName = '冬季活动品牌指南.txt';
-  const text = '企业资料验收标记：冬季赠品只在周三上午十点领取。';
+  const fileName = document?.fileName ?? '冬季活动品牌指南.txt';
+  const text =
+    document?.text ?? '企业资料验收标记：冬季赠品只在周三上午十点领取。';
   const { sourceId, revisionId } = await publishReference(
     publisher,
     {

@@ -60,6 +60,10 @@ export async function openBrandMediaNativeFixture(input: {
       output: BrandMediaAiOutput;
       expectedState: string;
       attemptId: string;
+      wireMaterials?: {
+        include: readonly string[];
+        exclude: readonly string[];
+      };
     };
   };
   let turn: Turn | undefined;
@@ -281,6 +285,14 @@ export async function openBrandMediaNativeFixture(input: {
         origin,
         signal,
         stream,
+        verifyWireInput(text) {
+          const material = turn?.ai?.wireMaterials;
+          if (!material || turn?.rounds !== 0) return;
+          for (const expected of material.include)
+            expect(text).toContain(expected);
+          for (const excluded of material.exclude)
+            expect(text).not.toContain(excluded);
+        },
       });
     }
     const verify = (checking: AbortSignal) =>

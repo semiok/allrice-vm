@@ -1,5 +1,6 @@
 import type { TransactionSql } from 'postgres';
 import type { getDatabase } from './core/client.ts';
+import { brandMediaAiDeliveryPattern } from './brand-media/account-root.ts';
 
 export type PersonalFileDatabase =
   ReturnType<typeof getDatabase> | TransactionSql;
@@ -9,6 +10,7 @@ export type PersonalFileDatabase =
 export function businessDeliverablePredicate(db: PersonalFileDatabase) {
   return db`(
     (a.version_id is not null and a.kind in ('document','plan','file')
+      and coalesce(a.request_id,'') not like ${brandMediaAiDeliveryPattern}
       and coalesce(a.provenance->>'kind','') <> 'project_snapshot')
     or (a.version_id is null and not (
       coalesce(dv.change_summary,'') like 'Tool result %; Run %; call %'

@@ -106,7 +106,10 @@ export type CodexImageFailureReceipt = z.infer<
   typeof CodexImageFailureReceiptSchema
 >;
 export const CodexImageUnknownReceiptSchema =
-  CodexImageFailureReceiptSchema.extend({ status: z.literal('unknown') });
+  CodexImageFailureReceiptSchema.extend({
+    status: z.literal('unknown'),
+    httpStatus: z.number().int().min(100).max(599).optional(),
+  });
 export type CodexImageUnknownReceipt = z.infer<
   typeof CodexImageUnknownReceiptSchema
 >;

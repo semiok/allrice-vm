@@ -59,7 +59,10 @@ import {
   type BrandMediaScope,
 } from './repository.ts';
 import { BrandMediaError } from './errors.ts';
-import { accountBrandMediaRoot } from './account-root.ts';
+import {
+  accountBrandMediaRoot,
+  brandMediaAiDeliveryPrefix,
+} from './account-root.ts';
 import { readBrandMediaSourceDeadline } from './delivery-access.ts';
 import { readPlatformModelSettings } from '../providers/platform-model-settings.ts';
 import {
@@ -266,7 +269,15 @@ async function resolveWritingSources(
     file: Parameters<typeof assertBrandContentFile>[3],
   ) => {
     await holdFileAuthority(tx, context, scope, file, true);
-    return assertBrandContentFile(tx, context, scope, file);
+    return assertBrandContentFile(
+      tx,
+      context,
+      scope,
+      file,
+      false,
+      true,
+      'brand-media',
+    );
   };
   const body = sources.body ? (await readFile(sources.body)).object : undefined;
   async function readPin(pin: BrandMediaArticle['references'][number]) {
@@ -984,7 +995,7 @@ export async function publishBrandMediaAiFile<T>(
   const threadId = brandMediaAiThread(ticket);
   const checksum =
     'sha256:' + createHash('sha256').update(artifact.bytes).digest('hex');
-  const requestId = `brand-media:ai-delivery:${runId}:${artifact.format}`;
+  const requestId = `${brandMediaAiDeliveryPrefix}${runId}:${artifact.format}`;
   const hash = createHash('sha256').update(requestId).digest('hex');
   const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
   const object: StorageObject = {

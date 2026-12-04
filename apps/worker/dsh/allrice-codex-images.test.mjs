@@ -143,17 +143,14 @@ describe('Codex image transport', () => {
           }),
       );
       const receipt = generateCodexImage(models, params, request);
-      if (status === 500)
-        await expect(receipt).rejects.toThrow('IMAGE_RESULT_UNKNOWN');
-      else
-        await expect(receipt).resolves.toEqual({
-          status: 'failed',
-          httpStatus: status,
-          workModel: params.workModel,
-          imageModel: params.imageModel,
-          requestId: 'fixture-refusal',
-          usage: null,
-        });
+      await expect(receipt).resolves.toEqual({
+        status: status === 500 ? 'unknown' : 'failed',
+        httpStatus: status,
+        workModel: params.workModel,
+        imageModel: params.imageModel,
+        requestId: 'fixture-refusal',
+        usage: null,
+      });
       expect(request).toHaveBeenCalledTimes(1);
     },
   );

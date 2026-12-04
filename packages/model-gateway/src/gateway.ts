@@ -227,10 +227,7 @@ export type PreparedModelReferences = {
   withCurrent(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
-    dispatch: (
-      transaction?: Sql,
-      assertSourcesCurrent?: () => void,
-    ) => Promise<void>,
+    dispatch: (transaction?: Sql) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
 };
@@ -736,39 +733,23 @@ export function createModelGateway(options: {
                   !accountDispatch
                     ? undefined
                     : async (active, authority, dispatch, locked) => {
-                        const wire = (
-                          transaction?: Sql,
-                          assertSourcesCurrent?: () => void,
-                        ) => {
-                          const sendAuthorized: typeof dispatch = (
-                            tx,
-                            assertAccountCurrent,
-                          ) =>
-                            dispatch(tx, () => {
-                              assertAccountCurrent?.();
-                              assertSourcesCurrent?.();
-                            });
-                          return accountDispatch
+                        const wire = (transaction?: Sql) =>
+                          accountDispatch
                             ? accountDispatch(
                                 binding,
                                 active,
                                 authority,
                                 input.reasoningEffort,
-                                sendAuthorized,
+                                dispatch,
                                 transaction,
                               )
-                            : sendAuthorized(transaction);
-                        };
+                            : dispatch(transaction);
                         const send = (transaction?: Sql) =>
                           references
                             ? references.withCurrent(
                                 active,
                                 authority,
-                                (joined, assertSourcesCurrent) =>
-                                  wire(
-                                    joined ?? transaction,
-                                    assertSourcesCurrent,
-                                  ),
+                                (joined) => wire(joined ?? transaction),
                                 transaction,
                               )
                             : wire(transaction);

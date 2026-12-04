@@ -4,6 +4,7 @@ import {
   brandMediaRelease,
 } from '@allrice/contracts';
 import { DataAccessError } from '../data.ts';
+import { brandMediaAiDeliveryPattern } from './account-root.ts';
 import type { ContentIdentity } from '../content-maintenance.ts';
 import {
   EmployeeModuleError,
@@ -164,7 +165,7 @@ export async function readBrandMediaSourceDeadline(
       select child.id from source_objects s
         join allrice_deliverable_versions v on v.object_id=s.id
         join allrice_workbench_artifacts a on a.version_id=v.id
-          and a.request_id like 'brand-media:ai-delivery:%'
+          and a.request_id like ${brandMediaAiDeliveryPattern}
         join allrice_d_entry_task_queue q on q.id=a.run_id
         cross join lateral (
           select (q.input#>>'{brandMediaAi,sources,body,objectId}')::uuid as id

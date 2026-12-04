@@ -203,11 +203,10 @@ export function createEmployeeBrandMediaClient(
       };
     },
     async referenceName(pin: BrandMediaArticle['references'][number]) {
-      const reference =
-        pin.origin === 'reference'
-          ? await selectEnterpriseMaterial(pin)
-          : await fileInfo(pin.file);
-      return reference.fileName;
+      if (pin.origin !== 'reference')
+        return (await fileInfo(pin.file)).fileName;
+      const reference = await selectEnterpriseMaterial(pin);
+      return `${reference.fileName} · v${reference.revision}`;
     },
     async aiRuns() {
       return z.array(BrandMediaAiRunSchema).parse(await json('/ai'));

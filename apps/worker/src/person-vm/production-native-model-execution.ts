@@ -3994,16 +3994,13 @@ export function createProductionNativeModelExecution(
                   account.session.organizationId,
                 );
                 const joined = tx as unknown as NonNullable<typeof transaction>;
-                const send = async (
-                  current = joined,
-                  assertSourcesCurrent?: () => void,
-                ) => {
+                const send = async (current = joined) => {
                   if (!('savepoint' in current)) return reject();
                   await business.withDispatch(
                     signal,
                     async (scopedTx, scoped) => {
                       await assertFileSkill(scoped, scopedTx);
-                      await dispatch(current, assertSourcesCurrent);
+                      await dispatch(current);
                     },
                     current as unknown as BusinessTransaction,
                   );

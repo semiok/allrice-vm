@@ -12,7 +12,6 @@ import {
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
   readAccountBrandMediaGrant,
-  assertBrandMediaToolSources,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   withDEntryBusinessAuthority,
@@ -134,10 +133,7 @@ export function createProductionAccountSearchAuthority(
       const source = { kind: 'human' as const, context };
       async function assertCurrent(
         current: AbortSignal,
-        write?: (
-          signal: AbortSignal,
-          assertSourcesCurrent?: () => void,
-        ) => Promise<void>,
+        write?: (signal: AbortSignal) => Promise<void>,
       ) {
         const active = AbortSignal.any([current, signal]);
         active.throwIfAborted();
@@ -182,11 +178,7 @@ export function createProductionAccountSearchAuthority(
             )
               throw deny();
             verifying.throwIfAborted();
-            const assertSourcesCurrent = proof.brandMediaGrant
-              ? await assertBrandMediaToolSources(tx, context, session, taskId)
-              : undefined;
-            assertSourcesCurrent?.();
-            if (write) await write(verifying, assertSourcesCurrent);
+            if (write) await write(verifying);
           },
         );
         active.throwIfAborted();

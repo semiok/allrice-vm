@@ -164,10 +164,7 @@ export async function runWithOwnedNativeFetch<T>(
   operation: () => Promise<T>,
   withRequestWrite?: (
     signal: AbortSignal,
-    write: (
-      signal: AbortSignal,
-      assertSourcesCurrent?: () => void,
-    ) => Promise<void>,
+    write: (signal: AbortSignal) => Promise<void>,
   ) => Promise<void>,
 ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
   const owner = createOwnedModelTransport(randomUUID());
@@ -255,10 +252,7 @@ async function fetchWithRequestWrite(
   signal: AbortSignal,
   withWrite: (
     signal: AbortSignal,
-    write: (
-      signal: AbortSignal,
-      assertSourcesCurrent?: () => void,
-    ) => Promise<void>,
+    write: (signal: AbortSignal) => Promise<void>,
   ) => Promise<void>,
 ) {
   const stop = new AbortController();
@@ -268,11 +262,9 @@ async function fetchWithRequestWrite(
     releaseBody = resolve;
   });
   let writing: AbortSignal | undefined;
-  let assertSourcesCurrent: (() => void) | undefined;
   const wire = observeNativeClose(() => {
     if (!writing) throw new ModelGatewayError('AUTHORIZATION_DENIED');
     writing.throwIfAborted();
-    assertSourcesCurrent?.();
   }, true);
   const guarded = body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
@@ -291,10 +283,9 @@ async function fetchWithRequestWrite(
   };
   try {
     await waitForWire(wire.headersReady, active, sending);
-    await withWrite(active, async (proof, verifySources) => {
+    await withWrite(active, async (proof) => {
       if (writing) throw new ModelGatewayError('AUTHORIZATION_DENIED');
       writing = AbortSignal.any([proof, active, AbortSignal.timeout(3_000)]);
-      assertSourcesCurrent = verifySources;
       releaseBody();
       try {
         await waitForWire(wire.bodyCompleted, writing, sending);

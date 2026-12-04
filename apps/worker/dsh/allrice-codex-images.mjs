@@ -96,16 +96,16 @@ export async function generateCodexImage(models, params, request = fetch) {
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    if ([400, 401, 403, 404, 429].includes(response.status))
-      return {
-        status: 'failed',
-        httpStatus: response.status,
-        workModel: params.workModel,
-        imageModel: params.imageModel,
-        requestId: response.headers.get('x-request-id')?.slice(0, 200) ?? null,
-        usage: null,
-      };
-    throw Error('IMAGE_RESULT_UNKNOWN');
+    return {
+      status: [400, 401, 403, 404, 429].includes(response.status)
+        ? 'failed'
+        : 'unknown',
+      httpStatus: response.status,
+      workModel: params.workModel,
+      imageModel: params.imageModel,
+      requestId: response.headers.get('x-request-id')?.slice(0, 200) ?? null,
+      usage: null,
+    };
   }
   let imageBase64;
   let imageFailed = false;

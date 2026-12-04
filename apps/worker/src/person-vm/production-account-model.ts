@@ -12,7 +12,6 @@ import {
 import {
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
-  assertBrandMediaToolSources,
   lockBrandMediaAiSettlement,
   readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
@@ -619,7 +618,6 @@ export function createProductionAccountModel(
     };
     const exactTaskId = task.id;
     const exactClaimId = task.claimId;
-    const inheritedMaterial = Boolean(parent || task.source === 'delegation');
     const brandMediaAi = task.input.brandMediaAi;
     if (
       brandMediaAi &&
@@ -722,13 +720,6 @@ export function createProductionAccountModel(
         subagentGrantRetry?.assertCurrent();
       }
       await assertTeamGrant(signal, tx);
-      if (tx && !brandMediaAi && (wanted.brandMediaGrant || inheritedMaterial))
-        assertSourcesCurrent = await assertBrandMediaToolSources(
-          tx,
-          context,
-          teamEmployee,
-          exactTaskId,
-        );
       if (teamReturnTask && tx) {
         try {
           await assertAccountTeamReturn(
@@ -909,7 +900,6 @@ export function createProductionAccountModel(
       lockVocationalAdmission,
       lockPluginModelDispatch:
         brandMediaAi ||
-        inheritedMaterial ||
         teamReturnTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
