@@ -735,7 +735,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 switch (++phase.rootCalls) {
                   case 1:
                     expect(schemas).toEqual(
-                      expect.arrayContaining(['subagent', ...marketNames]),
+                      expect.arrayContaining([
+                        'subagent',
+                        'send_message',
+                        'interrupt_agent',
+                        'list_agents',
+                        ...marketNames,
+                      ]),
                     );
                     chunks = [
                       toolCall('subagent', {
