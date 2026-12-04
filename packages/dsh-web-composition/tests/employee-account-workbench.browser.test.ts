@@ -7730,8 +7730,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await detailEntry('数据分析', '团队任务').count()).toBe(0);
           await closeDetails('数据分析');
           expect(
-            await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
-          ).toEqual([{ roots: 2 }]);
+            await db`select
+              count(*) filter (where marker.resource_id is null)::int as visible,
+              count(*) filter (where marker.resource_id is not null)::int as brand_media
+              from allrice_d_entry_employee_sessions s
+              left join lateral (
+                select a.resource_id from allrice_audit_events a
+                where a.resource_id=s.thread_id and a.organization_id=s.organization_id
+                  and a.workspace_id=s.workspace_id and a.actor_id=s.person_id
+                  and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
+                limit 1
+              ) marker on true where s.person_id=${viewerId}`,
+          ).toEqual([{ visible: 2, brand_media: 5 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           const employeeA = await requireEmployeePanelsAccess(
             context,

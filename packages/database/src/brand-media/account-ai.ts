@@ -29,12 +29,18 @@ import {
 import { allocateWorkbenchFileName } from '../workbench-file-name.ts';
 import { DataAccessError } from '../data.ts';
 import { assertBrandContentFile } from '../brand-content/authority.ts';
-import { brandContentDigest } from '../brand-content/rules.ts';
 import {
+  BrandContentError,
+  brandContentDigest,
+} from '../brand-content/rules.ts';
+import {
+  ReferenceSelectionUnavailableError,
   readReferenceSelection,
   retrieveReferenceKnowledgeInTransaction,
 } from '../reference-runtime.ts';
 import {
+  assertArticle,
+  holdFileAuthority,
   requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
   type DEntryBrandMediaAccess,
@@ -189,15 +195,52 @@ export async function assertBrandMediaAiTicket(
     tx,
   );
   await requireCapabilities(tx, ticket);
-  if (runId && ticket.sources)
-    await resolveWritingSources(tx, context, scope, ticket.sources);
-  if (
-    runId &&
-    (await readBrandMediaAiReceipt(tx, scope, runId))?.state === 'cancelled'
-  )
-    throw deny();
+  if (runId) {
+    if (
+      !ticket.sources &&
+      (ticket.input.operation === 'draft' ||
+        ticket.input.operation === 'rewrite')
+    )
+      throw new BrandMediaError('source_reference_invalid');
+    if (
+      (await readBrandMediaAiReceipt(tx, scope, runId))?.state === 'cancelled'
+    )
+      throw deny();
+    if (ticket.sources)
+      await resolveWritingSources(tx, context, scope, ticket.sources);
+  }
   signal.throwIfAborted();
   return ticket;
+}
+
+/** Rows and source ACLs are pinned by the preceding ticket check. Expiry
+ * still moves with the clock, so the transport checks the deadline at write. */
+export async function readBrandMediaAiSourceDeadline(
+  tx: TransactionSql,
+  { sources }: BrandMediaAiTicket,
+) {
+  if (!sources) return;
+  const objects = sources.body ? [sources.body.objectId] : [];
+  const revisions: string[] = [];
+  for (const pin of sources.references) {
+    if (pin.origin === 'reference') revisions.push(pin.revisionId);
+    else objects.push(pin.file.objectId);
+  }
+  if (!objects.length && !revisions.length) return;
+  const started = performance.now();
+  const [remaining] = await tx<{ ms: number | null }[]>`
+    select extract(epoch from (min(retention_until)-clock_timestamp()))::float8 * 1000 as ms
+    from allrice_storage_objects
+    where id=any(${objects}::uuid[]) or id in (
+      select file_object_id from allrice_knowledge_revisions
+      where id=any(${revisions}::uuid[])
+    )`;
+  if (remaining?.ms == null) return;
+  const deadline = started + remaining.ms;
+  return () => {
+    if (performance.now() >= deadline)
+      throw new BrandMediaError('source_unavailable');
+  };
 }
 
 async function resolveWritingSources(
@@ -206,14 +249,18 @@ async function resolveWritingSources(
   scope: BrandMediaScope,
   sources: NonNullable<BrandMediaAiTicket['sources']>,
 ) {
-  const body = sources.body
-    ? (await assertBrandContentFile(tx, context, scope, sources.body)).object
-    : undefined;
+  const readFile = async (
+    file: NonNullable<NonNullable<BrandMediaAiTicket['sources']>['body']>,
+  ) => {
+    await holdFileAuthority(tx, context, scope, file, true);
+    return assertBrandContentFile(tx, context, scope, file);
+  };
+  const body = sources.body ? (await readFile(sources.body)).object : undefined;
   const references = await Promise.all(
     sources.references.map(async (pin) => {
       if (pin.origin !== 'reference')
         return {
-          file: await assertBrandContentFile(tx, context, scope, pin.file),
+          file: await readFile(pin.file),
         };
       const reference = await readReferenceSelection(
         context,
@@ -242,6 +289,12 @@ async function writingMaterial(
     scope,
     sources,
   );
+  if (
+    references.some(
+      ({ reference }) => reference && !reference.readCapabilities.text,
+    )
+  )
+    throw new BrandMediaError('source_text_unavailable');
   const selections = references.flatMap(({ reference }) =>
     reference?.readCapabilities.text ? [reference.selection] : [],
   );
@@ -385,7 +438,7 @@ type TaskRow = {
   image_status: 'running' | 'unknown' | 'succeeded' | 'failed' | null;
 };
 
-function project(row: TaskRow): BrandMediaAiRun {
+function project(row: TaskRow, includeDraft = false): BrandMediaAiRun {
   const { input } = BrandMediaAiTicketSchema.parse(row.data);
   const response = row.response
     ? brandMediaReceipt.parse(row.response)
@@ -399,6 +452,7 @@ function project(row: TaskRow): BrandMediaAiRun {
   ].includes(row.state);
   const imagePending =
     row.image_status === 'running' || row.image_status === 'unknown';
+  const cancelling = response?.state === 'cancelled' && active;
   return BrandMediaAiRunSchema.parse({
     id: row.id,
     input,
@@ -412,8 +466,12 @@ function project(row: TaskRow): BrandMediaAiRun {
             : row.state === 'succeeded'
               ? 'failed'
               : row.state,
-    ...response,
-    ...(imagePending && { canCancel: false }),
+    ...(response && {
+      state: cancelling ? 'cancelling' : response.state,
+      ...(response.articleId && { articleId: response.articleId }),
+      ...(includeDraft && response.draft && { draft: response.draft }),
+    }),
+    ...((imagePending || cancelling) && { canCancel: false }),
   });
 }
 
@@ -448,13 +506,7 @@ export function lockBrandMediaAiSettlement(tx: TransactionSql, id: string) {
   return tx`select pg_advisory_xact_lock(hashtextextended(${resultKey(id)},0))`;
 }
 
-function rows(
-  tx: TransactionSql,
-  scope: BrandMediaScope,
-  revision: number,
-  employeeRevision: number,
-  employeeVersionId: string,
-) {
+function rows(tx: TransactionSql, scope: BrandMediaScope, revision?: number) {
   return tx`select q.id, q.state, q.input->'brandMediaAi' as data, ledger.response,
       image.status as image_status
     from allrice_d_entry_task_queue q
@@ -465,9 +517,33 @@ function rows(
       and image.organization_id=q.organization_id and image.workspace_id=q.workspace_id
       and image.owner_id=q.person_id and image.call_id='brand-media:ai-image'
     where ${scopeWhere(tx, scope)}
-      and q.input->'brandMediaAi'->>'bindingRevision'=${String(revision)}
-      and q.input#>>'{brandMediaAi,identity,employeeRevision}'=${String(employeeRevision)}
-      and q.input#>>'{brandMediaAi,identity,employeeVersionId}'=${employeeVersionId}`;
+      ${revision === undefined ? tx`` : tx`and q.input->'brandMediaAi'->>'bindingRevision'=${String(revision)}`}`;
+}
+
+async function projectReadable(
+  tx: TransactionSql,
+  context: RequestContext,
+  scope: BrandMediaScope,
+  row: TaskRow,
+) {
+  const result = project(row, true);
+  if (!result.draft) return result;
+  const { sources } = BrandMediaAiTicketSchema.parse(row.data);
+  try {
+    if (sources) {
+      await resolveWritingSources(tx, context, scope, sources);
+      return result;
+    }
+  } catch (error) {
+    if (
+      !(error instanceof BrandContentError) &&
+      !(error instanceof DataAccessError) &&
+      !(error instanceof ReferenceSelectionUnavailableError) &&
+      !(error instanceof BrandMediaError)
+    )
+      throw error;
+  }
+  return project(row);
 }
 
 export function readBrandMediaAiRuns(
@@ -482,10 +558,9 @@ export function readBrandMediaAiRuns(
     });
     await requireDEntryBrandMediaReadAccess(context, scope, access, tx);
     if (conflicts) {
-      await readArticle(tx, scope, conflicts.articleId);
-      const history = await tx<
-        TaskRow[]
-      >`${rows(tx, scope, bindingRevision, identity.employeeRevision, identity.employeeVersionId)}
+      const article = await readArticle(tx, scope, conflicts.articleId);
+      await assertArticle(tx, context, scope, article, false);
+      const history = await tx<TaskRow[]>`${rows(tx, scope, bindingRevision)}
         and ledger.response->>'articleId'=${conflicts.articleId}
         and ledger.response->>'state'='conflict' and ledger.response ? 'draft'
         ${
@@ -498,16 +573,20 @@ export function readBrandMediaAiRuns(
             : tx``
         }
         order by q.position desc limit 10`;
+      const result = await Promise.all(
+        history.map((row) => projectReadable(tx, context, scope, row)),
+      );
       access.signal.throwIfAborted();
-      return history.map(project);
+      return result;
     }
-    const runs = await tx<
-      TaskRow[]
-    >`${rows(tx, scope, bindingRevision, identity.employeeRevision, identity.employeeVersionId)}
-      order by (q.state in ('queued','reserved','dispatching','running','recovering') and ledger.response is null) desc,
+    const runs = await tx<TaskRow[]>`${rows(tx, scope, bindingRevision)}
+      order by (q.state in ('queued','reserved','dispatching','running','recovering')) desc,
         q.position desc limit 40`;
+    const result = await Promise.all(
+      runs.map((row) => projectReadable(tx, context, scope, row)),
+    );
     access.signal.throwIfAborted();
-    return runs.map(project);
+    return result;
   });
 }
 
@@ -515,30 +594,20 @@ export async function findBrandMediaAiRun(
   tx: TransactionSql,
   ticket: BrandMediaAiTicket,
 ) {
-  const { identity, bindingRevision, input } = ticket;
+  const { bindingRevision, input } = ticket;
   const scope = brandMediaAiScope(ticket);
-  const candidates = await tx<TaskRow[]>`${rows(
-    tx,
-    scope,
-    bindingRevision,
-    identity.employeeRevision,
-    identity.employeeVersionId,
-  )}
+  const candidates = await tx<TaskRow[]>`${rows(tx, scope)}
     and (q.request_id=${input.requestId} or
-      (q.state in ('queued','reserved','dispatching','running','recovering','uncertain')
-        and ledger.response is null and q.input->>'brandMediaAiTarget'=${targetKey(input)}))
+      ((q.state in ('queued','reserved','dispatching','running','recovering','uncertain')
+        or image.status in ('running','unknown'))
+        and q.input->>'brandMediaAiTarget'=${targetKey(input)}))
     order by (q.request_id=${input.requestId}) desc, q.position desc limit 1`;
   const run = candidates[0];
-  if (!run) {
-    const [unsettled] = await tx`select 1 from allrice_d_entry_task_queue q
-      join allrice_image_operations image on image.run_id=q.id
-        and image.organization_id=q.organization_id and image.workspace_id=q.workspace_id
-        and image.owner_id=q.person_id and image.call_id='brand-media:ai-image'
-      where ${scopeWhere(tx, scope)} and q.input->>'brandMediaAiTarget'=${targetKey(input)}
-        and image.status in ('running','unknown') limit 1`;
-    if (unsettled) throw new BrandMediaError('generation_busy');
-    return null;
-  }
+  if (!run) return null;
+  if (
+    BrandMediaAiTicketSchema.parse(run.data).bindingRevision !== bindingRevision
+  )
+    throw new BrandMediaError('generation_busy');
   const result = project(run);
   if (
     brandContentDigest({ ...result.input, requestId: input.requestId }) !==
@@ -618,13 +687,8 @@ export function cancelBrandMediaAiRun(
       identity: { ...identity, threadId: identity.threadId! },
     });
     await lockBrandMediaAiSettlement(tx, id);
-    const [row] = await tx<TaskRow[]>`${rows(
-      tx,
-      scope,
-      bindingRevision,
-      identity.employeeRevision,
-      identity.employeeVersionId,
-    )} and q.id=${id}`;
+    const query = rows(tx, scope, bindingRevision);
+    const [row] = await tx<TaskRow[]>`${query} and q.id=${id}`;
     if (!row) throw new BrandMediaError('not_found');
     const run = project(row);
     if (run.state !== 'queued' && run.state !== 'running') return run;
@@ -633,7 +697,8 @@ export function cancelBrandMediaAiRun(
       where id=${id} and state='queued'`;
     access.signal.throwIfAborted();
     await writeReceipt(tx, scope, id, { state: 'cancelled' });
-    return { ...run, state: 'cancelled' as const };
+    const [updated] = await tx<TaskRow[]>`${query} and q.id=${id}`;
+    return project(updated!);
   });
 }
 

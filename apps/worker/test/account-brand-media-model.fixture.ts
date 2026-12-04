@@ -198,6 +198,7 @@ export async function openBrandMediaModelFixture(input: {
   );
   cleanup.push(() => installed.close());
   return {
+    sessions,
     async handle(request: IncomingMessage, response: ServerResponse) {
       if (request.url === '/fixture-brand-media-upstream') {
         request.resume();

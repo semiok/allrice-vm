@@ -29,7 +29,7 @@ const metadata = {
 
 describe('Codex image provider receipts', () => {
   afterEach(() => vi.resetAllMocks());
-  it.each(['success', 'failed', 'invalid'] as const)(
+  it.each(['success', 'failed', 'unknown', 'invalid'] as const)(
     'handles %s receipt and closes the owned client without retry',
     async (mode) => {
       const raw =
@@ -37,7 +37,7 @@ describe('Codex image provider receipts', () => {
           ? { ...metadata, imageBase64: 'cG5n' }
           : {
               ...metadata,
-              status: 'failed',
+              status: mode === 'unknown' ? 'unknown' : 'failed',
               ...(mode === 'invalid' ? { imageBase64: 'cG5n' } : {}),
             };
       const generateCodexImage = vi.fn(async () => raw);
@@ -58,6 +58,11 @@ describe('Codex image provider receipts', () => {
           retryable: false,
           receipt: raw,
         });
+      } else if (mode === 'unknown') {
+        await expect(requestCodexImage(input)).rejects.toMatchObject({
+          code: 'IMAGE_RESULT_UNKNOWN',
+          receipt: raw,
+        });
       } else {
         await expect(requestCodexImage(input)).rejects.toMatchObject({
           code: 'IMAGE_RESULT_UNKNOWN',
@@ -68,4 +73,46 @@ describe('Codex image provider receipts', () => {
       expect(close).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('keeps observed usage if the stream ends after an image item without completion', async () => {
+    const { generateCodexImage } = await import(
+      new URL('../dsh/allrice-codex-images.mjs', import.meta.url).href
+    );
+    const token = Buffer.from(
+      JSON.stringify({
+        'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' },
+      }),
+    ).toString('base64url');
+    const frames = [
+      {
+        type: 'response.output_item.done',
+        item: {
+          type: 'image_generation_call',
+          status: 'completed',
+          result: 'cG5n',
+        },
+      },
+      {
+        type: 'response.incomplete',
+        response: { usage: { input_tokens: 3, output_tokens: 2 } },
+      },
+    ];
+    await expect(
+      generateCodexImage(
+        {
+          getAuth: async () => ({
+            auth: { apiKey: 'fixture.' + token + '.fixture' },
+          }),
+        },
+        { ...input.configuration, prompt: input.prompt },
+        async () =>
+          new Response(
+            frames
+              .map((frame) => 'data: ' + JSON.stringify(frame) + '\n\n')
+              .join(''),
+            { headers: { 'x-request-id': metadata.requestId } },
+          ),
+      ),
+    ).resolves.toEqual({ ...metadata, status: 'unknown' });
+  });
 });

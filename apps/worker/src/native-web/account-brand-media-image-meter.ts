@@ -23,9 +23,15 @@ export async function readBrandMediaImageModel(
   connectionId: string,
 ) {
   const { identity } = ticket;
-  const [model] = await tx<{ binding: ModelCallBinding }[]>`
-    select c.binding from allrice_model_gateway_calls c
+  const [model] = await tx<{ binding: ModelCallBinding; owner_id: string }[]>`
+    select c.binding, attempt.owner_id from allrice_model_gateway_calls c
     join allrice_d_entry_task_queue q on q.id=${runId}
+    join lateral (
+      select a.owner_id from allrice_model_gateway_attempts a
+      where a.call_id=c.id and a.receipt->>'outcome'='closed'
+        and a.receipt->>'terminal'='completed'
+      order by a.closed_at desc limit 1
+    ) attempt on true
     where c.organization_id=${identity.organizationId} and c.person_id=${identity.personId}
       and c.binding#>>'{execution,runId}'=${runId}
       and c.binding->>'allriceThreadRef'=${brandMediaAiThread(ticket)}
@@ -37,11 +43,9 @@ export async function readBrandMediaImageModel(
       and c.binding#>>'{native,attemptKind}'='assistant'
       and c.binding->>'provider'='openai-codex'
       and c.binding#>>'{accountModelSelection,connectionId}'=${connectionId}
-      and exists(select 1 from allrice_model_gateway_attempts a where a.call_id=c.id
-        and a.receipt->>'outcome'='closed' and a.receipt->>'terminal'='completed')
     order by c.created_at desc limit 1`;
   if (!model) throw new DataAccessError('authorization_denied');
-  return model.binding;
+  return { ...model.binding, ownerId: model.owner_id };
 }
 
 type Usage = {
@@ -51,7 +55,7 @@ type Usage = {
 };
 
 export async function openBrandMediaImageMeter(
-  source: ModelCallBinding,
+  { ownerId, ...source }: ModelCallBinding & { ownerId: string },
   operationId: string,
   model: string,
   description: string,
@@ -82,7 +86,7 @@ export async function openBrandMediaImageMeter(
     id: randomUUID(),
     callId,
     personId: source.vm.personId,
-    ownerId: 'brand-media-image:' + operationId,
+    ownerId,
     kind: 'model',
     protocol: 'openai-responses',
   };
@@ -123,6 +127,7 @@ export async function openBrandMediaImageMeter(
       await store.reconcileOwner(
         attempt.ownerId,
         'brand-media-relay-joined:' + operationId,
+        attempt.id,
       );
   };
 }

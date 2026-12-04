@@ -69,6 +69,7 @@ export async function openBrandMediaRelay(
   endpoints: readonly string[],
   dispatch: BrandMediaDispatch,
   ownerSignal?: AbortSignal,
+  options?: { once: true },
 ) {
   ownerSignal?.throwIfAborted();
   const allowed = new Map(
@@ -128,6 +129,7 @@ export async function openBrandMediaRelay(
       outgoing.writeHead(403).end();
       return;
     }
+    if (options?.once) fenced = true;
 
     const stopped = new AbortController();
     const signal = AbortSignal.any([active, stopped.signal]);

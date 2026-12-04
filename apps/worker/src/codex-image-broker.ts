@@ -1,7 +1,9 @@
 import {
   CodexImageReceiptSchema,
   CodexImageFailureReceiptSchema,
+  CodexImageUnknownReceiptSchema,
   type CodexImageFailureReceipt,
+  type CodexImageUnknownReceipt,
   type PlatformModelConfiguration,
 } from '@allrice/contracts';
 import { createCodexProviderClient } from './codex-search-broker.js';
@@ -23,17 +25,44 @@ export class CodexImageGenerationFailedError extends HandlerError {
   }
 }
 
-export async function requestCodexImage(input: {
-  configuration: PlatformModelConfiguration;
-  prompt: string;
-  source?: { mediaType: string; data: string };
-  signal?: AbortSignal;
-  subscriptionSlot?: 1 | 2;
-  dispatchBrandMedia?: BrandMediaDispatch;
-}) {
+export class CodexImageOutcomeUnknownError extends HandlerError {
+  constructor(readonly receipt: CodexImageUnknownReceipt) {
+    super(
+      'IMAGE_RESULT_UNKNOWN',
+      '图片服务未返回完整回执，结果待核对。',
+      false,
+    );
+  }
+}
+
+type ImageClient = Pick<
+  Awaited<ReturnType<typeof createCodexProviderClient>>,
+  'close' | 'generateCodexImage'
+>;
+type ImageTransport = {
+  createClient(
+    ...args: Parameters<typeof createCodexProviderClient>
+  ): Promise<ImageClient>;
+  openRelay: typeof openBrandMediaRelay;
+};
+
+export async function requestCodexImage(
+  input: {
+    configuration: PlatformModelConfiguration;
+    prompt: string;
+    source?: { mediaType: string; data: string };
+    signal?: AbortSignal;
+    subscriptionSlot?: 1 | 2;
+    dispatchBrandMedia?: BrandMediaDispatch;
+  },
+  transport: ImageTransport = {
+    createClient: createCodexProviderClient,
+    openRelay: openBrandMediaRelay,
+  },
+) {
   if (input.signal?.aborted)
     throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
-  const client = await createCodexProviderClient(
+  const client = await transport.createClient(
     'codex-images',
     input.subscriptionSlot && input.signal
       ? {
@@ -61,10 +90,11 @@ export async function requestCodexImage(input: {
       if (input.signal?.aborted)
         throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
       if (input.dispatchBrandMedia)
-        relay = await openBrandMediaRelay(
+        relay = await transport.openRelay(
           [brandMediaCodexEndpoint],
           input.dispatchBrandMedia,
           input.signal,
+          { once: true },
         );
       const result = await client.generateCodexImage({
         workModel: input.configuration.workModel,
@@ -76,9 +106,16 @@ export async function requestCodexImage(input: {
       const failure = CodexImageFailureReceiptSchema.safeParse(result);
       if (failure.success)
         throw new CodexImageGenerationFailedError(failure.data);
+      const uncertain = CodexImageUnknownReceiptSchema.safeParse(result);
+      if (uncertain.success)
+        throw new CodexImageOutcomeUnknownError(uncertain.data);
       return CodexImageReceiptSchema.parse(result);
     } catch (error) {
-      if (error instanceof CodexImageGenerationFailedError) throw error;
+      if (
+        error instanceof CodexImageGenerationFailedError ||
+        error instanceof CodexImageOutcomeUnknownError
+      )
+        throw error;
       if (error instanceof HandlerError && error.code === 'IMAGE_CANCELED')
         throw error;
       const message = error instanceof Error ? error.message : '';

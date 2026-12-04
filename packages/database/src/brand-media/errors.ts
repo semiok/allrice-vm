@@ -7,6 +7,7 @@ export class BrandMediaError extends Error {
       | 'generation_busy'
       | 'image_channel_unavailable'
       | 'source_too_long'
+      | 'source_text_unavailable'
       | 'invalid_state'
       | 'source_unavailable'
       | 'source_changed'

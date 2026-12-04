@@ -687,7 +687,9 @@ export function createDEntryAccountWorkbenchHandlers(
             image_channel_unavailable:
               '当前员工没有可用的受管配图渠道。请确认平台已启用配图，并使用已授权的 Codex 渠道。',
             source_too_long:
-              '稿件正文超出单次 AI 改稿上限。请拆分原稿后再生成。',
+              '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
+            source_text_unavailable:
+              '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
             source_unavailable: '原稿或参考资料已不可用，请重新选择。',
             source_changed: '原稿或参考资料已更新，请核对最新版本。',
             module_unavailable: '当前员工的品牌自媒体授权已撤回。',

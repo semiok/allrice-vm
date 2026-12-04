@@ -109,6 +109,7 @@ export async function generateCodexImage(models, params, request = fetch) {
   let imageBase64;
   let imageFailed = false;
   let completed = false;
+  let interrupted = false;
   let usage = null;
   let total = 0;
   let pending = '';
@@ -123,12 +124,32 @@ export async function generateCodexImage(models, params, request = fetch) {
     } catch {
       throw Error('IMAGE_RESULT_INVALID');
     }
-    if (
+    const interruption =
       event.type === 'error' ||
       event.type === 'response.failed' ||
-      event.type === 'response.incomplete'
-    )
-      throw Error('IMAGE_GENERATION_FAILED');
+      event.type === 'response.incomplete';
+    if (interruption || event.type === 'response.completed') {
+      interrupted ||= interruption;
+      completed ||= !interruption;
+      const u = event.response?.usage;
+      if (
+        Number.isSafeInteger(u?.input_tokens) &&
+        u.input_tokens >= 0 &&
+        Number.isSafeInteger(u?.output_tokens) &&
+        u.output_tokens >= 0
+      ) {
+        usage = {
+          inputTokens: u.input_tokens,
+          outputTokens: u.output_tokens,
+          cachedInputTokens:
+            Number.isSafeInteger(u.input_tokens_details?.cached_tokens) &&
+            u.input_tokens_details.cached_tokens >= 0
+              ? u.input_tokens_details.cached_tokens
+              : null,
+        };
+      }
+    }
+    if (interrupted) return;
     if (
       event.type === 'response.output_item.done' &&
       event.item?.type === 'image_generation_call'
@@ -148,26 +169,6 @@ export async function generateCodexImage(models, params, request = fetch) {
         throw Error('IMAGE_RESULT_INVALID');
       imageBase64 = event.item.result;
     }
-    if (event.type === 'response.completed') {
-      completed = true;
-      const u = event.response?.usage;
-      if (
-        Number.isSafeInteger(u?.input_tokens) &&
-        u.input_tokens >= 0 &&
-        Number.isSafeInteger(u?.output_tokens) &&
-        u.output_tokens >= 0
-      ) {
-        usage = {
-          inputTokens: u.input_tokens,
-          outputTokens: u.output_tokens,
-          cachedInputTokens:
-            Number.isSafeInteger(u.input_tokens_details?.cached_tokens) &&
-            u.input_tokens_details.cached_tokens >= 0
-              ? u.input_tokens_details.cached_tokens
-              : null,
-        };
-      }
-    }
   };
   try {
     for await (const chunk of response.body) {
@@ -181,19 +182,16 @@ export async function generateCodexImage(models, params, request = fetch) {
       }
     }
     consume((pending + decoder.decode()).trim());
-  } catch (error) {
-    throw Error(
-      ['IMAGE_RESULT_INVALID', 'IMAGE_GENERATION_FAILED'].includes(
-        error?.message,
-      )
-        ? error.message
-        : 'IMAGE_RESULT_UNKNOWN',
-    );
+  } catch {
+    interrupted = true;
   }
-  if (!completed || (!imageBase64 && !imageFailed))
-    throw Error('IMAGE_RESULT_UNKNOWN');
+  if (!completed || (!imageBase64 && !imageFailed)) interrupted = true;
   return {
-    ...(imageBase64 ? { imageBase64 } : { status: 'failed' }),
+    ...(interrupted
+      ? { status: 'unknown' }
+      : imageBase64
+        ? { imageBase64 }
+        : { status: 'failed' }),
     workModel: params.workModel,
     imageModel: params.imageModel,
     requestId: response.headers.get('x-request-id')?.slice(0, 200) ?? null,

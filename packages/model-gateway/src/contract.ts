@@ -314,7 +314,11 @@ export interface ModelGatewayStore {
   attempts(callId: string): Promise<readonly ModelAttemptReceipt[]>;
   usage(personId: string, organizationId: string): Promise<RuntimeRunUsage>;
   /** Internal owner port; public caller goes through ModelGatewayPort.reconcileOwner. */
-  reconcileOwner(ownerId: string, evidenceRef: string): Promise<number>;
+  reconcileOwner(
+    ownerId: string,
+    evidenceRef: string,
+    attemptId?: string,
+  ): Promise<number>;
 }
 export interface UsageLedgerPort {
   summarize(

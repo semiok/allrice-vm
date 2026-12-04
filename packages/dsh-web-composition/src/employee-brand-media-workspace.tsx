@@ -501,6 +501,7 @@ function ArticleDetail({
         </form>
       )}
       {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
+      {aiStatus(aiRuns.find(({ input }) => input.operation === 'draft'))}
       {aiEnabled && (
         <BrandMediaAiHistory articleId={article.id} client={client} />
       )}
@@ -974,7 +975,7 @@ export function EmployeeBrandMediaWorkspace({
     }, new Map<string, BrandMediaAiRun>()),
     ([, run]) => run,
   );
-  function aiStatus(run: BrandMediaAiRun | undefined) {
+  function aiStatus(run: BrandMediaAiRun | undefined, inArticle = false) {
     if (!run) return null;
     return (
       <BrandMediaAiStatus
@@ -985,7 +986,7 @@ export function EmployeeBrandMediaWorkspace({
           void ai.start({ ...run.input, requestId: crypto.randomUUID() })
         }
         open={
-          run.articleId && run.input.operation === 'draft'
+          !inArticle && run.articleId && run.input.operation === 'draft'
             ? () => openArticle(run.articleId!)
             : undefined
         }
@@ -1053,7 +1054,7 @@ export function EmployeeBrandMediaWorkspace({
               ((tab === 'topics' || (tab === 'articles' && !selected)) &&
                 input.operation === 'draft'),
           )
-          .map(aiStatus)}
+          .map((run) => aiStatus(run))}
         {(context?.error || collection?.error) && (
           <BrandMediaReadError
             message={context?.error ?? collection?.error ?? ''}
@@ -1277,10 +1278,11 @@ export function EmployeeBrandMediaWorkspace({
                 aiEnabled={Boolean(loginSessionId)}
                 aiRuns={latestAiRuns.filter(
                   (run) =>
-                    'articleId' in run.input &&
-                    run.input.articleId === article.id,
+                    run.articleId === article.id ||
+                    ('articleId' in run.input &&
+                      run.input.articleId === article.id),
                 )}
-                aiStatus={aiStatus}
+                aiStatus={(run) => aiStatus(run, true)}
                 rewrite={(instructions) =>
                   ai.start({
                     operation: 'rewrite',

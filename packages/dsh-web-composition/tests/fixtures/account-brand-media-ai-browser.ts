@@ -1,4 +1,4 @@
-import { vi } from 'vitest';
+import { expect } from 'vitest';
 import type {
   BrandMediaAiOutput,
   BrandMediaAiTicket,
@@ -11,13 +11,10 @@ import {
   readPlatformModelSettings,
   type DEntryTaskQueue,
 } from '@allrice/database';
-import {
-  brandMediaFixturePng,
-  enqueueBrandMediaFixture,
-} from '../../../../apps/worker/test/account-brand-media-ai.fixture';
+import { enqueueBrandMediaFixture } from '../../../../apps/worker/test/account-brand-media-ai.fixture';
 import { openBrandMediaControlFixture } from '../../../../apps/worker/test/account-brand-media-control.fixture';
 import { openBrandMediaNativeFixture } from '../../../../apps/worker/test/account-brand-media-native.fixture';
-import * as images from '../../../../apps/worker/src/codex-image-broker';
+import { openBrandMediaImageFixture } from '../../../../apps/worker/test/account-brand-media-image.fixture';
 
 type Host = Parameters<typeof openBrandMediaControlFixture>[0];
 type Store = Parameters<typeof openBrandMediaControlFixture>[1];
@@ -43,18 +40,10 @@ export async function openBrandMediaAiBrowserRunner(input: {
   process.env.ALLRICE_STORAGE_ROOT = input.storageRoot;
   await db`update allrice_platform_model_settings
     set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
-  const image = vi
-    .spyOn(images, 'requestCodexImage')
-    .mockImplementation(async (request) => {
-      await request.dispatchBrandMedia?.(async () => {});
-      return {
-        imageBase64: brandMediaFixturePng,
-        requestId: 'browser-fixture-image',
-        workModel: request.configuration.workModel,
-        imageModel: 'gpt-image-2.5-flare',
-        usage: { inputTokens: 12, outputTokens: 24, cachedInputTokens: null },
-      };
-    });
+  const image = await openBrandMediaImageFixture({
+    requestId: 'browser-fixture-image',
+    outputTokens: 24,
+  });
   type Gate = { release: () => void; done: Promise<void> };
   const gates = new Map<string, Gate>();
   return {
@@ -130,19 +119,38 @@ export async function openBrandMediaAiBrowserRunner(input: {
             ticket.input.requestId,
             true,
             async (id, cursor) => {
-              await inbox.accept(id, cursor, false);
+              await inbox.acceptObserved(native.watch, id, cursor);
               await gate.promise;
             },
             {
               text,
               output,
               expectedState: conflict ? 'conflict' : 'succeeded',
+              attemptId: inbox.attemptId,
             },
           );
+          await prepared.finish(native.watch);
+          if (operation === 'image')
+            expect(
+              await db`select a.receipt->'usage' as usage from allrice_model_gateway_attempts a
+                join allrice_model_gateway_calls c on c.id=a.call_id
+                where c.binding#>>'{execution,runId}'=${prepared.task.id}
+                  and c.binding->>'model'='gpt-image-2.5-flare'`,
+            ).toEqual([
+              {
+                usage: {
+                  inputTokens: 12,
+                  outputTokens: 24,
+                  totalTokens: 36,
+                  cachedInputTokens: null,
+                  usageComplete: true,
+                  cacheUsageKnown: false,
+                },
+              },
+            ]);
         } finally {
           await native.close();
         }
-        await prepared.finish();
       })();
       void done.catch(() => {});
       gates.set(prepared.task.id, { release: gate.resolve, done });
@@ -163,9 +171,8 @@ export async function openBrandMediaAiBrowserRunner(input: {
       for (const gate of gates.values()) gate.release();
       try {
         await Promise.allSettled([...gates.values()].map(({ done }) => done));
-        await relay.close();
+        await Promise.all([image.close(), relay.close()]);
       } finally {
-        image.mockRestore();
         if (oldRoot === undefined) delete process.env.ALLRICE_STORAGE_ROOT;
         else process.env.ALLRICE_STORAGE_ROOT = oldRoot;
         await db`update allrice_platform_model_settings set configuration=${db.json(configuration)} where singleton`;

@@ -2370,7 +2370,11 @@ export function createProductionStageAAccountControl(input: {
       async readCheckpoint(task, acceptance, signal) {
         if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
         const teamReturn = task.input.teamReturnToLead === true;
-        const { binding } = await taskOrigin(entry, task, teamReturn);
+        const { binding } = await taskOrigin(
+          entry,
+          task,
+          teamReturn || Boolean(task.input.brandMediaAi),
+        );
         return readCheckpoint(
           binding,
           task.requestId,
@@ -2509,14 +2513,23 @@ export function createProductionStageAAccountControl(input: {
           readBrandMediaAiReceipt(tx, scope, task.id),
         );
         if (receipt?.state === 'cancelled') {
-          const { binding } = await taskOrigin(entry, task);
-          await call(
-            entry,
-            'cancel-brand-media',
-            { binding, requestId: task.requestId },
-            signal,
-            owner,
-          );
+          const observed = await observeCurrentTask(task, signal);
+          if (observed.kind === 'failed' || observed.kind === 'succeeded')
+            return observed;
+          try {
+            const { binding } = await taskOrigin(entry, task, true);
+            await call(
+              entry,
+              'cancel-brand-media',
+              { binding, requestId: task.requestId },
+              signal,
+              owner,
+            );
+          } catch {
+            // A denied or lost stop reply cannot seal a paid turn. Continue
+            // reading the durable native terminal even after assignment loss.
+            signal.throwIfAborted();
+          }
         }
       }
       return observeCurrentTask(task, signal);

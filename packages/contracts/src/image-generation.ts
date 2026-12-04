@@ -93,3 +93,8 @@ export const CodexImageFailureReceiptSchema = CodexImageReceiptSchema.omit({
 export type CodexImageFailureReceipt = z.infer<
   typeof CodexImageFailureReceiptSchema
 >;
+export const CodexImageUnknownReceiptSchema =
+  CodexImageFailureReceiptSchema.extend({ status: z.literal('unknown') });
+export type CodexImageUnknownReceipt = z.infer<
+  typeof CodexImageUnknownReceiptSchema
+>;

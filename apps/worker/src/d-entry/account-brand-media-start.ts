@@ -22,6 +22,10 @@ import {
 import { LocalStorageAdapter } from '@allrice/storage';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import { readKnowledgeText } from '../knowledge.js';
+import {
+  extractReferenceDocumentBytes,
+  verifiedDocumentBytes,
+} from '../reference-processing.js';
 
 type AccountRuntime = ReturnType<typeof createStageAAccountPersonVm>;
 type BrandMediaHost = Pick<AccountRuntime, 'openWorkbenchRoot' | 'store'> & {
@@ -78,19 +82,38 @@ export async function startAccountBrandMedia(
       throw new BrandMediaError('source_too_long');
   }
   const references = [...(material?.excerpts ?? [])];
+  let referenceCharacters = references.reduce(
+    (size, { content }) => size + content.length,
+    0,
+  );
   for (const [index, file] of (material?.files ?? []).entries()) {
     signal.throwIfAborted();
     const textFile =
       file.object.mediaType.startsWith('text/') ||
       file.object.mediaType === 'application/json';
-    references.push({
-      label: '参考资料 ' + (index + 1),
-      content:
-        textFile && file.object.sizeBytes <= 32_000
-          ? await readKnowledgeText(storage, file.object, true)
-          : '此资料版本已关联，当前生成无法读取其正文。',
-    });
+    const label = '参考资料 ' + (index + 1);
+    let content: string;
+    try {
+      content = textFile
+        ? await readKnowledgeText(storage, file.object, true)
+        : (
+            await extractReferenceDocumentBytes(
+              await verifiedDocumentBytes(storage, file.object, signal),
+              file.object.mediaType,
+              label,
+              signal,
+            )
+          ).text;
+    } catch {
+      signal.throwIfAborted();
+      throw new BrandMediaError('source_text_unavailable');
+    }
+    if (!content.trim()) throw new BrandMediaError('source_text_unavailable');
+    referenceCharacters += content.length;
+    references.push({ label, content });
   }
+  if (referenceCharacters > brandMediaAiDraftLimit)
+    throw new BrandMediaError('source_too_long');
   const prompt = brandMediaAiPrompt(frozen, {
     ...brief,
     ...(previousText !== undefined && { previousText }),

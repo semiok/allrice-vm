@@ -3622,7 +3622,7 @@ export function createProductionNativeModelExecution(
               JSON.stringify(call) !== JSON.stringify(entry.call)
             )
               return reject();
-            await lock(
+            return lock(
               AbortSignal.any([signal, entry.delivery]),
               tx as BusinessTransaction,
             );
@@ -3638,7 +3638,7 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           const current = AbortSignal.any([signal, entry.delivery]);
-          await entry.account.lockAdmission(
+          return entry.account.lockAdmission(
             current,
             transaction as BusinessTransaction,
           );

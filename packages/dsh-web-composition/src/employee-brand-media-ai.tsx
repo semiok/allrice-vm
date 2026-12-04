@@ -10,7 +10,11 @@ import type { BrandMediaClient } from './employee-brand-media-files';
 import css from './employee-brand-media.module.css';
 
 export function brandMediaAiActive(run: BrandMediaAiRun) {
-  return run.state === 'queued' || run.state === 'running';
+  return (
+    run.state === 'queued' ||
+    run.state === 'running' ||
+    run.state === 'cancelling'
+  );
 }
 
 function runMessage({ input, state }: BrandMediaAiRun) {
@@ -26,6 +30,7 @@ function runMessage({ input, state }: BrandMediaAiRun) {
     {
       queued: '等待生成',
       running: '生成中…',
+      cancelling: '正在取消并确认结算…',
       succeeded: {
         topics: '已加入选题库',
         draft: '稿件已保存',
@@ -55,6 +60,7 @@ export function useBrandMediaAiRuns(
   const [actionError, setActionError] = useState('');
   const currentRuns = useRef<BrandMediaAiRun[]>([]);
   const version = useRef(0);
+  const reading = useRef<AbortSignal | undefined>(undefined);
   const request = useRef(false);
   const failure = useCallback(
     (cause: unknown) => {
@@ -68,6 +74,8 @@ export function useBrandMediaAiRuns(
     [signal, unavailable],
   );
   const refresh = useCallback(async () => {
+    if (signal.aborted || reading.current === signal) return;
+    reading.current = signal;
     const before = ++version.current;
     try {
       const result = await client.aiRuns();
@@ -87,6 +95,8 @@ export function useBrandMediaAiRuns(
       setReadError('');
     } catch (cause) {
       if (before === version.current) failure(cause);
+    } finally {
+      if (reading.current === signal) reading.current = undefined;
     }
   }, [client, failure, reload, signal]);
 
@@ -183,7 +193,7 @@ export function BrandMediaAiStatus({
         )}
       </span>
       <span className={css.actions}>
-        {pending && run.canCancel !== false && (
+        {pending && run.state !== 'cancelling' && run.canCancel !== false && (
           <Button size="sm" variant="outline" onClick={cancel}>
             取消生成
           </Button>

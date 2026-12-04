@@ -286,14 +286,16 @@ export function createPostgresModelGatewayStore(
         ).map(fromRow),
       );
     },
-    async reconcileOwner(ownerId, evidenceRef) {
+    async reconcileOwner(ownerId, evidenceRef, attemptId) {
       if (!evidenceRef.trim())
         throw new ModelGatewayError('AUTHORIZATION_DENIED');
       return db.begin(async (tx) => {
         const rows = await tx<
           AttemptRow[]
         >`select * from allrice_model_gateway_attempts
-          where owner_id=${ownerId} and (closed_at is null or
+          where owner_id=${ownerId}
+            and (${attemptId ?? null}::uuid is null or id=${attemptId ?? null}::uuid)
+            and (closed_at is null or
             (receipt->>'outcome'='unknown' and recovery_evidence_ref is null))
           order by id for update`;
         for (const row of rows) {

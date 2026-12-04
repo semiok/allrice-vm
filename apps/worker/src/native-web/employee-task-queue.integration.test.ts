@@ -152,11 +152,8 @@ import {
 } from './account-team-return-authority.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
-import {
-  brandMediaFixturePng,
-  enqueueBrandMediaFixture,
-} from '../../test/account-brand-media-ai.fixture.js';
-import * as codexImages from '../codex-image-broker.js';
+import { enqueueBrandMediaFixture } from '../../test/account-brand-media-ai.fixture.js';
+import { openBrandMediaImageFixture } from '../../test/account-brand-media-image.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import type { NativeWebOwner } from './owner.js';
@@ -5699,18 +5696,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       db,
       f.jobId,
     );
-    const model = vi
-      .spyOn(codexImages, 'requestCodexImage')
-      .mockImplementation(async (request) => {
-        await request.dispatchBrandMedia?.(async () => {});
-        return {
-          imageBase64: brandMediaFixturePng,
-          requestId: 'fixture-image-response',
-          workModel: request.configuration.workModel,
-          imageModel: 'gpt-image-2.5-flare',
-          usage: { inputTokens: 12, cachedInputTokens: null, outputTokens: 21 },
-        };
-      });
+    const imageProvider = await openBrandMediaImageFixture({
+      requestId: 'fixture-image-response',
+      outputTokens: 21,
+    });
     async function enqueue(input: BrandMediaAiInput) {
       const ticket = BrandMediaAiTicketSchema.parse({
         identity,
@@ -5759,15 +5748,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           input.requestId,
           true,
           async (id, cursor) => {
-            await inbox.accept(id, cursor, false);
+            await inbox.acceptObserved(native.watch, id, cursor);
             await before?.();
           },
           {
             text: prepared.text,
             output,
             expectedState: before ? 'conflict' : 'succeeded',
+            attemptId: inbox.attemptId,
           },
         );
+        await prepared.finish(native.watch);
       } finally {
         await native.close();
       }
@@ -5775,7 +5766,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ({ id }) => id === task.id,
       );
       expect(receipt).toBeDefined();
-      await prepared.finish();
       return { receipt: receipt!, binding };
     }
     try {
@@ -5905,7 +5895,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(enqueue(imageInput)).rejects.toMatchObject({
         code: 'image_channel_unavailable',
       });
-      expect(model).not.toHaveBeenCalled();
+      expect(imageProvider.provider).not.toHaveBeenCalled();
       await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
       const image = await submit(imageInput, { image: true });
       expect(image.receipt.state).toBe('succeeded');
@@ -5935,7 +5925,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
         },
       ]);
-      expect(model).toHaveBeenCalledTimes(1);
+      expect(imageProvider.provider).toHaveBeenCalledExactlyOnceWith(
+        '冬季门店画面',
+      );
       const pending = await enqueue({
         operation: 'topics',
         direction: '取消',
@@ -5973,6 +5965,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         cursor: 5,
       };
       await inbox.accept(request.messageId, request.cursor);
+      expect(
+        await cancelBrandMediaAiRun(context, access, revoked.task.id),
+      ).toMatchObject({ state: 'cancelling', canCancel: false });
+      await expect(
+        enqueue({
+          operation: 'topics',
+          direction: '未结算时防止重复生成',
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: 'generation_busy' });
       await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where instance_id=${root.employeeInstanceId} and module_id=${brandMediaRelease.moduleId}`;
       await expect(
@@ -5987,9 +5989,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await db`select id from allrice_brand_media_topics where source_run_id=${revoked.task.id}`,
       ).toEqual([]);
     } finally {
-      model.mockRestore();
       try {
-        await relay.close();
+        await Promise.all([imageProvider.close(), relay.close()]);
       } finally {
         await db`update allrice_platform_model_settings set configuration=${db.json(imageConfiguration)} where singleton`;
         if (oldStorageRoot === undefined)

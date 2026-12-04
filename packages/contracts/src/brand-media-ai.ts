@@ -72,6 +72,7 @@ export const BrandMediaAiRunSchema = z.strictObject({
   state: z.enum([
     'queued',
     'running',
+    'cancelling',
     'succeeded',
     'failed',
     'uncertain',

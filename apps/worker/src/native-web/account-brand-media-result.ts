@@ -4,6 +4,7 @@ import {
   PlatformModelConfigurationSchema,
   type BrandMediaAiOutput,
   type BrandMediaAiTicket,
+  type CodexImageReceipt,
 } from '@allrice/contracts';
 import {
   BrandMediaError,
@@ -16,6 +17,7 @@ import {
   prepareBrandMediaAiInput,
   publishBrandMediaAiFile,
   readBrandMediaAiReceipt,
+  readDEntryAccountModelSelection,
   readPlatformModelSettings,
   recordBrandMediaAiUnknown,
   settleBrandMediaAi,
@@ -24,6 +26,7 @@ import {
 } from '@allrice/database';
 import {
   CodexImageGenerationFailedError,
+  CodexImageOutcomeUnknownError,
   requestCodexImage,
 } from '../codex-image-broker.js';
 import { accountBrandMediaStorage } from '../d-entry/account-brand-media-start.js';
@@ -44,12 +47,11 @@ type Authority = <T>(
 ) => Promise<T>;
 
 const invalid = () => new BrandMediaError('source_reference_invalid');
-const imageFailureCodes = new Set([
+const imageRefusalCodes = new Set([
   'IMAGE_AUTH_REQUIRED',
   'IMAGE_SEND_AUTHORITY_DENIED',
   'IMAGE_RATE_LIMITED',
   'IMAGE_MODEL_UNAVAILABLE',
-  'IMAGE_GENERATION_FAILED',
 ]);
 
 /** The caller holds the current account Guest and A5 proof for the native
@@ -146,16 +148,10 @@ export async function deliverAccountBrandMedia(
   let settleMeter:
     Awaited<ReturnType<typeof openBrandMediaImageMeter>> | undefined;
   let dispatchObserved: boolean | null = false;
-  let providerCompleted = false;
+  type ProviderReceipt = Pick<CodexImageReceipt, 'usage' | 'requestId'>;
+  let providerResult: ProviderReceipt | undefined;
 
-  async function recordProvider(receipt: {
-    usage: {
-      inputTokens: number;
-      cachedInputTokens: number | null;
-      outputTokens: number;
-    } | null;
-    requestId: string | null;
-  }) {
+  async function recordProvider(receipt: ProviderReceipt) {
     // Accounting evidence belongs to the provider effect already incurred,
     // even if access was withdrawn before results could be attached.
     await db`update allrice_image_operations set usage=${receipt.usage ? db.json(receipt.usage) : null},
@@ -182,6 +178,19 @@ export async function deliverAccountBrandMedia(
           current(tx, async (context) => {
             await prepareBrandMediaAiInput(tx, context, ticket, signal);
             await lockDEntryAccountModelSelection(tx, ticket.identity);
+            const saved = await readDEntryAccountModelSelection(
+              ticket.identity,
+              tx,
+              true,
+            );
+            if (
+              saved &&
+              (saved.connectionId !== claim.codex.connectionId ||
+                saved.selected.model !== claim.model.model ||
+                saved.selected.reasoningEffort !==
+                  claim.model.accountModelSelection?.reasoningEffort)
+            )
+              throw new DataAccessError('authorization_denied');
             if (
               (await readPlatformModelSettings(tx, true)).revision !==
               claim.revision
@@ -212,8 +221,7 @@ export async function deliverAccountBrandMedia(
           }),
         ),
     });
-    providerCompleted = true;
-    await recordProvider(result);
+    providerResult = result;
     await settleMeter({
       usage: result.usage,
       dispatchObserved,
@@ -222,6 +230,7 @@ export async function deliverAccountBrandMedia(
       relayJoined: true,
     });
     settleMeter = undefined;
+    await recordProvider(result);
     const file = await write(
       decodeGeneratedPng(result.imageBase64).bytes,
       'png',
@@ -238,26 +247,35 @@ export async function deliverAccountBrandMedia(
   } catch (error) {
     const failure =
       error instanceof CodexImageGenerationFailedError ? error.receipt : null;
-    if (failure) await recordProvider(failure);
+    const receipt =
+      providerResult ??
+      failure ??
+      (error instanceof CodexImageOutcomeUnknownError ? error.receipt : null);
     const code =
       error instanceof Error && 'code' in error ? String(error.code) : '';
     const joined =
-      failure !== null ||
-      imageFailureCodes.has(code) ||
+      receipt !== null ||
+      imageRefusalCodes.has(code) ||
       code === 'IMAGE_RESULT_UNKNOWN' ||
       code === 'IMAGE_CANCELED' ||
       code === 'IMAGE_RESULT_INVALID';
     const known =
-      !providerCompleted &&
-      (dispatchObserved === false || imageFailureCodes.has(code));
-    if (settleMeter && !providerCompleted)
-      await settleMeter({
-        usage: failure?.usage ?? null,
-        dispatchObserved,
-        terminal: failure ? 'failed' : null,
-        outcome: known && joined ? 'failed' : 'unknown',
-        relayJoined: joined,
-      });
+      !providerResult &&
+      (dispatchObserved === false ||
+        failure !== null ||
+        imageRefusalCodes.has(code));
+    await settleMeter?.({
+      usage: receipt?.usage ?? null,
+      dispatchObserved,
+      terminal: providerResult ? 'completed' : failure ? 'failed' : null,
+      outcome: providerResult
+        ? 'closed'
+        : known && joined
+          ? 'failed'
+          : 'unknown',
+      relayJoined: joined,
+    });
+    if (receipt) await recordProvider(receipt);
     await db`update allrice_image_operations set status=${known ? 'failed' : 'unknown'},
       completed_at=now(),error_code=${known ? code : 'IMAGE_RESULT_UNKNOWN'}
       where id=${claim.id} and run_id=${runId} and status='running'`;

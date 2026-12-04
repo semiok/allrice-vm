@@ -1040,13 +1040,13 @@ export function createAccountGuestBrandMedia(
     {
       input: (agent) => requestOrigin(agent.id)?.messageId,
       async grant(agent, signal, phase) {
+        if (agent.session.header.parentSession !== undefined) return null;
         const claimed =
           phase === 'assembly'
             ? getOrigin()?.(agent.id, 'assembly')
             : requestOrigin(agent.id)?.signal;
-        if (!claimed) return null;
         if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
-        const active = AbortSignal.any([signal, claimed, lifetime]);
+        const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
         const response = await postAccountGuestControl(
           config,
           'read-brand-media-grant',
@@ -1061,9 +1061,13 @@ export function createAccountGuestBrandMedia(
         const { grant, aiRoot } = grantReceipt.parse(await response.json());
         active.throwIfAborted();
         rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
-        return grant;
+        return claimed ? grant : null;
       },
-      rootKind: (agent) => rootKinds.get(agent),
+      rootKind: (agent) =>
+        rootKinds.get(agent) ??
+        (agent.session.header.parentSession === undefined
+          ? 'unconfirmed'
+          : 'ordinary'),
       async pendingAi(agent, signal) {
         const status = z
           .strictObject({

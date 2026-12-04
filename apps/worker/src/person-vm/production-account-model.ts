@@ -12,6 +12,7 @@ import {
 import {
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
+  readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
@@ -635,9 +636,10 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
+      let assertSourcesCurrent: (() => void) | undefined;
       if (brandMediaAi) {
-        if (tx)
-          await assertBrandMediaAiTicket(
+        if (tx) {
+          const ticket = await assertBrandMediaAiTicket(
             tx,
             context,
             brandMediaAi,
@@ -645,7 +647,11 @@ export function createProductionAccountModel(
             session,
             exactTaskId,
           );
-        else
+          assertSourcesCurrent = await readBrandMediaAiSourceDeadline(
+            tx,
+            ticket,
+          );
+        } else
           await getDatabase().begin((locked) =>
             assertBrandMediaAiTicket(
               locked,
@@ -731,6 +737,7 @@ export function createProductionAccountModel(
           throw error;
         }
       }
+      return assertSourcesCurrent;
     }
     async function withTeamReturnDelivery(
       signal: AbortSignal,
@@ -800,7 +807,7 @@ export function createProductionAccountModel(
     async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
       const active = AbortSignal.any([signal, guest.revoked]);
       await lockVocationalAdmission(active, tx);
-      await assertPluginGrants(active, tx);
+      return assertPluginGrants(active, tx);
     }
     const business = createProductionDEntryBusiness({
       host: binding,

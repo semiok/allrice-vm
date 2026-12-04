@@ -28,6 +28,8 @@ import { withAccountPromptScope } from '../src/native-web/account-prompt-scope.j
 import { openBrandMediaModelFixture } from './account-brand-media-model.fixture.js';
 import { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
 import { waitForPromptFact } from '../src/native-web/prompt-observation.js';
+import { createAccountTaskObserver } from '../src/native-web/account-task-observer.js';
+import type { NativeInboxLookup } from '../src/native-web/account-guest-control.js';
 
 /** The macOS Host fixture proxies the same control commands into the Worker.
  * The model is synthetic, but rc.2 owns the tool, prompt and conversation. */
@@ -53,7 +55,12 @@ export async function openBrandMediaNativeFixture(input: {
     firstModel: ReturnType<typeof deferred<void>>;
     result: ReturnType<typeof deferred<void>>;
     rounds: number;
-    ai?: { text: string; output: BrandMediaAiOutput; expectedState: string };
+    ai?: {
+      text: string;
+      output: BrandMediaAiOutput;
+      expectedState: string;
+      attemptId: string;
+    };
   };
   let turn: Turn | undefined;
   let metered:
@@ -275,7 +282,46 @@ export async function openBrandMediaNativeFixture(input: {
         stream,
       });
     }
+    const verify = (checking: AbortSignal) =>
+      f.current(context, input.host, checking);
+    async function control<T>(
+      command: string,
+      args: object,
+      checking: AbortSignal,
+    ): Promise<T> {
+      const reply = await f.owner.readAccountControl(
+        relay.secret,
+        JSON.stringify({ generation: input.host.generation, command, args }),
+        verify,
+        checking,
+      );
+      if (!reply || typeof reply !== 'object' || !('value' in reply))
+        throw Error('Missing native BrandMedia control receipt: ' + command);
+      return reply.value as T;
+    }
+    const watch = metered && {
+      sessionNative: metered.sessions,
+      observe: createAccountTaskObserver({
+        host: input.host,
+        readInbox: (id, wanted: NativeInboxLookup, checking) =>
+          control<{
+            messageId: string;
+            cursor: number;
+            terminal: 'succeeded' | 'failed' | null;
+          } | null>('read-inbox', { id, ...wanted }, checking),
+        readCheckpoint: async () => null,
+        readTeam: (lead, checking) =>
+          control<{ busy: boolean; revision: number }>(
+            'ant-busy',
+            { lead },
+            checking,
+          ),
+        readActivity: (id, checking, purpose) =>
+          f.owner.readNativeActivity(verify, checking, SessionId(id), purpose),
+      }),
+    };
     return {
+      watch,
       async prompt(
         requestId: string,
         enabled: boolean,
@@ -293,7 +339,7 @@ export async function openBrandMediaNativeFixture(input: {
         void current.result.promise.catch(() => {});
         turn = current;
         const issue = {
-          scopeId: randomUUID(),
+          scopeId: ai?.attemptId ?? randomUUID(),
           access: 'execute' as const,
           identity,
           root: {

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { expect } from 'vitest';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
   dEntryEmployeeAgentPresetId,
   type BrandMediaAiTicket,
@@ -20,9 +22,20 @@ import {
 } from '@allrice/database';
 import { renderEmployeeInstructions } from '../src/native-web/employee-instructions.js';
 import { startAccountBrandMedia } from '../src/d-entry/account-brand-media-start.js';
+import { createEmployeeSessionAuthority } from '../src/native-web/employee-session-authority.js';
+import {
+  createEmployeeTaskDispatcher,
+  type DEntryTaskNativeInbox,
+} from '../src/native-web/employee-task-queue.js';
+import { createAccountRecoveryAuthority } from '../src/native-web/production-account-recovery.js';
 
 export const brandMediaFixturePng =
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWNgYPgPRmAKABf2A/38FIMyAAAAAElFTkSuQmCC';
+
+type NativeWatch = {
+  sessionNative: DEntryEmployeeSessionNativePort;
+  observe: DEntryTaskNativeInbox['observe'];
+};
 
 export async function enqueueBrandMediaFixture(input: {
   context: RequestContext;
@@ -123,25 +136,48 @@ export async function enqueueBrandMediaFixture(input: {
       }),
     })
     .parse(row.input);
-  let seeded = false;
+  function taskObserver(watch: NativeWatch | undefined) {
+    if (!watch) throw Error('Missing native BrandMedia A4 observer');
+    return createEmployeeTaskDispatcher({
+      host,
+      queue,
+      lifetime: signal,
+      sessionNative: watch.sessionNative,
+      sessionAuthority: createEmployeeSessionAuthority(watch.sessionNative),
+      nativeInbox: {
+        observe: watch.observe,
+        async send() {
+          throw Error('BrandMedia fixture input is already admitted');
+        },
+        async resume() {
+          throw Error('BrandMedia fixture must not replay a completed input');
+        },
+      },
+      scheduleAuthority: {
+        async withCurrent() {
+          throw Error('Expected a page action');
+        },
+      },
+      recoveryAuthority: createAccountRecoveryAuthority(store),
+    });
+  }
   return {
     task,
     binding,
     text,
-    async finish() {
-      // The model fixture supplies the A5 Run start above. Close it only
-      // after the native terminal, then let the real A4 guard check it.
-      if (seeded)
-        await db`update allrice_runs set state='succeeded'
-          where id=${task.id} and state='running'`;
-      const active = (await queue.readActiveAttempts(host)).find(
-        ({ id }) => id === task.id,
-      );
-      if (
-        !active ||
-        !(await queue.terminal(host, active, 'succeeded', randomUUID()))
-      )
-        throw Error('Could not settle BrandMedia A4 fixture Run');
+    async finish(watch: NativeWatch | undefined) {
+      const observer = taskObserver(watch);
+      await expect
+        .poll(
+          async () => {
+            await observer.observeRunning(signal);
+            const [settled] = await db<{ state: string }[]>`
+            select state from allrice_d_entry_task_queue where id=${task.id}`;
+            return settled?.state;
+          },
+          { timeout: 5_000 },
+        )
+        .toBe('succeeded');
     },
     async reserve() {
       const reserved = await queue.reserve(host);
@@ -151,6 +187,28 @@ export async function enqueueBrandMediaFixture(input: {
       if (!armed?.attempt)
         throw Error('Fixture did not arm the BrandMedia A4 task');
       return {
+        attemptId: armed.attempt.attemptId,
+        async acceptObserved(
+          watch: NativeWatch | undefined,
+          messageId: string,
+          cursor: number,
+        ) {
+          const observer = taskObserver(watch);
+          await expect
+            .poll(
+              async () => {
+                await observer.observeRunning(signal);
+                return (await queue.readActiveAttempts(host)).find(
+                  ({ id }) => id === task.id,
+                );
+              },
+              { timeout: 5_000 },
+            )
+            .toMatchObject({
+              state: 'running',
+              attempt: { messageId, cursor },
+            });
+        },
         async accept(
           messageId: string,
           cursor: number,
@@ -181,7 +239,6 @@ export async function enqueueBrandMediaFixture(input: {
               await recordDEntryBusinessRunOrigin(tx, scope, task.id, source);
             },
           );
-          seeded = true;
         },
       };
     },

@@ -190,7 +190,7 @@ export async function requireDEntryBrandMediaWriteAccess(
 // This is the only brand module adapter to the current core. MET-252/253 can
 // replace named port imports here without moving business rules or duplicating
 // bindings, requests, audit, permissions or native execution lifecycle.
-async function holdFileAuthority(
+export async function holdFileAuthority(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
@@ -320,7 +320,7 @@ async function assertSourceRun(
     lock,
   );
 }
-async function assertArticle(
+export async function assertArticle(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
