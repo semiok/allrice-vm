@@ -20,6 +20,7 @@ import type {
   DEntryGoalCloseReceipt,
   DEntryGoalMutationReceipt,
   DEntryGoalRoundReceipt,
+  ExecutionContext,
 } from '@allrice/contracts';
 import {
   BrandMediaAiTicketSchema,
@@ -118,7 +119,11 @@ import {
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { readBrandMediaRecords } from '../../../../packages/database/src/brand-media/repository.ts';
-import { listDeliverableVersions } from '../../../../packages/database/src/execution/tool-broker.ts';
+import {
+  getToolBrokerFile,
+  listDeliverableVersions,
+  listToolBrokerFiles,
+} from '../../../../packages/database/src/execution/tool-broker.ts';
 import { readOfficialSkillSources } from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
 import {
   closeServer,
@@ -6040,6 +6045,39 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).rejects.toMatchObject({ code: 'artifact_not_found' });
       const files = await listWorkspaceFiles(context, root.workspaceId);
       expect(files.some(({ id }) => id === derived.object_id)).toBe(false);
+      const now = new Date();
+      const ordinaryTool: ExecutionContext = {
+        executionId: randomUUID(),
+        runId: randomUUID(),
+        jobId: f.jobId,
+        worker: { type: 'worker', id: randomUUID() },
+        delegatedBy: { type: 'user', id: root.personId },
+        organizationId: root.organizationId,
+        workspaceId: root.workspaceId,
+        startedAt: now.toISOString(),
+        policySnapshot: {
+          id: randomUUID(),
+          organizationId: root.organizationId,
+          subjectId: root.personId,
+          version: 1,
+          issuedAt: now.toISOString(),
+          expiresAt: new Date(now.getTime() + 60_000).toISOString(),
+          memberships: context.memberships,
+          grants: [
+            {
+              resourceType: 'storage_object',
+              action: 'resource:read',
+              workspaceId: root.workspaceId,
+            },
+          ],
+        },
+      };
+      await expect(
+        getToolBrokerFile(ordinaryTool, derived.object_id, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      expect(
+        (await listToolBrokerFiles(ordinaryTool, 50)).map(({ id }) => id),
+      ).not.toContain(derived.object_id);
       await expect(
         listDeliverableVersions({
           context,

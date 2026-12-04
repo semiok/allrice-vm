@@ -7,7 +7,10 @@ import {
   type WorkbenchFileSharing,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { brandMediaAiDeliveryPattern } from './brand-media/account-root.ts';
+import {
+  brandMediaAiDeliveryPattern,
+  brandMediaAiObject,
+} from './brand-media/account-root.ts';
 import {
   readContentPrincipal,
   getContentAccess,
@@ -50,19 +53,21 @@ export async function readOrdinaryReadyStorageObject(
   context: Pick<ContentIdentity, 'organizationId' | 'workspaceId'>,
   objectId: string,
   sql: FilePolicyDatabase,
+  purpose?: 'brand-media',
 ) {
   const rows = await sql<StorageObjectRow[]>`
-    select * from allrice_storage_objects
+    select o.* from allrice_storage_objects o
     where id = ${UuidSchema.parse(objectId)}
       and organization_id = ${context.organizationId}
       and (${context.workspaceId}::uuid is null or workspace_id = ${context.workspaceId})
       and state = 'ready'
       and deleted_at is null
       and (retention_until is null or retention_until>clock_timestamp())
-      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=allrice_storage_objects.id)
-      and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=allrice_storage_objects.id)
-      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=allrice_storage_objects.id)
-      and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=allrice_storage_objects.id)
+      and (${purpose === 'brand-media'} or not ${brandMediaAiObject(sql, 'o')})
+      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
+      and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
+      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
+      and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
   `;
   return rows[0];
 }

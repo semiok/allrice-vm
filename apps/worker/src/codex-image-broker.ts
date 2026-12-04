@@ -194,7 +194,14 @@ export async function requestCodexImage(
     }
     const { workModel, imageModel, requestId, usage } = observed;
     throw new CodexImageOutcomeUnknownError(
-      { status: 'unknown', workModel, imageModel, requestId, usage },
+      {
+        status: 'unknown',
+        workModel,
+        imageModel,
+        requestId,
+        usage,
+        ...('httpStatus' in observed && { httpStatus: observed.httpStatus }),
+      },
       false,
       { cause: error },
     );

@@ -572,6 +572,7 @@ export async function nativeProviderFixture(
   upstream: string,
   options: {
     api?: 'openai-completions' | 'openai-responses' | 'openai-codex-responses';
+    codexModel?: string;
   } = {},
 ) {
   const directory = await realpath(
@@ -597,7 +598,10 @@ export async function nativeProviderFixture(
   const ctx = new Context();
   const route =
     options.api === 'openai-codex-responses'
-      ? { provider: 'openai-codex', model: 'gpt-5.6-luna' }
+      ? {
+          provider: 'openai-codex',
+          model: options.codexModel ?? 'gpt-5.6-luna',
+        }
       : { provider: 'openai-compatible', model: 'fixture-model' };
   const credentialPath = join(directory, 'synthetic-credentials.yaml');
   try {

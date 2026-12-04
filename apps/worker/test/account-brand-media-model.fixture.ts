@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { zstdDecompressSync } from 'node:zlib';
 import type {
   DEntryAccountHostKey,
   DEntryEmployeeSessionBinding,
@@ -22,7 +23,10 @@ import {
   type GatewayProvider,
 } from '@allrice/model-gateway';
 import { expect, vi } from 'vitest';
-import { FixtureAdmission } from '../../../packages/model-gateway/src/gateway.fixture.ts';
+import {
+  FixtureAdmission,
+  nativeProviderFixture,
+} from '../../../packages/model-gateway/src/gateway.fixture.ts';
 import type { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
 import { createProductionNativeModelExecution } from '../src/person-vm/production-native-model-execution.js';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
@@ -68,7 +72,11 @@ export async function openBrandMediaModelFixture(input: {
     () => current.close(),
     () => transport.close(),
   );
-  const upstream = input.origin + '/fixture-brand-media-upstream';
+  const wireProvider = await nativeProviderFixture(input.origin, {
+    api: 'openai-codex-responses',
+    codexModel: model.model,
+  });
+  cleanup.push(() => wireProvider.close());
   const gateway = createModelGateway({
     ownerId: randomUUID(),
     authority: {
@@ -121,38 +129,27 @@ export async function openBrandMediaModelFixture(input: {
     store,
     admission: new FixtureAdmission().injection,
     provider: {
-      classify(request) {
-        const url = request instanceof Request ? request.url : String(request);
-        return url === upstream
-          ? { kind: 'model', protocol: 'openai-responses' }
-          : null;
-      },
+      ...wireProvider.provider,
       fetchOwned: transport.fetchOwned,
       async assertDispatchCurrent(active) {
         active.throwIfAborted();
         return { codex, assertCurrent: () => active.throwIfAborted() };
       },
-      async *stream(call, request, active) {
-        const body = {
-          model: call.model,
-          input: request.messages
-            .flatMap((message) =>
-              message.role === 'user'
-                ? message.content.flatMap((block) =>
-                    block.type === 'text' ? [block.text] : [],
-                  )
-                : [],
-            )
-            .join('\n'),
-        };
-        const response = await fetch(upstream, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-          signal: active,
-        });
-        expect(response.status).toBe(200);
-        await response.text();
+      async *stream(call, request, active, predispatch) {
+        let completed = false;
+        for await (const frame of wireProvider.provider.stream(
+          call,
+          request,
+          active,
+          predispatch,
+        )) {
+          if (frame.type === 'error')
+            throw Error(
+              'Native fixture provider failed: ' + JSON.stringify(frame),
+            );
+          if (frame.type === 'finish') completed = true;
+        }
+        expect(completed).toBe(true);
         yield* input.stream(call, request, active);
       },
     },
@@ -225,20 +222,28 @@ export async function openBrandMediaModelFixture(input: {
   return {
     sessions,
     async handle(request: IncomingMessage, response: ServerResponse) {
-      if (request.url === '/fixture-brand-media-upstream') {
+      if (request.url === '/v1/codex/responses') {
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(Buffer.from(chunk));
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        const bytes = Buffer.concat(chunks);
+        const json =
+          request.headers['content-encoding'] === 'zstd'
+            ? zstdDecompressSync(bytes)
+            : bytes;
+        const body = JSON.parse(json.toString('utf8')) as {
           model?: unknown;
           input?: unknown;
         };
         expect(body.model).toBe(model.model);
-        if (typeof body.input !== 'string' || !body.input)
+        if (!Array.isArray(body.input) || !body.input.length)
           throw Error('Missing input at the test model endpoint');
-        input.verifyWireInput(body.input);
+        input.verifyWireInput(JSON.stringify(body.input));
         const event = JSON.stringify({
           type: 'response.completed',
           response: {
+            id: 'resp_brand_media_fixture',
+            status: 'completed',
+            output: [],
             usage: { input_tokens: 7, output_tokens: 5, total_tokens: 12 },
           },
         });

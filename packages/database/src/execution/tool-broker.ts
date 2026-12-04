@@ -19,7 +19,10 @@ import {
 } from '@allrice/contracts';
 
 import { DataAccessError } from '../data.ts';
-import { brandMediaAiObject } from '../brand-media/account-root.ts';
+import {
+  accountBrandMediaRoot,
+  brandMediaAiObject,
+} from '../brand-media/account-root.ts';
 import { parseOfficeDeliveryReceiptForObject } from '../office-delivery-receipt.ts';
 import { getDatabase } from '../core/client.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
@@ -131,6 +134,7 @@ export async function listToolBrokerFiles(
     where o.organization_id = ${context.organizationId}
       and o.workspace_id = ${context.workspaceId}
       and o.category in ('uploads', 'exports') and o.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'o')}
       and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
@@ -237,6 +241,7 @@ export async function getToolBrokerFile(
     where o.id = ${UuidSchema.parse(objectIdInput)}
       and o.organization_id = ${context.organizationId}
       and o.workspace_id = ${context.workspaceId} and o.state = 'ready'
+      and not ${brandMediaAiObject(sql, 'o')}
       and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
@@ -890,9 +895,10 @@ export async function searchToolBrokerSessions(
   const rows = await sql<(ResourceRow & { title: string; updated_at: Date })[]>`
     select id, organization_id, workspace_id, owner_id, visibility,
       title, updated_at
-    from allrice_chat_sessions
+    from allrice_chat_sessions s
     where organization_id = ${context.organizationId}
       and workspace_id = ${context.workspaceId} and archived_at is null
+      and not ${accountBrandMediaRoot(sql)}
       and (owner_id = ${context.policySnapshot.subjectId}
         or visibility <> 'private')
       and title ilike ${pattern}

@@ -77,21 +77,26 @@ describe('Codex image provider receipts', () => {
   it.each(['success', 'unknown'])(
     'keeps the observed %s receipt if closing the owned client fails',
     async (status) => {
+      const raw =
+        status === 'success'
+          ? { ...metadata, imageBase64: 'cG5n' }
+          : { ...metadata, status, httpStatus: 503 };
       const close = vi.fn(async () => {
         throw Error('fixture close failure');
       });
       vi.mocked(createCodexProviderClient).mockResolvedValue({
-        generateCodexImage: async () =>
-          status === 'success'
-            ? { ...metadata, imageBase64: 'cG5n' }
-            : { ...metadata, status },
+        generateCodexImage: async () => raw,
         close,
       } as unknown as Awaited<ReturnType<typeof createCodexProviderClient>>);
       await expect(requestCodexImage(input)).rejects.toMatchObject({
         code: 'IMAGE_RESULT_UNKNOWN',
         transportJoined: false,
         retryable: false,
-        receipt: { ...metadata, status: 'unknown' },
+        receipt: {
+          ...metadata,
+          status: 'unknown',
+          ...(status === 'unknown' && { httpStatus: 503 }),
+        },
       });
       expect(close).toHaveBeenCalledOnce();
     },

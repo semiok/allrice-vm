@@ -17,7 +17,6 @@ import {
   type EmployeeExecutionSnapshot,
   BrandMediaMutationResultSchema,
   BrandMediaReadInputSchema,
-  BrandMediaReferenceSchema,
   BrandMediaReadResultSchema,
   BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,

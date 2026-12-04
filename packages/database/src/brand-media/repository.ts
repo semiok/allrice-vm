@@ -123,7 +123,7 @@ const ordinaryTopic = (tx: Tx, scope: BrandMediaScope) => tx`
 const ordinaryArticle = (tx: Tx, scope: BrandMediaScope) => tx`
   not exists (
     select 1 from allrice_brand_media_topics where id=allrice_brand_media_articles.topic_id
-      and ${scopeWhere(tx, scope)} and not ${ordinaryTopic(tx, scope)}
+      and ${scopeWhere(tx, scope)} and not (${ordinaryTopic(tx, scope)})
   ) and not exists (
     select 1 from allrice_workbench_artifacts a
     where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}

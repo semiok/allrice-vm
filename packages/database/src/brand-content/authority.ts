@@ -98,6 +98,7 @@ export async function assertBrandContentFile(
     brandContentPrincipal(context, scope),
     file.objectId,
     tx,
+    purpose,
   );
   if (
     stored.object.ownerId !== scope.ownerId ||

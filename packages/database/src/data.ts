@@ -272,8 +272,14 @@ export async function getStoredFile(
   context: ResourcePrincipal,
   objectId: string,
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  purpose?: 'brand-media',
 ) {
-  const row = await readOrdinaryReadyStorageObject(context, objectId, sql);
+  const row = await readOrdinaryReadyStorageObject(
+    context,
+    objectId,
+    sql,
+    purpose,
+  );
   if (!row) throw new DataAccessError('not_found');
   try {
     const access = await workbenchOriginFileAccess(context, row.id, sql);
