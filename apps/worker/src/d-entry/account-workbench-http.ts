@@ -50,7 +50,7 @@ import {
   dEntryHttpProblem,
   sendDEntryHttpProblem,
 } from './http.js';
-import { previewRelease } from '../native-web/account-preview-release.js';
+import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import {
@@ -144,6 +144,10 @@ export interface DEntryAccountDocument {
     context: RequestContext,
     threadId: string,
     signal: AbortSignal,
+    deliver?: (
+      team: z.infer<typeof DEntryDelegationTeamSchema>,
+      assertLive: () => void,
+    ) => void,
   ): Promise<z.infer<typeof DEntryDelegationTeamSchema>>;
   select(
     context: RequestContext,
@@ -185,6 +189,7 @@ export interface DEntryAccountDocument {
       frame: string,
       assertObserved?: () => void,
       caller?: AbortSignal,
+      publish?: (write: () => void) => Promise<void>,
     ): Promise<void>;
     publish(directory: DEntryAccountDirectory): Promise<void>;
   }): Promise<void>;
@@ -247,12 +252,19 @@ function assertDirectory(
     throw denied();
 }
 
-function json(response: ServerResponse, value: unknown, status = 200) {
+function json(
+  response: ServerResponse,
+  value: unknown,
+  status = 200,
+  assertLive?: () => void,
+) {
+  const body = JSON.stringify(value);
+  assertLive?.();
   response.writeHead(status, {
     'content-type': 'application/json',
     'cache-control': 'private, no-store',
   });
-  response.end(JSON.stringify(value));
+  response.end(body);
 }
 
 async function readBody(
@@ -704,21 +716,29 @@ export function createDEntryAccountWorkbenchHandlers(
       } else if (operation === 'delegation') {
         const input = inputs.delegation.parse(body);
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
-        const read = async () => {
-          if ('id' in input) {
-            if (!document.delegationStatus) throw unavailable();
-            return DEntryDelegationStatusSchema.parse(
-              await document.delegationStatus(login, input.id, active),
-            );
-          }
-          if (!document.delegationTeam) throw unavailable();
-          return DEntryDelegationTeamSchema.parse(
-            await document.delegationTeam(login, input.threadId, active),
+        if ('id' in input) {
+          if (!document.delegationStatus) throw unavailable();
+          const status = DEntryDelegationStatusSchema.parse(
+            await document.delegationStatus(login, input.id, active),
           );
-        };
-        const view = await read();
-        await current(active);
-        json(response, view);
+          await current(active);
+          json(response, status);
+        } else {
+          if (!document.delegationTeam) throw unavailable();
+          const publish = (
+            team: z.infer<typeof DEntryDelegationTeamSchema>,
+            assertLive: () => void,
+          ) => {
+            active.throwIfAborted();
+            json(
+              response,
+              DEntryDelegationTeamSchema.parse(team),
+              200,
+              assertLive,
+            );
+          };
+          await document.delegationTeam(login, input.threadId, active, publish);
+        }
       } else if (operation === 'select') {
         const { accountId, selection, operationId } = inputs.select.parse(body);
         const input = { accountId, selection, operationId };
@@ -753,14 +773,12 @@ export function createDEntryAccountWorkbenchHandlers(
         active.throwIfAborted();
         if (!response.destroyed) json(response, result);
       } else if (rpc) {
-        const { accountId, endpoint, envelope } = rpc;
-        const input = { accountId, endpoint, envelope };
-        const reply = await document.rpc(login, input, active);
-        const guard = previewRelease.get(reply);
+        const reply = await document.rpc(login, rpc, active);
+        const guard = accountResponseGuard.get(reply);
         let writing = false;
         const release = () => {
           response.off('close', release);
-          if (previewRelease.delete(reply)) guard?.release();
+          if (accountResponseGuard.delete(reply)) guard?.release();
         };
         try {
           // Complete the admitted response before writing bytes. Neither a
@@ -774,17 +792,23 @@ export function createDEntryAccountWorkbenchHandlers(
             throw unavailable();
           const bytes = Buffer.from(await reply.arrayBuffer());
           await awaitAccountAuthorityRead(active, () => current(active));
-          await guard?.verify(active);
-          active.throwIfAborted();
-          if (response.destroyed) return true;
-          if (guard) response.once('close', release);
-          response
-            .writeHead(reply.status, {
-              'content-type': contentType,
-              'cache-control': 'private, no-store',
-            })
-            .end(bytes, guard ? release : undefined);
-          writing = Boolean(guard);
+          const write = (body?: string) => {
+            active.throwIfAborted();
+            if (response.destroyed) return;
+            if (guard) response.once('close', release);
+            response
+              .writeHead(reply.status, {
+                'content-type': contentType,
+                'cache-control': 'private, no-store',
+              })
+              .end(body ?? bytes, guard ? release : undefined);
+            writing = Boolean(guard);
+          };
+          if (guard && 'publish' in guard) await guard.publish(write, active);
+          else {
+            await guard?.verify(active);
+            write();
+          }
         } catch (error) {
           if (
             active.aborted &&
@@ -1008,17 +1032,29 @@ export function createDEntryAccountWorkbenchHandlers(
           current: currentOrClose,
           incoming,
           publish,
-          async send(frame, assertObserved, caller) {
+          async send(frame, assertObserved, caller, publish) {
             const delivery = caller
               ? AbortSignal.any([active, caller])
               : active;
             if (!assertObserved)
               await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
-            delivery.throwIfAborted();
-            if (dependencies.owner() !== owner) throw unavailable();
-            assertObserved?.();
-            await send(frame);
+            const write = () => {
+              delivery.throwIfAborted();
+              if (dependencies.owner() !== owner) throw unavailable();
+              assertObserved?.();
+              return send(frame);
+            };
+            if (!publish) return write();
+            let pending: Promise<void> | undefined;
+            await publish(() => {
+              pending = write();
+              // Observe a transport failure while the read transaction is
+              // still releasing its locks.
+              void pending.catch(() => {});
+            });
+            if (!pending) throw denied();
+            await pending;
           },
         });
       } finally {

@@ -39,6 +39,7 @@ import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
+import { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import { bindEmployeeDelegationTeam } from './employee-delegation-team';
 import {
   bindEmployeeVocationalSkills,
@@ -80,6 +81,11 @@ export interface EmployeeAccountWorkbenchPort {
     id: string,
     signal: AbortSignal,
   ): Promise<DEntryDelegationStatus>;
+  retainTeamHistory?(
+    source: DEntryAccountWorkbenchRoot,
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ): void;
   readDelegationTeam?(
     root: DEntryAccountWorkbenchRoot,
     signal: AbortSignal,
@@ -132,6 +138,7 @@ export function bindEmployeeAccountWorkbench(
       'workspaces',
       'uiWorkspace',
       'sidebarRight',
+      'sidebarRightTabs',
       'layout',
       'slots',
     ],
@@ -141,6 +148,8 @@ export function bindEmployeeAccountWorkbench(
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
       let selected: EmployeeAccountActiveRoot | null = null;
+      let teamSidebar:
+        ReturnType<typeof bindEmployeeDelegationSidebar> | undefined;
       let request:
         | {
             controller: AbortController;
@@ -363,6 +372,10 @@ export function bindEmployeeAccountWorkbench(
         try {
           try {
             if (source === 'initial') native.layout.beginNavigation();
+            // Release the previous team's retain before rc.2 reuses this
+            // Session for the primary workspace.
+            if (previous.selected)
+              teamSidebar?.releaseForMain(previous.selected, nativeSessionId);
             native.uiWorkspace.openSession(id);
           } catch (reason) {
             clearNext();
@@ -772,22 +785,31 @@ export function bindEmployeeAccountWorkbench(
             },
           })
         : undefined;
-      if (teamDock && port.readDelegationTeam)
+      if (teamDock && port.readDelegationTeam) {
+        const isTeamSession = (threadId: string) =>
+          port
+            .getDirectory()
+            ?.workspace.sessions.some(
+              (thread) => thread.id === threadId && thread.teamSession,
+            ) ?? false;
+        teamSidebar = bindEmployeeDelegationSidebar(
+          native,
+          port,
+          selection,
+          teamDock,
+          isTeamSession,
+          active,
+        );
         bindEmployeeDelegationTeam(
           native,
           teamDock,
           port.readDelegationTeam,
-          (target) => {
-            if (getSelected()?.root.target.threadId !== target.threadId)
-              openDelegation(target);
-          },
-          (threadId) =>
-            port
-              .getDirectory()
-              ?.workspace.sessions.some(
-                (thread) => thread.id === threadId && thread.teamSession,
-              ) ?? false,
+          teamSidebar,
+          isTeamSession,
+          (id) =>
+            employeeFor(id)?.currentVersion.manifest.appearance?.accentColor,
         );
+      }
       bindEmployeeSidebar(native, {
         ...port.sidebar,
         getSnapshot: () => sidebarSnapshot,

@@ -1,7 +1,7 @@
 /* global window */
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
-  factory: (require) => ({
+  factory: () => ({
     inject: [
       'sessions',
       'workspaces',
@@ -12,38 +12,10 @@ window.__ModuleLoader__.load({
     apply(ctx) {
       const { target, workbench, events, directoryListeners, roster } =
         window.__delegationNavigation;
-      if (roster) {
-        const React = require('react');
-        const { Button } = require('@deepseek-ai/dsh-client-ui-primitives');
-        const name = 'conversation.session.header.actions';
-        ctx.slots.inject(name, () => {
-          const subagent = ctx.slots.register(
-            { name, id: 'fixture-subagent', order: 10 },
-            () =>
-              React.createElement(
-                Button,
-                { size: 'sm', variant: 'ghost' },
-                '1 个子智能体',
-              ),
-          );
-          const employee = ctx.slots.register(
-            { name, id: 'fixture-employee', order: 20 },
-            () =>
-              React.createElement(
-                Button,
-                { size: 'sm', variant: 'ghost' },
-                '员工工具',
-              ),
-          );
-          return () => {
-            employee();
-            subagent();
-          };
-        });
-      }
       const selection = ctx.allriceEmployeeAccountSelection;
       let cold = { sessions: false, workspaces: false };
       const observedWaiters = new Set();
+      let sidebarSession;
 
       // Hold the two catalog projections back independently of HTTP select.
       // The Host, native UI and tool card still run in the installed profile.
@@ -114,6 +86,7 @@ window.__ModuleLoader__.load({
       );
 
       const off = selection.subscribe(() => {
+        if (roster) return;
         const selected = selection.getSnapshot();
         if (selected?.root.target.threadId !== target.threadId) return;
         off();
@@ -125,6 +98,35 @@ window.__ModuleLoader__.load({
         );
       });
       Object.assign(window.__delegationNavigation, {
+        attachments() {
+          return ctx.slots
+            .entries('conversation.input.attachments')
+            .map((entry) => ({
+              name:
+                typeof entry.component === 'function'
+                  ? entry.component.name
+                  : '',
+              registrant: entry.registrant,
+              locale: entry.locale,
+              options: entry.options,
+            }));
+        },
+        retained(id) {
+          return ctx.sessions.retainInfo(id).getSnapshot().referenceCount;
+        },
+        captureSidebarSession() {
+          sidebarSession = ctx.sessions.binding(
+            target.nativeSessionId,
+          )?.session;
+          if (!sidebarSession) throw Error('Missing retained sidebar session');
+        },
+        replacedSidebarSession() {
+          const current = ctx.sessions.binding(target.nativeSessionId)?.session;
+          return !!current && current !== sidebarSession;
+        },
+        refreshDirectory() {
+          workbench.sidebar.management.onSessionChanged();
+        },
         setTheme(mode) {
           ctx.theme.setTheme(mode);
         },

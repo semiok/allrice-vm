@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { createAccountWorkbenchBrowser } from './account-workbench-browser';
 import type { AccountBootstrap } from './account-workbench-wire';
 
@@ -72,6 +73,8 @@ function fixture(hasInitialRoot = true) {
   const reads: string[] = [];
   const readSignals: AbortSignal[] = [];
   const modelReads: string[] = [];
+  const historyScopes: (string | undefined)[] = [];
+  const frames: unknown[] = [];
   const writes: {
     sessionId: string;
     signal: AbortSignal;
@@ -87,7 +90,15 @@ function fixture(hasInitialRoot = true) {
     new URL('https://example.test/chatflow/4.0/account'),
   );
   vi.stubGlobal('history', { replaceState: vi.fn(), pushState: vi.fn() });
-  vi.stubGlobal('document', { cookie: '' });
+  vi.stubGlobal('document', { cookie: '', baseURI: 'https://example.test/' });
+  vi.stubGlobal(
+    'WebSocket',
+    class extends EventTarget {
+      send(data: string) {
+        frames.push(parseRemoteStreamClientMessage(data));
+      }
+    },
+  );
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     if (path.endsWith('/select')) {
@@ -116,6 +127,17 @@ function fixture(hasInitialRoot = true) {
       return Response.json({ models: [] });
     }
     const envelope = JSON.parse(body.envelope);
+    if (
+      body.endpoint === 'session/page' ||
+      body.endpoint === 'session/attachment'
+    ) {
+      historyScopes.push(body.teamThreadId);
+      expect(envelope.payload).not.toHaveProperty('teamThreadId');
+      return Response.json({
+        rpcId: envelope.rpcId,
+        result: { ok: true, value: {} },
+      });
+    }
     if (body.endpoint === 'allrice-ant-collab/set') {
       return new Promise<Response>((resolve) => {
         writes.push({
@@ -152,6 +174,10 @@ function fixture(hasInitialRoot = true) {
     reads,
     readSignals,
     modelReads,
+    historyScopes,
+    frames,
+    transport: profileTransport.transport,
+    retainTeamHistory: workbench.retainTeamHistory!,
     writes,
     state,
     enable: (target: typeof first, cancelBeforeDispatch: AbortSignal) =>
@@ -180,6 +206,58 @@ function fixture(hasInitialRoot = true) {
 }
 
 describe('account workbench browser focus', () => {
+  it('labels only the retained peer history on the account HTTP and native mux', async () => {
+    const { first, next, transport, retainTeamHistory, historyScopes, frames } =
+      fixture();
+    const socket = transport.createWebSocket(
+      'wss://example.test/api/remote.mux',
+    );
+    const history = (nativeSessionId: string) => {
+      const payload = {
+        args: {
+          request: { address: { kind: 'session', sessionId: nativeSessionId } },
+        },
+      };
+      socket.send(
+        JSON.stringify({
+          type: 'open',
+          streamId: 'history',
+          endpoint: 'session/follow',
+          payload,
+        }),
+      );
+      return transport.fetch('api/session/page', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'page',
+          method: 'session/page',
+          payload,
+        }),
+      });
+    };
+    const stop = new AbortController();
+    await history(next.nativeSessionId);
+    retainTeamHistory(first, next.nativeSessionId, stop.signal);
+    await history(next.nativeSessionId);
+    await history(first.nativeSessionId);
+    stop.abort();
+    await history(next.nativeSessionId);
+    expect(historyScopes).toEqual([
+      undefined,
+      first.threadId,
+      undefined,
+      undefined,
+    ]);
+    expect(
+      frames.map(
+        (frame) =>
+          (frame as { payload: { teamThreadId?: string } }).payload
+            .teamThreadId,
+      ),
+    ).toEqual(historyScopes);
+  });
+
   it('focuses a plugin root on the Host before recording browser history', async () => {
     const { first, next, pending, reads, state, open, focus, commit, read } =
       fixture();

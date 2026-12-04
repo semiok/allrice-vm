@@ -92,7 +92,7 @@ export async function openAccountStreamAuthority(
   options?:
     | { boundStartup: true }
     | { pauseForRenewal: true }
-    | { workbenchDelivery: true }
+    | { workbenchDelivery: true; accountTeam?: true }
     | { modelDelivery: true },
 ) {
   const stop = new AbortController();
@@ -141,6 +141,10 @@ export async function openAccountStreamAuthority(
         }
       },
       identity.threadId,
+      false,
+      options && 'workbenchDelivery' in options
+        ? options.accountTeam
+        : undefined,
     );
     if (signal.aborted || lostWhileOpening) {
       owned.close();

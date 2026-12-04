@@ -171,8 +171,15 @@ export const accountRpcSchema = z
   .strictObject({
     accountId: UuidSchema,
     endpoint: accountRpcEndpointSchema,
+    teamThreadId: UuidSchema.optional(),
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
+  .refine(
+    ({ endpoint, teamThreadId }) =>
+      teamThreadId === undefined ||
+      endpoint === 'session/page' ||
+      endpoint === 'session/attachment',
+  )
   .refine(({ endpoint, envelope }) => {
     const utf8 = new TextEncoder();
     const bytes = utf8.encode(envelope).byteLength;
