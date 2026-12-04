@@ -12,6 +12,18 @@ import { readAccountRecoveryCut } from '../account-pending-recovery.js';
 export const accountEmployeeToolUnavailable =
   'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
 
+export const teamReturnInstruction = '团队任务的结果已返回。';
+
+export function matchesTeamReturnPreference(
+  current: { enabled: boolean; revision: number; legacyRevision?: number },
+  revision: number,
+) {
+  return (
+    (current.enabled && current.revision === revision) ||
+    current.legacyRevision === revision
+  );
+}
+
 type Facts = Readonly<{
   messageId: string;
   cursor: number;
@@ -58,7 +70,7 @@ function nativeRequestScope(source: UserMessage['source']) {
     : undefined;
 }
 
-function matchesNativeRequest(
+export function matchesNativeRequest(
   source: UserMessage['source'],
   wanted: Pick<NativeInboxLookup, 'requestId' | 'scopeId'>,
 ) {

@@ -1642,11 +1642,10 @@ export function createProductionNativeModelExecution(
             );
             await observe(current);
             const lockTeam = owned.account?.lockPluginModelDispatch;
-            if (lockTeam) {
-              if (!tx) return reject();
-              await lockTeam(current, tx);
-            }
-            await dispatch(current);
+            if (!lockTeam) return dispatch(current);
+            if (!tx) return reject();
+            const assertCurrent = await lockTeam(current, tx);
+            await dispatch(current, assertCurrent ?? undefined);
           };
           if (owned.business) {
             if (transaction && !tx) return reject();

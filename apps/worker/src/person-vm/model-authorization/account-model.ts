@@ -51,6 +51,7 @@ import {
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { NativeModelAttemptKind } from '../../native-web/owner.js';
+import type { TeamHistoryReturn } from '../../native-web/account-capabilities/team-history.js';
 import {
   createProductionDEntryBusiness,
   type BusinessTransaction,
@@ -64,7 +65,9 @@ import {
   awaitAccountAuthorityRead,
 } from './authority-read.js';
 import {
+  accountTeamReturnHistoryProof,
   assertAccountTeamReturn,
+  lockAccountTeamHistory,
   readAccountTeamReturnModelText,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
@@ -97,6 +100,8 @@ export function createProductionAccountModel(
       adapterId: string;
       recipient: string;
       teamGrantEpoch?: string;
+      teamHistorySubjects?: string[];
+      teamHistoryReturns?: TeamHistoryReturn[];
       subagentGrantEpoch?: string;
       brandMediaGrant?: string;
     },
@@ -120,6 +125,8 @@ export function createProductionAccountModel(
       guest,
       sessions,
       readTeamReturnPreference,
+      excludeTeamHistory,
+      verifyTeamReturnHistory,
       openAiSolHigh,
       readAcceptedMessage,
       readAcceptedPrompt,
@@ -696,9 +703,13 @@ export function createProductionAccountModel(
         wanted.teamGrantEpoch
       )
         await withDatabaseShortRead(signal, readGrants, getDatabase());
+      const assertHistoryCurrent =
+        tx && (wanted.teamHistorySubjects || wanted.teamHistoryReturns)
+          ? await assertTeamHistory(signal, tx)
+          : undefined;
       if (teamReturnTask && tx) {
         try {
-          await assertAccountTeamReturn(
+          const members = await assertAccountTeamReturn(
             tx,
             key,
             teamEmployee,
@@ -706,6 +717,17 @@ export function createProductionAccountModel(
             signal,
             readTeamReturnPreference,
           );
+          if (members && verifyTeamReturnHistory) {
+            const { teamEpoch, runId } = accountTeamReturnHistoryProof(
+              teamReturnTask,
+              members,
+            );
+            verifyTeamReturnHistory(
+              teamEmployee.nativeSessionId,
+              teamEpoch,
+              runId,
+            );
+          }
         } catch (error) {
           if (
             error instanceof DEntryA2WriteFrozenError ||
@@ -720,7 +742,11 @@ export function createProductionAccountModel(
           throw error;
         }
       }
-      return assertSourcesCurrent;
+      if (!assertHistoryCurrent) return assertSourcesCurrent;
+      return () => {
+        assertHistoryCurrent();
+        assertSourcesCurrent?.();
+      };
     }
     async function withTeamReturnDelivery(
       signal: AbortSignal,
@@ -730,8 +756,9 @@ export function createProductionAccountModel(
       await awaitAccountAuthorityRead(signal, async () => {
         if (written) return denied();
         await getDatabase().begin(async (tx) => {
-          await assertPluginGrants(signal, tx);
+          const assertCurrent = await assertPluginGrants(signal, tx);
           signal.throwIfAborted();
+          assertCurrent?.();
           // The gateway calls response.write synchronously. Join any
           // downstream drain after releasing the disclosure row locks.
           written = write();
@@ -768,6 +795,40 @@ export function createProductionAccountModel(
           return denied();
       }
       signal.throwIfAborted();
+    }
+    async function assertTeamHistory(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+    ) {
+      const epoch = wanted.teamGrantEpoch;
+      if (!epoch) return denied();
+      try {
+        return await lockAccountTeamHistory(
+          tx,
+          key,
+          teamEmployee,
+          epoch,
+          {
+            subjects: wanted.teamHistorySubjects,
+            returns: wanted.teamHistoryReturns,
+          },
+          signal,
+          {
+            deny: denied,
+            exclude: (kind, id) =>
+              excludeTeamHistory?.(
+                teamEmployee.nativeSessionId,
+                epoch,
+                kind,
+                id,
+              ),
+          },
+        );
+      } catch (error) {
+        if (error instanceof DEntryA2WriteFrozenError)
+          throw new AccountAuthorityLeaseBusy();
+        throw error;
+      }
     }
     await assertPluginGrants(active);
     async function assertAdmission(

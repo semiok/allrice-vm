@@ -1,4 +1,9 @@
-import { LlmAdapter, LlmError, ReasoningEffortId } from './native-llm.ts';
+import {
+  BlockAssembler,
+  LlmAdapter,
+  LlmError,
+  ReasoningEffortId,
+} from './native-llm.ts';
 import type {
   GenerateOptions,
   LlmRuntime,
@@ -12,6 +17,24 @@ import {
   MODEL_GATEWAY_CONTRACT_VERSION,
   ModelGatewayError,
 } from './contract.ts';
+
+type TeamHistory = {
+  teamHistorySubjects?: readonly string[];
+  teamHistoryReturns?: readonly {
+    runId: string;
+    preferenceRevision: number;
+    memberIds: readonly string[];
+  }[];
+};
+
+type TeamModelProof = TeamHistory & {
+  grantEpoch?: string;
+  subagentGrantEpoch?: string;
+  revoked?: AbortSignal;
+  validateToolCallIds?: true;
+  assertCurrent?(signal: AbortSignal): Promise<void>;
+  recordDispatch?(): void;
+};
 
 type ManagedGuestModelCall = {
   readonly provider: string;
@@ -28,26 +51,27 @@ type ManagedGuestModelCall = {
     grant?: string;
   }>;
   prepareTeamModelRequest?(request: GenerateOptions): Promise<
-    | {
+    | ({
         request: GenerateOptions;
-        grantEpoch?: string;
-        subagentGrantEpoch?: string;
-        revoked?: AbortSignal;
-        assertCurrent?(signal: AbortSignal): Promise<void>;
-      }
+        finalize?(
+          request: GenerateOptions,
+        ): TeamModelProof & { request?: GenerateOptions };
+      } & TeamModelProof)
     | undefined
   >;
   /** The authorized native invocation delivers a reference for this call
    * before the adapter sends its first request. The adapter never mints one. */
   resolveCallReference(
-    selection: Readonly<{
-      provider: string;
-      model: string;
-      sessionId: NonNullable<GenerateOptions['sessionId']>;
-      teamGrantEpoch?: string;
-      subagentGrantEpoch?: string;
-      brandMediaGrant?: string;
-    }>,
+    selection: Readonly<
+      {
+        provider: string;
+        model: string;
+        sessionId: NonNullable<GenerateOptions['sessionId']>;
+        teamGrantEpoch?: string;
+        subagentGrantEpoch?: string;
+        brandMediaGrant?: string;
+      } & TeamHistory
+    >,
     signal: AbortSignal,
     purpose?: GenerateOptions['purpose'],
   ): Promise<
@@ -225,6 +249,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         ? AbortSignal.any([options.signal, this.managed.lifetime])
         : options.signal;
     let release: (() => void) | undefined;
+    let validateToolCallIds: true | undefined;
     try {
       if (this.managed) {
         const { provider, model, sessionId } = options;
@@ -238,18 +263,27 @@ export class GatewayLlmAdapter extends LlmAdapter {
         )
           throw new ModelGatewayError('BINDING_INVALID');
         signal.throwIfAborted();
-        const team = await this.managed.prepareTeamModelRequest?.(options);
-        if (team) options = team.request;
-        if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
+        const projected = await this.managed.prepareTeamModelRequest?.(options);
+        if (projected) options = projected.request;
         const brand =
           await this.managed.prepareBrandMediaModelRequest?.(options);
         if (brand) options = brand.request;
+        const finalized = projected?.finalize?.(options);
+        if (finalized?.request) options = finalized.request;
+        const team = finalized ?? projected;
+        if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
         signal.throwIfAborted();
         const selection = {
           provider,
           model,
           sessionId,
           ...(team?.grantEpoch && { teamGrantEpoch: team.grantEpoch }),
+          ...(team?.teamHistorySubjects?.length && {
+            teamHistorySubjects: team.teamHistorySubjects,
+          }),
+          ...(team?.teamHistoryReturns?.length && {
+            teamHistoryReturns: team.teamHistoryReturns,
+          }),
           ...(team?.subagentGrantEpoch && {
             subagentGrantEpoch: team.subagentGrantEpoch,
           }),
@@ -271,8 +305,16 @@ export class GatewayLlmAdapter extends LlmAdapter {
         signal.throwIfAborted();
         if (!isModelCallReference(reference))
           throw new ModelGatewayError('BINDING_INVALID');
+        team?.recordDispatch?.();
+        validateToolCallIds = team?.validateToolCallIds;
       }
-      yield* this.streamRequest(options, signal, reference, recipient);
+      yield* this.streamRequest(
+        options,
+        signal,
+        reference,
+        recipient,
+        validateToolCallIds,
+      );
     } finally {
       release?.();
     }
@@ -282,6 +324,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
     signal: AbortSignal | undefined,
     reference: string | undefined,
     recipient: string | undefined,
+    validateToolCallIds: true | undefined,
   ): AsyncIterable<StreamChunk> {
     const {
       messages,
@@ -337,6 +380,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
       });
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    const assembler = validateToolCallIds ? new BlockAssembler() : undefined;
     let buffer = '';
     let terminal = false;
     let exhausted = false;
@@ -371,7 +415,26 @@ export class GatewayLlmAdapter extends LlmAdapter {
             throw new LlmError('Invalid host gateway stream', 'TRANSPORT');
           if (terminal)
             throw new LlmError('Data after host terminal', 'TRANSPORT');
-          if (chunk.type === 'finish') terminal = true;
+          assembler?.push(chunk);
+          if (chunk.type === 'finish') {
+            terminal = true;
+            // rc.2 discards calls on truncation and settles failed attempts
+            // separately. Only an assistant message needs unique call IDs.
+            if (
+              assembler &&
+              chunk.reason.kind !== 'error' &&
+              chunk.reason.kind !== 'aborted' &&
+              chunk.reason.kind !== 'max-tokens'
+            ) {
+              const ids = new Set<string>();
+              for (const block of assembler.blocks()) {
+                if (block.type !== 'tool-call') continue;
+                if (ids.has(block.id))
+                  throw Error('D_ENTRY_ACCOUNT_DUPLICATE_TOOL_CALL_ID');
+                ids.add(block.id);
+              }
+            }
+          }
           yield chunk;
         }
       }

@@ -314,7 +314,10 @@ export function createMeteredTransport(options: {
   assertCurrent(signal: AbortSignal): Promise<void>;
   withScheduledDispatch?(
     signal: AbortSignal,
-    dispatch: (signal: AbortSignal) => Promise<void>,
+    dispatch: (
+      signal: AbortSignal,
+      assertScheduledCurrent?: () => void,
+    ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
   withGoalFirstWrite?(
@@ -844,7 +847,16 @@ export function createMeteredTransport(options: {
                           throw new ModelGatewayError('AUTHORIZATION_DENIED');
                         return options.withScheduledDispatch(
                           wireSignal,
-                          (active) => writeFirst(active, assertLoginCurrent),
+                          (active, assertScheduledCurrent) =>
+                            writeFirst(
+                              active,
+                              assertScheduledCurrent
+                                ? () => {
+                                    assertLoginCurrent?.();
+                                    assertScheduledCurrent();
+                                  }
+                                : assertLoginCurrent,
+                            ),
                           transaction,
                         );
                       },

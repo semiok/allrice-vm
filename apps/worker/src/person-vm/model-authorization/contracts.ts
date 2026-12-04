@@ -39,6 +39,17 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
     guest: AccountNativeModelGuest;
     sessions: DEntryEmployeeSessionNativePort;
     readTeamReturnPreference?: ReadTeamReturnPreference;
+    excludeTeamHistory?(
+      nativeSessionId: string,
+      epoch: string,
+      kind: 'subjects' | 'returns',
+      id: string,
+    ): void;
+    verifyTeamReturnHistory?(
+      nativeSessionId: string,
+      epoch: string,
+      runId: string,
+    ): void;
     openAiSolHigh?(): boolean;
     readAcceptedMessage(
       nativeSessionId: string,
