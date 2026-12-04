@@ -359,6 +359,7 @@ it.each([
   'socket-write',
   'reconnect',
   'handshake',
+  'handshake-cancel',
   'acquired',
 ] as const)(
   'bounds predispatch recovery without canceling an authorized write (%s)',
@@ -369,6 +370,7 @@ it.each([
     const store = new FixtureStore();
     const busy = Error('fixture grant busy');
     const budget = new AbortController();
+    const caller = new AbortController();
     const expired = Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
     const socketClosed = deferred();
     let elapsed = false;
@@ -391,7 +393,10 @@ it.each([
     let grants = 0;
     let observedRetry = false;
     let ownsProvider = provider;
-    if (expires === 'handshake') {
+    const handshaking =
+      expires === 'handshake' || expires === 'handshake-cancel';
+    const finalized = deferred();
+    if (handshaking) {
       const connect = buildConnector({ allowH2: false });
       let connectCount = 0;
       let retrySocketClosed = false;
@@ -411,6 +416,8 @@ it.each([
               retrySocketClosed = true;
             });
             budget.abort(expired);
+            if (expires === 'handshake-cancel')
+              caller.abort(Error('fixture caller canceled'));
             setTimeout(() => callback(null, socket), 25);
           });
         },
@@ -424,9 +431,15 @@ it.each([
         },
       };
       const finishAttempt = store.finishAttempt.bind(store);
-      vi.spyOn(store, 'finishAttempt').mockImplementation((receipt) => {
-        expect(retrySocketClosed).toBe(true);
-        return finishAttempt(receipt);
+      vi.spyOn(store, 'finishAttempt').mockImplementation(async (receipt) => {
+        try {
+          expect(retrySocketClosed).toBe(true);
+          if (expires === 'handshake-cancel')
+            expect(receipt.outcome).toBe('canceled');
+          await finishAttempt(receipt);
+        } finally {
+          finalized.resolve();
+        }
       });
     }
     const f = await gatewayFixture({
@@ -479,8 +492,7 @@ it.each([
           if (expires === 'before-write') elapsed = true;
           await write(undefined, () => {
             if (++loginChecks !== 2) return;
-            if (expires === 'reconnect' || expires === 'handshake')
-              followCurrent = false;
+            if (expires === 'reconnect' || handshaking) followCurrent = false;
             if (expires === 'socket-write') elapsed = true;
           });
           budget.abort(expired);
@@ -498,20 +510,25 @@ it.each([
       },
     });
     cleanup.push(f.close);
-    const response = await f.collect();
+    const response = await f
+      .collect(f.input(caller.signal))
+      .catch((error: unknown) => {
+        if (!caller.signal.aborted) throw error;
+        return [];
+      });
+    if (handshaking) await finalized.promise;
     const completed = expires === 'acquired';
-    expect(response.at(-1)).toMatchObject({
-      type: 'finish',
-      reason: { kind: completed ? 'stop' : 'error' },
-    });
+    if (!caller.signal.aborted)
+      expect(response.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: completed ? 'stop' : 'error' },
+      });
     expect(grants).toBe(
-      completed || expires === 'grant' || expires === 'handshake' || elapsed
-        ? 2
-        : 1,
+      completed || expires === 'grant' || handshaking || elapsed ? 2 : 1,
     );
     expect(upstream.requests).toHaveLength(completed ? 1 : 0);
     if (expires === 'reconnect') expect(connections).toBe(1);
-    if (expires === 'handshake') expect(connections).toBeGreaterThanOrEqual(2);
+    if (handshaking) expect(connections).toBeGreaterThanOrEqual(2);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: completed },
     ]);

@@ -434,6 +434,7 @@ export function createMeteredTransport(options: {
       let transportJoined = false;
       let status: number | null = null;
       let completed: Promise<void> | undefined;
+      let forwardReconnectAbort: Disposable | undefined;
       const finish = (outcome: ModelAttemptReceipt['outcome']) =>
         (completed ??= (async () => {
           try {
@@ -458,6 +459,7 @@ export function createMeteredTransport(options: {
             ledgerFailure ??= error;
             throw error;
           } finally {
+            forwardReconnectAbort?.[Symbol.dispose]();
             nativeClose.dispose();
             pending.delete(done);
             resolveDone();
@@ -684,7 +686,10 @@ export function createMeteredTransport(options: {
               wireSignal.throwIfAborted();
               retryBudget?.assertCurrent();
               retryBudget?.signal.throwIfAborted();
-              sending = send({ ...dispatchInit, signal: wireSignal, body });
+              // The connector must publish its socket before a bounded
+              // reconnect can be canceled and joined to the attempt.
+              const connecting = retryBudget ? stopWire.signal : wireSignal;
+              sending = send({ ...dispatchInit, signal: connecting, body });
               void sending.then(
                 () => {
                   if (!authorized)
@@ -696,10 +701,13 @@ export function createMeteredTransport(options: {
                   if (!authorized) stopWire.abort(error);
                 },
               );
-              await waitForWire(wire.headersReady, wireSignal, sending);
-              // Let the connector settle until we have native socket evidence
-              // before applying the retry cutoff to this zero-byte reconnect.
-              if (retryBudget) observeRetryBudget(retryBudget);
+              await waitForWire(wire.headersReady, connecting, sending);
+              if (retryBudget) {
+                forwardReconnectAbort = addAbortListener(requestSignal, () =>
+                  stopWire.abort(requestSignal.reason),
+                );
+                observeRetryBudget(retryBudget);
+              }
               const writeFirst = async (
                 active: AbortSignal,
                 assertLoginCurrent?: () => void,
