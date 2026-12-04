@@ -68,11 +68,13 @@ describe('account browser directory', () => {
       sessionId: 'withdrawn-child',
       parentSessionId: colleague.nativeSessionId,
     };
+    const lateWithdrawalId = 'child-withdrawn-at-delivery';
     const ownedStatus = {
       type: 'emit',
       event: 'api-session/status',
       args: [childId, true],
     };
+    const settledStatus = { ...ownedStatus, args: [childId, false] };
     const foreignStatus = { ...ownedStatus, args: [foreignId, true] };
     const added = {
       type: 'emit',
@@ -80,6 +82,7 @@ describe('account browser directory', () => {
       args: [childWithPrivatePath],
     };
     const staleAdded = { ...added, args: [withdrawnChild] };
+    const lateStatus = { ...ownedStatus, args: [lateWithdrawalId, true] };
     const reminderChanged = {
       type: 'emit',
       event: 'schedule/changed',
@@ -90,6 +93,7 @@ describe('account browser directory', () => {
     const finished = new Promise<void>((resolve) => {
       finish = resolve;
     });
+    let childRegistered = false;
     const attached = new Set<string>();
     async function* events(scopeId: string) {
       yield {
@@ -99,7 +103,18 @@ describe('account browser directory', () => {
       yield { scopeId, value: staleAdded };
       expect(roots).toEqual([root]);
       roots = [root, colleague];
-      for (const value of [foreignStatus, added, ownedStatus, reminderChanged])
+      yield { scopeId, value: lateStatus };
+      expect(roots).toEqual([root]);
+      roots = [root, colleague];
+      yield { scopeId, value: added };
+      childRegistered = true;
+      for (const value of [
+        foreignStatus,
+        ownedStatus,
+        added,
+        settledStatus,
+        reminderChanged,
+      ])
         yield { scopeId, value };
       attached.add('$events');
       await finished;
@@ -153,6 +168,20 @@ describe('account browser directory', () => {
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
     let roots = [root, colleague];
     let withdrawDuringChildProof = false;
+    const observations = new Map<string, () => void>();
+    vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
+      async (_identity, _login, _signal, changed, _lost, threadId) => {
+        if (!threadId)
+          throw Error('Expected a root-scoped sidebar observation');
+        observations.set(threadId, changed);
+        return {
+          async throughCommit() {},
+          close() {
+            return observations.delete(threadId);
+          },
+        };
+      },
+    );
     vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
       async () =>
         ({ roots }) as Awaited<
@@ -163,10 +192,11 @@ describe('account browser directory', () => {
       async ({ nativeSessionId }) => {
         if (
           nativeSessionId === withdrawnChild.sessionId ||
+          nativeSessionId === lateWithdrawalId ||
           nativeSessionId === colleague.nativeSessionId
         ) {
-          const isChild = nativeSessionId === withdrawnChild.sessionId;
-          if (isChild) roots = [root];
+          const isChild = nativeSessionId !== colleague.nativeSessionId;
+          if (nativeSessionId === withdrawnChild.sessionId) roots = [root];
           return {
             binding: {
               ...colleague,
@@ -179,7 +209,7 @@ describe('account browser directory', () => {
           >;
         }
         if (
-          nativeSessionId !== childId &&
+          (nativeSessionId !== childId || !childRegistered) &&
           nativeSessionId !== root.nativeSessionId
         )
           return null;
@@ -198,35 +228,49 @@ describe('account browser directory', () => {
         >;
       },
     );
-    vi.spyOn(
-      database,
-      'requireDEntryAccountSessionChangeRoot',
-    ).mockImplementation(
-      async (_context, target) =>
-        ({
-          rootNativeSessionId:
-            target.threadId === colleague.threadId
-              ? colleague.nativeSessionId
-              : root.nativeSessionId,
-          rootOriginDigest: 'fixture-origin',
-        }) as Awaited<
-          ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
-        >,
-    );
+    const pin = vi
+      .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
+      .mockImplementation(
+        async (_context, target) =>
+          ({
+            rootNativeSessionId:
+              target.threadId === colleague.threadId
+                ? colleague.nativeSessionId
+                : root.nativeSessionId,
+            rootOriginDigest: 'fixture-origin',
+          }) as Awaited<
+            ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+          >,
+      );
     const open = createProductionAccountCarrier(async () => native);
     const input = {
       initial: root,
       workspaceId: root.workspaceId,
+      context: { sessionId: 'sidebar-login' },
       signal: lifetime.signal,
     } as Parameters<typeof open>[0];
     const received: unknown[] = [];
     const carrier = await open(input);
+    const publishDirectory = (revision: number, roots: (typeof root)[]) =>
+      carrier.didPublishDirectory?.({
+        revision,
+        roots,
+      } as Parameters<NonNullable<typeof carrier.didPublishDirectory>>[0]);
+    publishDirectory(1, [root]);
     const mux = carrier
       .mux({
         signal: lifetime.signal,
         current: async () => input.context,
         publish: vi.fn(),
-        send: async (value) => {
+        send: async (value, guard) => {
+          if (value.includes(lateWithdrawalId)) {
+            // The login and A stay valid while B loses its grant at delivery.
+            roots = [root];
+            const change = observations.get(colleague.threadId);
+            expect(change).toBeDefined();
+            change!();
+          }
+          guard?.();
           received.push(JSON.parse(value));
         },
         incoming: (async function* () {
@@ -246,20 +290,44 @@ describe('account browser directory', () => {
       });
     try {
       await expect.poll(() => attached.size).toBe(2);
+      // The two scopes are admitted once. Child activity on an open stream
+      // must not acquire the same PG row locks again on each update.
+      expect(pin).toHaveBeenCalledTimes(2);
       const eventItem = (value: object) => ({
         type: 'item',
         streamId: '$events',
         value,
       });
-      expect(received).toContainEqual(eventItem(ownedStatus));
-      expect(received).toContainEqual(eventItem({ ...added, args: [child] }));
+      expect(
+        received.filter((frame) => JSON.stringify(frame).includes(childId)),
+      ).toEqual([
+        eventItem({ ...added, args: [{ ...child, updatedAt: 0 }] }),
+        eventItem({ ...added, args: [child] }),
+        eventItem(settledStatus),
+      ]);
       expect(received).toContainEqual(eventItem(reminderChanged));
       expect(received).not.toContainEqual(eventItem(foreignStatus));
+      expect(observations.size).toBe(0);
       expect(
         received.some((frame) =>
-          JSON.stringify(frame).includes(withdrawnChild.sessionId),
+          [withdrawnChild.sessionId, lateWithdrawalId].some((id) =>
+            JSON.stringify(frame).includes(id),
+          ),
         ),
       ).toBe(false);
+      const scheduleNotices = () =>
+        received.filter(
+          (frame) =>
+            JSON.stringify(frame) ===
+            JSON.stringify(eventItem(reminderChanged)),
+        ).length;
+      expect(scheduleNotices()).toBe(1);
+      // Restoring a second employee's root invalidates the already-mounted
+      // shared catalog even when the Host did not mutate any schedule.
+      publishDirectory(2, [root, colleague]);
+      await expect.poll(scheduleNotices).toBe(2);
+      publishDirectory(3, [colleague, root]);
+      publishDirectory(1, [root]);
       const catalog = async () => {
         const reply = await carrier.rpc(
           input.context,
@@ -282,6 +350,9 @@ describe('account browser directory', () => {
         ok: true,
         value: { items: [session, idleChild] },
       });
+      // session/list takes one scope admission, independent of child count.
+      expect(pin).toHaveBeenCalledTimes(3);
+      expect(scheduleNotices()).toBe(2);
       withdrawDuringChildProof = true;
       expect(await catalog()).toEqual({
         ok: true,

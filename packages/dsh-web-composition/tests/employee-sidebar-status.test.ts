@@ -232,71 +232,75 @@ it('projects live native status by account root and retains it through the nativ
 });
 
 it.each([
-  ['open', 'question'],
-  ['continued', 'question'],
-  ['open', 'plan-review'],
-] as const)('shows an %s native %s in an unopened Session', (state, kind) => {
-  const f = fixture();
-  const b1 = nativeId('b1');
-  const display = () =>
-    f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
-      ?.pendingInteraction;
-  const publish = (replied = false) =>
-    f.list.publish({
-      ...f.list.getSnapshot(),
-      projectionsBySession: {
-        [b1]: {
-          state: 'ready',
-          error: null,
-          values: {
-            userQuestions: {
-              active:
-                replied && state === 'open'
-                  ? []
-                  : [
+  ['open', 'question', []],
+  ['continued', 'question', []],
+  ['open', 'plan-review', ['批准']],
+  ['open', 'question', ['批准', '拒绝', '编辑']],
+] as const)(
+  'shows an %s native %s in an unopened Session with options %j',
+  (state, kind, options) => {
+    const f = fixture();
+    const b1 = nativeId('b1');
+    const display = () =>
+      f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
+        ?.pendingInteraction;
+    const publish = (replied = false) =>
+      f.list.publish({
+        ...f.list.getSnapshot(),
+        projectionsBySession: {
+          [b1]: {
+            state: 'ready',
+            error: null,
+            values: {
+              userQuestions: {
+                active:
+                  replied && state === 'open'
+                    ? []
+                    : [
+                        {
+                          callId: 'question-call',
+                          state,
+                          questions: [
+                            {
+                              id: 'request',
+                              question: '请确认',
+                              ...(options.length > 0 && {
+                                detail: '# 计划',
+                                options: options.map((label) => ({ label })),
+                                intent: {
+                                  kind: 'plan-review' as const,
+                                  approve: '批准',
+                                },
+                              }),
+                            },
+                          ],
+                        },
+                      ],
+                settled: [],
+              },
+              ...(replied &&
+                state === 'continued' && {
+                  inbox: {
+                    'next-turn': [
                       {
-                        callId: 'question-call',
-                        state,
-                        questions: [
-                          {
-                            id: 'request',
-                            question: '请确认',
-                            ...(kind === 'plan-review' && {
-                              detail: '# 计划',
-                              options: [{ label: '批准' }],
-                              intent: {
-                                kind: 'plan-review' as const,
-                                approve: '批准',
-                              },
-                            }),
-                          },
-                        ],
+                        source: {
+                          kind: 'user-question-reply',
+                          callId: 'question-call',
+                        },
                       },
                     ],
-              settled: [],
+                  },
+                }),
             },
-            ...(replied &&
-              state === 'continued' && {
-                inbox: {
-                  'next-turn': [
-                    {
-                      source: {
-                        kind: 'user-question-reply',
-                        callId: 'question-call',
-                      },
-                    },
-                  ],
-                },
-              }),
           },
         },
-      },
-    });
-  publish();
-  expect(display()).toBe(kind);
-  publish(true);
-  expect(display()).toBeUndefined();
-});
+      });
+    publish();
+    expect(display()).toBe(kind);
+    publish(true);
+    expect(display()).toBeUndefined();
+  },
+);
 
 it('does not republish unchanged list projections or use a stale native root', () => {
   const f = fixture();

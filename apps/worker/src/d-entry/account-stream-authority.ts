@@ -1,5 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { DEntryIdentity } from '@allrice/contracts';
+import type {
+  DEntryAccountWorkbenchRoot,
+  DEntryIdentity,
+} from '@allrice/contracts';
 import {
   DEntryAccountHostLeaseBusy,
   subscribeDEntryScopedChanges,
@@ -84,7 +87,7 @@ export async function awaitAccountAuthorityRead<T>(
 // Hints fence immediately. The deadline also covers authorities with no
 // notification (e.g. a cutover, exact task claim or Guest attempt changed).
 export async function openAccountStreamAuthority(
-  identity: DEntryIdentity,
+  identity: DEntryIdentity | DEntryAccountWorkbenchRoot,
   loginId: string | undefined,
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,

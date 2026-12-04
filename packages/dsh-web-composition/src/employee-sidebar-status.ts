@@ -96,9 +96,20 @@ function projectedQuestionKind(
     (row) => row.state === 'open' || !queued.has(row.callId),
   );
   if (
-    pending.some((row) =>
-      row.questions.some((question) => question.intent?.kind === 'plan-review'),
-    )
+    pending.some(({ questions }) => {
+      // Match the question shape recognized by the rc.2 plan-review card.
+      if (questions.length !== 1) return false;
+      const [question] = questions;
+      const intent = question.intent;
+      const options = question.options ?? [];
+      return (
+        intent?.kind === 'plan-review' &&
+        question.detail !== undefined &&
+        question.multiSelect !== true &&
+        options.length <= 2 &&
+        options.some(({ label }) => label === intent.approve)
+      );
+    })
   )
     return 'plan-review';
   if (pending.length) return 'question';
