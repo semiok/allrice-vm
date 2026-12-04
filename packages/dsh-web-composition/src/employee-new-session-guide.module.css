@@ -30,6 +30,7 @@
   flex: 1;
   min-block-size: 0;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   scrollbar-width: thin;
 }
 
@@ -38,7 +39,67 @@
 }
 
 .home {
-  margin-block-start: auto;
+  margin-block: auto;
+  padding-block: var(--ar-space-5) var(--ar-space-6);
+}
+
+@property --allrice-guide-fade-top {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --allrice-guide-fade-bottom {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@supports (animation-timeline: scroll(self y)) {
+  @media (prefers-reduced-motion: no-preference) {
+    .scroll:has(.details, .guideExample) {
+      --guide-fade-size: calc(var(--ar-space-8) + var(--ar-space-6));
+      --guide-fade-range: calc(var(--guide-fade-size) + var(--ar-space-8));
+      scroll-padding-block: min(var(--guide-fade-size), 25%);
+      mask-image: linear-gradient(
+        to bottom,
+        transparent,
+        black min(var(--allrice-guide-fade-top), 25%),
+        black calc(100% - min(var(--allrice-guide-fade-bottom), 25%)),
+        transparent
+      );
+      animation:
+        1ms ease-in-out both guide-fade-top,
+        1ms ease-in-out both guide-fade-bottom;
+      animation-timeline: scroll(self y), scroll(self y);
+      animation-range:
+        0px var(--guide-fade-range),
+        calc(100% - var(--guide-fade-range)) 100%;
+    }
+
+    .scroll:has(:focus-visible) {
+      mask-image: none;
+    }
+
+    @media (max-width: 600px) {
+      .scroll:has(.details, .guideExample) {
+        --guide-fade-size: var(--ar-space-8);
+        --guide-fade-range: calc(var(--guide-fade-size) + var(--ar-space-6));
+      }
+    }
+  }
+}
+
+@keyframes guide-fade-top {
+  to {
+    --allrice-guide-fade-top: var(--guide-fade-size);
+  }
+}
+
+@keyframes guide-fade-bottom {
+  from {
+    --allrice-guide-fade-bottom: var(--guide-fade-size);
+  }
 }
 
 .header + .scroll .column {
@@ -636,16 +697,20 @@
 }
 
 @container new-session-guide (max-width: 560px) {
-  .details:is([data-guide-detail='guide'], [data-guide-detail='apps']) .list {
+  .details[data-guide-detail='guide'] .list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .details[data-guide-detail='apps'] .list {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .preview {
-    block-size: 122px;
+    block-size: 112px;
   }
 
   .previewArt {
-    block-size: 108px;
+    block-size: 96px;
   }
 
   .grid[data-guide-pages] {
@@ -674,6 +739,21 @@
     border-block-end: 0;
     border-inline-end: 1px solid var(--ar-border-subtle);
     padding: 5px 7px;
+  }
+
+  @media (min-height: 421px) {
+    .grid[data-guide-pages='2'] {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .grid[data-guide-pages='2'] .card {
+      display: flex;
+    }
+
+    .grid[data-guide-pages='2'] .visualField {
+      border-block-end: 1px solid var(--ar-border-subtle);
+      border-inline-end: 0;
+    }
   }
 
   .grid[data-guide-pages='3'] .card .art,

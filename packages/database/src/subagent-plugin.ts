@@ -52,6 +52,12 @@ const lockKey = (account: Account) => key(account) + ':' + account.personId;
 
 export class SubagentPluginConflict extends Error {}
 
+export class SubagentPluginReadBusy extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
 async function readSetting(tx: Store | TransactionSql, account: Account) {
   const [row] = await tx<{ value: unknown }[]>`
     select value from allrice_settings
@@ -79,7 +85,7 @@ export async function readSubagentPluginGrant(
   if (lock) {
     const [row] = await tx<{ held: boolean }[]>`
       select pg_try_advisory_xact_lock_shared(hashtextextended(${lockKey(employee)},0)) as held`;
-    if (!row?.held) throw new DataAccessError('authorization_denied');
+    if (!row?.held) throw new SubagentPluginReadBusy();
   }
   return epoch(await readSetting(tx, employee), employee);
 }

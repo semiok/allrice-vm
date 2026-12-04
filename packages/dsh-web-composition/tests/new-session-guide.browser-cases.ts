@@ -318,10 +318,20 @@ async function checkFullHeightGuide(
     expect(list.shownCards).toBe(5);
     expect(list.scrollHeight).toBe(list.clientHeight);
   }
+  if (width === 390) {
+    const firstRow = await guide
+      .getByRole('button', { name: /^(交付资料|企业资料)/ })
+      .evaluateAll((cards) =>
+        cards.map((card) => card.getBoundingClientRect().top),
+      );
+    expect(firstRow).toHaveLength(2);
+    expect(firstRow[0]).toBeCloseTo(firstRow[1]!, 1);
+  }
 
   await guideCard.scrollIntoViewIfNeeded();
   const listTop = await scroll.evaluate((area) => area.scrollTop);
-  if (width === 390) expect(listTop).toBeGreaterThan(0);
+  if (width === 390 && list.scrollHeight > list.clientHeight)
+    expect(listTop).toBeGreaterThan(0);
   expect(await composer.boundingBox()).toEqual(originalComposer);
   await guideCard.click();
   const detail = guide.getByRole('region', { name: detailName });
@@ -370,6 +380,95 @@ async function checkFullHeightGuide(
   expect(
     await guideCard.evaluate((card) => card === document.activeElement),
   ).toBe(true);
+}
+
+async function checkGuideScrollFade(page: Page, screenshot?: string) {
+  const viewport = page.viewportSize()!;
+  const previousMotion = await page.evaluate(() =>
+    matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? ('reduce' as const)
+      : ('no-preference' as const),
+  );
+  try {
+    await page.setViewportSize({ ...viewport, height: 620 });
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    const guide = blankSessionGuide(page);
+    const scroll = guide.locator('[data-allrice-guide-scroll]');
+    const composer = page.locator('[data-composer-card]');
+    const back = guide.getByRole('button', { name: '返回新会话', exact: true });
+    const before = await composer.boundingBox();
+    const backBefore = await back.boundingBox();
+    const limit = await scroll.evaluate((area) => {
+      if (document.activeElement instanceof HTMLElement)
+        document.activeElement.blur();
+      area.scrollTop = 0;
+      return area.scrollHeight - area.clientHeight;
+    });
+    expect(limit).toBeGreaterThan(88);
+
+    const fade = () =>
+      scroll.evaluate((area) => {
+        const style = getComputedStyle(area);
+        return {
+          top: parseFloat(style.getPropertyValue('--allrice-guide-fade-top')),
+          bottom: parseFloat(
+            style.getPropertyValue('--allrice-guide-fade-bottom'),
+          ),
+          mask: style.maskImage,
+        };
+      });
+    const edge = viewport.width <= 600 ? 32 : 56;
+    await expect.poll(fade).toMatchObject({ top: 0, bottom: edge });
+    await scroll.evaluate((area) => {
+      area.scrollTop = 24;
+    });
+    await expect
+      .poll(async () => {
+        const { top } = await fade();
+        return top > 0 && top < edge;
+      })
+      .toBe(true);
+    await scroll.evaluate((area, top) => {
+      area.scrollTop = top;
+    }, limit / 2);
+    await expect
+      .poll(async () => {
+        const current = await fade();
+        return (
+          current.top > 0 &&
+          current.bottom > 0 &&
+          current.mask.startsWith('linear-gradient(')
+        );
+      })
+      .toBe(true);
+    if (screenshot) await page.screenshot({ path: screenshot });
+    await scroll.evaluate((area) => {
+      area.scrollTop = area.scrollHeight;
+    });
+    await expect.poll(fade).toMatchObject({ top: edge, bottom: 0 });
+    expect(await composer.boundingBox()).toEqual(before);
+    expect(await back.boundingBox()).toEqual(backBefore);
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    await back.focus();
+    await page.keyboard.press('Tab');
+    expect(
+      await scroll.evaluate(
+        (area) => !!area.querySelector('button:focus-visible'),
+      ),
+    ).toBe(true);
+    expect((await fade()).mask).toBe('none');
+    await back.focus();
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    expect((await fade()).mask).toBe('none');
+  } finally {
+    await page.setViewportSize(viewport);
+    await page.emulateMedia({ reducedMotion: previousMotion });
+    await blankSessionGuide(page)
+      .locator('[data-allrice-guide-scroll]')
+      .evaluate((area) => {
+        area.scrollTop = 0;
+      });
+  }
 }
 
 async function checkShortHomeBack(page: Page) {
@@ -447,9 +546,22 @@ export async function installGuideBrandMedia(
   );
 }
 
-function expectGuideGap(gap: number) {
-  expect(gap).toBeGreaterThanOrEqual(24);
-  expect(gap).toBeLessThanOrEqual(32);
+async function expectGuideHomeLayout(grid: Locator, composerTop: number) {
+  const { contentMiddle, scrollMiddle, fits, bottom } = await grid.evaluate(
+    (row) => {
+      const scroll = row.closest('[data-allrice-guide-scroll]')!;
+      const content = row.parentElement!.getBoundingClientRect();
+      const viewport = scroll.getBoundingClientRect();
+      return {
+        contentMiddle: content.top + content.height / 2,
+        scrollMiddle: viewport.top + viewport.height / 2,
+        fits: scroll.scrollHeight === scroll.clientHeight,
+        bottom: row.getBoundingClientRect().bottom,
+      };
+    },
+  );
+  if (fits) expect(contentMiddle).toBeCloseTo(scrollMiddle, 0);
+  expect(composerTop - bottom).toBeGreaterThanOrEqual(24);
 }
 
 async function checkThreeCardLayout(
@@ -474,12 +586,10 @@ async function checkThreeCardLayout(
       const scroll = row.closest('[data-allrice-guide-scroll]')!;
       scroll.scrollTop = scroll.scrollHeight;
       const viewport = scroll.getBoundingClientRect();
-      const gridBox = row.getBoundingClientRect();
       const cardBox = row
         .querySelector('[data-guide-page="guide"]')!
         .getBoundingClientRect();
       return {
-        bottom: gridBox.bottom,
         scrollTop: scroll.scrollTop,
         lastCardVisible:
           cardBox.top >= viewport.top && cardBox.bottom <= viewport.bottom,
@@ -488,7 +598,7 @@ async function checkThreeCardLayout(
     const composer = (await page
       .locator('[data-composer-card]')
       .boundingBox())!;
-    expectGuideGap(composer.y - geometry.bottom);
+    await expectGuideHomeLayout(grid, composer.y);
     expect(geometry.lastCardVisible).toBe(true);
     expect(composer.y + composer.height).toBe(before);
     if (page.viewportSize()!.height === 360)
@@ -609,11 +719,10 @@ export async function captureNewSessionGuide(
             .locator('[data-composer-card]')
             .boundingBox();
           expect(card && composer).toBeTruthy();
-          const grid = (await guide
-            .locator('[data-guide-pages]')
-            .boundingBox())!;
-          const gap = composer!.y - grid.y - grid.height;
-          expectGuideGap(gap);
+          const grid = guide.locator('[data-guide-pages]');
+          const gridBox = (await grid.boundingBox())!;
+          const gap = composer!.y - gridBox.y - gridBox.height;
+          await expectGuideHomeLayout(grid, composer!.y);
           if (artifacts)
             await writeFile(
               join(artifacts, `${variant}-${width}-${mode}.json`),
@@ -623,7 +732,7 @@ export async function captureNewSessionGuide(
                 composerBottom: composer!.y + composer!.height,
               }),
             );
-          if (width === 390) {
+          if (width === 390 && variant === 'single') {
             expect(card!.x).toBeCloseTo(composer!.x, 0);
             expect(card!.width).toBeCloseTo(composer!.width, 0);
           } else if (variant === 'single') {
@@ -641,14 +750,12 @@ export async function captureNewSessionGuide(
               .locator('[data-guide-page="guide"]')
               .boundingBox();
             expect(apps && instructions).toBeTruthy();
-            if (width !== 390) {
-              expect(apps!.y).toBeCloseTo(instructions!.y, 0);
-              expect(apps!.x).toBeCloseTo(composer!.x, 0);
-              expect(instructions!.x + instructions!.width).toBeCloseTo(
-                composer!.x + composer!.width,
-                0,
-              );
-            } else expect(apps!.y + apps!.height).toBeLessThan(instructions!.y);
+            expect(apps!.y).toBeCloseTo(instructions!.y, 0);
+            expect(apps!.x).toBeCloseTo(composer!.x, 0);
+            expect(instructions!.x + instructions!.width).toBeCloseTo(
+              composer!.x + composer!.width,
+              0,
+            );
           }
         }
         if (artifacts)
@@ -674,13 +781,18 @@ export async function captureNewSessionGuide(
             if (width === 390) await page.setViewportSize(size);
           }
         }
-        if (variant === 'guide')
+        if (variant === 'guide') {
+          await checkGuideScrollFade(
+            page,
+            artifacts && join(artifacts, `guide-${width}-${mode}-fade.png`),
+          );
           await checkFullHeightGuide(
             page,
             size,
             artifacts &&
               join(artifacts, `detail-${width}-${mode}-scrolled.png`),
           );
+        }
       }
     }
     if (!artifacts) return;

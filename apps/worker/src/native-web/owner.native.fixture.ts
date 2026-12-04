@@ -185,6 +185,7 @@ export async function setupNativeWebFixture(
     onPublicationDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
     nativeMemoryEnabled?: boolean;
+    timeContextRefreshMs?: number;
     identity?: Omit<DEntryIdentity, 'threadId'>;
     loginSessionId?: string;
     employeeInstructions?: string;
@@ -400,6 +401,7 @@ export async function setupNativeWebFixture(
             );
           if (
             isolated.nativeMemoryEnabled ||
+            isolated.timeContextRefreshMs !== undefined ||
             isolated.accountSubagentControl ||
             isolated.accountBrandMedia ||
             managedModel?.webSearchEnabled ||
@@ -416,7 +418,19 @@ export async function setupNativeWebFixture(
               id: standard.id,
               config: {
                 ...standard.config,
-                plugins: accountEmployeePresetTools(standard.config.plugins),
+                plugins: accountEmployeePresetTools(
+                  standard.config.plugins,
+                ).map((plugin) =>
+                  isolated.timeContextRefreshMs !== undefined &&
+                  plugin.name === '@deepseek-ai/dsh-time-context'
+                    ? {
+                        ...plugin,
+                        config: {
+                          refreshIntervalMs: isolated.timeContextRefreshMs,
+                        },
+                      }
+                    : plugin,
+                ),
               },
             });
           }
@@ -557,8 +571,8 @@ export async function setupNativeWebFixture(
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              if (${isolated.accountSubagentControl === true}) {
-               subagents = createAccountSubagentAuthority(ctx, (id, signal) =>
-                 readAccountGuestSubagentGrant(config, id, signal, z));
+               subagents = createAccountSubagentAuthority(ctx, (id, signal, forExecution) =>
+                 readAccountGuestSubagentGrant(config, id, signal, z, forExecution));
                const native = (binding) => {
                  if (!binding) return null;
                  const workspace = enrolled.get(binding.employeeInstanceId);
@@ -671,6 +685,15 @@ export async function setupNativeWebFixture(
                    return Response.json({
                      value: ctx.workspaceRegistry.list().find(workspace => workspace.sessionIds.includes(id))?.id,
                    });
+                 if (${isolated.timeContextRefreshMs !== undefined} && body.command === 'fixture-turn-facts') {
+                   const { events } = await ctx.sessionController.inspect(id, signal);
+                   const turn = events.slice(events.findLastIndex(event => event.type === 'turn/start'));
+                   return Response.json({ value: {
+                     sources: turn.filter(event => event.type === 'user/message').map(event => event.data.source.kind),
+                     tools: turn.filter(event => event.type === 'tool/call').map(event => event.data.name),
+                     terminal: turn.findLast(event => event.type === 'turn/end')?.data.reason,
+                   } });
+                 }
                  if (${isolated.accountSubagentControl === true} && body.command === 'fixture-root-workspace') {
                    const workspace = await ctx.workspaceRegistry.create(${JSON.stringify(configuration.workdir)});
                    return Response.json({ value: workspace.id });
