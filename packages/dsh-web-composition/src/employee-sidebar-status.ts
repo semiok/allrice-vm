@@ -213,20 +213,27 @@ export function createEmployeeSidebarStatus(
       signal: AbortSignal,
     ) {
       let previous = getSnapshot().nativeSessionIds;
+      const seen = new Set(previous.values());
       let pending = Promise.resolve();
       return () => {
         const current = getSnapshot().nativeSessionIds;
-        const gained = [...current].some(
-          ([thread, id]) => previous.get(thread) !== id,
+        const restored = [...current].filter(
+          ([thread, id]) => previous.get(thread) !== id && seen.has(id),
         );
-        if (!gained && current.size === previous.size) return;
+        for (const id of current.values()) seen.add(id);
         previous = current;
+        if (!restored.length) return;
+        const stillVisible = () =>
+          !signal.aborted &&
+          restored.some(
+            ([thread, id]) => getSnapshot().nativeSessionIds.get(thread) === id,
+          );
         pending = pending
           .then(async () => {
-            if (signal.aborted || current !== previous) return;
+            if (!stillVisible()) return;
             // The first call may join a catalog read made before the grant.
-            if (gained) await refresh().catch(() => {});
-            if (!signal.aborted && current === previous) await refresh();
+            await refresh().catch(() => {});
+            if (stillVisible()) await refresh();
           })
           .catch(() => {
             if (!signal.aborted)

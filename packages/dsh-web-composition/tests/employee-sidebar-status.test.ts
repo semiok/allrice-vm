@@ -389,17 +389,38 @@ it('refreshes the native catalog when another employee root returns', async () =
     refresh,
     new AbortController().signal,
   );
+  const newThread = makeRow('a-new', 'a');
+  const a = directory.roots[0]!;
+  f.setDirectory({
+    workspace: {
+      ...directory.workspace,
+      sessions: [...directory.workspace.sessions, newThread],
+    },
+    roots: [
+      ...directory.roots,
+      {
+        ...a,
+        target: {
+          ...a.target,
+          threadId: newThread.id,
+          nativeSessionId: nativeId(newThread.id),
+        },
+      },
+    ],
+  });
+  changed();
+  await Promise.resolve();
+  expect(refresh).not.toHaveBeenCalled();
   f.setDirectory({
     ...directory,
     roots: directory.roots.filter(({ target }) => target.threadId !== 'b1'),
   });
   changed();
   expect(count()).toBe(0);
-  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   f.setDirectory(directory);
   changed();
-  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   rejectStaleRead(Error('The prior native catalog read was interrupted'));
-  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(3));
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
   expect(count()).toBe(0);
 });
