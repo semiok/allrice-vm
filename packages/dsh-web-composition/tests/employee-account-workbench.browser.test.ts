@@ -9503,7 +9503,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           try {
             await clickComposerFirstFrame(true);
-            await heldPreference.entered;
+            const issuedOnOriginal = await heldPreference.entered;
             const saved = antPreferences.get(employeeInstanceId)!;
             expect(saved.enabled).toBe(true);
             await navigateTo(createdUrl);
@@ -9511,6 +9511,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerTeamState(true).waitFor();
             heldPreference.release();
             const retiringRead = await retiringView.entered;
+            // Same employee, active sibling and current revision. The
+            // original root's proof still cannot authorize this address.
+            const originalPut = issuedOnOriginal.postDataJSON();
+            const crossRoot = JSON.parse(originalPut.envelope);
+            crossRoot.rpcId = randomUUID();
+            crossRoot.payload.args.sessionId = created.nativeSessionId;
+            crossRoot.payload.args.state.revision = saved.revision;
+            crossRoot.payload.args.state.enabled = false;
+            const refused = await page.request.post(accountRpcUrl, {
+              headers: teamRpcHeaders,
+              data: { ...originalPut, envelope: JSON.stringify(crossRoot) },
+            });
+            expect(refused.status()).toBe(404);
+            expect(antPreferences.get(employeeInstanceId)).toEqual(saved);
             const reversals = await holdTeamRpc(
               (request) => isTeamSave(request) && inFirstRoot(request),
             );

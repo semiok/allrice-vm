@@ -14,6 +14,7 @@ import {
   type DEntryDelegationStatus,
   type DEntryDelegationTeam,
   type DEntryAccountWorkbenchRoot,
+  type AccountAntCollabViewState,
 } from '@allrice/contracts';
 import {
   employeeChoice,
@@ -94,13 +95,13 @@ export interface EmployeeAccountWorkbenchPort {
   antCollab?(
     root: DEntryAccountWorkbenchRoot,
     wanted:
-      | { enabled: boolean; revision: number; grantEpoch: string }
-      | { readbackGrantEpoch: string }
+      | AccountAntCollabViewState
+      | { readbackGrantEpoch: string; rootProof: string }
       | undefined,
     signal: AbortSignal,
     /** Stop waiting to send without cancelling a write already on the wire. */
     beforeDispatch?: AbortSignal,
-  ): Promise<{ enabled: boolean; revision: number; grantEpoch: string }>;
+  ): Promise<AccountAntCollabViewState>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
     ctx: Context,

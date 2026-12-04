@@ -1,7 +1,7 @@
 import {
   DEntryDelegationStatusSchema,
   DEntryDelegationTeamSchema,
-  accountAntCollabStateSchema,
+  accountAntCollabViewStateSchema,
   DEntryPageUnarySchema,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
@@ -624,7 +624,14 @@ export function createAccountWorkbenchBrowser(
     onSelectionFocused: focusSelection,
     isHostSelectionCurrent,
     async antCollab(root, wanted, caller, beforeDispatch) {
-      const state = wanted && 'enabled' in wanted ? wanted : undefined;
+      const state =
+        wanted && 'enabled' in wanted
+          ? {
+              enabled: wanted.enabled,
+              revision: wanted.revision,
+              grantEpoch: wanted.grantEpoch,
+            }
+          : undefined;
       const readbackGrantEpoch =
         wanted && 'readbackGrantEpoch' in wanted
           ? wanted.readbackGrantEpoch
@@ -679,6 +686,7 @@ export function createAccountWorkbenchBrowser(
                 sessionId: root.nativeSessionId,
                 ...(state && { state }),
                 ...(readbackGrantEpoch && { readbackGrantEpoch }),
+                ...(wanted && { rootProof: wanted.rootProof }),
               },
             },
           }),
@@ -695,7 +703,7 @@ export function createAccountWorkbenchBrowser(
       owned.throwIfAborted();
       if (wire.rpcId !== rpcId || wire.result?.ok !== true)
         throw Error('Ant collaboration unavailable');
-      return accountAntCollabStateSchema.parse(wire.result.value);
+      return accountAntCollabViewStateSchema.parse(wire.result.value);
     },
     onSelectionCommitted(selection, replace) {
       initialRestoration = false;

@@ -84,6 +84,7 @@ function fixture(hasInitialRoot = true) {
     enabled: false,
     revision: 0,
     grantEpoch: crypto.randomUUID(),
+    rootProof: 'A'.repeat(43),
   };
   let latestDirectory = bootstrap.directory;
   vi.stubGlobal(
@@ -141,6 +142,11 @@ function fixture(hasInitialRoot = true) {
       });
     }
     if (body.endpoint === 'allrice-ant-collab/set') {
+      expect(envelope.payload.args).toHaveProperty(
+        'rootProof',
+        state.rootProof,
+      );
+      expect(envelope.payload.args.state).not.toHaveProperty('rootProof');
       return new Promise<Response>((resolve) => {
         writes.push({
           sessionId: envelope.payload.args.sessionId,

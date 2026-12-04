@@ -37,6 +37,7 @@ export interface EmployeeTeamTaskDock {
     retryable: boolean;
     enabled: boolean | undefined;
     busy: boolean;
+    preferenceVersion: number;
   };
   subscribe(listener: () => void): () => void;
   setEnabled(
@@ -109,6 +110,7 @@ export function bindEmployeeAntCollab(
     busy: busy || !!selectedIntent(),
     granted,
     retryable,
+    preferenceVersion,
   });
   let snapshot = snapshotOf();
   const composerSnapshotOf = () => {
@@ -231,7 +233,7 @@ export function bindEmployeeAntCollab(
             clearComposerIntent(intent);
           } else {
             if (intent.preference.revision > response.revision)
-              state = intent.preference;
+              state = { ...intent.preference, rootProof: response.rootProof };
             if (composerIntentFinished(intent)) {
               // Retire a finished intent once this view has its own grant.
               clearComposerIntent(intent);
@@ -279,6 +281,7 @@ export function bindEmployeeAntCollab(
       if (!checkedGrant) installed = false;
       retryEntitlement = true;
       if (wanted && retryable) {
+        const observed = preferenceVersion;
         const recovery = AbortSignal.any([
           signal,
           AbortSignal.timeout(teamGrantResponseMs),
@@ -286,7 +289,7 @@ export function bindEmployeeAntCollab(
         const restored = await readOrWrite(target, undefined, recovery).catch(
           () => undefined,
         );
-        if (!signal.aborted && restored) {
+        if (!signal.aborted && restored && observed === preferenceVersion) {
           granted = true;
           retryable = false;
           state = restored;
@@ -542,7 +545,10 @@ export function bindEmployeeAntCollab(
         const wanted =
           unresolved === undefined
             ? { ...previous, enabled: attempted }
-            : { readbackGrantEpoch: previous.grantEpoch };
+            : {
+                readbackGrantEpoch: previous.grantEpoch,
+                rootProof: previous.rootProof,
+              };
         const request = AbortSignal.any([
           signal,
           AbortSignal.timeout(teamGrantResponseMs),
@@ -583,7 +589,8 @@ export function bindEmployeeAntCollab(
         if (!intent.previewInvalidated) employeeViews.set(id, verified);
         if (selectedEmployee() === id && !intent.previewInvalidated) {
           if (granted && state?.grantEpoch === reply.grantEpoch) {
-            if (state.revision <= reply.revision) state = reply;
+            if (state.revision <= reply.revision)
+              state = { ...reply, rootProof: state.rootProof };
             composerPreview = undefined;
             if (current) remember(current);
           } else composerPreview = verified;
