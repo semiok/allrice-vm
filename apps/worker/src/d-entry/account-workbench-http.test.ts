@@ -18,6 +18,7 @@ import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { accountBrowserPresencePing } from '@allrice/contracts';
 import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -80,6 +81,8 @@ async function fixture(t: {
     };
   });
   const setConnected = vi.fn<(connected: boolean) => void>();
+  const observeBrowserPresence = vi.fn<(connection: AbortSignal) => void>();
+  const assertBrowserEligible = vi.fn(async () => {});
   const retire = vi.fn(async () => revoke.abort());
   const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
     async () => {},
@@ -94,6 +97,14 @@ async function fixture(t: {
     vmId: randomUUID(),
     revoked: revoke.signal,
     setConnected,
+    browserPresence: {
+      assertEligible: assertBrowserEligible,
+      async track(connection, checking, proof) {
+        await proof;
+        checking.throwIfAborted();
+        observeBrowserPresence(connection);
+      },
+    },
     retire,
     assertCurrent,
     directory: readDirectory,
@@ -207,6 +218,8 @@ async function fixture(t: {
     responseClosed,
     connect,
     setConnected,
+    observeBrowserPresence,
+    assertBrowserEligible,
     retire,
     freeze: () => {
       cutover = false;
@@ -487,6 +500,55 @@ it('publishes one directory on the account socket, rejects the second physical p
     expect(f.setConnected.mock.calls).toEqual([[true], [false]]),
   );
 });
+
+it.each(['disconnect', 'logout', 'revoke'] as const)(
+  'only holds browser presence while the socket is authenticated (%s)',
+  async (end) => {
+    const f = await fixture({ onTestFinished });
+    const peer = f.connect();
+    await once(peer, 'message');
+    const pong = once(peer, 'pong');
+    peer.ping('different keepalive');
+    await pong;
+    expect(f.observeBrowserPresence).not.toHaveBeenCalled();
+    const marked = deferred<AbortSignal>();
+    f.observeBrowserPresence.mockImplementationOnce(marked.resolve);
+    peer.ping(accountBrowserPresencePing);
+    const presence = await marked.promise;
+    expect(presence.aborted).toBe(false);
+    expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
+      recordActivity: false,
+    });
+
+    // A transient authority failure issues no proof and leaves the carrier
+    // open for its normal recovery and the next authenticated heartbeat.
+    const checked = deferred();
+    f.assertBrowserEligible.mockImplementationOnce(async () => {
+      checked.resolve();
+      throw Error('fixture authority read unavailable');
+    });
+    peer.ping(accountBrowserPresencePing);
+    await checked.promise;
+    await nextTurn();
+    expect(peer.readyState).toBe(WebSocket.OPEN);
+    expect(f.observeBrowserPresence).toHaveBeenCalledOnce();
+
+    const closed = once(peer, 'close');
+    if (end === 'disconnect') peer.close();
+    else if (end === 'revoke') f.revoke.abort();
+    else {
+      f.assertBrowserEligible.mockRejectedValueOnce(
+        new DataAccessError('authentication_required'),
+      );
+      peer.ping(accountBrowserPresencePing);
+    }
+    const [code] = await closed;
+    if (end === 'logout') expect(code).toBe(4401);
+    if (end === 'revoke') expect(code).toBe(4403);
+    await vi.waitFor(() => expect(presence.aborted).toBe(true));
+    expect(f.observeBrowserPresence).toHaveBeenCalledOnce();
+  },
+);
 
 it('retires only the admitted document under its original login', async (t) => {
   const f = await fixture(t);

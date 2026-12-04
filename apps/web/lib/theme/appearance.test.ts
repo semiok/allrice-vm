@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  applyCurrentTheme,
   currentAppearance,
   reloadAppearance,
   setAppearance,
@@ -90,6 +91,31 @@ describe('appearance reads', () => {
     pending.finish('light');
     await response;
     expect(currentAppearance()).toBe('dark');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+  });
+
+  it('keeps the account preparation palette when the layout could not identify the viewer', async () => {
+    vi.stubGlobal('location', { pathname: '/chatflow/4.0' });
+    const readPreferences = vi.fn();
+    vi.stubGlobal('fetch', readPreferences);
+    document.documentElement.setAttribute('data-appearance-viewer', '');
+    setAppearance('dark');
+    await reloadAppearance();
+    expect(readPreferences).not.toHaveBeenCalled();
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+  });
+
+  it('applies the native preview during client navigation and restores the workspace choice on exit', () => {
+    setAppearance('dark');
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) =>
+        key === 'allrice:account-workbench-appearance:viewer-a'
+          ? 'light'
+          : null,
+    });
+    applyCurrentTheme('/chatflow/4.0');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    applyCurrentTheme('/chatflow');
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
   });
 });

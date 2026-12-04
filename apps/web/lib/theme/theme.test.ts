@@ -1,6 +1,7 @@
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultUserPreferences } from '@allrice/contracts';
+import { accountWorkbenchAppearanceMarkup } from '../d-entry/account-workbench-appearance';
 import { themeConfig, themeFor } from './theme';
 import { appearanceScript, themeScript } from './theme-script';
 
@@ -73,12 +74,22 @@ describe('theme selection', () => {
 
   // The inline script runs alone, before any bundle: execute it against
   // bare globals. There is no localStorage here, so touching it would throw.
-  function run(pathname: string, script = themeScript, systemDark = true) {
+  function run(
+    pathname: string,
+    script = themeScript,
+    systemDark = true,
+    accountChoices?: Record<string, string>,
+  ) {
     const attributes = { html: new Map(), body: new Map() };
     const matchMedia = vi.fn(() => ({ matches: systemDark }));
     runInNewContext(script, {
       location: { pathname },
       matchMedia,
+      ...(accountChoices && {
+        localStorage: {
+          getItem: (key: string) => accountChoices[key] ?? null,
+        },
+      }),
       document: {
         documentElement: element(attributes.html),
         body: element(attributes.body),
@@ -158,4 +169,82 @@ describe('theme selection', () => {
       viewer: 'viewer-a',
     });
   });
+
+  it('paints the last confirmed native preference on the signed-in 4.0 preparation page', () => {
+    const choices = {
+      'allrice:account-workbench-appearance:viewer-a': 'light',
+      'allrice:account-workbench-appearance:viewer-b': 'dark',
+      'allrice:account-workbench-appearance:viewer-c': 'system',
+    };
+    const signedIn = (viewer: string, systemDark = true) =>
+      run(
+        '/chatflow/4.0',
+        appearanceScript({ choice: 'system', viewer }),
+        systemDark,
+        choices,
+      );
+    expect(signedIn('viewer-a')).toMatchObject({
+      appearance: 'light',
+      dark: false,
+    });
+    expect(signedIn('viewer-b', false)).toMatchObject({
+      appearance: 'dark',
+      dark: true,
+    });
+    expect(signedIn('viewer-c', false)).toMatchObject({
+      appearance: 'system',
+      dark: false,
+    });
+    expect(signedIn('viewer-c')).toMatchObject({
+      appearance: 'system',
+      dark: true,
+    });
+    expect(signedIn('viewer-d')).toMatchObject({
+      appearance: 'light',
+      dark: false,
+    });
+    expect(
+      run(
+        '/chatflow',
+        appearanceScript({ choice: 'system', viewer: 'viewer-a' }),
+        true,
+        choices,
+      ),
+    ).toMatchObject({ appearance: 'system', dark: true });
+  });
+
+  it.each([
+    ['light', true, false],
+    ['dark', false, true],
+    ['system', true, true],
+    ['system', false, false],
+  ])(
+    'restores %s from the account cache while the native settings read is pending',
+    (choice, osDark, dark) => {
+      const root = { dataset: {}, style: {} };
+      const toggleAttribute = vi.fn();
+      const script = accountWorkbenchAppearanceMarkup(
+        undefined,
+        'viewer-a',
+      ).beforeApp;
+      runInNewContext(script.slice(8, -9), {
+        document: { documentElement: root, body: { toggleAttribute } },
+        localStorage: {
+          getItem: (key: string) =>
+            key === 'allrice:account-workbench-appearance:viewer-a'
+              ? choice
+              : null,
+        },
+        matchMedia: () => ({ matches: osDark }),
+      });
+      expect(root).toEqual({
+        dataset: { dsThemeSource: choice },
+        style: { colorScheme: dark ? 'dark' : 'light' },
+      });
+      expect(toggleAttribute).toHaveBeenCalledExactlyOnceWith(
+        'data-ds-dark-theme',
+        dark,
+      );
+    },
+  );
 });

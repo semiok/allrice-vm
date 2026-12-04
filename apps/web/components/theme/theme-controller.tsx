@@ -4,7 +4,6 @@ import { useEffect, useLayoutEffect } from 'react';
 import { usePathname } from 'next/navigation';
 import {
   applyCurrentTheme,
-  currentAppearance,
   reloadAppearance,
 } from '../../lib/theme/appearance';
 
@@ -18,9 +17,7 @@ export function useThemeSync(pathname: string) {
   }, [pathname]);
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)');
-    const system = () => {
-      if (currentAppearance() === 'system') applyCurrentTheme();
-    };
+    const system = () => applyCurrentTheme();
     const visible = () => {
       if (document.visibilityState === 'visible') void reloadAppearance();
     };

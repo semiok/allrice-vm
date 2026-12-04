@@ -1,10 +1,12 @@
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
+import { randomBytes } from 'node:crypto';
 import { on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  accountBrowserPresencePing,
   accountFramePrefix,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
@@ -337,8 +339,28 @@ export function createDEntryNativeGateway({
                 [peer, true],
                 [worker, true],
               ]);
+              let browserChallenge;
+              const ping = (ws) => {
+                pongs.set(ws, false);
+                if (account && ws === peer) {
+                  browserChallenge = randomBytes(16);
+                  ws.ping(browserChallenge);
+                } else ws.ping();
+              };
               const listeners = [...pongs.keys()].map((ws) => {
-                const pong = () => pongs.set(ws, true);
+                const pong = (payload) => {
+                  if (account && ws === peer) {
+                    if (!browserChallenge || !payload.equals(browserChallenge))
+                      return;
+                    browserChallenge = undefined;
+                    if (
+                      !abort.signal.aborted &&
+                      worker.readyState === WebSocket.OPEN
+                    )
+                      worker.ping(accountBrowserPresencePing);
+                  }
+                  pongs.set(ws, true);
+                };
                 ws.on('pong', pong);
                 return [ws, pong];
               });
@@ -350,8 +372,7 @@ export function createDEntryNativeGateway({
                     stop();
                     return;
                   }
-                  pongs.set(ws, false);
-                  ws.ping();
+                  ping(ws);
                 }
               }, 25_000);
               keepalive.unref();
@@ -363,6 +384,7 @@ export function createDEntryNativeGateway({
                 },
                 { once: true },
               );
+              if (account) ping(peer);
             }
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {

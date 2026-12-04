@@ -12,6 +12,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountBrowserRelease,
   authorizeSessionHistoryOwner,
   DataAccessError,
   EmployeeInstanceError,
@@ -122,6 +123,12 @@ export function createStageAAccountWorkbenchOwner(input: {
   ) => Promise<boolean>;
   lifetime: AbortSignal;
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
+  trackBrowserPresence?(
+    host: DEntryAccountHostKey,
+    connection: AbortSignal,
+    checking: AbortSignal,
+    proof: Promise<unknown>,
+  ): Promise<void>;
 }) {
   const closing = new AbortController();
   const shutdown = () => closing.abort(new DEntryNativeUnavailable());
@@ -616,6 +623,18 @@ export function createStageAAccountWorkbenchOwner(input: {
           vmId: binding.vmId,
           revoked,
           setConnected,
+          ...(input.trackBrowserPresence && {
+            browserPresence: {
+              assertEligible: assertDEntryAccountBrowserRelease,
+              track: (connection, checking, proof) =>
+                input.trackBrowserPresence!(
+                  control.host,
+                  connection,
+                  checking,
+                  proof,
+                ),
+            },
+          }),
           retire,
           assertCurrent,
           directory,

@@ -1,6 +1,8 @@
 /* global Response */
+import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
+import { accountBrowserPresencePing } from '@allrice/contracts';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
@@ -144,6 +146,60 @@ it('keeps a failed authenticated Worker probe unavailable and closes the per-req
   response.resume();
   request.destroy();
   expect(f.worker.data.acquireMux).not.toHaveBeenCalled();
+});
+
+it('forwards account presence only after a matching browser pong', async () => {
+  const f = await fixture();
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const socket of worker.clients) socket.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const upstream = once(worker, 'connection');
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') +
+      '/api/v1/d-entry/account-mux?' +
+      new URLSearchParams({
+        accountId: '9cb1d03d-297f-4d77-86fc-a02649d9156c',
+        organizationId: f.worker.identity.organizationId,
+        workspaceId: f.worker.identity.workspaceId,
+      }),
+    {
+      autoPong: false,
+      headers: {
+        origin: f.origin,
+        cookie: 'allrice_session=original_browser_session_token',
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  const challenge = once(browser, 'ping');
+  const [peer] = await upstream;
+  const seen = vi.fn();
+  peer.on('ping', seen);
+  const [nonce] = await challenge;
+  const wrong = Buffer.from(nonce);
+  wrong[0] ^= 1;
+  const barrier = once(peer, 'message');
+  browser.ping(accountBrowserPresencePing);
+  browser.pong(wrong);
+  browser.send('wrong proof was already received');
+  await barrier;
+  expect(seen).not.toHaveBeenCalled();
+  const proof = once(peer, 'ping');
+  browser.pong(nonce);
+  expect((await proof)[0].toString()).toBe(accountBrowserPresencePing);
+  const replay = once(peer, 'message');
+  browser.pong(nonce);
+  browser.send('replay was already received');
+  await replay;
+  expect(seen).toHaveBeenCalledOnce();
 });
 
 it.for([

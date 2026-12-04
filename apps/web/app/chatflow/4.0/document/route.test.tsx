@@ -113,13 +113,34 @@ function admission() {
   };
 }
 
+function settingsReply(rpcId: string, preference: unknown) {
+  return {
+    type: 'server-response',
+    rpcId,
+    result: {
+      ok: true,
+      value: {
+        namespaces: [
+          { ns: 'ui-theme', value: { preference } },
+          { ns: 'other', value: { field: 'only for the native settings UI' } },
+        ],
+      },
+    },
+  };
+}
+
 beforeEach(() => {
   authenticated.mockReset().mockResolvedValue(context);
   requestAccount
     .mockReset()
-    .mockImplementation(async (_input, operation) =>
-      Response.json(operation === 'prepare' ? { state: 'ready' } : admission()),
-    );
+    .mockImplementation(async (_input, operation, fields) => {
+      if (operation === 'prepare') return Response.json({ state: 'ready' });
+      if (operation === 'rpc')
+        return Response.json(
+          settingsReply(JSON.parse(fields.envelope).rpcId, 'light'),
+        );
+      return Response.json(admission());
+    });
   releasedAssets.mockReset().mockResolvedValue({
     root: '/_next/static/dsh-profile/' + stamp + '/',
     bundles: [],
@@ -206,6 +227,7 @@ it.each(['first-entry', 'bootstrap'] as const)(
       const operation = req.url?.split('/').at(-1) ?? '';
       operations.push(operation);
       req.resume();
+      if (operation === 'rpc') return res.end('{}');
       const result =
         operation === 'first-entry'
           ? { state: 'created', selection }
@@ -250,7 +272,12 @@ it.each(['first-entry', 'bootstrap'] as const)(
       const response = await account(request());
       expect(response.status, response.headers.get('location') ?? '').toBe(200);
       expect(await response.text()).toContain('allrice-account-bootstrap');
-      expect(operations).toEqual(['first-entry', 'prepare', 'bootstrap']);
+      expect(operations).toEqual([
+        'first-entry',
+        'prepare',
+        'bootstrap',
+        'rpc',
+      ]);
     } finally {
       clearTimeout(deferredResponse);
       server.closeAllConnections();
@@ -354,7 +381,7 @@ it.each([
     expect(response.status).toBe(200);
     expect(await response.text()).toContain('allrice-account-bootstrap');
     expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual(
-      ['prepare', 'bootstrap', 'bootstrap', 'bootstrap'],
+      ['prepare', 'bootstrap', 'bootstrap', 'bootstrap', 'rpc'],
     );
   },
 );
@@ -396,6 +423,7 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual([
     'prepare',
     'bootstrap',
+    'rpc',
   ]);
   expect(requestAccount).toHaveBeenLastCalledWith(
     {
@@ -403,8 +431,14 @@ it('requires the current login scope and sealed assets before publishing the top
       token: 'the-original-login-session',
       signal: expect.any(AbortSignal),
     },
-    'bootstrap',
-    { selection },
+    'rpc',
+    {
+      workspaceId: selection.workspaceId,
+      accountId,
+      endpoint: 'settings/describe',
+      envelope: expect.any(String),
+    },
+    { allowAuthorityRejection: true },
   );
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('private, no-store');
@@ -412,6 +446,10 @@ it('requires the current login scope and sealed assets before publishing the top
     "frame-ancestors 'none'",
   );
   const html = await response.text();
+  expect(html).toContain('data-ds-theme-source="light"');
+  expect(html).toContain('<meta name="color-scheme" content="light">');
+  expect(html).not.toContain('data-ds-dark-theme');
+  expect(html).not.toContain('only for the native settings UI');
   expect(html).toContain('/managed/employee-account-entry.js');
   expect(html).toContain(
     '<link rel="modulepreload" href="/_next/static/dsh-profile/' +
@@ -438,6 +476,69 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(missing.headers.get('location')).toContain('openError=failed');
   expect(await missing.text()).toBe('');
 });
+
+it.each(['dark', 'system', '<script>bad-preference</script>'])(
+  'uses only the preferred native first-paint palette (%s)',
+  async (preference) => {
+    requestAccount
+      .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+      .mockResolvedValueOnce(Response.json(admission()))
+      .mockImplementationOnce(async (_input, _operation, fields) =>
+        Response.json(
+          settingsReply(JSON.parse(fields.envelope).rpcId, preference),
+        ),
+      );
+    const html = await (await account(request())).text();
+    if (preference === 'dark') {
+      expect(html).toContain('data-ds-theme-source="dark"');
+      expect(html).toContain('<body data-ds-dark-theme>');
+    } else if (preference === 'system') {
+      expect(html).toContain('data-ds-theme-source="system"');
+      expect(html).toContain(
+        "matchMedia('(prefers-color-scheme: dark)').matches",
+      );
+    } else {
+      expect(html).not.toMatch(/<html\b[^>]*\bdata-ds-theme-source="/);
+      expect(html).not.toContain('<meta name="color-scheme"');
+      expect(html).not.toContain('bad-preference');
+    }
+  },
+);
+
+it('returns to preparation if the appearance read finds the document retired', async () => {
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockResolvedValueOnce(Response.json(admission()))
+    .mockResolvedValueOnce(
+      Response.json(
+        { state: 'renew' },
+        {
+          status: 409,
+          headers: { 'x-allrice-account-renew': '1' },
+        },
+      ),
+    );
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe('/chatflow/4.0?' + query);
+  expect(await response.text()).toBe('');
+});
+
+it.each([401, 403, 404, 410])(
+  'does not serve a document when its appearance probe reports HTTP %s without a problem body',
+  async (status) => {
+    requestAccount
+      .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+      .mockResolvedValueOnce(Response.json(admission()))
+      .mockResolvedValueOnce(new Response(null, { status }));
+    const response = await account(request());
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toContain(
+      status === 401 ? '/login?next=' : 'openError=denied',
+    );
+    expect(await response.text()).toBe('');
+  },
+);
 
 it('retains the authenticated headless native metadata response', async () => {
   const original = new Request(

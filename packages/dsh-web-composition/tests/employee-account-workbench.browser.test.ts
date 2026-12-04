@@ -70,6 +70,14 @@ import {
   accountBootstrapSchema,
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
+import {
+  accountWorkbenchAppearanceMarkup,
+  readAccountWorkbenchAppearance,
+} from '../../../apps/web/lib/d-entry/account-workbench-appearance';
+import {
+  appearanceScript,
+  themeScript,
+} from '../../../apps/web/lib/theme/theme-script';
 import { createDEntryNativeGateway } from '../../../apps/web/server/d-entry-native.mjs';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -94,6 +102,7 @@ import {
   chooseAccountLightAppearance,
   expectAccountSurfaceLight,
   expectRenamedAccountSession,
+  expectStableLightReload,
   renameAccountSessionFromConversation,
 } from './account-presentation.browser-cases';
 import { createBrowserArtifacts } from './browser-artifacts';
@@ -3500,6 +3509,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .map((value) => value.trim())
                   .find((value) => value.startsWith('allrice_session='))
                   ?.slice('allrice_session='.length) ?? '';
+              if (
+                session === token &&
+                requestPhase === 'appearance-cold-wait'
+              ) {
+                if (url.pathname === '/chatflow/4.0/account') {
+                  response
+                    .writeHead(307, { location: '/chatflow/4.0' + url.search })
+                    .end();
+                  return;
+                }
+                if (url.pathname === '/chatflow/4.0')
+                  return send(
+                    `<!doctype html><html lang="zh-CN"><body><script>${themeScript}</script><script>${appearanceScript({ choice: 'system', viewer: viewerId })}</script><main role="status">正在打开工作台</main></body></html>`,
+                    'text/html; charset=utf-8',
+                  );
+              }
               if (url.pathname === '/chatflow/4.0/account') {
                 const opened = await workerPost(
                   'bootstrap',
@@ -3520,8 +3545,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const bootstrap = accountBootstrapSchema.parse(
                   await opened.json(),
                 );
+                const appearance =
+                  requestPhase === 'appearance-cold-resume'
+                    ? undefined
+                    : await readAccountWorkbenchAppearance(
+                        bootstrap.accountId,
+                        async (rpc) => {
+                          const result = await workerPost(
+                            'rpc',
+                            { ...rpc, workspaceId },
+                            session,
+                          );
+                          if (result.ok) return result.json();
+                          await result.body?.cancel();
+                        },
+                      );
+                const theme = accountWorkbenchAppearanceMarkup(
+                  appearance,
+                  viewerId,
+                );
                 return send(
-                  `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
+                  `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css">${theme.canvas}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
                   'text/html; charset=utf-8',
                 );
               }
@@ -7825,9 +7869,87 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           authorityStatus = 200;
           holdReconnect = false;
           phase = 'refresh';
+          const themeEvidenceLabel = process.env.ALLRICE_RUN_THEME_ARTIFACTS;
+          const themeArtifacts = themeEvidenceLabel
+            ? await createBrowserArtifacts(
+                join(process.env.HOME!, '..', 'evidence', themeEvidenceLabel),
+              )
+            : undefined;
+          await expectStableLightReload(
+            page,
+            editor(roots[1]!),
+            themeArtifacts,
+          );
+          const canvas = await browser.newPage();
+          try {
+            for (const [preference, scheme, color] of [
+              ['dark', 'light', 'rgb(21, 21, 23)'],
+              ['system', 'dark', 'rgb(21, 21, 23)'],
+              ['system', 'light', 'rgb(255, 255, 255)'],
+            ] as const) {
+              await canvas.emulateMedia({ colorScheme: scheme });
+              const boot = accountWorkbenchAppearanceMarkup(
+                preference,
+                viewerId,
+              );
+              await canvas.setContent(
+                `<!doctype html><html${boot.root}><head>${boot.head}<style>body{background:var(--dsw-alias-bg-base,#fff)}</style>${boot.canvas}</head><body${boot.body}>${boot.beforeApp}</body></html>`,
+              );
+              expect(
+                await canvas.evaluate(
+                  () => getComputedStyle(document.body).backgroundColor,
+                ),
+              ).toBe(color);
+            }
+          } finally {
+            await canvas.close();
+          }
+          const workbenchUrl = page.url();
+          await page.evaluate((id) => {
+            localStorage.removeItem(
+              'allrice:account-workbench-appearance:' + id,
+            );
+          }, viewerId);
+          phase = 'appearance-cold-wait';
           await page.reload();
+          await page
+            .getByRole('status')
+            .filter({ hasText: '正在打开工作台' })
+            .waitFor();
+          expect(new URL(page.url()).pathname).toBe('/chatflow/4.0');
+          expect(await page.locator('html').getAttribute('data-theme')).toBe(
+            'light',
+          );
+          expect(
+            await page.evaluate(
+              (id) =>
+                localStorage.getItem(
+                  'allrice:account-workbench-appearance:' + id,
+                ),
+              viewerId,
+            ),
+          ).toBeNull();
+          await expectAccountSurfaceLight(page);
+          expect(
+            await page.evaluate(() =>
+              Reflect.get(window, 'accountThemeDarkMarks'),
+            ),
+          ).toEqual([]);
+          phase = 'appearance-cold-resume';
+          await page.goto(workbenchUrl);
           await editor(roots[1]!).waitFor();
           await expectAccountSurfaceLight(page);
+          expect(
+            await page.evaluate(() =>
+              Reflect.get(window, 'accountThemeDarkMarks'),
+            ),
+          ).toEqual([]);
+          if (themeArtifacts)
+            console.info(
+              'Account appearance Chromium evidence:',
+              themeArtifacts,
+              browser.version(),
+            );
           await expectRenamedAccountSession(page, renamedTitle);
           // The first employee proved uninstall. Prepare a fresh grant for
           // the second employee before checking the reconnected header slot.

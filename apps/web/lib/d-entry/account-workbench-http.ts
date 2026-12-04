@@ -20,6 +20,10 @@ import { z } from 'zod';
 import { requireRequestContext, sessionCookieName } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
+  accountWorkbenchAppearanceMarkup,
+  readAccountWorkbenchAppearance,
+} from './account-workbench-appearance';
+import {
   accountBootstrapSchema,
   accountDirectorySchema,
   accountBundleSchema,
@@ -87,6 +91,8 @@ function renewedDocument(upstream: Response) {
     }),
   );
 }
+
+class AccountAppearanceDocumentLost extends Error {}
 
 const privateHeaders = {
   'cache-control': 'private, no-store',
@@ -458,11 +464,48 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     if (!bootstrap) return waiting();
     assertInitialScope(input, selection, bootstrap);
     stage = 'sealed-assets';
-    const assets = await readReleasedProfileAssets(
-      bootstrap.profile.manifestSha256,
-      undefined,
-      'account',
-    );
+    const appearanceProbe = AbortSignal.timeout(1_000);
+    const appearanceSignal = AbortSignal.any([input.signal, appearanceProbe]);
+    const resolved = await Promise.all([
+      readReleasedProfileAssets(
+        bootstrap.profile.manifestSha256,
+        undefined,
+        'account',
+      ),
+      readAccountWorkbenchAppearance(bootstrap.accountId, async (rpc) => {
+        const upstream = await requestAccountWorkbench(
+          { ...input, signal: appearanceSignal },
+          'rpc',
+          { ...rpc, workspaceId: selection.workspaceId },
+          { allowAuthorityRejection: true },
+        );
+        if (!upstream.ok) {
+          void upstream.body?.cancel().catch(() => {});
+          if (accountRenewal(upstream))
+            throw new AccountAppearanceDocumentLost();
+          if (upstream.status === 401)
+            throw new DataAccessError('authentication_required');
+          if ([403, 404, 410].includes(upstream.status))
+            throw new DataAccessError('authorization_denied');
+          return;
+        }
+        return readDEntryWorkerJson(upstream, (reply) => reply);
+      }).catch((error: unknown) => {
+        input.signal.throwIfAborted();
+        if (
+          accountDocumentCanWait(error) ||
+          error instanceof DEntryDependencyUnavailable
+        )
+          return undefined;
+        throw error;
+      }),
+    ]).catch((error: unknown) => {
+      if (error instanceof AccountAppearanceDocumentLost) return undefined;
+      throw error;
+    });
+    request.signal.throwIfAborted();
+    if (!resolved) return waiting();
+    const [assets, appearance] = resolved;
     const required = [
       'native/assets/index-BxpfOGf3.css',
       'native/assets/vendor-DV2921Zo.css',
@@ -484,7 +527,11 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       .map((url) => `<link rel="modulepreload" href="${url}">`)
       .join('');
     request.signal.throwIfAborted();
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${modules}${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
+    const theme = accountWorkbenchAppearanceMarkup(
+      appearance,
+      input.context.actor.id,
+    );
+    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
     return reply(
       new Response(html, {
         headers: {

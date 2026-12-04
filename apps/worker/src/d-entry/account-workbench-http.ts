@@ -15,6 +15,8 @@ import {
   accountAttachmentQuerySchema,
   accountAttachmentRequestIdHeader,
   accountBootstrapSchema,
+  accountBrowserPresenceCheckMs,
+  accountBrowserPresencePing,
   accountBundleSchema,
   accountDirectorySchema,
   accountFirstEntryRequest,
@@ -223,6 +225,14 @@ export interface DEntryAccountDocument {
   readonly vmId: string;
   readonly revoked: AbortSignal;
   setConnected?(connected: boolean): void;
+  browserPresence?: {
+    assertEligible(context: RequestContext, signal: AbortSignal): Promise<void>;
+    track(
+      connection: AbortSignal,
+      checking: AbortSignal,
+      proof: Promise<unknown>,
+    ): Promise<void>;
+  };
   retire?(): Promise<void>;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
   directory(
@@ -1131,6 +1141,55 @@ export function createDEntryAccountWorkbenchHandlers(
           throw error;
         }
       }
+      const presenceStop = new AbortController();
+      const presence = AbortSignal.any([active, presenceStop.signal]);
+      const browserPresence = admitted.browserPresence;
+      let checkingPresence: Promise<void> | undefined;
+      const unfinishedPresenceReads = new Set<Promise<unknown>>();
+      const onPing = (payload: Buffer) => {
+        if (
+          presence.aborted ||
+          checkingPresence ||
+          unfinishedPresenceReads.size >= 2 ||
+          !browserPresence ||
+          payload.toString() !== accountBrowserPresencePing
+        )
+          return;
+        const checking = AbortSignal.any([
+          presence,
+          AbortSignal.timeout(accountBrowserPresenceCheckMs),
+        ]);
+        const assertPresenceDocument = async () => {
+          if (dependencies.owner() !== owner) throw unavailable();
+          if ((await owner.lookup(scope.accountId)) !== admitted)
+            throw denied();
+          checking.throwIfAborted();
+        };
+        const proof = (async () => {
+          await assertPresenceDocument();
+          await browserPresence.assertEligible(initial, checking);
+          await assertPresenceDocument();
+        })();
+        // At most one expired physical read may coexist with a new proof.
+        unfinishedPresenceReads.add(proof);
+        const join = () => unfinishedPresenceReads.delete(proof);
+        void proof.then(join, join);
+        checkingPresence = browserPresence
+          .track(presence, checking, proof)
+          .catch((error: unknown) => {
+            if (checking.aborted) return;
+            const { status } = dEntryHttpProblem(error);
+            // An uncertain read cannot renew presence. Leave recovery of the
+            // native connection to its existing owner.
+            if (status === 401 || status === 404) {
+              closePeer(ws, status, admitted.revoked);
+              stop.abort(error);
+            }
+          })
+          .finally(() => {
+            checkingPresence = undefined;
+          });
+      };
       function send(value: string) {
         return new Promise<void>((resolve, reject) =>
           ws.send(value, (error) => (error ? reject(error) : resolve())),
@@ -1154,6 +1213,7 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       })();
       service.addEventListener('abort', onStop, { once: true });
+      if (browserPresence) ws.on('ping', onPing);
       admitted.revoked.addEventListener('abort', onRevoke, { once: true });
       if (admitted.revoked.aborted) onRevoke();
       try {
@@ -1189,8 +1249,11 @@ export function createDEntryAccountWorkbenchHandlers(
           },
         });
       } finally {
+        ws.off('ping', onPing);
+        presenceStop.abort();
         service.removeEventListener('abort', onStop);
         admitted.revoked.removeEventListener('abort', onRevoke);
+        await checkingPresence;
         await stream.return?.();
       }
     } catch (error) {

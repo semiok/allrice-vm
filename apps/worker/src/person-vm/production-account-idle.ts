@@ -1,5 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import {
+  accountBrowserPresenceCheckMs,
+  accountBrowserPresenceMs,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
@@ -57,21 +59,134 @@ export function createProductionAccountIdle(input: {
     }
   >();
   const transitions = new Set<string>();
+  type BrowserPresence = {
+    host: DEntryAccountHostKey;
+    expires: number;
+    timer: ReturnType<typeof setTimeout>;
+    forget(): void;
+  };
+  const browsers = new Map<string, Map<AbortSignal, BrowserPresence>>();
+  type PendingBrowserCheck = {
+    host: DEntryAccountHostKey;
+    checking: AbortSignal;
+    settled: Promise<void>;
+  };
+  const pending = new Set<PendingBrowserCheck>();
   const queue = createDEntryTaskQueue(undefined, input.account, {
     requireCutover: true,
   });
+
+  function observeBrowserPresence(
+    host: DEntryAccountHostKey,
+    connection: AbortSignal,
+  ) {
+    if (connection.aborted || !input.enabled(host)) return;
+    const { personId } = host;
+    const pages =
+      browsers.get(personId) ?? new Map<AbortSignal, BrowserPresence>();
+    const expires = monotonic() + accountBrowserPresenceMs;
+    const existing = pages.get(connection);
+    if (existing) {
+      if (!sameDEntryAccountHost(existing.host, host)) return;
+      existing.expires = expires;
+      existing.timer.refresh();
+    } else {
+      const forget = () => {
+        clearTimeout(timer);
+        connection.removeEventListener('abort', forget);
+        pages.delete(connection);
+        if (!pages.size) browsers.delete(personId);
+      };
+      const timer = setTimeout(forget, accountBrowserPresenceMs).unref();
+      pages.set(connection, { host, expires, timer, forget });
+      browsers.set(personId, pages);
+      connection.addEventListener('abort', forget, { once: true });
+    }
+    // A page that opens and closes between samples also interrupts idle.
+    const candidate = clock.get(personId);
+    if (candidate && sameDEntryAccountHost(candidate.host, host))
+      clock.delete(personId);
+  }
+
+  function hasBrowserPresence(host: DEntryAccountHostKey) {
+    const pages = browsers.get(host.personId);
+    if (!pages) return false;
+    const sampled = monotonic();
+    let present = false;
+    for (const entry of pages.values()) {
+      if (entry.expires <= sampled) entry.forget();
+      else if (sameDEntryAccountHost(entry.host, host)) present = true;
+    }
+    return present;
+  }
+
+  function trackBrowserPresence(
+    host: DEntryAccountHostKey,
+    connection: AbortSignal,
+    checking: AbortSignal,
+    proof: Promise<unknown>,
+  ) {
+    const settled = new Promise<void>((resolve, reject) => {
+      const expire = () => resolve();
+      if (checking.aborted) expire();
+      else checking.addEventListener('abort', expire, { once: true });
+      void proof
+        .then(() => {
+          if (!checking.aborted) observeBrowserPresence(host, connection);
+        })
+        .then(resolve, reject)
+        .finally(() => checking.removeEventListener('abort', expire));
+    });
+    const entry = { host, checking, settled };
+    pending.add(entry);
+    const remove = () => pending.delete(entry);
+    void settled.then(remove, remove);
+    return settled;
+  }
+
+  async function joinBrowserPresenceChecks(
+    host: DEntryAccountHostKey,
+    checking: AbortSignal,
+  ) {
+    const live = (proof: PendingBrowserCheck) =>
+      !proof.checking.aborted && sameDEntryAccountHost(proof.host, host);
+    const deadline = AbortSignal.any([
+      checking,
+      AbortSignal.timeout(accountBrowserPresenceCheckMs),
+    ]);
+    let expire!: () => void;
+    const expired = new Promise<void>((resolve) => {
+      expire = resolve;
+    });
+    deadline.addEventListener('abort', expire, { once: true });
+    let waited = false;
+    try {
+      while (!deadline.aborted && !hasBrowserPresence(host)) {
+        const checks = [...pending].filter(live).map((proof) => proof.settled);
+        if (!checks.length) return { waited, pending: false };
+        waited = true;
+        await Promise.race([Promise.allSettled(checks), expired]);
+      }
+      return { waited, pending: [...pending].some(live) };
+    } finally {
+      deadline.removeEventListener('abort', expire);
+    }
+  }
+
   const withIdleFence: DEntryAccountHostProcessPort['withIdleFence'] = async (
     host,
     signal,
     operation,
   ) => {
     const { personId } = host;
-    if (!readNative || !input.enabled(host) || transitions.has(personId)) {
+    if (transitions.has(personId)) return operation(null);
+    if (!readNative || !input.enabled(host) || hasBrowserPresence(host)) {
       clock.delete(personId);
       return operation(null);
     }
 
     let offered = false;
+    let retainIdleWindow = false;
     try {
       const started = monotonic();
       const [scope, physical] = await Promise.all([
@@ -99,12 +214,13 @@ export function createProductionAccountIdle(input: {
         return operation(null);
       }
       const sample = await readNative(host, signal);
-      if (
-        !sample.quiet ||
-        !quietQueue(await queue.readHostActivity(host)) ||
-        (await hasUnfinishedDEntryA2Writes(host)) ||
-        (await hasUnfinishedDEntryHostToolOperations(host))
-      ) {
+      const quiet =
+        sample.quiet &&
+        quietQueue(await queue.readHostActivity(host)) &&
+        !(await hasUnfinishedDEntryA2Writes(host)) &&
+        !(await hasUnfinishedDEntryHostToolOperations(host));
+      if (transitions.has(personId)) return operation(null);
+      if (!quiet || hasBrowserPresence(host)) {
         clock.delete(personId);
         return operation(null);
       }
@@ -156,9 +272,23 @@ export function createProductionAccountIdle(input: {
               )
                 return operation(null);
               const active = AbortSignal.any([signal, lease.signal]);
+              const sampleStillCurrent = () =>
+                input.enabled(host) &&
+                native.idleSampleCurrent?.(host, window.revision) &&
+                !hasBrowserPresence(host) &&
+                clock.get(personId) === window;
+              const keepWindow = () => {
+                clock.set(personId, { ...window, sampled: monotonic() });
+                retainIdleWindow = true;
+              };
               const verify = async (probe: AbortSignal, stopId?: string) => {
                 const checking = AbortSignal.any([probe, active]);
-                if (!input.enabled(host)) throw unavailable();
+                if (
+                  !input.enabled(host) ||
+                  hasBrowserPresence(host) ||
+                  clock.get(personId) !== window
+                )
+                  throw unavailable();
                 await assertRelease(checking);
                 await lease.guard();
                 const sample = await readNative(host, checking, {
@@ -173,9 +303,21 @@ export function createProductionAccountIdle(input: {
                   (await hasUnfinishedDEntryHostToolOperations(host))
                 )
                   throw unavailable();
-                checking.throwIfAborted();
-                if (!native.idleSampleCurrent?.(host, window.revision))
+                // A newly echoed Pong may be reading login and rollout. These
+                // checks do not acquire this lease. Only a confirmed proof can
+                // interrupt the idle window.
+                const browser = await joinBrowserPresenceChecks(host, checking);
+                if (!sampleStillCurrent()) throw unavailable();
+                if (
+                  !active.aborted &&
+                  (browser.pending || (browser.waited && probe.aborted))
+                ) {
+                  // Retry the stop after the overlapping proof settles. This
+                  // native sample remained current under the physical lease.
+                  keepWindow();
                   throw unavailable();
+                }
+                checking.throwIfAborted();
               };
               await verify(active);
               offered = true;
@@ -193,6 +335,7 @@ export function createProductionAccountIdle(input: {
                 },
                 freezeOwner: owner,
                 async stop(stopId, lifetime) {
+                  let finalSampleStarted = false;
                   const result = await input
                     .service()
                     .stopIdleAccount(
@@ -200,14 +343,26 @@ export function createProductionAccountIdle(input: {
                       lease,
                       stopId,
                       lifetime,
-                      (checking) => verify(checking, stopId),
+                      (checking) => {
+                        finalSampleStarted = true;
+                        return verify(checking, stopId);
+                      },
                     );
-                  return result === 'undispatched'
-                    ? { kind: 'undispatched' }
-                    : {
-                        kind: 'stopped',
-                        proof: { kind: 'vm-stopped', host, receiptId: stopId },
-                      };
+                  if (result === 'undispatched') {
+                    // An early provider failure supplies no new activity.
+                    // Keep the verified window for the next full recheck.
+                    if (
+                      !finalSampleStarted &&
+                      !active.aborted &&
+                      sampleStillCurrent()
+                    )
+                      keepWindow();
+                    return { kind: 'undispatched' };
+                  }
+                  return {
+                    kind: 'stopped',
+                    proof: { kind: 'vm-stopped', host, receiptId: stopId },
+                  };
                 },
               });
             },
@@ -215,10 +370,10 @@ export function createProductionAccountIdle(input: {
         );
       } finally {
         transitions.delete(personId);
-        clock.delete(personId);
+        if (!retainIdleWindow) clock.delete(personId);
       }
     } catch (error) {
-      clock.delete(personId);
+      if (!retainIdleWindow) clock.delete(personId);
       if (
         !offered &&
         error instanceof PersonVmError &&
@@ -230,6 +385,8 @@ export function createProductionAccountIdle(input: {
   };
   return {
     withIdleFence,
+    observeBrowserPresence,
+    trackBrowserPresence,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };
