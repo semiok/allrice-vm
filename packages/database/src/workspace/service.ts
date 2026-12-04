@@ -789,6 +789,7 @@ type ChatSessionPageOptions = {
   limit?: number;
   includeArchived?: boolean;
   archivedOnly?: boolean;
+  includeArchivedEmployeeHistory?: boolean;
   employeeAssignmentId?: string;
   employeeInstanceId?: string;
   includeEmployeeGroups?: boolean;
@@ -815,6 +816,7 @@ export function readDEntrySidebarSessionPage(
     ChatSessionPageOptions,
     | 'includeArchived'
     | 'archivedOnly'
+    | 'includeArchivedEmployeeHistory'
     | 'includeEmployeeGroups'
     | 'employeeInstanceId'
   > & {
@@ -868,6 +870,22 @@ async function readChatSessionPage(
     ? UuidSchema.parse(options.employeeInstanceId)
     : null;
   const limit = Math.min(Math.max(options.limit ?? 30, 1), 100);
+  const archivedSessionFilter = options.archivedOnly
+    ? sql`and (s.archived_at is not null ${
+        options.includeArchivedEmployeeHistory
+          ? sql`or (s.owner_id=${requireUser(context)} and exists (
+              select 1 from allrice_employee_instances archived_employee
+              where archived_employee.id=coalesce(s.employee_instance_id,s.employee_assignment_id)
+                and archived_employee.organization_id=s.organization_id
+                and archived_employee.workspace_id=s.workspace_id
+                and archived_employee.owner_id=s.owner_id
+                and archived_employee.archived_at is not null
+            ))`
+          : sql``
+      })`
+    : options.includeArchived
+      ? sql``
+      : sql`and s.archived_at is null`;
   const publishedSession = sql`and (s.execution_generation <> '4.0' or ${
     dEntry?.includeTeamSessions
       ? accountDelegationPublished(sql)
@@ -920,8 +938,7 @@ async function readChatSessionPage(
       ${publishedSession}
       and (${employeeAssignmentId}::uuid is null or employee_assignment_id = ${employeeAssignmentId}::uuid)
       and (${employeeInstanceId}::uuid is null or coalesce(employee_instance_id,employee_assignment_id)=${employeeInstanceId}::uuid)
-      and (${options.includeArchived ?? false} or ${options.archivedOnly ?? false} or archived_at is null)
-      and (not ${options.archivedOnly ?? false} or archived_at is not null)
+      ${archivedSessionFilter}
       and (${options.query ?? ''} = '' or position(lower(${options.query ?? ''}) in lower(title)) > 0)
       and (owner_id = ${requireUser(context)} or visibility <> 'private')
       ${dEntryFilter}
@@ -988,8 +1005,7 @@ async function readChatSessionPage(
         left join allrice_employee_instances i on i.id=coalesce(s.employee_instance_id,s.employee_assignment_id)
         where s.organization_id = ${context.organizationId}
           and s.workspace_id = ${workspaceId}
-          and (${options.includeArchived ?? false} or ${options.archivedOnly ?? false} or s.archived_at is null)
-          and (not ${options.archivedOnly ?? false} or s.archived_at is not null)
+          ${archivedSessionFilter}
           and (${options.query ?? ''} = '' or position(lower(${options.query ?? ''}) in lower(s.title)) > 0)
           and (s.owner_id = ${requireUser(context)} or s.visibility <> 'private')
           ${publishedSession}

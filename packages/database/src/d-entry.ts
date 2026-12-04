@@ -124,6 +124,7 @@ export function readDEntrySessionArchivePage(
     employeeInstanceId?: string;
     includeArchived?: boolean;
     archivedOnly?: boolean;
+    includeArchivedEmployeeHistory?: boolean;
   },
 ) {
   const workspaceId = UuidSchema.parse(workspaceIdInput);
@@ -165,6 +166,8 @@ export function readDEntrySessionArchivePage(
           employeeInstanceId: options.employeeInstanceId,
           includeArchived: options.includeArchived,
           archivedOnly: options.archivedOnly,
+          includeArchivedEmployeeHistory:
+            options.includeArchivedEmployeeHistory,
           includeArchivedTeamSessions: Boolean(
             options.archivedOnly || options.includeArchived,
           ),

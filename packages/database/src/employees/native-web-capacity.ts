@@ -62,12 +62,13 @@ function rethrowLockError(error: unknown): never {
 async function readVm(
   tx: Tx,
   personId: string,
+  lock = true,
 ): Promise<VmCapacityRow | undefined> {
   try {
     const [row] = await tx<
       VmCapacityRow[]
     >`select organization_id,phase,lease_owner,verified_web_slot_capacity
-      from person_virtual_machines where person_id=${personId} for share nowait`;
+      from person_virtual_machines where person_id=${personId} ${lock ? tx`for share nowait` : tx``}`;
     return row;
   } catch (error) {
     rethrowLockError(error);
@@ -89,8 +90,18 @@ async function assertCapacity(
     if (claim?.locked !== true) refuseRoster(new EmployeeAccessBusyError());
     vm = await readVm(tx, owner.personId);
   }
+  const refusal = await nativeWebCapacityRefusal(vm, owner, after, enrolling);
+  if (refusal) refuseRoster(refusal);
+}
+
+async function nativeWebCapacityRefusal(
+  vm: VmCapacityRow | undefined,
+  owner: Owner,
+  after: number,
+  enrolling: boolean,
+) {
   if (vm && vm.organization_id !== owner.organizationId) {
-    if (enrolling) refuseRoster(new DataAccessError('authorization_denied'));
+    if (enrolling) return new DataAccessError('authorization_denied');
     vm = undefined;
   }
   if (
@@ -99,22 +110,28 @@ async function assertCapacity(
     (vm.lease_owner !== null ||
       !['stopped', 'cold', 'deleted'].includes(vm.phase))
   )
-    refuseRoster(
-      new EmployeeInstanceError(
-        'employee_port_slots_full',
-        '当前工作台还没确认停机，停机后可以创建更多员工。',
-      ),
+    return new EmployeeInstanceError(
+      'employee_port_slots_full',
+      '当前工作台还没确认停机，停机后可以创建更多员工。',
     );
   const capacity =
     vm?.verified_web_slot_capacity ??
     (await readServicePersonVmEmployeePortSlots());
   if (after > capacity)
-    refuseRoster(
-      new EmployeeInstanceError(
-        'employee_port_slots_full',
-        `每人最多 ${capacity} 个员工`,
-      ),
+    return new EmployeeInstanceError(
+      'employee_port_slots_full',
+      `每人最多 ${capacity} 个员工`,
     );
+}
+
+/** Advisory only. The restore transaction confirms capacity under its locks. */
+export async function hasNativeWebEmployeeRestoreCapacity(
+  owner: Owner,
+  tx: Tx,
+) {
+  const vm = await readVm(tx, owner.personId, false);
+  const roster = await readNativeWebEmployeeIds(tx, owner, true);
+  return !(await nativeWebCapacityRefusal(vm, owner, roster.size + 1, true));
 }
 
 /** Self-service already holds the current user's identity and rollout locks. */

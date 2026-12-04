@@ -24,6 +24,12 @@ export async function GET(request: Request) {
     const query = new URL(request.url).searchParams;
     const workspaceId = query.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
+    const archiveFilter = {
+      includeArchived: query.get('archived') === 'true',
+      archivedOnly: query.get('archived') === 'only',
+      includeArchivedEmployeeHistory:
+        query.get('includeArchivedEmployeeHistory') === 'true',
+    };
     const entry = query.getAll('entry');
     if (entry.length) {
       const expectedSession = request.headers.get(
@@ -44,8 +50,7 @@ export async function GET(request: Request) {
         await readDEntrySessionArchivePage(context, workspaceId, {
           cursor: query.get('cursor') ?? undefined,
           employeeInstanceId: query.get('employeeInstanceId') ?? undefined,
-          includeArchived: query.get('archived') === 'true',
-          archivedOnly: query.get('archived') === 'only',
+          ...archiveFilter,
         }),
         { headers: { 'cache-control': 'private, no-store' } },
       );
@@ -59,8 +64,7 @@ export async function GET(request: Request) {
           !query.has('employeeAssignmentId') &&
           !query.has('employeeInstanceId'),
         query: (query.get('q') ?? '').slice(0, 240),
-        includeArchived: query.get('archived') === 'true',
-        archivedOnly: query.get('archived') === 'only',
+        ...archiveFilter,
       }),
     );
   } catch (error) {
