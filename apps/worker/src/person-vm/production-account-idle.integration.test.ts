@@ -847,6 +847,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
             return h.native.stopIdle!(binding, signal, assertCurrent, dispatch);
           await assertCurrent();
           await dispatch!(signal, async () => {
+            h.log.push('native:stop');
             throw new PersonVmError('ACTIVITY_UNKNOWN');
           });
         },
@@ -864,7 +865,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       expect(proof).toMatchObject({ kind: 'vm-stopped', host });
       expect(await account.confirmStopped(proof!)).toBe(true);
     }
-    vm.createAdmissionHost({ openSql });
+    vm.createAdmissionHost({
+      openSql: () => database.createDedicatedDatabase(db),
+    });
     async function drain(options?: {
       authorize?: () => Promise<void>;
       beforeDispatch?: () => void | Promise<void>;
@@ -1326,6 +1329,70 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     await expect(f.drain()).resolves.toBeUndefined();
   });
 
+  it('bounds a VM row lock after claim and reclaims only the joined local owner', async () => {
+    const f = await setup();
+    const locked = deferred();
+    const release = deferred();
+    let lock: Promise<unknown> | undefined;
+    try {
+      await expect(
+        f.drain({
+          async authorize() {
+            if (lock || !(await f.store.read(f.host.personId))?.leaseOwner)
+              return;
+            lock = f.db.begin(async (tx) => {
+              await tx`select vm_id from person_virtual_machines where person_id=${f.host.personId} for share`;
+              locked.resolve();
+              await release.promise;
+            });
+            void lock.catch(locked.reject);
+            await locked.promise;
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(lock).toBeDefined();
+      expect(f.h.log).not.toContain('native:stop');
+      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeTruthy();
+    } finally {
+      release.resolve();
+      await lock;
+    }
+    await expect(f.drain()).resolves.toBeUndefined();
+    expect(await f.store.read(f.host.personId)).toMatchObject({
+      phase: 'stopped',
+      leaseOwner: null,
+      diskRetained: true,
+    });
+  });
+
+  it('keeps pending A3 confirmation visible when a platform writer holds the physical lease', async () => {
+    const f = await setup({ confirmHost: false });
+    await f.drain();
+    const held = deferred();
+    const release = deferred();
+    const owner = f.store.withLease(
+      f.host.personId,
+      { now: f.h.now, ttlMs: 30_000 },
+      async () => {
+        held.resolve();
+        await release.promise;
+      },
+    );
+    void owner.catch(held.reject);
+    try {
+      await held.promise;
+      await expect(
+        reconcileAccountUpgradeReceipts(f.db, vmSignal()),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect((await f.account.read(f.host.personId))?.phase).toBe('running');
+    } finally {
+      release.resolve();
+      await owner;
+    }
+    await reconcileAccountUpgradeReceipts(f.db, vmSignal());
+    expect((await f.account.read(f.host.personId))?.phase).toBe('stopped');
+  });
+
   it('retries a locked A3 confirmation and confirms other hosts using their exact stop receipts', async () => {
     const left = await setup({ confirmHost: false });
     const right = await setup({ confirmHost: false });
@@ -1453,6 +1520,30 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       phase: 'failed',
     });
     expect(await f.account.readPhysicalStop(f.host)).toBeNull();
+  });
+
+  it('refuses a second stop when native join is unknown and failed state did not commit', async () => {
+    const f = await setup();
+    f.loseJoin();
+    await f.db`alter table person_virtual_machines add constraint v1_decline_failed_save
+      check (phase <> 'failed') not valid`;
+    try {
+      await expect(f.drain()).rejects.toBeDefined();
+      expect(await f.store.read(f.host.personId)).toMatchObject({
+        phase: 'running',
+        leaseOwner: null,
+        diskRetained: true,
+      });
+    } finally {
+      await f.db`alter table person_virtual_machines drop constraint v1_decline_failed_save`;
+    }
+    expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
+    await expect(f.drain()).rejects.toMatchObject({
+      code: 'CLEANUP_INCOMPLETE',
+    });
+    expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
+    expect(f.h.log).not.toContain('disk:detach');
+    expect(f.h.mounts.has(f.host.vmId)).toBe(true);
   });
 
   it.each(['local', 'successor', 'released'] as const)(

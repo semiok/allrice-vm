@@ -855,10 +855,7 @@ export function createProductionPersonVmHost(input: {
         // Keep the current scheduler responsible for any committed wake.
         if (wakeAt !== null) throw new PersonVmError('ACTIVITY_UNKNOWN');
       };
-      const openSql = () =>
-        input.account
-          ? openAccountPhysicalSql(trustedDatabase)
-          : createDedicatedDatabase(trustedDatabase);
+      const openSql = () => createDedicatedDatabase(trustedDatabase);
       const storeModel = createPostgresModelGatewayStore(
         trustedDatabase,
         (notify, onListen) => {
@@ -883,7 +880,7 @@ export function createProductionPersonVmHost(input: {
         ? AccountUpgradeVmStore
         : PostgresPersonVmStore;
       const store = new Store(
-        openSql,
+        input.account ? () => openAccountPhysicalSql(trustedDatabase) : openSql,
         input.account &&
           createAccountUpgradeLeaseFence(
             trustedDatabase,
@@ -1985,11 +1982,19 @@ export function createProductionPersonVmHost(input: {
             throw new PersonVmError('LEASE_CONFLICT');
           if (upgradeDrained) {
             const receipt = upgradeDrained;
+            if (accountWorkbench)
+              await reconcileAccountUpgradeReceipts(
+                trustedDatabase,
+                AbortSignal.any([
+                  active,
+                  AbortSignal.timeout(
+                    Math.max(0, Date.parse(receipt.expiresAt) - Date.now()),
+                  ),
+                ]),
+              );
             await assertNoCommittedWake(active);
             if ((await store.listUpgradeCandidates(active)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
-            if (accountWorkbench)
-              await reconcileAccountUpgradeReceipts(trustedDatabase, active);
             if (
               upgradeDrained !== receipt ||
               Date.now() >= Date.parse(receipt.expiresAt)
@@ -2201,13 +2206,14 @@ export function createProductionPersonVmHost(input: {
               // A joined stop can publish a wake while it is recovered.
               await assertNoCommittedWake(deadline);
             }
-            if ((await store.listUpgradeCandidates(active)).length)
+            const verifying = accountWorkbench ? deadline : active;
+            if (accountWorkbench)
+              await reconcileAccountUpgradeReceipts(trustedDatabase, verifying);
+            if ((await store.listUpgradeCandidates(verifying)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
             // Recovery of a joined stop can publish a previously invisible
             // wake without preparing a plan during this drain attempt.
-            await assertNoCommittedWake(active);
-            if (accountWorkbench)
-              await reconcileAccountUpgradeReceipts(trustedDatabase, active);
+            await assertNoCommittedWake(verifying);
             const receipt = Object.freeze({
               stopped: candidates.length,
               expiresAt: new Date(
@@ -2255,6 +2261,16 @@ export function createProductionPersonVmHost(input: {
             shutdownChecking = true;
             const receipt = upgradeDrained;
             try {
+              if (accountWorkbench)
+                await reconcileAccountUpgradeReceipts(
+                  trustedDatabase,
+                  AbortSignal.any([
+                    signal,
+                    AbortSignal.timeout(
+                      Math.max(0, Date.parse(receipt.expiresAt) - Date.now()),
+                    ),
+                  ]),
+                );
               if ((await store.listUpgradeCandidates(signal)).length)
                 throw new PersonVmError('CLEANUP_INCOMPLETE');
               await assertNoCommittedWake(signal);
