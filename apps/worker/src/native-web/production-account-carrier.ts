@@ -707,7 +707,14 @@ export function createProductionAccountCarrier(
       endpoint: string,
       item: Parameters<typeof projectAccountCatalog>[1],
       signal: AbortSignal,
-    ): Promise<{ value: JsonValue; childRoot?: AccountRoot } | undefined> {
+    ): Promise<
+      | {
+          value: JsonValue;
+          childRoot?: AccountRoot;
+          before?: JsonValue;
+        }
+      | undefined
+    > {
       const current = await directory(context, signal);
       const value = projectAccountCatalog(endpoint, item, current, (id) =>
         accountModelSelectionEnabled(native.adapter, id),
@@ -756,7 +763,8 @@ export function createProductionAccountCarrier(
         // Start restores the list row once the read-only origin is visible.
         return {
           childRoot,
-          value: {
+          value: { type: 'emit', event, args: status },
+          before: {
             type: 'emit',
             event: 'api-session/added',
             args: [
@@ -2512,11 +2520,21 @@ export function createProductionAccountCarrier(
                                 delivery,
                                 (signal) =>
                                   socket.current(signal, { observe: true }),
-                                (guard) =>
-                                  send(
+                                async (guard) => {
+                                  if (projected.before)
+                                    await send(
+                                      {
+                                        type: 'item',
+                                        streamId,
+                                        value: projected.before,
+                                      },
+                                      guard,
+                                    );
+                                  await send(
                                     { type: 'item', streamId, value },
                                     guard,
-                                  ),
+                                  );
+                                },
                               );
                               continue;
                             }

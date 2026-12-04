@@ -340,3 +340,58 @@ it('does not republish unchanged list projections or use a stale native root', (
   f.list.publish({ ...f.list.getSnapshot() });
   expect(notify).toHaveBeenCalledOnce();
 });
+
+it('refreshes the native catalog when another employee root returns', async () => {
+  const f = fixture();
+  const directory = f.getDirectory();
+  const b = nativeId('b1');
+  const child = nativeId('child');
+  const stale: SessionListState = {
+    ids: [child],
+    phase: 'ready',
+    byId: {
+      [child]: {
+        id: child,
+        parentId: b,
+        displayTitle: '子智能体',
+        running: true,
+        blank: false,
+        retainedBy: {},
+        updatedAt: 1,
+      },
+    },
+    projectionsBySession: {
+      [b]: {
+        state: 'ready',
+        error: null,
+        values: {
+          subagentCatalog: [{ id: child, createdAt: 1, mode: 'one-shot' }],
+        },
+      },
+    },
+  };
+  f.list.publish(stale);
+  const count = () =>
+    f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
+      ?.runningSubagentCount;
+  expect(count()).toBe(1);
+  const refresh = vi.fn(async () => {
+    if (f.getDirectory() === directory)
+      f.list.publish({ ...stale, ids: [], byId: {} });
+  });
+  const changed = f.sidebar.refreshOnDirectoryChange(
+    refresh,
+    new AbortController().signal,
+  );
+  f.setDirectory({
+    ...directory,
+    roots: directory.roots.filter(({ target }) => target.threadId !== 'b1'),
+  });
+  changed();
+  expect(count()).toBe(0);
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  f.setDirectory(directory);
+  changed();
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  expect(count()).toBe(0);
+});

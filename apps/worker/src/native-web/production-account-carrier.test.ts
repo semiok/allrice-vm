@@ -302,6 +302,7 @@ describe('account browser directory', () => {
         received.filter((frame) => JSON.stringify(frame).includes(childId)),
       ).toEqual([
         eventItem({ ...added, args: [{ ...child, updatedAt: 0 }] }),
+        eventItem(ownedStatus),
         eventItem({ ...added, args: [child] }),
         eventItem(settledStatus),
       ]);

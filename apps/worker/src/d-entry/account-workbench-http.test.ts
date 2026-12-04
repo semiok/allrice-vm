@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError, type authenticateSession } from '@allrice/database';
+import * as database from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
@@ -79,6 +80,9 @@ async function fixture(t: {
   const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
     async () => {},
   );
+  const readDirectory = vi.fn<DEntryAccountDocument['directory']>(
+    async () => directory,
+  );
   const document: DEntryAccountDocument = {
     scope,
     personId: original.actor.id,
@@ -88,7 +92,7 @@ async function fixture(t: {
     setConnected,
     retire,
     assertCurrent,
-    directory: async () => directory,
+    directory: readDirectory,
     select: async () => {
       throw Error('unexpected select');
     },
@@ -181,6 +185,8 @@ async function fixture(t: {
     original,
     scope,
     directory,
+    readDirectory,
+    vmId: document.vmId,
     revoke,
     rpc,
     authenticate,
@@ -918,4 +924,83 @@ it('drops buffered preview bytes when the source authority is lost before public
     'synthetic private preview bytes',
   );
   expect(release).toHaveBeenCalledOnce();
+});
+
+it('writes a reconnect catalog without the child of a root withdrawn during delivery', async (t) => {
+  const f = await fixture(t);
+  const makeRoot = (nativeSessionId: string) => ({
+    organizationId: f.scope.organizationId,
+    workspaceId: f.scope.workspaceId,
+    personId: f.original.actor.id,
+    vmId: f.vmId,
+    threadId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    nativeSessionId,
+    nativeWorkspaceId: 'native-workspace-' + nativeSessionId,
+  });
+  const a = makeRoot('employee-a');
+  const b = makeRoot('employee-b');
+  let visible = [a, b];
+  f.readDirectory.mockImplementation(async () => ({
+    ...f.directory,
+    roots: visible,
+  }));
+  const observations = new Map<string, () => void>();
+  const throughCommit = vi.fn(async () => {
+    if (visible.includes(b)) {
+      visible = [a];
+      observations.get(b.threadId)?.();
+    }
+  });
+  const subscription = vi.spyOn(database, 'subscribeDEntryScopedChanges');
+  t.onTestFinished(() => subscription.mockRestore());
+  subscription.mockImplementation(
+    async (_identity, _login, _signal, changed, _lost, thread) => {
+      if (!thread) throw Error('A scoped root is required');
+      observations.set(thread, changed);
+      return { throughCommit, close: () => observations.delete(thread) };
+    },
+  );
+  const row = {
+    sessionId: a.nativeSessionId,
+    running: false,
+    agentAvailable: true,
+    blank: false,
+    updatedAt: 1,
+  };
+  const child = (parentSessionId: string) => ({
+    ...row,
+    origin: 'subagent',
+    sessionId: parentSessionId + '-child',
+    parentSessionId,
+    running: true,
+  });
+  const rpcId = randomUUID();
+  const reply = {
+    type: 'server-response',
+    rpcId,
+    result: {
+      ok: true,
+      value: {
+        items: [row, child(a.nativeSessionId), child(b.nativeSessionId)],
+      },
+    },
+  };
+  f.rpc.mockResolvedValueOnce(Response.json(reply));
+  const response = await f.post('rpc', {
+    endpoint: 'session/list',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      rpcId,
+      method: 'session/list',
+      payload: { args: {} },
+    }),
+  });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    ...reply,
+    result: { ok: true, value: { items: [row, child(a.nativeSessionId)] } },
+  });
+  expect(throughCommit).toHaveBeenCalledTimes(2);
+  expect(observations.size).toBe(0);
 });

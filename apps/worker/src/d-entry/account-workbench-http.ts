@@ -41,7 +41,11 @@ import {
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
-import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
+import { TYPERT_REMOTE as SESSION_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import {
+  clientRequestSchema,
+  serverResponseSchema,
+} from '@deepseek-ai/dsh-client-connection';
 import { D_ENTRY_PAGE_UPLINK_BYTES } from '@allrice/d-entry-principal/types';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
@@ -51,7 +55,10 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { previewRelease } from '../native-web/account-preview-release.js';
-import { awaitAccountAuthorityRead } from './account-stream-authority.js';
+import {
+  awaitAccountAuthorityRead,
+  openAccountStreamAuthority,
+} from './account-stream-authority.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import {
   accountRpcFailures,
@@ -65,6 +72,86 @@ import {
 } from '../native-web/attachment-diagnostics.js';
 
 const prefix = '/internal/d-entry/account/';
+const sessionListResult =
+  SESSION_REMOTE.methods['session/list'].result.create();
+
+async function writeObservedSessionList(
+  bytes: Buffer,
+  loginId: string | undefined,
+  signal: AbortSignal,
+  readDirectory: (signal: AbortSignal) => Promise<DEntryAccountDirectory>,
+  write: (body: Buffer) => void,
+) {
+  const frame = serverResponseSchema.parse(JSON.parse(bytes.toString('utf8')));
+  if (!frame.result.ok) return false;
+  const list = sessionListResult.parse(frame.result.value);
+  const parents = new Set<string>();
+  for (const row of list.items)
+    if (row.origin === 'subagent' && row.parentSessionId)
+      parents.add(row.parentSessionId);
+  if (!parents.size) return false;
+  const { roots } = await readDirectory(signal);
+  const candidates = roots.filter((root) => parents.has(root.nativeSessionId));
+  let visible = new Set<string>();
+  function writeList(assertObserved?: () => void) {
+    const body = Buffer.from(
+      JSON.stringify({
+        ...frame,
+        result: {
+          ...frame.result,
+          value: {
+            items: list.items.filter(
+              (row) =>
+                row.origin !== 'subagent' ||
+                visible.has(row.parentSessionId ?? ''),
+            ),
+          },
+        },
+      }),
+    );
+    assertObserved?.();
+    write(body);
+  }
+  if (!candidates.length) {
+    writeList();
+    return true;
+  }
+  const authority = await openAccountStreamAuthority(
+    candidates,
+    loginId,
+    signal,
+    async (proof) => {
+      const latest = await readDirectory(proof);
+      const byId = new Map(
+        latest.roots.map((root) => [root.nativeSessionId, root]),
+      );
+      visible = new Set(
+        candidates
+          .filter((root) => {
+            const fresh = byId.get(root.nativeSessionId);
+            return (
+              fresh?.threadId === root.threadId &&
+              fresh.employeeInstanceId === root.employeeInstanceId &&
+              fresh.nativeWorkspaceId === root.nativeWorkspaceId
+            );
+          })
+          .map((root) => root.nativeSessionId),
+      );
+    },
+    undefined,
+    { workbenchDelivery: true },
+  );
+  try {
+    await authority.deliver(
+      async (assertObserved) => writeList(assertObserved),
+      signal,
+    );
+    return true;
+  } finally {
+    await authority.close();
+  }
+}
+
 const organizationId = UuidSchema;
 const inputs = {
   bootstrap: z.strictObject({
@@ -773,18 +860,37 @@ export function createDEntryAccountWorkbenchHandlers(
           )
             throw unavailable();
           const bytes = Buffer.from(await reply.arrayBuffer());
-          await awaitAccountAuthorityRead(active, () => current(active));
+          const checked = await awaitAccountAuthorityRead(active, () =>
+            current(active),
+          );
           await guard?.verify(active);
-          active.throwIfAborted();
-          if (response.destroyed) return true;
-          if (guard) response.once('close', release);
-          response
-            .writeHead(reply.status, {
-              'content-type': contentType,
-              'cache-control': 'private, no-store',
-            })
-            .end(bytes, guard ? release : undefined);
-          writing = Boolean(guard);
+          const write = (body: Buffer) => {
+            active.throwIfAborted();
+            if (response.destroyed) return;
+            if (guard) response.once('close', release);
+            response
+              .writeHead(reply.status, {
+                'content-type': contentType,
+                'cache-control': 'private, no-store',
+              })
+              .end(body, guard ? release : undefined);
+            writing = Boolean(guard);
+          };
+          if (endpoint === 'session/list' && reply.ok) {
+            if (contentType !== 'application/json') throw unavailable();
+            const wroteList = await writeObservedSessionList(
+              bytes,
+              checked.sessionId,
+              active,
+              async (proof) =>
+                directory(
+                  await document.directory(await current(proof), proof),
+                ),
+              write,
+            );
+            if (wroteList) return true;
+          }
+          write(bytes);
         } catch (error) {
           if (
             active.aborted &&

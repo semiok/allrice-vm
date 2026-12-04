@@ -693,7 +693,12 @@ export function bindEmployeeAccountWorkbench(
         return null;
       }
 
+      const refreshSidebarCatalog = sidebarStatus.refreshOnDirectoryChange(
+        () => native.sessions.refresh(),
+        active,
+      );
       const offDirectory = port.subscribeDirectory(() => {
+        refreshSidebarCatalog();
         if (selected && !activeRoot()) withdrawCurrent(true);
         else publish();
       });

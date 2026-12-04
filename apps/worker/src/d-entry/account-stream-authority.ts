@@ -87,7 +87,8 @@ export async function awaitAccountAuthorityRead<T>(
 // Hints fence immediately. The deadline also covers authorities with no
 // notification (e.g. a cutover, exact task claim or Guest attempt changed).
 export async function openAccountStreamAuthority(
-  identity: DEntryIdentity | DEntryAccountWorkbenchRoot,
+  identity:
+    DEntryIdentity | DEntryAccountWorkbenchRoot | DEntryAccountWorkbenchRoot[],
   loginId: string | undefined,
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,
@@ -120,36 +121,55 @@ export async function openAccountStreamAuthority(
   startupDeadline?.unref();
   let changed: (() => void) | undefined;
   type Subscription = Awaited<ReturnType<typeof subscribeDEntryScopedChanges>>;
-  let subscription: Subscription | undefined;
+  type Observation = Omit<Subscription, 'close'> & { close(): void };
+  let subscription: Observation | undefined;
   function closeSubscription() {
     const previous = subscription;
     subscription = undefined;
     previous?.close();
   }
   async function subscribe() {
-    const opening: { handle?: Subscription } = {};
+    const opening: { handle?: Observation } = {};
     let lostWhileOpening: { error: unknown } | undefined;
-    const owned = await subscribeDEntryScopedChanges(
-      identity,
-      loginId,
-      signal,
-      () => changed?.(),
-      (error) => {
-        if (!retryAgedProof) return invalidate(error);
-        if (signal.aborted) return;
-        if (!opening.handle) lostWhileOpening = { error };
-        else if (subscription === opening.handle) {
-          closeSubscription();
-          changed?.();
-        }
-      },
-      identity.threadId,
-    );
-    if (signal.aborted || lostWhileOpening) {
-      owned.close();
-      signal.throwIfAborted();
-      throw lostWhileOpening?.error;
+    const lost = (error: unknown) => {
+      if (!retryAgedProof) return invalidate(error);
+      if (signal.aborted) return;
+      if (!opening.handle) lostWhileOpening = { error };
+      else if (subscription === opening.handle) {
+        closeSubscription();
+        changed?.();
+      }
+    };
+    const attached: Subscription[] = [];
+    const scopes = Array.isArray(identity) ? identity : [identity];
+    try {
+      for (const scope of scopes) {
+        attached.push(
+          await subscribeDEntryScopedChanges(
+            scope,
+            loginId,
+            signal,
+            () => changed?.(),
+            lost,
+            scope.threadId,
+          ),
+        );
+        signal.throwIfAborted();
+        if (lostWhileOpening) throw lostWhileOpening.error;
+      }
+    } catch (error) {
+      for (const handle of attached) handle.close();
+      throw error;
     }
+    const barriers = new Set(attached.map((handle) => handle.throughCommit));
+    const owned: Observation = {
+      close() {
+        for (const handle of attached) handle.close();
+      },
+      async throughCommit(active) {
+        for (const observe of barriers) await observe(active);
+      },
+    };
     opening.handle = owned;
     subscription = owned;
     return owned;

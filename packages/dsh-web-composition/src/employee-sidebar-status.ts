@@ -208,6 +208,32 @@ export function createEmployeeSidebarStatus(
 
   return {
     getSnapshot,
+    refreshOnDirectoryChange(
+      refresh: () => Promise<void>,
+      signal: AbortSignal,
+    ) {
+      let previous = getSnapshot().nativeSessionIds;
+      let pending = Promise.resolve();
+      return () => {
+        const current = getSnapshot().nativeSessionIds;
+        if (
+          current.size === previous.size &&
+          [...current].every(([thread, id]) => previous.get(thread) === id)
+        )
+          return;
+        previous = current;
+        pending = pending
+          .then(async () => {
+            if (!signal.aborted && current === previous) await refresh();
+          })
+          .catch(() => {
+            if (!signal.aborted)
+              console.warn(
+                '[employee-sidebar] native session catalog refresh failed',
+              );
+          });
+      };
+    },
     subscribe(listener: () => void) {
       const update = () => {
         const previous = snapshot;
