@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './employee-ant-collab.module.css';
@@ -54,6 +54,8 @@ export function bindEmployeeAntCollab(
   let preferenceInvalidated = false;
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let composerPreview: Verified | undefined;
+  let composerIntent: { enabled: boolean } | undefined;
+  let composerFailure: boolean | undefined;
   let state: Preference | undefined;
   let busy = false;
   let granted = false;
@@ -78,10 +80,18 @@ export function bindEmployeeAntCollab(
     retryable,
   });
   let snapshot = snapshotOf();
-  let composerSnapshot = { ...snapshot, preview: composerPreview };
+  const composerSnapshotOf = () => ({
+    ...snapshot,
+    enabled:
+      composerIntent?.enabled ?? state?.enabled ?? composerPreview?.enabled,
+    busy: busy && !composerIntent,
+    preview: composerPreview,
+    failure: composerFailure,
+  });
+  let composerSnapshot = composerSnapshotOf();
   function publish() {
     snapshot = snapshotOf();
-    composerSnapshot = { ...snapshot, preview: composerPreview };
+    composerSnapshot = composerSnapshotOf();
     listeners.forEach((listener) => listener());
   }
 
@@ -93,7 +103,11 @@ export function bindEmployeeAntCollab(
     });
   }
 
-  async function load(enabled?: boolean, caller?: AbortSignal) {
+  async function load(
+    enabled?: boolean,
+    caller?: AbortSignal,
+    verifiedComposerWrite = false,
+  ) {
     if (!current || busy || !read || caller?.aborted) return;
     const owns = current;
     const signal = AbortSignal.any([owns.signal, read.signal]);
@@ -103,25 +117,30 @@ export function bindEmployeeAntCollab(
       enabled !== undefined && state ? { ...state, enabled } : undefined;
     busy = true;
     publish();
-    let checkedGrant = false;
+    // Composer writes carry the selected root's verified epoch. The
+    // authenticated set RPC checks the live grant again at the Worker and
+    // Guest. The directory check still gates reads and guide actions.
+    let checkedGrant = verifiedComposerWrite;
     try {
       const request = AbortSignal.any([
         signal,
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
-      const plugin = await requestTeamTaskPlugin(target, request);
-      if (signal.aborted) return;
-      retryEntitlement = false;
-      installed = plugin.installed;
-      if (!hasGrant(plugin, owns)) {
-        granted = false;
-        retryable = false;
-        state = undefined;
-        composerPreview = undefined;
-        remember(owns);
-        return;
+      if (!checkedGrant) {
+        const plugin = await requestTeamTaskPlugin(target, request);
+        if (signal.aborted) return;
+        retryEntitlement = false;
+        installed = plugin.installed;
+        if (!hasGrant(plugin, owns)) {
+          granted = false;
+          retryable = false;
+          state = undefined;
+          composerPreview = undefined;
+          remember(owns);
+          return;
+        }
+        checkedGrant = true;
       }
-      checkedGrant = true;
       // A dismissed guide can cancel an unissued write. Once sent, still
       // reconcile with the server and publish the authoritative employee state.
       if (wanted && caller?.aborted) return;
@@ -133,6 +152,7 @@ export function bindEmployeeAntCollab(
         composerPreview = undefined;
         remember(owns);
         if (wanted) channel?.postMessage(target.employeeInstanceId);
+        return true;
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -193,6 +213,8 @@ export function bindEmployeeAntCollab(
     installed = false;
     retryable = false;
     composerPreview = cached;
+    composerIntent = undefined;
+    composerFailure = undefined;
     busy = false;
     // Only the composer renders the preview. The dock's grant stays closed
     // until this root has completed its own authority check.
@@ -201,7 +223,15 @@ export function bindEmployeeAntCollab(
   }
 
   async function renewGrant() {
-    if (!current || !read || busy || renewing || document.hidden) return;
+    if (
+      !current ||
+      !read ||
+      busy ||
+      composerIntent ||
+      renewing ||
+      document.hidden
+    )
+      return;
     const invalidated = preferenceInvalidated;
     preferenceInvalidated = false;
     if (!granted) {
@@ -323,7 +353,14 @@ export function bindEmployeeAntCollab(
     enabled: boolean,
     caller?: AbortSignal,
   ) {
-    if (!ownsCurrent(owns) || !granted || busy || !state || caller?.aborted)
+    if (
+      !ownsCurrent(owns) ||
+      !granted ||
+      busy ||
+      composerIntent ||
+      !state ||
+      caller?.aborted
+    )
       return false;
     if (state.enabled !== enabled) await load(enabled, caller);
     return (
@@ -333,6 +370,50 @@ export function bindEmployeeAntCollab(
       state?.enabled === enabled
     );
   }
+  function toggleComposer(owns: EmployeeAccountActiveRoot) {
+    if (!ownsCurrent(owns) || !granted || !state || (busy && !composerIntent))
+      return;
+    composerFailure = undefined;
+    if (composerIntent) {
+      composerIntent.enabled = !composerIntent.enabled;
+      publish();
+      return;
+    }
+    const intent = { enabled: !state.enabled };
+    composerIntent = intent;
+    void commitComposerIntent(owns, intent);
+  }
+
+  async function commitComposerIntent(
+    owns: EmployeeAccountActiveRoot,
+    intent: { enabled: boolean },
+  ) {
+    try {
+      while (
+        composerIntent === intent &&
+        ownsCurrent(owns) &&
+        granted &&
+        state &&
+        state.enabled !== intent.enabled
+      ) {
+        const enabled = intent.enabled;
+        const committed = await load(enabled, undefined, true);
+        if (composerIntent !== intent || !ownsCurrent(owns)) return;
+        if (!committed || state?.enabled !== enabled) {
+          if (state?.enabled !== intent.enabled)
+            composerFailure = intent.enabled;
+          return;
+        }
+      }
+    } finally {
+      if (composerIntent === intent) {
+        composerIntent = undefined;
+        publish();
+        if (preferenceInvalidated) void renewGrant();
+      }
+    }
+  }
+
   // The stock team action only represents same-persona children. Delegated
   // colleagues report through their native tool result cards.
   const stopHeader = ctx.slots.inject(header, () =>
@@ -346,10 +427,6 @@ export function bindEmployeeAntCollab(
       { name: composer, id: 'allrice-ant-collab' },
       function TeamStatus({ sessionId }) {
         const active = useSyncExternalStore(subscribe, () => composerSnapshot);
-        const [failed, setFailed] = useState<{
-          root: EmployeeAccountActiveRoot;
-          enabled: boolean;
-        }>();
         const owns = active.root;
         if (
           !owns ||
@@ -357,12 +434,6 @@ export function bindEmployeeAntCollab(
           owns.root.target.nativeSessionId !== sessionId
         )
           return null;
-        async function toggle(enabled: boolean) {
-          if (!owns) return;
-          setFailed(undefined);
-          if (!(await setEnabled(owns, enabled)) && ownsCurrent(owns))
-            setFailed({ root: owns, enabled });
-        }
         return (
           <>
             {(active.granted ||
@@ -375,24 +446,30 @@ export function bindEmployeeAntCollab(
                 <span>团队任务</span>
                 <Switch
                   label="当前员工的团队任务"
-                  checked={(active.enabled ?? active.preview?.enabled) === true}
+                  className={styles.switch}
+                  checked={active.enabled === true}
                   disabled={
                     !active.granted ||
                     active.busy ||
                     active.enabled === undefined
                   }
-                  onChange={(enabled) => void toggle(enabled)}
+                  onChange={() => toggleComposer(owns)}
                 />
               </label>
             )}
-            {failed?.root === owns && (
+            {active.failure !== undefined && (
               <Toast
                 text={
-                  failed.enabled
+                  active.failure
                     ? '暂时无法确认团队任务已开启，请重试。'
                     : '暂时无法确认团队任务已关闭，请重试。'
                 }
-                onDone={() => setFailed(undefined)}
+                onDone={() => {
+                  if (ownsCurrent(owns) && composerFailure === active.failure) {
+                    composerFailure = undefined;
+                    publish();
+                  }
+                }}
               />
             )}
           </>

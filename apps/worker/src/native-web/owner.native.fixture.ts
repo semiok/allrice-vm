@@ -655,8 +655,7 @@ export async function setupNativeWebFixture(
                      body.args, signal, antCollab, preferences.available, z) });
                  if (body.command === 'set-ant-collab')
                    return Response.json({ value: await setAccountAntCollabStatus(
-                     body.args, signal, antCollab,
-                     (id, active) => readAccountGuestSessionBinding(config, lifetime.signal, id, active), z) });
+                     body.args, signal, antCollab, z) });
                  if (body.command === 'read-ant-collab-preference')
                    return Response.json({ value: body.args.storedOnly === true
                      ? await antCollab.readReturnPreference(id, grantEpoch, signal)

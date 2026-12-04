@@ -21,3 +21,28 @@
   color: var(--dsw-alias-label-dimmed);
   cursor: default;
 }
+
+/* Empty Send uses the employee action fill at 40% opacity on this surface. */
+.toggle .switch[aria-checked='true'] {
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-button-info-fill) 40%,
+    var(--dsw-specific-input-major)
+  );
+}
+
+.toggle .switch[aria-checked='true'] > span {
+  box-shadow: 0 0 0 1px var(--dsw-alias-label-secondary);
+}
+
+:global(body[data-ds-dark-theme]) .toggle .switch[aria-checked='true'] {
+  --dsw-alias-label-primary-foreground: color-mix(
+    in srgb,
+    var(--dsw-static-neutral-bluish-00) 40%,
+    var(--dsw-specific-input-major)
+  );
+}
+
+:global(body[data-ds-dark-theme]) .toggle .switch[aria-checked='true'] > span {
+  box-shadow: 0 0 0 1px var(--dsw-alias-switch-thumb);
+}
