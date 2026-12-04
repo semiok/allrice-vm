@@ -413,6 +413,18 @@ describe('account workbench browser focus', () => {
     ).toEqual(historyScopes);
   });
 
+  it('retires reads only for the exact login on a successful logout', () => {
+    const { workbench } = fixture();
+    const reads = workbench.queryReadAuthority!();
+    expect(workbench.confirmLogout!(crypto.randomUUID())).toBe(false);
+    expect(reads.aborted).toBe(false);
+    expect(workbench.signal.aborted).toBe(false);
+    expect(workbench.confirmLogout!(workbench.loginSessionId!)).toBe(true);
+    expect(reads.aborted).toBe(true);
+    expect(workbench.signal.reason).toBe('sign-in');
+    expect(workbench.confirmLogout!(workbench.loginSessionId!)).toBe(false);
+  });
+
   it('focuses a plugin root on the Host before recording browser history', async () => {
     const { first, next, pending, reads, state, open, focus, commit, read } =
       fixture();

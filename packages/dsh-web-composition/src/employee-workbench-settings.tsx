@@ -47,6 +47,13 @@ function AccountActions({
         headers: { 'x-allrice-expected-session-id': loginSessionId },
         signal,
       });
+      if (response.status === 204) {
+        confirmed = true;
+        if (
+          window.__ALLRICE_ACCOUNT_WORKBENCH__?.confirmLogout?.(loginSessionId)
+        )
+          return;
+      }
       if (signal.aborted) return;
       if (!response.ok) {
         confirmed = response.status === 401;

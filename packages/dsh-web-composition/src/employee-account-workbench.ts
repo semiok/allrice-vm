@@ -83,6 +83,8 @@ export interface EmployeeAccountWorkbenchPort {
   readonly signal: AbortSignal;
   readonly initial: DEntrySelectionInput;
   readonly loginSessionId?: string;
+  /** Retire this document on a successful logout of its exact login session. */
+  confirmLogout?(expectedSessionId: string): boolean;
   /** Fences protected reads while the authenticated document is revalidating. */
   queryReadAuthority?(): AbortSignal;
   readonly sidebar: Pick<
@@ -213,6 +215,12 @@ export function bindEmployeeAccountWorkbench(
       let clearSelected: (() => void) | undefined;
       let committingSelection = false;
       let selectionOrder = 0;
+      let pluginPreflight:
+        | {
+            employeeInstanceId: string;
+            preserveDuringWithdrawal(withdraw: () => void): void;
+          }
+        | undefined;
       const rootFor = (selection: DEntrySelectionInput) =>
         findAccountWorkbenchRoot(
           port.principal,
@@ -386,18 +394,27 @@ export function bindEmployeeAccountWorkbench(
         ),
       );
       function withdrawCurrent(preservePanel = false) {
-        clearSelected?.();
-        selected = null;
-        withdrawn = true;
-        publish();
+        const withdraw = () => {
+          clearSelected?.();
+          selected = null;
+          withdrawn = true;
+          publish();
+          if (
+            active.aborted ||
+            (preservePanel &&
+              native.layout.panelInfo.getSnapshot().activePanelId !== null)
+          )
+            return;
+          native.layout.selectPanel(unavailable);
+        };
         if (
-          active.aborted ||
-          (preservePanel &&
-            native.layout.panelInfo.getSnapshot().activePanelId !== null)
+          selected &&
+          pluginPreflight &&
+          pluginPreflight.employeeInstanceId !==
+            selected.root.target.employeeInstanceId
         )
-          return;
-        native.layout.beginNavigation();
-        native.layout.selectPanel(unavailable);
+          pluginPreflight.preserveDuringWithdrawal(withdraw);
+        else withdraw();
       }
 
       function observeFocus(
@@ -775,9 +792,54 @@ export function bindEmployeeAccountWorkbench(
           employeeInstanceId,
         }: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
         signal: AbortSignal,
+        authorize: (signal: AbortSignal) => Promise<void>,
         admission?: EmployeePluginSelectionAdmission,
       ) {
         signal.throwIfAborted();
+        const preflight = new AbortController();
+        const preflightSignal = AbortSignal.any([
+          active,
+          signal,
+          preflight.signal,
+        ]);
+        let navigation = native.layout.beginNavigation();
+        const abandon = () => preflight.abort();
+        const intent = {
+          employeeInstanceId,
+          preserveDuringWithdrawal(withdraw: () => void) {
+            if (preflightSignal.aborted) return withdraw();
+            const order = selectionOrder;
+            // Hiding the retired root also consumes the native navigation.
+            // Keep this newer employee's click cancellable across that change.
+            navigation.removeEventListener('abort', abandon);
+            try {
+              withdraw();
+            } finally {
+              if (
+                pluginPreflight === intent &&
+                !preflightSignal.aborted &&
+                order === selectionOrder
+              ) {
+                if (navigation.aborted)
+                  navigation = native.layout.beginNavigation();
+                navigation.addEventListener('abort', abandon, { once: true });
+              } else abandon();
+            }
+          },
+        };
+        pluginPreflight = intent;
+        navigation.addEventListener('abort', abandon, { once: true });
+        try {
+          await authorize(preflightSignal);
+          if (preflightSignal.aborted) return;
+        } catch (error) {
+          if (preflightSignal.aborted) return;
+          throw error;
+        } finally {
+          navigation.removeEventListener('abort', abandon);
+          if (pluginPreflight === intent) pluginPreflight = undefined;
+        }
+
         const matches = (entry: EmployeeAccountActiveRoot | null | undefined) =>
           entry?.root.target.workspaceId === workspaceId &&
           entry.root.target.employeeInstanceId === employeeInstanceId;

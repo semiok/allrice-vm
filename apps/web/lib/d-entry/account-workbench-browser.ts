@@ -681,6 +681,11 @@ export function createAccountWorkbenchBrowser(
     signal,
     initial: bootstrap.initial,
     loginSessionId,
+    confirmLogout(expectedSessionId) {
+      if (signal.aborted || expectedSessionId !== loginSessionId) return false;
+      cancel('sign-in');
+      return true;
+    },
     queryReadAuthority: () => businessReads.signal,
     sidebar: {
       createEmployee: {

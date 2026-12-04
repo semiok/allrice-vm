@@ -36,6 +36,8 @@ declare global {
     __f0Document: {
       publish(directory: AccountDirectory): void;
       withdraw(reason: 'revoked' | 'sign-in' | 'retired'): void;
+      reconnect(): void;
+      startFocusCheck(): void;
       currentTitle(threadId: string): string | undefined;
       hasAuthority(): boolean;
     };
@@ -272,9 +274,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         reducedMotion: 'reduce',
       });
       const scenario = fixture(records);
+      const loginSessionId = randomUUID();
       try {
         await page.addInitScript({
-          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)});`,
+          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)});`,
         });
         const calls: Selection[] = [];
         let select = (route: Route) =>
@@ -291,10 +294,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await page.route('**' + controls + 'retire', (route) =>
           route.fulfill({ status: 204 }),
         );
+        await page.route('**' + controls + 'status', (route) =>
+          route.fulfill({ json: scenario.bootstrap.directory }),
+        );
         const modules = (route: Route) => {
           const instanceId = new URL(route.request().url()).pathname
             .split('/')
             .at(-2);
+          const member = [scenario.first, scenario.next].find(
+            ({ employee }) => employee.instanceId === instanceId,
+          );
+          if (!member) return route.fulfill({ status: 403 });
           return route.fulfill({
             json: {
               instanceId,
@@ -304,7 +314,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                   revision: 1,
                   employee: {
                     revision: 1,
-                    versionId: scenario.first.employee.currentVersion.id,
+                    versionId: member.employee.currentVersion.id,
                   },
                 },
                 {
@@ -321,19 +331,19 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           });
         };
         await page.route('**/panels/*/modules?*', modules);
-        await page.route(
-          '**/employee-instances/' +
-            scenario.first.employee.instanceId +
-            '/content?*',
-          (route) => {
-            const details = employeeDetailsFixture();
-            details.profile.instanceId = scenario.first.employee.instanceId;
-            details.profile.name = name.a;
-            details.content.instanceId = scenario.first.employee.instanceId;
-            details.content.employeeId = scenario.first.employee.employeeId;
-            return route.fulfill({ json: details });
-          },
-        );
+        for (const { employee } of [scenario.first, scenario.next]) {
+          await page.route(
+            '**/employee-instances/' + employee.instanceId + '/content?*',
+            (route) => {
+              const details = employeeDetailsFixture();
+              details.profile.instanceId = employee.instanceId;
+              details.profile.name = employee.currentVersion.manifest.name;
+              details.content.instanceId = employee.instanceId;
+              details.content.employeeId = employee.employeeId;
+              return route.fulfill({ json: details });
+            },
+          );
+        }
         await page.route('**/employee-instances/*/modules?*', (route) => {
           const instanceId = new URL(route.request().url()).pathname
             .split('/')
@@ -377,6 +387,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           page,
           ...scenario,
           calls,
+          loginSessionId,
           interceptSelect(handler: typeof select) {
             select = handler;
           },
@@ -642,6 +653,203 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           first.root.threadId,
         );
       } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it.each(['continue', 'close'] as const)(
+      'handles a %s intent in B while the recovered A focus is denied',
+      { timeout: 30_000 },
+      async (intent) => {
+        const { page, bootstrap, first, next, calls, interceptSelect } =
+          await open();
+        const original = Promise.withResolvers<void>();
+        const focus = Promise.withResolvers<void>();
+        const beforeReconnect = Promise.withResolvers<void>();
+        const denyFocus = Promise.withResolvers<void>();
+        const inventory = Promise.withResolvers<void>();
+        const inventoryHeld = Promise.withResolvers<void>();
+        const brandEvents = Promise.withResolvers<URL>();
+        let checks = 0;
+        const nextEmployee = next.root.employeeInstanceId;
+        try {
+          interceptSelect(async (route) => {
+            const { threadId } = route.request().postDataJSON()
+              .selection as Selection;
+            if (threadId === first.root.threadId) {
+              if (++checks === 1) {
+                original.resolve();
+                await beforeReconnect.promise;
+              } else {
+                focus.resolve();
+                await denyFocus.promise;
+              }
+              await route.fulfill({ status: 403 }).catch(() => {});
+              return;
+            }
+            expect(threadId).toBe(next.root.threadId);
+            await route.fulfill({
+              json: {
+                threadId,
+                directory: {
+                  ...bootstrap.directory,
+                  revision: 2,
+                  roots: [first.root, next.root],
+                },
+              },
+            });
+          });
+          await page.evaluate(() => window.__f0Document.startFocusCheck());
+          await original.promise;
+          const status = page.waitForResponse((response) =>
+            response.url().endsWith(controls + 'status'),
+          );
+          await page.evaluate(() => window.__f0Document.reconnect());
+          await status;
+          await page.waitForFunction(
+            () =>
+              !document.querySelector(
+                '[data-allrice-account-reconnect-status]',
+              ),
+          );
+          beforeReconnect.resolve();
+          await page.evaluate(() => window.__f0Document.startFocusCheck());
+          await focus.promise;
+
+          await page
+            .getByRole('button', {
+              name: '查看' + name.b + '详情',
+              exact: true,
+            })
+            .click();
+          const details = page.getByRole('dialog', {
+            name: name.b + '员工详情',
+            exact: true,
+          });
+          const brand = details.getByRole('button', {
+            name: '品牌自媒体',
+            exact: true,
+          });
+          await brand.waitFor();
+          const inventoryUrl =
+            '**/employee-instances/' + nextEmployee + '/modules?*';
+          await page.route(
+            inventoryUrl,
+            async (route) => {
+              inventory.resolve();
+              await inventoryHeld.promise;
+              await route.fallback().catch(() => {});
+            },
+            { times: 1 },
+          );
+          await page.route(
+            '**/panels/' + nextEmployee + '/brand-media/workspace/events?*',
+            async (route) => {
+              brandEvents.resolve(new URL(route.request().url()));
+              await route.fulfill({ status: 403 });
+            },
+          );
+          await brand.click();
+          await inventory.promise;
+          denyFocus.resolve();
+          await page.getByText('当前会话不可用。', { exact: true }).waitFor();
+          expect(
+            await page.evaluate(() => window.__f0.selection().thread),
+          ).toBeUndefined();
+          expect(
+            await page.evaluate(() => window.__f0Document.hasAuthority()),
+          ).toBe(true);
+          if (intent === 'close') {
+            const aborted = page.waitForEvent('requestfailed', (request) =>
+              new URL(request.url()).pathname.endsWith(
+                '/' + nextEmployee + '/modules',
+              ),
+            );
+            await details
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await aborted;
+            inventoryHeld.resolve();
+            await details.waitFor({ state: 'hidden' });
+            expect(
+              calls.filter((call) => call.employeeInstanceId === nextEmployee),
+            ).toEqual([]);
+            return;
+          }
+          inventoryHeld.resolve();
+          const observation = await brandEvents.promise;
+          expect(observation.searchParams.get('threadId')).toBe(
+            next.root.threadId,
+          );
+          expect(
+            calls.filter((call) => call.employeeInstanceId === nextEmployee),
+          ).toEqual([next.selection]);
+        } finally {
+          beforeReconnect.resolve();
+          denyFocus.resolve();
+          inventoryHeld.resolve();
+          await page.close();
+        }
+      },
+    );
+
+    it('retires protected reads when native account settings receives the logout receipt', async () => {
+      const { page, loginSessionId } = await open();
+      const requested = Promise.withResolvers<void>();
+      const receipt = Promise.withResolvers<void>();
+      let sessionChecks = 0;
+      try {
+        await page.route('**/api/v1/auth/session', (route) => {
+          sessionChecks++;
+          return route.fulfill({ status: 401 });
+        });
+        await page.route('**/api/v1/auth/logout', async (route) => {
+          expect(route.request().method()).toBe('POST');
+          expect(
+            route.request().headers()['x-allrice-expected-session-id'],
+          ).toBe(loginSessionId);
+          requested.resolve();
+          await receipt.promise;
+          await route.fulfill({ status: 204 });
+        });
+        await page.evaluate(() => window.__f0.openReadScope());
+        const content = page.locator('[data-f0-query-content]');
+        await content.filter({ hasText: '当前受权业务资料' }).waitFor();
+        await page.waitForFunction(
+          () => window.__f0.queryStatus().pending === 1,
+        );
+        await page
+          .locator('#chat-sidebar')
+          .getByRole('button', { name: '设置', exact: true })
+          .click();
+        const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+        await dialog
+          .getByRole('button', { name: '账号管理', exact: true })
+          .click();
+        await dialog
+          .getByRole('button', { name: '退出登录', exact: true })
+          .click();
+        await requested.promise;
+        expect(
+          await page.evaluate(() => window.__f0Document.hasAuthority()),
+        ).toBe(true);
+        const retired = page.waitForFunction(
+          () => !window.__f0Document.hasAuthority(),
+        );
+        receipt.resolve();
+        await retired;
+        const { aborted } = await page.evaluate(() => {
+          window.__f0.releaseLate();
+          return window.__f0.queryStatus();
+        });
+        expect(aborted).toBe(1);
+        expect(sessionChecks).toBe(0);
+        await content.waitFor({ state: 'detached' });
+        expect(
+          await page.getByText('迟到业务资料', { exact: true }).count(),
+        ).toBe(0);
+      } finally {
+        receipt.resolve();
         await page.close();
       }
     }, 30_000);

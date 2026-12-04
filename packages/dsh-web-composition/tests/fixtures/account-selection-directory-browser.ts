@@ -10,9 +10,9 @@ export async function buildF0BrowserFixture() {
       resolveDir: fileURLToPath(new URL('../../../../', import.meta.url)),
       contents: `
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
-        window.installF0 = (bootstrap, prefix) => {
+        window.installF0 = (bootstrap, prefix, loginSessionId) => {
           const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
-            bootstrap, crypto.randomUUID(), { root: '', bundles: [] }
+            bootstrap, loginSessionId, { root: '', bundles: [] }
           );
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
           // The installed rc.2 still uses its real native WS. Supply controlled
@@ -41,6 +41,13 @@ export async function buildF0BrowserFixture() {
           );
           window.__f0Document = {
             publish: (directory) => frame({type: 'directory', directory}),
+            reconnect: () => account.close(1006),
+            startFocusCheck: () => {
+              void workbench.openThread(bootstrap.initial, {
+                create: false,
+                signal: workbench.signal,
+              }).catch(() => {});
+            },
             withdraw(reason) {
               if (reason === 'revoked') frame({type: 'revoked'});
               else if (reason === 'retired') retire();
