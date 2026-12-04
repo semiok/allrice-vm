@@ -142,6 +142,7 @@ suite('A4 PostgreSQL commit hints', () => {
     const peer = randomUUID();
     const instance = randomUUID();
     const generation = randomUUID();
+    await db`insert into allrice_d_entry_task_quotas(person_id,next_position) values (${user},2)`;
     await db`insert into allrice_d_entry_business_run_origins(run_id,origin)
       values (${rootRunId},${db.json({
         employee: {

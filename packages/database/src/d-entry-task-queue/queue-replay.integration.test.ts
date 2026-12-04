@@ -33,7 +33,6 @@ suite('A4 replay of rows persisted before the queue split', () => {
   let queue: ReturnType<typeof createDEntryTaskQueue>;
   let workspaceId: string;
   const advance = vi.fn<(transition: DEntryTaskExecutionTransition) => void>();
-  let position = 0;
 
   beforeAll(async () => {
     isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
@@ -115,7 +114,10 @@ suite('A4 replay of rows persisted before the queue split', () => {
     const armed = claimed && state !== 'reserved';
     const accepted = state === 'running';
     const { db } = isolated;
-    position += 1;
+    const [quota] = await db<{ next_position: string }[]>`
+      update allrice_d_entry_task_quotas set next_position=next_position+1
+      where person_id=${host.personId} returning next_position`;
+    const position = quota!.next_position;
     await db`insert into allrice_d_entry_task_queue
       (id,position,dispatch_position,person_id,organization_id,workspace_id,
        employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,
