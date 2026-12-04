@@ -1,8 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import {
+  createHmac,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   DEntryGoalMutationSchema,
   accountAntCollabEndpointSchema,
+  accountAntCollabRootProofSchema,
   accountAntCollabStateSchema,
   DEntryPageRpcRequestSchema,
   sameDEntryIdentity,
@@ -478,6 +484,11 @@ export function createProductionAccountCarrier(
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
+    const teamProofKey = randomBytes(32);
+    const teamRootProof = (sessionId: string, grantEpoch: string) =>
+      createHmac('sha256', teamProofKey)
+        .update(JSON.stringify([sessionId, grantEpoch]))
+        .digest('base64url');
     let teamCatalog:
       | {
           signal: AbortSignal;
@@ -1748,26 +1759,51 @@ export function createProductionAccountCarrier(
                 DEntryPageRpcRequestSchema.shape.payload.parse(payload);
               const root = selection;
 
-              const { sessionId, state } = z
+              const { sessionId, state, readbackGrantEpoch, rootProof } = z
                 .strictObject({
                   sessionId: z.string().min(1).max(256),
                   state: accountAntCollabStateSchema.optional(),
+                  readbackGrantEpoch: z.uuid().optional(),
+                  rootProof: accountAntCollabRootProofSchema.optional(),
                 })
                 .parse(args);
+              const foreground = !state && !readbackGrantEpoch;
               if (
-                sessionId !== root.nativeSessionId ||
+                (foreground && sessionId !== root.nativeSessionId) ||
+                (state && readbackGrantEpoch) ||
                 (antEndpoint.data === 'allrice-ant-collab/set') !==
                   Boolean(state)
               )
                 throw denied();
+              const epoch = state?.grantEpoch ?? readbackGrantEpoch;
+              if (
+                epoch &&
+                (!rootProof ||
+                  !timingSafeEqual(
+                    Buffer.from(rootProof),
+                    Buffer.from(teamRootProof(sessionId, epoch)),
+                  ))
+              )
+                throw denied();
+              // A preference write or its stored receipt uses the already
+              // authorized root and epoch. Only the foreground read can
+              // confirm an active view and restore its tools.
               const result = await native.antCollab(
                 context,
                 sessionId,
                 state,
                 signal,
+                readbackGrantEpoch,
               );
-              if (selection !== root) throw denied();
-              return encodeResult(rpcId, result, []);
+              if (foreground && selection !== root) throw denied();
+              return encodeResult(
+                rpcId,
+                {
+                  ...result,
+                  rootProof: teamRootProof(sessionId, result.grantEpoch),
+                },
+                [],
+              );
             }
             if (method === 'session/selectModel') {
               try {

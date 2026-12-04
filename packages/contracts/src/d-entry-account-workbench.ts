@@ -163,6 +163,15 @@ export const accountAntCollabStateSchema = z.strictObject({
   grantEpoch: z.uuid(),
 });
 
+export const accountAntCollabRootProofSchema = z.base64url().length(43);
+export const accountAntCollabViewStateSchema =
+  accountAntCollabStateSchema.extend({
+    rootProof: accountAntCollabRootProofSchema,
+  });
+export type AccountAntCollabViewState = z.infer<
+  typeof accountAntCollabViewStateSchema
+>;
+
 export const accountAntCollabEndpointSchema = z.enum([
   'allrice-ant-collab/read',
   'allrice-ant-collab/set',

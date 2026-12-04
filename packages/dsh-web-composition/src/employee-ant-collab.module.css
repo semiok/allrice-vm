@@ -32,12 +32,7 @@
 }
 
 .toggle .switch > :only-child {
-  box-shadow: 0 0 0 1px
-    color-mix(
-      in srgb,
-      var(--dsw-alias-label-secondary) 85%,
-      var(--dsw-alias-label-primary)
-    );
+  box-shadow: var(--dsw-shadow-lv1);
 }
 
 :global(body[data-ds-dark-theme]) .toggle .switch {
@@ -47,8 +42,4 @@
     var(--dsw-specific-input-major)
   );
   --dsw-alias-switch-thumb: var(--dsw-alias-label-primary-foreground);
-}
-
-:global(body[data-ds-dark-theme]) .toggle .switch > :only-child {
-  box-shadow: 0 0 0 1px var(--dsw-static-neutral-bluish-400);
 }

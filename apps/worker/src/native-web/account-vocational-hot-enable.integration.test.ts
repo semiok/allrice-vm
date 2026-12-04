@@ -1582,6 +1582,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       async function teamControl(
         state?: Awaited<ReturnType<typeof runAccountTeamTaskControl>>,
         id: string = sessionId,
+        readbackGrantEpoch?: string,
+        beforeNative?: () => Promise<void>,
       ) {
         const checking = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
         function exactRoot() {
@@ -1599,6 +1601,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           rootSessionId: id,
           state,
           signal: checking,
+          readbackGrantEpoch,
           async assertCurrent() {
             const profile = toggleProfile;
             const started = performance.now();
@@ -1606,7 +1609,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             profile?.exactRootMs.push(performance.now() - started);
           },
           async invoke(command, args) {
-            expect(command).toBe(state ? 'set-ant-collab' : 'read-ant-collab');
+            expect(command).toBe(
+              state
+                ? 'set-ant-collab'
+                : readbackGrantEpoch
+                  ? 'read-ant-collab-preference'
+                  : 'read-ant-collab',
+            );
+            expect(args.storedOnly).toBe(readbackGrantEpoch ? true : undefined);
+            await beforeNative?.();
             const profile = toggleProfile;
             const started = performance.now();
             const value = await nativeTeamControl(command, args, checking);
@@ -2782,6 +2793,53 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
         }
       }
+      const peerId = receiver.root.nativeSessionId;
+      const beforePeer = await teamControl(undefined, peerId);
+      const beforeLead = await teamControl(undefined, siblingId);
+      const [lead, peer] = await Promise.all([
+        teamControl({ ...beforeLead, enabled: true }, siblingId),
+        teamControl({ ...beforePeer, enabled: false }, peerId),
+      ]);
+      expect(lead).toEqual({
+        ...beforeLead,
+        enabled: true,
+        revision: beforeLead.revision + 1,
+      });
+      expect(peer).toEqual({
+        ...beforePeer,
+        enabled: false,
+        revision: beforePeer.revision + 1,
+      });
+      const readback = await teamControl(
+        undefined,
+        sessionId,
+        lead.grantEpoch,
+        async () => {
+          // The model admission fence in a second root can join a readback.
+          expect(
+            await db.begin((tx) => lockTeamTaskEmployee(tx, siblingRoot)),
+          ).toBe(true);
+        },
+      );
+      expect(readback).toEqual(lead);
+      expect(await teamControl(undefined, peerId, peer.grantEpoch)).toEqual(
+        peer,
+      );
+      await expect(
+        teamControl(undefined, peerId, lead.grantEpoch),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await db`insert into allrice_audit_events
+        (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
+        values (${siblingRoot.organizationId},${siblingRoot.workspaceId},${siblingRoot.personId},
+          'session.brand_media.prepare','chat_session',${siblingRoot.threadId},'recorded','fixture')`;
+      // Even the correct employee grant and revision cannot target this root.
+      await expect(
+        teamControl({ ...lead, enabled: false }, siblingId),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        teamControl(undefined, siblingId, lead.grantEpoch),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(await teamControl()).toEqual(lead);
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();
