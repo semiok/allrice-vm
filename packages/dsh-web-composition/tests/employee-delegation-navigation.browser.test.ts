@@ -511,6 +511,17 @@ suite(
               const release = Promise.withResolvers<void>();
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
+              const pageErrors: string[] = [];
+              if (roster) {
+                page.on('pageerror', (error) => pageErrors.push(error.message));
+                page.on('console', (message) => {
+                  if (
+                    message.type() === 'error' ||
+                    message.type() === 'warning'
+                  )
+                    pageErrors.push(message.text());
+                });
+              }
               try {
                 page.setDefaultTimeout(7000);
                 const { bootstrap, first, colleagues } = fixture;
@@ -631,7 +642,19 @@ suite(
                 );
                 await page.goto(host.origin);
                 const firstComposer = composer(page, first.nativeSessionId);
-                await firstComposer.waitFor();
+                await firstComposer.waitFor().catch(async (cause: unknown) => {
+                  throw Error(
+                    mode +
+                      ' ' +
+                      JSON.stringify({
+                        errors: pageErrors,
+                        markup: (
+                          await page.locator('body').ariaSnapshot()
+                        ).slice(0, 3000),
+                      }),
+                    { cause },
+                  );
+                });
                 if (roster) {
                   await page.evaluate(
                     (value) => window.__delegationNavigation.setCold(value),
