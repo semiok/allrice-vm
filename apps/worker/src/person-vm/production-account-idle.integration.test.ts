@@ -783,7 +783,10 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     await fixture?.close();
   }, 30_000);
 
-  async function setup(options?: { confirmHost?: false }) {
+  async function setup(options?: {
+    confirmHost?: false;
+    verifyDetached?: Parameters<typeof createAccountUpgradeLeaseFence>[1];
+  }) {
     const { db } = fixture;
     const principal = await runFixture(db);
     const tenant = {
@@ -792,7 +795,11 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       workspace: principal.task.scope.workspaceId,
     };
     const openSql = () => openAccountPhysicalSql(db);
-    const store = new AccountUpgradeVmStore(openSql);
+    const store = new AccountUpgradeVmStore(
+      openSql,
+      options?.verifyDetached &&
+        createAccountUpgradeLeaseFence(db, options.verifyDetached),
+    );
     const h = harness(store);
     h.advance(Date.now() - h.now().getTime());
     const { binding } = await running(h, vmContext(tenant.org, tenant.user));
@@ -1389,6 +1396,56 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     });
   });
 
+  it('retains an exact detach receipt when physical completion cannot commit the VM row', async () => {
+    const verifyDetached =
+      vi.fn<Parameters<typeof createAccountUpgradeLeaseFence>[1]>();
+    const f = await setup({ verifyDetached });
+    verifyDetached.mockImplementation(async () =>
+      expect(f.h.mounts.has(f.host.vmId)).toBe(false),
+    );
+    const held = deferred();
+    const release = deferred();
+    let lock: Promise<unknown> | undefined;
+    const original = f.h.disk.detach.bind(f.h.disk);
+    const detach = vi
+      .spyOn(f.h.disk, 'detach')
+      .mockImplementationOnce(async (...args) => {
+        await original(...args);
+        lock = f.db.begin(async (tx) => {
+          await tx`select vm_id from person_virtual_machines where person_id=${f.host.personId} for share`;
+          held.resolve();
+          await release.promise;
+        });
+        void lock.catch(held.reject);
+        await held.promise;
+      });
+    try {
+      await expect(f.drain()).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(lock).toBeDefined();
+      const retained = await f.store.read(f.host.personId);
+      expect(retained?.diskRetained).toBe(true);
+      expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+      expect(
+        await f.db`select request_id from person_vm_audit
+          where vm_id=${f.host.vmId} and action='stop.account-upgrade-detach'
+          and result='succeeded' order by id desc limit 1`,
+      ).toEqual([{ request_id: retained?.leaseOwner }]);
+      await expect(f.account.readPhysicalStop(f.host)).resolves.toBeNull();
+    } finally {
+      release.resolve();
+      await lock;
+      detach.mockRestore();
+    }
+    f.h.advance(31_000);
+    await expect(f.drain()).resolves.toBeUndefined();
+    expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
+    expect(await f.store.read(f.host.personId)).toMatchObject({
+      phase: 'stopped',
+      leaseOwner: null,
+      diskRetained: true,
+    });
+  });
+
   it('keeps pending A3 confirmation visible when a platform writer holds the physical lease', async () => {
     const f = await setup({ confirmHost: false });
     await f.drain();
@@ -1602,10 +1659,22 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     expect(f.h.mounts.has(f.host.vmId)).toBe(true);
   });
 
-  it.each(['local', 'successor', 'released', 'cancelled'] as const)(
+  it.each([
+    'local',
+    'successor',
+    'released',
+    'cancelled',
+    'cancelled-local',
+    'handoff-sql-loss',
+  ] as const)(
     'recovers two interrupted terminal saves through %s ownership',
     async (lane) => {
-      const f = await setup();
+      const verifyDetached =
+        vi.fn<Parameters<typeof createAccountUpgradeLeaseFence>[1]>();
+      const f = await setup({ verifyDetached });
+      verifyDetached.mockImplementation(async () =>
+        expect(f.h.mounts.has(f.host.vmId)).toBe(false),
+      );
       await f.db`create function v1_drop_terminal_connection() returns trigger language plpgsql as $$
       begin
         perform pg_terminate_backend(pg_backend_pid());
@@ -1614,9 +1683,6 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     $$`;
       await f.db`create trigger v1_drop_terminal_connection before update on person_virtual_machines
       for each row when (old.phase in ('running','failed') and new.phase='stopped') execute function v1_drop_terminal_connection()`;
-      const verifyDetached = vi.fn(async () =>
-        expect(f.h.mounts.has(f.host.vmId)).toBe(false),
-      );
       const newWorker = () =>
         new PersonVmService({
           ...f.h.options,
@@ -1684,8 +1750,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           expect(verifyDetached).not.toHaveBeenCalled();
           await expire(first);
           events = f.h.log.length;
-          const retry = lane === 'local' ? f.vm : successor;
-          if (lane === 'cancelled') {
+          const retry =
+            lane === 'local' || lane === 'cancelled-local' ? f.vm : successor;
+          if (lane === 'cancelled' || lane === 'cancelled-local') {
             const controller = new AbortController();
             const reopen = retry.fenceWorkerStartup();
             try {
@@ -1710,13 +1777,28 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
               reopen();
             }
             expect(f.h.log).toHaveLength(events);
+          } else if (lane === 'handoff-sql-loss') {
+            await f.db`create trigger v1_drop_detach_handoff before insert on person_vm_audit
+              for each row when (new.action='stop.account-upgrade-detach')
+              execute function v1_drop_terminal_connection()`;
+            try {
+              await expect(
+                trackAccountUpgradeStop(f.binding, undefined, () =>
+                  retry.recoverJoinedIdleStop(f.binding, vmSignal()),
+                ),
+              ).rejects.toBeDefined();
+              expect(await assertInterrupted()).toBe(first);
+              expect(f.h.log).toHaveLength(events);
+            } finally {
+              await f.db`drop trigger v1_drop_detach_handoff on person_vm_audit`;
+            }
           } else {
             await expect(
               retry.recoverJoinedIdleStop(f.binding, vmSignal()),
             ).rejects.toBeDefined();
           }
           const second = await assertInterrupted();
-          expect(second).not.toBe(first);
+          if (lane !== 'handoff-sql-loss') expect(second).not.toBe(first);
           await expire(second);
         }
       } finally {
@@ -1727,7 +1809,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         newWorker().recoverJoinedIdleStop(f.binding, vmSignal()),
       ).resolves.toBe(true);
       expect(verifyDetached).toHaveBeenCalledTimes(
-        lane === 'successor' || lane === 'cancelled' ? 2 : 1,
+        lane === 'local' || lane === 'released' ? 1 : 2,
       );
       expect(verifyDetached).toHaveBeenLastCalledWith(
         { vmId: f.host.vmId, tier: 'warm' },

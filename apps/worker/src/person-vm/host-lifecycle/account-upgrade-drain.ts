@@ -28,7 +28,6 @@ import {
   sampleAccountUpgrade,
 } from './account-upgrade-read.js';
 import {
-  enterAccountUpgradePhysicalCleanup,
   trackAccountUpgradeStop,
   rememberAccountUpgradeLease,
 } from './account-upgrade-receipt.js';
@@ -229,7 +228,6 @@ export function stopAccountForUpgrade(input: {
                   const checking = AbortSignal.any([physical, signal]);
                   await input.assertNoCommittedWake(checking);
                   await request.assertStopCurrent(checking);
-                  await enterAccountUpgradePhysicalCleanup();
                   await input.withDispatchAuthority(
                     checking,
                     async (locked) => {
