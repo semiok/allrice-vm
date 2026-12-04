@@ -4502,7 +4502,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
           async function holdTeamRpc(
             matches: (request: PlaywrightRequest) => boolean,
-            mode: 'before' | 'after' | 'lose-reply' = 'before',
+            mode: 'before' | 'after' | 'lose-reply' | 'unavailable' = 'before',
           ) {
             const entered = Promise.withResolvers<void>();
             const release = Promise.withResolvers<void>();
@@ -4512,10 +4512,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               held = true;
               try {
                 const reply =
-                  mode === 'before' ? undefined : await route.fetch();
+                  mode === 'before' || mode === 'unavailable'
+                    ? undefined
+                    : await route.fetch();
                 entered.resolve();
                 await release.promise;
                 if (mode === 'lose-reply') await route.abort();
+                else if (mode === 'unavailable')
+                  await route.fulfill({ status: 503, json: {} });
                 else if (reply) await route.fulfill({ response: reply });
                 else await route.fallback();
               } catch (error) {
@@ -5346,6 +5350,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   request.method() === 'POST' &&
                   request.postDataJSON()?.endpoint ===
                     'allrice-ant-collab/read',
+                'unavailable',
               );
               try {
                 const closed = page.waitForResponse((response) => {
@@ -8951,7 +8956,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             await navigateTo(createdUrl);
             await createdEditor.waitFor();
-            await composerTeamState(false).waitFor();
+            await composerTeam
+              .and(page.locator('[aria-checked="false"]:disabled'))
+              .waitFor();
             heldPreference.release();
             expect(await (await applied).json()).toMatchObject({
               result: {

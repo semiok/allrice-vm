@@ -91,7 +91,7 @@ export function bindEmployeeAntCollab(
     ...snapshot,
     enabled:
       composerIntent?.enabled ?? state?.enabled ?? composerPreview?.enabled,
-    canToggle: !!composerIntent || (granted && !snapshot.busy && !!state),
+    canToggle: granted && !!state && (!!composerIntent || !snapshot.busy),
     preview: composerPreview,
     failure: composerFailure,
   });
@@ -237,7 +237,14 @@ export function bindEmployeeAntCollab(
   }
 
   async function renewGrant() {
-    if (!current || !read || snapshot.busy || renewing || document.hidden)
+    if (
+      !current ||
+      !read ||
+      busy ||
+      composerWriting ||
+      renewing ||
+      document.hidden
+    )
       return;
     const invalidated = preferenceInvalidated;
     preferenceInvalidated = false;
@@ -333,6 +340,12 @@ export function bindEmployeeAntCollab(
           if (employees) {
             for (const id of employees) employeeViews.delete(id);
           } else employeeViews.clear();
+          if (
+            composerIntent &&
+            (!employees ||
+              employees.includes(composerIntent.employeeInstanceId))
+          )
+            clearComposerIntent();
           const employee = current?.root.target.employeeInstanceId;
           if (employee && (!employees || employees.includes(employee)))
             reloadEntitlement();
@@ -479,8 +492,9 @@ export function bindEmployeeAntCollab(
           ? undefined
           : employeeViews.get(target.employeeInstanceId);
         if (denied) employeeViews.delete(target.employeeInstanceId);
-        reloadEntitlement(cached);
-        composerFailure = { enabled: intent.enabled };
+        const hasLaterIntent = !denied && intent.enabled !== wanted.enabled;
+        reloadEntitlement(cached, hasLaterIntent);
+        if (!hasLaterIntent) composerFailure = { enabled: intent.enabled };
         return;
       }
       state = reply;
