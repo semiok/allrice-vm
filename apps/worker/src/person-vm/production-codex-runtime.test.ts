@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import type { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type {
@@ -537,6 +538,94 @@ it('accepts only metered POST destinations and revokes an old owner after switch
     await host.close();
   }
 });
+
+it('reuses the real Codex SSE connection across turns and replaces it when the subscription epoch changes', async () => {
+  const access = [
+    'fixture',
+    Buffer.from(
+      JSON.stringify({
+        'https://api.openai.com/auth': {
+          chatgpt_account_id: 'fixture-account',
+        },
+      }),
+    ).toString('base64url'),
+    'fixture-signature',
+  ].join('.');
+  await saveSyntheticGrant(undefined, access);
+  const upstream = await responsesFixture({ codex: true });
+  const sockets: Socket[] = [];
+  upstream.server.keepAliveTimeout = 45_000;
+  upstream.server.prependListener('request', (_request, response) =>
+    response.setHeader('connection', 'keep-alive'),
+  );
+  upstream.server.on('connection', (socket) => sockets.push(socket));
+  const nativeFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    if (
+      input instanceof Request &&
+      input.url === 'https://chatgpt.com/backend-api/codex/responses'
+    )
+      return nativeFetch(upstream.url, {
+        ...init,
+        method: input.method,
+        headers: input.headers,
+        signal: init?.signal ?? input.signal,
+      });
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname !== '127.0.0.1')
+      throw Error('unexpected upstream in Codex socket fixture');
+    return nativeFetch(input, init);
+  });
+  const host = await createProductionCodexRuntime(
+    controller().signal,
+    'codex-socket-fixture',
+  );
+  const gateway = await gatewayFixture({
+    binding: {
+      ...modelBinding(),
+      provider: host.route.provider,
+      model: host.route.model,
+    },
+    provider: createDshGatewayProvider(
+      host.llm,
+      host.route,
+      host.transport.fetchOwned,
+      host.transport.beforeDispatch,
+      host.scopeStream,
+      host.transport.confirmClosed,
+    ),
+  });
+  const turn = async () => {
+    expect((await gateway.collect()).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'stop' },
+    });
+  };
+  try {
+    await turn();
+    await delay(5_050);
+    await turn();
+    expect(sockets).toHaveLength(1);
+
+    state.subscription.mockResolvedValue([{ slot: 2, revision: '2' }]);
+    await expect(host.assertCurrent()).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    await expect.poll(() => sockets[0]?.destroyed).toBe(true);
+    await turn();
+    expect(sockets).toHaveLength(2);
+    expect(upstream.requests).toHaveLength(3);
+    expect([...gateway.store.rows.values()]).toEqual(
+      Array.from({ length: 3 }, () =>
+        expect.objectContaining({ outcome: 'closed', terminal: 'completed' }),
+      ),
+    );
+  } finally {
+    await Promise.allSettled([gateway.close(), host.close()]).finally(() =>
+      upstream.close(),
+    );
+  }
+}, 15_000);
 
 it('does not enable the route without a grant from the managed store', async () => {
   state.subscription.mockResolvedValue([]);

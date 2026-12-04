@@ -616,7 +616,12 @@ export function createMeteredTransport(options: {
           // gets its own durable attempt.
           nativeClose.run(() =>
             options.provider.fetchOwned
-              ? options.provider.fetchOwned(nativeFetch, request, init)
+              ? options.provider.fetchOwned(
+                  nativeFetch,
+                  request,
+                  init,
+                  authority || undefined,
+                )
               : nativeFetch(request, init),
           );
         let response: Response;

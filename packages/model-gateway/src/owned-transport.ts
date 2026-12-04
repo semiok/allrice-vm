@@ -1,16 +1,31 @@
 import { randomUUID } from 'node:crypto';
 import { connect, type Socket } from 'node:net';
-import { Agent, buildConnector, errors } from 'undici';
-import { ModelGatewayError, type GatewayProvider } from './contract.ts';
+import { Pool, buildConnector, errors, type Dispatcher } from 'undici';
+import {
+  MODEL_STREAMS_PER_PERSON,
+  ModelGatewayError,
+  type GatewayProvider,
+} from './contract.ts';
+
+const idleTimeoutMs = 35_000;
 
 /** Dedicated pool for the exact host. Track the underlying TCP socket
  * from creation, including before Undici has established a TLS context. */
-export function createOwnedModelTransport(ownerId: string) {
+export function createOwnedModelTransport(
+  ownerId: string,
+  connections: number = MODEL_STREAMS_PER_PERSON,
+) {
   const sockets = new Map<Socket, Promise<void>>();
   const establishTls = buildConnector({ allowH2: false, timeout: 0 });
   let closing: Promise<void> | undefined;
-  const dispatcher = new Agent({
+  const options: Pool.Options = {
     allowH2: false,
+    connections,
+    // One in-flight request per socket. First-write and cancel proofs are
+    // socket-scoped, so pipelining another turn would mix their lifetimes.
+    pipelining: 1,
+    keepAliveTimeout: idleTimeoutMs,
+    keepAliveMaxTimeout: idleTimeoutMs,
     connect(options, callback) {
       if (closing) {
         callback(new ModelGatewayError('ADMISSION_CLOSED'), null);
@@ -82,7 +97,23 @@ export function createOwnedModelTransport(ownerId: string) {
         }
       });
     },
-  });
+  };
+  let origin: string | undefined;
+  let pool: Pool | undefined;
+  const dispatcher: Pick<Dispatcher, 'dispatch'> = {
+    dispatch(request, handler) {
+      if (closing) throw new ModelGatewayError('ADMISSION_CLOSED');
+      if (!request.origin)
+        throw new errors.InvalidArgumentError('Missing upstream origin');
+      const target = new URL(request.origin).origin;
+      if (pool && origin !== target) throw new errors.MaxOriginsReachedError();
+      // Keep the pool through zero-connection periods. Agent removes the
+      // origin on its last disconnect, including while replacement work queues.
+      origin = target;
+      pool ??= new Pool(target, options);
+      return pool.dispatch(request, handler);
+    },
+  };
   let evidence: string | undefined;
   const fetchOwned: NonNullable<GatewayProvider['fetchOwned']> = (
     fetch,
@@ -104,7 +135,7 @@ export function createOwnedModelTransport(ownerId: string) {
         // Destroying the dispatcher first can reject queued Fetch calls
         // before their preheaders TCP sockets actually close.
         await Promise.all(joined);
-        await dispatcher.destroy();
+        await pool?.destroy();
         evidence = `undici-owner-stopped:${ownerId}:${randomUUID()}`;
       }));
     },

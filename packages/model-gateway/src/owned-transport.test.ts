@@ -190,6 +190,7 @@ it('completes validated TLS after the first of two candidate addresses fails', a
   const certPath = join(dir, 'fixture-cert.pem');
   const trusted = getCACertificates();
   const owner = createOwnedModelTransport('multi-address-fixture');
+  const wrongName = createOwnedModelTransport('invalid-name-fixture');
   const failures: string[] = [];
   let server: ReturnType<typeof createHttpsServer> | undefined;
   try {
@@ -243,13 +244,18 @@ it('completes validated TLS after the first of two candidate addresses fails', a
     await expect(
       owner.fetchOwned(fetch, new Request(endpoint), {}),
     ).rejects.toMatchObject({
+      cause: { code: 'UND_ERR_MAX_ORIGINS_REACHED' },
+    });
+    await expect(
+      wrongName.fetchOwned(fetch, new Request(endpoint), {}),
+    ).rejects.toMatchObject({
       cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' },
     });
   } finally {
     fixture.lookup = undefined;
     fixture.onConnect = undefined;
     setDefaultCACertificates(trusted);
-    await owner.close();
+    await Promise.all([owner.close(), wrongName.close()]);
     if (server?.listening) await closeServer(server);
     await rm(dir, { force: true, recursive: true });
   }
@@ -349,6 +355,144 @@ it.each(['abort', 'oversize'])(
       expect(await operation).toMatchObject({ ok: false });
       await peerClosed.promise;
     } finally {
+      await closeServer(server);
+    }
+  },
+);
+
+function streamPost(
+  owner: ReturnType<typeof createOwnedModelTransport>,
+  origin: string,
+  path: string,
+  signal = AbortSignal.timeout(3_000),
+) {
+  const init: RequestInit & { duplex: 'half' } = {
+    method: 'POST',
+    redirect: 'manual',
+    duplex: 'half',
+    body: new Blob(['{}']).stream(),
+    signal,
+  };
+  return owner.fetchOwned(fetch, new Request(origin + path, init), {});
+}
+
+it.each(['headers', 'stream'] as const)(
+  'aborts the reused POST during %s and leaves the next connection usable',
+  async (phase) => {
+    const requests: { path: string; socket: Net.Socket }[] = [];
+    const accepted = deferred();
+    const interruptedClosed = deferred();
+    const server = createServer((request, response) => {
+      request.resume();
+      request.once('end', () => {
+        const path = request.url!;
+        requests.push({ path, socket: request.socket });
+        if (path !== '/interrupted') {
+          response.end('completed');
+          return;
+        }
+        request.socket.once('close', () => interruptedClosed.resolve());
+        if (phase === 'stream') {
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.write('data: open\n\n');
+        }
+        accepted.resolve();
+      });
+    });
+    const origin = await listen(server);
+    const owner = createOwnedModelTransport('model-cancel', 1);
+    const abort = new AbortController();
+    try {
+      await expect(
+        (await streamPost(owner, origin, '/warm')).text(),
+      ).resolves.toBe('completed');
+      const pending = streamPost(owner, origin, '/interrupted', abort.signal);
+      void pending.catch(() => {});
+      await accepted.promise;
+      if (phase === 'headers') {
+        abort.abort();
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      } else {
+        const reader = (await pending).body!.getReader();
+        expect((await reader.read()).done).toBe(false);
+        abort.abort();
+        await expect(reader.read()).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        reader.releaseLock();
+      }
+      await interruptedClosed.promise;
+      for (const path of ['/replacement', '/reused'])
+        await expect(
+          (await streamPost(owner, origin, path)).text(),
+        ).resolves.toBe('completed');
+      expect(requests.map(({ path }) => path)).toEqual([
+        '/warm',
+        '/interrupted',
+        '/replacement',
+        '/reused',
+      ]);
+      expect(requests[1]!.socket).toBe(requests[0]!.socket);
+      expect(requests[2]!.socket).not.toBe(requests[0]!.socket);
+      expect(requests[3]!.socket).toBe(requests[2]!.socket);
+    } finally {
+      abort.abort();
+      await owner.close();
+      await closeServer(server);
+    }
+  },
+);
+
+it.each(['reset at headers', 'premature EOF'] as const)(
+  'fails a metered-style one-shot POST exactly once on %s',
+  async (failure) => {
+    const received: { path: string; socket: Net.Socket }[] = [];
+    const cut = deferred();
+    const server = createServer((request, response) => {
+      request.resume();
+      request.once('end', () => {
+        const path = request.url!;
+        received.push({ path, socket: request.socket });
+        if (path !== '/fault') response.end('completed');
+        else if (failure === 'reset at headers')
+          request.socket.resetAndDestroy();
+        else {
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.write('data: partial\n\n');
+          void cut.promise.then(() => request.socket.destroy());
+        }
+      });
+    });
+    const origin = await listen(server);
+    const owner = createOwnedModelTransport('model-disconnect', 1);
+    try {
+      await (await streamPost(owner, origin, '/warm')).text();
+      const pending = streamPost(owner, origin, '/fault');
+      if (failure === 'reset at headers')
+        await expect(pending).rejects.toThrow();
+      else {
+        const reader = (await pending).body!.getReader();
+        const partial = await reader.read();
+        expect(Buffer.from(partial.value!).toString()).toBe(
+          'data: partial\n\n',
+        );
+        cut.resolve();
+        await expect(reader.read()).rejects.toThrow();
+        reader.releaseLock();
+      }
+      await expect(
+        (await streamPost(owner, origin, '/next')).text(),
+      ).resolves.toBe('completed');
+      expect(received.map(({ path }) => path)).toEqual([
+        '/warm',
+        '/fault',
+        '/next',
+      ]);
+      expect(received[1]!.socket).toBe(received[0]!.socket);
+      expect(received[2]!.socket).not.toBe(received[0]!.socket);
+    } finally {
+      cut.resolve();
+      await owner.close();
       await closeServer(server);
     }
   },
