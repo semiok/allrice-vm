@@ -60,7 +60,12 @@ export async function startAccountBrandMedia(
   const { brief } = initial.prompt;
   const material =
     'material' in initial.prompt ? initial.prompt.material : undefined;
-  const frozen = { ...ticket, sources: material?.sources };
+  const frozen: BrandMediaAiTicket = {
+    identity: ticket.identity,
+    bindingRevision: ticket.bindingRevision,
+    input: ticket.input,
+    ...(material && { sources: material.sources }),
+  };
   const storage = accountBrandMediaStorage();
   let previousText: string | undefined;
   if (material?.body) {

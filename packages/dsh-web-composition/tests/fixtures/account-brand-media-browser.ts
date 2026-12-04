@@ -637,9 +637,12 @@ export async function exerciseAccountBrandMedia({
   }, 'rewrite');
   await workspace.getByRole('button', { name: '排期', exact: true }).click();
   const schedule = page.getByRole('dialog', { name: '修改排期' });
-  const tomorrow = new Date(Date.now() + 86_400_000);
-  tomorrow.setMinutes(tomorrow.getMinutes() - tomorrow.getTimezoneOffset());
-  const scheduledAt = tomorrow.toISOString().slice(0, 16);
+  const scheduledAt = await page.evaluate(() => {
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setMinutes(tomorrow.getMinutes() - tomorrow.getTimezoneOffset());
+    return tomorrow.toISOString().slice(0, 16);
+  });
   await schedule.getByLabel('发布时间').fill(scheduledAt);
   await schedule.getByRole('button', { name: '保存排期' }).click();
   await schedule.waitFor({ state: 'hidden' });

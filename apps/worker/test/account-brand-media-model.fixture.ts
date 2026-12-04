@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   DEntryAccountHostKey,
@@ -199,9 +200,8 @@ export async function openBrandMediaModelFixture(input: {
   return {
     async handle(request: IncomingMessage, response: ServerResponse) {
       if (request.url === '/fixture-brand-media-upstream') {
-        for await (const _chunk of request) {
-          signal.throwIfAborted();
-        }
+        request.resume();
+        await once(request, 'end', { signal });
         const event = JSON.stringify({
           type: 'response.completed',
           response: {

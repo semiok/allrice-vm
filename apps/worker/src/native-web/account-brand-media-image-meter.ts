@@ -4,7 +4,7 @@ import {
   brandMediaAiThread,
   DataAccessError,
   getDatabase,
-  readPlatformModelSettings,
+  type readPlatformModelSettings,
 } from '@allrice/database';
 import {
   createPostgresModelGatewayStore,
