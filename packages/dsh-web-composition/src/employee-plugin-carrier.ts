@@ -162,6 +162,7 @@ export function bindEmployeePluginCarrier(
               insetInline: 0,
               display: 'grid',
               justifyItems: 'center',
+              pointerEvents: 'none',
             },
           },
           content,

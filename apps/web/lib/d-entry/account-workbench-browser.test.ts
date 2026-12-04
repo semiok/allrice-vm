@@ -92,6 +92,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
   };
   const pending: {
     threadId: string;
+    operationId?: string;
     signal: AbortSignal;
     acknowledge(
       threadId?: string,
@@ -148,14 +149,26 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
     Object.assign(new EventTarget(), {
       cookie: '',
       baseURI: 'https://example.test/',
+      body: { children: [], append() {} },
+      createElement: () => ({ setAttribute() {}, remove() {} }),
     }),
   );
   vi.stubGlobal(
     'WebSocket',
     class extends EventTarget {
+      close(code?: number) {
+        this.dispatchEvent(Object.assign(new Event('close'), { code }));
+      }
       send(data: string) {
         frames.push(parseRemoteStreamClientMessage(data));
       }
+    },
+  );
+  vi.stubGlobal(
+    'MutationObserver',
+    class {
+      observe() {}
+      disconnect() {}
     },
   );
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
@@ -166,6 +179,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
       return new Promise<Response>((resolve) => {
         pending.push({
           threadId,
+          operationId: body.operationId as string | undefined,
           signal: init.signal!,
           acknowledge(
             confirmed = threadId,
@@ -240,6 +254,10 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
     historyScopes,
     frames,
     transport: profileTransport.transport,
+    socket: () =>
+      profileTransport.transport.createWebSocket(
+        'wss://example.test/api/remote.mux',
+      ),
     retainTeamHistory: workbench.retainTeamHistory!,
     writes,
     state,
@@ -626,6 +644,10 @@ describe('account workbench browser focus', () => {
               ];
       await publishDirectory(roots);
       pending[0]!.acknowledge();
+      if (state === 'current') {
+        await vi.waitFor(() => expect(pending).toHaveLength(2));
+        pending[1]!.acknowledge(next.threadId, 3, roots);
+      }
       await outcome;
       expect(directoryRoots()).toEqual(roots);
       navigation.abort();
@@ -671,6 +693,40 @@ describe('account workbench browser focus', () => {
     expect(document.cookie).toBe(cookie);
   });
 
+  it('records a confirmed address after another caller focuses the same root', async () => {
+    const { next, pending, commit, focus } = fixture();
+    const committed = commit(next);
+    const focused = focus(next);
+    expect(pending).toHaveLength(1);
+    expect(history.pushState).not.toHaveBeenCalled();
+    pending[0]!.acknowledge();
+    await Promise.all([committed, focused]);
+    expect(history.pushState).toHaveBeenCalledOnce();
+    expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+  });
+
+  it('rechecks focus after the account reconnects and only then persists the address', async () => {
+    const { next, pending, commit, socket, modelCatalog, workbench } =
+      fixture();
+    const connection = socket();
+    const first = expect(commit(next)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    connection.close(1006);
+    pending[0]!.acknowledge();
+    await first;
+    expect(history.pushState).not.toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(workbench.queryReadAuthority?.().aborted).toBe(false),
+    );
+    const models = modelCatalog();
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    pending[1]!.acknowledge();
+    await expect(models).resolves.toMatchObject({ status: 200 });
+    expect(history.pushState).toHaveBeenCalledOnce();
+    expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+  });
+
   it('rejects a previous selection after archive and restore before its first native projection', async () => {
     const { first, next, pending, workbench, open, publishDirectory } = fixture(
       true,
@@ -709,20 +765,20 @@ describe('account workbench browser focus', () => {
     navigation.abort();
   });
 
-  it('requires a newer receipt when first seeing a native grant after a projection missing it', async () => {
+  it('requires a new Host confirmation if a newer projection first reveals the selected root', async () => {
     const { first, next, pending, workbench, open, publishDirectory } = fixture(
       true,
       false,
     );
     const navigation = new AbortController();
-    const denied = expect(open(next, navigation.signal, false)).rejects.toThrow(
-      'Session unavailable',
-    );
-    await publishDirectory([first]);
+    const selected = open(next, navigation.signal, false);
     await publishDirectory([first, next]);
-    pending[0]!.acknowledge(next.threadId, 2, [first, next]);
-    await denied;
+    pending[0]!.acknowledge(next.threadId, 1, [first, next]);
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
     expect(workbench.isHostSelectionCurrent!(next)).toBe(false);
+    pending[1]!.acknowledge(next.threadId, 3, [first, next]);
+    await expect(selected).resolves.toBe(next.threadId);
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(true);
     navigation.abort();
   });
 
@@ -756,6 +812,13 @@ describe('account workbench browser focus', () => {
             : [{ ...created, nativeSessionId: 'replacement-native-session' }];
       await publishDirectory(roots);
       pending[0]!.acknowledge(created.threadId, 1, [first, created]);
+      if (authority === 'preserved') {
+        await vi.waitFor(() => expect(pending).toHaveLength(2));
+        expect(pending[0]!.operationId).toBe(created.threadId);
+        expect(pending[1]!.operationId).toBeUndefined();
+        expect(pending[1]!.threadId).toBe(created.threadId);
+        pending[1]!.acknowledge(created.threadId, 3, roots);
+      }
       await result;
       expect(directoryRoots()).toEqual(roots);
       navigation.abort();

@@ -92,9 +92,11 @@ export function createAccountWorkbenchBrowser(
   let reconnectCheck: AbortController | undefined;
   let businessReads = new AbortController();
   let selectOrder = 0;
-  let publishingRevision = -1;
+  let directoryRevision = bootstrap.directory.revision;
   let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
+  let pendingAddress:
+    { root: AccountWorkbenchRoot; replace: boolean } | undefined;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
   let catalogFocus:
@@ -130,13 +132,32 @@ export function createAccountWorkbenchBrowser(
   }
 
   function publishDirectory(snapshot: AccountDirectory) {
-    const previous = publishingRevision;
-    publishingRevision = snapshot.revision;
+    if (snapshot.revision < directoryRevision) return false;
+    const previous = directoryRevision;
+    directoryRevision = snapshot.revision;
     try {
       return directory.publish(snapshot);
-    } finally {
-      publishingRevision = previous;
+    } catch (error) {
+      if (directoryRevision === snapshot.revision) directoryRevision = previous;
+      throw error;
     }
+  }
+
+  function publishSelectedAddress() {
+    if (signal.aborted || !pendingAddress) return;
+    const { root, replace } = pendingAddress;
+    if (!sameSelection(root.target, catalogSelection) || hostRoot !== root)
+      return;
+    if (knownRoot(root.target) !== root) return;
+    pendingAddress = undefined;
+    const { workspaceId, employeeInstanceId, threadId } = root.target;
+    const selection = { workspaceId, employeeInstanceId, threadId };
+    saveAccountSelection(organizationId, viewerId, selection);
+    const url = new URL(location.href);
+    url.search = new URLSearchParams(selection).toString();
+    if (location.href === url.href) return;
+    if (replace) history.replaceState(history.state, '', url);
+    else history.pushState(history.state, '', url);
   }
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
@@ -239,7 +260,16 @@ export function createAccountWorkbenchBrowser(
           child.style.setProperty('display', state.display, state.priority);
           child.inert = state.inert;
         }
-        if (!signal.aborted) businessReads = new AbortController();
+        if (!signal.aborted) {
+          // A focus attempt could have failed while the transport was fenced.
+          // Callers may reissue it against the newly admitted document.
+          if (catalogFocus) {
+            catalogFocus.stop.abort();
+            catalogFocus = undefined;
+            hostRoot = undefined;
+          }
+          businessReads = new AbortController();
+        }
         restoreVisibility = undefined;
       };
     }
@@ -270,11 +300,7 @@ export function createAccountWorkbenchBrowser(
       if (order !== selectOrder)
         throw new DOMException('Selection superseded', 'AbortError');
     };
-    const firstGrant = new Map<
-      string,
-      { root: AccountWorkbenchRoot; absentThrough: number }
-    >();
-    let previousProjection = -1;
+    const firstGrant = new Map<string, AccountWorkbenchRoot>();
     const seenThreads = new Set<string>();
     const withdrawn = new Set<string>();
     let employeeSeen = false;
@@ -302,23 +328,22 @@ export function createAccountWorkbenchBrowser(
         seenThreads.add(row.id);
         const root = knownRoot({ ...selection, threadId: row.id });
         const first = firstGrant.get(row.id);
-        if (first && first.root !== root) withdrawn.add(row.id);
-        else if (root && !first)
-          firstGrant.set(row.id, { root, absentThrough: previousProjection });
+        if (first && first !== root) withdrawn.add(row.id);
+        else if (root && !first) firstGrant.set(row.id, root);
       }
       // An archived session disappears even when its native address has not
       // been disclosed yet. A later restore cannot validate the old receipt.
       for (const id of seenThreads) if (!visible.has(id)) withdrawn.add(id);
-      previousProjection = Math.max(previousProjection, publishingRevision);
     }
-    assertCurrent();
-    remember();
-    const off = directory.subscribeDirectory(remember);
-    try {
+    const active = AbortSignal.any([options.signal, admitted]);
+    async function readSelection(
+      target: DEntrySelectionInput,
+      createId?: string,
+    ) {
       const reply = await request(
         'select',
-        { selection, ...(operationId && { operationId }) },
-        AbortSignal.any([options.signal, admitted]),
+        { selection: target, ...(createId && { operationId: createId }) },
+        active,
       );
       if (!reply.ok) throw Error('Session unavailable');
       const receipt = accountSelectReceiptSchema.parse(await reply.json());
@@ -329,7 +354,8 @@ export function createAccountWorkbenchBrowser(
       const [confirmed] = roots;
       const { workspace } = receipt.directory;
       if (
-        (threadId && receipt.threadId !== threadId) ||
+        ((target.threadId ?? createId) &&
+          receipt.threadId !== (target.threadId ?? createId)) ||
         roots.length !== 1 ||
         !confirmed ||
         workspace.organizationId !== organizationId ||
@@ -339,32 +365,55 @@ export function createAccountWorkbenchBrowser(
         confirmed.organizationId !== organizationId ||
         confirmed.personId !== viewerId ||
         confirmed.vmId !== bootstrap.vmId ||
-        !sameSelection(confirmed, { ...selection, threadId: receipt.threadId })
+        !sameSelection(confirmed, { ...target, threadId: receipt.threadId })
       )
         throw Error('Session unavailable');
       const prior = firstGrant.get(receipt.threadId);
       if (
         employeeWithdrawn ||
         withdrawn.has(receipt.threadId) ||
-        (prior &&
-          (receipt.directory.revision <= prior.absentThrough ||
-            !sameAccountWorkbenchRoot(prior.root.target, confirmed)))
+        (prior && !sameAccountWorkbenchRoot(prior.target, confirmed))
       )
         throw Error('Session unavailable');
-      // Ignore an overtaken catalog snapshot, while accepting the completed
-      // selection when the newest catalog still confirms the same live root.
+      return { receipt, confirmed };
+    }
+    assertCurrent();
+    remember();
+    const off = directory.subscribeDirectory(remember);
+    try {
+      let { receipt, confirmed } = await readSelection(selection, operationId);
+      assertCurrent();
+      if (receipt.directory.revision < directoryRevision) {
+        // A newer catalog might omit an intervening withdrawal. Ask the Host
+        // to confirm this exact root again without repeating session creation.
+        const current = knownRoot(confirmed);
+        if (!current || !sameAccountWorkbenchRoot(current.target, confirmed))
+          throw Error('Session unavailable');
+        const exact = { ...selection, threadId: receipt.threadId };
+        ({ receipt, confirmed } = await readSelection(exact));
+        assertCurrent();
+        if (
+          current !== knownRoot(exact) ||
+          !sameAccountWorkbenchRoot(current.target, confirmed)
+        )
+          throw Error('Session unavailable');
+      }
+      if (receipt.directory.revision < directoryRevision)
+        throw Error('Session unavailable');
       publishDirectory(receipt.directory);
       assertCurrent();
       const current = knownRoot(confirmed);
       if (
         !current ||
         employeeWithdrawn ||
+        receipt.directory.revision < directoryRevision ||
         withdrawn.has(receipt.threadId) ||
-        firstGrant.get(receipt.threadId)?.root !== current ||
+        firstGrant.get(receipt.threadId) !== current ||
         !sameAccountWorkbenchRoot(current.target, confirmed)
       )
         throw Error('Session unavailable');
       hostRoot = current;
+      publishSelectedAddress();
       return receipt.threadId;
     } finally {
       off();
@@ -437,6 +486,12 @@ export function createAccountWorkbenchBrowser(
           // The current navigation and its scoped reads share this rejection
           // until the user chooses a session again.
           catalogFocus.failed = true;
+          if (
+            pendingAddress &&
+            sameSelection(pendingAddress.root.target, selection) &&
+            !(error instanceof DOMException && error.name === 'AbortError')
+          )
+            pendingAddress = undefined;
         }
         throw error;
       },
@@ -453,20 +508,15 @@ export function createAccountWorkbenchBrowser(
     return catalogFocus;
   }
 
-  function focusSelection(
-    selection: DEntrySelectionInput,
-    onFocused?: () => void,
-  ) {
+  function focusSelection(selection: DEntrySelectionInput) {
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
     if (!hostOwns(selection) || catalogFocus) {
-      const confirmation = waitForCatalogFocus(syncCatalogSelection()).then(
-        onFocused,
-      );
+      const confirmation = waitForCatalogFocus(syncCatalogSelection());
       void confirmation.catch(() => {});
       return confirmation;
     }
-    onFocused?.();
+    publishSelectedAddress();
   }
 
   async function waitForAcknowledgement(
@@ -781,19 +831,8 @@ export function createAccountWorkbenchBrowser(
       const { workspaceId, employeeInstanceId, threadId } = root.target;
       const target = { workspaceId, employeeInstanceId, threadId };
       initialRestoration = false;
-      return focusSelection(target, () => {
-        signal.throwIfAborted();
-        if (catalogSelection !== target) return;
-        if (root !== knownRoot(target) || !hostOwns(target))
-          throw Error('Session unavailable');
-        saveAccountSelection(organizationId, viewerId, target);
-        const url = new URL(location.href);
-        url.search = new URLSearchParams(target).toString();
-        if (location.href !== url.href) {
-          if (replace) history.replaceState(history.state, '', url);
-          else history.pushState(history.state, '', url);
-        }
-      });
+      pendingAddress = { root, replace };
+      return focusSelection(target);
     },
   };
 

@@ -64,7 +64,7 @@ export interface EmployeeAccountSelection {
   subscribe(listener: () => void): () => void;
 }
 
-export interface EmployeeAccountQueries {
+interface EmployeeAccountQueries {
   /** Join the exact committed root and a server-verified module lifetime. */
   openScope(
     view: EmployeeAccountActiveRoot,
@@ -148,7 +148,6 @@ declare global {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     allriceEmployeeAccountSelection: EmployeeAccountSelection;
-    allriceWorkbenchQueries: EmployeeAccountQueries;
   }
 }
 
@@ -294,7 +293,6 @@ export function bindEmployeeAccountWorkbench(
               },
             }
           : undefined;
-      if (queries) native.provide('allriceWorkbenchQueries', queries);
       const subscribe = (listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -584,7 +582,13 @@ export function bindEmployeeAccountWorkbench(
           resolveCreation?.();
           if (committing) return;
           finish(null);
-          if (currentIntent() && request?.preview) publish();
+          if (
+            !active.aborted &&
+            order === selectionOrder &&
+            request?.controller === current &&
+            request.preview
+          )
+            publish();
           if (!dispatched || !retained) return;
           dispatched = false;
           // The Host may have acknowledged the target in its own scope.
