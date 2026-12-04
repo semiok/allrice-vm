@@ -69,7 +69,7 @@ export async function publishBrandMediaReference(
     revoke: () =>
       changeReferencePublication(publisher, sourceId, {
         workspaceId,
-        action: 'revoke',
+        action: 'delete',
         expectedRevision: 1,
         requestId: randomUUID(),
       }),

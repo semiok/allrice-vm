@@ -10,6 +10,8 @@ import {
   POST as addModule,
 } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readBrandMedia } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
+import { GET as readMaterials } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/route';
+import { GET as selectMaterial } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/revisions/[revisionId]/selection/route';
 import {
   GET as readInstance,
   PATCH as updateInstance,
@@ -51,7 +53,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|materials(?:\/revisions\/([^/]+)\/selection)?|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
       url.pathname,
     );
   const employee =
@@ -85,7 +87,16 @@ export async function serveAccountBrandMedia(
       const route = {
         params: Promise.resolve({ panelEmployeeInstanceId: panel[1]! }),
       };
+      if (panel[3])
+        return selectMaterial(request, {
+          params: Promise.resolve({
+            panelEmployeeInstanceId: panel[1]!,
+            revisionId: panel[3],
+          }),
+        });
       switch (panel[2]) {
+        case 'materials':
+          return readMaterials(request, route);
         case 'modules':
           return (incoming.method === 'POST' ? addModule : readModules)(
             request,
