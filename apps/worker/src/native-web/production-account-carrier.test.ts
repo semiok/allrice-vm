@@ -69,8 +69,24 @@ it('offers only currently delegated cross-workspace roots to native history read
         : { messages: [] },
     attachments: [],
   }));
-  const acquire = vi.fn((_issue: unknown) => ({
-    run: async () => ({ revoked: stop.signal, invokePage }),
+  const nextFrame = Promise.withResolvers<void>();
+  let authorityChanged = () => {};
+  const closeAuthority = vi.fn();
+  const acquire = vi.fn(({ scopeId }: { scopeId: string }) => ({
+    run: async () => ({
+      revoked: stop.signal,
+      opened: { followWithdrawals: true },
+      invokePage,
+      streamPage: () =>
+        Object.assign(
+          (async function* () {
+            yield { scopeId, value: { marker: 'permitted' } };
+            await nextFrame.promise;
+            yield { scopeId, value: { marker: 'withdrawn' } };
+          })(),
+          { confirmDelivery: async () => performance.now() + 10_000 },
+        ),
+    }),
     close: async () => {},
   }));
   vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
@@ -86,6 +102,14 @@ it('offers only currently delegated cross-workspace roots to native history read
   const roster = vi
     .spyOn(database, 'readDEntryDelegationTeam')
     .mockResolvedValue(team);
+  vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
+    async (identity, loginId, _signal, changed) => {
+      expect(identity).toEqual(peer);
+      expect(loginId).toBe('login');
+      authorityChanged = changed;
+      return { close: closeAuthority, throughCommit: async () => {} };
+    },
+  );
   vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
     async ({ nativeSessionId }) =>
       ({
@@ -161,6 +185,8 @@ it('offers only currently delegated cross-workspace roots to native history read
       request: { address: { kind: 'session', sessionId }, throughSeq: 4 },
     });
   const catalog = () => rpc('session/list', { _request: {} });
+  const socketEnd = Promise.withResolvers<void>();
+  let mux: Promise<unknown> | undefined;
   try {
     await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
       code: 'authorization_denied',
@@ -186,7 +212,53 @@ it('offers only currently delegated cross-workspace roots to native history read
       rpc('session/create', { request: { sessionId: peer.nativeSessionId } }),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
     expect(acquire).toHaveBeenCalledTimes(dispatched);
+
+    const frames: unknown[] = [];
+    mux = carrier
+      .mux({
+        signal: stop.signal,
+        current: async () => context,
+        publish: async () => {},
+        send: async (frame) => {
+          frames.push(JSON.parse(frame));
+        },
+        incoming: (async function* () {
+          yield {
+            type: 'open' as const,
+            streamId: 'team-history',
+            endpoint: 'session/follow',
+            payload: {
+              args: {
+                request: {
+                  address: { kind: 'session', sessionId: peer.nativeSessionId },
+                },
+              },
+            },
+          };
+          await socketEnd.promise;
+        })(),
+      })
+      .catch((error) => {
+        if (!stop.signal.aborted) throw error;
+      });
+    await expect
+      .poll(() => frames)
+      .toContainEqual({
+        type: 'item',
+        streamId: 'team-history',
+        value: { marker: 'permitted' },
+      });
     roster.mockResolvedValue({ ...team, tasks: [] });
+    authorityChanged();
+    nextFrame.resolve();
+    await expect
+      .poll(() => closeAuthority.mock.calls.length)
+      .toBeGreaterThan(0);
+    expect(frames).not.toContainEqual({
+      type: 'item',
+      streamId: 'team-history',
+      value: { marker: 'withdrawn' },
+    });
     await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
@@ -194,8 +266,11 @@ it('offers only currently delegated cross-workspace roots to native history read
       result: { value: { items: allowedRows.slice(0, 1) } },
     });
   } finally {
-    await carrier.close();
     stop.abort();
+    socketEnd.resolve();
+    nextFrame.resolve();
+    await mux;
+    await carrier.close();
     vi.restoreAllMocks();
   }
 });
