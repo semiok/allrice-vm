@@ -379,7 +379,8 @@ test.concurrent(
   async ({ onTestFinished }) => {
     const f = await setup(onTestFinished, { intercept: closeShortRead });
     const result = await f.run();
-    expect(result.stderr).toContain('Download: curl exit 18');
+    // Some TLS backends report a truncated HTTP body as a receive error.
+    expect(result.stderr).toMatch(/Download: curl exit (?:18|56):/);
     const downloads = f.history.filter(
       ({ method }) => method === workspaceName,
     );
