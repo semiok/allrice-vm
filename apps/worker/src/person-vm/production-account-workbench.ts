@@ -8,6 +8,8 @@ import {
   DEntryAccountHostLeaseBusy,
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
+  createDEntryAccountHostStore,
+  getDatabase,
   isDEntryFirstEmployee,
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
@@ -18,6 +20,8 @@ import {
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   type PersonVmBinding,
+  type PersonVmService,
+  type PersonVmStore,
 } from '@allrice/person-vm';
 import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
@@ -33,6 +37,12 @@ import {
 import { accountControlDiagnostic } from '../native-web/startup-diagnostic.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
+import { createAccountUpgradeActivity } from './host-lifecycle/account-upgrade-drain.js';
+import { withAccountUpgradeDatabase } from './host-lifecycle/account-upgrade-read.js';
+import {
+  isAccountUpgradeStop,
+  withAccountUpgradeDetachReceipt,
+} from './host-lifecycle/account-upgrade-receipt.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
 import type { createProductionPersonVmAuthority } from './production-authority.js';
 
@@ -48,6 +58,7 @@ export function createProductionAccountWorkbench(input: {
     'native' | 'disk' | 'resolveLaunchProfile' | 'memoryGuestPlan'
   >;
   vm: Omit<VmOptions, 'native' | 'disk'>;
+  upgradeVmReader: Pick<PersonVmStore, 'read'>;
   store: DEntryAccountHostStore;
   control: StageAAccountControlPort;
   openCarrier: OpenAccountNativeCarrier;
@@ -55,7 +66,7 @@ export function createProductionAccountWorkbench(input: {
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
   recover?: RuntimeOptions['recover'];
   restoreEgress?: RuntimeOptions['restoreEgress'];
-  idle?: {
+  idle: {
     idleMs: number;
     sampleIntervalMs: number;
     enabled(host: PersonVmBinding): boolean;
@@ -90,28 +101,35 @@ export function createProductionAccountWorkbench(input: {
   async function readPhysicalStop(
     host: Parameters<NonNullable<RuntimeOptions['readPhysicalStop']>>[0],
     signal: AbortSignal,
+    store = input.store,
   ) {
     signal.throwIfAborted();
-    const proof = await input.store.readPhysicalStop(host);
+    const proof = await store.readPhysicalStop(host);
     signal.throwIfAborted();
     return proof;
   }
 
-  const idle: ReturnType<typeof createProductionAccountIdle> | undefined =
-    input.idle &&
-    createProductionAccountIdle({
-      native: input.control,
-      account: input.store,
-      store: input.vm.store,
-      idleMs: input.idle.idleMs,
-      sampleIntervalMs: input.idle.sampleIntervalMs,
-      enabled: input.idle.enabled,
-      leaseTtlMs: input.vm.leaseTtlMs,
-      now: input.vm.now,
-      service: () => runtime.service,
-    });
+  const idle = createProductionAccountIdle({
+    native: input.control,
+    account: input.store,
+    store: input.vm.store,
+    ...input.idle,
+    leaseTtlMs: input.vm.leaseTtlMs,
+    now: input.vm.now,
+    service: (): Pick<PersonVmService, 'stopIdleAccount'> => runtime.service,
+  });
   const runtime = createStageAAccountPersonVm(
-    { ...input.vm, native, disk },
+    {
+      ...input.vm,
+      native,
+      disk: withAccountUpgradeDetachReceipt(disk, getDatabase),
+      upgradeActivity: createAccountUpgradeActivity({
+        vmStore: input.upgradeVmReader,
+        accountStore: input.store,
+        native: input.control,
+        assertBrowserQuiet: idle.assertBrowserQuiet,
+      }),
+    },
     {
       resolveLaunchProfile,
       memoryGuestPlan,
@@ -120,7 +138,7 @@ export function createProductionAccountWorkbench(input: {
       control: input.control,
       lifetime: input.lifetime,
       readPhysicalStop,
-      withIdleFence: idle?.withIdleFence,
+      withIdleFence: idle.withIdleFence,
       recover: input.recover,
       restoreEgress: input.restoreEgress,
       onSupervisorError: report,
@@ -262,7 +280,7 @@ export function createProductionAccountWorkbench(input: {
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
     waitForStartupMemory: input.waitForStartupMemory,
-    trackBrowserPresence: idle?.trackBrowserPresence,
+    trackBrowserPresence: idle.trackBrowserPresence,
     startFirstVm: startFirstAccount,
     async resumeRunningVm(context, signal, identity) {
       if (!input.restoreEgress) return false;
@@ -360,24 +378,38 @@ export function createProductionAccountWorkbench(input: {
   let closing: Promise<void> | undefined;
   return {
     runtime,
-    stoppingIdle: () => idle?.stopping() ?? false,
+    stoppingIdle: idle.stopping,
+    withUpgradeBrowserFence: idle.withUpgradeBrowserFence,
     publish() {
       if (closing || uninstall)
         throw Error('D_ENTRY_ACCOUNT_WORKBENCH_NOT_PUBLISHABLE');
       input.lifetime.throwIfAborted();
-      uninstall = installDEntryAccountWorkbench(workbench);
+      uninstall = installDEntryAccountWorkbench({
+        ...workbench,
+        async lookup(id) {
+          const document = await workbench.lookup(id);
+          return document && idle.bindBrowserCarrier(document);
+        },
+      });
     },
     watch(personId: string) {
       // The runtime owns and joins the actual observation task at close.
       void runtime.watchAccount(personId, report).catch(report);
     },
     async confirmPhysicalStop(binding: PersonVmBinding, signal: AbortSignal) {
-      idle?.forget(binding.personId);
-      const row = await input.store.read(binding.personId);
-      if (!row || !sameDEntryAccountVm(row.key, binding)) return;
-      const proof = await readPhysicalStop(row.key, signal);
-      if (proof && !(await input.store.confirmStopped(proof)))
-        throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
+      idle.forget(binding.personId);
+      const confirm = async (store: DEntryAccountHostStore) => {
+        const row = await store.read(binding.personId);
+        if (!row || !sameDEntryAccountVm(row.key, binding)) return;
+        const proof = await readPhysicalStop(row.key, signal, store);
+        if (proof && !(await store.confirmStopped(proof)))
+          throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
+      };
+      if (isAccountUpgradeStop())
+        return withAccountUpgradeDatabase(getDatabase(), signal, (sql) =>
+          confirm(createDEntryAccountHostStore(sql)),
+        );
+      await confirm(input.store);
     },
     close() {
       if (closing) return closing;

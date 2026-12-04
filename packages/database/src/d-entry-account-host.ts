@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { stageDEntryTaskWake } from './d-entry-task-queue/wakeups.ts';
 import {
   PlatformPersonVmPolicySchema,
   sameDEntryAccountHost,
@@ -563,7 +564,7 @@ async function recordJoinedGoalHost(
   receiptId: string,
 ) {
   const { generation, vmId, instanceId, leaseEpoch } = key;
-  await tx`update allrice_d_entry_task_queue
+  const retired = await tx<{ id: string }[]>`update allrice_d_entry_task_queue
     set input=input || ${tx.json({ retired: { generation, vmId, instanceId, leaseEpoch, kind, jobId, receiptId } })},
       updated_at=clock_timestamp()
     where person_id=${key.personId} and organization_id=${key.organizationId}
@@ -571,7 +572,14 @@ async function recordJoinedGoalHost(
       and claim_instance_id=${instanceId} and claim_epoch=${leaseEpoch}
       and source='goal' and state in ('reserved','dispatching','running','recovering','uncertain')
       and (not (input ? 'retired') or
-        input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})`;
+        input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})
+    returning id`;
+  for (const { id } of retired)
+    await stageDEntryTaskWake(tx, {
+      personId: key.personId,
+      kind: 'goal',
+      taskId: id,
+    });
 }
 
 export function createDEntryAccountHostStore(
@@ -1024,7 +1032,8 @@ export function createDEntryAccountHostStore(
       return sql.begin(async (tx) => {
         await lockCurrentVm(tx, key);
         await exact(tx, key, ['starting', 'running']);
-        await tx`update allrice_d_entry_account_execution_fences
+        const [recorded] =
+          await tx`update allrice_d_entry_account_execution_fences
           set recovery=${decision.state},recovery_generation=${key.generation},recovery_cursor=${cursor}
           where person_id=${key.personId} and organization_id=${key.organizationId}
             and execution_id=${prior.executionId} and native_session_id=${prior.nativeSessionId}
@@ -1032,7 +1041,13 @@ export function createDEntryAccountHostStore(
             and cursor is not distinct from ${prior.cursor}::bigint
             and vm_id=${prior.vmId} and stage=${prior.stage} and generation=${prior.generation}
             and generation<>${key.generation} and superseded_by is null
-            and recovery_generation is distinct from ${key.generation}`;
+            and recovery_generation is distinct from ${key.generation} returning execution_id`;
+        if (recorded)
+          await stageDEntryTaskWake(tx, {
+            personId: key.personId,
+            kind: 'observe',
+            taskId: prior.executionId,
+          });
       });
     },
 
