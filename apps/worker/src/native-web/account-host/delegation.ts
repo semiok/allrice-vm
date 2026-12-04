@@ -1,0 +1,574 @@
+import {
+  readTeamTaskPluginGrant,
+  TeamTaskPluginConflict,
+  lockTeamTaskEmployee,
+} from '@allrice/database/team-task-plugin';
+import {
+  DEntryDelegationOriginSchema,
+  DEntryDelegationStatusSchema,
+  type DEntryDelegationToolInputSchema,
+  DEntryTeamReturnAuthorizationSchema,
+  type DEntryDelegationStatus,
+  type DEntryAccountHostKey,
+  type DEntryEmployeeSessionBinding,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  DataAccessError,
+  EmployeeInstanceError,
+  DEntryA2WriteFrozenError,
+  assertDEntryA2WriteOpen,
+  assertDEntryAccountHostWriter,
+  dEntryDelegationDeliveryIds,
+  dEntryTeamReturnContext,
+  getDatabase,
+  getEmployeeInstance,
+  openDEntryAccountThread,
+  readContentPrincipal,
+  readCurrentPersonVmWakeEmployee,
+  readCurrentWorkspaceWriteContext,
+  readDEntryDelegationEmployee,
+  readDEntryEmployeeSessionOrigin,
+  readPersonAutomationRoster,
+  requireDEntryNativeIdentity,
+  requireDEntryDelegationIssuer,
+  type DEntryTeamReturn,
+  type withDEntryBusinessAuthority,
+} from '@allrice/database';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { z } from 'zod';
+import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
+import type { createAccountTaskRuntime } from '../account-task-runtime.js';
+import {
+  teamReturnInstruction,
+  teamReturnPreferenceMatches,
+} from '../account-team-return-authority.js';
+import {
+  createEmployeeSessionAuthority,
+  type EmployeeInboxTransaction,
+} from '../employee-session-authority.js';
+import type { NativeWebOwner } from '../owner.js';
+import type { AccountHostInbox } from './inbox.js';
+import type { AccountHostNative } from './native.js';
+import { denied, unavailable, type Entry } from './state.js';
+
+export function withAccountTeamDelegationAuthority<T>(
+  input: {
+    host: DEntryAccountHostKey;
+    id: string;
+    callId: string;
+    messageId: string;
+    grantEpoch: string;
+    preferenceRevision: number;
+  },
+  signal: AbortSignal,
+  readPreference: (signal: AbortSignal) => Promise<unknown>,
+  issue: (
+    issuer: Awaited<ReturnType<typeof requireDEntryDelegationIssuer>> & {
+      proof: z.infer<typeof DEntryDelegationOriginSchema>;
+    },
+    requireGrant: (
+      tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
+      binding: DEntryEmployeeSessionBinding,
+    ) => Promise<void>,
+  ) => Promise<T>,
+) {
+  const { host, id, callId, messageId, grantEpoch, preferenceRevision } = input;
+  const requireGrant = async (
+    tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
+    binding: DEntryEmployeeSessionBinding,
+  ) => {
+    // The same transaction that writes A4 holds the shared employee fence.
+    // A lost database connection rolls back both the fence and the write.
+    if (!(await lockTeamTaskEmployee(tx, binding)))
+      throw new TeamTaskPluginConflict();
+    await assertDEntryAccountHostWriter(tx, host, true);
+    await assertDEntryA2WriteOpen(tx, binding);
+    if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
+      throw denied();
+    const preference = z
+      .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+      .parse(await readPreference(signal));
+    if (!preference.enabled || preference.revision !== preferenceRevision)
+      throw denied();
+    signal.throwIfAborted();
+  };
+  return getDatabase()
+    .begin(async (tx) => {
+      await tx`set local lock_timeout = '500ms'`;
+      await tx`set local statement_timeout = '1500ms'`;
+      await assertDEntryAccountHostWriter(tx, host, true);
+      const [running] = await tx<{ id: string }[]>`
+        select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
+          and native_message_id=${messageId}
+          and state='running' and claim_generation=${host.generation}
+        for share`;
+      if (!running) throw denied();
+      const proof = { runId: running.id, nativeSessionId: id, callId };
+      const current = await requireDEntryDelegationIssuer(tx, host, proof);
+      await requireGrant(tx, current.binding);
+      return { ...current, proof };
+    })
+    .then((issuer) => issue(issuer, requireGrant));
+}
+
+export async function readAccountDelegationStatus(
+  host: DEntryAccountHostKey,
+  context: RequestContext,
+  id: string,
+  signal: AbortSignal,
+  ports: {
+    forTeamReturn: boolean;
+    assertCurrent(signal: AbortSignal): Promise<void>;
+    readResult(
+      request: {
+        id: string;
+        messageId: string;
+        requestId: string;
+        forTeamReturn?: true;
+      },
+      signal: AbortSignal,
+    ): Promise<unknown>;
+    cache?: Map<string, { messageId: string; result: string | null }>;
+  },
+) {
+  const { forTeamReturn } = ports;
+  async function readStatus(tx: EmployeeInboxTransaction) {
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    if (!forTeamReturn) await assertDEntryAccountHostWriter(tx, host, true);
+    const [row] = await tx<
+      {
+        id: string;
+        state: string;
+        native_session_id: string;
+        workspace_id: string;
+        employee_instance_id: string;
+        thread_id: string;
+        request_id: string;
+        native_message_id: string | null;
+        input: { delegation: unknown };
+      }[]
+    >`
+        select q.id,q.state,q.native_session_id,q.workspace_id,q.employee_instance_id,
+          q.thread_id,q.request_id,q.native_message_id,q.input
+        from allrice_d_entry_task_queue q
+        where q.id=${id} and q.source='delegation' and q.vm_id=${host.vmId}
+          and q.organization_id=${host.organizationId} and q.person_id=${host.personId}
+        ${forTeamReturn ? tx`` : tx`for share`}`;
+    if (!row) throw denied();
+    const proof = DEntryDelegationOriginSchema.parse(row.input.delegation);
+    const issuer = await readDEntryEmployeeSessionOrigin(
+      { ...host, nativeSessionId: proof.nativeSessionId },
+      tx,
+    );
+    if (!issuer || issuer.binding.workspaceId !== context.workspaceId)
+      throw denied();
+    const recipient = await readDEntryEmployeeSessionOrigin(
+      { ...host, nativeSessionId: row.native_session_id },
+      tx,
+    );
+    if (
+      !recipient ||
+      recipient.binding.workspaceId !== row.workspace_id ||
+      recipient.binding.employeeInstanceId !== row.employee_instance_id ||
+      recipient.binding.threadId !== row.thread_id ||
+      recipient.binding.parentNativeSessionId !== null
+    )
+      throw denied();
+    for (const target of [issuer.binding, recipient.binding]) {
+      signal.throwIfAborted();
+      await assertDEntryA2WriteOpen(tx, target);
+      const current = { ...context, workspaceId: target.workspaceId };
+      if (!(await readContentPrincipal(current, tx, !forTeamReturn))?.writable)
+        throw denied();
+      await getEmployeeInstance(current, target.employeeInstanceId, tx);
+      const [thread] = await tx`select id from allrice_chat_sessions
+          where id=${target.threadId} and organization_id=${host.organizationId}
+            and workspace_id=${target.workspaceId} and owner_id=${host.personId}
+            and employee_instance_id=${target.employeeInstanceId}
+            and visibility='private' and archived_at is null
+          ${forTeamReturn ? tx`` : tx`for share`}`;
+      if (!thread) throw denied();
+    }
+    return row;
+  }
+  async function read() {
+    if (!forTeamReturn) return getDatabase().begin(readStatus);
+    // This is an internal snapshot for a later authorized write. Leave
+    // the Host and member rows unlocked while preparing the report.
+    await ports.assertCurrent(signal);
+    return getDatabase().begin(
+      'isolation level repeatable read read only',
+      readStatus,
+    );
+  }
+  const row = await read();
+  let result: string | null = null;
+  if (row.state === 'succeeded' && row.native_message_id) {
+    const cached = ports.cache?.get(id);
+    if (cached?.messageId === row.native_message_id) result = cached.result;
+    else {
+      result = z
+        .string()
+        .max(forTeamReturn ? DEntryDelegationReturnTextLimit : 2048)
+        .nullable()
+        .parse(
+          await ports.readResult(
+            {
+              id: row.native_session_id,
+              messageId: row.native_message_id,
+              requestId: row.request_id,
+              ...(forTeamReturn && { forTeamReturn: true }),
+            },
+            signal,
+          ),
+        );
+      await read();
+      if (ports.cache) {
+        if (ports.cache.size >= 128)
+          ports.cache.delete(ports.cache.keys().next().value!);
+        ports.cache.set(id, { messageId: row.native_message_id, result });
+      }
+    }
+  }
+  const status = DEntryDelegationStatusSchema.parse({
+    id: row.id,
+    state: row.state,
+    workspaceId: row.workspace_id,
+    employeeInstanceId: row.employee_instance_id,
+    threadId: row.thread_id,
+    ...(!forTeamReturn && result !== null && { result }),
+  });
+  return forTeamReturn && result !== null ? { ...status, result } : status;
+}
+
+export async function resolveAccountTeamReturn(
+  host: DEntryAccountHostKey,
+  delivery: DEntryTeamReturn,
+  signal: AbortSignal,
+  readStatus: (
+    context: RequestContext,
+    id: string,
+  ) => Promise<DEntryDelegationStatus>,
+  readPreference: (signal: AbortSignal) => Promise<unknown>,
+) {
+  signal.throwIfAborted();
+  const authorization = DEntryTeamReturnAuthorizationSchema.parse(
+    delivery.authorization,
+  );
+  const context = dEntryTeamReturnContext(host, delivery);
+  const grantEpoch = await getDatabase().begin('read only', async (tx) => {
+    await tx`set local statement_timeout = '1500ms'`;
+    if (!(await readContentPrincipal(context, tx))?.writable) return null;
+    return readTeamTaskPluginGrant(tx, {
+      ...host,
+      workspaceId: delivery.workspaceId,
+      employeeInstanceId: delivery.employeeInstanceId,
+    });
+  });
+  const confirmPreference = async (checking: AbortSignal) =>
+    teamReturnPreferenceMatches(
+      await readPreference(checking),
+      authorization.preferenceRevision,
+    );
+  if (
+    grantEpoch !== authorization.grantEpoch ||
+    !(await confirmPreference(signal))
+  )
+    return null;
+  const observations = await Promise.allSettled(
+    delivery.members.map(async (member) => {
+      try {
+        if (
+          member.authorization?.grantEpoch !== authorization.grantEpoch ||
+          member.authorization.preferenceRevision !==
+            authorization.preferenceRevision
+        )
+          return { status: 'unavailable', result: null };
+        const status = await readStatus(context, member.id);
+        const { employeeName } = await readDEntryDelegationEmployee(
+          { ...context, workspaceId: status.workspaceId },
+          status.employeeInstanceId,
+        );
+        return {
+          memberId: member.id,
+          employee: employeeName,
+          status: status.state,
+          result: status.result ?? null,
+          task: member.description,
+          threadId: status.threadId,
+        };
+      } catch (error) {
+        if (error instanceof DEntryA2WriteFrozenError) throw error;
+        if (
+          (error instanceof DataAccessError &&
+            (error.code === 'authorization_denied' ||
+              error.code === 'not_found')) ||
+          (error instanceof EmployeeInstanceError &&
+            error.code === 'instance_archived')
+        )
+          return { status: 'unavailable', result: null };
+        throw error;
+      }
+    }),
+  );
+  const results = observations.map((entry) => {
+    if (entry.status === 'rejected') throw entry.reason;
+    return entry.value;
+  });
+  signal.throwIfAborted();
+  return {
+    grantEpoch,
+    confirmPreference,
+    disclosedMemberIds: results.flatMap(({ memberId }) =>
+      memberId ? [memberId] : [],
+    ),
+    text:
+      teamReturnInstruction +
+      '\n' +
+      JSON.stringify({
+        originatingRunId: delivery.runId,
+        reports: results.map(({ memberId, ...result }) => ({
+          delegationId: memberId,
+          ...result,
+        })),
+      }),
+  };
+}
+
+export function runAccountTeamDelegation(
+  input: Parameters<typeof withAccountTeamDelegationAuthority>[0] & {
+    request: z.infer<typeof DEntryDelegationToolInputSchema>;
+  },
+  signal: AbortSignal,
+  ports: {
+    readPreference: Parameters<typeof withAccountTeamDelegationAuthority>[2];
+    receiver?: {
+      enrollEmployee(
+        context: RequestContext,
+        identity: DEntryIdentity,
+        signal: AbortSignal,
+      ): Promise<string>;
+      sessions: DEntryEmployeeSessionNativePort;
+      opening: Set<string>;
+    };
+    enqueue: ReturnType<typeof createAccountTaskRuntime>['enqueueDelegation'];
+  },
+) {
+  const { host, request } = input;
+  return withAccountTeamDelegationAuthority(
+    input,
+    signal,
+    ports.readPreference,
+    async (issuer, requireGrant) => {
+      if (request.operation === 'list') {
+        const roster = await readPersonAutomationRoster(issuer.context, signal);
+        return getDatabase().begin(async (tx) => {
+          const current = await requireDEntryDelegationIssuer(
+            tx,
+            host,
+            issuer.proof,
+          );
+          await requireGrant(tx, current.binding);
+          const workspaces = new Set<string>();
+          for (const workspaceId of new Set(
+            roster.map(({ workspaceId }) => workspaceId),
+          )) {
+            if (
+              (
+                await readContentPrincipal(
+                  { ...current.context, workspaceId },
+                  tx,
+                  true,
+                )
+              )?.writable
+            )
+              workspaces.add(workspaceId);
+          }
+          const colleagues = [];
+          for (const { id, name, workspaceId } of roster) {
+            if (
+              id === current.binding.employeeInstanceId ||
+              !workspaces.has(workspaceId)
+            )
+              continue;
+            const employee = await readCurrentPersonVmWakeEmployee(
+              tx,
+              host,
+              id,
+              'dispatch',
+            );
+            if (employee?.workspaceId === workspaceId)
+              colleagues.push({ id, name });
+          }
+          signal.throwIfAborted();
+          return { colleagues };
+        });
+      }
+      const receiver = ports.receiver;
+      if (!receiver) throw unavailable();
+      const target = await getDatabase().begin((tx) =>
+        readCurrentPersonVmWakeEmployee(tx, host, request.employeeInstanceId),
+      );
+      if (
+        !target ||
+        target.employeeInstanceId === issuer.binding.employeeInstanceId
+      )
+        throw denied();
+      const context = await readCurrentWorkspaceWriteContext(
+        { ...issuer.context, workspaceId: target.workspaceId },
+        target.workspaceId,
+      );
+      const { requestId, operationId } = dEntryDelegationDeliveryIds(
+        issuer.proof.runId,
+        target.employeeInstanceId,
+        request.instructions,
+      );
+      const selection = await openDEntryAccountThread(
+        context,
+        {
+          workspaceId: target.workspaceId,
+          employeeInstanceId: target.employeeInstanceId,
+        },
+        operationId,
+        signal,
+        async (tx) => {
+          const current = await requireDEntryDelegationIssuer(
+            tx,
+            host,
+            issuer.proof,
+          );
+          await requireGrant(tx, current.binding);
+        },
+      );
+      const identity = await requireDEntryNativeIdentity(context, selection);
+      const nativeWorkspaceId = await receiver.enrollEmployee(
+        context,
+        identity,
+        signal,
+      );
+      if (receiver.opening.has(operationId)) throw unavailable();
+      receiver.opening.add(operationId);
+      const root = await createEmployeeSessionAuthority(
+        receiver.sessions,
+        host,
+        true,
+      )
+        .open(
+          context,
+          host,
+          {
+            ...selection,
+            personId: host.personId,
+            organizationId: host.organizationId,
+            vmId: host.vmId,
+            nativeWorkspaceId,
+            cwd: '/work/employees/' + selection.employeeInstanceId,
+          },
+          signal,
+          undefined,
+          operationId,
+        )
+        .finally(() => receiver.opening.delete(operationId));
+      const task = await ports.enqueue(
+        root.nativeSessionId,
+        {
+          requestId,
+          input: {
+            delegation: issuer.proof,
+            teamReturnAuthorization: {
+              grantEpoch: input.grantEpoch,
+              preferenceRevision: input.preferenceRevision,
+            },
+            request: {
+              sessionId: root.nativeSessionId,
+              requestId,
+              mode: 'queue',
+              content: [{ type: 'text', text: request.instructions }],
+            },
+          },
+        },
+        signal,
+        requireGrant,
+      );
+      return { delegationId: task.id, state: task.state };
+    },
+  );
+}
+
+export function createAccountHostDelegate(
+  entries: ReadonlyMap<string, Entry>,
+  native: AccountHostNative,
+  { taskRuntime }: Pick<AccountHostInbox, 'taskRuntime'>,
+) {
+  const { call } = native;
+  return async function delegate(
+    entry: Entry,
+    id: string,
+    callId: string,
+    messageId: string,
+    grantEpoch: string,
+    preferenceRevision: number,
+    request: z.infer<typeof DEntryDelegationToolInputSchema>,
+    signal: AbortSignal,
+  ) {
+    const { host, guest, owner } = entry;
+    if (!guest || !owner) throw unavailable();
+    const enrollEmployee = guest.enrollEmployee;
+    return runAccountTeamDelegation(
+      { host, id, callId, messageId, grantEpoch, preferenceRevision, request },
+      signal,
+      {
+        readPreference: (active) =>
+          call(
+            entry,
+            'read-ant-collab-preference',
+            { id, grantEpoch },
+            active,
+            owner,
+            async (checking) => {
+              checking.throwIfAborted();
+              if (
+                entries.get(host.personId) !== entry ||
+                entry.owner !== owner ||
+                entry.stop.signal.aborted
+              )
+                throw denied();
+            },
+          ),
+        receiver: enrollEmployee && {
+          enrollEmployee: (context, identity, signal) =>
+            enrollEmployee.call(guest, context, identity, signal),
+          sessions: guest.sessions,
+          opening: (entry.openingDelegationRoots ??= new Set()),
+        },
+        enqueue: (...args) =>
+          taskRuntime(entry, guest, owner).enqueueDelegation(...args),
+      },
+    );
+  };
+}
+
+export function delegationStatus(
+  { call, assertExact }: Pick<AccountHostNative, 'call' | 'assertExact'>,
+  entry: Entry,
+  owner: NativeWebOwner,
+  context: RequestContext,
+  id: string,
+  signal: AbortSignal,
+  forTeamReturn = false,
+) {
+  return readAccountDelegationStatus(entry.host, context, id, signal, {
+    forTeamReturn,
+    assertCurrent: (active) => assertExact(entry, active, true),
+    readResult: (request, active) =>
+      call(entry, 'read-delegation-result', request, active, owner),
+    ...(!forTeamReturn && { cache: (entry.delegationResults ??= new Map()) }),
+  });
+}
+
+export type AccountHostDelegate = ReturnType<typeof createAccountHostDelegate>;
