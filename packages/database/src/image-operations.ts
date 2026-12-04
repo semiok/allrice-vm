@@ -150,7 +150,18 @@ export async function finishImageOperation(input: {
 
 export async function listImageOperations(context: RequestContext) {
   await requirePlatformAdmin(context);
-  return getDatabase()`select i.id,i.operation,case when i.status='running' and not exists (select 1 from allrice_jobs j where j.run_id=i.run_id and j.status='running' and j.cancel_requested_at is null and j.lease_expires_at>clock_timestamp() and j.timeout_at>clock_timestamp()) then 'unknown' else i.status end as status,i.work_model as "workModel",i.image_model as "imageModel",i.usage,
+  return getDatabase()`select i.id,i.operation,case when i.status='running' and not exists (
+      select 1 from allrice_jobs j where j.run_id=i.run_id and j.status='running'
+        and j.cancel_requested_at is null and j.lease_expires_at>clock_timestamp() and j.timeout_at>clock_timestamp()
+      union all
+      select 1 from allrice_d_entry_task_queue q
+      join allrice_d_entry_account_hosts h on h.person_id=q.person_id and h.organization_id=q.organization_id
+        and h.vm_id=q.vm_id and h.phase='running'
+        and h.instance_id=q.claim_instance_id and h.lease_epoch=q.claim_epoch and h.generation=q.claim_generation
+      where i.call_id='brand-media:ai-image' and q.id=i.run_id and q.thread_id=i.session_id
+        and q.organization_id=i.organization_id and q.workspace_id=i.workspace_id and q.person_id=i.owner_id
+        and q.state in ('dispatching','running')
+    ) then 'unknown' else i.status end as status,i.work_model as "workModel",i.image_model as "imageModel",i.usage,
     i.error_code as "errorCode",i.created_at as "createdAt",i.completed_at as "completedAt",o.name as "organizationName",i.run_id as "runId"
     from allrice_image_operations i join allrice_organizations o on o.id=i.organization_id order by i.created_at desc limit 50`;
 }

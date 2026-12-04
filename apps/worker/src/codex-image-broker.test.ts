@@ -138,4 +138,48 @@ describe('Codex image provider receipts', () => {
       ),
     ).resolves.toEqual({ ...metadata, status: 'unknown' });
   });
+
+  it.each(['success', 'failed'])(
+    'keeps a known BrandMedia %s even if joining the transport fails',
+    async (status) => {
+      const raw =
+        status === 'success'
+          ? { ...metadata, imageBase64: 'cG5n' }
+          : { ...metadata, status };
+      const work = requestCodexImage(
+        { ...input, dispatchBrandMedia: async () => {} },
+        {
+          async createClient() {
+            return {
+              async generateCodexImage() {
+                return raw;
+              },
+              async close() {
+                throw Error('fixture close failure');
+              },
+            } as unknown as Awaited<
+              ReturnType<typeof createCodexProviderClient>
+            >;
+          },
+          async openRelay() {
+            return {
+              descriptor: {
+                socketPath: '/tmp/brand-media-test',
+                token: 'a'.repeat(64),
+              },
+              async close() {},
+            };
+          },
+        },
+      );
+      if (status === 'success')
+        await expect(work).resolves.toEqual({ ...raw, transportJoined: false });
+      else
+        await expect(work).rejects.toMatchObject({
+          code: 'IMAGE_GENERATION_FAILED',
+          transportJoined: false,
+          receipt: raw,
+        });
+    },
+  );
 });

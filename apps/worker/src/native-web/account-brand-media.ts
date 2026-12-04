@@ -342,8 +342,6 @@ export function createAccountBrandMedia(
           permitted.set(request.signal, active);
       }
       const admitted = request.signal && permitted.get(request.signal);
-      if (proof && authority.rootKind?.(proof.agent) === 'unconfirmed')
-        throw accountBrandMediaUnavailable('tool-current-grant');
       const aiRoot = proof && isAiRoot(proof.agent);
       if (aiRoot) {
         const grant = request.signal && admitted;

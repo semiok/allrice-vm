@@ -144,11 +144,13 @@ export async function generateCodexImage(models, params, request = fetch) {
           inputTokens !== null && outputTokens !== null
             ? count(inputTokens + outputTokens)
             : null;
+        const declaredTotal = count(u.total_tokens);
         const contradictory =
-          inputTokens !== null &&
-          outputTokens !== null &&
-          (total === null ||
-            (u.total_tokens !== undefined && count(u.total_tokens) !== total));
+          (inputTokens !== null && outputTokens !== null && total === null) ||
+          (u.total_tokens !== undefined &&
+            (declaredTotal === null ||
+              declaredTotal < Math.max(inputTokens ?? 0, outputTokens ?? 0) ||
+              (total !== null && declaredTotal !== total)));
         usage =
           contradictory || (inputTokens === null && outputTokens === null)
             ? null
@@ -172,7 +174,7 @@ export async function generateCodexImage(models, params, request = fetch) {
       // A failed attempt has no result. The same provider response may still
       // continue and deliver an image, so wait for its complete receipt.
       if (event.item.status === 'failed') {
-        if (event.item.result) throw Error('IMAGE_RESULT_INVALID');
+        if (event.item.result) interrupted = true;
         imageFailed = true;
         return;
       }
@@ -180,8 +182,10 @@ export async function generateCodexImage(models, params, request = fetch) {
         imageBase64 ||
         typeof event.item.result !== 'string' ||
         event.item.result.length > 11_000_000
-      )
-        throw Error('IMAGE_RESULT_INVALID');
+      ) {
+        interrupted = true;
+        return;
+      }
       imageBase64 = event.item.result;
     }
   };

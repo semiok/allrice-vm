@@ -17,11 +17,16 @@ import {
 } from './harness/brand-media-egress.js';
 
 export class CodexImageGenerationFailedError extends HandlerError {
-  constructor(readonly receipt: CodexImageFailureReceipt) {
+  constructor(
+    readonly receipt: CodexImageFailureReceipt,
+    readonly transportJoined = true,
+    options?: ErrorOptions,
+  ) {
     super(
       'IMAGE_GENERATION_FAILED',
       '图片服务本次未能生成图片，未取得可交付图片。',
       false,
+      options,
     );
   }
 }
@@ -65,7 +70,7 @@ export async function requestCodexImage(
     createClient: createCodexProviderClient,
     openRelay: openBrandMediaRelay,
   },
-) {
+): Promise<CodexImageReceipt & { transportJoined?: false }> {
   if (input.signal?.aborted)
     throw new HandlerError('IMAGE_CANCELED', '图片任务已取消', false);
   const client = await transport.createClient(
@@ -169,6 +174,14 @@ export async function requestCodexImage(
       error instanceof CodexImageOutcomeUnknownError
     )
       throw error;
+    if (input.dispatchBrandMedia) {
+      if ('imageBase64' in observed)
+        return { ...observed, transportJoined: false };
+      if (observed.status === 'failed')
+        throw new CodexImageGenerationFailedError(observed, false, {
+          cause: error,
+        });
+    }
     const { workModel, imageModel, requestId, usage } = observed;
     throw new CodexImageOutcomeUnknownError(
       { status: 'unknown', workModel, imageModel, requestId, usage },

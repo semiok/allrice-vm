@@ -38,6 +38,7 @@ import {
   readBrandMedia,
   readBrandMediaAiRuns,
   readArtifact,
+  listWorkbenchArtifacts,
   readWorkbenchFile,
   cancelBrandMediaAiRun,
   brandMediaAiThread,
@@ -5732,7 +5733,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ) {
       const prepared = await enqueue(input);
       const { binding, task } = prepared;
-      if (input.operation !== 'image')
+      if (input.operation === 'draft' && input.references?.length === 0)
+        expect(prepared.text).not.toContain(enterprise.text);
+      else if (input.operation !== 'image')
         expect(prepared.text).toContain(enterprise.text);
       const inbox = await prepared.reserve();
       const args = {
@@ -5817,6 +5820,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         {
           candidates: [
             { title: '冬日门店与老顾客', summary: '围绕冬季茶饮写一篇纪实。' },
+            { title: '冬日店员的准备', summary: '记录开门前的准备工作。' },
           ],
         },
       );
@@ -5844,7 +5848,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         access,
       );
       if (list.view !== 'topics') throw Error('Missing fixture topics');
-      const [topic] = list.items;
+      const topic = list.items.find(
+        ({ candidate }) => candidate.title === '冬日门店与老顾客',
+      );
+      const retainedTopic = list.items.find(
+        ({ candidate }) => candidate.title === '冬日店员的准备',
+      );
+      if (!retainedTopic) throw Error('Missing retained-source topic');
       expect(topic).toMatchObject({
         sourceRunId: topics.receipt.id,
         references: [enterprise.pin],
@@ -5878,6 +5888,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const original = await article();
       expect(original.references).toEqual([enterprise.pin]);
+      const omitted = await submit(
+        {
+          operation: 'draft',
+          topicId: retainedTopic.id,
+          expectedRevision: retainedTopic.revision,
+          instructions: '只写这个选题，不附上原文。',
+          references: [],
+          requestId: randomUUID(),
+        },
+        { draft: { title: '开门前的准备', text: '开门前，店员先清点库存。' } },
+      );
+      const omittedArticle = await readBrandMedia(
+        context,
+        { ...scope, view: 'article', articleId: omitted.receipt.articleId! },
+        db,
+        access,
+      );
+      if (omittedArticle.view !== 'article' || !omittedArticle.article.body)
+        throw Error('Missing retained-source draft');
+      expect(omittedArticle.article.references).toEqual([]);
+      const omittedObjectId = omittedArticle.article.body.objectId;
       await expect(
         commandBrandMediaUser(
           context,
@@ -6130,10 +6161,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         readWorkbenchFile(context, derived.object_id, db),
       ).rejects.toMatchObject({ code: 'not_found' });
       await expect(
+        readWorkbenchFile(context, omittedObjectId, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
         db.begin((tx) =>
           readArtifact(tx, context, rewrite.binding.threadId, derived.id, true),
         ),
       ).rejects.toMatchObject({ code: 'artifact_not_found' });
+      await expect(
+        listWorkbenchArtifacts(
+          context,
+          rewrite.binding.threadId,
+          undefined,
+          db,
+        ),
+      ).resolves.toMatchObject({ artifacts: [] });
       await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where instance_id=${root.employeeInstanceId} and module_id=${brandMediaRelease.moduleId}`;
       await expect(
@@ -6147,6 +6189,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(
         await db`select id from allrice_brand_media_topics where source_run_id=${revoked.task.id}`,
       ).toEqual([]);
+      const predecessor = await db`
+        select h.phase,h.generation,vm.phase as vm_phase,vm.lease_owner,q.state,q.claim_generation
+        from allrice_d_entry_account_hosts h
+        join person_virtual_machines vm on vm.person_id=h.person_id
+        join allrice_d_entry_task_queue q on q.person_id=h.person_id
+        where h.person_id=${host.personId} and q.id=${interrupted.task.id}`;
+      expect(predecessor).toMatchObject([
+        {
+          phase: 'running',
+          vm_phase: 'running',
+          lease_owner: null,
+          state: 'running',
+          generation: host.generation,
+          claim_generation: host.generation,
+        },
+      ]);
       const successor = await f.takeover(true);
       let adopted = await queue.recoverNext(successor);
       while (

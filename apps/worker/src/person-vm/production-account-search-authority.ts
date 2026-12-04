@@ -12,6 +12,7 @@ import {
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
   readAccountBrandMediaGrant,
+  assertBrandMediaToolSources,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   withDEntryBusinessAuthority,
@@ -178,6 +179,10 @@ export function createProductionAccountSearchAuthority(
             )
               throw deny();
             verifying.throwIfAborted();
+            const assertSourcesCurrent = proof.brandMediaGrant
+              ? await assertBrandMediaToolSources(tx, context, session, taskId)
+              : undefined;
+            assertSourcesCurrent?.();
             if (write) await write(verifying);
           },
         );

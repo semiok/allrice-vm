@@ -45,6 +45,8 @@ export const brandMediaAiDraftLimit = 50_000;
 const BrandMediaAiSourcesSchema = z.strictObject({
   body: BrandMediaFileSchema.nullable(),
   references: BrandMediaReferencesSchema,
+  // Removed excerpts stay in the authority chain if the topic used them.
+  topicReferences: BrandMediaReferencesSchema.optional(),
 });
 export const BrandMediaAiTicketSchema = z.strictObject({
   identity: DEntryIdentitySchema.extend({ threadId: id }),

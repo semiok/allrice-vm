@@ -3567,6 +3567,7 @@ export function createProductionStageAAccountControl(input: {
                     const result = await readAccountBrandMediaTool(
                       locked,
                       scope,
+                      task.id,
                       context.requestId,
                       read.grant,
                       read.input,

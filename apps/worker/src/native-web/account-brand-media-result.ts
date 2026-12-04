@@ -174,6 +174,7 @@ export async function deliverAccountBrandMedia(
   const { id: operationId } = claim;
   let settleMeter: typeof claim.meter | undefined = claim.meter;
   let dispatchObserved: boolean | null = false;
+  let providerTransportJoined = false;
   type ProviderReceipt = Pick<CodexImageReceipt, 'usage' | 'requestId'>;
   let providerResult: ProviderReceipt | undefined;
 
@@ -183,7 +184,7 @@ export async function deliverAccountBrandMedia(
     await tx`update allrice_image_operations set usage=${receipt.usage ? tx.json(receipt.usage) : null},
       provider_request_id=${receipt.requestId}
       where id=${operationId} and run_id=${runId} and organization_id=${scope.organizationId}
-        and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and status='running'`;
+        and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and status in ('running','unknown')`;
   }
 
   try {
@@ -259,6 +260,7 @@ export async function deliverAccountBrandMedia(
       },
     });
     providerResult = result;
+    providerTransportJoined = result.transportJoined !== false;
     await db.begin(async (tx) => {
       await lockBrandMediaAiSettlement(tx, runId);
       await claim.meter(
@@ -266,8 +268,8 @@ export async function deliverAccountBrandMedia(
           usage: result.usage,
           dispatchObserved,
           terminal: 'completed',
-          outcome: 'closed',
-          relayJoined: true,
+          outcome: providerTransportJoined ? 'closed' : 'unknown',
+          relayJoined: providerTransportJoined,
         },
         tx,
       );
@@ -294,8 +296,10 @@ export async function deliverAccountBrandMedia(
       (error instanceof CodexImageOutcomeUnknownError ? error.receipt : null);
     const code =
       error instanceof Error && 'code' in error ? String(error.code) : '';
-    const joined =
-      error instanceof CodexImageOutcomeUnknownError
+    const joined = providerResult
+      ? providerTransportJoined
+      : error instanceof CodexImageOutcomeUnknownError ||
+          error instanceof CodexImageGenerationFailedError
         ? error.transportJoined
         : receipt !== null ||
           imageRefusalCodes.has(code) ||
@@ -314,11 +318,12 @@ export async function deliverAccountBrandMedia(
           usage: receipt?.usage ?? null,
           dispatchObserved,
           terminal: providerResult ? 'completed' : failure ? 'failed' : null,
-          outcome: providerResult
-            ? 'closed'
-            : known && (joined || dispatchObserved === false)
-              ? 'failed'
-              : 'unknown',
+          outcome:
+            providerResult && joined
+              ? 'closed'
+              : known && (joined || dispatchObserved === false)
+                ? 'failed'
+                : 'unknown',
           relayJoined: joined,
         },
         tx,
@@ -326,7 +331,7 @@ export async function deliverAccountBrandMedia(
       if (receipt) await recordProvider(tx, receipt);
       await tx`update allrice_image_operations set status=${known ? 'failed' : 'unknown'},
         completed_at=now(),error_code=${providerResult ? 'IMAGE_DELIVERY_FAILED' : known ? code : 'IMAGE_RESULT_UNKNOWN'}
-        where id=${operationId} and run_id=${runId} and status='running'`;
+        where id=${operationId} and run_id=${runId} and status in ('running','unknown')`;
       if (!known) await recordBrandMediaAiUnknown(tx, ticket, runId);
     });
     throw error;

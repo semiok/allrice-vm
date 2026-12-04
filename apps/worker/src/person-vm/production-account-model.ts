@@ -12,6 +12,7 @@ import {
 import {
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
+  assertBrandMediaToolSources,
   lockBrandMediaAiSettlement,
   readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
@@ -621,7 +622,12 @@ export function createProductionAccountModel(
     const brandMediaAi = task.input.brandMediaAi;
     if (
       brandMediaAi &&
-      (parent || rootRelay || messages || goalInput || kind !== 'assistant')
+      (!wanted.brandMediaGrant ||
+        parent ||
+        rootRelay ||
+        messages ||
+        goalInput ||
+        kind !== 'assistant')
     )
       return denied();
     async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
@@ -672,6 +678,13 @@ export function createProductionAccountModel(
               readAccountBrandMediaGrant(read, teamEmployee),
             );
         if (grant !== wanted.brandMediaGrant) return denied();
+        if (tx && !brandMediaAi)
+          assertSourcesCurrent = await assertBrandMediaToolSources(
+            tx,
+            context,
+            teamEmployee,
+            exactTaskId,
+          );
         signal.throwIfAborted();
       }
       if (wanted.subagentGrantEpoch) {

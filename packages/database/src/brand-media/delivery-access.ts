@@ -3,6 +3,7 @@ import {
   BrandMediaAiTicketSchema,
   brandMediaRelease,
 } from '@allrice/contracts';
+import { DataAccessError } from '../data.ts';
 import type { ContentIdentity } from '../content-maintenance.ts';
 import {
   EmployeeModuleError,
@@ -81,7 +82,10 @@ export function canReadBrandMediaDelivery(
         undefined,
         lock,
       );
-      for (const pin of ticket.sources.references) {
+      for (const pin of [
+        ...ticket.sources.references,
+        ...(ticket.sources.topicReferences ?? []),
+      ]) {
         if (pin.origin !== 'reference') {
           files.push(pin.file);
           continue;
@@ -138,4 +142,50 @@ export function canReadBrandMediaDelivery(
     visiting: new Set<string>(),
   };
   return fileWalk.run(root, () => check(root));
+}
+
+/** Keep retention expiry inside the existing physical first-write barrier. */
+export async function readBrandMediaSourceDeadline(
+  tx: FilePolicyDatabase,
+  objects: string[],
+  revisions: string[] = [],
+) {
+  if (!objects.length && !revisions.length) return;
+  const started = performance.now();
+  const [remaining] = await tx<{ ms: number | null }[]>`
+    with recursive source_objects(id) as (
+      (select unnest(${objects}::uuid[])
+       union select r.file_object_id from allrice_knowledge_revisions r
+         where r.id=any(${revisions}::uuid[])
+       union select b.origin_object_id from allrice_knowledge_revisions r
+         join allrice_workbench_reference_bindings b on b.source_id=r.knowledge_source_id
+         where r.id=any(${revisions}::uuid[]))
+      union
+      select child.id from source_objects s
+        join allrice_deliverable_versions v on v.object_id=s.id
+        join allrice_workbench_artifacts a on a.version_id=v.id
+          and a.request_id like 'brand-media:ai-delivery:%'
+        join allrice_d_entry_task_queue q on q.id=a.run_id
+        cross join lateral (
+          select (q.input#>>'{brandMediaAi,sources,body,objectId}')::uuid as id
+          union select pinned.id
+            from jsonb_array_elements(
+              coalesce(q.input#>'{brandMediaAi,sources,references}','[]'::jsonb)
+              || coalesce(q.input#>'{brandMediaAi,sources,topicReferences}','[]'::jsonb)
+            ) pin
+            left join allrice_knowledge_revisions r on r.id=(pin->>'revisionId')::uuid
+            left join allrice_workbench_reference_bindings b on b.source_id=r.knowledge_source_id
+            cross join lateral (values
+              ((pin->'file'->>'objectId')::uuid), (r.file_object_id), (b.origin_object_id)
+            ) pinned(id)
+        ) child where child.id is not null
+    )
+    select extract(epoch from (min(o.retention_until)-clock_timestamp()))::float8 * 1000 as ms
+    from source_objects s join allrice_storage_objects o on o.id=s.id`;
+  if (remaining?.ms == null) return;
+  const deadline = started + remaining.ms;
+  return () => {
+    if (performance.now() >= deadline)
+      throw new DataAccessError('authorization_denied');
+  };
 }

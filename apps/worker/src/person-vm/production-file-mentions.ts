@@ -16,6 +16,7 @@ import {
 import {
   createApplicationBuiltinModuleAuthority,
   readReferenceBytes,
+  readBrandMediaSourceDeadline,
   withEmployeeFileMentions,
   type EmployeeFileMentionTarget,
 } from '@allrice/database';
@@ -381,7 +382,11 @@ export function createProductionFileMentionContext(
             )
               throw deny();
           }
-          await dispatch(tx);
+          const assertSourcesCurrent = await readBrandMediaSourceDeadline(
+            tx,
+            readable.map(({ object }) => object.id),
+          );
+          await dispatch(tx, assertSourcesCurrent);
         }
         if (business) {
           if (transaction && !('savepoint' in transaction)) throw deny();

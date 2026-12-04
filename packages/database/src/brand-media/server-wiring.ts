@@ -17,6 +17,7 @@ import {
   type EmployeeExecutionSnapshot,
   BrandMediaMutationResultSchema,
   BrandMediaReadInputSchema,
+  BrandMediaReferenceSchema,
   BrandMediaReadResultSchema,
   BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,
@@ -81,6 +82,7 @@ import {
   type BrandMediaScope,
 } from './repository.ts';
 import { BrandMediaError, brandMediaFail as fail } from './errors.ts';
+import { readBrandMediaSourceDeadline } from './delivery-access.ts';
 import type postgres from 'postgres';
 import type { BrandContentIdentity } from '../brand-content/types.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
@@ -328,6 +330,8 @@ export async function assertArticle(
   lock = true,
 ) {
   await assertReferences(tx, context, scope, article.references, lock);
+  const topic = await readTopic(tx, scope, article.topicId, false);
+  await assertReferences(tx, context, scope, topic.references, lock);
   if (article.body) {
     await holdFileAuthority(tx, context, scope, article.body, lock);
     await assertBrandContentFile(tx, context, scope, article.body, false, lock);
@@ -1095,7 +1099,8 @@ export async function generateBrandMedia(
         }
       const writingSource =
         intent.operation === 'article'
-          ? await readBrandMediaWritingSource(tx, scope, intent.articleId)
+          ? (await readBrandMediaWritingSource(tx, scope, intent.articleId))
+              .brief
           : null;
       return { uploadIds: ids, writingSource };
     },
@@ -1483,6 +1488,7 @@ async function readBrandMediaToolRecords(
 export async function readAccountBrandMediaTool(
   tx: Tx,
   business: DEntryBusinessScope,
+  taskId: string,
   requestId: string,
   grant: string,
   args: unknown,
@@ -1498,7 +1504,68 @@ export async function readAccountBrandMediaTool(
   };
   if ((await readAccountBrandMediaGrant(tx, employee, true)) !== grant)
     throw new DataAccessError('authorization_denied');
-  return readBrandMediaToolRecords(tx, context, scope, args);
+  const result = await readBrandMediaToolRecords(tx, context, scope, args);
+  const items = result.view === 'article' ? [result.article] : result.items;
+  const inputs: BrandMediaTopic['references'] = [];
+  for (const item of items) {
+    inputs.push(...item.references);
+    if ('images' in item) {
+      const topic = await readTopic(tx, scope, item.topicId, false);
+      inputs.push(...topic.references);
+      if (item.body) inputs.push({ origin: 'file', file: item.body });
+      for (const image of item.images)
+        inputs.push(
+          'origin' in image
+            ? { origin: 'upload', file: image.file }
+            : { origin: 'file', file: image.file },
+        );
+    }
+  }
+  const pins = distinctReadPins(inputs);
+  if (pins.length)
+    await tx`insert into allrice_audit_events
+      (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+      values (${scope.organizationId},${scope.workspaceId},${scope.ownerId},'brand.media.native-read',
+        'd_entry_task',${taskId},'recorded','model_tool_source',${requestId},
+        ${tx.json({ instanceId: scope.instanceId, pins })})`;
+  return result;
+}
+
+function distinctReadPins(pins: BrandMediaTopic['references']) {
+  return [
+    ...new Map(pins.map((pin) => [brandContentDigest(pin), pin])).values(),
+  ];
+}
+
+/** A tool result can be retained in the native turn after the document is
+ * withdrawn. Re-authorize the sources it actually returned at model egress. */
+export async function assertBrandMediaToolSources(
+  tx: Tx,
+  context: BrandContentIdentity,
+  employee: DEntryBusinessScope['origin']['session'],
+  taskId: string,
+) {
+  const scope = accountBrandMediaScope(employee);
+  const receipts = await tx<
+    { pins: unknown[] }[]
+  >`select metadata->'pins' as pins
+    from allrice_audit_events where organization_id=${scope.organizationId}
+      and workspace_id=${scope.workspaceId} and actor_id=${scope.ownerId}
+      and action='brand.media.native-read' and resource_type='d_entry_task'
+      and resource_id=${taskId} and metadata->>'instanceId'=${scope.instanceId}`;
+  const pins = distinctReadPins(
+    receipts.flatMap(({ pins }) =>
+      pins.map((pin) => BrandMediaReferenceSchema.parse(pin)),
+    ),
+  );
+  await assertReferences(tx, context, scope, pins);
+  return readBrandMediaSourceDeadline(
+    tx,
+    pins.flatMap((pin) =>
+      pin.origin === 'reference' ? [] : [pin.file.objectId],
+    ),
+    pins.flatMap((pin) => (pin.origin === 'reference' ? [pin.revisionId] : [])),
+  );
 }
 /** A one-way audit of the existing immutable delivery, committed with it. */
 export async function recordBrandMediaDelivery(

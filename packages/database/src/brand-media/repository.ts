@@ -139,9 +139,12 @@ export async function readBrandMediaWritingSource(
   const article = await readArticle(tx, scope, articleId, false);
   const topic = await readTopic(tx, scope, article.topicId, false);
   return {
-    candidate: topic.candidate,
-    direction: topic.direction,
-    requirements: article.requirements,
+    brief: {
+      candidate: topic.candidate,
+      direction: topic.direction,
+      requirements: article.requirements,
+    },
+    topicReferences: topic.references,
   };
 }
 const assertRevision = (actual: number, expected: number) => {

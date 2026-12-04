@@ -15,6 +15,7 @@ const database = vi.hoisted(() => ({
   writer: vi.fn(),
   run: vi.fn(),
   brandGrant: vi.fn(),
+  brandSources: vi.fn(),
 }));
 vi.mock('@allrice/database', () => ({
   createDEntryAccountHostStore: () => ({}),
@@ -25,6 +26,7 @@ vi.mock('@allrice/database', () => ({
   assertDEntryBusinessRunOrigin: database.run,
   withDEntryBusinessAuthority: database.business,
   readAccountBrandMediaGrant: database.brandGrant,
+  assertBrandMediaToolSources: database.brandSources,
 }));
 
 beforeEach(() => vi.resetAllMocks());

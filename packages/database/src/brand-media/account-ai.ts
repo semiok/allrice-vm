@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import {
@@ -59,6 +60,7 @@ import {
 } from './repository.ts';
 import { BrandMediaError } from './errors.ts';
 import { accountBrandMediaRoot } from './account-root.ts';
+import { readBrandMediaSourceDeadline } from './delivery-access.ts';
 import { readPlatformModelSettings } from '../providers/platform-model-settings.ts';
 import {
   readDEntryAccountModelPool,
@@ -227,6 +229,7 @@ export async function readBrandMediaAiSourceDeadline(
   const { input, sources } = ticket;
   if (!sources) return;
   const objects = sources.body ? [sources.body.objectId] : [];
+  const pins = [...sources.references, ...(sources.topicReferences ?? [])];
   if ('articleId' in input) {
     const article = await readBrandMediaArticle(
       tx,
@@ -234,50 +237,23 @@ export async function readBrandMediaAiSourceDeadline(
       input.articleId,
       'share',
     );
+    if (article.body) objects.push(article.body.objectId);
     objects.push(...article.images.map(({ file }) => file.objectId));
+    pins.push(...article.references);
+    const topic = await readTopic(
+      tx,
+      brandMediaAiScope(ticket),
+      article.topicId,
+      false,
+    );
+    pins.push(...topic.references);
   }
   const revisions: string[] = [];
-  for (const pin of sources.references) {
+  for (const pin of pins) {
     if (pin.origin === 'reference') revisions.push(pin.revisionId);
     else objects.push(pin.file.objectId);
   }
-  if (!objects.length && !revisions.length) return;
-  const started = performance.now();
-  const [remaining] = await tx<{ ms: number | null }[]>`
-    with recursive source_objects(id) as (
-      (select unnest(${objects}::uuid[])
-       union select r.file_object_id from allrice_knowledge_revisions r
-         where r.id=any(${revisions}::uuid[])
-       union select b.origin_object_id from allrice_knowledge_revisions r
-         join allrice_workbench_reference_bindings b on b.source_id=r.knowledge_source_id
-         where r.id=any(${revisions}::uuid[]))
-      union
-      select child.id from source_objects s
-        join allrice_deliverable_versions v on v.object_id=s.id
-        join allrice_workbench_artifacts a on a.version_id=v.id
-          and a.request_id like 'brand-media:ai-delivery:%'
-        join allrice_d_entry_task_queue q on q.id=a.run_id
-        cross join lateral (
-          select (q.input#>>'{brandMediaAi,sources,body,objectId}')::uuid as id
-          union select (pin->'file'->>'objectId')::uuid
-            from jsonb_array_elements(q.input#>'{brandMediaAi,sources,references}') pin
-          union select r.file_object_id
-            from jsonb_array_elements(q.input#>'{brandMediaAi,sources,references}') pin
-            join allrice_knowledge_revisions r on r.id=(pin->>'revisionId')::uuid
-          union select b.origin_object_id
-            from jsonb_array_elements(q.input#>'{brandMediaAi,sources,references}') pin
-            join allrice_knowledge_revisions r on r.id=(pin->>'revisionId')::uuid
-            join allrice_workbench_reference_bindings b on b.source_id=r.knowledge_source_id
-        ) child where child.id is not null
-    )
-    select extract(epoch from (min(o.retention_until)-clock_timestamp()))::float8 * 1000 as ms
-    from source_objects s join allrice_storage_objects o on o.id=s.id`;
-  if (remaining?.ms == null) return;
-  const deadline = started + remaining.ms;
-  return () => {
-    if (performance.now() >= deadline)
-      throw new BrandMediaError('source_unavailable');
-  };
+  return readBrandMediaSourceDeadline(tx, objects, revisions);
 }
 
 async function resolveWritingSources(
@@ -293,28 +269,25 @@ async function resolveWritingSources(
     return assertBrandContentFile(tx, context, scope, file);
   };
   const body = sources.body ? (await readFile(sources.body)).object : undefined;
-  const references = await Promise.all(
-    sources.references.map(async (pin) => {
-      if (pin.origin !== 'reference') {
-        const file = await readFile(pin.file);
-        if (pin.origin === 'upload')
-          await assertBrandMediaUpload(tx, scope, pin.file, true);
-        return { file };
-      }
-      const reference = await readReferenceSelection(
-        context,
-        pin.revisionId,
-        tx,
-        true,
-      );
-      if (
-        !reference.publication ||
-        reference.selection.sourceId !== pin.sourceId
-      )
-        throw new BrandMediaError('source_reference_invalid');
-      return { reference };
-    }),
-  );
+  async function readPin(pin: BrandMediaArticle['references'][number]) {
+    if (pin.origin !== 'reference') {
+      const file = await readFile(pin.file);
+      if (pin.origin === 'upload')
+        await assertBrandMediaUpload(tx, scope, pin.file, true);
+      return { file };
+    }
+    const reference = await readReferenceSelection(
+      context,
+      pin.revisionId,
+      tx,
+      true,
+    );
+    if (!reference.publication || reference.selection.sourceId !== pin.sourceId)
+      throw new BrandMediaError('source_reference_invalid');
+    return { reference };
+  }
+  const references = await Promise.all(sources.references.map(readPin));
+  for (const pin of sources.topicReferences ?? []) await readPin(pin);
   return { body, references };
 }
 
@@ -427,6 +400,15 @@ function assertRevision(actual: number, expected: number) {
   if (actual !== expected) throw new BrandMediaError('version_conflict');
 }
 
+function unselectedTopicReferences(
+  inherited: BrandMediaArticle['references'],
+  selected: BrandMediaArticle['references'],
+) {
+  return inherited.filter(
+    (pin) => !selected.some((candidate) => isDeepStrictEqual(pin, candidate)),
+  );
+}
+
 export async function prepareBrandMediaAiInput(
   tx: TransactionSql,
   context: RequestContext,
@@ -468,6 +450,11 @@ export async function prepareBrandMediaAiInput(
     if (used) throw new BrandMediaError('version_conflict');
     const target =
       'publicationPlatform' in topic ? topic.publicationPlatform : null;
+    const references = input.references ?? topic.references;
+    const topicReferences = unselectedTopicReferences(
+      topic.references,
+      references,
+    );
     return {
       brief: {
         topic: topic.candidate,
@@ -481,7 +468,8 @@ export async function prepareBrandMediaAiInput(
         scope,
         {
           body: null,
-          references: input.references ?? topic.references,
+          references,
+          ...(topicReferences.length > 0 && { topicReferences }),
         },
         topic.candidate.title + '\n' + input.instructions,
       ),
@@ -496,17 +484,23 @@ export async function prepareBrandMediaAiInput(
       brief: { title: article.title },
       sources: { body: article.body, references: article.references },
     };
+  const { topicReferences: fromTopic, brief } =
+    await readBrandMediaWritingSource(tx, scope, article.id);
+  const topicReferences = unselectedTopicReferences(
+    fromTopic,
+    article.references,
+  );
   return {
-    brief: {
-      ...(await readBrandMediaWritingSource(tx, scope, article.id)),
-      title: article.title,
-      instructions: input.instructions,
-    },
+    brief: { ...brief, title: article.title, instructions: input.instructions },
     material: await writingMaterial(
       tx,
       context,
       scope,
-      { body: article.body, references: article.references },
+      {
+        body: article.body,
+        references: article.references,
+        ...(topicReferences.length > 0 && { topicReferences }),
+      },
       article.title + '\n' + input.instructions,
     ),
   };
@@ -567,7 +561,9 @@ function project(row: TaskRow, includeDraft = false): BrandMediaAiRun {
         ? row.state === 'uncertain'
           ? 'uncertain'
           : 'cancelling'
-        : response.state,
+        : response.state === 'uncertain' && row.image_status === 'failed'
+          ? 'failed'
+          : response.state,
       ...(response.articleId && { articleId: response.articleId }),
       ...(includeDraft && response.draft && { draft: response.draft }),
     }),
@@ -617,7 +613,14 @@ function rows(tx: TransactionSql, scope: BrandMediaScope, revision?: number) {
       and image.organization_id=q.organization_id and image.workspace_id=q.workspace_id
       and image.owner_id=q.person_id and image.call_id='brand-media:ai-image'
     where ${scopeWhere(tx, scope)}
-      ${revision === undefined ? tx`` : tx`and q.input->'brandMediaAi'->>'bindingRevision'=${String(revision)}`}`;
+      ${
+        revision === undefined
+          ? tx``
+          : tx`and (
+        q.input->'brandMediaAi'->>'bindingRevision'=${String(revision)}
+        or image.status in ('running','unknown')
+      )`
+      }`;
 }
 
 async function projectReadable(
@@ -714,7 +717,8 @@ export async function findBrandMediaAiRun(
   const scope = brandMediaAiScope(ticket);
   const candidates = await tx<TaskRow[]>`${rows(tx, scope)}
     and (q.request_id=${input.requestId} or
-      ((q.state in ('queued','reserved','dispatching','running','recovering','uncertain')
+      ((q.state in ('queued','reserved','dispatching','running','recovering')
+        or (q.state='uncertain' and image.status is distinct from 'failed')
         or image.status in ('running','unknown'))
         and q.input->>'brandMediaAiTarget'=${targetKey(input)}))
     order by (q.request_id=${input.requestId}) desc, q.position desc limit 1`;

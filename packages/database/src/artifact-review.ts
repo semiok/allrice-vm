@@ -945,8 +945,21 @@ export async function listWorkbenchArtifacts(
     );
     const pageRows = rows.slice(0, 50),
       last = pageRows.at(-1);
+    const visible = [];
+    for (const row of pageRows) {
+      if (
+        !row.publication_call_id?.startsWith('brand-media:ai-delivery:') ||
+        (await artifactFileReadable(
+          tx,
+          context,
+          row.publication_call_id,
+          row.object_id,
+        ))
+      )
+        visible.push(mapArtifact(row));
+    }
     return {
-      artifacts: pageRows.map(mapArtifact),
+      artifacts: visible,
       nextCursor:
         rows.length > 50 && last
           ? { createdAt: last.cursor_created_at, id: last.id }

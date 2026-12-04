@@ -78,7 +78,7 @@ export async function reconcileAdoptedBrandMediaImage(
       where i.run_id=${task.id} and i.session_id=${task.threadId}
         and i.organization_id=${host.organizationId} and i.owner_id=${host.personId}
         and i.workspace_id=${task.workspaceId} and i.call_id='brand-media:ai-image'
-        and i.status='running' for update of i`;
+        and i.status in ('running','unknown') for update of i`;
     if (!operation) return;
     signal.throwIfAborted();
     const knownUnsent =
@@ -125,10 +125,7 @@ export async function reconcileAdoptedBrandMediaImage(
     }
     // Asset publication and the article receipt now commit together. A
     // closed provider with a still-running operation lost delivery, not usage.
-    const terminal =
-      operation.predecessor && operation.receipt?.outcome !== 'unknown'
-        ? operation.receipt?.terminal
-        : null;
+    const terminal = operation.predecessor ? operation.receipt?.terminal : null;
     const knownFailure =
       knownUnsent || terminal === 'failed' || terminal === 'completed';
     await tx`update allrice_image_operations
@@ -142,7 +139,7 @@ export async function reconcileAdoptedBrandMediaImage(
                 ? 'IMAGE_GENERATION_FAILED'
                 : 'IMAGE_RESULT_UNKNOWN'
         }
-      where id=${operation.id} and status='running'`;
+      where id=${operation.id} and (status='running' or (${knownFailure} and status='unknown'))`;
     if (!knownFailure) await recordBrandMediaAiUnknown(tx, ticket, task.id);
   });
 }
