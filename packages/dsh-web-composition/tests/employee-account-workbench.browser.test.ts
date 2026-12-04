@@ -3968,10 +3968,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!publish) throw Error('Missing account directory publisher');
             const snapshot = await readMentionDirectory();
             const roster = snapshot.workspace.employees;
-            function publishEmployees(
+            const originalWorkspace = directory.workspace;
+            const publishEmployees = (
               employees: AccountDirectory['workspace']['employees'],
-              writable = true,
-            ) {
+              writable: AccountDirectory['workspace']['writable'],
+            ) => {
               // The PG title feed also publishes this directory. Keep both
               // publishers on the same roster during the mention assertions.
               directory.workspace = {
@@ -3981,7 +3982,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
               directory.revision++;
               return publish(browserDirectory());
-            }
+            };
             const outdated = mentionMenu.getByRole('option', {
               name: '员工名单已更新',
               exact: true,
@@ -3999,6 +4000,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ({ instanceId }) =>
                     instanceId !== pendingB.employeeInstanceId,
                 ),
+                true,
               );
               await dataEmployee.waitFor({ state: 'hidden' });
               await outdated.waitFor();
@@ -4026,10 +4028,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 node.remove();
                 return effective;
               }, employeeColorPalette.orange.value);
-              await publishEmployees(recolored);
+              await publishEmployees(recolored, true);
               await expect.poll(() => background(swatch)).toBe(orange);
               await materials.and(highlighted).waitFor();
-              await publishEmployees(roster);
+              await publishEmployees(roster, true);
               await expect.poll(() => background(swatch)).toBe(originalColor);
               await page.keyboard.insertText('数据');
               await dataEmployee.hover();
@@ -4048,7 +4050,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                   : employee,
               );
-              await publishEmployees(renamed);
+              await publishEmployees(renamed, true);
               await employeeHeader(/数据分析新名字.*个工作/).waitFor();
               await dataEmployee.waitFor({ state: 'hidden' });
               const renamedEmployee = mentionMenu.getByRole('option', {
@@ -4077,7 +4079,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await mentionMenu.waitFor({ state: 'hidden' });
               expect(await mentionEditor.innerText()).toBe('@数据');
             } finally {
-              await publishEmployees(roster);
+              await publishEmployees(
+                originalWorkspace.employees,
+                originalWorkspace.writable,
+              );
             }
             await page.waitForFunction(
               () =>
