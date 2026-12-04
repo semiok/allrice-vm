@@ -39,6 +39,7 @@ import { useSessionArchive } from './use-session-archive';
 import css from './employee-archive.module.css';
 
 type Archive = ReturnType<typeof useEmployeeArchive>;
+const menuNavigationKeys = new Set(['ArrowUp', 'ArrowDown', 'Home', 'End']);
 
 function MutationFeedback({
   archive,
@@ -99,7 +100,7 @@ export function EmployeeArchiveConfirmation({
         else close();
       }}
     >
-      <DialogContent size="confirm" initialFocus={cancel}>
+      <DialogContent aria-modal="true" size="confirm" initialFocus={cancel}>
         <DialogHeader>
           <DialogTitle className={css.title}>
             归档“{currentTarget.name}”？
@@ -231,11 +232,7 @@ export function EmployeeArchiveDialog({
           if (open) return;
           // The native row menu portals to the document and may leave focus on
           // its trigger. Let that menu consume Escape before closing the list.
-          if (
-            event.reason === 'escape-key' &&
-            (event.event.defaultPrevented ||
-              listRoot.current?.ownerDocument.querySelector('[role="menu"]'))
-          ) {
+          if (event.reason === 'escape-key' && event.event.defaultPrevented) {
             event.cancel();
             event.allowPropagation();
             return;
@@ -245,8 +242,22 @@ export function EmployeeArchiveDialog({
         }}
       >
         <DialogContent
+          aria-modal={sessionArchive.dialogOpen ? undefined : true}
           container={layer}
           inert={sessionArchive.dialogOpen || undefined}
+          onKeyDown={(event) => {
+            const target = event.target;
+            if (
+              menuNavigationKeys.has(event.key) &&
+              target instanceof Element &&
+              (target.closest('[role="menu"]') ||
+                (target.closest('[data-row-key^="session:"]') &&
+                  target.ownerDocument.querySelector('[role="menu"]')))
+            ) {
+              // DSH handles these keys at document level for its portaled row menu.
+              event.preventBaseUIHandler();
+            }
+          }}
         >
           <DialogHeader className={css.header}>
             <DialogTitle className={css.title}>已归档</DialogTitle>

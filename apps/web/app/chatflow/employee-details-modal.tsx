@@ -77,6 +77,9 @@ export function EmployeeDetailsModal({
         }}
       >
         <DialogContent
+          aria-modal="true"
+          aria-label={ariaLabel}
+          aria-labelledby={undefined}
           ref={popup}
           container={portal}
           size={size}
@@ -99,9 +102,7 @@ export function EmployeeDetailsModal({
                 <IconChevronLeftOutlineRegular size={16} />
               </IconButton>
             )}
-            <DialogTitle className={css.dialogTitle} aria-label={ariaLabel}>
-              {title}
-            </DialogTitle>
+            <DialogTitle className={css.dialogTitle}>{title}</DialogTitle>
             {!onBack && (
               <IconButton ref={dismiss} aria-label="关闭" onClick={onClose}>
                 <IconCloseOutlineRegular size={16} />

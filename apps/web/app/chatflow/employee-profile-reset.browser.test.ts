@@ -258,7 +258,13 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(box!.width).toBe(width === 390 ? geometry.viewport - 32 : 560);
         expect(box!.x).toBeCloseTo((geometry.viewport - box!.width) / 2, 0);
         expect(box!.y).toBeGreaterThanOrEqual(16);
-        await focusedWithin(success);
+        await expect
+          .poll(() =>
+            success
+              .locator('footer button')
+              .evaluate((node) => node === document.activeElement),
+          )
+          .toBe(true);
         await success.screenshot({
           path: resolve(
             evidence,

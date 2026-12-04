@@ -57,3 +57,9 @@
 .shortcuts [data-slot='workbench-capability-grid'] {
   grid-auto-rows: minmax(var(--ar-space-10), auto);
 }
+
+/* The nested dialog's own pointer backdrop must sit above employee details. */
+.teamLayer {
+  position: relative;
+  z-index: 1102;
+}

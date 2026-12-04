@@ -57,11 +57,26 @@ export function SessionRenameDialog({
         disablePointerDismissal={busy}
         onOpenChange={(open, event) => {
           if (open) return;
-          if (busy) event.cancel();
-          else onClose();
+          const key = event.event;
+          if (
+            busy ||
+            (event.reason === 'escape-key' &&
+              key instanceof KeyboardEvent &&
+              (key.repeat ||
+                key.altKey ||
+                key.ctrlKey ||
+                key.metaKey ||
+                key.shiftKey ||
+                composition.current?.guards(key)))
+          ) {
+            event.cancel();
+            return;
+          }
+          onClose();
         }}
       >
         <DialogContent
+          aria-modal="true"
           size="confirm"
           initialFocus={input}
           finalFocus={returnFocus ? false : undefined}

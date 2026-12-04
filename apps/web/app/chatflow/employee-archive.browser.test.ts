@@ -1146,9 +1146,13 @@ suite('U1 employee archive lifecycle', () => {
         });
         await titleInput.fill('核对完成');
         await titleInput.dispatchEvent('compositionstart');
+        await titleInput.press('Escape');
+        expect(await rename.isVisible()).toBe(true);
         await titleInput.press('Enter');
         expect(await rename.isVisible()).toBe(true);
         await titleInput.dispatchEvent('compositionend');
+        await titleInput.press('Shift+Escape');
+        expect(await rename.isVisible()).toBe(true);
         await titleInput.press('Enter');
         expect(await rename.isVisible()).toBe(true);
         await titleInput.press('Enter');
@@ -2260,6 +2264,14 @@ suite('U1 employee archive lifecycle', () => {
       expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
         '复制对话编号',
       ]);
+      await f.page.keyboard.press('ArrowDown');
+      await expect
+        .poll(() =>
+          f.page
+            .getByRole('menuitem')
+            .evaluate((node) => node === document.activeElement),
+        )
+        .toBe(true);
       await f.page.keyboard.press('Escape');
       await f.page.getByRole('menuitem').waitFor({ state: 'hidden' });
       expect(await dialog.isVisible()).toBe(true);

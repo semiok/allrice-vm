@@ -182,6 +182,7 @@ async function preset(
     'workbench-dialog-content',
   );
   expect(await dialog.getAttribute('data-size')).toBe(size);
+  expect(await dialog.getAttribute('aria-modal')).toBe('true');
   const box = await dialog.evaluate((node) => {
     const rect = node.getBoundingClientRect();
     const css = getComputedStyle(node);
@@ -317,6 +318,9 @@ export function registerEmployeeManagementBrowserCases() {
           await open('员工详情');
           const details = dialog('Rice员工详情');
           await preset(details, 'default', width);
+          await details
+            .getByRole('heading', { name: 'AI 员工详情', exact: true })
+            .waitFor();
           const persona = details.getByRole('region', { name: '基础与人设' });
           await persona.waitFor();
           expect(
@@ -370,7 +374,9 @@ export function registerEmployeeManagementBrowserCases() {
             await thumb.evaluate((node) => getComputedStyle(node).boxShadow),
           ).not.toBe('none');
           await shot('team-guide');
-          await escape(guide);
+          await page.mouse.click(4, 4);
+          await guide.waitFor({ state: 'detached' });
+          expect(await details.isVisible()).toBe(true);
 
           await details.getByRole('button', { name: '编辑员工' }).click();
           const edit = dialog('编辑人设');

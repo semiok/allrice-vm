@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import {
   Button,
   Dialog,
@@ -40,6 +40,9 @@ export function EmployeeProfileResetDialog({
   const cancel = useRef<HTMLButtonElement>(null);
   const pending = phase === 'pending';
   const success = phase === 'success';
+  useLayoutEffect(() => {
+    if (success) primary.current?.focus({ preventScroll: true });
+  }, [success]);
 
   return (
     <Dialog
@@ -52,6 +55,7 @@ export function EmployeeProfileResetDialog({
       }}
     >
       <DialogContent
+        aria-modal="true"
         size={success ? 'default' : 'confirm'}
         initialFocus={() =>
           (success ? primary.current : cancel.current) ?? true

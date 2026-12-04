@@ -184,6 +184,7 @@ export function EmployeeCreateDialog({
         }}
       >
         <DialogContent
+          aria-modal="true"
           ref={popup}
           initialFocus={() =>
             popup.current?.querySelector<HTMLElement>('[data-employee-name]') ??
