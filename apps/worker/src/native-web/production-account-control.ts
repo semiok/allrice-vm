@@ -3120,6 +3120,13 @@ export function createProductionStageAAccountControl(input: {
                   throw error;
                 });
             }).catch((error: unknown) => {
+              // Egress closes its per-request signal after a delivered reply.
+              if (
+                response.writableFinished &&
+                active.aborted &&
+                error === active.reason
+              )
+                return;
               logGuestReadFailure('delivery', error, active);
               throw error;
             });

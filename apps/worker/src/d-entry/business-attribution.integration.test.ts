@@ -1027,18 +1027,25 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         authenticate: authenticateSession,
         assertOpen: async () => {},
       });
+      const reverseCompleted = vi.fn();
       const server = createServer((req, res) => {
         if (req.url !== '/v1/account-control') {
           void handlers.handle(req, res);
           return;
         }
+        const disconnected = new AbortController();
+        res.once('close', () => disconnected.abort());
+        const active = AbortSignal.any([stop.signal, disconnected.signal]);
         void account.service
-          .resolve(req, f.host, stop.signal, () => {})
+          .resolve(req, f.host, active, () => {})
           .then(async (resolved) => {
-            await resolved.assertCurrent(stop.signal);
-            await resolved.dispatch(res, stop.signal);
+            await resolved.assertCurrent(active);
+            await resolved.dispatch(res, active);
+            reverseCompleted();
           })
-          .catch(() => res.writeHead(502).end());
+          .catch(() => {
+            if (!res.headersSent && !res.destroyed) res.writeHead(502).end();
+          });
       });
       try {
         await account.control.recoverRetained!(
@@ -1084,6 +1091,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             ],
           })})`;
         const readVm = vmStore.read.bind(vmStore);
+        let requests = 0;
         for (const scenario of ['grant', 'revoked', 'session'] as const) {
           const leaseOwner = randomUUID();
           const releaseLease = () => db`update person_virtual_machines
@@ -1157,6 +1165,10 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
                 scenario === 'revoked' ? 3 : 4,
               );
             }
+            const completed = ++requests;
+            await vi.waitFor(() =>
+              expect(reverseCompleted).toHaveBeenCalledTimes(completed),
+            );
           } finally {
             observe.mockRestore();
             await releaseLease();
