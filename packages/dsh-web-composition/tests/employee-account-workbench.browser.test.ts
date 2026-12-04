@@ -5631,6 +5631,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await employeeToggles.click();
           expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
           expect(await analystCard.getAttribute('aria-expanded')).toBe('true');
+          // Switch away and back with the vocational panel unmounted.
+          await analystCard.click();
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('false');
+          await clickSidebarSession(/产品策划.*个工作/, threadId);
+          await pluginShelf.waitFor({ state: 'hidden' });
+          await editor(roots[0]!).waitFor();
+          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await editor(roots[1]!).waitFor();
+          await vocationalNavigation.click();
+          await employeeToggles.click();
+          expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
+          expect(await analystCard.getAttribute('aria-expanded')).toBe('true');
           await pluginShelf
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();

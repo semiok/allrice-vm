@@ -246,7 +246,19 @@ export function bindEmployeeVocationalSkills(
     ctx.slots.register({ name: 'main', key: vocationalSkillsPanel }, Panel),
   );
   const card = bindEmployeeAuthoredSkillCard(ctx, selection);
+  const stopTrackingEmployee = selection.subscribe(() => {
+    const current = selection.getSnapshot();
+    if (!current || current.signal.aborted) return;
+    const { workspaceId, employeeInstanceId } = current.root.target;
+    const saved = expansionByWorkspace.get(workspaceId);
+    if (saved && saved.employeeId !== employeeInstanceId)
+      expansionByWorkspace.set(workspaceId, {
+        employeeId: employeeInstanceId,
+        ids: new Set(saved.ids).add(employeeInstanceId),
+      });
+  });
   return () => {
+    stopTrackingEmployee();
     card();
     main();
   };
@@ -424,11 +436,18 @@ function VocationalView({
       : new Set(saved?.ids).add(employeeInstanceId);
   });
   useLayoutEffect(() => {
+    if (section !== 'employees') return;
     expansionByWorkspace.set(workspaceId, {
       employeeId: employeeInstanceId,
       ids: expanded,
     });
-  }, [workspaceId, employeeInstanceId, expanded, expansionByWorkspace]);
+  }, [
+    section,
+    workspaceId,
+    employeeInstanceId,
+    expanded,
+    expansionByWorkspace,
+  ]);
   const actionInFlight = useRef(false);
   const id = useId();
   const employeeName = employees.find(
