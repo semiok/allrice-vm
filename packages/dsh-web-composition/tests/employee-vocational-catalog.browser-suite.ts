@@ -493,11 +493,17 @@ export function registerVocationalCatalogTests() {
               const { account, active } = observed.inspect();
               return { account, active, generation: observed.generation() };
             });
-          const originalSession = await readSession();
           const draft = page.locator(
             '[data-composer-input][contenteditable="true"]',
           );
           await draft.fill('请保留这段原输入。');
+          const originalSession = await vi.waitFor(async () => {
+            const session = await readSession();
+            expect(session.account).toBe(target.threadId);
+            expect(session.active).toBe(root.nativeSessionId);
+            expect(session.generation).not.toBeNull();
+            return session;
+          });
           let promptRequests = 0;
           page.on('request', (request) => {
             if (
