@@ -185,7 +185,7 @@
   border-color: var(--ar-brand-media-tag-accent);
 }
 .surface .publication-tag[data-tone='warning'] {
-  --ar-brand-media-tag-accent: var(--dsw-alias-state-warn-primary);
+  --ar-brand-media-tag-accent: var(--dsw-alias-state-warn-label);
 }
 .surface .publication-tag[data-tone='success'] {
   --ar-brand-media-tag-accent: var(--dsw-alias-state-success-primary);
