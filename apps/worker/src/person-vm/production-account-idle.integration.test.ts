@@ -734,15 +734,18 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
   beforeAll(async () => {
     fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
-    const gate = createDEntryCutoverGateStore(fixture.db);
-    const plan = {
+    const gate = fixture.db.json({
+      state: 'new-open',
       cutoverId: randomUUID(),
       generation: '41',
       fence: randomUUID(),
       plan: 'a'.repeat(64),
-    };
-    await gate.freeze(plan);
-    await gate.openOnce(plan, 'b'.repeat(64), async () => 'b'.repeat(64));
+      activation: 'b'.repeat(64),
+    });
+    // This suite begins after cutover. Seeding its isolated schema leaves the
+    // database-wide exclusive release lock available to other fixture suites.
+    await fixture.db`insert into allrice_settings (scope_type,key,value)
+      values ('system','d_entry_account_cutover',${gate})`;
   }, 120_000);
 
   afterAll(async () => {
