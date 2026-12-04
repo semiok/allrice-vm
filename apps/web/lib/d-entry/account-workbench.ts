@@ -23,7 +23,7 @@ export interface AccountWorkbenchRoot {
 }
 
 export interface AccountWorkbenchDirectory {
-  readonly workspace: Workspace;
+  readonly workspace: Workspace & { readonly writable?: boolean };
   readonly roots: readonly AccountWorkbenchRoot[];
 }
 

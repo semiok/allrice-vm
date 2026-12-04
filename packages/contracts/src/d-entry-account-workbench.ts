@@ -58,6 +58,7 @@ export const accountDirectorySchema = z.strictObject({
     organizationId: UuidSchema,
     workspaceId: UuidSchema,
     viewerId: UuidSchema,
+    writable: z.boolean().optional(),
     employees: z.array(
       z.object({
         id: UuidSchema,

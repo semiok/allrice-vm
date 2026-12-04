@@ -41,6 +41,7 @@ import type {
 import * as releasedProfile from '../../../apps/worker/src/d-entry/released-profile';
 import {
   authenticateSession,
+  changeEmployeeInstanceLifecycle,
   claimDEntryEmployeeSessionRoot,
   closeDEntryAuthorityFeeds,
   createChatSession,
@@ -2452,6 +2453,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               threadId,
             });
           }
+          const archivedEmployeeName = '已归档测试员工';
+          const archivedEmployee = await createEmployeeInstance(context, {
+            expectedOwnerId: viewerId,
+            workspaceId,
+            requestId: randomUUID(),
+            profile: { name: archivedEmployeeName },
+          });
+          const archiveReceipt = await changeEmployeeInstanceLifecycle(
+            context,
+            archivedEmployee.id,
+            {
+              operation: 'archive',
+              workspaceId,
+              requestId: randomUUID(),
+              expectedRevision: archivedEmployee.revision,
+            },
+          );
+          expect(archiveReceipt.archivedAt).toBeTruthy();
           const { threadId, employeeInstanceId } = directory.roots[0]!;
           const jobId = randomUUID();
           const hostKey = {
@@ -2492,6 +2511,45 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             nativeSessionId,
           });
           const active = lifetime.signal;
+          const mentionScope = { workspaceId, employeeInstanceId, threadId };
+          const readMentionDirectory = () =>
+            readDEntryAccountDirectory(context, mentionScope, vmId, active, {
+              allowArchivedAnchor: true,
+            });
+          const workspaceRoles = await db<
+            { id: string; role: 'admin' | 'member' | 'viewer' }[]
+          >`select id,role from allrice_memberships where user_id=${viewerId}
+            and organization_id=${organizationId} and active`;
+          expect(workspaceRoles.length).toBeGreaterThan(0);
+          try {
+            await db`update allrice_memberships set role='viewer'
+              where id in ${db(workspaceRoles.map(({ id }) => id))}`;
+            expect((await readMentionDirectory()).workspace.writable).toBe(
+              false,
+            );
+          } finally {
+            await db.begin(async (tx) => {
+              for (const { id, role } of workspaceRoles)
+                await tx`update allrice_memberships set role=${role} where id=${id}`;
+            });
+          }
+          const mentionWorkspace = (await readMentionDirectory()).workspace;
+          expect(
+            mentionWorkspace.employees
+              .map(({ instanceId }) => instanceId)
+              .sort(),
+          ).toEqual(
+            directory.workspace.employees
+              .map(({ instanceId }) => instanceId)
+              .sort(),
+          );
+          expect(
+            mentionWorkspace.employees.some(
+              ({ instanceId }) => instanceId === archivedEmployee.id,
+            ),
+          ).toBe(false);
+          directory.workspace.writable = mentionWorkspace.writable;
+          expect(directory.workspace.writable).toBe(true);
           await taskQueue.enqueuePrompt(
             context,
             address(directory.roots[0]!.nativeSessionId),
@@ -3808,6 +3866,234 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(
             (await collectGuidePaints(page, roots[0]!.nativeSessionId)).home,
           ).toEqual([pendingGuide, doubleGuide]);
+          const mentionEditor = editor(roots[0]!);
+          const mentionMenu = page.locator('[data-trigger-menu]');
+          const mentionArtifacts = await createBrowserArtifacts();
+          const dataEmployee = mentionMenu.getByRole('option', {
+            name: '数据分析',
+            exact: true,
+          });
+          const swatch = dataEmployee.locator('[aria-hidden="true"] > span');
+          const mentionLabel = dataEmployee.getByText('数据分析', {
+            exact: true,
+          });
+          const background = (element: Locator) =>
+            element.evaluate((node) => getComputedStyle(node).backgroundColor);
+          const sidebarAvatar = employeeHeader(/数据分析.*个工作/).getByText(
+            '数',
+            { exact: true },
+          );
+          async function exerciseMentionDirectory() {
+            const publish = publishFixtureDirectory;
+            if (!publish) throw Error('Missing account directory publisher');
+            const snapshot = await readMentionDirectory();
+            const roster = snapshot.workspace.employees;
+            const publishEmployees = (
+              employees: AccountDirectory['workspace']['employees'],
+              writable = true,
+            ) =>
+              publish({
+                ...snapshot,
+                revision: ++directory.revision,
+                workspace: { ...snapshot.workspace, employees, writable },
+              });
+            const outdated = mentionMenu.getByRole('option', {
+              name: '员工名单已更新',
+              exact: true,
+            });
+            const highlighted = page.locator('[aria-selected="true"]');
+            try {
+              const materials = mentionMenu.getByRole('option', {
+                name: /^企业资料/,
+              });
+              await materials.hover();
+              await materials.and(highlighted).waitFor();
+              const originalColor = await background(swatch);
+              await publishEmployees(
+                roster.filter(
+                  ({ instanceId }) =>
+                    instanceId !== pendingB.employeeInstanceId,
+                ),
+              );
+              await dataEmployee.waitFor({ state: 'hidden' });
+              await outdated.waitFor();
+              await materials.and(highlighted).waitFor();
+              expect(await mentionEditor.innerText()).toBe('@');
+              const recolored = roster.map((employee) =>
+                employee.instanceId === pendingB.employeeInstanceId
+                  ? {
+                      ...employee,
+                      currentVersion: {
+                        ...employee.currentVersion,
+                        manifest: {
+                          ...employee.currentVersion.manifest,
+                          appearance: { accentColor: 'orange' as const },
+                        },
+                      },
+                    }
+                  : employee,
+              );
+              const orange = await page.evaluate((hex) => {
+                const node = document.createElement('span');
+                node.style.backgroundColor = hex;
+                document.body.append(node);
+                const effective = getComputedStyle(node).backgroundColor;
+                node.remove();
+                return effective;
+              }, employeeColorPalette.orange.value);
+              await publishEmployees(recolored);
+              await expect.poll(() => background(swatch)).toBe(orange);
+              await materials.and(highlighted).waitFor();
+              await publishEmployees(roster);
+              await expect.poll(() => background(swatch)).toBe(originalColor);
+              await page.keyboard.insertText('数据');
+              await dataEmployee.hover();
+              await dataEmployee.and(highlighted).waitFor();
+              const renamed = roster.map((employee) =>
+                employee.instanceId === pendingB.employeeInstanceId
+                  ? {
+                      ...employee,
+                      currentVersion: {
+                        ...employee.currentVersion,
+                        manifest: {
+                          ...employee.currentVersion.manifest,
+                          name: '数据分析新名字',
+                        },
+                      },
+                    }
+                  : employee,
+              );
+              await publishEmployees(renamed);
+              await employeeHeader(/数据分析新名字.*个工作/).waitFor();
+              await dataEmployee.waitFor({ state: 'hidden' });
+              const renamedEmployee = mentionMenu.getByRole('option', {
+                name: '数据分析新名字',
+                exact: true,
+              });
+              await renamedEmployee.waitFor();
+              await outdated.and(highlighted).waitFor();
+              await mentionEditor.press('Enter');
+              await mentionMenu.waitFor({ state: 'hidden' });
+              expect(await mentionEditor.innerText()).toBe('@数据');
+              // Changing the query takes a new snapshot in the native picker.
+              await page.keyboard.insertText('分');
+              await renamedEmployee.waitFor();
+              await dataEmployee.waitFor({ state: 'hidden' });
+              expect(await mentionEditor.innerText()).toBe('@数据分');
+              await publishEmployees(renamed, false);
+              await page.waitForFunction(
+                () =>
+                  window.__ALLRICE_ACCOUNT_WORKBENCH__?.getDirectory()
+                    ?.workspace.writable === false,
+              );
+              await renamedEmployee.waitFor({ state: 'hidden' });
+              await outdated.and(highlighted).waitFor();
+              await mentionEditor.press('Backspace');
+              await mentionMenu.waitFor({ state: 'hidden' });
+              expect(await mentionEditor.innerText()).toBe('@数据');
+            } finally {
+              await publishEmployees(roster);
+            }
+            await page.waitForFunction(
+              () =>
+                window.__ALLRICE_ACCOUNT_WORKBENCH__?.getDirectory()?.workspace
+                  .writable === true,
+            );
+            await page.keyboard.insertText('分析');
+            await dataEmployee.waitFor();
+          }
+          phase = 'employee-mention';
+          await page.setViewportSize({ width: 1440, height: 900 });
+          try {
+            for (const theme of ['dark', 'light'] as const) {
+              await page.emulateMedia({ colorScheme: theme });
+              await page.waitForFunction(
+                (dark) =>
+                  document.body.hasAttribute('data-ds-dark-theme') === dark,
+                theme === 'dark',
+              );
+              await mentionEditor.fill('');
+              await page.keyboard.insertText('@');
+              await dataEmployee.waitFor();
+              await mentionMenu
+                .getByText('文件与文件夹', { exact: true })
+                .waitFor();
+              const headings = await mentionMenu
+                .locator('[role=presentation]')
+                .allTextContents();
+              expect(headings[0]).toBe('AI 员工');
+              expect(headings.slice(1)).toContain('文件与文件夹');
+              expect(
+                await mentionMenu
+                  .getByRole('option', { name: '产品策划', exact: true })
+                  .count(),
+              ).toBe(1);
+              expect(
+                await mentionMenu
+                  .getByRole('option', {
+                    name: archivedEmployeeName,
+                    exact: true,
+                  })
+                  .count(),
+              ).toBe(0);
+              expect(await dataEmployee.innerText()).toBe('数据分析');
+              expect(await swatch.innerText()).toBe('');
+              expect(await background(swatch)).toBe(
+                await background(sidebarAvatar),
+              );
+              const colorBox = (await swatch.boundingBox())!;
+              const nameBox = (await mentionLabel.boundingBox())!;
+              expect(colorBox.width).toBeCloseTo(10);
+              expect(colorBox.height).toBeCloseTo(10);
+              expect(nameBox.x - colorBox.x - colorBox.width).toBeCloseTo(8);
+              expect(colorBox.y + colorBox.height / 2).toBeCloseTo(
+                nameBox.y + nameBox.height / 2,
+              );
+              await page.screenshot({
+                path: join(
+                  mentionArtifacts,
+                  'employee-mention-1440-' + theme + '.png',
+                ),
+                animations: 'disabled',
+              });
+              await page.setViewportSize({ width: 390, height: 844 });
+              await dataEmployee.waitFor({ state: 'visible' });
+              await page.screenshot({
+                path: join(
+                  mentionArtifacts,
+                  'employee-mention-390-' + theme + '.png',
+                ),
+                animations: 'disabled',
+              });
+              await page.setViewportSize({ width: 1440, height: 900 });
+              if (theme === 'light') {
+                await exerciseMentionDirectory();
+                await dataEmployee.click();
+              } else {
+                await page.keyboard.insertText('数据');
+                await expect
+                  .poll(() => mentionMenu.getByRole('option').allTextContents())
+                  .toEqual([expect.stringContaining('数据分析')]);
+                await mentionEditor.press('Enter');
+              }
+              await mentionMenu.waitFor({ state: 'hidden' });
+              await page.keyboard.insertText('汇总结果');
+              expect(
+                (await mentionEditor.innerText()).replaceAll('\u00a0', ' '),
+              ).toBe('@数据分析 汇总结果');
+            }
+          } finally {
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.emulateMedia({ colorScheme: 'light' });
+          }
+          await mentionEditor.fill('');
+          await expectAccountSurfaceLight(page);
+          phase = 'first';
+          console.info(
+            'AI employee mention Chromium evidence:',
+            mentionArtifacts,
+            browser.version(),
+          );
           const originalGuideCard = await guideCard.boundingBox();
           const otherId = directory.roots[1]!.employeeInstanceId;
           await page.evaluate(recordGuidePaints);
@@ -8028,10 +8314,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(guestStatuses.filter(({ status }) => status !== 200)).toEqual(
             [],
           );
+          const legacyMentionReplies = calls.filter(
+            ({ phase, method }) =>
+              phase === 'employee-mention' &&
+              method === 'sessionReferenceResolver/candidates',
+          );
+          expect(legacyMentionReplies.length).toBeGreaterThan(0);
+          expect(
+            legacyMentionReplies.every(({ status }) => status === 404),
+          ).toBe(true);
+          expect(
+            calls.some(
+              ({ phase, method }) =>
+                phase === 'employee-mention' && method === 'session/prompt',
+            ),
+          ).toBe(false);
           expect(
             calls.filter(
               ({ status, wireOk, phase, method }) =>
                 (status !== 200 || wireOk !== true) &&
+                // The existing reference source also searches conversations
+                // for an unquoted @. Account Hosts decline that legacy RPC.
+                !(
+                  phase === 'employee-mention' &&
+                  method === 'sessionReferenceResolver/candidates' &&
+                  status === 404
+                ) &&
                 !(
                   method === 'allrice-ant-collab/read' &&
                   ((phase === 'first' && status === 503) ||
@@ -8054,6 +8362,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
             JSON.stringify({ calls, consoleErrors }),
           ).toEqual([]);
+          expect(
+            guestStatuses.some(
+              ({ method }) => method === 'sessionReferenceResolver/candidates',
+            ),
+          ).toBe(false);
           expect(
             calls.some(({ method }) =>
               method.startsWith('dynamicCordisRunner/'),

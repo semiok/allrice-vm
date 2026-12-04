@@ -1,67 +1,14 @@
 import {
-  DEntryEmployeeWorkspaceSchema,
+  accountDirectorySchema,
   DEntryProfileAddressSchema,
   DEntryProfileGraphSchema,
   DEntryProfileInjectionSchema,
   DEntrySelectionInputSchema,
-  EmployeeAccentColorSchema,
   UuidSchema,
 } from '@allrice/contracts';
 import { z } from 'zod';
 
-const employeeVersion = z.object({
-  id: UuidSchema,
-  manifest: z.object({
-    name: z.string(),
-    description: z.string().optional(),
-    appearance: z
-      .object({ accentColor: EmployeeAccentColorSchema.optional() })
-      .optional(),
-  }),
-});
-
-const root = DEntryEmployeeWorkspaceSchema.omit({ cwd: true }).extend({
-  threadId: UuidSchema,
-  nativeSessionId: z.string().min(1).max(256),
-});
-
-/** AllRice projection from the current account Host. Native IDs are outputs.
- * revision advances within one account document, including across reconnects. */
-export const accountDirectorySchema = z.strictObject({
-  revision: z.int().nonnegative(),
-  workspace: z.strictObject({
-    organizationId: UuidSchema,
-    workspaceId: UuidSchema,
-    viewerId: UuidSchema,
-    employees: z.array(
-      z.object({
-        id: UuidSchema,
-        instanceId: UuidSchema,
-        employeeId: UuidSchema,
-        isDefault: z.boolean(),
-        currentVersion: employeeVersion,
-        versions: z.array(employeeVersion),
-      }),
-    ),
-    sessions: z.array(
-      z.object({
-        id: UuidSchema,
-        ownerId: UuidSchema,
-        title: z.string(),
-        employeeAssignmentId: UuidSchema,
-        employeeInstanceId: UuidSchema.optional(),
-        employeeVersionId: UuidSchema,
-        visibility: z.literal('private'),
-        updatedAt: z.string(),
-        archivedAt: z.null(),
-        pinnedAt: z.string().nullable().optional(),
-        running: z.boolean().optional(),
-        teamSession: z.boolean().optional(),
-      }),
-    ),
-  }),
-  roots: z.array(root),
-});
+export { accountDirectorySchema } from '@allrice/contracts';
 
 export const accountBootstrapSchema = z.strictObject({
   accountId: UuidSchema,
