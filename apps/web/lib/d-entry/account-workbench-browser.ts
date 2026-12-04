@@ -39,7 +39,7 @@ import {
   profileDownloadLimits,
   sealedProfileBundleFetch,
 } from './profile-download';
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   publishScheduleDirectory,
   scheduleManagerSignal,
@@ -444,6 +444,54 @@ export function createAccountWorkbenchBrowser(
     return request('rpc', fields, active);
   }
 
+  const teamSessions = new Map<
+    string,
+    { threadId: string; signal: AbortSignal }
+  >();
+  const historyAddress = z.object({
+    payload: z.object({
+      args: z.object({
+        request: z.union([
+          z.object({
+            address: z.object({
+              kind: z.literal('session'),
+              sessionId: z.string(),
+            }),
+          }),
+          z.object({ sessionId: z.string() }),
+        ]),
+      }),
+    }),
+  });
+  const nativeHistory = (request: unknown) => {
+    const parsed = historyAddress.safeParse(request);
+    if (!parsed.success) return;
+    const address = parsed.data.payload.args.request;
+    const id =
+      'address' in address ? address.address.sessionId : address.sessionId;
+    const scope = teamSessions.get(id);
+    if (scope && !scope.signal.aborted) return scope.threadId;
+  };
+  function teamHttpThread(endpoint: string, envelope: string) {
+    if (
+      !teamSessions.size ||
+      (endpoint !== 'session/page' && endpoint !== 'session/attachment')
+    )
+      return;
+    try {
+      return nativeHistory(JSON.parse(envelope));
+    } catch {
+      // A malformed envelope is still rejected by the normal RPC parser.
+    }
+  }
+  const streamOpen = z
+    .object({
+      type: z.literal('open'),
+      endpoint: z.literal('session/follow'),
+      payload: z.object({ args: z.looseObject({}) }),
+    })
+    .loose();
+
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
     signal,
@@ -468,18 +516,41 @@ export function createAccountWorkbenchBrowser(
         scopeId: accountId,
         headers: { ...headers, 'x-allrice-account-id': accountId },
         lifetime: signal,
-        onSessionChanged: refreshDirectory,
-        onEmployeeChanged: refreshDirectory,
+        onSessionChanged: () => void refreshDirectory(),
+        onEmployeeChanged: () => void refreshDirectory(),
       },
       openEmployeeSettings() {},
     },
     openThread,
+    retainTeamHistory(root, nativeSessionId, caller) {
+      const scoped = AbortSignal.any([signal, caller]);
+      scoped.throwIfAborted();
+      if (!isHostSelectionCurrent(root)) throw Error('Team unavailable');
+      const view = { threadId: root.threadId, signal: scoped };
+      teamSessions.set(nativeSessionId, view);
+      scoped.addEventListener(
+        'abort',
+        () => {
+          if (teamSessions.get(nativeSessionId) === view)
+            teamSessions.delete(nativeSessionId);
+        },
+        { once: true },
+      );
+    },
     async readDelegation(id, caller) {
       const reply = await request('delegation', { id, workspaceId }, caller);
       if (!reply.ok) throw Error('Delegation unavailable');
       return DEntryDelegationStatusSchema.parse(await reply.json());
     },
     async readDelegationTeam(root, caller) {
+      const active = AbortSignal.any([signal, caller]);
+      while (openingThread) await waitForAcknowledgement(openingThread, active);
+      if (!sameSelection(catalogSelection, root))
+        throw Error('Team unavailable');
+      if (catalogFocus || !isHostSelectionCurrent(root))
+        await waitForCatalogFocus(syncCatalogSelection(), active);
+      active.throwIfAborted();
+      if (!isHostSelectionCurrent(root)) throw Error('Team unavailable');
       const reply = await request(
         'delegation',
         {
@@ -489,7 +560,24 @@ export function createAccountWorkbenchBrowser(
         caller,
       );
       if (!reply.ok) throw Error('Team unavailable');
-      return DEntryDelegationTeamSchema.parse(await reply.json());
+      const team = DEntryDelegationTeamSchema.parse(await reply.json());
+      // A newly delegated root can reach the team read before the account
+      // directory. Read the directory without changing the focused session.
+      if (
+        [team.lead, ...team.tasks].some(
+          (member) =>
+            directory.isWorkspace(member) &&
+            !findAccountWorkbenchRoot(
+              directory.principal,
+              directory.getDirectory(),
+              member,
+            ),
+        )
+      ) {
+        await refreshDirectory(caller);
+        caller.throwIfAborted();
+      }
+      return team;
     },
     onSelectionStarted,
     onSelectionFocused: focusSelection,
@@ -567,8 +655,8 @@ export function createAccountWorkbenchBrowser(
     },
   };
 
-  function refreshDirectory() {
-    void request('status', { workspaceId })
+  function refreshDirectory(caller?: AbortSignal) {
+    return request('status', { workspaceId }, caller)
       .then(async (reply) => {
         if (reply.ok && !signal.aborted)
           directory.publish(accountDirectorySchema.parse(await reply.json()));
@@ -693,7 +781,12 @@ export function createAccountWorkbenchBrowser(
         };
         if (endpoint.data === 'session/modelCatalog')
           return readModelCatalog(fields, init.signal);
-        return request('rpc', fields, init.signal);
+        const teamThreadId = teamHttpThread(fields.endpoint, fields.envelope);
+        return request(
+          'rpc',
+          teamThreadId ? { ...fields, teamThreadId } : fields,
+          init.signal,
+        );
       },
       createWebSocket(input) {
         signal.throwIfAborted();
@@ -711,7 +804,30 @@ export function createAccountWorkbenchBrowser(
           organizationId,
           workspaceId,
         }).toString();
-        const connecting = new WebSocket(url);
+        class AccountSocket extends WebSocket {
+          override send(data: Parameters<WebSocket['send']>[0]) {
+            if (teamSessions.size && typeof data === 'string') {
+              let decoded: unknown;
+              try {
+                decoded = JSON.parse(data);
+              } catch {
+                return super.send(data);
+              }
+              const frame = streamOpen.safeParse(decoded);
+              const teamThreadId = frame.success && nativeHistory(frame.data);
+              if (frame.success && teamThreadId) {
+                return super.send(
+                  JSON.stringify({
+                    ...frame.data,
+                    payload: { ...frame.data.payload, teamThreadId },
+                  }),
+                );
+              }
+            }
+            return super.send(data);
+          }
+        }
+        const connecting = new AccountSocket(url);
         socket = connecting;
         connecting.addEventListener('message', (event) => {
           if (

@@ -3,7 +3,6 @@ import {
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
   DEntryDelegationTeamRequestSchema,
-  DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
   UuidSchema,
   accountAttachmentBinary,
@@ -239,14 +238,29 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== fields.workspaceId
         )
           throw new DataAccessError('authorization_denied');
-        const view = await readDEntryWorkerJson(
-          await requestAccountWorkbench(input, operation, fields),
-          (value) =>
-            'id' in fields
-              ? DEntryDelegationStatusSchema.parse(value)
-              : DEntryDelegationTeamSchema.parse(value),
+        const upstream = await requestAccountWorkbench(
+          input,
+          operation,
+          fields,
         );
-        return reply(Response.json(view));
+        if ('id' in fields) {
+          const view = await readDEntryWorkerJson(
+            upstream,
+            DEntryDelegationStatusSchema.parse,
+          );
+          return reply(Response.json(view));
+        }
+        // The Worker validates its team board and owns the authorized write.
+        // Keep the original response stream and avoid a second buffered copy.
+        return reply(
+          new Response(upstream.body, {
+            status: upstream.status,
+            headers: {
+              'content-type':
+                upstream.headers.get('content-type') ?? 'application/json',
+            },
+          }),
+        );
       }
       case 'status': {
         const fields = accountStatusSchema.parse(await request.json());

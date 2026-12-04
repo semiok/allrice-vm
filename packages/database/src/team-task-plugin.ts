@@ -17,6 +17,10 @@ import { withDedicatedCallerTransaction } from './business-runtime/caller-transa
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import {
+  dEntryAuthorityChannel,
+  dEntryTeamTaskPluginChange,
+} from './d-entry-authority-channel.ts';
 import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
 
 const grantSchema = z.strictObject({
@@ -232,6 +236,10 @@ export function changeTeamTaskPlugin(
       on conflict(scope_type,scope_id,key) do update
       set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()
       returning id`;
+    await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
+      'schema',current_schema(),'table',${dEntryTeamTaskPluginChange}::text,'id',null,
+      'organizationId',${identity.organizationId}::text,'workspaceId',null,
+      'personId',${identity.personId}::text)::text)`;
     await tx`insert into allrice_audit_events
       (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
       values(${identity.organizationId},${identity.workspaceId},${identity.personId},

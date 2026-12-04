@@ -1,4 +1,6 @@
+/* global AbortSignal */
 import { access, mkdir, rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { argv } from 'node:process';
@@ -22,13 +24,14 @@ export const inject = [
 
 async function publish(file, value) {
   const path = join(fixture, file);
-  await writeFile(path + '.tmp', JSON.stringify(value));
-  await rename(path + '.tmp', path);
+  const pending = path + '.' + randomUUID();
+  await writeFile(pending, JSON.stringify(value));
+  await rename(pending, path);
 }
 
 export function apply(
   ctx,
-  { thirdEmployee = false, sidebarSchedules = false } = {},
+  { thirdEmployee = false, sidebarSchedules = false, teamLeadSession } = {},
 ) {
   ctx.skills.register({
     name: 'alphaear-stock',
@@ -234,7 +237,34 @@ export function apply(
           referenceTitle,
         });
       }
-      await publish('account-workbench.json', { roots, schedules });
+      let teamLead;
+      if (teamLeadSession) {
+        const workspace = await ctx.workspaceRegistry.create(
+          join(fixture, '..', 'workspace'),
+          '产品策划',
+        );
+        await workspace.attachSession(teamLeadSession);
+        teamLead = {
+          employee: 'a',
+          nativeWorkspaceId: workspace.id,
+          nativeSessionId: teamLeadSession,
+        };
+        for (const root of roots.slice(1)) {
+          const text =
+            root.employee === 'b' ? '请核对报告里的数字。' : '请整理实验记录。';
+          const result = await ctx.sessionController.prompt(
+            {
+              sessionId: root.nativeSessionId,
+              requestId: randomUUID(),
+              mode: 'queue',
+              content: [{ type: 'text', text }],
+            },
+            AbortSignal.timeout(5000),
+          );
+          if (!result.accepted) throw Error('Native colleague prompt denied');
+        }
+      }
+      await publish('account-workbench.json', { roots, schedules, teamLead });
     })().catch((error) =>
       publish('account-workbench.json', { error: String(error) }),
     );
