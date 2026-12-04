@@ -14,7 +14,10 @@ import { Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { EmployeeSkillLayer } from '../../../apps/web/app/chatflow/employee-skills-host';
 import { focusEmployeeSkillDialog } from '../../../apps/web/app/chatflow/employee-skill-source-form';
-import { EmployeeVocationalDialog } from './employee-vocational-dialog';
+import {
+  EmployeeVocationalDialog,
+  useVocationalEscapeGuard,
+} from './employee-vocational-dialog';
 import css from './employee-vocational-catalog.module.css';
 
 const sources = [
@@ -144,6 +147,7 @@ export function EmployeeVocationalSkillLayer({
   layer: EmployeeSkillLayer;
   returnFocus(): HTMLElement | null;
 }) {
+  const ignoreEscape = useVocationalEscapeGuard();
   useEffect(
     () => () => {
       // A Host read can dismiss the layer and disable its opener in one update.
@@ -171,7 +175,11 @@ export function EmployeeVocationalSkillLayer({
       open
       onOpenChange={(open, event) => {
         if (open) return;
-        if (layer.blocked) event.cancel();
+        if (
+          layer.blocked ||
+          (event.reason === 'escape-key' && ignoreEscape(event.event))
+        )
+          event.cancel();
         else layer.onBack();
       }}
     >

@@ -1,4 +1,4 @@
-import { Button } from '@allrice/ui/workbench';
+import { Badge, Button } from '@allrice/ui/workbench';
 import {
   IconAgentPresetOutlineRegular,
   IconEditOutlineRegular,
@@ -32,15 +32,15 @@ export function EmployeeVocationalPluginCard({
   const install = actions.find(({ label }) => label === '安装');
   const configure = actions.find(({ label }) => label === '启用到员工…');
   const primary = open ?? install ?? configure;
-  const action = actions.length
+  const action = primary
     ? {
         status: open
           ? ('enabled' as const)
           : install
             ? ('available' as const)
             : ('installed' as const),
-        run: primary?.onClick ?? onDetails,
-        busy: primary?.disabled ?? actions[0]?.disabled,
+        run: primary.onClick,
+        busy: primary.disabled,
       }
     : undefined;
   const Icon =
@@ -56,6 +56,7 @@ export function EmployeeVocationalPluginCard({
       source={
         <>
           <span>AllRice 官方</span>
+          {configure && !open && status === '未启用' && <Badge>{status}</Badge>}
           {actions
             .filter((item) => item !== primary)
             .map(({ label, disabled, onClick }) => (

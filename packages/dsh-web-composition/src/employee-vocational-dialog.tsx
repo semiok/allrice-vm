@@ -9,9 +9,38 @@ import {
   DialogTitle,
   IconButton,
 } from '@allrice/ui/workbench';
-import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
-import type { ReactNode } from 'react';
+import {
+  IconCloseOutlineRegular,
+  observeComposition,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import { useEffect, useRef, type ReactNode } from 'react';
 import css from './employee-vocational-catalog.module.css';
+
+export function useVocationalEscapeGuard() {
+  const composition = useRef<ReturnType<typeof observeComposition> | null>(
+    null,
+  );
+  useEffect(() => {
+    const observer = observeComposition(document);
+    composition.current = observer;
+    return () => {
+      observer.dispose();
+      composition.current = null;
+    };
+  }, []);
+
+  return (event: KeyboardEvent) => {
+    const composing = composition.current?.guards(event) ?? event.isComposing;
+    return (
+      composing ||
+      event.repeat ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    );
+  };
+}
 
 export function EmployeeVocationalDialog({
   title,
@@ -34,12 +63,17 @@ export function EmployeeVocationalDialog({
   footer?: ReactNode;
   children: ReactNode;
 }) {
+  const ignoreEscape = useVocationalEscapeGuard();
   return (
     <Dialog
       open
       onOpenChange={(open, event) => {
         if (open) return;
-        if (blocked) event.cancel();
+        if (
+          blocked ||
+          (event.reason === 'escape-key' && ignoreEscape(event.event))
+        )
+          event.cancel();
         else onClose();
       }}
     >

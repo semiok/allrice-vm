@@ -70,7 +70,10 @@ import { EmployeeManagedApplicationPlugins } from './employee-team-task-plugin';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
 import { EmployeeVocationalAvatar } from './employee-vocational-avatar';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
-import { EmployeeVocationalDialog } from './employee-vocational-dialog';
+import {
+  EmployeeVocationalDialog,
+  useVocationalEscapeGuard,
+} from './employee-vocational-dialog';
 import { EmployeeVocationalSkillLayer } from './employee-vocational-skill-layer';
 import css from './employee-vocational-catalog.module.css';
 
@@ -287,6 +290,7 @@ function VocationalPage({
   children: ReactNode;
   heading?: Ref<HTMLHeadingElement>;
 }) {
+  const ignoreEscape = useVocationalEscapeGuard();
   return (
     <section
       className={css.page}
@@ -295,7 +299,7 @@ function VocationalPage({
         if (
           event.key !== 'Escape' ||
           event.defaultPrevented ||
-          event.nativeEvent.isComposing ||
+          ignoreEscape(event.nativeEvent) ||
           (event.target instanceof Element &&
             event.target.closest('[role="dialog"]'))
         )
@@ -975,7 +979,11 @@ function VocationalView({
             if (next) setSkillFilter(next.value);
           }}
         >
-          <TabsList aria-label="通用技能筛选" className={css.skillFilters}>
+          <TabsList
+            aria-label="通用技能筛选"
+            className={css.skillFilters}
+            activateOnFocus
+          >
             {filterTabs.map(({ value, label }) => (
               <TabsTrigger key={value} value={value}>
                 {label}
@@ -1239,7 +1247,11 @@ function VocationalView({
             setSection(next);
           }}
         >
-          <TabsList aria-label="职业技能类型" className={css.tabs}>
+          <TabsList
+            aria-label="职业技能类型"
+            className={css.tabs}
+            activateOnFocus
+          >
             {sections.map(([value, label]) => (
               <TabsTrigger key={value} value={value}>
                 {tabLabel(label, counts[value])}

@@ -62,6 +62,11 @@ async function capture(
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth),
       ).toBe(width);
+      expect(
+        await page
+          .locator('section[aria-label="职业技能"]')
+          .evaluate((element) => element.scrollWidth - element.clientWidth),
+      ).toBeLessThanOrEqual(0);
       if (options.columns !== undefined) {
         const grid = locator.locator('[data-slot="workbench-capability-grid"]');
         expect(
@@ -519,6 +524,7 @@ export function registerVocationalCatalogTests() {
             exact: true,
           });
           const tabs = shelf.getByRole('tablist', { name: '职业技能类型' });
+          const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
           const select = (name: RegExp) =>
             tabs.getByRole('tab', { name }).click();
           const card = (name: string) =>
@@ -556,6 +562,27 @@ export function registerVocationalCatalogTests() {
               .getByRole('button', { name: '安装', exact: true })
               .count(),
           ).toBe(0);
+          await tabs
+            .getByRole('tab', { name: /^通用技能 / })
+            .press('ArrowRight');
+          expect(
+            await tabs
+              .getByRole('tab', { name: /^工作流程 / })
+              .getAttribute('aria-selected'),
+          ).toBe('true');
+          await select(/^通用技能 /);
+          await filters
+            .getByRole('tab', { name: /^全部 / })
+            .press('ArrowRight');
+          const installedFilter = filters.getByRole('tab', {
+            name: /^已安装 /,
+          });
+          expect(await installedFilter.getAttribute('aria-selected')).toBe(
+            'true',
+          );
+          expect(await card('前端设计').count()).toBe(0);
+          await installedFilter.press('Home');
+          await card('前端设计').waitFor();
           await capture(page, shelf, out, 'skills', { columns: 3 });
           const outline = card('前端设计').getByRole('button', {
             name: '安装',
@@ -634,6 +661,12 @@ export function registerVocationalCatalogTests() {
             .getByRole('tab', { name: 'GitHub 导入', exact: true })
             .click();
           await repo.fill(repository);
+          await repo.press('Shift+Escape');
+          expect(await repo.inputValue()).toBe(repository);
+          await repo.dispatchEvent('compositionstart');
+          await repo.dispatchEvent('compositionend');
+          await repo.press('Escape');
+          expect(await repo.inputValue()).toBe(repository);
           try {
             await sourceDialog
               .getByRole('button', { name: '读取仓库', exact: true })
@@ -641,7 +674,7 @@ export function registerVocationalCatalogTests() {
             await sourceDialog
               .getByText('正在读取…', { exact: true })
               .waitFor();
-            expect(previews).toBe(1);
+            await expect.poll(() => previews).toBe(1);
             expect(
               await sourceDialog.evaluate((node) =>
                 node.contains(document.activeElement),
@@ -677,6 +710,20 @@ export function registerVocationalCatalogTests() {
           const confirmation = dialog('确认添加');
           await confirmation.getByText('翻译校对', { exact: true }).waitFor();
           expect(await confirmation.getAttribute('aria-modal')).toBe('true');
+          await confirmation.press('Shift+Escape');
+          expect(await confirmation.isVisible()).toBe(true);
+          await page.keyboard.down('Escape');
+          try {
+            await sourceDialog.waitFor();
+            await page.keyboard.down('Escape');
+            expect(await repo.inputValue()).toBe(repository);
+          } finally {
+            await page.keyboard.up('Escape');
+          }
+          await sourceDialog
+            .getByRole('button', { name: '读取仓库', exact: true })
+            .click();
+          await confirmation.getByText('翻译校对', { exact: true }).waitFor();
           expect(confirmations).toBe(0);
           await confirmation
             .getByRole('button', { name: '确认添加', exact: true })
@@ -688,7 +735,6 @@ export function registerVocationalCatalogTests() {
           await installedImport
             .getByRole('button', { name: '完成', exact: true })
             .click();
-          const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
           await filters
             .getByRole('tab', { name: '我的添加 1', exact: true })
             .click();
@@ -778,8 +824,16 @@ export function registerVocationalCatalogTests() {
           await media
             .getByRole('button', { name: '为当前员工启用', exact: true })
             .waitFor();
+          await media.getByText('未启用', { exact: true }).waitFor();
+          expect(
+            await media
+              .getByRole('button', { name: '打开', exact: true })
+              .count(),
+          ).toBe(0);
           const configure = dialog('启用到员工');
-          await card('子智能体')
+          const child = card('子智能体');
+          await child.getByText('未启用', { exact: true }).waitFor();
+          await child
             .getByRole('button', { name: '已安装', exact: true })
             .click();
           await configure.waitFor();
@@ -854,7 +908,7 @@ export function registerVocationalCatalogTests() {
             .getByRole('button', { name: '读取仓库', exact: true })
             .click();
           await sourceDialog.waitFor({ state: 'hidden' });
-          expect(previews).toBe(2);
+          expect(previews).toBe(3);
           await expect
             .poll(() =>
               page.evaluate(() => ({
