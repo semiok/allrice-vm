@@ -13,6 +13,7 @@ import type {
   ConversationViewsProps,
 } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { SidebarRightTabInfo } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {
   PropsRenderFactories,
   PropsRenderSlots,
@@ -49,6 +50,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 const tabKind = 'allrice-team-conversation';
 const resourcePrefix = 'dsh-resource://allrice-team-conversation/';
+const loadingText = '正在读取会话';
+const unavailableText = '暂时无法查看这段会话。';
 export const EmployeeDelegationReadOnly = createContext(false);
 
 type Member = DEntryDelegationTeam['lead'];
@@ -66,10 +69,17 @@ type HeldConversation = {
   unavailable(): void;
 };
 
-function LoadingConversation() {
+function ConversationStatus({
+  children,
+  loading = false,
+}: {
+  children: string;
+  loading?: boolean;
+}) {
   return (
-    <p role="status">
-      <StateDot state="ongoing" /> 正在读取会话
+    <p className={css.conversationStatus} role="status">
+      {loading && <StateDot state="ongoing" />}
+      <span>{children}</span>
     </p>
   );
 }
@@ -84,15 +94,19 @@ function Conversation({
   unavailable(): void;
 }) {
   const session = reference.binding.session;
-  const { openState } = useSyncExternalStore(
+  const { openState, blank, removed, running } = useSyncExternalStore(
     (listener) => session.subscribe(listener),
     () => session.getSnapshot(),
   );
+  const failed = removed || openState === 'error';
   useEffect(() => {
-    if (openState === 'error') unavailable();
-  }, [openState, unavailable]);
-  if (openState === 'error') return <p role="status">暂时无法读取这段会话。</p>;
-  if (openState !== 'open') return <LoadingConversation />;
+    if (failed) unavailable();
+  }, [failed, unavailable]);
+  if (failed) return <ConversationStatus>{unavailableText}</ConversationStatus>;
+  if (openState !== 'open')
+    return <ConversationStatus loading>{loadingText}</ConversationStatus>;
+  if (blank && !running)
+    return <ConversationStatus>这段会话还没有消息。</ConversationStatus>;
   return (
     <EmployeeDelegationReadOnly.Provider value={true}>
       <SessionProvider session={reference}>
@@ -118,7 +132,11 @@ export function bindEmployeeDelegationSidebar(
   ctx: Context,
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    'getDirectory' | 'subscribeDirectory' | 'principal' | 'retainTeamHistory'
+    | 'getDirectory'
+    | 'subscribeDirectory'
+    | 'principal'
+    | 'readDelegationTeam'
+    | 'retainTeamHistory'
   >,
   selection: EmployeeAccountSelection,
   dock: EmployeeTeamTaskDock,
@@ -127,7 +145,11 @@ export function bindEmployeeDelegationSidebar(
 ) {
   const opened = new WeakMap<
     EmployeeAccountActiveRoot,
-    Map<string, ConversationTab>
+    Map<string, ConversationTab | null>
+  >();
+  const restoring = new WeakMap<
+    EmployeeAccountActiveRoot,
+    Promise<DEntryDelegationTeam>
   >();
   const attachments = 'conversation.input.attachments';
   const attachmentEntry = () =>
@@ -167,7 +189,7 @@ export function bindEmployeeDelegationSidebar(
   function forget(target: ConversationTab) {
     const tabs = opened.get(target.source);
     if (tabs?.get(target.member.threadId) === target) {
-      tabs.delete(target.member.threadId);
+      tabs.set(target.member.threadId, null);
       target.stop.abort();
       publish();
     }
@@ -183,36 +205,138 @@ export function bindEmployeeDelegationSidebar(
       ? root
       : undefined;
   };
-  const selected = () => {
+  function currentRoot(sessionId?: string) {
     const current = selection.getSnapshot();
-    const state = dock.getSnapshot();
     return !lifetime.aborted &&
       current &&
       !current.signal.aborted &&
-      state.root === current &&
-      (state.granted || isTeamSession(current.root.target.threadId))
+      (sessionId === undefined ||
+        sessionId === current.root.target.nativeSessionId)
       ? current
       : null;
-  };
+  }
 
-  function resolve(address: string) {
+  function hasTeam(current: EmployeeAccountActiveRoot) {
+    const state = dock.getSnapshot();
+    return (
+      state.root === current &&
+      (state.granted || isTeamSession(current.root.target.threadId))
+    );
+  }
+
+  function selected(sessionId?: string) {
+    const current = currentRoot(sessionId);
+    return current && hasTeam(current) ? current : null;
+  }
+
+  function memberThread(address: string, current: EmployeeAccountActiveRoot) {
     if (!address.startsWith(resourcePrefix)) return;
     const [owner, threadId, extra] = address
       .slice(resourcePrefix.length)
       .split('/');
-    const current = selected();
     if (
-      !current ||
       owner !== current.root.target.threadId ||
       !threadId ||
       threadId === owner ||
       extra !== undefined
     )
       return;
+    return threadId;
+  }
+
+  function resolve(address: string, sessionId?: string) {
+    const current = currentRoot(sessionId);
+    if (!current) return;
+    const threadId = memberThread(address, current);
+    if (!threadId) return null;
+    if (!hasTeam(current)) {
+      const state = dock.getSnapshot();
+      return state.root !== current || state.busy ? undefined : null;
+    }
     const target = opened.get(current)?.get(threadId);
-    if (!target || (target.root && target.root !== findRoot(target.member)))
-      return;
+    if (target?.root && target.root !== findRoot(target.member)) return null;
     return target;
+  }
+
+  function tabsFor(source: EmployeeAccountActiveRoot) {
+    const existing = opened.get(source);
+    if (existing) return existing;
+    const tabs = new Map<string, ConversationTab | null>();
+    opened.set(source, tabs);
+    return tabs;
+  }
+
+  function remember(source: EmployeeAccountActiveRoot, member: Member) {
+    const tabs = tabsFor(source);
+    const root = findRoot(member);
+    const existing = tabs.get(member.threadId);
+    if (existing && existing.root === root) return;
+    if (existing) forget(existing);
+    if (member.workspaceId === source.root.target.workspaceId && !root) {
+      tabs.set(member.threadId, null);
+    } else {
+      const labels = new Set([...tabs.values()].map((tab) => tab?.label));
+      let label = member.employeeName;
+      for (let index = 2; labels.has(label); index++)
+        label = member.employeeName + ' · ' + index;
+      tabs.set(member.threadId, {
+        member,
+        root,
+        source,
+        label,
+        stop: new AbortController(),
+      });
+    }
+    publish();
+  }
+
+  function readForRestore(source: EmployeeAccountActiveRoot) {
+    const existing = restoring.get(source);
+    if (existing) return existing;
+    const pending = port
+      .readDelegationTeam?.(
+        source.root.target,
+        AbortSignal.any([source.signal, lifetime]),
+      )
+      ?.finally(() => restoring.delete(source));
+    if (pending) restoring.set(source, pending);
+    return pending;
+  }
+
+  async function restore(
+    source: EmployeeAccountActiveRoot,
+    threadId: string,
+    tabSignal: AbortSignal,
+  ) {
+    const tabs = tabsFor(source);
+    if (tabs.has(threadId) || tabSignal.aborted) return;
+    // rc.2 keeps the address in the source session's layout. The address is
+    // a lookup hint. Read the team again to establish the new Host selection's
+    // history scope before retaining any member or displaying their name.
+    const team = await readForRestore(source)?.catch(() => undefined);
+    if (tabSignal.aborted || selected() !== source || tabs.has(threadId))
+      return;
+    const members = team ? [team.lead, ...team.tasks] : [];
+    const parent = source.root.target;
+    const ownsTeam = members.some(
+      (member) =>
+        member.threadId === parent.threadId &&
+        member.nativeSessionId === parent.nativeSessionId &&
+        member.workspaceId === parent.workspaceId &&
+        member.employeeInstanceId === parent.employeeInstanceId,
+    );
+    const member =
+      ownsTeam &&
+      members.find(
+        (row) =>
+          row.threadId === threadId &&
+          row.nativeSessionId !== parent.nativeSessionId,
+      );
+    if (member) remember(source, member);
+    else {
+      tabs.set(threadId, null);
+      publish();
+    }
   }
 
   const subscribe = (listener: () => void) => {
@@ -227,6 +351,21 @@ export function bindEmployeeDelegationSidebar(
       offDock();
     };
   };
+
+  function useTarget(tab: SidebarRightTabInfo['tab'], sessionId: string) {
+    const source = useSyncExternalStore(subscribe, () => selected(sessionId));
+    const { contentId, signal, visible, actions } = tab;
+    const target = useSyncExternalStore(subscribe, () =>
+      resolve(contentId, sessionId),
+    );
+    useEffect(() => {
+      if (!source || !visible || signal.aborted) return;
+      const threadId = memberThread(contentId, source);
+      if (!threadId) actions.close();
+      else if (target === undefined) void restore(source, threadId, signal);
+    }, [source, contentId, signal, visible, actions, target]);
+    return target;
+  }
 
   ctx.effect(() =>
     ctx.sidebarRightTabs.register({
@@ -244,12 +383,12 @@ export function bindEmployeeDelegationSidebar(
       { name: 'sidebar.right.pane.tab.title', key: tabKind },
       function DelegationTabTitle({
         useTabInfo,
+        sessionId,
       }: PropsRuntime<'sidebar.right.pane.tab.title'>) {
         const { tab } = useTabInfo();
-        return useSyncExternalStore(
-          subscribe,
-          () => resolve(tab.contentId)?.label ?? '协作会话',
-        );
+        const target = useTarget(tab, sessionId);
+        if (target === undefined) return loadingText;
+        return target?.label ?? tab.title;
       },
     ),
   );
@@ -264,13 +403,12 @@ export function bindEmployeeDelegationSidebar(
       },
       function DelegationTab({
         useTabInfo,
+        sessionId,
         ...slots
       }: PropsRuntime<'sidebar.right.pane.tab'> &
         PropsRenderSlots<'allrice.team.conversation'>) {
         const { tab } = useTabInfo();
-        const target = useSyncExternalStore(subscribe, () =>
-          resolve(tab.contentId),
-        );
+        const target = useTarget(tab, sessionId);
         const id = target?.member.nativeSessionId as
           SessionReference['sessionId'] | undefined;
         const known = useSyncExternalStore(
@@ -361,17 +499,18 @@ export function bindEmployeeDelegationSidebar(
           };
         }, [target, id, known, tab.signal, tab.navigation.revision]);
 
-        if (!target) return <p role="status">暂时无法查看这段会话。</p>;
         return (
           <div className={css.transcript} data-team-conversation="">
-            {held?.target === target && !held.signal.aborted ? (
+            {target === null ? (
+              <ConversationStatus>{unavailableText}</ConversationStatus>
+            ) : held && held.target === target && !held.signal.aborted ? (
               <Conversation
                 {...slots}
                 reference={held.reference}
                 unavailable={held.unavailable}
               />
             ) : (
-              <LoadingConversation />
+              <ConversationStatus loading>{loadingText}</ConversationStatus>
             )}
           </div>
         );
@@ -408,7 +547,7 @@ export function bindEmployeeDelegationSidebar(
   return {
     releaseForMain(source: EmployeeAccountActiveRoot, nativeSessionId: string) {
       for (const target of opened.get(source)?.values() ?? []) {
-        if (target.member.nativeSessionId === nativeSessionId) forget(target);
+        if (target?.member.nativeSessionId === nativeSessionId) forget(target);
       }
     },
     update(source: EmployeeAccountActiveRoot, team: DEntryDelegationTeam) {
@@ -418,6 +557,7 @@ export function bindEmployeeDelegationSidebar(
         [team.lead, ...team.tasks].map((member) => [member.threadId, member]),
       );
       for (const target of current.values()) {
+        if (!target) continue;
         const member = members.get(target.member.threadId);
         if (
           !member ||
@@ -454,25 +594,7 @@ export function bindEmployeeDelegationSidebar(
         if (binding) ctx.get('conversation')?.input.for(binding.ctx)?.focus();
         return;
       }
-      const tabs = opened.get(current) ?? new Map<string, ConversationTab>();
-      opened.set(current, tabs);
-      const existing = tabs.get(member.threadId);
-      if (!existing || existing.root !== root) {
-        if (existing) forget(existing);
-        const label = member.employeeName;
-        const labels = new Set([...tabs.values()].map((tab) => tab.label));
-        let unique = label;
-        for (let index = 2; labels.has(unique); index++)
-          unique = label + ' · ' + index;
-        tabs.set(member.threadId, {
-          member,
-          root,
-          source: current,
-          label: unique,
-          stop: new AbortController(),
-        });
-        publish();
-      }
+      remember(current, member);
       ctx.sidebarRight.openResource(
         resourcePrefix + current.root.target.threadId + '/' + member.threadId,
         { kind: tabKind, preferNewPane: false },
