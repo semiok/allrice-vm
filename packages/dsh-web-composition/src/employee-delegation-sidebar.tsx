@@ -159,7 +159,6 @@ export function bindEmployeeDelegationSidebar(
   read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
 ) {
   const teams = new WeakMap<EmployeeAccountActiveRoot, SourceTeam>();
-  const grantEpochs = new WeakMap<EmployeeAccountActiveRoot, string>();
   const histories = new WeakMap<ConversationTab, TeamHistory>();
   const attachments = 'conversation.input.attachments';
   const attachmentEntry = () =>
@@ -442,20 +441,25 @@ export function bindEmployeeDelegationSidebar(
     const target = useSyncExternalStore(subscribe, () =>
       resolve(contentId, sessionId),
     );
+    const team = useSyncExternalStore(
+      subscribe,
+      () => source && teams.get(source),
+    );
     useEffect(() => {
       if (!source || signal.aborted) return;
       const threadId = memberThread(contentId, source);
       if (!threadId) actions.close();
       else if (visible && target === undefined)
         void restore(source, threadId, signal);
-    }, [source, contentId, signal, visible, actions, target]);
+    }, [source, contentId, signal, visible, actions, target, team]);
     return target;
   }
 
-  function withdrawTeam(source: EmployeeAccountActiveRoot) {
+  function withdrawTeam(source: EmployeeAccountActiveRoot, renew = false) {
     const state = teams.get(source);
     if (!state) return;
     teams.delete(source);
+    if (renew) teamFor(source);
     state.stop.abort();
     for (const target of state.tabs.values())
       if (target && target !== 'read-failed') target.stop.abort();
@@ -467,7 +471,15 @@ export function bindEmployeeDelegationSidebar(
       const current = currentRoot();
       if (current && !hasTeam(current)) withdrawTeam(current);
     };
-    const offDock = dock.subscribe(withdraw);
+    const offDock = dock.subscribe(() => {
+      const { root, granted, busy } = dock.getSnapshot();
+      if (!root || root.signal.aborted || lifetime.aborted) return;
+      // A settled dock publication may reflect a new grant epoch even when
+      // `granted` stays true. Use the dock's accepted updates, including for
+      // the owning root of a visible native child.
+      if (granted && !busy) withdrawTeam(root, true);
+      else if (!hasTeam(root)) withdrawTeam(root);
+    });
     const offDirectory = port.subscribeDirectory(withdraw);
     return () => {
       offDock();
@@ -706,11 +718,6 @@ export function bindEmployeeDelegationSidebar(
 
   return {
     readTeam,
-    observeGrant(source: EmployeeAccountActiveRoot, epoch: string) {
-      const previous = grantEpochs.get(source);
-      grantEpochs.set(source, epoch);
-      if (previous !== undefined && previous !== epoch) withdrawTeam(source);
-    },
     releaseForMain(source: EmployeeAccountActiveRoot, nativeSessionId: string) {
       for (const target of teams.get(source)?.tabs.values() ?? []) {
         if (

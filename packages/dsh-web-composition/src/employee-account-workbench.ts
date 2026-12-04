@@ -793,44 +793,22 @@ export function bindEmployeeAccountWorkbench(
       };
       const employeeName = (id: string) =>
         employeeFor(id)?.currentVersion.manifest.name;
-      const antCollab = port.antCollab;
-      const teamDock = antCollab
-        ? bindEmployeeAntCollab(
-            native,
-            async (root, wanted, signal, beforeDispatch) => {
-              // Team grants belong to the root even while its native child is visible.
-              const source = selected;
-              const result = await antCollab(
-                root,
-                wanted,
-                signal,
-                beforeDispatch,
-              );
-              if (
-                source?.root.target === root &&
-                !signal.aborted &&
-                selected === source &&
-                activeRoot() === source.root
-              )
-                teamSidebar?.observeGrant(source, result.grantEpoch);
-              return result;
+      const teamDock = port.antCollab
+        ? bindEmployeeAntCollab(native, port.antCollab, {
+            subscribe,
+            getSnapshot() {
+              const root = activeRoot();
+              const id = nativeSelection.selected();
+              if (!root || !id) return null;
+              if (id === root.target.nativeSessionId) return selected;
+              const child = native.sessions.binding(id)?.session.getSnapshot()
+                .subagent?.address;
+              return child?.parentSessionId === root.target.nativeSessionId &&
+                child.childSessionId === id
+                ? selected
+                : null;
             },
-            {
-              subscribe,
-              getSnapshot() {
-                const root = activeRoot();
-                const id = nativeSelection.selected();
-                if (!root || !id) return null;
-                if (id === root.target.nativeSessionId) return selected;
-                const child = native.sessions.binding(id)?.session.getSnapshot()
-                  .subagent?.address;
-                return child?.parentSessionId === root.target.nativeSessionId &&
-                  child.childSessionId === id
-                  ? selected
-                  : null;
-              },
-            },
-          )
+          })
         : undefined;
       if (teamDock && port.readDelegationTeam) {
         const isTeamSession = (threadId: string) =>

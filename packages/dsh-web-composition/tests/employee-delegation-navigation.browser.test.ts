@@ -922,6 +922,34 @@ async function assertTeamRestored(
   await closeMenu();
   await reply.waitFor();
 
+  // A grant renewal also retires a still-pending restore from the same root.
+  await away();
+  const staleRoster = Promise.withResolvers<void>();
+  reads.hold = staleRoster.promise;
+  before = reads.sources.length;
+  try {
+    await back();
+    await expect
+      .poll(() => reads.sources.slice(before))
+      .toEqual([first.threadId]);
+    await status('正在读取会话', true);
+    reads.hold = undefined;
+    reads.removeColleague = true;
+    await page.evaluate(() => window.__delegationNavigation.rotateTeamGrant());
+    await expect
+      .poll(() => reads.sources.slice(before), { timeout: 5000 })
+      .toEqual([first.threadId, first.threadId]);
+    await status(unavailable);
+  } finally {
+    reads.hold = undefined;
+    staleRoster.resolve();
+  }
+  expect(await tab.count()).toBe(0);
+  await expect.poll(retainCount).toBe(0);
+  reads.removeColleague = false;
+  await show('数据分析');
+  await reply.waitFor();
+
   // A revoke/regrant pair can be observed only as a new grant epoch.
   reads.removeColleague = true;
   before = reads.sources.length;
