@@ -75,6 +75,7 @@ export function createProductionAccountIdle(input: {
   const pending = new Set<PendingBrowserCheck>();
   type BrowserCarrier = Pick<DEntryAccountHostKey, 'personId' | 'vmId'>;
   const browserCarriers = new Set<BrowserCarrier>();
+  const admittingBrowsers = new Set<BrowserCarrier>();
   const upgradeBrowserFences = new Map<
     string,
     { vmId: string; connected: boolean }
@@ -133,7 +134,7 @@ export function createProductionAccountIdle(input: {
     const fence = upgradeBrowserFences.get(binding.personId);
     if (
       (fence?.vmId === binding.vmId && fence.connected) ||
-      [...browserCarriers].some(
+      [...browserCarriers, ...admittingBrowsers].some(
         (connected) =>
           connected.personId === binding.personId &&
           connected.vmId === binding.vmId,
@@ -170,6 +171,21 @@ export function createProductionAccountIdle(input: {
     let disconnect: (() => void) | undefined;
     const carrier: DEntryAccountDocument = {
       ...document,
+      async assertCurrent(context, signal) {
+        if (disconnect) return document.assertCurrent(context, signal);
+        const { personId, vmId } = document;
+        if (upgradeBrowserFences.get(personId)?.vmId === vmId)
+          throw new PersonVmError('LEASE_CONFLICT');
+        const admission = { personId, vmId };
+        admittingBrowsers.add(admission);
+        try {
+          await document.assertCurrent(context, signal);
+        } finally {
+          // HTTP completes its 101 synchronously after the authority Promise
+          // chain. Keep this attempt visible until that chain has resumed.
+          setImmediate(() => admittingBrowsers.delete(admission)).unref();
+        }
+      },
       setConnected(connected) {
         document.setConnected?.(connected);
         if (connected) disconnect ??= connectBrowserCarrier(document);

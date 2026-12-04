@@ -25,7 +25,7 @@ import {
 import type { StageAAccountControlPort } from '../../native-web/account-runtime.js';
 import {
   joinAccountUpgradeReads,
-  readAccountUpgrade,
+  withAccountUpgradeDatabase,
   sampleAccountUpgrade,
 } from './account-upgrade-read.js';
 import {
@@ -40,7 +40,7 @@ async function readActivity(
   owner: string,
   signal: AbortSignal,
 ) {
-  await readAccountUpgrade(
+  await withAccountUpgradeDatabase(
     getDatabase(),
     signal,
     async (sql) => {
@@ -175,6 +175,8 @@ export function withAccountUpgradeAuthority(
       await tx`set local statement_timeout = '2000ms'`;
       await assertDEntryCutoverAdmission(tx, 'account');
       await requireCurrentPlatformAdmin(context, tx);
+      // The first read may have waited on an otherwise unchanged login row.
+      await requireCurrentPlatformAdmin(context, tx, false);
       active.throwIfAborted();
       await dispatch(active);
     },

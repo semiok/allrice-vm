@@ -8,6 +8,7 @@ import {
   DEntryAccountHostLeaseBusy,
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
+  createDEntryAccountHostStore,
   getDatabase,
   isDEntryFirstEmployee,
   requireDEntryNativeIdentity,
@@ -37,7 +38,11 @@ import { accountControlDiagnostic } from '../native-web/startup-diagnostic.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import { createAccountUpgradeActivity } from './host-lifecycle/account-upgrade-drain.js';
-import { withAccountUpgradeDetachReceipt } from './host-lifecycle/account-upgrade-receipt.js';
+import { withAccountUpgradeDatabase } from './host-lifecycle/account-upgrade-read.js';
+import {
+  isAccountUpgradeStop,
+  withAccountUpgradeDetachReceipt,
+} from './host-lifecycle/account-upgrade-receipt.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
 import type { createProductionPersonVmAuthority } from './production-authority.js';
 
@@ -96,9 +101,10 @@ export function createProductionAccountWorkbench(input: {
   async function readPhysicalStop(
     host: Parameters<NonNullable<RuntimeOptions['readPhysicalStop']>>[0],
     signal: AbortSignal,
+    store = input.store,
   ) {
     signal.throwIfAborted();
-    const proof = await input.store.readPhysicalStop(host);
+    const proof = await store.readPhysicalStop(host);
     signal.throwIfAborted();
     return proof;
   }
@@ -392,11 +398,18 @@ export function createProductionAccountWorkbench(input: {
     },
     async confirmPhysicalStop(binding: PersonVmBinding, signal: AbortSignal) {
       idle.forget(binding.personId);
-      const row = await input.store.read(binding.personId);
-      if (!row || !sameDEntryAccountVm(row.key, binding)) return;
-      const proof = await readPhysicalStop(row.key, signal);
-      if (proof && !(await input.store.confirmStopped(proof)))
-        throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
+      const confirm = async (store: DEntryAccountHostStore) => {
+        const row = await store.read(binding.personId);
+        if (!row || !sameDEntryAccountVm(row.key, binding)) return;
+        const proof = await readPhysicalStop(row.key, signal, store);
+        if (proof && !(await store.confirmStopped(proof)))
+          throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
+      };
+      if (isAccountUpgradeStop())
+        return withAccountUpgradeDatabase(getDatabase(), signal, (sql) =>
+          confirm(createDEntryAccountHostStore(sql)),
+        );
+      await confirm(input.store);
     },
     close() {
       if (closing) return closing;

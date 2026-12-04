@@ -95,12 +95,11 @@ import {
 } from './host-lifecycle/account-upgrade-drain.js';
 import {
   createAccountUpgradeReaders,
-  readAccountUpgrade,
+  withAccountUpgradeDatabase,
 } from './host-lifecycle/account-upgrade-read.js';
 import {
   AccountUpgradeVmStore,
   createAccountUpgradeLeaseFence,
-  isAccountUpgradeStop,
 } from './host-lifecycle/account-upgrade-receipt.js';
 import type {
   ProductionAccountControlService,
@@ -853,15 +852,7 @@ export function createProductionPersonVmHost(input: {
         // Keep the current scheduler responsible for any committed wake.
         if (wakeAt !== null) throw new PersonVmError('ACTIVITY_UNKNOWN');
       };
-      const openSql = () => {
-        if (input.account && isAccountUpgradeStop())
-          return createDedicatedDatabase(trustedDatabase, {
-            max: 1,
-            lockTimeoutMs: 500,
-            statementTimeoutMs: 1500,
-          });
-        return createDedicatedDatabase(trustedDatabase);
-      };
+      const openSql = () => createDedicatedDatabase(trustedDatabase);
       const storeModel = createPostgresModelGatewayStore(
         trustedDatabase,
         (notify, onListen) => {
@@ -1957,8 +1948,10 @@ export function createProductionPersonVmHost(input: {
           const authorize = async (current: AbortSignal) => {
             current.throwIfAborted();
             if (accountWorkbench)
-              await readAccountUpgrade(trustedDatabase, current, (sql) =>
-                requireCurrentPlatformAdmin(context, sql, false),
+              await withAccountUpgradeDatabase(
+                trustedDatabase,
+                current,
+                (sql) => requireCurrentPlatformAdmin(context, sql, false),
               );
             else
               await requireCurrentPlatformAdmin(

@@ -26,7 +26,7 @@ export async function sampleAccountUpgrade<T>(
   }
 }
 
-export async function readAccountUpgrade<T>(
+export async function withAccountUpgradeDatabase<T>(
   database: Sql,
   signal: AbortSignal,
   read: (sql: Sql) => Promise<T>,
@@ -40,7 +40,9 @@ export async function readAccountUpgrade<T>(
     statementTimeoutMs: 1500,
   });
   let closing: Promise<void> | undefined;
-  const close = () => (closing ??= sql.end({ timeout: 0 }));
+  // Let PG deliver its bounded statement/lock result before we release the
+  // caller. The extra second is for a lost transport or unfinished connect.
+  const close = () => (closing ??= sql.end({ timeout: 2.5 }));
   const abort = addAbortListener(active, () => void close().catch(() => {}));
   try {
     const result = await read(sql);
@@ -65,7 +67,7 @@ export function createAccountUpgradeReaders(
   ) {
     const scope = activityRead.getStore();
     if (!scope) return ordinary();
-    const pending = readAccountUpgrade(database, scope.signal, sample);
+    const pending = withAccountUpgradeDatabase(database, scope.signal, sample);
     scope.pending.push(pending);
     return pending;
   }

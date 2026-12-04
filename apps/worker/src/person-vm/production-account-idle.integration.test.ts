@@ -650,6 +650,7 @@ async function openBrowser(input: {
   >['assertEligible'];
   unexpected: () => Promise<never>;
   waitForDirectory?: Promise<void>;
+  waitForHandshake?: false;
 }) {
   const { host } = input;
   const scope = {
@@ -730,9 +731,10 @@ async function openBrowser(input: {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   };
   try {
-    await once(peer, input.waitForDirectory ? 'open' : 'message', {
-      signal: AbortSignal.timeout(5_000),
-    });
+    if (input.waitForHandshake !== false)
+      await once(peer, input.waitForDirectory ? 'open' : 'message', {
+        signal: AbortSignal.timeout(5_000),
+      });
     return { peer, close, track };
   } catch (error) {
     await close();
@@ -774,7 +776,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       workspace: principal.task.scope.workspaceId,
     };
     const openSql = () => database.createDedicatedDatabase(db);
-    const store = new PostgresPersonVmStore(openSql);
+    const store = new AccountUpgradeVmStore(openSql);
     const h = harness(store);
     h.advance(Date.now() - h.now().getTime());
     const { binding } = await running(h, vmContext(tenant.org, tenant.user));
@@ -885,6 +887,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       tenant,
       idle,
       store,
+      vm,
       drain,
       native,
       schedule: () => {
@@ -1033,6 +1036,51 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     }
   });
 
+  it('declines drain while the real socket is checking authority before HTTP 101', async () => {
+    const f = await setup();
+    const login = await createSession(f.host.personId);
+    const checking = deferred();
+    const admit = deferred();
+    const browser = await openBrowser({
+      host: f.host,
+      signal: vmSignal(),
+      idle: f.idle,
+      workspaceId: f.tenant.workspace,
+      token: login.token,
+      async assertCurrent() {
+        checking.resolve();
+        await admit.promise;
+      },
+      async assertEligible() {},
+      async unexpected() {
+        throw Error('Unexpected browser operation');
+      },
+      waitForHandshake: false,
+    });
+    const opened = once(browser.peer, 'open', {
+      signal: AbortSignal.timeout(5000),
+    });
+    void opened.catch(() => {});
+    try {
+      await Promise.race([
+        checking.promise,
+        opened.then(() => {
+          throw Error('Browser was admitted before its check');
+        }),
+      ]);
+      await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+      expect(browser.peer.readyState).toBe(WebSocket.CONNECTING);
+      admit.resolve();
+      await opened;
+      expect(browser.peer.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      admit.resolve();
+      await browser.close();
+      await revokeSession(login.token);
+    }
+  });
+
   it('refuses a once schedule which delivers between native activity and the inactive catalog row', async () => {
     const f = await setup();
     f.native.readIdleSample
@@ -1078,28 +1126,31 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
 
   it('joins a cancelled Host proof and releases physical admission while the SQL blocker still holds its lock', async () => {
     const f = await setup();
-    const locked = deferred();
+    const locked = deferred<number>();
     const release = deferred();
     const blocker = f.db.begin(async (tx) => {
+      const [process] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
       await tx`lock table allrice_d_entry_account_hosts in access exclusive mode`;
-      locked.resolve();
+      locked.resolve(process!.pid);
       await release.promise;
     });
-    void blocker.catch(() => locked.resolve());
+    void blocker.catch(locked.reject);
     const cancellation = new AbortController();
-    await locked.promise;
+    const blockedBy = await locked.promise;
+    const waiting = () => f.db`select pid from pg_stat_activity
+      where wait_event_type='Lock' and ${blockedBy}::int=any(pg_blocking_pids(pid))`;
     const attempt = f.drain({ signal: cancellation.signal });
     void attempt.catch(() => {});
     try {
-      await vi.waitFor(
-        async () =>
-          expect(
-            (await f.store.read(f.host.personId))?.leaseOwner,
-          ).toBeTruthy(),
-        { timeout: 1000 },
-      );
+      await vi.waitFor(async () => expect(await waiting()).toHaveLength(1), {
+        timeout: 1000,
+        interval: 15,
+      });
       cancellation.abort();
       await expect(attempt).rejects.toBeDefined();
+      expect(await waiting()).toHaveLength(0);
       expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
       expect(f.native.readIdleSample).not.toHaveBeenCalled();
       expect(f.h.log).not.toContain('native:stop');
@@ -1188,77 +1239,86 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     expect(await f.account.readPhysicalStop(f.host)).toBeNull();
   });
 
-  it('recovers two interrupted terminal saves only with evidence from each detached disk lease', async () => {
-    const f = await setup();
-    await f.db`create function v1_drop_terminal_connection() returns trigger language plpgsql as $$
+  it.each(['local', 'successor'] as const)(
+    'recovers two interrupted terminal saves through %s ownership',
+    async (lane) => {
+      const f = await setup();
+      await f.db`create function v1_drop_terminal_connection() returns trigger language plpgsql as $$
       begin
         perform pg_terminate_backend(pg_backend_pid());
         return new;
       end;
     $$`;
-    await f.db`create trigger v1_drop_terminal_connection before update on person_virtual_machines
+      await f.db`create trigger v1_drop_terminal_connection before update on person_virtual_machines
       for each row when (old.phase='running' and new.phase='stopped') execute function v1_drop_terminal_connection()`;
-    const verifyDetached = vi.fn(async () =>
-      expect(f.h.mounts.has(f.host.vmId)).toBe(false),
-    );
-    const newWorker = () =>
-      new PersonVmService({
-        ...f.h.options,
-        store: new AccountUpgradeVmStore(
-          () => database.createDedicatedDatabase(f.db),
-          createAccountUpgradeLeaseFence(f.db, verifyDetached),
-        ),
-        disk: withAccountUpgradeDetachReceipt(f.h.disk, () => f.db),
-        observeOwnedStop: f.confirmStop,
-      });
-    async function assertInterrupted() {
-      const orphan = await f.store.read(f.host.personId);
-      expect(orphan).toMatchObject({ phase: 'running', diskRetained: true });
-      expect(orphan?.leaseOwner).toBeTruthy();
-      expect(f.h.mounts.has(f.host.vmId)).toBe(false);
-      expect(f.h.disks.has(f.host.vmId)).toBe(true);
-      expect(await f.account.readPhysicalStop(f.host)).toBeNull();
-      expect(
-        await f.db`select request_id from person_vm_audit where vm_id=${f.host.vmId}
+      const verifyDetached = vi.fn(async () =>
+        expect(f.h.mounts.has(f.host.vmId)).toBe(false),
+      );
+      const newWorker = () =>
+        new PersonVmService({
+          ...f.h.options,
+          store: new AccountUpgradeVmStore(
+            () => database.createDedicatedDatabase(f.db),
+            createAccountUpgradeLeaseFence(f.db, verifyDetached),
+          ),
+          disk: withAccountUpgradeDetachReceipt(f.h.disk, () => f.db),
+          observeOwnedStop: f.confirmStop,
+        });
+      async function assertInterrupted() {
+        const orphan = await f.store.read(f.host.personId);
+        expect(orphan).toMatchObject({ phase: 'running', diskRetained: true });
+        expect(orphan?.leaseOwner).toBeTruthy();
+        expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+        expect(f.h.disks.has(f.host.vmId)).toBe(true);
+        expect(await f.account.readPhysicalStop(f.host)).toBeNull();
+        expect(
+          await f.db`select request_id from person_vm_audit where vm_id=${f.host.vmId}
         and action='stop.account-upgrade-detach' order by id desc limit 1`,
-      ).toEqual([{ request_id: orphan!.leaseOwner }]);
-      return orphan!.leaseOwner!;
-    }
-    const expire = (owner: string) => f.db`update person_virtual_machines
+        ).toEqual([{ request_id: orphan!.leaseOwner }]);
+        return orphan!.leaseOwner!;
+      }
+      const expire = (owner: string) => f.db`update person_virtual_machines
       set lease_owner=${owner},lease_expires_at=now()-interval '1 minute' where person_id=${f.host.personId}`;
-    let events = 0;
-    try {
-      await expect(f.drain()).rejects.toBeDefined();
-      const first = await assertInterrupted();
-      const successor = newWorker();
-      const recover = () =>
-        successor.recoverJoinedIdleStop(f.binding, vmSignal());
-      await expire(randomUUID());
-      await expect(recover()).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
-      expect(verifyDetached).not.toHaveBeenCalled();
-      await expire(first);
-      events = f.h.log.length;
-      await expect(recover()).rejects.toBeDefined();
-      const second = await assertInterrupted();
-      expect(second).not.toBe(first);
-      await expire(second);
-    } finally {
-      await f.db`drop trigger v1_drop_terminal_connection on person_virtual_machines`;
-      await f.db`drop function v1_drop_terminal_connection()`;
-    }
-    await expect(
-      newWorker().recoverJoinedIdleStop(f.binding, vmSignal()),
-    ).resolves.toBe(true);
-    expect(verifyDetached).toHaveBeenCalledTimes(2);
-    expect(verifyDetached).toHaveBeenLastCalledWith(
-      { vmId: f.host.vmId, tier: 'warm' },
-      expect.any(AbortSignal),
-    );
-    expect(f.h.log.slice(events)).not.toContain('native:stop');
-    expect(f.h.mounts.has(f.host.vmId)).toBe(false);
-    expect(await f.account.readPhysicalStop(f.host)).toMatchObject({
-      kind: 'vm-stopped',
-      host: f.host,
-    });
-  });
+      let events = 0;
+      try {
+        await expect(f.drain()).rejects.toBeDefined();
+        const first = await assertInterrupted();
+        // A different store must reject a token unrelated to the joined detach.
+        const successor = newWorker();
+        const recover = () =>
+          successor.recoverJoinedIdleStop(f.binding, vmSignal());
+        await expire(randomUUID());
+        await expect(recover()).rejects.toMatchObject({
+          code: 'LEASE_CONFLICT',
+        });
+        expect(verifyDetached).not.toHaveBeenCalled();
+        await expire(first);
+        events = f.h.log.length;
+        const retry = lane === 'local' ? f.vm : successor;
+        await expect(
+          retry.recoverJoinedIdleStop(f.binding, vmSignal()),
+        ).rejects.toBeDefined();
+        const second = await assertInterrupted();
+        expect(second).not.toBe(first);
+        await expire(second);
+      } finally {
+        await f.db`drop trigger v1_drop_terminal_connection on person_virtual_machines`;
+        await f.db`drop function v1_drop_terminal_connection()`;
+      }
+      await expect(
+        newWorker().recoverJoinedIdleStop(f.binding, vmSignal()),
+      ).resolves.toBe(true);
+      expect(verifyDetached).toHaveBeenCalledTimes(lane === 'local' ? 1 : 2);
+      expect(verifyDetached).toHaveBeenLastCalledWith(
+        { vmId: f.host.vmId, tier: 'warm' },
+        expect.any(AbortSignal),
+      );
+      expect(f.h.log.slice(events)).not.toContain('native:stop');
+      expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+      expect(await f.account.readPhysicalStop(f.host)).toMatchObject({
+        kind: 'vm-stopped',
+        host: f.host,
+      });
+    },
+  );
 });
