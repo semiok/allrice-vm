@@ -163,11 +163,117 @@ export async function readDEntryDelegationEmployee(
   };
 }
 
-type TeamDelivery = {
+type HistoryRoot = Pick<
+  DEntryAccountDirectory['roots'][number],
+  'threadId' | 'nativeSessionId'
+>;
+type CheckHistoryDelivery = () => void;
+
+type TeamRead = {
   targetThreadId?: string;
   directoryRoots?: DEntryAccountDirectory['roots'];
-  write(team: DEntryDelegationTeam, ordinaryRoots: ReadonlySet<string>): void;
+  write?(
+    team: DEntryDelegationTeam,
+    ordinaryRoots: ReadonlySet<string>,
+    assertLive: CheckHistoryDelivery,
+  ): void;
 };
+
+function assertAccountHistoryContext(
+  context: RequestContext,
+  host: DEntryAccountHostKey,
+) {
+  if (
+    context.actor.type !== 'user' ||
+    context.actor.id !== host.personId ||
+    context.organizationId !== host.organizationId ||
+    !context.sessionId
+  )
+    throw new DataAccessError('authorization_denied');
+}
+
+async function lockAccountHistoryRoots(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  roots: readonly HistoryRoot[],
+) {
+  const ids = [...new Set(roots.map(({ threadId }) => threadId))];
+  const rows = await tx<
+    { thread_id: string; native_session_id: string }[]
+  >`select n.thread_id,n.native_session_id
+    from allrice_d_entry_employee_sessions n
+    join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
+      and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
+      and s.employee_instance_id=n.employee_instance_id and s.archived_at is null
+      and s.visibility='private' and s.execution_generation='4.0'
+    join allrice_employee_instances i on i.id=n.employee_instance_id
+      and i.owner_id=n.person_id and i.organization_id=n.organization_id and i.workspace_id=n.workspace_id
+      and i.archived_at is null
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.active and a.user_id=n.person_id
+      and a.organization_id=n.organization_id and a.workspace_id=n.workspace_id
+    join allrice_employees e on e.id=a.employee_id and e.status='active'
+      and e.organization_id=n.organization_id and e.workspace_id=n.workspace_id
+    where n.person_id=${host.personId} and n.organization_id=${host.organizationId}
+      and n.vm_id=${host.vmId} and n.parent_native_session_id is null
+      and n.thread_id=any(${ids}::uuid[])
+    order by n.thread_id for share of n,s,i,a,e`;
+  const locked = new Map(
+    rows.map((row) => [row.thread_id, row.native_session_id]),
+  );
+  return (root: HistoryRoot) =>
+    locked.get(root.threadId) === root.nativeSessionId;
+}
+
+async function historyDeliveryCheck(
+  tx: TransactionSql,
+  context: RequestContext,
+  host: DEntryAccountHostKey,
+  signal: AbortSignal,
+) {
+  // The login row is held by readContentPrincipal. The monotonic deadline
+  // conservatively includes transit from the database and serialization work.
+  const checkedAt = performance.now();
+  const [login] = await tx<{ remaining: number }[]>`select
+    (1000 * extract(epoch from (expires_at - clock_timestamp())))::double precision as remaining
+    from allrice_sessions where id=${context.sessionId} and user_id=${host.personId}
+      and revoked_at is null`;
+  return () => {
+    signal.throwIfAborted();
+    if (!login || performance.now() - checkedAt >= login.remaining)
+      throw new DataAccessError('authorization_denied');
+  };
+}
+
+export async function publishDEntryAccountHistoryCatalog(
+  context: RequestContext,
+  host: DEntryAccountHostKey,
+  directory: DEntryAccountDirectory['roots'],
+  signal: AbortSignal,
+  write: (roots: ReadonlySet<string>, assertLive: CheckHistoryDelivery) => void,
+) {
+  assertAccountHistoryContext(context, host);
+  return getDatabase().begin('isolation level repeatable read', async (tx) => {
+    signal.throwIfAborted();
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    if (
+      !(await readContentPrincipal(context, tx, true))?.writable ||
+      !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
+    )
+      throw new DataAccessError('authorization_denied');
+    await assertDEntryAccountHostWriter(tx, host, true, true);
+    const inScope = directory.filter(
+      (root) => root.workspaceId === context.workspaceId,
+    );
+    const isLocked = await lockAccountHistoryRoots(tx, host, inScope);
+    const assertLive = await historyDeliveryCheck(tx, context, host, signal);
+    write(
+      new Set(inScope.filter(isLocked).map(({ threadId }) => threadId)),
+      assertLive,
+    );
+  });
+}
 
 /** Read account delegation roots without opening a native scope. A delivery
  * callback runs synchronously while its source and recipient are still pinned. */
@@ -176,16 +282,10 @@ export async function readDEntryDelegationTeam(
   host: DEntryAccountHostKey,
   threadId: string,
   signal: AbortSignal,
-  delivery?: TeamDelivery,
+  read?: TeamRead,
 ) {
   const deny = () => new DataAccessError('authorization_denied');
-  if (
-    context.actor.type !== 'user' ||
-    context.actor.id !== host.personId ||
-    context.organizationId !== host.organizationId ||
-    !context.sessionId
-  )
-    throw deny();
+  assertAccountHistoryContext(context, host);
   return getDatabase().begin('isolation level repeatable read', async (tx) => {
     signal.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
@@ -269,7 +369,7 @@ export async function readDEntryDelegationTeam(
           organizationId: host.organizationId,
           personId: host.personId,
         },
-        delivery !== undefined,
+        read?.write !== undefined,
       ))
     )
       throw deny();
@@ -281,7 +381,7 @@ export async function readDEntryDelegationTeam(
     const leadRoot = delegated ? upstream : selected;
     const lead = leadRoot && (await participant(leadRoot));
     if (!lead || !leadRoot) throw deny();
-    const [activity] = delivery?.targetThreadId
+    const [activity] = read?.targetThreadId
       ? []
       : await tx<{ running: boolean }[]>`
       select exists (
@@ -314,7 +414,7 @@ export async function readDEntryDelegationTeam(
       where q.person_id=${host.personId} and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
         and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
         and q.input->'delegation'->>'nativeSessionId'=${leadRoot.nativeSessionId}
-        ${delivery?.targetThreadId ? tx`and q.thread_id=${delivery.targetThreadId}` : tx``}
+        ${read?.targetThreadId ? tx`and q.thread_id=${read.targetThreadId}` : tx``}
       order by q.position desc`;
     const tasks = [];
     for (const member of members) {
@@ -334,64 +434,28 @@ export async function readDEntryDelegationTeam(
       leadRunning: activity?.running === true,
       tasks,
     });
-    if (delivery) {
+    if (read?.write) {
       if (
         !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
       )
         throw deny();
 
-      // Recheck both the team and any buffered ordinary catalog roots under the
-      // same locks. A removed ordinary session is simply omitted.
+      // Both team roots and ordinary roots must still exist at write time.
       const required = [selected, lead, ...tasks];
-      const rootsToPublish = [
-        ...new Set(
-          [...required, ...(delivery.directoryRoots ?? [])].map(
-            ({ threadId }) => threadId,
-          ),
-        ),
-      ];
-      const rows = await tx<
-        { thread_id: string; native_session_id: string }[]
-      >`select n.thread_id,n.native_session_id
-        from allrice_d_entry_employee_sessions n
-        join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
-          and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
-          and s.employee_instance_id=n.employee_instance_id and s.archived_at is null
-          and s.visibility='private' and s.execution_generation='4.0'
-        join allrice_employee_instances i on i.id=n.employee_instance_id
-          and i.owner_id=n.person_id and i.organization_id=n.organization_id and i.workspace_id=n.workspace_id
-          and i.archived_at is null
-        join allrice_employee_assignments a on a.id=i.assignment_id
-          and a.active and a.user_id=n.person_id
-          and a.organization_id=n.organization_id and a.workspace_id=n.workspace_id
-        join allrice_employees e on e.id=a.employee_id and e.status='active'
-          and e.organization_id=n.organization_id and e.workspace_id=n.workspace_id
-        where n.person_id=${host.personId} and n.organization_id=${host.organizationId}
-          and n.vm_id=${host.vmId} and n.parent_native_session_id is null
-          and n.thread_id=any(${rootsToPublish}::uuid[])
-        order by n.thread_id for share of n,s,i,a,e`;
-      const locked = new Map(
-        rows.map((row) => [row.thread_id, row.native_session_id]),
+      const ordinary = (read.directoryRoots ?? []).filter(
+        (root) => root.workspaceId === context.workspaceId,
       );
-      const isLocked = (root: Pick<Root, 'threadId' | 'nativeSessionId'>) =>
-        locked.get(root.threadId) === root.nativeSessionId;
+      const isLocked = await lockAccountHistoryRoots(tx, host, [
+        ...required,
+        ...ordinary,
+      ]);
       if (!required.every(isLocked)) throw deny();
-      const ordinary = new Set(
-        (delivery.directoryRoots ?? [])
-          .filter(isLocked)
-          .map(({ threadId }) => threadId),
+      const assertLive = await historyDeliveryCheck(tx, context, host, signal);
+      read.write(
+        board,
+        new Set(ordinary.filter(isLocked).map(({ threadId }) => threadId)),
+        assertLive,
       );
-      // Capturing our monotonic time before the query conservatively includes
-      // transit delay when checking the existing login's natural expiry.
-      const checkedAt = performance.now();
-      const [login] = await tx<{ remaining: number }[]>`select
-        (1000 * extract(epoch from (expires_at - clock_timestamp())))::double precision as remaining
-        from allrice_sessions where id=${context.sessionId} and user_id=${host.personId}
-          and revoked_at is null`;
-      signal.throwIfAborted();
-      if (!login || performance.now() - checkedAt >= login.remaining)
-        throw deny();
-      delivery.write(board, ordinary);
     }
     signal.throwIfAborted();
     return board;

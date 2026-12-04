@@ -3982,7 +3982,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       b.id,
       c.id,
     ]);
-    const publish = vi.fn();
+    const publish = vi.fn((_board, _ordinary, assertLive: () => void) =>
+      assertLive(),
+    );
     const board = await readDEntryDelegationTeam(
       f.context,
       host,
@@ -3990,7 +3992,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
       { write: publish },
     );
-    expect(publish).toHaveBeenCalledExactlyOnceWith(board, new Set());
+    expect(publish).toHaveBeenCalledExactlyOnceWith(
+      board,
+      new Set(),
+      expect.any(Function),
+    );
     expect(board).toMatchObject({
       lead: { employeeName: 'Queue A', threadId: f.a.threadId },
       leadRunning: true,

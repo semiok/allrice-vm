@@ -144,7 +144,10 @@ export interface DEntryAccountDocument {
     context: RequestContext,
     threadId: string,
     signal: AbortSignal,
-    deliver?: (team: z.infer<typeof DEntryDelegationTeamSchema>) => void,
+    deliver?: (
+      team: z.infer<typeof DEntryDelegationTeamSchema>,
+      assertLive: () => void,
+    ) => void,
   ): Promise<z.infer<typeof DEntryDelegationTeamSchema>>;
   select(
     context: RequestContext,
@@ -249,12 +252,19 @@ function assertDirectory(
     throw denied();
 }
 
-function json(response: ServerResponse, value: unknown, status = 200) {
+function json(
+  response: ServerResponse,
+  value: unknown,
+  status = 200,
+  assertLive?: () => void,
+) {
+  const body = JSON.stringify(value);
+  assertLive?.();
   response.writeHead(status, {
     'content-type': 'application/json',
     'cache-control': 'private, no-store',
   });
-  response.end(JSON.stringify(value));
+  response.end(body);
 }
 
 async function readBody(
@@ -717,9 +727,15 @@ export function createDEntryAccountWorkbenchHandlers(
           if (!document.delegationTeam) throw unavailable();
           const publish = (
             team: z.infer<typeof DEntryDelegationTeamSchema>,
+            assertLive: () => void,
           ) => {
             active.throwIfAborted();
-            json(response, DEntryDelegationTeamSchema.parse(team));
+            json(
+              response,
+              DEntryDelegationTeamSchema.parse(team),
+              200,
+              assertLive,
+            );
           };
           await document.delegationTeam(login, input.threadId, active, publish);
         }

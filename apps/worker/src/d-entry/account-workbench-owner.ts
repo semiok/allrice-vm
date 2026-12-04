@@ -748,15 +748,18 @@ export function createStageAAccountWorkbenchOwner(input: {
           async delegationTeam(next, threadId, signal, deliver) {
             if (carrier.delegationTeam)
               return carrier.delegationTeam(next, threadId, signal, deliver);
-            const team = await readDEntryDelegationTeam(
+            return readDEntryDelegationTeam(
               next,
               control.host,
               threadId,
               signal,
+              deliver
+                ? {
+                    write: (team, _roots, assertLive) =>
+                      deliver(team, assertLive),
+                  }
+                : undefined,
             );
-            signal.throwIfAborted();
-            deliver?.(team);
-            return team;
           },
           ...(carrier.uploadAttachment && {
             uploadAttachment: carrier.uploadAttachment,

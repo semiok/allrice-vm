@@ -19,6 +19,7 @@ import {
   DataAccessError,
   readDEntryAccountDirectory,
   readDEntryDelegationTeam,
+  publishDEntryAccountHistoryCatalog,
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
   saveDEntryAccountModelSelection,
@@ -443,6 +444,7 @@ export function createProductionAccountCarrier(
       | {
           signal: AbortSignal;
           sessions: Set<string>;
+          crossWorkspace: Set<string>;
         }
       | undefined;
     let goalSelection = new AbortController();
@@ -543,6 +545,7 @@ export function createProductionAccountCarrier(
       source: typeof selection,
       focus: AbortSignal,
       signal: AbortSignal,
+      targetThreadId: string,
     ) {
       const active = AbortSignal.any([signal, focus]);
       const team = await readDEntryDelegationTeam(
@@ -550,6 +553,7 @@ export function createProductionAccountCarrier(
         native.host,
         source.threadId,
         active,
+        { targetThreadId },
       );
       active.throwIfAborted();
       return membersOf(team);
@@ -582,7 +586,13 @@ export function createProductionAccountCarrier(
           !hint.sessions.has(resourceId)
         )
           throw denied();
-        const peers = await examineTeam(context, source, hint.signal, signal);
+        const peers = await examineTeam(
+          context,
+          source,
+          hint.signal,
+          signal,
+          found.threadId,
+        );
         const target = peers.find(
           (row) =>
             row.nativeSessionId === resourceId &&
@@ -982,7 +992,7 @@ export function createProductionAccountCarrier(
         signal,
         {
           targetThreadId: resource.target.threadId,
-          write(board) {
+          write(board, _ordinary, assertLive) {
             if (
               !membersOf(board).some(
                 (member) =>
@@ -994,7 +1004,7 @@ export function createProductionAccountCarrier(
               )
             )
               throw denied();
-            signal.throwIfAborted();
+            assertLive();
             write();
           },
         },
@@ -1162,14 +1172,21 @@ export function createProductionAccountCarrier(
             const focus = goalSelection.signal;
             if (source.threadId !== threadId) throw denied();
             const scoped = AbortSignal.any([caller, revoked, focus]);
-            const publish = (team: Team) => {
+            const publish = (team: Team, assertLive: () => void) => {
               scoped.throwIfAborted();
               if (teamCatalog?.signal !== focus)
-                teamCatalog = { signal: focus, sessions: new Set() };
-              for (const member of membersOf(team))
-                if (member.nativeSessionId !== source.nativeSessionId)
-                  teamCatalog.sessions.add(member.nativeSessionId);
-              deliver?.(team);
+                teamCatalog = {
+                  signal: focus,
+                  sessions: new Set(),
+                  crossWorkspace: new Set(),
+                };
+              for (const member of membersOf(team)) {
+                if (member.nativeSessionId === source.nativeSessionId) continue;
+                teamCatalog.sessions.add(member.nativeSessionId);
+                if (member.workspaceId !== input.workspaceId)
+                  teamCatalog.crossWorkspace.add(member.nativeSessionId);
+              }
+              deliver?.(team, assertLive);
             };
             await native.assertCurrent(context, scoped);
             if (deliver) await pin(context, source, scoped);
@@ -1178,9 +1195,14 @@ export function createProductionAccountCarrier(
               native.host,
               threadId,
               scoped,
-              deliver ? { write: publish } : undefined,
+              deliver
+                ? {
+                    write: (team, _roots, assertLive) =>
+                      publish(team, assertLive),
+                  }
+                : undefined,
             );
-            if (!deliver) publish(board);
+            if (!deliver) publish(board, () => scoped.throwIfAborted());
             return board;
           })(),
         ),
@@ -1883,7 +1905,7 @@ export function createProductionAccountCarrier(
                   if (
                     current &&
                     team?.signal === selectedFocus &&
-                    team.sessions.size &&
+                    team.crossWorkspace.size &&
                     !result.attachments.length
                   )
                     accountResponseGuard.set(reply, {
@@ -1893,29 +1915,35 @@ export function createProductionAccountCarrier(
                           active,
                           selectedFocus,
                         ]);
+                        let published = false;
                         const publish = (
-                          ordinary: Pick<DEntryAccountDirectory, 'roots'>,
+                          ordinary: DEntryAccountDirectory['roots'],
+                          locked: ReadonlySet<string>,
+                          assertLive: () => void,
                           peers?: ReadonlySet<string>,
                         ) => {
-                          active.throwIfAborted();
-                          write(
-                            JSON.stringify({
-                              type: 'server-response',
-                              rpcId,
-                              result: {
-                                ok: true,
-                                value: projectAccountCatalog(
-                                  method,
-                                  result.value,
-                                  ordinary,
-                                  undefined,
-                                  peers,
-                                ),
-                              },
-                            }),
-                          );
+                          const body = JSON.stringify({
+                            type: 'server-response',
+                            rpcId,
+                            result: {
+                              ok: true,
+                              value: projectAccountCatalog(
+                                method,
+                                result.value,
+                                {
+                                  roots: ordinary.filter(({ threadId }) =>
+                                    locked.has(threadId),
+                                  ),
+                                },
+                                undefined,
+                                peers,
+                              ),
+                            },
+                          });
+                          assertLive();
+                          published = true;
+                          write(body);
                         };
-                        let published = false;
                         if (!focused.aborted) {
                           try {
                             const ordinary = await directory(context, focused);
@@ -1926,7 +1954,7 @@ export function createProductionAccountCarrier(
                               focused,
                               {
                                 directoryRoots: ordinary.roots,
-                                write(board, locked) {
+                                write(board, locked, assertLive) {
                                   focused.throwIfAborted();
                                   const peers = new Set(
                                     membersOf(board)
@@ -1934,19 +1962,16 @@ export function createProductionAccountCarrier(
                                         (member) =>
                                           member.workspaceId !==
                                             input.workspaceId &&
-                                          team.sessions.has(
+                                          team.crossWorkspace.has(
                                             member.nativeSessionId,
                                           ),
                                       )
                                       .map((member) => member.nativeSessionId),
                                   );
-                                  published = true;
                                   publish(
-                                    {
-                                      roots: ordinary.roots.filter(
-                                        ({ threadId }) => locked.has(threadId),
-                                      ),
-                                    },
+                                    ordinary.roots,
+                                    locked,
+                                    assertLive,
                                     peers,
                                   );
                                 },
@@ -1959,7 +1984,15 @@ export function createProductionAccountCarrier(
                         }
                         // Losing the independent team proof must not suppress
                         // the regular same-workspace catalog.
-                        publish(await directory(context, active));
+                        const ordinary = await directory(context, active);
+                        await publishDEntryAccountHistoryCatalog(
+                          context,
+                          native.host,
+                          ordinary.roots,
+                          active,
+                          (locked, assertLive) =>
+                            publish(ordinary.roots, locked, assertLive),
+                        );
                       },
                       release() {},
                     });

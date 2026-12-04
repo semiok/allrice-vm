@@ -110,6 +110,14 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       .mockResolvedValue({
         roots: ordinaryRoots,
       } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    const lockDirectory = vi.fn(
+      (roots: { threadId: string }[]) =>
+        new Set(roots.map(({ threadId }) => threadId)),
+    );
+    vi.spyOn(database, 'publishDEntryAccountHistoryCatalog').mockImplementation(
+      async (_context, _host, roots, signal, write) =>
+        write(lockDirectory(roots), () => signal.throwIfAborted()),
+    );
     const liveBoard: typeof database.readDEntryDelegationTeam = async (
       _context,
       _host,
@@ -118,9 +126,10 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       delivery,
     ) => {
       signal.throwIfAborted();
-      delivery?.write(
+      delivery?.write?.(
         team,
-        new Set(delivery.directoryRoots?.map(({ threadId }) => threadId)),
+        lockDirectory(delivery.directoryRoots ?? []),
+        () => signal.throwIfAborted(),
       );
       return team;
     };
@@ -262,7 +271,9 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         ).toMatchObject({ result: { ok: true } });
       expect(roster).not.toHaveBeenCalled();
       await carrier.delegationTeam?.(context, root.threadId, stop.signal);
-      expect(await publish(await catalog())).toMatchObject({
+      const initialCatalog = await catalog();
+      expect(accountResponseGuard.has(initialCatalog)).toBe(cross);
+      expect(await publish(initialCatalog)).toMatchObject({
         result: { value: { items: allowedRows.slice(0, 2) } },
       });
       const pendingHistory = await teamHistory();
@@ -311,11 +322,10 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
           roster.mockImplementation(
             async (_context, _host, _thread, _signal, delivery) => {
               const current = { ...team, tasks: [] };
-              delivery?.write(
+              delivery?.write?.(
                 current,
-                new Set(
-                  delivery.directoryRoots?.map(({ threadId }) => threadId),
-                ),
+                lockDirectory(delivery.directoryRoots ?? []),
+                () => _signal.throwIfAborted(),
               );
               return current;
             },
@@ -419,12 +429,12 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       expect(await publish(pendingCatalog)).toMatchObject({
         result: { value: { items: allowedRows.slice(0, cross ? 1 : 2) } },
       });
-      directory.mockResolvedValue({ roots: [root] } as Awaited<
-        ReturnType<typeof database.readDEntryAccountDirectory>
-      >);
-      expect(await publish(pendingCatalog)).toMatchObject({
-        result: { value: { items: allowedRows.slice(0, 1) } },
-      });
+      if (cross) {
+        lockDirectory.mockReturnValueOnce(new Set());
+        expect(await publish(pendingCatalog)).toMatchObject({
+          result: { value: { items: [] } },
+        });
+      }
     } finally {
       stop.abort();
       socketEnd.resolve();

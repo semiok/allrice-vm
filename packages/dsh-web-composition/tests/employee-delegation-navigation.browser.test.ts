@@ -710,6 +710,15 @@ suite(
                   : roots,
                 roster,
               );
+              if (mode === 'teamPromotion') {
+                const colleague = fixture.colleague;
+                fixture.bootstrap.directory.workspace.sessions =
+                  fixture.bootstrap.directory.workspace.sessions.map((row) =>
+                    row.id === colleague.threadId
+                      ? { ...row, teamSession: false }
+                      : row,
+                  );
+              }
               const page = await browser.newPage({
                 storageState,
                 ...(roster && { viewport: { width: 1440, height: 900 } }),
@@ -912,12 +921,12 @@ suite(
                   await page.evaluate(() =>
                     window.__delegationNavigation.captureSidebarSession(),
                   );
-                  const targetThread = page.getByRole('treeitem', {
-                    name: /同事的独立复核/,
-                  });
+                  const targetThread = page.locator(
+                    `[data-row-key="session:${target.threadId}"]`,
+                  );
                   if (!(await targetThread.isVisible()))
                     await page
-                      .getByRole('treeitem', { name: /^数据分析/ })
+                      .getByRole('treeitem', { name: /数据分析.*个工作/ })
                       .click();
                   await targetThread.click();
                   await composer(page, target.nativeSessionId).waitFor();
@@ -934,6 +943,17 @@ suite(
                       .locator('[data-team-conversation]:visible')
                       .count(),
                   ).toBe(0);
+                  const reply = page.getByText('A6-b-start A6-b-complete', {
+                    exact: true,
+                  });
+                  await expect.poll(() => reply.count()).toBe(1);
+                  await composer(page, target.nativeSessionId).fill(
+                    '验证主会话收到新回复',
+                  );
+                  await page
+                    .getByRole('button', { name: '发送消息', exact: true })
+                    .click();
+                  await expect.poll(() => reply.count()).toBe(2);
                   continue;
                 }
                 if (roster) {

@@ -136,7 +136,7 @@ suite('account stream authority on committed PostgreSQL changes', () => {
     'lead session',
     'source plugin',
   ] as const)(
-    'fences a queued team frame after committed %s withdrawal',
+    'observes committed %s withdrawal for the team stream',
     async (change) => {
       const { db } = fixture;
       const f = await createRunAuthorityFixture(db, { configure: false });
@@ -227,6 +227,15 @@ suite('account stream authority on committed PostgreSQL changes', () => {
           await db`update allrice_chat_sessions set archived_at=now()
             where id=${f.session}`;
         }
+        // This case covers the account-scoped LISTEN fan-out. The carrier's
+        // separate final-write test withholds that notification.
+        await vi.waitFor(
+          () => expect(authority.signal.reason).toBe(withdrawn),
+          {
+            timeout: 1_000,
+            interval: 5,
+          },
+        );
         await expect(deliver('after')).rejects.toBe(withdrawn);
         expect(writes).toEqual(['before']);
       } finally {
