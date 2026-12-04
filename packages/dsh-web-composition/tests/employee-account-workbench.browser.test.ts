@@ -85,6 +85,10 @@ import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
 import {
+  observeBrandInventory,
+  waitForAccountFixture,
+} from './fixtures/account-fixture-wait';
+import {
   accountReply,
   chooseAccountLightAppearance,
   expectAccountSurfaceLight,
@@ -1931,47 +1935,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     it(
       'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
       { timeout: 120_000 },
-      async () => {
-        const host = await startInstalledProfile(
-          new URL('./fixtures/account-workbench-client.js', import.meta.url),
-          {
-            stockLayout: true,
-            hostFixture: {
-              source: new URL(
-                './fixtures/account-workbench-host.js',
-                import.meta.url,
-              ),
-              patch: [
-                ...accountNativeProfileRestrictions.filter(
-                  (entry) =>
-                    'insert' in entry ||
-                    entry.id === 'cordis-client-runner' ||
-                    entry.id === 'ui-cordis',
-                ),
-                {
-                  id: 'agent-default-model',
-                  config: {
-                    provider: 'openai-codex',
-                    model: 'gpt-6.2-sol',
-                  },
-                },
-              ],
-            },
-          },
-        );
-        let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+      async ({ onTestFinished }) => {
+        let hostOpening: ReturnType<typeof startInstalledProfile> | undefined;
+        let browserOpening: ReturnType<typeof chromium.launch> | undefined;
+        let databaseOpening:
+          ReturnType<typeof createRuntimeFixtureDatabase> | undefined;
+        let carrierOpening:
+          | ReturnType<ReturnType<typeof createProductionAccountCarrier>>
+          | undefined;
+        let webListening: Promise<void> | undefined;
+        let workerListening: Promise<void> | undefined;
         const listener = createServer();
         const workerListener = createServer();
+        const lifetime = new AbortController();
         const serverSockets = new Set<Socket>();
-        listener.on('connection', (socket) => {
-          serverSockets.add(socket);
-          socket.once('close', () => serverSockets.delete(socket));
-        });
+        for (const server of [listener, workerListener]) {
+          server.on('connection', (socket) => {
+            if (lifetime.signal.aborted) {
+              socket.destroy();
+              return;
+            }
+            serverSockets.add(socket);
+            socket.once('close', () => serverSockets.delete(socket));
+          });
+        }
         let gateway: ReturnType<typeof createDEntryNativeGateway> | undefined;
         let worker:
           ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
-        let isolated:
-          Awaited<ReturnType<typeof createRuntimeFixtureDatabase>> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
         let storageMock: { mockRestore(): void } | undefined;
         let taskRuntime:
@@ -1981,8 +1971,124 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ReturnType<ReturnType<typeof createProductionAccountCarrier>>
             >
           | undefined;
+        const assertOpen = () => lifetime.signal.throwIfAborted();
+        const closeAcquired = <T>(
+          opening: Promise<T> | undefined,
+          dispose: (resource: T) => Promise<unknown>,
+        ) => opening?.then(dispose, () => {});
         const allowReconnect = Promise.withResolvers<void>();
+        const bodyFinished = Promise.withResolvers<void>();
+        let bodyExited = false;
+        const databaseShutdown = new AbortController();
+        const webRequests = new Set<Promise<void>>();
+        const fixtureEnded = Promise.withResolvers<never>();
+        void fixtureEnded.promise.catch(() => {});
+        const whileFixtureOpen = <T>(pending: Promise<T>) =>
+          Promise.race([pending, fixtureEnded.promise]);
+        const listen = (server: typeof listener) =>
+          new Promise<void>((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', () => {
+              server.off('error', reject);
+              resolve();
+            });
+          });
+        async function closeListener(
+          server: typeof listener,
+          listening: Promise<void> | undefined,
+        ) {
+          await listening?.catch(() => {});
+          if (server.listening)
+            await new Promise<void>((resolve, reject) => {
+              server.close((error) => (error ? reject(error) : resolve()));
+            });
+        }
+        let cleanup: Promise<void> | undefined;
+        const close = () =>
+          (cleanup ??= (async () => {
+            allowReconnect.resolve();
+            const reason = Error('Account browser fixture closed');
+            lifetime.abort(reason);
+            fixtureEnded.reject(reason);
+            if (!bodyExited) databaseShutdown.abort(reason);
+            const webClosed = closeListener(listener, webListening);
+            const workerClosed = closeListener(workerListener, workerListening);
+            for (const socket of serverSockets) socket.destroy();
+            try {
+              const network = await Promise.allSettled([
+                closeAcquired(browserOpening, (browser) => browser.close()),
+                closeAcquired(carrierOpening, (carrier) => carrier.close()),
+                gateway?.close(),
+                worker?.close(),
+                webClosed,
+                workerClosed,
+              ]);
+              const errors = network.flatMap((result) =>
+                result.status === 'rejected' ? [result.reason] : [],
+              );
+              if (errors.length)
+                throw new AggregateError(
+                  errors,
+                  'Account browser fixture close',
+                );
+            } finally {
+              try {
+                await closeAcquired(hostOpening, (host) => host.close());
+              } finally {
+                try {
+                  await taskRuntime?.close();
+                } finally {
+                  // Closing a socket does not join its async request handler.
+                  await bodyFinished.promise;
+                  await Promise.allSettled([...webRequests]);
+                  try {
+                    await closeDEntryAuthorityFeeds();
+                  } finally {
+                    try {
+                      await closeAcquired(databaseOpening, (database) =>
+                        database.close(),
+                      );
+                    } finally {
+                      vi.unstubAllEnvs();
+                      storageMock?.mockRestore();
+                      databaseMock?.mockRestore();
+                    }
+                  }
+                }
+              }
+            }
+          })());
+        // Vitest can stop awaiting the test body before its finally runs.
+        onTestFinished(close);
         try {
+          const host = await (hostOpening = startInstalledProfile(
+            new URL('./fixtures/account-workbench-client.js', import.meta.url),
+            {
+              stockLayout: true,
+              hostFixture: {
+                source: new URL(
+                  './fixtures/account-workbench-host.js',
+                  import.meta.url,
+                ),
+                patch: [
+                  ...accountNativeProfileRestrictions.filter(
+                    (entry) =>
+                      'insert' in entry ||
+                      entry.id === 'cordis-client-runner' ||
+                      entry.id === 'ui-cordis',
+                  ),
+                  {
+                    id: 'agent-default-model',
+                    config: {
+                      provider: 'openai-codex',
+                      model: 'gpt-6.2-sol',
+                    },
+                  },
+                ],
+              },
+            },
+          ));
+          assertOpen();
           const { roots } = await vi.waitFor(
             async () =>
               receipt.parse(
@@ -1995,10 +2101,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ),
             { timeout: 15000 },
           );
-          browser = await chromium.launch({
+          assertOpen();
+          const browser = await (browserOpening = chromium.launch({
             headless: true,
             executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
-          });
+          }));
+          assertOpen();
           const page = await browser.newPage({
             viewport: { width: 1440, height: 900 },
             colorScheme: 'light',
@@ -2047,14 +2155,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const browserEventFrames: unknown[] = [];
           const directoryWatchErrors: string[] = [];
           let terminalOutput = '';
-          await new Promise<void>((resolve) =>
-            listener.listen(0, '127.0.0.1', resolve),
-          );
+          assertOpen();
+          await (webListening = listen(listener));
+          assertOpen();
           const port = (listener.address() as AddressInfo).port;
           const origin = 'http://localhost:' + port;
-          await new Promise<void>((resolve) =>
-            workerListener.listen(0, '127.0.0.1', resolve),
-          );
+          await (workerListening = listen(workerListener));
+          assertOpen();
           const workerAddress =
             '127.0.0.1:' + (workerListener.address() as AddressInfo).port;
           gateway = createDEntryNativeGateway({
@@ -2095,10 +2202,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               url: origin,
             },
           ]);
-          isolated = await createRuntimeFixtureDatabase({
-            ownSchemaOnly: true,
-          });
+          assertOpen();
+          const isolated = await (databaseOpening =
+            createRuntimeFixtureDatabase({
+              ownSchemaOnly: true,
+              signal: databaseShutdown.signal,
+            }));
+          assertOpen();
           const db = isolated.db;
+          expect(
+            await db`
+            select e.extname, n.nspname as schema
+            from pg_extension e join pg_namespace n on n.oid = e.extnamespace
+            where e.extname in ('vector', 'pg_trgm') order by e.extname
+          `,
+          ).toEqual([
+            { extname: 'pg_trgm', schema: 'public' },
+            { extname: 'vector', schema: 'public' },
+          ]);
+          assertOpen();
           storageMock = vi
             .spyOn(storage, 'getStorageAdapter')
             .mockReturnValue(runtimeFixtureStorage(db));
@@ -2125,6 +2247,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
           });
+          assertOpen();
           const {
             org: organizationId,
             user: viewerId,
@@ -2310,7 +2433,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             vmId,
             nativeSessionId,
           });
-          const active = new AbortController().signal;
+          const active = lifetime.signal;
           await taskQueue.enqueuePrompt(
             context,
             address(directory.roots[0]!.nativeSessionId),
@@ -2339,6 +2462,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             throw Error('An occupied account must not dispatch this fixture');
           });
           const observed = new Map<string, Set<string | undefined>>();
+          assertOpen();
           const runtime = (taskRuntime = createAccountTaskRuntime({
             host: hostKey,
             lifetime: active,
@@ -2575,7 +2699,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             guideDirectory = held;
             return {
-              requested: requested.promise,
+              get requested() {
+                return waitForAccountFixture(
+                  `the held ${type} request`,
+                  whileFixtureOpen(requested.promise),
+                );
+              },
               release(reply?: GuideDirectoryReply) {
                 if (guideDirectory === held) guideDirectory = undefined;
                 response.resolve(reply);
@@ -2589,7 +2718,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           let failTeamWrite = false;
           try {
-            modelCarrier = await createProductionAccountCarrier(
+            assertOpen();
+            carrierOpening = createProductionAccountCarrier(
               async () =>
                 ({
                   host: hostKey,
@@ -2618,7 +2748,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
-                    if (!state && holdTeamRenewal) await holdTeamRenewal;
+                    if (!state && holdTeamRenewal)
+                      await whileFixtureOpen(holdTeamRenewal);
                     signal.throwIfAborted();
                     const root = directory.roots.find(
                       (root) => root.nativeSessionId === id,
@@ -2778,7 +2909,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       return {
                         run: async () => {
                           hold?.acquired();
-                          await hold?.release;
+                          if (hold) await whileFixtureOpen(hold.release);
                           return {
                             revoked: revoked.signal,
                             invokePage: sendNativeRpc,
@@ -2884,6 +3015,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               signal: active,
               initial: directory.roots[0]!,
             });
+            modelCarrier = await carrierOpening;
+            assertOpen();
           } finally {
             published.mockRestore();
             seal.mockRestore();
@@ -3161,17 +3294,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ? accountDocument
                 : undefined,
           };
-          worker = createDEntryAccountWorkbenchHandlers(
-            new AbortController().signal,
-            {
-              owner: () => owner,
-              assertOpen: async () => {},
-              authenticate: async (presented, options) =>
-                presented === token
-                  ? authenticateSession(login.token, options)
-                  : null,
-            },
-          );
+          assertOpen();
+          worker = createDEntryAccountWorkbenchHandlers(lifetime.signal, {
+            owner: () => owner,
+            assertOpen: async () => {},
+            authenticate: async (presented, options) =>
+              presented === token
+                ? authenticateSession(login.token, options)
+                : null,
+          });
           const workerHandlers = worker;
           workerListener.on('request', (request, response) => {
             void workerHandlers.handle(request, response).then((handled) => {
@@ -3223,6 +3354,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .map(([, path]) => new URL(path!, host.origin).pathname)
             .filter((path) => path.startsWith('/assets/'));
           listener.on('request', (request, response) => {
+            if (lifetime.signal.aborted) {
+              response.destroy();
+              return;
+            }
             const requestPhase = phase;
             const send = (
               body: string | Buffer,
@@ -3342,14 +3477,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 guideDirectory?.path === url.pathname
               ) {
                 guideDirectory.started();
-                const reply = await guideDirectory.resume;
+                const reply = await whileFixtureOpen(guideDirectory.resume);
                 if (response.destroyed) return;
                 if (reply)
                   return send(reply.body, 'application/json', reply.status);
               }
               if (request.method === 'GET' && holdVocationalCatalog) {
                 if (url.pathname.endsWith('/vocational-skills')) {
-                  await holdVocationalCatalog;
+                  await whileFixtureOpen(holdVocationalCatalog);
                   if (response.destroyed) return;
                 }
                 if (url.pathname.endsWith('/scene-skills')) {
@@ -3399,11 +3534,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               return send('{}', 'application/json', 403);
             };
-            void serve().catch((error: Error) => {
+            const serving = serve().catch((error: Error) => {
               exchanges.push(error.message);
+              if (response.destroyed) return;
               if (!response.headersSent) send('', 'text/plain', 500);
               else response.destroy(error);
             });
+            webRequests.add(serving);
+            const finished = () => webRequests.delete(serving);
+            void serving.then(finished, finished);
           });
           const sockets: string[] = [];
           page.on('websocket', (socket) =>
@@ -3793,7 +3932,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             await page.route(events, hold);
             return {
-              requested: requested.promise,
+              get requested() {
+                return whileFixtureOpen(requested.promise);
+              },
               async release() {
                 release.resolve();
                 await page.unroute(events, hold);
@@ -4619,7 +4760,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     ? antToggle
                     : teamGuide.getByRole('button', { name: '开启并填入示例' })
                 ).click();
-                await grantRequested.promise;
+                await whileFixtureOpen(grantRequested.promise);
                 await page.keyboard.press('Escape');
                 await teamGuide.waitFor({ state: 'hidden' });
               } finally {
@@ -5532,6 +5673,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.setViewportSize({ width: 1440, height: 900 });
           await exerciseAccountBrandMedia({
             page,
+            observe: (stage, observed) =>
+              waitForAccountFixture(stage, whileFixtureOpen(observed)),
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
@@ -5790,34 +5933,55 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               await openDetails('数据分析');
               await brandShortcut.waitFor();
+              const brandInventoryPath = `/api/v1/employee-instances/${pendingB.employeeInstanceId}/modules`;
               const brandInventory = (url: URL) =>
-                url.pathname ===
-                `/api/v1/employee-instances/${pendingB.employeeInstanceId}/modules`;
-              async function holdBrandInventory() {
-                const requested = Promise.withResolvers<void>();
-                const held = Promise.withResolvers<void>();
-                await page.route(
-                  brandInventory,
-                  async (route) => {
-                    requested.resolve();
-                    await held.promise;
-                    await route.continue().catch(() => {});
-                  },
-                  { times: 1 },
-                );
-                return { requested: requested.promise, release: held.resolve };
-              }
-              const brandBeforeBack = await holdBrandInventory();
+                url.pathname === brandInventoryPath;
+              const inventory = () =>
+                observeBrandInventory(brandShortcut, brandInventoryPath);
+              const readsBeforeBack = await inventory();
               try {
-                await brandShortcut.click();
-                await brandBeforeBack.requested;
-                // Browser history chooses A again while B's click is awaiting
-                // a read. That older click must never issue a native selection.
-                await page.evaluate(() =>
-                  window.dispatchEvent(new PopStateEvent('popstate')),
-                );
+                const brandBeforeBack = await readsBeforeBack.hold('opening');
+                try {
+                  // An unrelated refresh has the same method and URL as the
+                  // click's grant read. It must reach the server while that
+                  // click's interception is already armed.
+                  const backgroundStatus = await page.evaluate(
+                    async ({ path, workspaceId, organizationId, viewerId }) => {
+                      const query = new URLSearchParams({ workspaceId });
+                      return (
+                        await fetch(path + '?' + query, {
+                          signal: AbortSignal.timeout(5_000),
+                          headers: {
+                            'x-allrice-expected-viewer-id': viewerId,
+                            'x-allrice-organization-id': organizationId,
+                            'x-allrice-workspace-id': workspaceId,
+                          },
+                        })
+                      ).status;
+                    },
+                    {
+                      path: brandInventoryPath,
+                      workspaceId,
+                      organizationId,
+                      viewerId,
+                    },
+                  );
+                  expect(backgroundStatus).toBe(200);
+                  await brandShortcut.click();
+                  await waitForAccountFixture(
+                    'the BrandMedia click read before history changes',
+                    brandBeforeBack.requested,
+                  );
+                  // Browser history chooses A while B's click awaits a read.
+                  // That older click must never issue a native selection.
+                  await page.evaluate(() =>
+                    window.dispatchEvent(new PopStateEvent('popstate')),
+                  );
+                } finally {
+                  await brandBeforeBack.release();
+                }
               } finally {
-                brandBeforeBack.release();
+                await readsBeforeBack.close();
               }
               await brandShortcut
                 .and(page.locator('[aria-disabled="false"]'))
@@ -5874,6 +6038,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   where organization_id=${organizationId} and workspace_id=${workspaceId}
                     and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}
                     and module_id=${brandMediaRelease.moduleId} returning revision`;
+              async function waitForFocusedRoot(root: {
+                threadId: string;
+                nativeSessionId: string;
+              }) {
+                // A remounted editor can be visible before the Host has
+                // acknowledged the previous restoration. Start each case
+                // with the same committed browser and Host selection.
+                await page.waitForFunction(
+                  ({ threadId, nativeSessionId }) => {
+                    const selected = window.__a6Observed?.inspect() as
+                      { active?: string; account?: string } | undefined;
+                    const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+                    const bound = port
+                      ?.getDirectory()
+                      ?.roots.find((root) => root.target.threadId === threadId);
+                    return (
+                      selected?.active === nativeSessionId &&
+                      selected.account === threadId &&
+                      bound &&
+                      !bound.signal.aborted &&
+                      port?.isHostSelectionCurrent?.(bound.target) === true
+                    );
+                  },
+                  {
+                    threadId: root.threadId,
+                    nativeSessionId: root.nativeSessionId,
+                  },
+                  { timeout: 7_000 },
+                );
+              }
               for (const invalidate of [
                 'silent-revoke',
                 'close-details',
@@ -5886,6 +6080,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'close-opening-panel',
                 'deny-restoration',
               ] as const) {
+                await waitForFocusedRoot(directory.roots[0]!);
                 await unloadBrandThread();
                 const browserRevision = directory.revision;
                 const selectedOnHost = Promise.withResolvers<number>();
@@ -5907,7 +6102,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await page.route(selectUrl, holdSelection);
                 try {
                   await brandShortcut.click();
-                  expect(await selectedOnHost.promise).toBe(200);
+                  expect(
+                    await waitForAccountFixture(
+                      `Host selection before ${invalidate}`,
+                      selectedOnHost.promise,
+                    ),
+                  ).toBe(200);
                   const panelWasOpening =
                     invalidate === 'restore-success' ||
                     invalidate === 'close-opening-panel' ||
@@ -5994,7 +6194,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         );
                       await closeDetails('数据分析');
                       releaseSelection.resolve();
-                      await requested.promise;
+                      await waitForAccountFixture(
+                        `restore request after ${invalidate}`,
+                        requested.promise,
+                      );
                       if (invalidate === 'deny-before-commit')
                         await page.evaluate(() =>
                           window.dispatchEvent(new PopStateEvent('popstate')),
@@ -6088,23 +6291,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       modelCarrier!,
                       'setSelection',
                     );
+                    const isRestoration = (request: PlaywrightRequest) =>
+                      request.method() === 'POST' &&
+                      request.url() === selectUrl &&
+                      request.postDataJSON().selection?.threadId === threadId;
                     const restoreReceipt = async (route: Route) => {
-                      if (
-                        route.request().postDataJSON().selection?.threadId !==
-                        threadId
-                      )
+                      if (!isRestoration(route.request()))
                         return route.fallback();
-                      if (invalidate === 'deny-restoration') {
-                        await route.fulfill({ status: 403 });
-                        restoredOnHost.resolve(403);
-                        return;
+                      try {
+                        if (invalidate === 'deny-restoration') {
+                          await route.fulfill({ status: 403 });
+                          restoredOnHost.resolve(403);
+                          return;
+                        }
+                        const reply = await route.fetch();
+                        await route.abort('connectionreset');
+                        restoredOnHost.resolve(reply.status());
+                      } catch (error) {
+                        restoredOnHost.reject(error);
                       }
-                      const reply = await route.fetch();
-                      if (invalidate === 'restore-success')
-                        await route.fulfill({ response: reply });
-                      else await route.abort('connectionreset');
-                      restoredOnHost.resolve(reply.status());
                     };
+                    void restoredOnHost.promise.catch(() => {});
                     try {
                       const before = page.url();
                       const marker = new URL(before);
@@ -6116,8 +6323,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         return history.length;
                       }, marker.href);
                       releaseSelection.resolve();
-                      await panel.requested;
+                      await waitForAccountFixture(
+                        'the retained BrandMedia event stream',
+                        panel.requested,
+                      );
                       await editor(roots[1]!).waitFor();
+                      await waitForFocusedRoot(pendingB);
                       expect(
                         new URL(page.url()).searchParams.get('threadId'),
                       ).toBe(threadId);
@@ -6136,14 +6347,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         (url) => history.replaceState(history.state, '', url),
                         pendingAddress.href,
                       );
-                      await page.route(selectUrl, restoreReceipt);
+                      let receipt = restoredOnHost.promise;
+                      if (invalidate === 'restore-success') {
+                        // Observe the real browser response. Fetching it again
+                        // through a Playwright handler adds a second transport
+                        // to the restoration that this case needs to witness.
+                        receipt = page
+                          .waitForResponse((reply) =>
+                            isRestoration(reply.request()),
+                          )
+                          .then(async (reply) => {
+                            expect(await reply.finished()).toBeNull();
+                            return reply.status();
+                          });
+                        void receipt.catch(() => {});
+                      } else await page.route(selectUrl, restoreReceipt);
                       await closeDetails('数据分析');
-                      expect(await restoredOnHost.promise).toBe(
-                        invalidate === 'deny-restoration' ? 403 : 200,
-                      );
-                      await page.unroute(selectUrl, restoreReceipt);
+                      expect(
+                        await waitForAccountFixture(
+                          `Host restoration after ${invalidate}`,
+                          whileFixtureOpen(receipt),
+                        ),
+                      ).toBe(invalidate === 'deny-restoration' ? 403 : 200);
+                      if (invalidate !== 'restore-success')
+                        await page.unroute(selectUrl, restoreReceipt);
                       if (invalidate === 'restore-success') {
                         await editor(roots[0]!).waitFor();
+                        await waitForFocusedRoot(directory.roots[0]!);
                         expect(hostRestoration).toHaveBeenLastCalledWith(
                           expect.objectContaining({
                             threadId,
@@ -6171,7 +6401,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       );
                     } finally {
                       hostRestoration.mockRestore();
-                      await page.unroute(selectUrl, restoreReceipt);
+                      if (invalidate !== 'restore-success')
+                        await page.unroute(selectUrl, restoreReceipt);
                       await panel.release();
                     }
                   }
@@ -6217,36 +6448,55 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     request.postDataJSON().selection?.employeeInstanceId ===
                       pendingB.employeeInstanceId,
                 );
-                const brandBeforeNotice = await holdBrandInventory();
+                void selected.catch(() => {});
+                const readsBeforeNotice = await inventory();
                 try {
-                  await brandShortcut.click();
-                  await brandBeforeNotice.requested;
-                  const hintRead = await holdBrandInventory();
+                  const brandBeforeNotice =
+                    await readsBeforeNotice.hold('opening');
                   try {
-                    await page.evaluate(
-                      (event) => window.dispatchEvent(new Event(event)),
-                      employeePluginDirectoryChanged,
+                    await brandShortcut.click();
+                    await waitForAccountFixture(
+                      'the BrandMedia click read before the directory notice',
+                      brandBeforeNotice.requested,
                     );
-                    await hintRead.requested;
-                    const latest = await holdBrandInventory();
+                    const hintRead = await readsBeforeNotice.hold('notice');
                     try {
-                      brandBeforeNotice.release();
-                      await Promise.race([
-                        latest.requested,
-                        selected.then(() => {
-                          throw Error(
-                            'Employee selected without a fresh grant',
-                          );
-                        }),
-                      ]);
+                      const latest = await readsBeforeNotice.hold('opening');
+                      try {
+                        await readsBeforeNotice.notify(
+                          employeePluginDirectoryChanged,
+                        );
+                        await waitForAccountFixture(
+                          'the BrandMedia directory notice read',
+                          hintRead.requested,
+                        );
+                        // The notice read stays held while the opening checks
+                        // its own grant again before selection.
+                        const rechecked = waitForAccountFixture(
+                          'the opening read repeated after a directory notice',
+                          Promise.race([
+                            latest.requested,
+                            selected.then(() => {
+                              throw Error(
+                                'Employee selected without a fresh grant',
+                              );
+                            }),
+                          ]),
+                        );
+                        void rechecked.catch(() => {});
+                        await brandBeforeNotice.release();
+                        await rechecked;
+                      } finally {
+                        await latest.release();
+                      }
                     } finally {
-                      latest.release();
+                      await hintRead.release();
                     }
                   } finally {
-                    hintRead.release();
+                    await brandBeforeNotice.release();
                   }
                 } finally {
-                  brandBeforeNotice.release();
+                  await readsBeforeNotice.close();
                 }
                 const request = await selected;
                 expect(
@@ -6318,15 +6568,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const selectOnHost = vi.spyOn(modelCarrier!, 'setSelection');
               try {
                 await page.goBack();
-                await previousSelection.requested;
+                await waitForAccountFixture(
+                  'the history selection before BrandMedia',
+                  previousSelection.requested,
+                );
                 await draft.waitFor();
                 await openDetails('数据分析');
                 await brandShortcut.click();
-                await currentSelection.requested;
+                await waitForAccountFixture(
+                  'the current employee selection',
+                  currentSelection.requested,
+                );
                 expect(await brandWorkspace.isVisible()).toBe(false);
                 expect(selectOnHost).not.toHaveBeenCalled();
                 currentSelection.resume();
-                await openingPanel.requested;
+                await waitForAccountFixture(
+                  'the BrandMedia event stream after selection',
+                  openingPanel.requested,
+                );
                 expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                   threadId,
                 );
@@ -6361,7 +6620,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               try {
                 await openDetails('数据分析');
                 await brandShortcut.click();
-                await stableSelection.requested;
+                await waitForAccountFixture(
+                  'the same employee reselection',
+                  stableSelection.requested,
+                );
                 expect(await brandWorkspace.isVisible()).toBe(false);
                 stableSelection.resume();
                 await brandWorkspace.waitFor();
@@ -7226,7 +7488,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await antToggle
               .and(page.locator('[aria-checked="false"]:enabled'))
               .waitFor();
-            const enableCommitted = Promise.withResolvers<number>();
+            const committed = Promise.withResolvers<number>();
+            const enableCommitted = {
+              ...committed,
+              get promise() {
+                return whileFixtureOpen(committed.promise);
+              },
+            };
             const releaseEnable = Promise.withResolvers<void>();
             const releaseRenewal = Promise.withResolvers<void>();
             if (invalidate === 'revoke-grant')
@@ -7721,13 +7989,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.route(selectUrl, holdSwitches);
           try {
             await detailEntry('数据分析', '品牌自媒体').click();
-            expect(await heldTarget.promise).toBe(200);
+            expect(await whileFixtureOpen(heldTarget.promise)).toBe(200);
             releaseTarget.resolve();
-            await panel.requested;
+            await whileFixtureOpen(panel.requested);
             await editor(roots[1]!).waitFor();
             expect(page.url()).toBe(createdUrl);
             await closeDetails('数据分析');
-            expect(await heldRestoration.promise).toBe(200);
+            expect(await whileFixtureOpen(heldRestoration.promise)).toBe(200);
             const retained = page.waitForResponse(
               (reply) =>
                 reply.url() === selectUrl &&
@@ -7754,10 +8022,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect((await finalSelection).status()).toBe(200);
             releaseTarget.resolve();
             releaseRestoration.resolve();
-            await Promise.all([
-              targetFinished.promise,
-              restorationFinished.promise,
-            ]);
+            await whileFixtureOpen(
+              Promise.all([
+                targetFinished.promise,
+                restorationFinished.promise,
+              ]),
+            );
             await editor(roots[0]!).waitFor();
             await page.waitForURL(earlierUrl.href);
             expect(await createdEditor.isVisible()).toBe(false);
@@ -7864,12 +8134,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
           );
           try {
-            await Promise.race([
-              acquired.promise,
-              blocked.then(() => {
-                throw Error('Theme write completed before the revocation gate');
-              }),
-            ]);
+            await whileFixtureOpen(
+              Promise.race([
+                acquired.promise,
+                blocked.then(() => {
+                  throw Error(
+                    'Theme write completed before the revocation gate',
+                  );
+                }),
+              ]),
+            );
             await db`update allrice_sessions set revoked_at=now() where id=${appearanceLogin.id}`;
           } finally {
             release.resolve();
@@ -7891,37 +8165,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           expect(errors).toEqual([]);
         } finally {
-          allowReconnect.resolve();
-          await browser?.close();
-          await modelCarrier?.close();
-          await gateway?.close();
-          await worker?.close();
-          workerListener.closeAllConnections();
-          if (workerListener.listening)
-            await new Promise<void>((resolve) =>
-              workerListener.close(() => resolve()),
-            );
-          for (const socket of serverSockets) socket.destroy();
-          if (listener.listening)
-            await new Promise<void>((resolve) =>
-              listener.close(() => resolve()),
-            );
-          try {
-            await host.close();
-          } finally {
-            try {
-              await taskRuntime?.close();
-            } finally {
-              try {
-                await closeDEntryAuthorityFeeds();
-              } finally {
-                vi.unstubAllEnvs();
-                storageMock?.mockRestore();
-                databaseMock?.mockRestore();
-                await isolated?.close();
-              }
-            }
-          }
+          bodyExited = true;
+          bodyFinished.resolve();
+          await close();
         }
       },
     );
