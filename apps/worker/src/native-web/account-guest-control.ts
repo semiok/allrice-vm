@@ -851,6 +851,7 @@ async function readAccountGuestToolGrant(
   command: 'read-ant-collab-grant' | 'read-subagent-grant',
   args: { id: string; forExecution?: true },
   caller: AbortSignal,
+  firstTimeoutMs = 1_000,
 ) {
   const read = async (deadline: AbortSignal) => {
     const signal = AbortSignal.any([caller, deadline]);
@@ -869,9 +870,7 @@ async function readAccountGuestToolGrant(
     signal.throwIfAborted();
     return { ok: true as const, value };
   };
-  const first = AbortSignal.timeout(
-    command === 'read-subagent-grant' ? 2_000 : 1_000,
-  );
+  const first = AbortSignal.timeout(firstTimeoutMs);
   try {
     return await read(first);
   } catch (error) {
@@ -930,12 +929,14 @@ export async function readAccountGuestSubagentGrant(
   id: string,
   caller: AbortSignal,
   z: typeof Zod,
+  forExecution?: true,
 ) {
   const response = await readAccountGuestToolGrant(
     config,
     'read-subagent-grant',
     { id },
     caller,
+    forExecution ? 1_000 : 2_000,
   );
   caller.throwIfAborted();
   if (!response.ok) {
@@ -1349,13 +1350,16 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
-  const subagentAuthority = createAccountSubagentAuthority(ctx, (id, signal) =>
-    readAccountGuestSubagentGrant(
-      config,
-      id,
-      AbortSignal.any([signal, closing.signal]),
-      z,
-    ),
+  const subagentAuthority = createAccountSubagentAuthority(
+    ctx,
+    (id, signal, forExecution) =>
+      readAccountGuestSubagentGrant(
+        config,
+        id,
+        AbortSignal.any([signal, closing.signal]),
+        z,
+        forExecution,
+      ),
   );
   const guest = await createStageAAccountGuest(ctx, {
     binding: host,

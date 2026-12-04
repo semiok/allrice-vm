@@ -175,7 +175,11 @@ export async function loadAccountEmployeeToolModules(
  * of the exact live native child. Team mounts have their own authority. */
 export function createAccountSubagentAuthority(
   ctx: Context,
-  readGrant: (id: string, signal: AbortSignal) => Promise<string | null>,
+  readGrant: (
+    id: string,
+    signal: AbortSignal,
+    forExecution?: true,
+  ) => Promise<string | null>,
 ) {
   const parentCall = new AsyncLocalStorage<{ id: string; epoch: string }>();
   const children = new Map<string, { runId: string; epoch: string }>();
@@ -1059,7 +1063,8 @@ export function installAccountEmployeeToolGuard(
           epoch &&
           ((childEpoch &&
             authority?.childEpoch(access.agent.id) !== childEpoch) ||
-            (await authority?.readGrant(access.agent.id, readSignal)) !== epoch)
+            (await authority?.readGrant(access.agent.id, readSignal, true)) !==
+              epoch)
         )
           throw Error(unavailable);
         if (access.ant) {

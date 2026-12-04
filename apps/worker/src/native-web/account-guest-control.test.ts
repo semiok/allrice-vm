@@ -332,6 +332,38 @@ it('never retries a plugin grant read cancelled by the Guest or caller', async (
   }
 });
 
+it('keeps the longer subagent read deadline for assembly and a shorter deadline for execution', async () => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async () => Response.json({ epoch: null }));
+  try {
+    const signal = new AbortController().signal;
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        signal,
+        z,
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        signal,
+        z,
+        true,
+      ),
+    ).resolves.toBeNull();
+    expect(timeout.mock.calls).toEqual([[2_000], [1_000]]);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    send.mockRestore();
+    timeout.mockRestore();
+  }
+});
+
 it('offers Sol High only to a current Guest that proves the staged model contract', () => {
   let current = true;
   const adapter = {

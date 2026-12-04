@@ -3095,11 +3095,14 @@ export function createProductionStageAAccountControl(input: {
               await assertExact(entry, checking, true);
               await getDatabase()
                 .begin(async (tx) => {
+                  await tx`set local lock_timeout = '500ms'`;
+                  await tx`set local statement_timeout = '1500ms'`;
                   await assertDEntryAccountHostReader(
                     tx,
                     entry.host,
                     job.jobId,
                   );
+                  checking.throwIfAborted();
                   const grant =
                     body.command === 'read-ant-collab-grant'
                       ? await readAccountGuestTeamGrant(
@@ -3119,11 +3122,8 @@ export function createProductionStageAAccountControl(input: {
                   response.end(JSON.stringify(grant));
                 })
                 .catch((error: unknown) => {
-                  if (response.headersSent)
-                    throw new Error('Account plugin grant delivery failed', {
-                      cause: error,
-                    });
-                  throw error;
+                  if (!response.headersSent) throw error;
+                  logGuestReadFailure('delivery', error, checking);
                 });
             }).catch((error: unknown) => {
               // Egress closes its per-request signal after a delivered reply.
