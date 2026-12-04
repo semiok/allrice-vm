@@ -148,7 +148,7 @@ export function bindEmployeeAccountWorkbench(
             controller: AbortController;
             signal: AbortSignal;
             creating?: DEntrySelectionInput;
-            creationSettled?: Promise<string | undefined>;
+            creationReceipt?: Promise<string | undefined>;
           }
         | undefined;
       let error: string | undefined;
@@ -424,13 +424,18 @@ export function bindEmployeeAccountWorkbench(
             finish = resolve;
           },
         );
-        let createdThreadId: string | undefined;
+        let resolveCreation: ((threadId?: string) => void) | undefined;
+        const creationReceipt = create
+          ? new Promise<string | undefined>((resolve) => {
+              resolveCreation = resolve;
+            })
+          : undefined;
         request = {
           controller: current,
           signal,
           ...(create && {
             creating: selection,
-            creationSettled: completion.then(() => createdThreadId),
+            creationReceipt,
           }),
         };
         let committing = false;
@@ -442,6 +447,7 @@ export function bindEmployeeAccountWorkbench(
           admission || source === 'restore' ? activeRoot() : null;
         let dispatched = false;
         const cancel = () => {
+          resolveCreation?.();
           if (committing) return;
           finish(null);
           if (!dispatched || !retained) return;
@@ -595,7 +601,7 @@ export function bindEmployeeAccountWorkbench(
               signal,
             })
             .then((threadId) => {
-              if (create) createdThreadId = threadId;
+              resolveCreation?.(threadId);
               if (signal.aborted) return;
               const target = { ...selection, threadId };
               if (
@@ -705,7 +711,7 @@ export function bindEmployeeAccountWorkbench(
       );
       const offDirectory = port.subscribeDirectory(() => {
         refreshSidebarCatalog(
-          request?.signal.aborted ? undefined : request?.creationSettled,
+          request?.signal.aborted ? undefined : request?.creationReceipt,
         );
         if (selected && !activeRoot()) withdrawCurrent(true);
         else publish();

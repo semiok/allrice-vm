@@ -214,7 +214,7 @@ export function createEmployeeSidebarStatus(
     ) {
       let previous = getSnapshot().nativeSessionIds;
       let pending = Promise.resolve();
-      return (creationSettled?: Promise<string | undefined>) => {
+      return (creationReceipt?: Promise<string | undefined>) => {
         const current = getSnapshot().nativeSessionIds;
         const added = [...current].filter(
           ([thread, id]) => previous.get(thread) !== id,
@@ -225,7 +225,7 @@ export function createEmployeeSidebarStatus(
           .then(async () => {
             if (signal.aborted) return;
             // Explicit New has its own native catalog and selection commit.
-            const created = await creationSettled;
+            const created = await creationReceipt;
             const stillVisible = () => {
               if (signal.aborted) return false;
               const visible = getSnapshot().nativeSessionIds;

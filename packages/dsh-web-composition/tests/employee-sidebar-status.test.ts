@@ -401,7 +401,7 @@ it.each([true, false])(
     const newThread = makeRow('a-new', 'a');
     const a = directory.roots[0]!;
     let completeCreation!: (threadId: string) => void;
-    const creationSettled = new Promise<string>((resolve) => {
+    const creationReceipt = new Promise<string>((resolve) => {
       completeCreation = resolve;
     });
     const withNew = {
@@ -422,16 +422,18 @@ it.each([true, false])(
       ],
     };
     f.setDirectory(withNew);
-    changed(creationSettled);
+    changed(creationReceipt);
     await Promise.resolve();
     expect(refresh).not.toHaveBeenCalled();
     const restoredRoot = directory.roots.find(
       ({ target }) => target.threadId === 'b1',
     )!;
     f.setDirectory({ ...withNew, roots: [...withNew.roots, restoredRoot] });
-    changed(creationSettled);
+    changed(creationReceipt);
     await Promise.resolve();
     expect(refresh).not.toHaveBeenCalled();
+    // B can refresh as soon as the Host identifies A's new thread.
+    expect(f.list.getSnapshot().byId[nativeId(newThread.id)]).toBeUndefined();
     completeCreation(newThread.id);
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
     rejectStaleRead(Error('The prior native catalog read was interrupted'));
