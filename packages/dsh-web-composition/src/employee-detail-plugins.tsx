@@ -689,6 +689,7 @@ export function bindEmployeeDetailPlugins(
         if (!current()) return;
         if (needsMountGrant && !(await teamDock.verify(owns, delivery)))
           throw Error('Team task state unavailable after mounting the editor');
+        const observed = teamDock.getSnapshot().preferenceVersion;
         const liveMode = await readTeamMode(
           owns.root.target,
           undefined,
@@ -699,6 +700,7 @@ export function bindEmployeeDetailPlugins(
         if (
           !liveMode.enabled ||
           state.root !== owns ||
+          state.preferenceVersion !== observed ||
           !state.granted ||
           !state.enabled
         )

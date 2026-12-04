@@ -80,6 +80,16 @@ export async function readTeamTaskPluginGrant(
     : null;
 }
 
+function teamTaskEmployeeLockKey(employee: Employee) {
+  return JSON.stringify([
+    'team-task-employee',
+    employee.organizationId,
+    employee.personId,
+    employee.workspaceId,
+    employee.employeeInstanceId,
+  ]);
+}
+
 /** Fence changes to an employee's opt-in against model dispatch and delegation
  * in every one of that employee's conversations. */
 export async function lockTeamTaskEmployee(
@@ -87,13 +97,7 @@ export async function lockTeamTaskEmployee(
   employee: Employee,
   mutate = false,
 ) {
-  const key = JSON.stringify([
-    'team-task-employee',
-    employee.organizationId,
-    employee.personId,
-    employee.workspaceId,
-    employee.employeeInstanceId,
-  ]);
+  const key = teamTaskEmployeeLockKey(employee);
   if (mutate) {
     await tx`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
     return true;
@@ -103,22 +107,56 @@ export async function lockTeamTaskEmployee(
   return row?.held === true;
 }
 
+function withTeamTaskEmployeePreferenceLock<T>(
+  employee: Employee,
+  signal: AbortSignal,
+  mode: 'mutation' | 'readback',
+  invoke: () => Promise<T>,
+) {
+  // The native RPC reads authority through the shared pool. Use a separate
+  // connection for the employee lock while that RPC is in flight.
+  return withDedicatedCallerTransaction(
+    getDatabase(),
+    async (tx) => {
+      await tx`set local lock_timeout = '3500ms'`;
+      if (mode === 'mutation') {
+        await lockTeamTaskEmployee(tx, employee, true);
+      } else {
+        // Join any earlier write while allowing other readers, including
+        // model dispatch, to use the same employee's committed preference.
+        const key = teamTaskEmployeeLockKey(employee);
+        await tx`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`;
+      }
+      signal.throwIfAborted();
+      return invoke();
+    },
+    signal,
+  );
+}
+
 export function withTeamTaskEmployeeMutation<T>(
   employee: Employee,
   signal: AbortSignal,
   invoke: () => Promise<T>,
 ) {
-  // The native control RPC reads authority through the shared pool. Holding
-  // a pool connection while waiting for it can starve both directions.
-  return withDedicatedCallerTransaction(
-    getDatabase(),
-    async (tx) => {
-      await tx`set local lock_timeout = '3500ms'`;
-      await lockTeamTaskEmployee(tx, employee, true);
-      signal.throwIfAborted();
-      return invoke();
-    },
+  return withTeamTaskEmployeePreferenceLock(
+    employee,
     signal,
+    'mutation',
+    invoke,
+  );
+}
+
+export function withTeamTaskEmployeeReadback<T>(
+  employee: Employee,
+  signal: AbortSignal,
+  invoke: () => Promise<T>,
+) {
+  return withTeamTaskEmployeePreferenceLock(
+    employee,
+    signal,
+    'readback',
+    invoke,
   );
 }
 
