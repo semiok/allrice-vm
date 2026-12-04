@@ -671,6 +671,42 @@ async function canReadBrandMediaListItem(
   }
 }
 
+async function filterBrandMediaRead(
+  tx: Tx,
+  context: BrandContentIdentity,
+  scope: BrandMediaScope,
+  result: BrandMediaReadResult | BrandMediaWorkspaceReadResult,
+  lock: boolean,
+  hideUnavailable: boolean,
+) {
+  if (result.view === 'article')
+    await assertArticle(tx, context, scope, result.article, lock);
+  else if (result.view === 'topics') {
+    const visible = [];
+    for (const topic of result.items)
+      if (
+        await canReadBrandMediaListItem(
+          () =>
+            assertResult(tx, context, scope, { kind: 'topic', topic }, lock),
+          hideUnavailable,
+        )
+      )
+        visible.push(topic);
+    result.items = visible;
+  } else {
+    const visible = [];
+    for (const article of result.items)
+      if (
+        await canReadBrandMediaListItem(
+          () => assertArticle(tx, context, scope, article, lock),
+          hideUnavailable,
+        )
+      )
+        visible.push(article);
+    result.items = visible;
+  }
+}
+
 export function readBrandMedia(
   context: BrandContentIdentity,
   raw: unknown,
@@ -716,37 +752,25 @@ export async function readBrandMedia(
       const result = readSchema.parse(
         await readBrandMediaRecords(tx, scope, input, Boolean(access)),
       );
-      if (result.view === 'article')
-        await assertArticle(tx, context, scope, result.article, false);
-      else if (result.view === 'topics') {
-        const visible = [];
-        for (const topic of result.items)
-          if (
-            await canReadBrandMediaListItem(
-              () =>
-                assertResult(
-                  tx,
-                  context,
-                  scope,
-                  { kind: 'topic', topic },
-                  false,
-                ),
-              Boolean(access),
-            )
-          )
-            visible.push(topic);
-        result.items = visible;
-      } else {
-        const visible = [];
-        for (const article of result.items)
-          if (
-            await canReadBrandMediaListItem(
-              () => assertArticle(tx, context, scope, article, false),
-              Boolean(access),
-            )
-          )
-            visible.push(article);
-        result.items = visible;
+      await filterBrandMediaRead(
+        tx,
+        context,
+        scope,
+        result,
+        false,
+        Boolean(access),
+      );
+      if (
+        access &&
+        input.view === 'articles' &&
+        result.view === 'articles' &&
+        !input.state &&
+        !input.cursor &&
+        !result.nextCursor
+      ) {
+        const counts = { draft: 0, scheduled: 0, published: 0 };
+        for (const article of result.items) counts[article.publication.state]++;
+        Object.assign(result, { counts });
       }
       access?.signal.throwIfAborted();
       return result;
@@ -1469,18 +1493,7 @@ async function readBrandMediaToolRecords(
   const result = BrandMediaReadResultSchema.parse(
     await readBrandMediaRecords(tx, scope, input),
   );
-  if (result.view === 'article')
-    await assertArticle(tx, context, scope, result.article);
-  else
-    for (const item of result.items)
-      await assertResult(
-        tx,
-        context,
-        scope,
-        result.view === 'topics'
-          ? { kind: 'topic', topic: item as BrandMediaTopic }
-          : { kind: 'article', article: item as BrandMediaArticle },
-      );
+  await filterBrandMediaRead(tx, context, scope, result, true, true);
   return result;
 }
 
@@ -1547,25 +1560,51 @@ export async function assertBrandMediaToolSources(
 ) {
   const scope = accountBrandMediaScope(employee);
   const receipts = await tx<
-    { pins: unknown[] }[]
-  >`select metadata->'pins' as pins
-    from allrice_audit_events where organization_id=${scope.organizationId}
-      and workspace_id=${scope.workspaceId} and actor_id=${scope.ownerId}
-      and action='brand.media.native-read' and resource_type='d_entry_task'
-      and resource_id=${taskId} and metadata->>'instanceId'=${scope.instanceId}`;
-  const pins = distinctReadPins(
-    receipts.flatMap(({ pins }) =>
-      pins.map((pin) => BrandMediaReferenceSchema.parse(pin)),
-    ),
-  );
-  await assertReferences(tx, context, scope, pins);
-  return readBrandMediaSourceDeadline(
-    tx,
-    pins.flatMap((pin) =>
-      pin.origin === 'reference' ? [] : [pin.file.objectId],
-    ),
-    pins.flatMap((pin) => (pin.origin === 'reference' ? [pin.revisionId] : [])),
-  );
+    { workspace_id: string; employee_instance_id: string; pins: unknown[][] }[]
+  >`
+    with recursive contributing as (
+      select id, organization_id, workspace_id, person_id, employee_instance_id, enqueued_at,
+        case when source='delegation' then (input#>>'{delegation,runId}')::uuid end as issuer_id
+      from allrice_d_entry_task_queue where id=${taskId} and organization_id=${scope.organizationId}
+        and workspace_id=${scope.workspaceId} and person_id=${scope.ownerId}
+        and employee_instance_id=${scope.instanceId}
+      union
+      select q.id,q.organization_id,q.workspace_id,q.person_id,q.employee_instance_id,q.enqueued_at,
+        case when q.source='delegation' then (q.input#>>'{delegation,runId}')::uuid end
+      from contributing c join allrice_d_entry_task_queue q on q.id=c.issuer_id
+        and q.organization_id=c.organization_id and q.person_id=c.person_id
+    )
+    select c.workspace_id,c.employee_instance_id,jsonb_agg(e.metadata->'pins') as pins
+    from contributing c join allrice_audit_events e on e.organization_id=c.organization_id
+      and e.workspace_id=c.workspace_id and e.actor_id=c.person_id
+      and e.resource_id=c.id and e.occurred_at>=c.enqueued_at
+      and e.action='brand.media.native-read' and e.resource_type='d_entry_task'
+      and e.metadata->>'instanceId'=c.employee_instance_id::text
+    group by c.workspace_id,c.employee_instance_id`;
+  const objects: string[] = [],
+    revisions: string[] = [];
+  for (const receipt of receipts) {
+    const source = {
+      ...scope,
+      workspaceId: receipt.workspace_id,
+      instanceId: receipt.employee_instance_id,
+    };
+    const pins = distinctReadPins(
+      receipt.pins.flat().map((pin) => BrandMediaReferenceSchema.parse(pin)),
+    );
+    await requireEmployeeModuleBinding(tx, source, brandMediaRelease);
+    await assertReferences(
+      tx,
+      { ...context, workspaceId: source.workspaceId },
+      source,
+      pins,
+    );
+    for (const pin of pins) {
+      if (pin.origin === 'reference') revisions.push(pin.revisionId);
+      else objects.push(pin.file.objectId);
+    }
+  }
+  return readBrandMediaSourceDeadline(tx, objects, revisions);
 }
 /** A one-way audit of the existing immutable delivery, committed with it. */
 export async function recordBrandMediaDelivery(

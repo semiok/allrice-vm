@@ -62,6 +62,7 @@ import {
 import {
   BrandMediaEnterprisePicker,
   BrandMediaSavedReference,
+  BrandMediaSelectedReferences,
 } from './employee-brand-media-references';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import css from './employee-brand-media.module.css';
@@ -392,7 +393,11 @@ function ArticleDetail({
         if (!active) return;
         setReceipts({ client, runs });
         setReceiptError(false);
-        if (runs.some(brandMediaAiActive))
+        if (
+          runs.some(
+            (run) => brandMediaAiActive(run) || run.state === 'uncertain',
+          )
+        )
           timer = setTimeout(readReceipts, 5_000);
       } catch {
         if (active && !panel.signal.aborted) setReceiptError(true);
@@ -726,6 +731,15 @@ export function EmployeeBrandMediaWorkspace({
     setError('');
     setNeedsRevision(false);
     setOperation(undefined);
+  }
+
+  function selectAiMaterials(materials: ReferenceRevision[]) {
+    if (operation?.kind !== 'ai') return;
+    setOperation({
+      ...operation,
+      materials,
+      input: { ...operation.input, requestId: crypto.randomUUID() },
+    });
   }
 
   async function uploadAsset(
@@ -1598,6 +1612,11 @@ export function EmployeeBrandMediaWorkspace({
                         }
                       />
                     ))}
+                  <BrandMediaSelectedReferences
+                    selected={operation.materials ?? []}
+                    disabled={busy}
+                    onChange={selectAiMaterials}
+                  />
                   {operation.file && (
                     <span className={css['reference-chip']}>
                       <Tag tone="info">{operation.file.name}</Tag>
@@ -1652,16 +1671,8 @@ export function EmployeeBrandMediaWorkspace({
                             client={client}
                             selected={operation.materials ?? []}
                             disabled={busy}
-                            onChange={(materials) =>
-                              setOperation({
-                                ...operation,
-                                materials,
-                                input: {
-                                  ...operation.input,
-                                  requestId: crypto.randomUUID(),
-                                },
-                              })
-                            }
+                            showSelected={false}
+                            onChange={selectAiMaterials}
                           />
                         </div>
                       ) : (

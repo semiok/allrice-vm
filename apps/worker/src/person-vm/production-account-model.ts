@@ -678,13 +678,6 @@ export function createProductionAccountModel(
               readAccountBrandMediaGrant(read, teamEmployee),
             );
         if (grant !== wanted.brandMediaGrant) return denied();
-        if (tx && !brandMediaAi)
-          assertSourcesCurrent = await assertBrandMediaToolSources(
-            tx,
-            context,
-            teamEmployee,
-            exactTaskId,
-          );
         signal.throwIfAborted();
       }
       if (wanted.subagentGrantEpoch) {
@@ -728,6 +721,17 @@ export function createProductionAccountModel(
         subagentGrantRetry?.assertCurrent();
       }
       await assertTeamGrant(signal, tx);
+      if (
+        tx &&
+        !brandMediaAi &&
+        (wanted.brandMediaGrant || task.source === 'delegation' || parent)
+      )
+        assertSourcesCurrent = await assertBrandMediaToolSources(
+          tx,
+          context,
+          teamEmployee,
+          exactTaskId,
+        );
       if (teamReturnTask && tx) {
         try {
           await assertAccountTeamReturn(
@@ -878,6 +882,7 @@ export function createProductionAccountModel(
           }
         : undefined,
       brandMediaGrant: wanted.brandMediaGrant,
+      brandMediaAi: Boolean(brandMediaAi),
       session,
       root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,
@@ -907,6 +912,8 @@ export function createProductionAccountModel(
       lockVocationalAdmission,
       lockPluginModelDispatch:
         brandMediaAi ||
+        parent ||
+        task.source === 'delegation' ||
         teamReturnTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||

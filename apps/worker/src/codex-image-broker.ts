@@ -22,12 +22,22 @@ export class CodexImageGenerationFailedError extends HandlerError {
     readonly transportJoined = true,
     options?: ErrorOptions,
   ) {
-    super(
-      'IMAGE_GENERATION_FAILED',
-      '图片服务本次未能生成图片，未取得可交付图片。',
-      false,
-      options,
-    );
+    const status = receipt.httpStatus;
+    const code =
+      status === 401 || status === 403
+        ? 'IMAGE_AUTH_REQUIRED'
+        : status === 429
+          ? 'IMAGE_RATE_LIMITED'
+          : status === 400 || status === 404
+            ? 'IMAGE_MODEL_UNAVAILABLE'
+            : 'IMAGE_GENERATION_FAILED';
+    const descriptions = {
+      IMAGE_AUTH_REQUIRED: '图片授权不可用，请在平台设置中检查 Codex 订阅。',
+      IMAGE_RATE_LIMITED: '图片服务额度或速率受限，请稍后再试。',
+      IMAGE_MODEL_UNAVAILABLE: '当前订阅暂不支持所选图片模型或参数。',
+      IMAGE_GENERATION_FAILED: '图片服务本次未能生成图片，未取得可交付图片。',
+    };
+    super(code, descriptions[code], false, options);
   }
 }
 

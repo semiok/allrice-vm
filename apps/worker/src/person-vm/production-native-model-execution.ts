@@ -3847,6 +3847,9 @@ export function createProductionNativeModelExecution(
           if (!entry?.delivery) return undefined;
           const active = AbortSignal.any([signal, entry.delivery, entry.route]);
           active.throwIfAborted();
+          // This admitted page action already carries its exact fixed excerpt
+          // set. Links inside a reference are part of the source text.
+          if (entry.account?.brandMediaAi) return undefined;
           const prepared = await prepareFileMentions(
             call,
             messages,
@@ -3991,13 +3994,16 @@ export function createProductionNativeModelExecution(
                   account.session.organizationId,
                 );
                 const joined = tx as unknown as NonNullable<typeof transaction>;
-                const send = async (current = joined) => {
+                const send = async (
+                  current = joined,
+                  assertSourcesCurrent?: () => void,
+                ) => {
                   if (!('savepoint' in current)) return reject();
                   await business.withDispatch(
                     signal,
                     async (scopedTx, scoped) => {
                       await assertFileSkill(scoped, scopedTx);
-                      await dispatch(current);
+                      await dispatch(current, assertSourcesCurrent);
                     },
                     current as unknown as BusinessTransaction,
                   );

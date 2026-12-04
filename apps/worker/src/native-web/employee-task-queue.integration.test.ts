@@ -5631,8 +5631,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           values (${randomUUID()},${root.organizationId},${root.workspaceId},${root.personId},${root.employeeInstanceId},
             '{"title":"Orphan topic","summary":"Synthetic only"}','Missing employee Run',${orphan})`;
         });
-        await expect(readNative()).rejects.toMatchObject({
-          code: 'source_unavailable',
+        await expect(readNative()).resolves.toMatchObject({
+          body: { result: { items: [{ id: result.topic.id }] } },
         });
         await db.begin(async (tx) => {
           const current = await assertBrandMediaToolSources(

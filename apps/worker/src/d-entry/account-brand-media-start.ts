@@ -100,7 +100,9 @@ export async function startAccountBrandMedia(
     let content: string;
     try {
       content = textFile
-        ? await readKnowledgeText(storage, file.object, true)
+        ? await readKnowledgeText(storage, file.object, true, {
+            preserveText: true,
+          })
         : (
             await extractReferenceDocumentBytes(
               await verifiedDocumentBytes(storage, file.object, signal),

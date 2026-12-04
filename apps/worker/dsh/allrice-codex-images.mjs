@@ -95,16 +95,17 @@ export async function generateCodexImage(models, params, request = fetch) {
     );
   }
   if (!response.ok) {
-    await response.body?.cancel();
-    throw Error(
-      response.status === 401 || response.status === 403
-        ? 'IMAGE_AUTH_REQUIRED'
-        : response.status === 429
-          ? 'IMAGE_RATE_LIMITED'
-          : response.status === 400 || response.status === 404
-            ? 'IMAGE_MODEL_UNAVAILABLE'
-            : 'IMAGE_RESULT_UNKNOWN',
-    );
+    await response.body?.cancel().catch(() => {});
+    if ([400, 401, 403, 404, 429].includes(response.status))
+      return {
+        status: 'failed',
+        httpStatus: response.status,
+        workModel: params.workModel,
+        imageModel: params.imageModel,
+        requestId: response.headers.get('x-request-id')?.slice(0, 200) ?? null,
+        usage: null,
+      };
+    throw Error('IMAGE_RESULT_UNKNOWN');
   }
   let imageBase64;
   let imageFailed = false;
@@ -152,11 +153,16 @@ export async function generateCodexImage(models, params, request = fetch) {
               declaredTotal < Math.max(inputTokens ?? 0, outputTokens ?? 0) ||
               (total !== null && declaredTotal !== total)));
         usage =
-          contradictory || (inputTokens === null && outputTokens === null)
+          contradictory ||
+          (inputTokens === null &&
+            outputTokens === null &&
+            declaredTotal === null)
             ? null
             : {
                 inputTokens,
                 outputTokens,
+                ...(total === null &&
+                  declaredTotal !== null && { totalTokens: declaredTotal }),
                 cachedInputTokens:
                   inputTokens !== null &&
                   cached !== null &&

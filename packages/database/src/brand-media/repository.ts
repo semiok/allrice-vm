@@ -205,17 +205,9 @@ export async function readBrandMediaRecords(
     order by created_at desc,id desc limit ${pageSize + 1}`;
   const items = rows.slice(0, pageSize).map(articleDto),
     last = items.at(-1);
-  const [counts] = includeManualTopics
-    ? await tx<{ draft: number; scheduled: number; published: number }[]>`
-      select count(*) filter(where state='draft')::int as draft,
-        count(*) filter(where state='scheduled')::int as scheduled,
-        count(*) filter(where state='published')::int as published
-      from allrice_brand_media_articles where ${scopeWhere(tx, scope)}`
-    : [];
   return {
     view: 'articles',
     items,
-    ...(counts && { counts }),
     nextCursor:
       rows.length > pageSize && last
         ? { createdAt: last.createdAt, id: last.id }

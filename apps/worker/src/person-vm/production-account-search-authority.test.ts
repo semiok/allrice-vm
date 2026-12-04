@@ -186,6 +186,8 @@ it('requires the exact BrandMedia grant inside the actual search write guard', a
   const grant = 'sha256:' + 'a'.repeat(64);
   f.proof.brandMediaGrant = grant;
   database.brandGrant.mockResolvedValue(grant);
+  const assertSourcesCurrent = vi.fn();
+  database.brandSources.mockResolvedValue(assertSourcesCurrent);
   const authority = await f.resolve(f.key, f.request, f.caller.signal);
   await authority.assertCurrent(f.caller.signal);
   const write = vi.fn(async () => {});
@@ -201,6 +203,10 @@ it('requires the exact BrandMedia grant inside the actual search write guard', a
     true,
   ]);
   expect(write).toHaveBeenCalledOnce();
+  expect(write).toHaveBeenCalledWith(
+    expect.any(AbortSignal),
+    assertSourcesCurrent,
+  );
   await authority.closeProof();
 });
 

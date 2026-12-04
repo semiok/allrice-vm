@@ -214,7 +214,8 @@ export function createAccountBrandMedia(
   return {
     permitsTool(agent: Agent, name: string) {
       const kind = authority.rootKind?.(agent);
-      if (kind === 'unconfirmed') return false;
+      // Only an admitted BrandMedia model call can produce a page action.
+      // A transient optional-plugin read leaves ordinary tools to their guards.
       if (kind === 'brand-media') return name === writeTool?.name;
       return name !== writeTool?.name;
     },

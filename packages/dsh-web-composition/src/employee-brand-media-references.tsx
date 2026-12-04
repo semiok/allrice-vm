@@ -21,8 +21,10 @@ export function BrandMediaEnterprisePicker({
   disabled,
   selected,
   onChange,
+  showSelected = true,
 }: {
   client: BrandMediaClient;
+  showSelected?: boolean;
   disabled: boolean;
   selected: ReferenceRevision[];
   onChange: (files: ReferenceRevision[]) => void;
@@ -147,29 +149,50 @@ export function BrandMediaEnterprisePicker({
           {loadingMore ? '正在读取更多资料…' : '加载更多资料'}
         </Button>
       )}
-      {selected.length > 0 && (
-        <div className={css['dialog-tabs']} aria-label="已选参考资料">
-          {selected.map((file) => (
-            <span className={css['reference-chip']} key={file.revisionId}>
-              <Tag tone="info">{file.fileName}</Tag>
-              <Button
-                size="sm"
-                disabled={disabled}
-                aria-label={`移除 ${file.fileName}`}
-                onClick={() =>
-                  onChange(
-                    selected.filter(
-                      ({ revisionId }) => revisionId !== file.revisionId,
-                    ),
-                  )
-                }
-              >
-                移除
-              </Button>
-            </span>
-          ))}
-        </div>
+      {showSelected && (
+        <BrandMediaSelectedReferences
+          selected={selected}
+          disabled={disabled}
+          onChange={onChange}
+        />
       )}
+    </div>
+  );
+}
+
+export function BrandMediaSelectedReferences({
+  selected,
+  disabled,
+  onChange,
+}: {
+  selected: ReferenceRevision[];
+  disabled: boolean;
+  onChange(files: ReferenceRevision[]): void;
+}) {
+  if (!selected.length) return null;
+  return (
+    <div className={css['dialog-tabs']} aria-label="已选参考资料">
+      {selected.map((file) => (
+        <span className={css['reference-chip']} key={file.revisionId}>
+          <Tag tone="info">
+            {file.fileName} · v{file.revision}
+          </Tag>
+          <Button
+            size="sm"
+            disabled={disabled}
+            aria-label={`移除 ${file.fileName}`}
+            onClick={() =>
+              onChange(
+                selected.filter(
+                  ({ revisionId }) => revisionId !== file.revisionId,
+                ),
+              )
+            }
+          >
+            移除
+          </Button>
+        </span>
+      ))}
     </div>
   );
 }

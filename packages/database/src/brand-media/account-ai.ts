@@ -479,28 +479,26 @@ export async function prepareBrandMediaAiInput(
   assertRevision(article.revision, input.expectedRevision);
   if (article.publication.state === 'published')
     throw new BrandMediaError('invalid_state');
-  if (input.operation === 'image')
-    return {
-      brief: { title: article.title },
-      sources: { body: article.body, references: article.references },
-    };
   const { topicReferences: fromTopic, brief } =
     await readBrandMediaWritingSource(tx, scope, article.id);
   const topicReferences = unselectedTopicReferences(
     fromTopic,
     article.references,
   );
+  const sources = {
+    body: article.body,
+    references: article.references,
+    ...(topicReferences.length > 0 && { topicReferences }),
+  };
+  if (input.operation === 'image')
+    return { brief: { title: article.title }, sources };
   return {
     brief: { ...brief, title: article.title, instructions: input.instructions },
     material: await writingMaterial(
       tx,
       context,
       scope,
-      {
-        body: article.body,
-        references: article.references,
-        ...(topicReferences.length > 0 && { topicReferences }),
-      },
+      sources,
       article.title + '\n' + input.instructions,
     ),
   };
@@ -547,15 +545,17 @@ function project(row: TaskRow, includeDraft = false): BrandMediaAiRun {
     id: row.id,
     input,
     state:
-      imagePending && (!active || row.image_status === 'unknown')
-        ? 'uncertain'
-        : row.state === 'queued' || row.state === 'reserved'
-          ? 'queued'
-          : ['dispatching', 'running', 'recovering'].includes(row.state)
-            ? 'running'
-            : row.state === 'succeeded'
-              ? 'failed'
-              : row.state,
+      !active && row.state !== 'cancelled' && row.image_status === 'failed'
+        ? 'failed'
+        : imagePending && (!active || row.image_status === 'unknown')
+          ? 'uncertain'
+          : row.state === 'queued' || row.state === 'reserved'
+            ? 'queued'
+            : ['dispatching', 'running', 'recovering'].includes(row.state)
+              ? 'running'
+              : row.state === 'succeeded'
+                ? 'failed'
+                : row.state,
     ...(response && {
       state: cancelling
         ? row.state === 'uncertain'

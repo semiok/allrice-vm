@@ -231,6 +231,7 @@ export async function openBrandMediaImageMeter(
     evidence: {
       usage: Usage;
       dispatchObserved: boolean | null;
+      httpStatus?: number;
       terminal: ModelAttemptReceipt['terminal'];
       outcome: ModelAttemptReceipt['outcome'];
       relayJoined: boolean;
@@ -245,14 +246,14 @@ export async function openBrandMediaImageMeter(
     const outputTokens = usage?.outputTokens ?? null;
     const totalTokens =
       inputTokens === null || outputTokens === null
-        ? null
+        ? (usage?.totalTokens ?? null)
         : inputTokens + outputTokens;
     const cacheUsageKnown =
       inputTokens !== null && cache !== null && cache <= inputTokens;
     await store.finishAttempt({
       ...attempt,
       dispatchObserved,
-      httpStatus: null,
+      httpStatus: evidence.httpStatus ?? null,
       terminal,
       outcome,
       usage: {
@@ -260,7 +261,7 @@ export async function openBrandMediaImageMeter(
         outputTokens,
         totalTokens,
         cachedInputTokens: cacheUsageKnown ? cache : null,
-        usageComplete: totalTokens !== null,
+        usageComplete: inputTokens !== null && outputTokens !== null,
         cacheUsageKnown,
       },
     });

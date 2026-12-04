@@ -134,7 +134,10 @@ export function createProductionAccountSearchAuthority(
       const source = { kind: 'human' as const, context };
       async function assertCurrent(
         current: AbortSignal,
-        write?: (signal: AbortSignal) => Promise<void>,
+        write?: (
+          signal: AbortSignal,
+          assertSourcesCurrent?: () => void,
+        ) => Promise<void>,
       ) {
         const active = AbortSignal.any([current, signal]);
         active.throwIfAborted();
@@ -183,7 +186,7 @@ export function createProductionAccountSearchAuthority(
               ? await assertBrandMediaToolSources(tx, context, session, taskId)
               : undefined;
             assertSourcesCurrent?.();
-            if (write) await write(verifying);
+            if (write) await write(verifying, assertSourcesCurrent);
           },
         );
         active.throwIfAborted();
