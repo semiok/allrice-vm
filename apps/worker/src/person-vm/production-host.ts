@@ -89,6 +89,21 @@ import { renderEmployeeInstructions } from '../native-web/employee-instructions.
 import { createProductionAccountCarrier } from '../native-web/production-account-carrier.js';
 import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
+import {
+  stopAccountForUpgrade,
+  withAccountUpgradeAuthority,
+} from './host-lifecycle/account-upgrade-drain.js';
+import {
+  createAccountUpgradeReaders,
+  withAccountUpgradeDatabase,
+} from './host-lifecycle/account-upgrade-read.js';
+import {
+  AccountUpgradeVmStore,
+  createAccountUpgradeLeaseFence,
+  openAccountPhysicalSql,
+  reconcileAccountUpgradeReceipts,
+  trackAccountUpgradeStop,
+} from './host-lifecycle/account-upgrade-receipt.js';
 import type {
   ProductionAccountControlService,
   ProductionAccountModelOwner,
@@ -840,7 +855,10 @@ export function createProductionPersonVmHost(input: {
         // Keep the current scheduler responsible for any committed wake.
         if (wakeAt !== null) throw new PersonVmError('ACTIVITY_UNKNOWN');
       };
-      const openSql = () => createDedicatedDatabase(trustedDatabase);
+      const openSql = () =>
+        input.account
+          ? openAccountPhysicalSql(trustedDatabase)
+          : createDedicatedDatabase(trustedDatabase);
       const storeModel = createPostgresModelGatewayStore(
         trustedDatabase,
         (notify, onListen) => {
@@ -859,20 +877,31 @@ export function createProductionPersonVmHost(input: {
         throw new PersonVmError('PROVIDER_FAILED');
       // Existing VM rows do not record their launch cap. Charge the maximum
       // supported guest size plus overhead through confirmed physical release.
-      const store =
-        budget === undefined
-          ? new PostgresPersonVmStore(openSql)
-          : new PostgresPersonVmStore(
-              openSql,
-              undefined,
-              Math.floor(budget / (4096 + 512)),
-            );
+      const diskRoot = providers.configuration.disk.root;
+      const accountDisk = providers.disk;
+      const Store = input.account
+        ? AccountUpgradeVmStore
+        : PostgresPersonVmStore;
+      const store = new Store(
+        openSql,
+        input.account &&
+          createAccountUpgradeLeaseFence(
+            trustedDatabase,
+            async (disk, active) => {
+              await assertNoPreviousWorker(diskRoot, active);
+              const mount = await accountDisk.inspectMount(disk, active);
+              if (mount.state !== 'absent') return mount.state;
+              await accountDisk.verifyDeletionDetached(disk, active);
+              return 'absent';
+            },
+          ),
+        budget === undefined ? undefined : Math.floor(budget / (4096 + 512)),
+      );
       if (budget !== undefined) capacityStore = store;
       const employeeRuntime = createProductionEmployeeRuntime(
         providers.employeeRuntimeSettings,
         providers.platform.employeePortSlots,
       );
-      const diskRoot = providers.configuration.disk.root;
       const diskPool = new PersonVmDiskPool(
         diskRoot,
         store.diskPoolLocks(diskRoot),
@@ -983,6 +1012,12 @@ export function createProductionPersonVmHost(input: {
           });
         },
         async observeOwnedStop(binding) {
+          const entry = ownedVms.get(binding.personId);
+          if (entry && sameVmBinding(entry.binding, binding))
+            ownedVms.delete(binding.personId);
+          const retired = retiredReceipts.get(binding.personId);
+          if (retired && sameVmBinding(retired.binding, binding))
+            retiredReceipts.delete(binding.personId);
           if (accountWorkbench)
             await accountWorkbench.confirmPhysicalStop(
               binding,
@@ -990,12 +1025,6 @@ export function createProductionPersonVmHost(input: {
                 providers!.configuration.lifecycle.cleanupTimeoutMs,
               ),
             );
-          const entry = ownedVms.get(binding.personId);
-          if (entry && sameVmBinding(entry.binding, binding))
-            ownedVms.delete(binding.personId);
-          const retired = retiredReceipts.get(binding.personId);
-          if (retired && sameVmBinding(retired.binding, binding))
-            retiredReceipts.delete(binding.personId);
         },
         ownsEgressReceipt(receipt) {
           const retired = retiredReceipts.get(receipt.binding.personId);
@@ -1119,14 +1148,18 @@ export function createProductionPersonVmHost(input: {
         );
       }
       if (input.account) {
-        const accountStore = createDEntryAccountHostStore(
+        const accountReaders = createAccountUpgradeReaders(
           trustedDatabase,
-          undefined,
-          { requireCutover: true, idleMs: providers.platform.idleMs },
+          store,
+          createDEntryAccountHostStore(trustedDatabase, undefined, {
+            requireCutover: true,
+            idleMs: providers.platform.idleMs,
+          }),
         );
+        const accountStore = accountReaders.account;
         accountControl = createProductionStageAAccountControl({
           native: providers.native,
-          vmStore: store,
+          vmStore: accountReaders.vm,
           store: accountStore,
           configuration: {
             ...providers.configuration.web,
@@ -1141,28 +1174,28 @@ export function createProductionPersonVmHost(input: {
         accountWorkbench = createProductionAccountWorkbench({
           providers,
           vm: vmOptions,
+          upgradeVmReader: accountReaders.vm,
           store: accountStore,
           control: accountControl.control,
           waitForStartupMemory: input.account.waitForStartupMemory,
           recover: accountControl.recover,
           restoreEgress: restoreAccountEgress,
-          ...(providers.configuration.lifecycle.idleStopEnabled === true && {
-            idle: {
-              idleMs: providers.platform.idleMs,
-              sampleIntervalMs:
-                providers.configuration.lifecycle.idleSampleIntervalMs ??
-                DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
-              enabled: (binding) => {
-                const owned = ownedVms.get(binding.personId);
-                return (
-                  !pauseIdle &&
-                  Boolean(
-                    owned?.stopNative && sameVmBinding(owned.binding, binding),
-                  )
-                );
-              },
+          idle: {
+            idleMs: providers.platform.idleMs,
+            sampleIntervalMs:
+              providers.configuration.lifecycle.idleSampleIntervalMs ??
+              DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
+            enabled: (binding) => {
+              const owned = ownedVms.get(binding.personId);
+              return (
+                providers!.configuration.lifecycle.idleStopEnabled === true &&
+                !pauseIdle &&
+                Boolean(
+                  owned?.stopNative && sameVmBinding(owned.binding, binding),
+                )
+              );
             },
-          }),
+          },
           openCarrier: createProductionAccountCarrier(
             accountControl.openNativeDocument,
           ),
@@ -1743,9 +1776,22 @@ export function createProductionPersonVmHost(input: {
                   // After a restart, ownedVms has no record of a stop the
                   // previous Worker joined without publishing its receipt.
                   await inspectIdle(binding, async (signal) => {
-                    await vm.recoverJoinedIdleStop(binding, signal);
+                    const recover = () =>
+                      vm.recoverJoinedIdleStop(binding, signal);
+                    if (accountWorkbench)
+                      await trackAccountUpgradeStop(
+                        binding,
+                        undefined,
+                        recover,
+                      );
+                    else await recover();
                   });
                 }
+                if (accountWorkbench)
+                  await reconcileAccountUpgradeReceipts(
+                    trustedDatabase,
+                    lifetime,
+                  );
               }
             } catch {
               if (!lifetime.aborted)
@@ -1923,7 +1969,18 @@ export function createProductionPersonVmHost(input: {
           active.throwIfAborted();
           const authorize = async (current: AbortSignal) => {
             current.throwIfAborted();
-            await requireCurrentPlatformAdmin(context, trustedDatabase, false);
+            if (accountWorkbench)
+              await withAccountUpgradeDatabase(
+                trustedDatabase,
+                current,
+                (sql) => requireCurrentPlatformAdmin(context, sql, false),
+              );
+            else
+              await requireCurrentPlatformAdmin(
+                context,
+                trustedDatabase,
+                false,
+              );
             current.throwIfAborted();
           };
           await authorize(active);
@@ -1931,6 +1988,16 @@ export function createProductionPersonVmHost(input: {
             throw new PersonVmError('LEASE_CONFLICT');
           if (upgradeDrained) {
             const receipt = upgradeDrained;
+            if (accountWorkbench)
+              await reconcileAccountUpgradeReceipts(
+                trustedDatabase,
+                AbortSignal.any([
+                  active,
+                  AbortSignal.timeout(
+                    Math.max(0, Date.parse(receipt.expiresAt) - Date.now()),
+                  ),
+                ]),
+              );
             await assertNoCommittedWake(active);
             if ((await store.listUpgradeCandidates(active)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -1988,6 +2055,22 @@ export function createProductionPersonVmHost(input: {
                 leaseEpoch: row.leaseEpoch,
               };
               const drain = async () => {
+                if (accountWorkbench)
+                  return stopAccountForUpgrade({
+                    vm,
+                    binding,
+                    signal: deadline,
+                    withBrowserFence: accountWorkbench.withUpgradeBrowserFence,
+                    authorize,
+                    withDispatchAuthority: (checking, dispatch) =>
+                      withAccountUpgradeAuthority(
+                        trustedDatabase,
+                        context,
+                        checking,
+                        dispatch,
+                      ),
+                    assertNoCommittedWake,
+                  });
                 const startup = requireStartup();
                 return vm.stopRunningForUpgrade(
                   binding,
@@ -2109,6 +2192,7 @@ export function createProductionPersonVmHost(input: {
                   break;
                 } catch (error) {
                   if (
+                    accountWorkbench ||
                     !(error instanceof PersonVmError) ||
                     ![
                       'VM_ACTIVE',
@@ -2128,11 +2212,14 @@ export function createProductionPersonVmHost(input: {
               // A joined stop can publish a wake while it is recovered.
               await assertNoCommittedWake(deadline);
             }
-            if ((await store.listUpgradeCandidates(active)).length)
+            const verifying = accountWorkbench ? deadline : active;
+            if (accountWorkbench)
+              await reconcileAccountUpgradeReceipts(trustedDatabase, verifying);
+            if ((await store.listUpgradeCandidates(verifying)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
             // Recovery of a joined stop can publish a previously invisible
             // wake without preparing a plan during this drain attempt.
-            await assertNoCommittedWake(active);
+            await assertNoCommittedWake(verifying);
             const receipt = Object.freeze({
               stopped: candidates.length,
               expiresAt: new Date(
@@ -2180,6 +2267,16 @@ export function createProductionPersonVmHost(input: {
             shutdownChecking = true;
             const receipt = upgradeDrained;
             try {
+              if (accountWorkbench)
+                await reconcileAccountUpgradeReceipts(
+                  trustedDatabase,
+                  AbortSignal.any([
+                    signal,
+                    AbortSignal.timeout(
+                      Math.max(0, Date.parse(receipt.expiresAt) - Date.now()),
+                    ),
+                  ]),
+                );
               if ((await store.listUpgradeCandidates(signal)).length)
                 throw new PersonVmError('CLEANUP_INCOMPLETE');
               await assertNoCommittedWake(signal);

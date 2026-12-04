@@ -20,6 +20,7 @@ import {
 } from '@allrice/person-vm';
 import type { DEntryAccountHostProcessPort } from '../native-web/account-host-supervisor.js';
 import type { StageAAccountControlPort } from '../native-web/account-runtime.js';
+import type { DEntryAccountDocument } from '../d-entry/account-workbench-http.js';
 
 const unavailable = () => new PersonVmError('ACTIVITY_UNKNOWN');
 const quietQueue = (activity: { active: number; queued: number } | null) =>
@@ -72,15 +73,24 @@ export function createProductionAccountIdle(input: {
     settled: Promise<void>;
   };
   const pending = new Set<PendingBrowserCheck>();
-  const queue = createDEntryTaskQueue(undefined, input.account, {
-    requireCutover: true,
-  });
+  type BrowserCarrier = Pick<DEntryAccountHostKey, 'personId' | 'vmId'>;
+  const browserCarriers = new Set<BrowserCarrier>();
+  const admittingBrowsers = new Set<BrowserCarrier>();
+  const upgradeBrowserFences = new Map<
+    string,
+    { vmId: string; connected: boolean }
+  >();
+  const boundDocuments = new WeakMap<
+    DEntryAccountDocument,
+    DEntryAccountDocument
+  >();
+  let taskQueue: ReturnType<typeof createDEntryTaskQueue> | undefined;
 
   function observeBrowserPresence(
     host: DEntryAccountHostKey,
     connection: AbortSignal,
   ) {
-    if (connection.aborted || !input.enabled(host)) return;
+    if (connection.aborted) return;
     const { personId } = host;
     const pages =
       browsers.get(personId) ?? new Map<AbortSignal, BrowserPresence>();
@@ -118,6 +128,93 @@ export function createProductionAccountIdle(input: {
       else if (sameDEntryAccountHost(entry.host, host)) present = true;
     }
     return present;
+  }
+
+  function assertNoBrowserCarrier(binding: BrowserCarrier) {
+    const fence = upgradeBrowserFences.get(binding.personId);
+    if (
+      (fence?.vmId === binding.vmId && fence.connected) ||
+      [...browserCarriers, ...admittingBrowsers].some(
+        (connected) =>
+          connected.personId === binding.personId &&
+          connected.vmId === binding.vmId,
+      )
+    )
+      throw new PersonVmError('VM_ACTIVE');
+  }
+
+  function assertBrowserQuiet(host: DEntryAccountHostKey) {
+    assertNoBrowserCarrier(host);
+    if (hasBrowserPresence(host)) throw new PersonVmError('VM_ACTIVE');
+    if (
+      [...pending].some(
+        ({ host: checkingHost, checking }) =>
+          !checking.aborted && sameDEntryAccountHost(checkingHost, host),
+      )
+    )
+      throw unavailable();
+  }
+
+  /** Count the authenticated socket until it joins, including before its first
+   * keepalive. The ordinary 20-minute idle policy still uses presence proofs. */
+  function connectBrowserCarrier({ personId, vmId }: BrowserCarrier) {
+    const connection = { personId, vmId };
+    browserCarriers.add(connection);
+    const fence = upgradeBrowserFences.get(personId);
+    if (fence?.vmId === vmId) fence.connected = true;
+    return () => browserCarriers.delete(connection);
+  }
+
+  function bindBrowserCarrier(document: DEntryAccountDocument) {
+    const existing = boundDocuments.get(document);
+    if (existing) return existing;
+    let disconnect: (() => void) | undefined;
+    const carrier: DEntryAccountDocument = {
+      ...document,
+      async assertCurrent(context, signal) {
+        const { personId, vmId } = document;
+        if (upgradeBrowserFences.get(personId)?.vmId === vmId)
+          throw new PersonVmError('LEASE_CONFLICT');
+        const admission = { personId, vmId };
+        admittingBrowsers.add(admission);
+        try {
+          await document.assertCurrent(context, signal);
+        } finally {
+          // HTTP completes its 101 synchronously after the authority Promise
+          // chain. Keep this attempt visible until that chain has resumed.
+          setImmediate(() => admittingBrowsers.delete(admission)).unref();
+        }
+      },
+      setConnected(connected) {
+        document.setConnected?.(connected);
+        if (connected) disconnect ??= connectBrowserCarrier(document);
+        else {
+          disconnect?.();
+          disconnect = undefined;
+        }
+      },
+    };
+    // The HTTP authority compares object identity when renewing a socket.
+    boundDocuments.set(document, carrier);
+    return carrier;
+  }
+
+  async function withUpgradeBrowserFence<T>(
+    binding: BrowserCarrier,
+    work: () => Promise<T>,
+  ) {
+    assertNoBrowserCarrier(binding);
+    if (upgradeBrowserFences.has(binding.personId))
+      throw new PersonVmError('LEASE_CONFLICT');
+    upgradeBrowserFences.set(binding.personId, {
+      vmId: binding.vmId,
+      connected: false,
+    });
+    try {
+      return await work();
+    } finally {
+      upgradeBrowserFences.delete(binding.personId);
+    }
   }
 
   function trackBrowserPresence(
@@ -188,6 +285,13 @@ export function createProductionAccountIdle(input: {
     let offered = false;
     let retainIdleWindow = false;
     try {
+      const queue = (taskQueue ??= createDEntryTaskQueue(
+        undefined,
+        input.account,
+        {
+          requireCutover: true,
+        },
+      ));
       const started = monotonic();
       const [scope, physical] = await Promise.all([
         input.account.read(personId),
@@ -272,6 +376,7 @@ export function createProductionAccountIdle(input: {
               )
                 return operation(null);
               const active = AbortSignal.any([signal, lease.signal]);
+              if (await lease.hasUnjoinedIdleStop?.(host)) throw unavailable();
               const sampleStillCurrent = () =>
                 input.enabled(host) &&
                 native.idleSampleCurrent?.(host, window.revision) &&
@@ -387,6 +492,10 @@ export function createProductionAccountIdle(input: {
     withIdleFence,
     observeBrowserPresence,
     trackBrowserPresence,
+    assertBrowserQuiet,
+    connectBrowserCarrier,
+    bindBrowserCarrier,
+    withUpgradeBrowserFence,
     stopping: () => transitions.size > 0,
     forget: (personId: string) => clock.delete(personId),
   };
