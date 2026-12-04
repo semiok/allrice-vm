@@ -1,3 +1,4 @@
+/* global AbortSignal */
 import { access, mkdir, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';

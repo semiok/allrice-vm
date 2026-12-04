@@ -3,8 +3,9 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
-.trigger:hover,
+.trigger:hover:not(:disabled),
 .trigger:focus-visible {
+  background: transparent;
   color: var(--dsw-alias-label-primary);
 }
 

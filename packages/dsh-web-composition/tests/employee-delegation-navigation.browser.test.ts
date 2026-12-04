@@ -209,6 +209,8 @@ async function assertTeamSidebar(
   fixture: ReturnType<typeof accountFixture>,
   releaseColleague: () => Promise<void>,
 ) {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
   const { first, colleague, secondColleague, bootstrap } = fixture;
   const leadEditor = composer(page, first.nativeSessionId);
   const draft = '先核对方案，保留这条未发送的草稿。';
@@ -305,7 +307,19 @@ async function assertTeamSidebar(
     ).toBe(true);
     await capture('team-menu-1440-' + mode);
     await member('协作员工').filter({ hasText: '数据分析' }).click();
-    await tab('数据分析').waitFor();
+    await tab('数据分析')
+      .waitFor()
+      .catch(async (cause: unknown) => {
+        await capture('first-sidebar-failure-' + mode);
+        throw Error(
+          JSON.stringify({
+            errors,
+            tabs: await page.getByRole('tab').allTextContents(),
+            pane: await pane.allTextContents(),
+          }),
+          { cause },
+        );
+      });
     await pane.getByText('A6-b-start', { exact: true }).waitFor();
     await confirmMain();
     await capture('member-sidebar-1440-' + mode);
@@ -367,6 +381,7 @@ async function assertTeamSidebar(
     await trigger.press('Escape');
     await menu.waitFor({ state: 'hidden' });
   }
+  expect(errors).toEqual([]);
   if (output)
     console.info('Team popover and member sidebar screenshots:', output);
 }
