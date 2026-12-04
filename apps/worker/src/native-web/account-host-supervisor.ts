@@ -67,7 +67,7 @@ export type DEntryAccountIdleFence = Readonly<{
     stopId: string,
     signal: AbortSignal,
   ): Promise<
-    | { kind: 'undispatched' }
+    | { kind: 'undispatched'; pendingBrowserProof?: boolean }
     | { kind: 'stopped'; proof: DEntryAccountHostStop & { kind: 'vm-stopped' } }
   >;
 }>;
@@ -233,8 +233,12 @@ export function createAccountHostSupervisor(input: {
         record.key,
         native.stopId,
         record.stopFreezeOwner,
-        native.orphanedFreeze === true || native.freezeOwner === null,
-        native.joined,
+        {
+          kind: 'observed',
+          orphaned:
+            native.orphanedFreeze === true || native.freezeOwner === null,
+          joined: native.joined,
+        },
       );
       if (native.joined) return null;
       // Process presence proves custody, not that this Worker still owns an
@@ -332,7 +336,12 @@ export function createAccountHostSupervisor(input: {
       await store.markIdleStopDispatch(record.key, stop, fence.freezeOwner);
       const result = await fence.stop(stop, lifetime);
       if (result.kind === 'undispatched') {
-        await store.withdrawIdleStop(record.key, stop, fence.freezeOwner);
+        await store.withdrawIdleStop(
+          record.key,
+          stop,
+          fence.freezeOwner,
+          result,
+        );
         return ready;
       }
       if (

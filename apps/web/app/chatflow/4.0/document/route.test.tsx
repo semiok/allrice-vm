@@ -438,6 +438,7 @@ it('requires the current login scope and sealed assets before publishing the top
       endpoint: 'settings/describe',
       envelope: expect.any(String),
     },
+    { allowAuthorityRejection: true },
   );
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('private, no-store');
@@ -523,16 +524,21 @@ it('returns to preparation if the appearance read finds the document retired', a
   expect(await response.text()).toBe('');
 });
 
-it('does not serve a document when its appearance probe reports withdrawal', async () => {
-  requestAccount
-    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
-    .mockResolvedValueOnce(Response.json(admission()))
-    .mockResolvedValueOnce(new Response(null, { status: 410 }));
-  const response = await account(request());
-  expect(response.status).toBe(307);
-  expect(response.headers.get('location')).toContain('openError=denied');
-  expect(await response.text()).toBe('');
-});
+it.each([401, 403, 404, 410])(
+  'does not serve a document when its appearance probe reports HTTP %s without a problem body',
+  async (status) => {
+    requestAccount
+      .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+      .mockResolvedValueOnce(Response.json(admission()))
+      .mockResolvedValueOnce(new Response(null, { status }));
+    const response = await account(request());
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toContain(
+      status === 401 ? '/login?next=' : 'openError=denied',
+    );
+    expect(await response.text()).toBe('');
+  },
+);
 
 it('retains the authenticated headless native metadata response', async () => {
   const original = new Request(

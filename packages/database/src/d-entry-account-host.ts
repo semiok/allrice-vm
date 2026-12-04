@@ -798,12 +798,19 @@ export function createDEntryAccountHostStore(
       key: DEntryAccountHostKey,
       stopId: string,
       freezeOwner: string,
-      orphaned = false,
-      joined?: DEntryAccountHostStop & { kind: 'job-joined' },
+      evidence:
+        | { kind: 'undispatched'; pendingBrowserProof?: boolean }
+        | {
+            kind: 'observed';
+            orphaned: boolean;
+            joined:
+              (DEntryAccountHostStop & { kind: 'job-joined' }) | undefined;
+          },
     ) {
+      const joined = evidence.kind === 'observed' ? evidence.joined : undefined;
       return sql.begin('isolation level read committed', async (tx) => {
         let existing: DEntryAccountHostRecord;
-        if (orphaned) {
+        if (evidence.kind === 'observed' && evidence.orphaned) {
           const { row, vm } = await lockOrphanedIdleStop(
             tx,
             key,
@@ -829,10 +836,16 @@ export function createDEntryAccountHostStore(
             existing.jobId !== joined.jobId)
         )
           denied();
+        // The exact physical owner found no activity and deferred only for
+        // an unfinished proof. Keep the database side of its idle window.
+        const activity =
+          evidence.kind === 'undispatched' && evidence.pendingBrowserProof
+            ? null
+            : await now(tx);
         const [row] = await tx`update allrice_d_entry_account_hosts
           set phase=${joined ? 'stopped' : 'running'},stop_reason=${joined ? 'crash' : null},
             stop_receipt=${joined?.receiptId ?? null},stop_id=null,stop_freeze_owner=null,
-            stop_dispatched=false,last_activity_at=${await now(tx)}
+            stop_dispatched=false,last_activity_at=coalesce(${activity}::timestamptz,last_activity_at)
           where person_id=${key.personId} and generation=${key.generation}
             and stop_id=${stopId} and stop_reason='idle'
             and stop_freeze_owner=${freezeOwner}

@@ -63,7 +63,10 @@ export async function expectStableLightReload(
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.addInitScript(() => {
     const dark: number[] = [];
-    Object.assign(window, { accountThemeDarkMarks: dark });
+    Object.assign(window, {
+      accountThemeDarkMarks: dark,
+      accountThemeDocumentId: crypto.randomUUID(),
+    });
     const attribute = 'data-ds-dark-theme';
     new MutationObserver((records) => {
       for (const record of records) {
@@ -119,6 +122,8 @@ export async function expectStableLightReload(
         requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
       );
       return {
+        documentId: (window as Window & { accountThemeDocumentId: string })
+          .accountThemeDocumentId,
         source: document.documentElement.dataset.dsThemeSource,
         scheme: document
           .querySelector('meta[name="color-scheme"]')
@@ -144,6 +149,7 @@ export async function expectStableLightReload(
     );
     before = await probe();
     expect(before).toEqual({
+      documentId: expect.any(String),
       source: 'light',
       scheme: 'light',
       systemDark: true,

@@ -477,14 +477,15 @@ export async function renderAccountWorkbenchDocument(request: Request) {
           { ...input, signal: appearanceSignal },
           'rpc',
           { ...rpc, workspaceId: selection.workspaceId },
+          { allowAuthorityRejection: true },
         );
-        if (accountRenewal(upstream)) {
-          await upstream.body?.cancel();
-          throw new AccountAppearanceDocumentLost();
-        }
         if (!upstream.ok) {
-          await upstream.body?.cancel();
-          if (upstream.status === 410)
+          void upstream.body?.cancel().catch(() => {});
+          if (accountRenewal(upstream))
+            throw new AccountAppearanceDocumentLost();
+          if (upstream.status === 401)
+            throw new DataAccessError('authentication_required');
+          if ([403, 404, 410].includes(upstream.status))
             throw new DataAccessError('authorization_denied');
           return;
         }

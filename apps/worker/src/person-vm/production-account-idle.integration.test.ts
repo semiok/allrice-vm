@@ -55,6 +55,7 @@ suite('production account idle ownership', () => {
     const browsers = [new AbortController(), new AbortController()];
     const finishHeartbeat = deferred();
     const finishUnknownHeartbeat = deferred();
+    const finishExpiredHeartbeat = deferred();
     let closeBrowser: (() => Promise<void>) | undefined;
     const real = Date.now();
     let ms = 0;
@@ -362,6 +363,13 @@ suite('production account idle ownership', () => {
             await finishUnknownHeartbeat.promise;
             throw Error('fixture release policy briefly unavailable');
           }
+          if (
+            configured === undefined &&
+            readingUnknown.mock.calls.length === 2
+          ) {
+            await finishExpiredHeartbeat.promise;
+            return;
+          }
           await assertAccountBrowserRelease(context, active);
         },
       });
@@ -386,6 +394,8 @@ suite('production account idle ownership', () => {
         }
         return beforeStop(key, active, frozen);
       });
+      const originalActivity = (await account.read(host.personId))
+        ?.lastActivityAt;
       const stopping = at(withoutPage + idleMs);
       await vi.waitFor(() => expect(readingUnknown).toHaveBeenCalledOnce());
       expect((await store.read(host.personId))?.leaseOwner).toBeTruthy();
@@ -420,8 +430,12 @@ suite('production account idle ownership', () => {
       if (crossesDeadline) {
         // B is still within its own proof budget when the shared wait ends.
         // Yield and keep the previous idle window, then reject B as a viewer.
-        await stopping;
+        await expect(stopping).resolves.toEqual({ kind: 'ready', host });
         expect(stopped).not.toHaveBeenCalled();
+        expect(await account.read(host.personId)).toMatchObject({
+          phase: 'running',
+          lastActivityAt: originalActivity,
+        });
         expect(socket.peer.readyState).toBe(WebSocket.OPEN);
         await membership('viewer');
         const closed = once(socket.peer, 'close', {
@@ -438,6 +452,36 @@ suite('production account idle ownership', () => {
         await withdraw(socket.peer);
       }
       await membership('member');
+      if (!crossesDeadline) {
+        // A hung read must release the slot before its underlying I/O settles.
+        // The same socket can then prove presence with a fresh Pong.
+        uncertain.peer.ping(accountBrowserPresencePing);
+        await vi.waitFor(() =>
+          expect(uncertain.track).toHaveBeenCalledTimes(2),
+        );
+        await expect(
+          Promise.race([
+            uncertain.track.mock.results[1]!.value.then(() => 'expired'),
+            delay(7_000, 'still checking', { ref: false }),
+          ]),
+        ).resolves.toBe('expired');
+        const reads = native.readIdleSample.mock.calls.length;
+        await at(ms + 1);
+        expect(native.readIdleSample).toHaveBeenCalledTimes(reads + 1);
+        uncertain.peer.ping(accountBrowserPresencePing);
+        await vi.waitFor(() =>
+          expect(uncertain.track).toHaveBeenCalledTimes(3),
+        );
+        await uncertain.track.mock.calls[2]![2];
+        await uncertain.track.mock.results[2]!.value;
+        await at(ms + 1);
+        expect(native.readIdleSample).toHaveBeenCalledTimes(reads + 1);
+        const expired = expect(
+          uncertain.track.mock.calls[1]![2],
+        ).rejects.toMatchObject({ name: 'TimeoutError' });
+        finishExpiredHeartbeat.resolve();
+        await expired;
+      }
       await db`update allrice_settings
         set value=${db.json({ ...policy, revision: randomUUID(), selections: [] })}
         where scope_type='system' and key=${dEntryReleasePolicyKey}`;
@@ -489,6 +533,7 @@ suite('production account idle ownership', () => {
     } finally {
       finishHeartbeat.resolve();
       finishUnknownHeartbeat.resolve();
+      finishExpiredHeartbeat.resolve();
       await closeBrowser?.();
       for (const browser of browsers) browser.abort();
       mockedDb.mockRestore();
@@ -517,6 +562,11 @@ async function openBrowser(input: {
   };
   const login = await authenticateSession(input.token, scope);
   if (!login) throw Error('Missing browser fixture admission');
+  const track = vi.fn<
+    NonNullable<DEntryAccountDocument['browserPresence']>['track']
+  >((connection, checking, proof) =>
+    input.idle.trackBrowserPresence(host, connection, checking, proof),
+  );
   const document: DEntryAccountDocument = {
     scope,
     personId: host.personId,
@@ -526,8 +576,7 @@ async function openBrowser(input: {
     assertCurrent: input.assertCurrent,
     browserPresence: {
       assertEligible: input.assertEligible,
-      track: (connection, checking, proof) =>
-        input.idle.trackBrowserPresence(host, connection, checking, proof),
+      track,
     },
     directory: async () => ({
       revision: 1,
@@ -579,7 +628,7 @@ async function openBrowser(input: {
   };
   try {
     await once(peer, 'message', { signal: AbortSignal.timeout(5_000) });
-    return { peer, close };
+    return { peer, close, track };
   } catch (error) {
     await close();
     throw error;

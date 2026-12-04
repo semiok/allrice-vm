@@ -126,23 +126,23 @@ export function createProductionAccountIdle(input: {
     checking: AbortSignal,
     proof: Promise<unknown>,
   ) {
-    const verified = proof.then(() => {
-      checking.throwIfAborted();
-      observeBrowserPresence(host, connection);
-    });
-    const settled = new Promise<void>((resolve) => {
-      if (checking.aborted) return resolve();
-      const finish = () => {
-        checking.removeEventListener('abort', finish);
-        resolve();
-      };
-      checking.addEventListener('abort', finish, { once: true });
-      void verified.then(finish, finish);
-    });
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const expire = () => resolve();
+    if (checking.aborted) expire();
+    else checking.addEventListener('abort', expire, { once: true });
+    void proof
+      .then(() => {
+        if (!checking.aborted) observeBrowserPresence(host, connection);
+      })
+      .then(resolve, reject);
+    const settled = promise.finally(() =>
+      checking.removeEventListener('abort', expire),
+    );
     const entry = { host, checking, settled };
     pending.add(entry);
-    void settled.then(() => pending.delete(entry));
-    return verified;
+    const remove = () => pending.delete(entry);
+    void settled.then(remove, remove);
+    return settled;
   }
 
   async function joinBrowserPresenceChecks(
@@ -164,7 +164,7 @@ export function createProductionAccountIdle(input: {
       while (!deadline.aborted && !hasBrowserPresence(host)) {
         const checks = [...pending].filter(live).map((proof) => proof.settled);
         if (!checks.length) return true;
-        await Promise.race([Promise.all(checks), expired]);
+        await Promise.race([Promise.allSettled(checks), expired]);
       }
       return ![...pending].some(live);
     } finally {
@@ -338,7 +338,10 @@ export function createProductionAccountIdle(input: {
                       (checking) => verify(checking, stopId),
                     );
                   return result === 'undispatched'
-                    ? { kind: 'undispatched' }
+                    ? {
+                        kind: 'undispatched',
+                        pendingBrowserProof: retainIdleWindow,
+                      }
                     : {
                         kind: 'stopped',
                         proof: { kind: 'vm-stopped', host, receiptId: stopId },
