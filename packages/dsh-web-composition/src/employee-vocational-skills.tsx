@@ -20,13 +20,17 @@ import {
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import type { EmployeeVersion } from '../../../apps/web/app/chatflow/chatflow-types';
 import { employeeChoices } from '../../../apps/web/app/chatflow/employee-instances';
+import { employeeAccentStyle } from '../../../apps/web/app/chatflow/employee-navigation';
+import sidebarCss from '../../../apps/web/app/chatflow/employee-sidebar.module.css';
 import { employeeSkillHostCopy } from '../../../apps/web/app/chatflow/employee-skill-host-copy';
 import {
   EmployeeSkillLayerDialog,
@@ -76,7 +80,15 @@ const skillFilters = [
 type SkillFilter =
   (typeof skillFilters)[number]['value'] | `category:${string}`;
 type PublishedWorkflows = Awaited<ReturnType<typeof readVocationalWorkflows>>;
-type ShelfEmployee = { id: string; name: string };
+type ShelfEmployee = {
+  id: string;
+  name: string;
+  appearance: EmployeeVersion['manifest']['appearance'];
+};
+type EmployeeExpansion = {
+  employeeId: string;
+  ids: ReadonlySet<string>;
+};
 
 export function bindEmployeeVocationalSkills(
   ctx: Context,
@@ -88,6 +100,8 @@ export function bindEmployeeVocationalSkills(
     string,
     EmployeeApplicationPluginChange
   >();
+  // Sidebar navigation unmounts the panel while keeping this workbench bound.
+  const expansionByWorkspace = new Map<string, EmployeeExpansion>();
   const viewKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let nextViewKey = 0;
   function Panel() {
@@ -112,6 +126,7 @@ export function bindEmployeeVocationalSkills(
                     {
                       id: instanceId,
                       name: currentVersion.manifest.name,
+                      appearance: currentVersion.manifest.appearance,
                     },
                   ]
                 : [],
@@ -187,6 +202,7 @@ export function bindEmployeeVocationalSkills(
         scope={scope}
         scopeSignal={owned?.signal ?? workbench.signal}
         employees={employees}
+        expansionByWorkspace={expansionByWorkspace}
         writes={writes}
         pendingPluginChanges={pendingPluginChanges}
         back={back}
@@ -230,7 +246,19 @@ export function bindEmployeeVocationalSkills(
     ctx.slots.register({ name: 'main', key: vocationalSkillsPanel }, Panel),
   );
   const card = bindEmployeeAuthoredSkillCard(ctx, selection);
+  const stopTrackingEmployee = selection.subscribe(() => {
+    const current = selection.getSnapshot();
+    if (!current || current.signal.aborted) return;
+    const { workspaceId, employeeInstanceId } = current.root.target;
+    const saved = expansionByWorkspace.get(workspaceId);
+    if (saved && saved.employeeId !== employeeInstanceId)
+      expansionByWorkspace.set(workspaceId, {
+        employeeId: employeeInstanceId,
+        ids: new Set(saved.ids).add(employeeInstanceId),
+      });
+  });
   return () => {
+    stopTrackingEmployee();
     card();
     main();
   };
@@ -344,6 +372,7 @@ function VocationalView({
   scope,
   scopeSignal,
   employees,
+  expansionByWorkspace,
   writes,
   pendingPluginChanges,
   back,
@@ -355,6 +384,7 @@ function VocationalView({
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   employees: readonly ShelfEmployee[];
+  expansionByWorkspace: Map<string, EmployeeExpansion>;
   writes: EmployeeSkillWriteStore;
   pendingPluginChanges: Map<string, EmployeeApplicationPluginChange>;
   back(): void;
@@ -398,9 +428,26 @@ function VocationalView({
   }>();
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState<VocationalSkillWrite[]>();
-  const [expanded, setExpanded] = useState<string | undefined>(
-    scope.employeeInstanceId,
-  );
+  const { workspaceId, employeeInstanceId } = scope;
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => {
+    const saved = expansionByWorkspace.get(workspaceId);
+    return saved?.employeeId === employeeInstanceId
+      ? saved.ids
+      : new Set(saved?.ids).add(employeeInstanceId);
+  });
+  useLayoutEffect(() => {
+    if (section !== 'employees') return;
+    expansionByWorkspace.set(workspaceId, {
+      employeeId: employeeInstanceId,
+      ids: expanded,
+    });
+  }, [
+    section,
+    workspaceId,
+    employeeInstanceId,
+    expanded,
+    expansionByWorkspace,
+  ]);
   const actionInFlight = useRef(false);
   const id = useId();
   const employeeName = employees.find(
@@ -1000,7 +1047,7 @@ function VocationalView({
               ) : null,
             )}
             {employees.map((employee) => {
-              const open = expanded === employee.id;
+              const open = expanded.has(employee.id);
               const detailsId = id + '-employee-' + employee.id;
               const skillCount = skillRows.filter(({ item }) =>
                 enabledEmployeesFor(item).includes(employee.id),
@@ -1030,11 +1077,24 @@ function VocationalView({
                           aria-controls={detailsId}
                           aria-expanded={open}
                           onClick={() =>
-                            setExpanded(open ? undefined : employee.id)
+                            setExpanded((current) => {
+                              const next = new Set(current);
+                              if (next.has(employee.id))
+                                next.delete(employee.id);
+                              else next.add(employee.id);
+                              return next;
+                            })
                           }
                         >
-                          <span className={css.personAvatar} aria-hidden="true">
-                            {Array.from(employee.name)[0]}
+                          <span
+                            className={sidebarCss.initial}
+                            aria-hidden="true"
+                            style={employeeAccentStyle(
+                              employee.name,
+                              employee.appearance?.accentColor,
+                            )}
+                          >
+                            {Array.from(employee.name)[0] || '员'}
                           </span>
                           <span className={css.personIdentity}>
                             <strong>{employee.name}</strong>
@@ -1158,7 +1218,6 @@ function VocationalView({
             if (next === section) return;
             if (next === 'workflows' && publishedWorkflows !== undefined)
               setWorkflowRead((read) => read + 1);
-            if (next === 'employees') setExpanded(scope.employeeInstanceId);
             setSection(next);
           }}
           label="职业技能类型"
