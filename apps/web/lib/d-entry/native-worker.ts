@@ -129,6 +129,7 @@ export function requestAccountWorkbench(
     | 'retire'
     | 'session-change',
   fields: Record<string, unknown>,
+  options?: { allowAuthorityRejection: true },
 ) {
   const preparation =
     operation === 'prepare' ||
@@ -203,6 +204,7 @@ export function requestAccountWorkbench(
           ? accountCreateHttpTimeoutMs
           : undefined,
     allowExpired: operation === 'rpc',
+    allowAuthorityRejection: options?.allowAuthorityRejection === true,
     allowAccountRenewal:
       operation === 'rpc' || operation === 'status' || operation === 'select',
   });
@@ -275,6 +277,7 @@ async function requestWorker(
     timeoutMs?: number | undefined;
     allowExpired?: boolean;
     allowAccountRenewal?: boolean;
+    allowAuthorityRejection?: boolean;
   } = {},
 ) {
   const timeoutMs =
@@ -293,6 +296,10 @@ async function requestWorker(
   if (
     !response.ok &&
     !(options.allowExpired && response.status === 410) &&
+    !(
+      options.allowAuthorityRejection &&
+      [401, 403, 404].includes(response.status)
+    ) &&
     !(options.allowAccountRenewal && accountRenewal(response))
   ) {
     const problem = await readDEntryWorkerJson(response, (value) => value);

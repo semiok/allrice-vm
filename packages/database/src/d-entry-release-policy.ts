@@ -15,6 +15,7 @@ import {
 } from '@allrice/person-vm';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { createDedicatedDatabase, getDatabase } from './core/client.ts';
+import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
 import {
   EmployeeInstanceError,
@@ -268,13 +269,14 @@ export async function updateDEntryPersonRollout(
   });
 }
 
-/** Preparation reads stay off the request pool. The single owned connection
+/** Background reads stay off the request pool. The single owned connection
  * can be ended without letting the driver's native transaction scope try to
  * send a rollback on the socket that just disconnected. */
-async function readDiskPreparation<T>(
+async function readDedicatedEntryFacts<T>(
   mode: 'read only' | 'isolation level repeatable read read only',
   signal: AbortSignal,
   read: (sql: postgres.Sql, active: AbortSignal) => Promise<T>,
+  connectionLost = 'DISK_PREPARATION_CONNECTION_CLOSED',
 ): Promise<T> {
   const lost = new AbortController();
   const active = AbortSignal.any([
@@ -301,7 +303,7 @@ async function readDiskPreparation<T>(
       max_lifetime: 0,
       onclose(id) {
         confirmSocketClosed();
-        if (!closing) lost.abort(Error('DISK_PREPARATION_CONNECTION_CLOSED'));
+        if (!closing) lost.abort(Error(connectionLost));
         options.onclose?.(id);
       },
     },
@@ -360,9 +362,49 @@ async function readDiskPreparation<T>(
   return result;
 }
 
+/** A live browser socket has already authenticated its exact login and
+ * document. Re-read that scope with cutover and rollout in one bounded
+ * read-only connection. This observation carries no execution grant. */
+export async function assertDEntryAccountBrowserRelease(
+  context: RequestContext,
+  signal: AbortSignal,
+) {
+  if (
+    context.actor.type !== 'user' ||
+    !context.sessionId ||
+    !context.workspaceId
+  )
+    throw new DataAccessError('authorization_denied');
+  const actor = context.actor.id;
+  await readDedicatedEntryFacts(
+    'isolation level repeatable read read only',
+    signal,
+    async (sql) => {
+      await assertDEntryCutoverAdmission(sql, 'account');
+      const principal = await readContentPrincipal(context, sql);
+      if (!principal) {
+        const [login] = await sql`select 1 from allrice_sessions s
+        join allrice_users u on u.id=s.user_id and u.status='active'
+        where s.id=${context.sessionId} and s.user_id=${actor}
+          and s.revoked_at is null and s.expires_at>clock_timestamp()`;
+        if (!login) throw new DataAccessError('authentication_required');
+      }
+      if (
+        !principal?.writable ||
+        !hasDEntryPersonRelease(await readDEntryReleasePolicy(sql), {
+          organizationId: context.organizationId,
+          personId: actor,
+        })
+      )
+        throw new DataAccessError('authorization_denied');
+    },
+    'ACCOUNT_BROWSER_PRESENCE_CONNECTION_CLOSED',
+  );
+}
+
 /** One committed roster per sweep. Pages are scheduling hints only. */
 export async function readPersonVmDiskPreparationRoster(signal: AbortSignal) {
-  const policy = await readDiskPreparation('read only', signal, (sql) =>
+  const policy = await readDedicatedEntryFacts('read only', signal, (sql) =>
     readDEntryReleasePolicy(sql),
   );
   const people = [
@@ -390,7 +432,7 @@ export async function readPersonVmDiskPreparationForegroundBusy(
   personId: string,
   signal: AbortSignal,
 ): Promise<boolean> {
-  return readDiskPreparation('read only', signal, async (sql) => {
+  return readDedicatedEntryFacts('read only', signal, async (sql) => {
     const [row] = await sql<{ busy: boolean }[]>`
       select lease_owner is not null or instance_id is not null
         or holds <> '[]'::jsonb as busy
@@ -450,7 +492,7 @@ export async function readPersonVmDiskPreparationTarget(
 ): Promise<PersonVmDiskPreparationTarget | null | 'version-source-unverified'> {
   const ownerId = UuidSchema.parse(personId).toLowerCase();
   signal.throwIfAborted();
-  return readDiskPreparation(
+  return readDedicatedEntryFacts(
     'isolation level repeatable read read only',
     signal,
     async (sql, active) => {

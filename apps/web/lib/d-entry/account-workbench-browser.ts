@@ -10,6 +10,7 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
+import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-theme';
 import type { AccountDocumentTransport } from './account-workbench-transport';
 import {
   createAccountDirectory,
@@ -394,6 +395,43 @@ export function createAccountWorkbenchBrowser(
       await Promise.race([acknowledged, cancelled]);
     } finally {
       caller.removeEventListener('abort', stopWaiting);
+    }
+  }
+
+  async function readNativeSettings(
+    fields: { endpoint: string; envelope: string },
+    caller?: AbortSignal | null,
+  ) {
+    const active = caller ? AbortSignal.any([signal, caller]) : signal;
+    for (let backoff = 250; ; backoff = Math.min(backoff * 2, 5_000)) {
+      try {
+        const reply = await request('rpc', fields, active);
+        if (reply.status === 200) {
+          // A network failure can arrive after the headers. Accept this
+          // read only after the whole original envelope can be consumed.
+          const body = await reply.text();
+          active.throwIfAborted();
+          JSON.parse(body);
+          return new Response(body, reply);
+        }
+        if (![502, 503, 504].includes(reply.status)) return reply;
+        void reply.body?.cancel().catch(() => {});
+      } catch (error) {
+        active.throwIfAborted();
+        if (!(error instanceof TypeError || error instanceof SyntaxError))
+          throw error;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await waitForAcknowledgement(
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, backoff);
+          }),
+          active,
+        );
+      } finally {
+        clearTimeout(timer);
+      }
     }
   }
 
@@ -790,6 +828,8 @@ export function createAccountWorkbenchBrowser(
         };
         if (endpoint.data === 'session/modelCatalog')
           return readModelCatalog(fields, init.signal);
+        if (endpoint.data === 'settings/describe')
+          return readNativeSettings(fields, init.signal);
         const teamThreadId = teamHttpThread(fields.endpoint, fields.envelope);
         return request(
           'rpc',
@@ -907,7 +947,7 @@ export function createAccountWorkbenchBrowser(
         };
         window.addEventListener('error', check);
         try {
-          document.head.append(script);
+          appendAccountBundle(script, signal, viewerId);
           if (failed) throw Error('Native bundle execution failed');
         } finally {
           script.remove();

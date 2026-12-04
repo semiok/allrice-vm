@@ -146,6 +146,23 @@ describe('Web original-cookie to fixed Worker adapters', () => {
     },
   );
 
+  it.each([401, 403, 404])(
+    'preserves an authority HTTP %s without reading its nonstandard problem body',
+    async (status) => {
+      const response = new Response('{}', { status });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+      await expect(
+        requestAccountWorkbench(
+          { token: ports.token, context, signal: new AbortController().signal },
+          'rpc',
+          {},
+          { allowAuthorityRejection: true },
+        ),
+      ).resolves.toBe(response);
+      expect(response.bodyUsed).toBe(false);
+    },
+  );
+
   it('submits an authenticated wake even when the document has already disconnected', async () => {
     const cancel = vi.fn();
     const fetch = vi
