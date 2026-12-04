@@ -44,7 +44,7 @@ export async function openBrandMediaModelFixture(input: {
   origin: string;
   signal: AbortSignal;
   stream: GatewayProvider['stream'];
-  verifyWireInput: (text: string) => void;
+  verifyWireInput: (text: string, tools: unknown) => void;
 }) {
   const { context, host, binding, runId, fixture, cleanup, signal } = input;
   const db = getDatabase();
@@ -229,11 +229,12 @@ export async function openBrandMediaModelFixture(input: {
         const body = JSON.parse(json.toString('utf8')) as {
           model?: unknown;
           input?: unknown;
+          tools?: unknown;
         };
         expect(body.model).toBe(model.model);
         if (!Array.isArray(body.input) || !body.input.length)
           throw Error('Missing input at the test model endpoint');
-        input.verifyWireInput(JSON.stringify(body.input));
+        input.verifyWireInput(JSON.stringify(body.input), body.tools);
         const event = JSON.stringify({
           type: 'response.completed',
           response: {

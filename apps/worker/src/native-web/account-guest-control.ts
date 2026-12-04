@@ -1047,27 +1047,29 @@ export function createAccountGuestBrandMedia(
             : requestOrigin(agent.id)?.signal;
         if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
         const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
-        const response = await postAccountGuestControl(
-          config,
-          'read-brand-media-grant',
-          { id: agent.id },
-          active,
-        ).catch((error: unknown) => {
+        try {
+          const response = await postAccountGuestControl(
+            config,
+            'read-brand-media-grant',
+            { id: agent.id },
+            active,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            logAccountBrandMediaUnavailable('grant-http', response.status);
+            return null;
+          }
+          const { grant, aiRoot } = grantReceipt.parse(await response.json());
           active.throwIfAborted();
-          if (!(error instanceof TypeError)) throw error;
+          rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
+          return claimed ? grant : null;
+        } catch (error) {
+          active.throwIfAborted();
+          if (!(error instanceof TypeError || error instanceof SyntaxError))
+            throw error;
           logAccountBrandMediaUnavailable('grant-http');
           return null;
-        });
-        if (!response) return null;
-        if (!response.ok) {
-          await response.body?.cancel();
-          logAccountBrandMediaUnavailable('grant-http', response.status);
-          return null;
         }
-        const { grant, aiRoot } = grantReceipt.parse(await response.json());
-        active.throwIfAborted();
-        rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
-        return claimed ? grant : null;
       },
       rootKind: (agent) =>
         rootKinds.get(agent) ??

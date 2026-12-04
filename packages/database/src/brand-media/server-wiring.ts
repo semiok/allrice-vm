@@ -625,8 +625,16 @@ export async function commandBrandMediaUser(
     );
     if ('references' in input)
       await assertReferences(tx, context, scope, input.references);
-    if (input.operation === 'topic.add' && input.sourceRunId !== null)
+    if (input.operation === 'topic.add' && input.sourceRunId !== null) {
+      // The page Run already stores its candidates with the original fixed
+      // sources. Public commands cannot reissue that result with new inputs.
+      const [pageRun] = await tx`select id from allrice_d_entry_task_queue
+        where id=${input.sourceRunId} and organization_id=${scope.organizationId}
+          and workspace_id=${scope.workspaceId} and person_id=${scope.ownerId}
+          and employee_instance_id=${scope.instanceId} and input ? 'brandMediaAi' for share`;
+      if (pageRun) fail('source_reference_invalid');
       await assertSourceRun(tx, context, scope, input.sourceRunId);
+    }
     if (input.operation === 'article.image.add')
       await assertImages(tx, context, scope, [input.image]);
     const assertStartingTopic = async () => {

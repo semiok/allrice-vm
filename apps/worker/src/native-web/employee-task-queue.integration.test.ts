@@ -120,6 +120,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { readBrandMediaRecords } from '../../../../packages/database/src/brand-media/repository.ts';
 import {
+  assertToolBrokerSourceFile,
   getToolBrokerFile,
   listDeliverableVersions,
   listToolBrokerFiles,
@@ -5887,6 +5888,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         sourceRunId: topics.receipt.id,
         references: [enterprise.pin],
       });
+      await expect(
+        commandBrandMediaUser(
+          context,
+          {
+            ...scope,
+            operation: 'topic.add',
+            sourceRunId: topics.receipt.id,
+            candidate: topic!.candidate,
+            direction: topic!.direction,
+            references: [],
+            requestId: randomUUID(),
+          },
+          db,
+          access,
+        ),
+      ).rejects.toMatchObject({ code: 'source_reference_invalid' });
       const modelScope = {
         ...scope,
         organizationId: root.organizationId,
@@ -6027,9 +6044,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         join allrice_deliverable_versions v on v.id=a.version_id
         where a.run_id=${rewrite.receipt.id}`;
       if (!derived) throw Error('Missing BrandMedia conflict file');
-      await expect(
-        readWorkbenchFile(context, derived.object_id, db),
-      ).resolves.toMatchObject({ object: { id: derived.object_id } });
+      const derivedFile = await readWorkbenchFile(
+        context,
+        derived.object_id,
+        db,
+      );
+      expect(derivedFile.object.id).toBe(derived.object_id);
       await expect(
         readArtifact(
           db,
@@ -6074,6 +6094,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       };
       await expect(
         getToolBrokerFile(ordinaryTool, derived.object_id, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        db.begin((tx) =>
+          assertToolBrokerSourceFile(tx, ordinaryTool, {
+            objectId: derived.object_id,
+            checksum: derivedFile.object.checksum,
+          }),
+        ),
       ).rejects.toMatchObject({ code: 'not_found' });
       expect(
         (await listToolBrokerFiles(ordinaryTool, 50)).map(({ id }) => id),

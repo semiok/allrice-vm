@@ -280,7 +280,10 @@ async function resolveWritingSources(
     );
   };
   const body = sources.body ? (await readFile(sources.body)).object : undefined;
-  async function readPin(pin: BrandMediaArticle['references'][number]) {
+  async function readPin(
+    pin: BrandMediaArticle['references'][number],
+    usedAsMaterial: boolean,
+  ) {
     if (pin.origin !== 'reference') {
       const file = await readFile(pin.file);
       if (pin.origin === 'upload')
@@ -293,12 +296,17 @@ async function resolveWritingSources(
       tx,
       true,
     );
-    if (!reference.publication || reference.selection.sourceId !== pin.sourceId)
+    if (
+      (usedAsMaterial && !reference.publication) ||
+      reference.selection.sourceId !== pin.sourceId
+    )
       throw new BrandMediaError('source_reference_invalid');
     return { reference };
   }
-  const references = await Promise.all(sources.references.map(readPin));
-  for (const pin of sources.topicReferences ?? []) await readPin(pin);
+  const references = await Promise.all(
+    sources.references.map((pin) => readPin(pin, true)),
+  );
+  for (const pin of sources.topicReferences ?? []) await readPin(pin, false);
   return { body, references };
 }
 

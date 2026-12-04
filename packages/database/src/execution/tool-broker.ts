@@ -288,12 +288,13 @@ export async function assertToolBrokerSourceFile(
     (ResourceRow & { checksum: string; media_type: string })[]
   >`
     select id, organization_id, workspace_id, owner_id, visibility, checksum, media_type
-    from allrice_storage_objects
+    from allrice_storage_objects o
     where id=${source.objectId} and organization_id=${context.organizationId}
       and workspace_id=${context.workspaceId ?? null} and state='ready'
-      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=allrice_storage_objects.id)
-      and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=allrice_storage_objects.id)
-    for share
+      and not ${brandMediaAiObject(tx, 'o')}
+      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
+      and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
+    for share of o
   `;
   if (!row) throw new DataAccessError('not_found');
   authorizeRead(context, 'storage_object', row);
