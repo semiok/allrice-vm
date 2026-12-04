@@ -153,6 +153,8 @@ export function bindEmployeeAntCollab(
         granted = true;
         retryable = false;
         state = response;
+        if (composerIntent && composerIntent.grantEpoch !== state.grantEpoch)
+          clearComposerIntent();
         composerPreview = undefined;
         remember(owns);
         if (wanted) channel?.postMessage(target.employeeInstanceId);
@@ -177,13 +179,17 @@ export function bindEmployeeAntCollab(
         composerFailure = { enabled: composerIntent.enabled };
         clearComposerIntent();
       }
-      employeeViews.delete(target.employeeInstanceId);
-      composerPreview = undefined;
-      state = undefined;
-      granted = false;
       retryable =
         checkedGrant &&
         !(error instanceof DOMException && error.name === 'NotAllowedError');
+      // Keep a previously verified preference for presentation while retrying
+      // a failed read. It cannot authorize either entry until revalidated.
+      composerPreview = retryable
+        ? employeeViews.get(target.employeeInstanceId)
+        : undefined;
+      if (!composerPreview) employeeViews.delete(target.employeeInstanceId);
+      state = undefined;
+      granted = false;
       if (!checkedGrant) installed = false;
       retryEntitlement = true;
       if (wanted && retryable) {

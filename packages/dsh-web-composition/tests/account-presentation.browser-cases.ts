@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import type { Locator, Page, Response, Route } from 'playwright-core';
+import type { Locator, Page, Request, Response, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import { deferred } from '../../d-entry-principal/test/host-fixture';
 import { waitForAccountFixture } from './fixtures/account-fixture-wait';
@@ -91,15 +91,17 @@ export async function expectStableLightReload(
   const pending = deferred();
   const release = deferred();
   const rpc = '**/api/v1/d-entry/account/rpc';
-  let attempts = 0;
+  const requests = new Set<Request>();
   const hold = async (route: Route) => {
-    if (route.request().postDataJSON()?.endpoint === 'settings/describe') {
-      attempts++;
-      if (attempts === 1) {
+    const request = route.request();
+    if (request.postDataJSON()?.endpoint === 'settings/describe') {
+      requests.add(request);
+      const attempt = requests.size;
+      if (attempt === 1) {
         pending.resolve();
         await release.promise;
       }
-      if (attempts <= 4) {
+      if (attempt <= 4) {
         await route.fulfill({
           status: 503,
           json: { error: 'temporary fixture failure' },
@@ -110,9 +112,9 @@ export async function expectStableLightReload(
     await route.fallback();
   };
   const statuses: number[] = [];
-  const isSettings = (response: Response) =>
-    new URL(response.url()).pathname === '/api/v1/d-entry/account/rpc' &&
-    response.request().postDataJSON()?.endpoint === 'settings/describe';
+  // The retiring document can still deliver a settings response that was
+  // already on the wire when this reload fixture began.
+  const isSettings = (response: Response) => requests.has(response.request());
   const record = (response: Response) => {
     if (isSettings(response)) statuses.push(response.status());
   };
