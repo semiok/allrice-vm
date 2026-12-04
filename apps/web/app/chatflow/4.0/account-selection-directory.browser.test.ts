@@ -18,6 +18,7 @@ import {
 import { createBrowserArtifacts } from '../../../../../packages/dsh-web-composition/tests/browser-artifacts';
 import { startInstalledProfile } from '../../../../../packages/dsh-web-composition/tests/installed-profile';
 import { buildF0BrowserFixture } from '../../../../../packages/dsh-web-composition/tests/fixtures/account-selection-directory-browser';
+import { employeeDetailsFixture } from '../../../test/employee-details-fixture';
 
 type NativeRoot = {
   employee: 'a' | 'b';
@@ -309,6 +310,19 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           });
         };
         await page.route('**/panels/*/modules?*', modules);
+        await page.route(
+          '**/employee-instances/' +
+            scenario.first.employee.instanceId +
+            '/content?*',
+          (route) => {
+            const details = employeeDetailsFixture();
+            details.profile.instanceId = scenario.first.employee.instanceId;
+            details.profile.name = name.a;
+            details.content.instanceId = scenario.first.employee.instanceId;
+            details.content.employeeId = scenario.first.employee.employeeId;
+            return route.fulfill({ json: details });
+          },
+        );
         await page.route('**/employee-instances/*/modules?*', (route) => {
           const instanceId = new URL(route.request().url()).pathname
             .split('/')
@@ -469,7 +483,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             name: '品牌自媒体',
             exact: true,
           });
-          await brand.waitFor();
+          await brand
+            .waitFor({ timeout: 7_000 })
+            .catch(async (cause: unknown) => {
+              throw Error(await page.locator('body').ariaSnapshot(), { cause });
+            });
           const selectCount = calls.length;
           const grantRequested = Promise.withResolvers<void>();
           const grant = Promise.withResolvers<void>();
