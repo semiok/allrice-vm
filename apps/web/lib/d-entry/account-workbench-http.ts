@@ -491,7 +491,11 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         return readDEntryWorkerJson(upstream, (reply) => reply);
       }).catch((error: unknown) => {
         input.signal.throwIfAborted();
-        if (accountDocumentCanWait(error)) return undefined;
+        if (
+          accountDocumentCanWait(error) ||
+          error instanceof DEntryDependencyUnavailable
+        )
+          return undefined;
         throw error;
       }),
     ]).catch((error: unknown) => {

@@ -7504,6 +7504,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             'light',
           );
           await expectAccountSurfaceLight(page);
+          expect(
+            await page.evaluate(() =>
+              Reflect.get(window, 'accountThemeDarkMarks'),
+            ),
+          ).toEqual([]);
           phase = 'appearance-cold-resume';
           await page.goto(workbenchUrl);
           await editor(roots[1]!).waitFor();

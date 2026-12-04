@@ -7,11 +7,13 @@ import {
   accountBrowserPresenceMs,
   accountBrowserPresencePing,
   type DEntryAccountHostKey,
-  type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryCutoverOpen,
+  authenticateSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
+  createSession,
   dEntryReleasePolicyKey,
 } from '@allrice/database';
 import {
@@ -203,7 +205,7 @@ suite('production account idle ownership', () => {
         observeOwnedStop: observed,
         leaseTtlMs: 30_000,
         activityMaxAgeMs: 600_000,
-        cleanupTimeoutMs: 5_000,
+        cleanupTimeoutMs: 15_000,
         now,
       });
       const idle = createProductionAccountIdle({
@@ -319,6 +321,16 @@ suite('production account idle ownership', () => {
       await at(withoutPage + idleMs / 2);
       // The real Worker mux receives a Pong just as the idle verifier owns
       // the physical lease. Its login and rollout read must finish first.
+      const workspaceId = randomUUID();
+      await db`insert into allrice_organizations(id,slug,name)
+        values (${host.organizationId},${'idle-' + host.organizationId},'Idle test')`;
+      await db`insert into allrice_workspaces(id,organization_id,slug,name)
+        values (${workspaceId},${host.organizationId},'idle','Idle test')`;
+      await db`insert into allrice_users(id,email,display_name,password_hash)
+        values (${host.personId},${host.personId + '@example.test'},'Idle test','not-login')`;
+      await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+        values (${host.organizationId},${workspaceId},${host.personId},'member')`;
+      const login = await createSession(host.personId);
       const policy = {
         revision: randomUUID(),
         defaultGeneration: '3.x',
@@ -334,6 +346,8 @@ suite('production account idle ownership', () => {
         host,
         signal,
         idle,
+        workspaceId,
+        token: login.token,
         async assertCurrent() {
           if ((await store.read(host.personId))?.leaseOwner)
             throw new AccountAuthorityLeaseBusy();
@@ -342,10 +356,13 @@ suite('production account idle ownership', () => {
       };
       const uncertain = await openBrowser({
         ...browserInput,
-        async assertEligible() {
+        async assertEligible(context, active) {
           readingUnknown();
-          await finishUnknownHeartbeat.promise;
-          throw Error('fixture release policy briefly unavailable');
+          if (readingUnknown.mock.calls.length === 1) {
+            await finishUnknownHeartbeat.promise;
+            throw Error('fixture release policy briefly unavailable');
+          }
+          await assertAccountBrowserRelease(context, active);
         },
       });
       closeBrowser = uncertain.close;
@@ -378,6 +395,8 @@ suite('production account idle ownership', () => {
           delay(100, 'checking'),
         ]),
       ).toBe('checking');
+      const crossesDeadline = configured !== undefined;
+      if (crossesDeadline) await delay(3_000);
       socket.peer.ping(accountBrowserPresencePing);
       await vi.waitFor(() => expect(readingHeartbeat).toHaveBeenCalledOnce());
       finishUnknownHeartbeat.resolve();
@@ -387,39 +406,67 @@ suite('production account idle ownership', () => {
           delay(100, 'checking'),
         ]),
       ).toBe('checking');
-      finishHeartbeat.resolve();
-      await stopping;
-      expect(stopped).not.toHaveBeenCalled();
-      expect(socket.peer.readyState).toBe(WebSocket.OPEN);
+      const membership = (role: 'member' | 'viewer') =>
+        db`update allrice_memberships set role=${role}
+          where organization_id=${host.organizationId} and workspace_id=${workspaceId}
+          and user_id=${host.personId}`;
+      async function withdraw(peer: WebSocket) {
+        const closed = once(peer, 'close', {
+          signal: AbortSignal.timeout(5_000),
+        });
+        peer.ping(accountBrowserPresencePing);
+        expect((await closed)[0]).toBe(4403);
+      }
+      if (crossesDeadline) {
+        // B is still within its own proof budget when the shared wait ends.
+        // Yield and keep the previous idle window, then reject B as a viewer.
+        await stopping;
+        expect(stopped).not.toHaveBeenCalled();
+        expect(socket.peer.readyState).toBe(WebSocket.OPEN);
+        await membership('viewer');
+        const closed = once(socket.peer, 'close', {
+          signal: AbortSignal.timeout(5_000),
+        });
+        finishHeartbeat.resolve();
+        expect((await closed)[0]).toBe(4403);
+      } else {
+        finishHeartbeat.resolve();
+        await stopping;
+        expect(stopped).not.toHaveBeenCalled();
+        expect(socket.peer.readyState).toBe(WebSocket.OPEN);
+        await membership('viewer');
+        await withdraw(socket.peer);
+      }
+      await membership('member');
       await db`update allrice_settings
         set value=${db.json({ ...policy, revision: randomUUID(), selections: [] })}
         where scope_type='system' and key=${dEntryReleasePolicyKey}`;
-      const closed = once(socket.peer, 'close', {
-        signal: AbortSignal.timeout(5_000),
-      });
-      socket.peer.ping(accountBrowserPresencePing);
-      expect((await closed)[0]).toBe(4403);
+      await withdraw(uncertain.peer);
       await closeBrowser();
       closeBrowser = undefined;
 
-      // Losing pongs without closing the TCP peer also expires its evidence.
-      const abandoned = new AbortController();
-      browsers.push(abandoned);
-      idle.observeBrowserPresence(host, abandoned.signal);
-      await at(ms + accountBrowserPresenceMs - 1);
-      expect(stopped).not.toHaveBeenCalled();
-      const expired = ms + 1;
-      await at(expired);
-      await at(expired + idleMs / 2);
-      // A proof for another Host generation cannot keep this VM alive.
-      const stale = new AbortController();
-      browsers.push(stale);
-      idle.observeBrowserPresence(
-        { ...host, generation: randomUUID() },
-        stale.signal,
-      );
-      expect(abandoned.signal.aborted).toBe(false);
-      await expect(at(expired + idleMs)).resolves.toEqual({
+      let eligibleAt = ms + 1;
+      if (!crossesDeadline) {
+        // Losing pongs without closing the TCP peer also expires its evidence.
+        const abandoned = new AbortController();
+        browsers.push(abandoned);
+        idle.observeBrowserPresence(host, abandoned.signal);
+        await at(ms + accountBrowserPresenceMs - 1);
+        expect(stopped).not.toHaveBeenCalled();
+        const expired = ms + 1;
+        await at(expired);
+        await at(expired + idleMs / 2);
+        // A proof for another Host generation cannot keep this VM alive.
+        const stale = new AbortController();
+        browsers.push(stale);
+        idle.observeBrowserPresence(
+          { ...host, generation: randomUUID() },
+          stale.signal,
+        );
+        expect(abandoned.signal.aborted).toBe(false);
+        eligibleAt = expired + idleMs;
+      }
+      await expect(at(eligibleAt)).resolves.toEqual({
         kind: 'wake-required',
       });
       expect(stopped).toHaveBeenCalledOnce();
@@ -454,6 +501,8 @@ async function openBrowser(input: {
   host: DEntryAccountHostKey;
   signal: AbortSignal;
   idle: ReturnType<typeof createProductionAccountIdle>;
+  workspaceId: string;
+  token: string;
   assertCurrent: DEntryAccountDocument['assertCurrent'];
   assertEligible: NonNullable<
     DEntryAccountDocument['browserPresence']
@@ -464,18 +513,10 @@ async function openBrowser(input: {
   const scope = {
     accountId: randomUUID(),
     organizationId: host.organizationId,
-    workspaceId: randomUUID(),
+    workspaceId: input.workspaceId,
   };
-  const login: RequestContext = {
-    requestId: randomUUID(),
-    sessionId: randomUUID(),
-    organizationId: scope.organizationId,
-    workspaceId: scope.workspaceId,
-    actor: { type: 'user', id: host.personId },
-    memberships: [],
-    authenticatedAt: new Date().toISOString(),
-  };
-  const token = 'idle_fixture_browser_login';
+  const login = await authenticateSession(input.token, scope);
+  if (!login) throw Error('Missing browser fixture admission');
   const document: DEntryAccountDocument = {
     scope,
     personId: host.personId,
@@ -513,8 +554,8 @@ async function openBrowser(input: {
   };
   const worker = createDEntryAccountWorkbenchHandlers(input.signal, {
     owner: () => owner,
-    authenticate: async (presented) => (presented === token ? login : null),
-    assertOpen: async () => {},
+    authenticate: authenticateSession,
+    assertOpen: () => assertDEntryCutoverOpen('account'),
   });
   const server = createServer();
   server.on('upgrade', (request, socket, head) => {
@@ -529,7 +570,7 @@ async function openBrowser(input: {
       port +
       '/internal/d-entry/account/mux?' +
       new URLSearchParams(scope),
-    { headers: { authorization: 'Bearer ' + token } },
+    { headers: { authorization: 'Bearer ' + input.token } },
   );
   const close = async () => {
     peer.terminate();

@@ -1,10 +1,58 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { DshWindow } from '@deepseek-ai/dsh-client-modules/client';
-import type {} from '@deepseek-ai/dsh-client-ui-settings/client';
+import type { SettingsDescribeFace } from '@deepseek-ai/dsh-client-ui-settings/client';
 import { AppearanceSchema } from '@allrice/contracts';
 import { accountWorkbenchAppearance } from '../../../apps/web/lib/theme/account-workbench-appearance';
 
 const themeModule = '@deepseek-ai/dsh-client-ui-theme';
+
+function waitForNativeAppearance(
+  settings: SettingsDescribeFace,
+  signal: AbortSignal,
+) {
+  // Keep the startup palette during short outages. Let the normal failed
+  // document recovery take over if the native mirror never answers.
+  const startup = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  startup.throwIfAborted();
+  if (settings.getSnapshot().status === 'ready') return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    let delay = 250;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let finished = false;
+    function finish() {
+      finished = true;
+      clearTimeout(retry);
+      unsubscribe();
+      startup.removeEventListener('abort', abort);
+    }
+    function abort() {
+      finish();
+      reject(startup.reason);
+    }
+    function ready() {
+      if (settings.getSnapshot().status !== 'ready' || finished) return;
+      finish();
+      resolve();
+    }
+    async function read() {
+      try {
+        await settings.ensure();
+      } catch (error) {
+        if (finished) return;
+        finish();
+        reject(error);
+      }
+      if (finished) return;
+      ready();
+      if (finished) return;
+      retry = setTimeout(() => void read(), delay);
+      delay = Math.min(delay * 2, 2_000);
+    }
+    const unsubscribe = settings.subscribe(ready);
+    startup.addEventListener('abort', abort, { once: true });
+    void read();
+  });
+}
 
 /** Use the public ClientBundleRegistration to order native theme activation
  * after the native settings mirror's first answer. The sealed factory and
@@ -33,17 +81,8 @@ export function appendAccountBundle(
         return {
           ...original,
           async apply(ctx: Context) {
-            const settings = ctx.configForms.describe();
-            await settings.ensure();
+            await waitForNativeAppearance(ctx.configForms.describe(), signal);
             signal.throwIfAborted();
-            // The native mirror returns to idle when its first read fails.
-            // Keep the verified startup palette while it retries once.
-            if (settings.getSnapshot().status === 'idle') {
-              await settings.ensure();
-              signal.throwIfAborted();
-            }
-            if (settings.getSnapshot().status !== 'ready')
-              throw Error('Native appearance unavailable');
             const appearance = ctx.configForms.get<{ preference?: unknown }>(
               'ui-theme',
             );

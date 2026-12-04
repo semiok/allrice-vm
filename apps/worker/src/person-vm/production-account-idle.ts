@@ -66,10 +66,12 @@ export function createProductionAccountIdle(input: {
     forget(): void;
   };
   const browsers = new Map<string, Map<AbortSignal, BrowserPresence>>();
-  const pending = new Set<{
+  type PendingBrowserCheck = {
     host: DEntryAccountHostKey;
+    checking: AbortSignal;
     settled: Promise<void>;
-  }>();
+  };
+  const pending = new Set<PendingBrowserCheck>();
   const queue = createDEntryTaskQueue(undefined, input.account, {
     requireCutover: true,
   });
@@ -137,7 +139,7 @@ export function createProductionAccountIdle(input: {
       checking.addEventListener('abort', finish, { once: true });
       void verified.then(finish, finish);
     });
-    const entry = { host, settled };
+    const entry = { host, checking, settled };
     pending.add(entry);
     void settled.then(() => pending.delete(entry));
     return verified;
@@ -147,6 +149,8 @@ export function createProductionAccountIdle(input: {
     host: DEntryAccountHostKey,
     checking: AbortSignal,
   ) {
+    const live = (proof: PendingBrowserCheck) =>
+      !proof.checking.aborted && sameDEntryAccountHost(proof.host, host);
     const deadline = AbortSignal.any([
       checking,
       AbortSignal.timeout(accountBrowserPresenceCheckMs),
@@ -158,12 +162,11 @@ export function createProductionAccountIdle(input: {
     deadline.addEventListener('abort', expire, { once: true });
     try {
       while (!deadline.aborted && !hasBrowserPresence(host)) {
-        const checks = [...pending]
-          .filter((proof) => sameDEntryAccountHost(proof.host, host))
-          .map((proof) => proof.settled);
-        if (!checks.length) return;
+        const checks = [...pending].filter(live).map((proof) => proof.settled);
+        if (!checks.length) return true;
         await Promise.race([Promise.all(checks), expired]);
       }
+      return ![...pending].some(live);
     } finally {
       deadline.removeEventListener('abort', expire);
     }
@@ -182,6 +185,7 @@ export function createProductionAccountIdle(input: {
     }
 
     let offered = false;
+    let retainIdleWindow = false;
     try {
       const started = monotonic();
       const [scope, physical] = await Promise.all([
@@ -292,7 +296,7 @@ export function createProductionAccountIdle(input: {
                 // A newly echoed Pong may be reading login and rollout. These
                 // checks do not acquire this lease. Only a confirmed proof can
                 // interrupt the idle window.
-                await joinBrowserPresenceChecks(host, checking);
+                const joined = await joinBrowserPresenceChecks(host, checking);
                 checking.throwIfAborted();
                 if (
                   !native.idleSampleCurrent?.(host, window.revision) ||
@@ -300,6 +304,13 @@ export function createProductionAccountIdle(input: {
                   clock.get(personId) !== window
                 )
                   throw unavailable();
+                if (!joined) {
+                  // Retry the stop after the overlapping proof settles. This
+                  // native sample remained current under the physical lease.
+                  clock.set(personId, { ...window, sampled: monotonic() });
+                  retainIdleWindow = true;
+                  throw unavailable();
+                }
               };
               await verify(active);
               offered = true;
@@ -339,10 +350,10 @@ export function createProductionAccountIdle(input: {
         );
       } finally {
         transitions.delete(personId);
-        clock.delete(personId);
+        if (!retainIdleWindow) clock.delete(personId);
       }
     } catch (error) {
-      clock.delete(personId);
+      if (!retainIdleWindow) clock.delete(personId);
       if (
         !offered &&
         error instanceof PersonVmError &&

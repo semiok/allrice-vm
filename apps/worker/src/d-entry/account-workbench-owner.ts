@@ -19,6 +19,7 @@ import {
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
   openDEntryAccountThread,
+  readContentPrincipal,
   readDEntryAccountDirectory,
   readDEntryReleasePolicy,
   readDEntryDelegationTeam,
@@ -99,15 +100,20 @@ export async function assertAccountBrowserRelease(
   context: RequestContext,
   signal: AbortSignal,
 ) {
+  if (context.actor.type !== 'user' || !context.workspaceId) throw denied();
+  const [policy, principal] = await Promise.all([
+    readDEntryReleasePolicy(),
+    readContentPrincipal(context),
+  ]);
+  signal.throwIfAborted();
   if (
-    context.actor.type !== 'user' ||
-    !hasDEntryPersonRelease(await readDEntryReleasePolicy(), {
+    !principal?.writable ||
+    !hasDEntryPersonRelease(policy, {
       organizationId: context.organizationId,
       personId: context.actor.id,
     })
   )
     throw denied();
-  signal.throwIfAborted();
 }
 
 function accountHostNeedsPreparation(error: unknown) {

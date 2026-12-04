@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import type { Locator, Page, Route } from 'playwright-core';
+import type { Locator, Page, Response, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import { deferred } from '../../d-entry-principal/test/host-fixture';
 import { waitForAccountFixture } from './fixtures/account-fixture-wait';
@@ -90,19 +90,28 @@ export async function expectStableLightReload(
   const rpc = '**/api/v1/d-entry/account/rpc';
   let attempts = 0;
   const hold = async (route: Route) => {
-    if (
-      route.request().postDataJSON()?.endpoint === 'settings/describe' &&
-      ++attempts === 1
-    ) {
-      pending.resolve();
-      await release.promise;
-      await route.fulfill({
-        status: 503,
-        json: { error: 'temporary fixture failure' },
-      });
-      return;
+    if (route.request().postDataJSON()?.endpoint === 'settings/describe') {
+      attempts++;
+      if (attempts === 1) {
+        pending.resolve();
+        await release.promise;
+      }
+      if (attempts <= 2) {
+        await route.fulfill({
+          status: 503,
+          json: { error: 'temporary fixture failure' },
+        });
+        return;
+      }
     }
     await route.fallback();
+  };
+  const statuses: number[] = [];
+  const isSettings = (response: Response) =>
+    new URL(response.url()).pathname === '/api/v1/d-entry/account/rpc' &&
+    response.request().postDataJSON()?.endpoint === 'settings/describe';
+  const record = (response: Response) => {
+    if (isSettings(response)) statuses.push(response.status());
   };
   const probe = () =>
     page.evaluate(async () => {
@@ -121,6 +130,7 @@ export async function expectStableLightReload(
     });
   let before: Awaited<ReturnType<typeof probe>> | undefined;
   await page.route(rpc, hold);
+  page.on('response', record);
   try {
     await page.reload({ waitUntil: 'commit', timeout: 10_000 });
     await waitForAccountFixture(
@@ -143,18 +153,11 @@ export async function expectStableLightReload(
       await page.screenshot({
         path: join(artifacts, 'light-reload-settings-pending.png'),
       });
-    const answer = (status: number) =>
-      page.waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname === '/api/v1/d-entry/account/rpc' &&
-          response.request().postDataJSON()?.endpoint === 'settings/describe' &&
-          response.status() === status,
-      );
-    const failed = answer(503);
-    const recovered = answer(200);
+    const recovered = page.waitForResponse(
+      (response) => isSettings(response) && response.status() === 200,
+    );
     release.resolve();
-    const responses = await Promise.all([failed, recovered]);
-    const reply = await responses[1].json();
+    const reply = await (await recovered).json();
     expect(reply).toMatchObject({
       result: {
         value: {
@@ -170,7 +173,8 @@ export async function expectStableLightReload(
     await editor.waitFor();
     const after = await probe();
     expect(after).toEqual(before);
-    expect(attempts).toBe(2);
+    expect(statuses.slice(0, 3)).toEqual([503, 503, 200]);
+    expect(statuses.filter((status) => status >= 400)).toEqual([503, 503]);
     if (artifacts)
       await page.screenshot({
         path: join(artifacts, 'light-reload-editor-ready.png'),
@@ -178,18 +182,11 @@ export async function expectStableLightReload(
     if (artifacts)
       await writeFile(
         join(artifacts, 'light-reload-observation.json'),
-        JSON.stringify(
-          {
-            before,
-            after,
-            status: responses.map((response) => response.status()),
-          },
-          null,
-          2,
-        ),
+        JSON.stringify({ before, after, statuses }, null, 2),
       );
   } finally {
     release.resolve();
+    page.off('response', record);
     await page.unroute(rpc, hold);
   }
 }
