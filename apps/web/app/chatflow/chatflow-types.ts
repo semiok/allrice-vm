@@ -43,6 +43,8 @@ export interface Session {
   teamSession?: boolean;
   activeRunIds?: string[];
   pendingInteraction?: 'approval' | 'plan-review' | 'question';
+  completed?: boolean;
+  runningSubagentCount?: number;
 }
 export type SessionActivity = Pick<
   Session,

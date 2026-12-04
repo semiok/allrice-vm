@@ -30,6 +30,7 @@ import {
   type EmployeeSidebarPort,
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
+import { createEmployeeSidebarStatus } from './employee-sidebar-status';
 import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
@@ -137,6 +138,7 @@ export function bindEmployeeAccountWorkbench(
       'sessions',
       'workspaces',
       'uiWorkspace',
+      'uiSession',
       'sidebarRight',
       'sidebarRightTabs',
       'layout',
@@ -155,6 +157,7 @@ export function bindEmployeeAccountWorkbench(
             controller: AbortController;
             signal: AbortSignal;
             creating?: DEntrySelectionInput;
+            creationReceipt?: Promise<string | undefined>;
           }
         | undefined;
       let error: string | undefined;
@@ -168,6 +171,14 @@ export function bindEmployeeAccountWorkbench(
           selection,
         );
       const nativeSelection = trackEmployeePluginSelection(native);
+      const sidebarStatus = createEmployeeSidebarStatus(
+        {
+          list: native.sessions.list,
+          activity: native.uiSession.sessionStatus,
+        },
+        port.principal,
+        port.getDirectory,
+      );
       function activeRoot() {
         if (!selected || selected.signal.aborted) return null;
         const root = rootFor(selected.root.target);
@@ -197,13 +208,7 @@ export function bindEmployeeAccountWorkbench(
 
       function publish() {
         const workspace = port.getDirectory()?.workspace;
-        const sessions = (workspace?.sessions ?? []).filter(
-          (thread) =>
-            thread.ownerId === port.principal.personId &&
-            thread.visibility === 'private' &&
-            thread.archivedAt === null &&
-            !thread.teamSession,
-        );
+        const { sessions, nativeSessionIds } = sidebarStatus.getSnapshot();
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
@@ -213,6 +218,7 @@ export function bindEmployeeAccountWorkbench(
             : {
                 settingsOpen: false,
                 error,
+                nativeSessionIds,
                 tree: {
                   workspace,
                   sessions,
@@ -425,17 +431,26 @@ export function bindEmployeeAccountWorkbench(
           ...(caller ? [caller] : []),
           ...(initial ? [] : [native.layout.beginNavigation()]),
         ]);
-        request = {
-          controller: current,
-          signal,
-          ...(create && { creating: selection }),
-        };
         let finish!: (view: EmployeeAccountActiveRoot | null) => void;
         const completion = new Promise<EmployeeAccountActiveRoot | null>(
           (resolve) => {
             finish = resolve;
           },
         );
+        let resolveCreation: ((threadId?: string) => void) | undefined;
+        const creationReceipt = create
+          ? new Promise<string | undefined>((resolve) => {
+              resolveCreation = resolve;
+            })
+          : undefined;
+        request = {
+          controller: current,
+          signal,
+          ...(create && {
+            creating: selection,
+            creationReceipt,
+          }),
+        };
         let committing = false;
         let rechecking = false;
         let refreshed = false;
@@ -445,6 +460,7 @@ export function bindEmployeeAccountWorkbench(
           admission || source === 'restore' ? activeRoot() : null;
         let dispatched = false;
         const cancel = () => {
+          resolveCreation?.();
           if (committing) return;
           finish(null);
           if (!dispatched || !retained) return;
@@ -598,6 +614,7 @@ export function bindEmployeeAccountWorkbench(
               signal,
             })
             .then((threadId) => {
+              resolveCreation?.(threadId);
               if (signal.aborted) return;
               const target = { ...selection, threadId };
               if (
@@ -701,10 +718,18 @@ export function bindEmployeeAccountWorkbench(
         return null;
       }
 
+      const refreshSidebarCatalog = sidebarStatus.refreshOnDirectoryChange(
+        () => native.sessions.refresh(),
+        active,
+      );
       const offDirectory = port.subscribeDirectory(() => {
+        refreshSidebarCatalog(
+          request?.signal.aborted ? undefined : request?.creationReceipt,
+        );
         if (selected && !activeRoot()) withdrawCurrent(true);
         else publish();
       });
+      const offStatus = sidebarStatus.subscribe(publish);
       const offMounted = nativeSelection.subscribe(notify);
       const offPanel = native.layout.panelInfo.subscribe(() => {
         if (
@@ -894,6 +919,7 @@ export function bindEmployeeAccountWorkbench(
       });
       const clear = () => {
         offDirectory();
+        offStatus();
         offMounted();
         offPanel();
         clearSelected?.();

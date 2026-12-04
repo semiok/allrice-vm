@@ -2901,6 +2901,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
 
                   owner: {
+                    async runSchedule(
+                      endpoint: string,
+                      _args: unknown,
+                      assertCurrent: (signal: AbortSignal) => Promise<void>,
+                      signal: AbortSignal,
+                    ) {
+                      expect(endpoint).toBe('schedule/catalog');
+                      await assertCurrent(signal);
+                      return { ok: true, value: [] };
+                    },
                     acquirePrincipal(
                       _issue: unknown,
                       _signal: AbortSignal,

@@ -405,12 +405,15 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   const sidebar = ctx.plugin(allrice);
   await sidebar;
   const shell = () => ctx.slots.entriesOfSlot('sidebar.settings')[0]!;
+  const scheduleSlot = 'sidebar.session.row.leading';
   const assertLive = () => {
     expect(styles.size).toBe(1);
     expect(ctx.slots.entries('sidebar')).toHaveLength(1);
     expect(ctx.slots.entries('sidebar')[0]?.children).toEqual({
       'sidebar.settings': { kind: 'single', scope: 'root' },
+      [scheduleSlot]: { kind: 'list', scope: 'root' },
     });
+    expect(ctx.slots.entriesOfSlot(scheduleSlot)).toHaveLength(1);
     expect(ctx.slots.entries('sidebar.settings')).toHaveLength(1);
     expect(typeof shell().component).toBe('function');
     expect(commands.has('settings.open')).toBe(true);
@@ -454,6 +457,7 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   await sidebar.dispose();
   expect(styles.size).toBe(0);
   expect(ctx.slots.spec('sidebar.settings')).toBeUndefined();
+  expect(ctx.slots.spec(scheduleSlot)).toBeUndefined();
   expect(ctx.slots.spec('settings.section')).toBeUndefined();
   expect(commands.has('settings.open')).toBe(false);
   const next = ctx.plugin(allrice);
@@ -462,9 +466,11 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   expect(shell()).not.toBe(firstShell);
   removeLayout();
   expect(ctx.slots.spec('sidebar.settings')).toBeUndefined();
+  expect(ctx.slots.spec(scheduleSlot)).toBeUndefined();
   removeLayout = declareLayout();
   assertLive();
   await nativeSchedule.dispose();
+  expect(ctx.slots.entriesOfSlot(scheduleSlot)).toHaveLength(0);
   expect(() => layout.selectPanel('schedules' as never)).toThrow(
     'not registered',
   );
