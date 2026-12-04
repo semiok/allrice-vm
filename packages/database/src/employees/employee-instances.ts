@@ -799,7 +799,7 @@ async function mapInstances(
     select s.employee_version_id,s.platform_employee_id,s.platform_revision_id,r.revision,r.checksum
     from allrice_employee_version_sources s join allrice_platform_employee_revisions r
       on r.id=s.platform_revision_id and r.employee_id=s.platform_employee_id
-    where s.employee_version_id=any(${sql.array(ids)}::uuid[])`
+    where s.employee_version_id=any(string_to_array(${ids.join(',')}, ',')::uuid[])`
     : [];
   const byVersion = new Map(
     sources.map((row) => [row.employee_version_id, row]),

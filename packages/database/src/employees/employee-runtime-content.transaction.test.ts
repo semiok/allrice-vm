@@ -132,7 +132,8 @@ function reader(
   >((parts) => {
     if (!('raw' in parts)) return { identifiers: parts };
     const text = parts.join('?').replace(/\s+/g, ' ').trim();
-    if (!text) return { fragment: '' };
+    if (!text || text.startsWith("a.active and e.status='active'"))
+      return { fragment: text };
     statements.push(text);
     if (options.failure && text.includes(options.failure.includes)) {
       throw options.failure.error;
