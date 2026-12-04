@@ -4500,11 +4500,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request.method() === 'POST' &&
             request.postDataJSON()?.endpoint === 'allrice-ant-collab/set';
 
+          const inFirstRoot = (request: PlaywrightRequest) =>
+            JSON.parse(request.postDataJSON().envelope).payload.args
+              .sessionId === roots[0]!.nativeSessionId;
+          const isTeamRead = (request: PlaywrightRequest) =>
+            request.url() === teamRpcUrl &&
+            request.method() === 'POST' &&
+            request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
+            inFirstRoot(request);
+          const pendingTeamReads = new Set<PlaywrightRequest>();
+          const trackTeamRead = (request: PlaywrightRequest) => {
+            if (isTeamRead(request)) pendingTeamReads.add(request);
+          };
+          const settleTeamRead = (request: PlaywrightRequest) => {
+            pendingTeamReads.delete(request);
+          };
+          page.on('request', trackTeamRead);
+          page.on('requestfinished', settleTeamRead);
+          page.on('requestfailed', settleTeamRead);
+
           async function holdTeamRpc(
             matches: (request: PlaywrightRequest) => boolean,
             mode: 'before' | 'after' | 'lose-reply' | 'unavailable' = 'before',
           ) {
             const entered = Promise.withResolvers<PlaywrightRequest>();
+            void entered.promise.catch(() => {});
             const release = Promise.withResolvers<void>();
             let held = false;
             const hold = async (route: Route) => {
@@ -5286,18 +5306,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             await composerTeam.waitFor();
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
-            const isTeamRead = (request: PlaywrightRequest) =>
-              request.url() === teamRpcUrl &&
-              request.method() === 'POST' &&
-              request.postDataJSON()?.endpoint === 'allrice-ant-collab/read';
-            const pendingTeamReads = new Set<PlaywrightRequest>();
-            const settleTeamRead = (request: PlaywrightRequest) => {
-              pendingTeamReads.delete(request);
-            };
             const requestedWrites: { enabled: boolean; revision: number }[] =
               [];
             const recordTeamRequest = (request: PlaywrightRequest) => {
-              if (isTeamRead(request)) pendingTeamReads.add(request);
               if (isTeamSave(request)) {
                 const { enabled, revision } = JSON.parse(
                   request.postDataJSON().envelope,
@@ -5306,8 +5317,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             };
             page.on('request', recordTeamRequest);
-            page.on('requestfinished', settleTeamRead);
-            page.on('requestfailed', settleTeamRead);
             try {
               phase = 'team-composer-write-failed';
               failTeamWrite = true;
@@ -5361,7 +5370,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await held.dispose();
               }
               requestedWrites.length = 0;
-              const alternating = await holdTeamRpc(isTeamSave, 'lose-reply');
+              const alternating = await holdTeamRpc(
+                (request) => isTeamSave(request) && inFirstRoot(request),
+                'lose-reply',
+              );
               let recovery: Awaited<ReturnType<typeof holdTeamRpc>> | undefined;
               try {
                 await clickComposerFirstFrame(true);
@@ -5376,38 +5388,74 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 // The held write prevents new renewals. Join the reads
                 // still in flight before delivering the lost write reply.
-                await vi.waitFor(() => expect(pendingTeamReads.size).toBe(0));
+                await vi.waitFor(() => expect(pendingTeamReads.size).toBe(0), {
+                  timeout: 7000,
+                });
                 recovery = await holdTeamRpc(isTeamRead, 'unavailable');
                 alternating.release();
                 const recoveryRequest = await recovery.entered;
                 await clickComposerFirstFrame(true);
                 await clickComposerFirstFrame(false);
-                const closed = page.waitForResponse((response) => {
-                  const request = response.request();
-                  return (
-                    isTeamSave(request) &&
-                    JSON.parse(request.postDataJSON().envelope).payload.args
-                      .state.enabled === false
-                  );
-                });
-                const rejectedRead = page.waitForResponse(
-                  (response) => response.request() === recoveryRequest,
-                );
-                recovery.release();
-                expect((await rejectedRead).status()).toBe(503);
-                expect(await (await closed).json()).toMatchObject({
-                  result: { ok: true, value: { enabled: false, revision: 4 } },
-                });
-                expect(requestedWrites).toEqual([
-                  { enabled: true, revision: 2 },
-                  { enabled: false, revision: 3 },
-                ]);
+                const timeline: string[] = [];
+                const onReadback = (
+                  response: Awaited<ReturnType<Page['waitForResponse']>>,
+                ) => {
+                  if (
+                    isTeamRead(response.request()) &&
+                    response.status() === 200
+                  )
+                    timeline.push('readback');
+                };
+                const onFinalWrite = (request: PlaywrightRequest) => {
+                  if (isTeamSave(request) && inFirstRoot(request))
+                    timeline.push('write');
+                };
+                page.on('response', onReadback);
+                page.on('request', onFinalWrite);
+                try {
+                  const receipts = Promise.all([
+                    page.waitForResponse(
+                      (response) => response.request() === recoveryRequest,
+                    ),
+                    page.waitForResponse(
+                      (response) =>
+                        isTeamRead(response.request()) &&
+                        response.status() === 200,
+                    ),
+                    page.waitForResponse((response) => {
+                      const request = response.request();
+                      return isTeamSave(request) && inFirstRoot(request);
+                    }),
+                  ]);
+                  recovery.release();
+                  const [rejectedRead, readback, closed] = await receipts;
+                  expect(rejectedRead.status()).toBe(503);
+                  const restored = recordReply.parse(await readback.json());
+                  expect(restored).toMatchObject({
+                    result: { ok: true, value: { enabled: true, revision: 3 } },
+                  });
+                  expect(timeline.slice(0, 2)).toEqual(['readback', 'write']);
+                  expect(await closed.json()).toMatchObject({
+                    result: {
+                      ok: true,
+                      value: { enabled: false, revision: 4 },
+                    },
+                  });
+                  expect(requestedWrites).toEqual([
+                    { enabled: true, revision: 2 },
+                    { enabled: false, revision: 3 },
+                  ]);
+                } finally {
+                  page.off('response', onReadback);
+                  page.off('request', onFinalWrite);
+                }
               } finally {
                 await alternating.dispose();
                 await recovery?.dispose();
               }
             } finally {
               page.off('request', recordTeamRequest);
+              page.off('request', trackTeamRead);
               page.off('requestfinished', settleTeamRead);
               page.off('requestfailed', settleTeamRead);
             }
