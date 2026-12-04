@@ -274,7 +274,11 @@ function wrapSchedule(
         )}
         {choosing && (
           <Dialog open onOpenChange={(open) => setChoosing(open)}>
-            <DialogContent size="confirm" initialFocus={firstChoice}>
+            <DialogContent
+              aria-modal="true"
+              size="confirm"
+              initialFocus={firstChoice}
+            >
               <DialogHeader className={styles.pickerHeader}>
                 <div>
                   <DialogTitle>选择员工</DialogTitle>

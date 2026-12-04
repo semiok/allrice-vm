@@ -68,10 +68,9 @@
 .choice > span:nth-child(2) {
   flex: 1;
   min-inline-size: 0;
-  overflow: hidden;
   text-align: start;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .panel :global([data-testid='task-manager-page']) :global(h1) {
@@ -97,4 +96,10 @@
   :global([data-testid='task-manager-page'])
   :global(li > button[aria-describedby]) {
   border-radius: 0;
+}
+
+.panel
+  :global([data-testid='task-manager-page'])
+  :global(li > button[aria-describedby]:focus-visible) {
+  outline-offset: calc(-1 * var(--ar-focus-ring-width));
 }

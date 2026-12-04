@@ -78,7 +78,10 @@ export function renderEmployeeTeamTaskPluginDialog({
         else close();
       }}
     >
-      <DialogContent size={dialog === 'uninstall' ? 'confirm' : 'default'}>
+      <DialogContent
+        aria-modal="true"
+        size={dialog === 'uninstall' ? 'confirm' : 'default'}
+      >
         <DialogHeader className={styles.header}>
           <div>
             <DialogTitle>{title}</DialogTitle>

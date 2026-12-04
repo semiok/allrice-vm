@@ -1,6 +1,8 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { parse as parseYaml } from 'yaml';
 import {
@@ -617,6 +619,75 @@ suite('production settings owner in the installed rc.2 workbench', () => {
     }
   });
 
+  it('keeps keyboard focus inside the team guide over a DSH employee dialog', async () => {
+    const bundle = await build({
+      entryPoints: [
+        fileURLToPath(
+          new URL('./fixtures/team-task-guide-browser.tsx', import.meta.url),
+        ),
+      ],
+      outfile: join(artifacts, 'team-task-guide.js'),
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      jsx: 'automatic',
+      write: false,
+      define: { 'process.env.NODE_ENV': '"production"' },
+      loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' },
+    });
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+    });
+    try {
+      await page.setContent('<div id="root"></div>');
+      await page.addStyleTag({
+        content: bundle.outputFiles.find((file) => file.path.endsWith('.css'))!
+          .text,
+      });
+      await page.addScriptTag({
+        content: bundle.outputFiles.find((file) => file.path.endsWith('.js'))!
+          .text,
+      });
+      await page.getByRole('button', { name: '员工详情', exact: true }).click();
+      const outer = page.getByRole('dialog', { name: '员工详情', exact: true });
+      const openGuide = outer.getByRole('button', {
+        name: '打开团队任务指南',
+        exact: true,
+      });
+      await openGuide.click();
+      const guide = page.getByRole('dialog', { name: '团队任务', exact: true });
+      await guide.getByRole('button', { name: '关闭', exact: true }).focus();
+      await page.keyboard.press('Tab');
+      const toggle = guide.getByRole('switch', {
+        name: '团队任务',
+        exact: true,
+      });
+      expect(
+        await toggle.evaluate((element) => element === document.activeElement),
+      ).toBe(true);
+      await page.keyboard.press('Space');
+      expect(await toggle.getAttribute('aria-checked')).toBe('true');
+      await page.keyboard.press('Tab');
+      const insert = guide.getByRole('button', {
+        name: '填入示例到对话',
+        exact: true,
+      });
+      expect(
+        await insert.evaluate((element) => element === document.activeElement),
+      ).toBe(true);
+      await page.keyboard.press('Escape');
+      await guide.waitFor({ state: 'hidden' });
+      await outer.waitFor();
+      await expect
+        .poll(() =>
+          openGuide.evaluate((element) => element === document.activeElement),
+        )
+        .toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('opens the native dialog directly and fences account actions to the exact login and section lifetime', async () => {
     const context = await browser.newContext({
       reducedMotion: 'reduce',
@@ -731,38 +802,39 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         expect(Object.keys(seed.schedules)).toHaveLength(2);
         return seed;
       });
-      await page.evaluate(
-        (directory) => {
+      const directory = {
+        employees: [
+          { id: id(4), workspaceId: id(2), name: '虚拟哥', available: true },
+          {
+            id: id(8),
+            workspaceId: id(2),
+            name: '数据分析',
+            available: true,
+          },
+        ],
+        tasks: Object.entries(schedules).map(([sessionId, taskId]) => ({
+          id: taskId,
+          sessionId,
+          employeeId: id(4),
+          threadId: id(5),
+        })),
+      };
+      function publishDirectory(value: typeof directory) {
+        return page.evaluate((snapshot) => {
           Object.defineProperty(
             document,
             Symbol.for('allrice.d-entry.schedule-directory'),
             {
               configurable: true,
-              value: directory,
+              value: snapshot,
             },
           );
           document.dispatchEvent(
             new Event('allrice:d-entry:schedule-directory'),
           );
-        },
-        {
-          employees: [
-            { id: id(4), workspaceId: id(2), name: '虚拟哥', available: true },
-            {
-              id: id(8),
-              workspaceId: id(2),
-              name: '数据分析',
-              available: true,
-            },
-          ],
-          tasks: Object.entries(schedules).map(([sessionId, taskId]) => ({
-            id: taskId,
-            sessionId,
-            employeeId: id(4),
-            threadId: id(5),
-          })),
-        },
-      );
+        }, value);
+      }
+      await publishDirectory(directory);
       const schedule = sidebar.getByRole('button', {
         name: '自动化任务',
         exact: true,
@@ -810,6 +882,18 @@ suite('production settings owner in the installed rc.2 workbench', () => {
               (popup) => popup.getBoundingClientRect().width,
             ),
           ).toBeCloseTo(width === 1440 ? 528 : 358, 0);
+          expect(await employeePicker.getAttribute('aria-modal')).toBe('true');
+          await page.keyboard.press(
+            process.platform === 'darwin'
+              ? 'Meta+Alt+Comma'
+              : 'Control+Alt+Comma',
+          );
+          await settle(page);
+          expect(
+            await page
+              .getByRole('dialog', { name: '设置', exact: true })
+              .count(),
+          ).toBe(0);
           await page.screenshot({
             path: join(
               target,
@@ -828,6 +912,31 @@ suite('production settings owner in the installed rc.2 workbench', () => {
             .toBe(true);
         }
       }
+      const longPrefix = '团队任务中的运营与数据分析岗位'.repeat(4);
+      const names = [longPrefix + '甲', longPrefix + '乙'];
+      await publishDirectory({
+        ...directory,
+        employees: directory.employees.map((employee, index) => ({
+          ...employee,
+          name: names[index]!,
+        })),
+      });
+      await createTask.click();
+      for (const name of names) {
+        const text = employeePicker.getByText(name, { exact: true });
+        expect(
+          await text.evaluate(
+            (element) =>
+              getComputedStyle(element).whiteSpace === 'normal' &&
+              element.scrollWidth <= element.clientWidth &&
+              element.getBoundingClientRect().height >
+                parseFloat(getComputedStyle(element).lineHeight),
+          ),
+        ).toBe(true);
+      }
+      await page.keyboard.press('Escape');
+      await employeePicker.waitFor({ state: 'hidden' });
+      await publishDirectory(directory);
       await page.setViewportSize({ width: 1440, height: 900 });
       await taskManager
         .getByText('侧栏定时任务', { exact: true })
@@ -858,6 +967,25 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       await taskManager
         .getByRole('button', { name: '关闭详情', exact: true })
         .click();
+      const search = taskManager.getByRole('searchbox', {
+        name: '搜索任务',
+        exact: true,
+      });
+      await search.fill('汇总每周工作');
+      const onlyTask = taskManager.locator('li > button[aria-describedby]');
+      await expect.poll(() => onlyTask.count()).toBe(1);
+      await page.keyboard.press('Tab');
+      await onlyTask.focus();
+      expect(
+        await onlyTask.evaluate((button) => {
+          const style = getComputedStyle(button);
+          return (
+            button.matches(':focus-visible') &&
+            parseFloat(style.outlineOffset) < 0
+          );
+        }),
+      ).toBe(true);
+      await search.clear();
       const trigger = sidebar.getByRole('button', {
         name: '设置',
         exact: true,

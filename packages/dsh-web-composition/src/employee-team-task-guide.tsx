@@ -13,21 +13,17 @@ import {
 import {
   IconCloseOutlineRegular,
   Switch,
+  useModalLayer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useMemo, useState } from 'react';
 import styles from './employee-team-task-guide.module.css';
 
 // The parent keeps ownership of its existing directory or shortcut surface.
-export function renderEmployeeTeamTaskGuide({
-  state,
-  enabled,
-  working,
-  example,
-  error,
-  close,
-  change,
-  retry,
-  insert,
-}: {
+export function renderEmployeeTeamTaskGuide(props: TeamTaskGuideProps) {
+  return <TeamTaskGuide {...props} />;
+}
+
+interface TeamTaskGuideProps {
   state: { enabled: boolean | undefined; granted: boolean; busy: boolean };
   enabled: boolean;
   working: boolean;
@@ -37,7 +33,24 @@ export function renderEmployeeTeamTaskGuide({
   change: (enabled: boolean) => void;
   retry: () => void;
   insert: () => void;
-}) {
+}
+
+function TeamTaskGuide({
+  state,
+  enabled,
+  working,
+  example,
+  error,
+  close,
+  change,
+  retry,
+  insert,
+}: TeamTaskGuideProps) {
+  const [popup, setPopup] = useState<HTMLDivElement | null>(null);
+  const layer = useMemo(() => ({ current: popup }), [popup]);
+  // The guide can open over the native employee dialog. Its modal stack
+  // must give Escape and Tab to the guide even though U1 portals to body.
+  useModalLayer(layer, popup !== null, close);
   return (
     <Dialog
       open
@@ -45,7 +58,7 @@ export function renderEmployeeTeamTaskGuide({
         if (!open) close();
       }}
     >
-      <DialogContent>
+      <DialogContent ref={setPopup} aria-modal="true">
         <DialogHeader className={styles.teamHeader}>
           <div>
             <DialogTitle>团队任务</DialogTitle>
