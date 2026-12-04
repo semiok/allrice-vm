@@ -399,8 +399,12 @@ it.each([
         connect(options, callback) {
           const number = ++connectCount;
           connect(options, (error, socket) => {
-            if (error || number !== 2) {
-              callback(error, socket);
+            if (error) {
+              callback(error, null);
+              return;
+            }
+            if (number !== 2) {
+              callback(null, socket);
               return;
             }
             socket!.once('close', () => {
@@ -414,8 +418,10 @@ it.each([
       cleanup.push(() => dispatcher.destroy());
       ownsProvider = {
         ...provider,
-        fetchOwned: (fetch, input, init) =>
-          fetch(input, { ...init, dispatcher }),
+        fetchOwned(fetch, input, init) {
+          const owned = { ...init, dispatcher };
+          return fetch(input, owned);
+        },
       };
       const finishAttempt = store.finishAttempt.bind(store);
       vi.spyOn(store, 'finishAttempt').mockImplementation((receipt) => {
