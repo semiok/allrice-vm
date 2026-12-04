@@ -114,9 +114,15 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
       const status = Object.getOwnPropertyDescriptor(reason, 'status')?.value;
       if (typeof status === 'number') return nativeSetupError(reason, status);
     }
-    if (reason instanceof Error && reason.name === 'PostgresError') {
+    if (reason instanceof Error) {
       const code = Object.getOwnPropertyDescriptor(reason, 'code')?.value;
-      if (typeof code === 'string' && postgresControlCodes.has(code))
+      if (code === 'CONNECTION_CLOSED' || code === 'CONNECT_TIMEOUT')
+        return { errorType: 'PostgresConnectionError', errorCode: code };
+      if (
+        reason.name === 'PostgresError' &&
+        typeof code === 'string' &&
+        postgresControlCodes.has(code)
+      )
         return { errorType: 'PostgresError', errorCode: code };
     }
     return nativeSetupError(reason);

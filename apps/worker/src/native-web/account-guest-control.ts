@@ -904,6 +904,7 @@ export async function readAccountGuestTeamGrant(
   caller: AbortSignal,
   z: typeof Zod,
   forExecution?: true,
+  firstTimeoutMs?: number,
 ) {
   const active = AbortSignal.any([caller, lifetime]);
   const response = await readAccountGuestToolGrant(
@@ -911,6 +912,7 @@ export async function readAccountGuestTeamGrant(
     'read-ant-collab-grant',
     { id, forExecution },
     active,
+    firstTimeoutMs,
   );
   active.throwIfAborted();
   if (!response.ok) {
@@ -931,16 +933,14 @@ export async function readAccountGuestSubagentGrant(
   id: string,
   caller: AbortSignal,
   z: typeof Zod,
-  forExecution?: true,
+  firstTimeoutMs = 2_000,
 ) {
   const response = await readAccountGuestToolGrant(
     config,
     'read-subagent-grant',
     { id },
     caller,
-    // The running tool renews partway through its lease. Leave time for a
-    // fresh attempt even after the employee binding read.
-    forExecution ? 500 : 2_000,
+    firstTimeoutMs,
   );
   caller.throwIfAborted();
   if (!response.ok) {
@@ -1356,13 +1356,13 @@ export async function apply(ctx: Context, config: Configuration) {
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
-    (id, signal, forExecution) =>
+    (id, signal, firstTimeoutMs) =>
       readAccountGuestSubagentGrant(
         config,
         id,
         AbortSignal.any([signal, closing.signal]),
         z,
-        forExecution,
+        firstTimeoutMs,
       ),
   );
   const guest = await createStageAAccountGuest(ctx, {
@@ -1553,7 +1553,7 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     {
       signal: closing.signal,
-      readGrant: (id, signal, forExecution) =>
+      readGrant: (id, signal, forExecution, firstTimeoutMs) =>
         readAccountGuestTeamGrant(
           config,
           closing.signal,
@@ -1561,6 +1561,7 @@ export async function apply(ctx: Context, config: Configuration) {
           signal,
           z,
           forExecution,
+          firstTimeoutMs,
         ),
     },
   );

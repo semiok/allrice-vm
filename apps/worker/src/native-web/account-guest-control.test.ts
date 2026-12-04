@@ -278,9 +278,11 @@ it('rechecks the current Team grant once after its own deadline and honors denia
       caller.signal,
       z,
       true,
+      250,
     );
     deadline.abort(new DOMException('Grant read timed out', 'TimeoutError'));
     await expect(pending).resolves.toBeNull();
+    expect(timeout.mock.calls).toEqual([[250], [1_000]]);
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.mock.calls[1]?.[1]?.body).toBe(send.mock.calls[0]?.[1]?.body);
     expect(send.mock.calls[1]?.[1]?.signal?.aborted).toBe(false);
@@ -375,10 +377,10 @@ it('keeps the longer subagent read deadline for assembly and a shorter deadline 
         'native-session',
         signal,
         z,
-        true,
+        250,
       ),
     ).resolves.toBeNull();
-    expect(timeout.mock.calls).toEqual([[2_000], [500]]);
+    expect(timeout.mock.calls).toEqual([[2_000], [250]]);
     expect(send).toHaveBeenCalledTimes(2);
   } finally {
     send.mockRestore();

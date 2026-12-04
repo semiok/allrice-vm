@@ -3000,6 +3000,7 @@ export function createProductionStageAAccountControl(input: {
           | 'delivery',
         error: unknown,
         active: AbortSignal,
+        transaction?: { elapsedMs: number; deadlineMs: number },
       ) {
         if (!waitsForReadAuthority) return;
         console.warn(
@@ -3011,6 +3012,7 @@ export function createProductionStageAAccountControl(input: {
             command: body.command,
             elapsedMs: Math.round(performance.now() - received),
             ...accountControlDiagnostic(error, active),
+            ...(transaction && { transaction }),
           },
         );
       }
@@ -3095,13 +3097,19 @@ export function createProductionStageAAccountControl(input: {
         async dispatch(response, active) {
           if (pluginGrantRead) {
             if (!origin) throw denied();
+            const transactionMs = 1_500;
+            let projectionFailure:
+              { error: unknown; elapsedMs: number } | undefined;
             await readWithCurrentHost(active, async (checking) => {
               await assertExact(entry, checking, true);
+              const transactionStarted = performance.now();
+              const expiresAt = transactionStarted + transactionMs;
               await getDatabase()
                 .begin(async (tx) => {
-                  await tx`set local lock_timeout = '500ms'`;
-                  await tx`set local statement_timeout = '1500ms'`;
-                  await tx`set local transaction_timeout = '1500ms'`;
+                  const timeout = String(transactionMs);
+                  await tx`select set_config('lock_timeout', '500ms', true),
+                    set_config('statement_timeout', ${timeout}, true),
+                    set_config('transaction_timeout', ${timeout}, true)`;
                   await assertDEntryAccountHostReader(
                     tx,
                     entry.host,
@@ -3116,24 +3124,38 @@ export function createProductionStageAAccountControl(input: {
                           tx,
                         )
                       : await readAccountGuestSubagentGrant(origin.binding, tx);
+                  const payload = JSON.stringify(grant);
                   checking.throwIfAborted();
                   if (entries.get(personId) !== entry || entry.job !== job)
                     throw denied();
+                  // PG can release the fence on its own deadline while the
+                  // Worker still has the last query result queued locally.
+                  if (performance.now() >= expiresAt)
+                    throw new DOMException(
+                      'Grant read deadline',
+                      'TimeoutError',
+                    );
                   // Queue the reply under the shared physical and Host fence.
                   response.writeHead(200, {
                     'content-type': 'application/json',
                     'cache-control': 'no-store',
                   });
-                  response.end(JSON.stringify(grant));
+                  response.end(payload);
                 })
                 .catch((error: unknown) => {
+                  const elapsedMs = Math.round(
+                    performance.now() - transactionStarted,
+                  );
                   if (response.headersSent) {
                     if (error !== checking.reason)
-                      logGuestReadFailure('delivery', error, checking);
+                      logGuestReadFailure('delivery', error, checking, {
+                        elapsedMs,
+                        deadlineMs: transactionMs,
+                      });
                     return;
                   }
-                  if (checking.aborted && error !== checking.reason)
-                    logGuestReadFailure('projection', error, checking);
+                  if (error !== checking.reason)
+                    projectionFailure = { error, elapsedMs };
                   throw error;
                 });
             }).catch((error: unknown) => {
@@ -3144,9 +3166,21 @@ export function createProductionStageAAccountControl(input: {
                 error === active.reason
               )
                 return;
-              logGuestReadFailure('delivery', error, active);
+              if (projectionFailure)
+                logGuestReadFailure(
+                  'projection',
+                  projectionFailure.error,
+                  active,
+                  {
+                    elapsedMs: projectionFailure.elapsedMs,
+                    deadlineMs: transactionMs,
+                  },
+                );
+              if (projectionFailure?.error !== error)
+                logGuestReadFailure('delivery', error, active);
               if (
                 (error instanceof DataAccessError &&
+                  !(error instanceof DEntryA2WriteFrozenError) &&
                   error.code === 'authorization_denied') ||
                 (error instanceof DEntryAccountHostFenceError &&
                   !accountAuthorityTemporarilyUnavailable(error))

@@ -1188,21 +1188,34 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             await releaseLease();
           }
         }
-        const missingOrigin = await fetch(
-          `http://127.0.0.1:${address.port}/v1/account-control`,
-          {
+        const readGrant = (id: string) =>
+          fetch(`http://127.0.0.1:${address.port}/v1/account-control`, {
             method: 'POST',
             headers: { 'x-allrice-account-control': '1'.repeat(64) },
             body: JSON.stringify({
               generation: host.generation,
               command: 'read-ant-collab-grant',
-              args: { id: randomUUID(), forExecution: true },
+              args: { id, forExecution: true },
             }),
             signal: stop.signal,
-          },
-        );
+          });
+        const missingOrigin = await readGrant(randomUUID());
         expect(missingOrigin.status).toBe(403);
         await missingOrigin.text();
+        const { organizationId, workspaceId, employeeInstanceId } = f.a.address;
+        await db`insert into allrice_d_entry_a2_revocation_freezes
+          (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values (${organizationId},'instance',${workspaceId},${employeeInstanceId},1,
+            clock_timestamp()+interval '1 minute')`;
+        try {
+          const frozen = await readGrant(f.a.address.nativeSessionId);
+          expect(frozen.status).toBe(502);
+          await frozen.text();
+        } finally {
+          await db`delete from allrice_d_entry_a2_revocation_freezes
+            where organization_id=${organizationId} and scope_kind='instance'
+            and workspace_id=${workspaceId} and subject_id=${employeeInstanceId}`;
+        }
         const prepare = async () => {
           const response = await fetch(
             `http://127.0.0.1:${address.port}/internal/d-entry/account/prepare`,
