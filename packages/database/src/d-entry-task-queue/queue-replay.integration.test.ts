@@ -48,6 +48,15 @@ suite('A4 replay of rows persisted before the queue split', () => {
       leaseEpoch: 2,
     };
     await db`insert into allrice_d_entry_task_quotas(person_id) values (${host.personId})`;
+    await db.begin(async (tx) => {
+      await tx`insert into person_virtual_machines
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,phase,disk_tier,native_created,egress_receipt)
+        values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},'running','warm',true,'{}')`;
+      await tx`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+          ${host.generation},'running',${randomUUID()},clock_timestamp())`;
+    });
     // The Worker integration suite exercises the real A3 writer. Replay
     // checks the exact old PG row and the evidence passed to that writer.
     const authority: DEntryTaskHostAuthority = {
@@ -209,13 +218,6 @@ suite('A4 replay of rows persisted before the queue split', () => {
       preset,
     };
     await db.begin(async (tx) => {
-      await tx`insert into person_virtual_machines
-        (person_id,organization_id,vm_id,instance_id,lease_epoch,phase,disk_tier,native_created,egress_receipt)
-        values (${personId},${organizationId},${vmId},${host.instanceId},${host.leaseEpoch},'running','warm',true,'{}')`;
-      await tx`insert into allrice_d_entry_account_hosts
-        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
-        values (${personId},${organizationId},${vmId},${host.instanceId},${host.leaseEpoch},
-          ${host.generation},'running',${randomUUID()},clock_timestamp())`;
       await tx`insert into allrice_chat_sessions
         (id,organization_id,workspace_id,owner_id,title,employee_assignment_id,employee_instance_id,employee_version_id,execution_generation)
         values (${threadId},${organizationId},${workspaceId},${personId},'Old queue fixture',
