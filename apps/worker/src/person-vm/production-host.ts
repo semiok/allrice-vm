@@ -100,6 +100,8 @@ import {
 import {
   AccountUpgradeVmStore,
   createAccountUpgradeLeaseFence,
+  openAccountPhysicalSql,
+  reconcileAccountUpgradeReceipts,
   trackAccountUpgradeStop,
 } from './host-lifecycle/account-upgrade-receipt.js';
 import type {
@@ -853,7 +855,10 @@ export function createProductionPersonVmHost(input: {
         // Keep the current scheduler responsible for any committed wake.
         if (wakeAt !== null) throw new PersonVmError('ACTIVITY_UNKNOWN');
       };
-      const openSql = () => createDedicatedDatabase(trustedDatabase);
+      const openSql = () =>
+        input.account
+          ? openAccountPhysicalSql(trustedDatabase)
+          : createDedicatedDatabase(trustedDatabase);
       const storeModel = createPostgresModelGatewayStore(
         trustedDatabase,
         (notify, onListen) => {
@@ -1779,6 +1784,11 @@ export function createProductionPersonVmHost(input: {
                     else await recover();
                   });
                 }
+                if (accountWorkbench)
+                  await reconcileAccountUpgradeReceipts(
+                    trustedDatabase,
+                    AbortSignal.any([lifetime, AbortSignal.timeout(3000)]),
+                  );
               }
             } catch {
               if (!lifetime.aborted)
@@ -1978,6 +1988,8 @@ export function createProductionPersonVmHost(input: {
             await assertNoCommittedWake(active);
             if ((await store.listUpgradeCandidates(active)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
+            if (accountWorkbench)
+              await reconcileAccountUpgradeReceipts(trustedDatabase, active);
             if (
               upgradeDrained !== receipt ||
               Date.now() >= Date.parse(receipt.expiresAt)
@@ -2194,6 +2206,8 @@ export function createProductionPersonVmHost(input: {
             // Recovery of a joined stop can publish a previously invisible
             // wake without preparing a plan during this drain attempt.
             await assertNoCommittedWake(active);
+            if (accountWorkbench)
+              await reconcileAccountUpgradeReceipts(trustedDatabase, active);
             const receipt = Object.freeze({
               stopped: candidates.length,
               expiresAt: new Date(

@@ -61,6 +61,8 @@ import { createAccountUpgradeReaders } from './host-lifecycle/account-upgrade-re
 import {
   AccountUpgradeVmStore,
   createAccountUpgradeLeaseFence,
+  openAccountPhysicalSql,
+  reconcileAccountUpgradeReceipts,
   trackAccountUpgradeStop,
   withAccountUpgradeDetachReceipt,
 } from './host-lifecycle/account-upgrade-receipt.js';
@@ -781,7 +783,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     await fixture?.close();
   }, 30_000);
 
-  async function setup() {
+  async function setup(options?: { confirmHost?: false }) {
     const { db } = fixture;
     const principal = await runFixture(db);
     const tenant = {
@@ -789,7 +791,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       user: principal.context.actor.id,
       workspace: principal.task.scope.workspaceId,
     };
-    const openSql = () => database.createDedicatedDatabase(db);
+    const openSql = () => openAccountPhysicalSql(db);
     const store = new AccountUpgradeVmStore(openSql);
     const h = harness(store);
     h.advance(Date.now() - h.now().getTime());
@@ -855,7 +857,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         native,
         assertBrowserQuiet: idle.assertBrowserQuiet,
       }),
-      observeOwnedStop: confirmStop,
+      ...(options?.confirmHost !== false && { observeOwnedStop: confirmStop }),
     });
     async function confirmStop() {
       const proof = await account.readPhysicalStop(host);
@@ -1166,6 +1168,61 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     }
   });
 
+  it('rejects new browser admission before HTTP 101 while workspace authentication is still pending', async () => {
+    const f = await setup();
+    const login = await createSession(f.host.personId);
+    const checking = deferred();
+    const finish = deferred();
+    let connected = false;
+    const browser = await openBrowser({
+      host: f.host,
+      signal: vmSignal(),
+      idle: f.idle,
+      workspaceId: f.tenant.workspace,
+      token: login.token,
+      async beforeScopedAuthentication() {
+        checking.resolve();
+        await finish.promise;
+      },
+      onConnected(value) {
+        connected ||= value;
+      },
+      async assertCurrent() {},
+      async assertEligible() {},
+      async unexpected() {
+        throw Error('Unexpected browser operation');
+      },
+      waitForHandshake: false,
+    });
+    const declined = once(browser.peer, 'error', {
+      signal: AbortSignal.timeout(5000),
+    });
+    void declined.catch(() => {});
+    try {
+      await Promise.race([
+        checking.promise,
+        declined.then(() => {
+          throw Error('Browser was declined before the maintenance fence');
+        }),
+      ]);
+      await f.drain({
+        async beforeDispatch() {
+          finish.resolve();
+          const [error] = await declined;
+          expect(error).toMatchObject({
+            message: 'Unexpected server response: 503',
+          });
+          expect(connected).toBe(false);
+        },
+      });
+      expect(f.h.states.get(f.host.vmId)).toBe('stopped');
+    } finally {
+      finish.resolve();
+      await browser.close();
+      await revokeSession(login.token);
+    }
+  });
+
   it('refuses a once schedule which delivers between native activity and the inactive catalog row', async () => {
     const f = await setup();
     f.native.readIdleSample
@@ -1245,6 +1302,65 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       await blocker;
       await attempt.catch(() => {});
     }
+  });
+
+  it('declines a blocked physical claim without dispatching or leaving an owner token', async () => {
+    const f = await setup();
+    const locked = deferred();
+    const release = deferred();
+    const lock = f.db.begin(async (tx) => {
+      await tx`select vm_id from person_virtual_machines where person_id=${f.host.personId} for update`;
+      locked.resolve();
+      await release.promise;
+    });
+    void lock.catch(locked.reject);
+    try {
+      await locked.promise;
+      await expect(f.drain()).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(f.h.log).not.toContain('native:stop');
+      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+    } finally {
+      release.resolve();
+      await lock;
+    }
+    await expect(f.drain()).resolves.toBeUndefined();
+  });
+
+  it('retries A3 confirmation after a terminal physical receipt and lease release', async () => {
+    const f = await setup({ confirmHost: false });
+    await f.drain();
+    expect(await f.store.read(f.host.personId)).toMatchObject({
+      phase: 'stopped',
+      leaseOwner: null,
+      diskRetained: true,
+    });
+    const locked = deferred();
+    const release = deferred();
+    const lock = f.db.begin(async (tx) => {
+      await tx`select generation from allrice_d_entry_account_hosts where person_id=${f.host.personId} for update`;
+      locked.resolve();
+      await release.promise;
+    });
+    void lock.catch(locked.reject);
+    const retry = () => reconcileAccountUpgradeReceipts(f.db, vmSignal());
+    try {
+      await locked.promise;
+      await expect(retry()).rejects.toMatchObject({ code: '55P03' });
+      expect(await f.account.read(f.host.personId)).toMatchObject({
+        phase: 'running',
+      });
+      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+    } finally {
+      release.resolve();
+      await lock;
+    }
+    const operations = f.h.log.length;
+    await retry();
+    await retry();
+    expect(f.h.log).toHaveLength(operations);
+    expect(await f.account.read(f.host.personId)).toMatchObject({
+      phase: 'stopped',
+    });
   });
 
   it('rejects live A2 and A4, and accepts exact join evidence while mutation admission is frozen', async () => {
@@ -1343,7 +1459,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         new PersonVmService({
           ...f.h.options,
           store: new AccountUpgradeVmStore(
-            () => database.createDedicatedDatabase(f.db),
+            () => openAccountPhysicalSql(f.db),
             createAccountUpgradeLeaseFence(f.db, verifyDetached),
           ),
           disk: withAccountUpgradeDetachReceipt(f.h.disk, () => f.db),
