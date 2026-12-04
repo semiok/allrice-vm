@@ -1436,7 +1436,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       await lock;
       detach.mockRestore();
     }
-    f.h.advance(31_000);
+    f.h.advance(f.h.options.leaseTtlMs + 1);
     await expect(f.drain()).resolves.toBeUndefined();
     expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
     expect(await f.store.read(f.host.personId)).toMatchObject({
