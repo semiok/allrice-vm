@@ -53,7 +53,9 @@ export function staticExpressions(source) {
     const parent = node.parent;
     const symbol = ts.isShorthandPropertyAssignment(parent)
       ? checker.getShorthandAssignmentValueSymbol(parent)
-      : checker.getSymbolAtLocation(node);
+      : ts.isExportSpecifier(parent) && !parent.parent.parent.moduleSpecifier
+        ? checker.getExportSpecifierLocalTargetSymbol(parent)
+        : checker.getSymbolAtLocation(node);
     return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
   }
   function* values(input, visited = new Set()) {

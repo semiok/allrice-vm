@@ -1,0 +1,192 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createWorkbenchQueryDocument, workbenchQueryKey } from './query';
+
+const identity = {
+  documentGeneration: 'document-1',
+  organizationId: 'tenant-1',
+  personId: 'person-1',
+};
+const address = {
+  workspaceId: 'workspace-1',
+  employeeInstanceId: 'employee-1',
+  rootId: 'root-1',
+  moduleId: 'brand-media',
+  moduleRevision: 1,
+};
+const readFor = (value: string) => ({
+  resource: 'draft-list',
+  staleTime: Infinity,
+  read: async () => value,
+});
+
+function deferredRead() {
+  let resolve!: (value: string) => void;
+  const promise = new Promise<string>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+describe('workbench query authority', () => {
+  it('keys every authorized identity dimension and denies invalid inputs', () => {
+    const key = workbenchQueryKey(
+      identity,
+      address,
+      'draft-list',
+      'January',
+      2,
+    );
+    for (const field of Object.keys(identity) as (keyof typeof identity)[])
+      expect(
+        workbenchQueryKey(
+          { ...identity, [field]: 'different' },
+          address,
+          'draft-list',
+          'January',
+          2,
+        ),
+      ).not.toEqual(key);
+    for (const field of Object.keys(address) as (keyof typeof address)[])
+      expect(
+        workbenchQueryKey(
+          identity,
+          { ...address, [field]: field === 'moduleRevision' ? 2 : 'different' },
+          'draft-list',
+          'January',
+          2,
+        ),
+      ).not.toEqual(key);
+    expect(
+      workbenchQueryKey(identity, address, 'draft-list', 'January', 3),
+    ).not.toEqual(key);
+    expect(() =>
+      workbenchQueryKey(identity, { ...address, rootId: '' }, 'draft-list'),
+    ).toThrow();
+    expect(() =>
+      workbenchQueryKey(
+        identity,
+        { ...address, moduleRevision: NaN },
+        'draft-list',
+      ),
+    ).toThrow();
+    expect(() =>
+      workbenchQueryKey(identity, address, 'draft-list', Infinity),
+    ).toThrow();
+    expect(Object.isFrozen(key)).toBe(true);
+  });
+
+  it('shares reads within a document and keeps even identical keys in another document separate', async () => {
+    const authority = new AbortController();
+    const a = createWorkbenchQueryDocument(identity, authority.signal);
+    const b = createWorkbenchQueryDocument(identity, authority.signal);
+    try {
+      const scope = a.openScope(address, authority.signal);
+      const pending = deferredRead();
+      const read = vi.fn(() => pending.promise);
+      const request = { ...readFor('unused'), read };
+      const reads = [
+        scope.fetch(request),
+        a.openScope(address, authority.signal).fetch(request),
+      ];
+      expect(read).toHaveBeenCalledTimes(1);
+      const other = b.openScope(address, authority.signal);
+      await expect(other.fetch(readFor('other'))).resolves.toBe('other');
+      pending.resolve('first');
+      await expect(Promise.all(reads)).resolves.toEqual(['first', 'first']);
+      await expect(other.fetch(readFor('wrong'))).resolves.toBe('other');
+    } finally {
+      a.dispose();
+      b.dispose();
+    }
+  });
+
+  it('retires an old revision and discards a loader that ignores abort', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    const oldAuthority = new AbortController();
+    const upcomingAuthority = new AbortController();
+    const pending = deferredRead();
+    let transport: AbortSignal | undefined;
+    try {
+      const old = document.openScope(address, oldAuthority.signal);
+      const call = old.fetch({
+        ...readFor('unused'),
+        read(signal) {
+          transport = signal;
+          return pending.promise;
+        },
+      });
+      const rejected = expect(call).rejects.toBeInstanceOf(Error);
+      const updated = document.openScope(
+        { ...address, moduleRevision: 2 },
+        upcomingAuthority.signal,
+      );
+      expect(transport?.aborted).toBe(true);
+      pending.resolve('stale');
+      await rejected;
+      await expect(updated.fetch(readFor('current'))).resolves.toBe('current');
+      upcomingAuthority.abort();
+      await expect(updated.fetch(readFor('discarded'))).rejects.toBeInstanceOf(
+        Error,
+      );
+      expect(() => document.openScope(address, oldAuthority.signal)).toThrow(
+        'Stale',
+      );
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('revokes the affected root and clears old document reads on account replacement', async () => {
+    const login = new AbortController();
+    const root = new AbortController();
+    const old = createWorkbenchQueryDocument(identity, login.signal);
+    const scope = old.openScope(address, root.signal);
+    const peer = old.openScope(
+      { ...address, rootId: 'another-root' },
+      login.signal,
+    );
+    await scope.prefetch(readFor('old root'));
+    await peer.prefetch(readFor('peer root'));
+    root.abort();
+    await expect(scope.fetch(readFor('not admitted'))).rejects.toBeInstanceOf(
+      Error,
+    );
+    await expect(peer.fetch(readFor('another request'))).resolves.toBe(
+      'peer root',
+    );
+    const replacement = old.openScope(address, login.signal);
+    await expect(
+      replacement.fetch(readFor('readmitted fresh data')),
+    ).resolves.toBe('readmitted fresh data');
+    login.abort();
+    await expect(peer.fetch(readFor('not admitted'))).rejects.toBeInstanceOf(
+      Error,
+    );
+    expect(() =>
+      old.openScope(address, new AbortController().signal),
+    ).toThrow();
+  });
+
+  it('preserves a newer admission that arrives during retirement notification', async () => {
+    const login = new AbortController();
+    const document = createWorkbenchQueryDocument(identity, login.signal);
+    const old = document.openScope(address, login.signal);
+    const final = { ...address, moduleRevision: 3 };
+    old.signal.addEventListener('abort', () =>
+      document.openScope(final, login.signal),
+    );
+    try {
+      expect(() =>
+        document.openScope({ ...address, moduleRevision: 2 }, login.signal),
+      ).toThrow(RangeError);
+      await expect(
+        document.openScope(final, login.signal).fetch(readFor('newest')),
+      ).resolves.toBe('newest');
+    } finally {
+      document.dispose();
+    }
+  });
+});

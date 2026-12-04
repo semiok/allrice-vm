@@ -1,0 +1,57 @@
+'use client';
+
+export {
+  Badge,
+  Button,
+  IconButton,
+  StatusNotice,
+  Switch,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  type ButtonProps,
+} from './primitives';
+export {
+  Dialog,
+  DialogBody,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from './overlays';
+export {
+  CapabilityCard,
+  CapabilityGrid,
+  type CapabilityCardProps,
+} from './capability-card';
+export {
+  createWorkbenchQueryDocument,
+  useWorkbenchQuery,
+  workbenchQueryKey,
+  WorkbenchQueryProvider,
+  type WorkbenchDocumentIdentity,
+  type WorkbenchQueryAddress,
+  type WorkbenchQueryDocument,
+  type WorkbenchQueryScope,
+  type WorkbenchRead,
+} from './query';

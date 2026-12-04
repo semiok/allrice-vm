@@ -1,0 +1,614 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import ts from 'typescript';
+import { scanCss } from './css.mjs';
+import {
+  literal,
+  member,
+  nameOf,
+  staticExpressions,
+  unwrapped,
+} from './inline.mjs';
+
+export const workbenchEntry = 'packages/ui/src/workbench/index.ts';
+const publicUi = '@allrice/ui/workbench';
+const nativeUi = '@deepseek-ai/dsh-client-ui-primitives';
+const controls = new Set([
+  'Button',
+  'IconButton',
+  'Switch',
+  'SelectTrigger',
+  'SelectItem',
+  'TabsTrigger',
+  'DropdownMenuItem',
+  'SegmentedTabs',
+  'SegmentedControl',
+]);
+const dialogs = new Set(['DialogContent', 'Modal', 'DshDialog', 'dialog']);
+const domControls = new Set(['button', 'select', 'input', 'textarea']);
+const sizes = {
+  control:
+    /^(?:(?:min-|max-)?(?:height|block-size)|padding(?:-block(?:-start|-end)?|-top|-bottom)?)$/,
+  dialog:
+    /^(?:(?:min-|max-)?(?:width|inline-size|height|block-size)|(?:inset|margin-inline)(?:-.*)?|left|right|top|bottom)$/,
+};
+const factories = new Set(['createElement', 'h', 'jsx', 'jsxs', 'jsxDEV']);
+const neutral =
+  /^(?:--dsw-alias-(?:bg-(?:base|layer-[1-4]|module-platform|mask-[1-3])|border-l[1-4]|interactive-bg-(?:hover(?:-solid)?|active)|label-primary(?:-foreground)?|button-(?:elevated-fill|ghost-active-(?:fill|hover)|primary-dimmed))|--dsw-static-neutral(?:-bluish)?-\d+|--ar-(?:surface(?:-raised|-floating|-subtle|-hover|-active)?|border(?:-subtle|-strong)?|scrim))$/;
+const typography =
+  /^(?:--dsw-font-(?:s-14|xs-13|base-16|l-20|xl-24)(?:-font-size|-line-height)?|--ar-font-(?:body|label|caption|heading|title|display|reading|code))$/;
+const backgroundWords = new Set(
+  'none transparent inherit unset initial revert revert-layer in srgb srgb-linear oklab oklch lab lch hsl hue to at top right bottom left center ellipse circle closest-side farthest-side closest-corner farthest-corner no-repeat repeat round space cover contain border-box padding-box content-box'.split(
+    ' ',
+  ),
+);
+const syntaxOnly = { inspect() {} };
+
+function governs(file) {
+  return /^(?:apps\/web\/app\/(?:chatflow\/|workspace\/mcp\/connected-apps)|packages\/dsh-web-composition\/src\/)/.test(
+    file,
+  );
+}
+
+function roleOf(name) {
+  if (dialogs.has(name)) return 'dialog';
+  if (controls.has(name) || domControls.has(name)) return 'control';
+}
+
+function locate(node, source) {
+  return source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+}
+
+function renderedTag(expression) {
+  const node = unwrapped(expression);
+  if (!node) return;
+  if (ts.isJsxElement(node)) return node.openingElement.tagName;
+  if (ts.isJsxSelfClosingElement(node)) return node.tagName;
+  if (
+    ts.isArrowFunction(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isFunctionDeclaration(node)
+  ) {
+    const body = node.body;
+    if (body && !ts.isBlock(body)) return renderedTag(body);
+    const statement = body?.statements.at(-1);
+    if (statement && ts.isReturnStatement(statement))
+      return renderedTag(statement.expression);
+  }
+}
+
+function isMappedRow(node) {
+  for (let current = node.parent; current; current = current.parent) {
+    if (ts.isJsxElement(current) && current !== node.parent) return false;
+    if (ts.isArrowFunction(current) || ts.isFunctionExpression(current))
+      return (
+        ts.isCallExpression(current.parent) &&
+        member(current.parent.expression)[1] === 'map'
+      );
+  }
+  return false;
+}
+
+function attributeExpressions(attrs, key, values, source) {
+  if (!attrs) return [];
+  if (!ts.isJsxAttributes(attrs))
+    return values.lookup(attrs, key).assignments.map(([, value]) => value);
+  let resolved = [];
+  for (const prop of attrs.properties) {
+    if (ts.isJsxSpreadAttribute(prop)) {
+      const { assignments, optional } = values.lookup(prop.expression, key);
+      if (!optional) resolved = [];
+      resolved.push(...assignments.map(([, value]) => value));
+    } else if (nameOf(prop.name, source) === key && prop.initializer) {
+      const init = prop.initializer;
+      resolved = [ts.isJsxExpression(init) ? init.expression : init];
+    }
+  }
+  return resolved.filter(Boolean);
+}
+
+function neutralValue(value, tokenRule, definitions, seen = new Set()) {
+  const text = value.replace(/\s*!important\s*$/i, '').trim();
+  if (!text) return true;
+  if (
+    /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/i.test(
+      text,
+    )
+  )
+    return false;
+  for (const [, token] of text.matchAll(/var\(\s*(--[\w-]+)/g)) {
+    if (seen.has(token)) return false;
+    const candidates = definitions.get(token);
+    if (candidates) {
+      const chain = new Set([...seen, token]);
+      if (
+        !candidates.every((input) =>
+          neutralValue(input, tokenRule, definitions, chain),
+        )
+      )
+        return false;
+    } else if (!tokenRule.test(token)) return false;
+  }
+  const remainder = text.replace(/var\(\s*--[\w-]+\s*,?/g, '(');
+  if (tokenRule === typography)
+    return /^(?:inherit|normal|initial|unset|revert|revert-layer)?$/.test(
+      remainder.replace(/[(),\s]/g, ''),
+    );
+  if (
+    /#|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|url)\s*\(/i.test(
+      remainder,
+    )
+  )
+    return false;
+  const words =
+    remainder
+      .toLowerCase()
+      .replace(
+        /\b(?:color-mix|(?:repeating-)?(?:linear|radial|conic)-gradient)\s*\(/g,
+        '(',
+      )
+      .replace(/-?(?:\d*\.)?\d+(?:[a-z%]+)?/g, '')
+      .match(/[a-z][a-z-]*/g) ?? [];
+  return words.every((word) => backgroundWords.has(word));
+}
+
+function cssRole(selector, tracked) {
+  if (
+    /\[\s*role\s*=\s*['"]?(?:alertdialog|dialog)\b|\[\s*data-slot\s*=\s*['"]?workbench-dialog-content\b|(?:^|[\s>+~])dialog\b/.test(
+      selector,
+    )
+  )
+    return 'dialog';
+  if (
+    /\[\s*role\s*=\s*['"]?(?:tab|switch|menuitem|option|combobox)\b|\[\s*data-slot\s*=\s*['"]?workbench-(?:button|switch|tabs-trigger|select-(?:trigger|item)|menu-item)\b|(?:^|[\s>+~])(?:button|select|textarea)\b/.test(
+      selector,
+    )
+  )
+    return 'control';
+  for (const [, name] of selector.matchAll(/\.([\w-]+)/g)) {
+    const role = tracked?.get(name);
+    if (role) return role;
+  }
+}
+
+function globalTarget(selector) {
+  return selector.split(/,(?![^()]*\))/).some((part) => {
+    const local = part.replace(/:global\([^)]*\)/g, '');
+    return (
+      !/\.[\w-]+/.test(local) &&
+      /(?:^|[\s(])(?:body|html|:root|:global\(|\[data-ds-dark-theme)/.test(
+        part.trim(),
+      )
+    );
+  });
+}
+
+export function collectWorkbenchIssues(root, roots, scope, graph) {
+  const {
+    resolveLocal,
+    isOwned,
+    traceableSource,
+    sourceFile,
+    importsOf,
+    visitNodes,
+  } = graph;
+  const sources = new Map();
+  const css = new Map();
+  const seen = new Set();
+  const definitions = new Map();
+  const styledRoles = new Map();
+  const migrated = new Set();
+  const issues = [];
+  const checks = [];
+  const domainOf = (file) =>
+    Object.keys(scope).find((domain) =>
+      scope[domain].some((path) => file.startsWith(path)),
+    ) ?? 'shared';
+  function collect(file) {
+    if (!file || !traceableSource(file) || seen.has(file)) return;
+    seen.add(file);
+    const input = readFileSync(join(root, file), 'utf8');
+    if (file.endsWith('.css')) {
+      const rules = scanCss(input, undefined, syntaxOnly);
+      css.set(file, rules);
+      for (const item of rules.imports) collect(resolveLocal(file, item));
+    } else {
+      const source = sourceFile(file, input);
+      sources.set(file, { source, values: staticExpressions(source) });
+      for (const item of importsOf(source)) collect(resolveLocal(file, item));
+    }
+  }
+  for (const file of roots) collect(file);
+
+  function report(file, rule, target, line, detail) {
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([file, rule, target]))
+      .digest('hex');
+    issues.push({
+      domain: domainOf(file),
+      file,
+      rule,
+      detail,
+      line,
+      fingerprint,
+      migrated: migrated.has(file),
+    });
+  }
+
+  function remember(property, value) {
+    if (!definitions.has(property)) definitions.set(property, []);
+    definitions.get(property).push(value);
+  }
+
+  function inspect(file, property, value, line, target, role) {
+    const identity = [target, property, value];
+    const emit = (rule, remedy) =>
+      report(file, rule, identity, line, `${property}: ${value} → ${remedy}`);
+    if (/^--(?:dsw-|ar-workbench-)/.test(property))
+      emit('ui-token-override', '使用工作台组件公开属性');
+    if (role && sizes[role].test(property))
+      emit(
+        role === 'dialog' ? 'ui-dialog-size' : 'ui-control-size',
+        role === 'dialog'
+          ? '使用 DialogContent 的 size preset'
+          : '使用工作台控件尺寸',
+      );
+    if (
+      /^(?:font|font-size|line-height)$/.test(property) &&
+      !neutralValue(value, typography, definitions)
+    )
+      emit('ui-type-role', '使用 DSH 语义排印');
+    if (
+      /^background(?:-color|-image)?$/.test(property) &&
+      !neutralValue(value, neutral, definitions)
+    )
+      emit('ui-card-and-surface', '使用中性底色或公共危险状态组件');
+  }
+
+  function imported(file, module, name, walked) {
+    if (!module || !name) return;
+    if (
+      module === publicUi ||
+      module === nativeUi ||
+      (factories.has(name) && module.startsWith('react'))
+    )
+      return { module, name };
+    const from = resolveLocal(file, module);
+    const entry = sources.get(from);
+    if (!entry || walked.has(from)) return;
+    const next = new Set([...walked, from]);
+    for (const node of entry.source.statements) {
+      if (
+        node.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.ExportKeyword)
+      ) {
+        if (ts.isFunctionDeclaration(node) && node.name?.text === name)
+          return binding(from, renderedTag(node), next);
+        if (ts.isVariableStatement(node)) {
+          const declaration = node.declarationList.declarations.find(
+            (item) => ts.isIdentifier(item.name) && item.name.text === name,
+          );
+          if (declaration) return binding(from, declaration.name, next);
+        }
+      }
+      if (!ts.isExportDeclaration(node) || node.isTypeOnly) continue;
+      const specifier = literal(node.moduleSpecifier);
+      if (!node.exportClause && specifier) {
+        const match = imported(from, specifier, name, next);
+        if (match) return match;
+      } else if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const item of node.exportClause.elements) {
+          if (item.name.text !== name) continue;
+          const sourceName = (item.propertyName ?? item.name).text;
+          return specifier
+            ? imported(from, specifier, sourceName, next)
+            : binding(from, item.propertyName ?? item.name, next);
+        }
+      }
+    }
+  }
+
+  function binding(
+    file,
+    expression,
+    walked = new Set([file]),
+    local = new Set(),
+  ) {
+    const entry = sources.get(file);
+    const node = unwrapped(expression);
+    if (!entry || !node || local.has(node)) return;
+    const next = new Set([...local, node]);
+    const [object, memberName] = member(node);
+    const id = object ?? node;
+    if (!ts.isIdentifier(id)) return;
+    const declaration = entry.values.declarationOf(id);
+    if (!declaration) return;
+    if (ts.isVariableDeclaration(declaration))
+      return binding(
+        file,
+        renderedTag(declaration.initializer) ?? declaration.initializer,
+        walked,
+        next,
+      );
+    if (ts.isFunctionDeclaration(declaration))
+      return binding(file, renderedTag(declaration), walked, next);
+    if (ts.isImportSpecifier(declaration))
+      return imported(
+        file,
+        literal(declaration.parent.parent.parent.moduleSpecifier),
+        (declaration.propertyName ?? declaration.name).text,
+        walked,
+      );
+    if (ts.isNamespaceImport(declaration))
+      return imported(
+        file,
+        literal(declaration.parent.parent.moduleSpecifier),
+        memberName,
+        walked,
+      );
+    if (ts.isImportClause(declaration) && memberName)
+      return imported(
+        file,
+        literal(declaration.parent.moduleSpecifier),
+        memberName,
+        walked,
+      );
+  }
+
+  function forClasses(file, entry, expressions, accept) {
+    const visited = new Set();
+    function inspectClasses(expression) {
+      if (visited.has(expression)) return;
+      visited.add(expression);
+      visitNodes(expression, (node) => {
+        if (ts.isIdentifier(node)) {
+          for (const value of entry.values.values(node))
+            if (value !== node) inspectClasses(value);
+        }
+        const [object, key] = member(node);
+        if (!key || !object || !ts.isIdentifier(object)) return;
+        const declaration = entry.values.declarationOf(object);
+        if (!declaration || !ts.isImportClause(declaration)) return;
+        const specifier = literal(declaration.parent.moduleSpecifier);
+        if (!specifier?.endsWith('.module.css')) return;
+        const target = resolveLocal(file, specifier);
+        if (!target || !isOwned(target)) return;
+        accept(target, key);
+      });
+    }
+    for (const expression of expressions) inspectClasses(expression);
+  }
+
+  function isCardSurface(file, className) {
+    const properties = new Set(
+      css
+        .get(file)
+        ?.declarations.filter(({ scope }) =>
+          scope.some((item) =>
+            [...item.matchAll(/\.([\w-]+)/g)].some(
+              ([, name]) => className === name,
+            ),
+          ),
+        )
+        .map(({ property }) => property),
+    );
+    return (
+      properties.has('border-radius') &&
+      ['border', 'border-width', 'box-shadow'].some((property) =>
+        properties.has(property),
+      ) &&
+      ['background', 'background-color'].some((property) =>
+        properties.has(property),
+      )
+    );
+  }
+
+  for (const [file, entry] of sources) {
+    if (!isOwned(file) || !governs(file)) continue;
+    const { source, values } = entry;
+    const imports = importsOf(source);
+    if (imports.has(publicUi)) {
+      migrated.add(file);
+      for (const specifier of imports) {
+        const target = resolveLocal(file, specifier);
+        if (target?.endsWith('.module.css') && isOwned(target))
+          migrated.add(target);
+      }
+    }
+    const factoryAliases = new Set(factories);
+    for (const statement of source.statements) {
+      if (
+        !ts.isImportDeclaration(statement) ||
+        !['react', 'react/jsx-runtime', 'react/jsx-dev-runtime'].includes(
+          literal(statement.moduleSpecifier),
+        )
+      )
+        continue;
+      const bindings = statement.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings))
+        for (const item of bindings.elements)
+          if (factories.has((item.propertyName ?? item.name).text))
+            factoryAliases.add(item.name.text);
+    }
+    for (const specifier of imports) {
+      if (
+        specifier === '@base-ui/react' ||
+        specifier.startsWith('@base-ui/react/') ||
+        (specifier !== publicUi &&
+          resolveLocal(file, specifier)?.startsWith(
+            'packages/ui/src/workbench/',
+          ))
+      )
+        report(
+          file,
+          'ui-control-owner',
+          specifier,
+          1,
+          `${specifier} → 使用 ${publicUi}`,
+        );
+    }
+    visitNodes(source, (node) => {
+      let tag, attrs;
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        tag = node.tagName;
+        attrs = node.attributes;
+      } else if (ts.isCallExpression(node)) {
+        const name = ts.isIdentifier(node.expression)
+          ? node.expression.text
+          : member(node.expression)[1];
+        if (factoryAliases.has(name)) [tag, attrs] = node.arguments;
+        const [object, setter] = member(node.expression);
+        if (setter === 'setProperty' && member(object)[1] === 'style') {
+          const [property, value] = node.arguments.map(literal);
+          if (property && value !== undefined)
+            checks.push([
+              file,
+              property,
+              value,
+              locate(node, source),
+              'style.setProperty',
+            ]);
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ) {
+        const [object, property] = member(node.left);
+        const value = literal(unwrapped(node.right));
+        if (property && value !== undefined && member(object)[1] === 'style')
+          checks.push([
+            file,
+            property.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()),
+            value,
+            locate(node, source),
+            'style assignment',
+          ]);
+      }
+      if (!tag) return;
+      const origin = binding(file, tag);
+      const tagName = origin?.name ?? literal(tag) ?? tag.getText(source);
+      const roleValue = attributeExpressions(attrs, 'role', values, source).map(
+        literal,
+      );
+      const role = roleValue.some(
+        (value) => value === 'dialog' || value === 'alertdialog',
+      )
+        ? 'dialog'
+        : roleOf(tagName);
+      const line = locate(node, source);
+      const target = tag.getText(source);
+      const styles = attributeExpressions(attrs, 'style', values, source);
+      const classNames = attributeExpressions(
+        attrs,
+        'className',
+        values,
+        source,
+      );
+      if (role) {
+        forClasses(file, entry, classNames, (target, name) => {
+          if (!styledRoles.has(target)) styledRoles.set(target, new Map());
+          styledRoles.get(target).set(name, role);
+        });
+        if (
+          origin?.module === nativeUi &&
+          (domainOf(file) !== 'shared' || dialogs.has(tagName))
+        )
+          report(
+            file,
+            'ui-control-owner',
+            [tagName, target],
+            line,
+            `${target} → 使用 ${publicUi}`,
+          );
+      }
+      for (const style of styles) {
+        const properties = [...values.styles(style)];
+        if (
+          !properties.length &&
+          role &&
+          !ts.isObjectLiteralExpression(unwrapped(style))
+        )
+          report(
+            file,
+            'ui-control-style',
+            [target, style.getText(source)],
+            line,
+            `${target} 的 style 无法静态核对，使用工作台组件公开属性`,
+          );
+        for (const { node: valueNode, name, text } of properties) {
+          if (name.startsWith('--')) remember(name, text);
+          checks.push([
+            file,
+            name,
+            text,
+            locate(valueNode, source),
+            target,
+            role,
+          ]);
+        }
+      }
+      if (domainOf(file) === 'capabilities') {
+        let card = tagName === 'article';
+        if (tagName === 'div' && isMappedRow(node))
+          forClasses(file, entry, classNames, (target, name) => {
+            card ||= isCardSurface(target, name);
+          });
+        if (card)
+          report(
+            file,
+            'ui-capability-card',
+            [tagName, target],
+            line,
+            '能力目录卡片 → 使用 CapabilityCard',
+          );
+      }
+      if (
+        (tagName === 'Tag' || tagName === 'Badge') &&
+        origin?.module !== publicUi
+      ) {
+        for (const value of attributeExpressions(
+          attrs,
+          'tone',
+          values,
+          source,
+        ).flatMap((item) => [...values.values(item)].map(literal)))
+          if (value && value !== 'neutral')
+            report(
+              file,
+              'ui-card-and-surface',
+              [tagName, value],
+              line,
+              `彩色状态 ${value} → 使用工作台 Badge`,
+            );
+      }
+    });
+  }
+
+  for (const [file, { declarations }] of css) {
+    if (!isOwned(file) || (!governs(file) && !styledRoles.has(file))) continue;
+    for (const { property, value, scope: selectors, line } of declarations) {
+      if (property.startsWith('--')) remember(property, value);
+      const selector = selectors
+        .filter((item) => !item.startsWith('@'))
+        .join(' ');
+      if (globalTarget(selector))
+        report(
+          file,
+          'ui-shell-style',
+          [selectors, property, value],
+          line,
+          '样式必须限定在业务组件范围',
+        );
+      checks.push([
+        file,
+        property,
+        value,
+        line,
+        selectors,
+        cssRole(selector, styledRoles.get(file)),
+      ]);
+    }
+  }
+  for (const args of checks) inspect(...args);
+  return issues;
+}

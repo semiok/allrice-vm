@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { workbenchEntry } from './workbench.mjs';
+import { assertWorkbenchPolicy } from './workbench-policy.mjs';
 
 const composition = 'packages/dsh-web-composition';
 const web = 'apps/web';
@@ -37,7 +39,7 @@ export function visitNodes(root, visitor) {
   visit(root);
 }
 
-export function productionRoots(root) {
+export function productionGraph(root) {
   const routeDir = `${web}/app/chatflow/4.0`;
   function routes(directory) {
     return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(
@@ -73,7 +75,7 @@ export function productionRoots(root) {
   });
   if (!contributions.size)
     throw Error('Missing managed profile contribution entry points');
-  return [
+  const roots = [
     ...routes(routeDir),
     ...contributions,
     `${composition}/src/client.cjs`,
@@ -81,6 +83,28 @@ export function productionRoots(root) {
     `${web}/app/layout.tsx`,
     `${web}/app/chatflow/layout.tsx`,
   ];
+  return {
+    roots,
+    graph: {
+      resolveLocal: createResolver(root),
+      isOwned: ownedSource(root),
+      traceableSource,
+      sourceFile,
+      importsOf,
+      visitNodes,
+    },
+  };
+}
+
+export function productionRoots(root) {
+  const { roots, graph } = productionGraph(root);
+  const args = process.argv.slice(2);
+  const flag = args.indexOf('--base');
+  const base = flag < 0 ? undefined : args[flag + 1];
+  if (flag >= 0 && !/^[a-f0-9]{40}$/.test(base ?? ''))
+    throw Error('Expected an exact base commit');
+  assertWorkbenchPolicy(root, roots, graph, productionGraph, base);
+  return [...roots, workbenchEntry];
 }
 
 export function createResolver(root) {
