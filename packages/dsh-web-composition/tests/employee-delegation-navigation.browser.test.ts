@@ -319,7 +319,14 @@ async function assertTeamSidebar(
     .toBe(true);
   await trigger.press('Escape');
   await menu.waitFor({ state: 'hidden' });
-  await show();
+  // The stock hover gesture is available while the trigger label fits.
+  // With the right panel open the native compact icon is click-only.
+  await trigger.hover();
+  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+  await trigger.click();
+  await trigger.click();
+  expect(await menu.isVisible()).toBe(true);
+  expect(await trigger.locator('svg').count()).toBe(1);
   const currentBadge = member('产品策划').getByText('当前会话', {
     exact: true,
   });
@@ -438,11 +445,7 @@ async function assertTeamSidebar(
     await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
   }
 
-  await trigger.hover();
-  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
-  await trigger.click();
-  await trigger.click();
-  expect(await menu.isVisible()).toBe(true);
+  await show();
   await member('数据分析').click();
   await pane.getByText('A6-b-start', { exact: true }).waitFor();
   await show();
