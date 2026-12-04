@@ -14,6 +14,7 @@ import {
   withDEntryAccountFirstModelDispatch,
   withDEntryAccountModelPoolDispatch,
 } from '@allrice/database';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
   createModelGateway,
   createNativeModelCallReferences,
@@ -23,7 +24,6 @@ import {
 } from '@allrice/model-gateway';
 import { expect, vi } from 'vitest';
 import { FixtureAdmission } from '../../../packages/model-gateway/src/gateway.fixture.ts';
-import type { DEntryEmployeeSessionNativePort } from '../src/native-web/employee-session-authority.js';
 import type { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
 import { createProductionNativeModelExecution } from '../src/person-vm/production-native-model-execution.js';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
