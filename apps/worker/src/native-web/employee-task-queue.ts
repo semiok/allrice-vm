@@ -637,7 +637,19 @@ export function createEmployeeTaskDispatcher(input: {
           await settleUnacceptedDispatch(armed, proof);
         }
       } catch (settlementError) {
-        if (unoffered.has(armed.id)) throw settlementError;
+        const invalidResumeReceipt =
+          checkpoint &&
+          invoked &&
+          (error instanceof ZodError ||
+            (error instanceof Error &&
+              (error.message === 'D_ENTRY_TASK_RECEIPT_MISMATCH' ||
+                error.message === 'D_ENTRY_TASK_INVALID_RECEIPT')));
+        if (
+          unoffered.has(armed.id) ||
+          (accountTaskDatabaseUnavailable(settlementError) &&
+            !invalidResumeReceipt)
+        )
+          throw settlementError;
         throw new AggregateError(
           [error, settlementError],
           'D_ENTRY_TASK_SETTLEMENT_FAILED',
