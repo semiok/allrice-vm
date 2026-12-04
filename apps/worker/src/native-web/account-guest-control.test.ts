@@ -200,6 +200,23 @@ it('releases account read listeners and preserves the exact Guest or caller abor
       binding: { nativeSessionId: id },
     });
     expect(send).toHaveBeenCalledTimes(attempts + 4);
+    const socketFailure = new TypeError('fetch failed', {
+      cause: Object.assign(Error('Connection closed'), {
+        code: 'UND_ERR_SOCKET',
+      }),
+    });
+    send.mockRejectedValueOnce(socketFailure);
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 6);
+    const interruptedBody = Response.json({});
+    vi.spyOn(interruptedBody, 'json').mockRejectedValueOnce(socketFailure);
+    send.mockResolvedValueOnce(interruptedBody);
+    await expect(read()).resolves.toMatchObject({
+      binding: { nativeSessionId: id },
+    });
+    expect(send).toHaveBeenCalledTimes(attempts + 8);
     expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     expect(getEventListeners(guest.signal, 'abort')).toHaveLength(0);
     const duringDrain = new AbortController();

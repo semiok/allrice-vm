@@ -862,6 +862,19 @@ function waitForAccountGuestWriteDrain(signal: AbortSignal) {
   );
 }
 
+function accountGuestReadTransportFailed(error: unknown) {
+  const cause = error instanceof TypeError ? error.cause : undefined;
+  return (
+    (error instanceof DOMException && error.name === 'AbortError') ||
+    (cause instanceof Error &&
+      'code' in cause &&
+      typeof cause.code === 'string' &&
+      ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET'].includes(
+        cause.code,
+      ))
+  );
+}
+
 async function readAccountGuestToolGrant(
   config: AccountGuestReverse,
   command: 'read-ant-collab-grant' | 'read-subagent-grant',
@@ -898,18 +911,9 @@ async function readAccountGuestToolGrant(
     if (result.ok || result.status !== 502) return result;
   } catch (error) {
     caller.throwIfAborted();
-    const cause = error instanceof TypeError ? error.cause : undefined;
     if (
       !(first.aborted && error === first.reason) &&
-      !(error instanceof DOMException && error.name === 'AbortError') &&
-      !(
-        cause instanceof Error &&
-        'code' in cause &&
-        typeof cause.code === 'string' &&
-        ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET'].includes(
-          cause.code,
-        )
-      )
+      !accountGuestReadTransportFailed(error)
     )
       throw error;
   }
@@ -1069,50 +1073,57 @@ export async function readAccountGuestSessionBinding(
   signal.addEventListener('abort', cancel, { once: true });
   revoked.addEventListener('abort', revoke, { once: true });
   try {
-    const read = () =>
-      postAccountGuestControl(
-        config,
-        'read-session',
-        { id, peers, vocational },
-        active.signal,
-      );
-    let response = await read();
-    let retriedGateway = false;
-    while (
-      isAccountGuestWriteFrozen(response) ||
-      (!retriedGateway && response.status === 502)
-    ) {
-      await response.body?.cancel().catch(() => {});
-      active.signal.throwIfAborted();
-      if (isAccountGuestWriteFrozen(response))
-        await waitForAccountGuestWriteDrain(active.signal);
-      else retriedGateway = true;
-      response = await read();
+    let retried = false;
+    for (;;) {
+      try {
+        const response = await postAccountGuestControl(
+          config,
+          'read-session',
+          { id, peers, vocational },
+          active.signal,
+        );
+        active.signal.throwIfAborted();
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          active.signal.throwIfAborted();
+          if (isAccountGuestWriteFrozen(response)) {
+            await waitForAccountGuestWriteDrain(active.signal);
+            continue;
+          }
+          if (response.status === 502 && !retried) {
+            retried = true;
+            continue;
+          }
+          if (response.status === 404) return null;
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
+        const {
+          binding,
+          peerEmployeeIds,
+          vocational: tools,
+        } = (await response.json()) as {
+          binding?: DEntryEmployeeSessionBinding;
+          peerEmployeeIds?: unknown;
+          vocational?: unknown;
+        };
+        active.signal.throwIfAborted();
+        if (
+          binding?.nativeSessionId !== id ||
+          !Array.isArray(peerEmployeeIds) ||
+          !peerEmployeeIds.every(
+            (peer: unknown) =>
+              typeof peer === 'string' &&
+              /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
+          )
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        return { binding, peerEmployeeIds, revoked, tools };
+      } catch (error) {
+        active.signal.throwIfAborted();
+        if (retried || !accountGuestReadTransportFailed(error)) throw error;
+        retried = true;
+      }
     }
-    active.signal.throwIfAborted();
-    if (response.status === 404) return null;
-    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    const {
-      binding,
-      peerEmployeeIds,
-      vocational: tools,
-    } = (await response.json()) as {
-      binding?: DEntryEmployeeSessionBinding;
-      peerEmployeeIds?: unknown;
-      vocational?: unknown;
-    };
-    active.signal.throwIfAborted();
-    if (
-      binding?.nativeSessionId !== id ||
-      !Array.isArray(peerEmployeeIds) ||
-      !peerEmployeeIds.every(
-        (peer: unknown) =>
-          typeof peer === 'string' &&
-          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
-      )
-    )
-      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    return { binding, peerEmployeeIds, revoked, tools };
   } finally {
     signal.removeEventListener('abort', cancel);
     revoked.removeEventListener('abort', revoke);
