@@ -2861,7 +2861,9 @@ export function createProductionNativeModelExecution(
                   context: structuredClone(context),
                   vm: binding,
                   execution,
-                  native,
+                  native: accountAdmission.brandMediaAi
+                    ? { ...native, brandMediaAi: true }
+                    : native,
                   employeeInstanceId: identity.employeeInstanceId,
                   employeeRelease: identity.employeeVersionId,
                   allriceThreadRef: session.threadId,

@@ -71,14 +71,17 @@ it.each([
   ['deepseek', DEEPSEEK_CHAT_URL, 'openai-chat-completions'],
   ['deepseek', DEEPSEEK_RESPONSES_URL, 'openai-responses'],
   ['openai', OPENAI_RESPONSES_URL, 'openai-responses'],
+  ['openai', OPENAI_RESPONSES_URL, 'openai-responses', 'hosted-search'],
+  ['openai', OPENAI_RESPONSES_URL, 'openai-responses', 'brand-media'],
+  ['deepseek', DEEPSEEK_RESPONSES_URL, 'openai-responses', 'brand-media'],
   [
     'openai-codex',
     'https://chatgpt.com/backend-api/codex/responses',
     'openai-responses',
   ],
 ] as const)(
-  'forwards only approved API fields for %s %s',
-  async (provider, endpoint, protocol) => {
+  'forwards only approved API fields for %s %s %s %s',
+  async (provider, endpoint, protocol, mode) => {
     const upstream = await upstreamFixture({ status: 400 });
     cleanup.push(upstream.close);
     const network = globalThis.fetch;
@@ -102,10 +105,21 @@ it.each([
         ? { messages: [], stream_options: { include_usage: true } }
         : { input: [], store: false, instructions: 'fixture' };
     const model = 'fixture-model';
+    const original = modelBinding();
     const f = await gatewayFixture({
-      binding: { ...modelBinding(), provider, model },
+      binding: {
+        ...original,
+        provider,
+        model,
+        native: {
+          ...original.native,
+          attemptKind: 'assistant',
+          ...(mode === 'brand-media' && { brandMediaAi: true as const }),
+        },
+      },
       provider: {
         classify: () => ({ kind: 'model', protocol }),
+        ...(mode && { hostedWebSearch: { provider, model } }),
         async *stream(_binding, _input, signal) {
           const payload = JSON.stringify({
             ...wire,
@@ -143,11 +157,16 @@ it.each([
         ...Object.keys(wire),
         'model',
         'stream',
+        ...(mode === 'hosted-search' ? ['tools'] : []),
         ...(provider !== 'deepseek'
           ? []
           : [protocol === 'openai-responses' ? 'reasoning' : 'thinking']),
       ].sort(),
     );
+    if (mode === 'hosted-search')
+      expect(upstream.requests[0]!.body.tools).toEqual([
+        { type: 'web_search' },
+      ]);
   },
 );
 async function setup(

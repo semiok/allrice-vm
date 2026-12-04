@@ -424,6 +424,7 @@ export function createMeteredTransport(options: {
         classification.kind === 'model' &&
           options.binding.provider === 'openai' &&
           options.binding.native.attemptKind === 'assistant' &&
+          !options.binding.native.brandMediaAi &&
           options.provider.hostedWebSearch?.provider ===
             options.binding.provider &&
           options.provider.hostedWebSearch.model === options.binding.model,
@@ -557,7 +558,8 @@ export function createMeteredTransport(options: {
           approved.model === options.binding.model;
         const hostedSearch =
           managedHostedSearch &&
-          options.binding.native.attemptKind === 'assistant';
+          options.binding.native.attemptKind === 'assistant' &&
+          !options.binding.native.brandMediaAi;
         if (publicResponses)
           request = await prepareOpenAiResponsesRequest(
             request,

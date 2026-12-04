@@ -55,6 +55,8 @@ export type ModelCallBinding = ModelRouteKey &
       scheduledOnly?: true;
       /** Host-attested native Goal input for this exact model attempt. */
       goal?: Readonly<{ messageId: string; receiptId: string }>;
+      /** Host-verified page action. Only its fixed inputs may leave AllRice. */
+      brandMediaAi?: true;
     }>;
     executionGeneration: string;
     gatewayRelease: string;

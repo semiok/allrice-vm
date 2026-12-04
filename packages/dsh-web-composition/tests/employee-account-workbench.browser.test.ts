@@ -3421,7 +3421,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             startBrandMediaAi(login, ticket, signal) {
               if (!brandAi)
                 throw Error('Browser BrandMedia runner has not started');
-              return brandAi.start(login, ticket, signal);
+              return brandAi
+                .start(login, ticket, signal)
+                .catch((error: unknown) => {
+                  console.error(
+                    'BrandMedia browser admission:',
+                    ticket.input.operation,
+                    error,
+                  );
+                  throw error;
+                });
             },
             bootstrap: async (login, selection, signal) => {
               const initial = {
