@@ -50,6 +50,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 const tabKind = 'allrice-team-conversation';
 const resourcePrefix = 'dsh-resource://allrice-team-conversation/';
+const fallbackTitle = '协作会话';
 const loadingText = '正在读取会话';
 const unavailableText = '暂时无法查看这段会话。';
 export const EmployeeDelegationReadOnly = createContext(false);
@@ -375,7 +376,7 @@ export function bindEmployeeDelegationSidebar(
       canOpen: (address) => !!resolve(address),
       // The DSH layout persists this fallback. Keep business data in the
       // live title seat, with the same lifetime as the tab's contents.
-      title: () => '协作会话',
+      title: () => fallbackTitle,
     }),
   );
   ctx.slots.inject('sidebar.right.pane.tab.title', () =>
@@ -388,7 +389,7 @@ export function bindEmployeeDelegationSidebar(
         const { tab } = useTabInfo();
         const target = useTarget(tab, sessionId);
         if (target === undefined) return loadingText;
-        return target?.label ?? tab.title;
+        return target?.label ?? fallbackTitle;
       },
     ),
   );

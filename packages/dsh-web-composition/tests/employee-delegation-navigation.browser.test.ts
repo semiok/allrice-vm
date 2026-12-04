@@ -729,6 +729,10 @@ async function assertTeamRestored(
   await tab.waitFor();
   await reply.waitFor();
   await message.waitFor();
+  await show('实验助理');
+  await page.getByRole('tab', { name: '实验助理' }).waitFor();
+  await tab.click();
+  await reply.waitFor();
 
   for (const mode of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: mode });
@@ -797,6 +801,12 @@ async function assertTeamRestored(
     await show('数据分析');
     await reply.waitFor();
   }
+  const beforeReload = reads.sources.length;
+  await page.reload();
+  await tab.waitFor();
+  await reply.waitFor();
+  await message.waitFor();
+  expect(reads.sources.slice(beforeReload)).toEqual([first.threadId]);
   expect(reads.sources.every((source) => source === first.threadId)).toBe(true);
 }
 
