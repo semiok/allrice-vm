@@ -240,6 +240,7 @@ export async function expectPluginCardLayout(
 
 export async function exerciseAccountBrandMedia({
   page,
+  observe,
   editor,
   instanceId,
   title,
@@ -252,6 +253,7 @@ export async function exerciseAccountBrandMedia({
   openDetailsDialog,
 }: {
   page: Page;
+  observe: <T>(stage: string, observed: Promise<T>) => Promise<T>;
   editor: Locator;
   instanceId: string;
   title: string;
@@ -402,7 +404,7 @@ export async function exerciseAccountBrandMedia({
     await ai.first().click();
     await workspace.waitFor({ state: 'hidden' });
     await editor.waitFor();
-    await checking.promise;
+    await observe('the thread-bound draft grant stream', checking.promise);
     expect(await editor.innerHTML()).toBe(before);
     releaseGrant.resolve();
     await page
@@ -433,7 +435,7 @@ export async function exerciseAccountBrandMedia({
       await beforeClick?.();
       await ai.first().click();
       await editor.waitFor();
-      await pending.promise;
+      await observe('the draft context read', pending.promise);
       await complete(release.resolve);
     } finally {
       release.resolve();
@@ -698,7 +700,7 @@ export async function exerciseAccountBrandMedia({
       history.pushState(history.state, '', current);
     }, historyTarget.href);
     await page.goBack();
-    await selecting.promise;
+    await observe('the pending history selection', selecting.promise);
     await ai.first().click();
     await workspace
       .getByRole('alert')
