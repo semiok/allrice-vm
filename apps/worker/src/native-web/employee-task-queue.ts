@@ -468,6 +468,10 @@ export function createEmployeeTaskDispatcher(input: {
         notAcceptedReceiptId,
       )
       .catch((error: unknown) => {
+        const code = databaseErrorCode(error);
+        // A server-side arm rollback happened before any native resume. The
+        // original A3 recovery decision must remain available for the retry.
+        if (checkpoint && (code === '55P03' || code === '57014')) return null;
         // The write may have committed without its PG reply. No native call
         // follows this error. Retain the original claim for an exact CAS.
         if (!checkpoint || task.source === 'delegation')
