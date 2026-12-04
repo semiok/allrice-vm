@@ -644,7 +644,12 @@ export async function fixture(
       },
       ...extra,
     });
-  const invoke = (scopeId: string, token = sessionToken, extra: object = {}) =>
+  const invoke = (
+    scopeId: string,
+    token = sessionToken,
+    extra: object = {},
+    signal?: AbortSignal,
+  ) =>
     fetch(workerOrigin + '/internal/d-entry/native-rpc?carrier=page', {
       method: 'POST',
       headers: {
@@ -652,6 +657,7 @@ export async function fixture(
         'content-type': 'application/json',
       },
       body: rpcBody(scopeId, extra),
+      signal,
     });
   const invokeThread = (scopeId: string, threadId: string) =>
     invoke(scopeId, sessionToken, {

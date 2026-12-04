@@ -602,8 +602,9 @@ async function assertTeamSidebar(
   await revokePlugin();
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
   await trigger.waitFor({ state: 'hidden' });
+  // The tab title is rendered separately from the released history reference.
+  await expect.poll(() => tab('协作会话').count()).toBe(1);
   expect(await tab('实验助理').count()).toBe(0);
-  expect(await tab('协作会话').count()).toBe(1);
   expect(uploadedTo).toEqual([first.nativeSessionId]);
   expect(errors).toEqual([]);
   if (output)

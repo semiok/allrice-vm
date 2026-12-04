@@ -5,12 +5,13 @@ import {
   withTeamTaskEmployeeMutation,
 } from '@allrice/database/team-task-plugin';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { rm } from 'node:fs/promises';
 import { createServer, ServerResponse, type IncomingMessage } from 'node:http';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
+import { performance as nodePerformance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
@@ -243,10 +244,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
-    isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    isolated = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+      ownDatabase: true,
+    });
+    if (!isolated.databaseUrl)
+      throw Error('A4 needs its own advisory lock namespace');
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
     // The production LISTEN connection is separate from the fixture query pool.
-    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
+    vi.stubEnv('DATABASE_URL', isolated.databaseUrl);
     await isolated.db`create table a4_test_execution_journal (
       execution_id uuid not null, generation uuid not null, evidence jsonb not null
     )`;
@@ -257,7 +263,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       try {
         await closeDEntryAuthorityFeeds();
       } finally {
-        await isolated?.close();
+        if (isolated)
+          expect(await isolated.close()).toMatchObject({
+            isolatedDatabaseRemoved: true,
+          });
       }
     } finally {
       vi.restoreAllMocks();
@@ -7963,7 +7972,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       async function verifySearch(
         nativeSessionId = f.a.nativeSessionId,
-        sustain = false,
+        renewal?: 'recover' | 'expire',
       ) {
         const service = attached.references?.find(
           ({ path }) => path === '/v1/web/search',
@@ -7994,42 +8003,150 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           const bound = bindSearch.mock.lastCall!;
           expect(bound[0]).toBe(resolved.context);
           expect(bound[0].sessionId).toBe(f.context.sessionId);
-          const checkedAt = performance.now();
-          await bound[3](signal);
-          if (!sustain) return;
+          if (!renewal) {
+            await bound[3](signal);
+            return;
+          }
 
-          const locked = deferred();
           const release = deferred();
+          const blocked = deferred();
+          // Keep the original seven-second search window and observe each
+          // renewal instead of banking on arbitrarily timed I/O.
+          const renewals = Array.from({ length: 7 }, deferred);
+          const completion = new EventEmitter();
+          const finished = new AbortController();
+          const active = AbortSignal.any([
+            signal,
+            finished.signal,
+            AbortSignal.timeout(12_000),
+          ]);
           const transient: unknown[] = [];
           let renewed = 0;
-          const locker = isolated.db.begin(async (tx) => {
-            await tx`select id from allrice_chat_sessions
-              where id=${f.a.threadId} for update`;
-            locked.resolve();
-            await release.promise;
+          const waitOnRealClock = delay;
+          // Advance the search lease between real PG replies. Wall time spent
+          // scheduling this test cannot expire the two-second virtual lease.
+          vi.useFakeTimers({
+            toFake: ['performance', 'setTimeout', 'clearTimeout'],
           });
+          syncBuiltinESMExports();
+          // The Host search ingress imports its clock from node:perf_hooks,
+          // while the lease watchdog reads global performance.
+          const leaseClock = performance;
+          const hostClock = vi
+            .spyOn(nodePerformance, 'now')
+            .mockImplementation(() => leaseClock.now());
           try {
-            await locked.promise;
-            await searchWhileAuthorized(
-              (active) => delay(7_000, undefined, { signal: active }),
-              signal,
-              async (active) => {
-                try {
-                  await bound[3](active);
-                  renewed++;
-                } catch (error) {
-                  if (!active.aborted) transient.push(error);
-                  release.resolve();
-                  throw error;
+            const checkedAt = performance.now();
+            await bound[3](active);
+            const locked = once(completion, 'locked', { signal: active });
+            let blockerPid: number | undefined;
+            const locker = isolated.db.begin(async (tx) => {
+              await tx`select id from allrice_chat_sessions
+                where id=${f.a.threadId} for update`;
+              const [holder] = await tx<
+                { pid: number }[]
+              >`select pg_backend_pid() as pid`;
+              blockerPid = holder?.pid;
+              completion.emit('locked');
+              await release.promise;
+            });
+            // Surface a failed lock acquisition without waiting for the lease.
+            const lockedOrFailed = Promise.race([locked, locker]);
+            let search: Promise<unknown> | undefined;
+            let retryBlocked: Promise<{ pid: number }[]> | undefined;
+            let retryFailed: (() => void) | undefined;
+            try {
+              await lockedOrFailed;
+              search = searchWhileAuthorized(
+                (running) => once(completion, 'result', { signal: running }),
+                active,
+                async (running) => {
+                  try {
+                    await bound[3](running);
+                    renewals[renewed++]?.resolve();
+                  } catch (error) {
+                    if (!running.aborted) {
+                      transient.push(error);
+                      blocked.resolve();
+                      retryFailed?.();
+                    }
+                    throw error;
+                  }
+                },
+                checkedAt,
+              );
+              const ended = search.then(() => {
+                throw Error(
+                  'Search finished before grant renewal was verified',
+                );
+              });
+              // The test can fail before reaching its first Promise.race.
+              void ended.catch(() => {});
+              await vi.advanceTimersByTimeAsync(1_000);
+              await Promise.race([blocked.promise, ended]);
+              expect(transient).toMatchObject([{ code: '55P03' }]);
+              if (renewal === 'expire') {
+                expect(blockerPid).toBeTypeOf('number');
+                retryBlocked = (async () => {
+                  // Sample the real waiter while advancing only the lease clock.
+                  for (;;) {
+                    active.throwIfAborted();
+                    const rows = await isolated.db<
+                      { pid: number }[]
+                    >`select pid from pg_stat_activity
+                      where datname=current_database() and wait_event_type='Lock'
+                        and ${blockerPid!}=any(pg_blocking_pids(pid))
+                        and query like '%from allrice_chat_sessions%for share%'`;
+                    if (rows.length) return rows;
+                    await waitOnRealClock(10, undefined, { signal: active });
+                  }
+                })();
+                for (let elapsed = 100; elapsed < 1_000; elapsed += 100) {
+                  const failed = deferred();
+                  retryFailed = failed.resolve;
+                  // A completed 55P03 can fall between PG samples. Advance
+                  // only its scheduled retry while the original lease lasts.
+                  const [waiters] = await Promise.all([
+                    Promise.race([retryBlocked, failed.promise, ended]),
+                    vi.advanceTimersByTimeAsync(100),
+                  ]);
+                  if (!waiters) continue;
+                  expect(waiters).toHaveLength(1);
+                  await vi.advanceTimersByTimeAsync(1_000 - elapsed);
+                  await expect(search).rejects.toMatchObject({
+                    name: 'AbortError',
+                    cause: {
+                      message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+                    },
+                  });
+                  expect(renewed).toBe(0);
+                  return;
                 }
-              },
-              checkedAt,
-            );
-            expect(transient).toMatchObject([{ code: '55P03' }]);
-            expect(renewed).toBeGreaterThanOrEqual(5);
+                throw Error(
+                  'No search renewal waiter observed behind the exact PG blocker',
+                );
+              }
+              release.resolve();
+              await locker;
+              await vi.advanceTimersByTimeAsync(100);
+              await Promise.race([renewals[0]!.promise, ended]);
+              for (const [index, witness] of renewals.slice(1).entries()) {
+                await vi.advanceTimersByTimeAsync(index === 0 ? 900 : 1_000);
+                await Promise.race([witness.promise, ended]);
+              }
+              completion.emit('result');
+              await search;
+              expect(transient).toMatchObject([{ code: '55P03' }]);
+              expect(renewed).toBeGreaterThanOrEqual(5);
+            } finally {
+              release.resolve();
+              finished.abort();
+              await Promise.allSettled([locker, search, retryBlocked]);
+            }
           } finally {
-            release.resolve();
-            await locker;
+            hostClock.mockRestore();
+            vi.useRealTimers();
+            syncBuiltinESMExports();
           }
         } finally {
           await resolved.close?.();
@@ -8100,12 +8217,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         if (human) expect(runId).toBe(human.id);
         if (human) {
           await expect(
-            verifySearch(f.a.nativeSessionId, true),
+            verifySearch(f.a.nativeSessionId, 'recover'),
           ).resolves.toBeUndefined();
           await expect(verifySearch(f.b.nativeSessionId)).rejects.toMatchObject(
             { code: 'DENIED' },
           );
           expect(closeSearchProof).toHaveBeenCalledTimes(3);
+          await expect(
+            verifySearch(f.a.nativeSessionId, 'expire'),
+          ).resolves.toBeUndefined();
+          expect(closeSearchProof).toHaveBeenCalledTimes(4);
         }
         const redeemed = new AbortController();
         attached.redeem!(modelCall, redeemed.signal);
