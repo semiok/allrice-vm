@@ -82,6 +82,8 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          workspace-artifact-id: ${{ needs.ci-build-inputs.outputs.workspace-artifact-id }}
+          store-artifact-id: ${{ needs.ci-build-inputs.outputs.store-artifact-id }}
           store: ${{ startsWith(matrix.shard, 'standalone-') || matrix.shard == 'mixed' }}
       - name: Capture actual shard source
         id: shard-source
@@ -423,6 +425,8 @@ jobs:
     timeout-minutes: 25
     outputs:
       node-version: ${{ steps.node.outputs.node-version }}
+      workspace-artifact-id: ${{ steps.workspace-upload.outputs.artifact-id }}
+      store-artifact-id: ${{ steps.store-upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -451,6 +455,7 @@ jobs:
         env:
           CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
       - uses: actions/upload-artifact@v4
+        id: workspace-upload
         with:
           name: ci-build-inputs-${{ github.run_attempt }}
           path: |
@@ -461,6 +466,7 @@ jobs:
           if-no-files-found: error
           retention-days: 2
       - uses: actions/upload-artifact@v4
+        id: store-upload
         with:
           name: ci-build-store-${{ github.run_attempt }}
           path: |
@@ -481,6 +487,7 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          workspace-artifact-id: ${{ needs.ci-build-inputs.outputs.workspace-artifact-id }}
       - name: Check environment-aware integration collection
         run: |
           mkdir -p .local/integration-collection
@@ -519,6 +526,7 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          workspace-artifact-id: ${{ needs.ci-build-inputs.outputs.workspace-artifact-id }}
       - uses: pnpm/action-setup@v4
         if: needs.pr-scope.outputs.mode != 'full'
         with:
@@ -595,6 +603,8 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          workspace-artifact-id: ${{ needs.ci-build-inputs.outputs.workspace-artifact-id }}
+          store-artifact-id: ${{ needs.ci-build-inputs.outputs.store-artifact-id }}
           store: 'true'
       - name: Capture actual shard source
         id: shard-source
@@ -747,6 +757,8 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          workspace-artifact-id: ${{ needs.ci-build-inputs.outputs.workspace-artifact-id }}
+          store-artifact-id: ${{ needs.ci-build-inputs.outputs.store-artifact-id }}
           store: ${{ matrix.shard == 'setup' || startsWith(matrix.shard, 'dispatch') }}
       - name: Capture actual shard source
         id: shard-source
