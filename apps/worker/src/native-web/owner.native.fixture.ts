@@ -363,6 +363,9 @@ export async function setupNativeWebFixture(
   const managedShell = join(root, 'native-account-shell.mjs');
   const eventPrefix = join(root, 'native-startup');
   const readerTrace = join(root, 'trace-native-reader.mjs');
+  const accountModuleDirectory = join(dshHome, 'native-web', 'account-host');
+  const accountModuleUrl = (name: string) =>
+    pathToFileURL(join(accountModuleDirectory, name)).href;
   async function stage(ownerLaunch: NativeWebLaunch) {
     for (const file of ownerLaunch.files) {
       await mkdir(dirname(file.path), { recursive: true });
@@ -373,9 +376,6 @@ export async function setupNativeWebFixture(
       ) {
         const patch = JSON.parse(contents);
         if (isolated.accountHost) {
-          const moduleDirectory = join(dshHome, 'native-web', 'account-host');
-          const moduleUrl = (name: string) =>
-            pathToFileURL(join(moduleDirectory, name)).href;
           for (const name of [
             'package.json',
             'account-guest-control.js',
@@ -387,7 +387,7 @@ export async function setupNativeWebFixture(
           ]) {
             expect(ownerLaunch.files).toContainEqual(
               expect.objectContaining({
-                path: join(moduleDirectory, name),
+                path: join(accountModuleDirectory, name),
                 mode: 0o600,
               }),
             );
@@ -434,8 +434,8 @@ export async function setupNativeWebFixture(
               },
             });
           }
-          // Replace the Linux-only Guest control module. Keep the restrictions
-          // assembled by the production account launcher intact.
+          // Stand in for Linux provisioning. The fixture plugin imports the
+          // production controls from the staged Guest closure.
           type Entry = { id: string; name: string; config?: unknown };
           const entries: Entry[] = patch.flatMap(
             ({ insert }: { insert?: Entry[] }) => insert ?? [],
@@ -444,23 +444,28 @@ export async function setupNativeWebFixture(
             ({ id }) => id === 'allrice-account-goal-service',
           );
           if (isolated.accountGoalEnabled) {
-            expect(goal?.name).toBe(moduleUrl('account-goal-service.js'));
+            expect(goal?.name).toBe(
+              accountModuleUrl('account-goal-service.js'),
+            );
             expect(ownerLaunch.files).toContainEqual(
               expect.objectContaining({
-                path: join(moduleDirectory, 'account-goal-service.js'),
+                path: join(accountModuleDirectory, 'account-goal-service.js'),
               }),
             );
           } else expect(goal).toBeUndefined();
           const control = entries.find(
             ({ id }) => id === 'allrice-account-guest-control',
           );
-          if (control?.name !== moduleUrl('account-guest-control.js'))
+          if (control?.name !== accountModuleUrl('account-guest-control.js'))
             throw Error('Expected the production account Guest control module');
           control.name = pathToFileURL(managedShell).href;
           const subprocess = entries.find(
             ({ id }) => id === 'allrice-account-subprocess',
           );
-          if (subprocess?.name !== moduleUrl('account-terminal-provider.js'))
+          if (
+            subprocess?.name !==
+            accountModuleUrl('account-terminal-provider.js')
+          )
             throw Error(
               'Expected the A2 subprocess provider in a production account launch',
             );
@@ -469,7 +474,10 @@ export async function setupNativeWebFixture(
           const attachments = entries.find(
             ({ id }) => id === 'allrice-account-attachment-store',
           );
-          if (attachments?.name !== moduleUrl('account-attachment-store.js'))
+          if (
+            attachments?.name !==
+            accountModuleUrl('account-attachment-store.js')
+          )
             throw Error('Expected the account attachment store');
           attachments.name = new URL(
             '../../dist/native-web/account-attachment-store.js',
@@ -518,10 +526,10 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
-       import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
-       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(new URL('../../dist/native-web/account-guest-control.js', import.meta.url).href)};
-       import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(new URL('../../dist/native-web/account-ant-collab.js', import.meta.url).href)};
-       import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(new URL('../../dist/native-web/employee-session-native.js', import.meta.url).href)};
+       import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(accountModuleUrl('account-employee-tool-guard.js'))};
+       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(accountModuleUrl('account-guest-control.js'))};
+       import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(accountModuleUrl('account-ant-collab.js'))};
+       import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(accountModuleUrl('employee-session-native.js'))};
        export const inject = ['tools', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
@@ -554,7 +562,7 @@ export async function setupNativeWebFixture(
          if (goalEnabled !== ${isolated.accountGoalEnabled === true})
            throw Error('Account Goal startup flag does not match the fixture');
          if (goalEnabled) {
-           const { loadAccountGoalTools } = await import(${JSON.stringify(new URL('../../dist/native-web/account-goal-guest.js', import.meta.url).href)});
+           const { loadAccountGoalTools } = await import(${JSON.stringify(accountModuleUrl('account-goal-guest.js'))});
            await loadAccountGoalTools(ctx, ${JSON.stringify(cliPath)});
          }
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)}, config.webSearchEnabled);
@@ -1275,6 +1283,7 @@ export async function setupNativeWebFixture(
       );
       await stage(next);
       const restarted = await openNativeWebOwner({
+        account: isolated?.accountHost,
         scope,
         launch: next,
         context,
