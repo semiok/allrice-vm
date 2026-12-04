@@ -583,6 +583,13 @@ it.each([
       ops: [{ op: 'set', path: ['preference'], value: 'light' }],
     },
   },
+  {
+    endpoint: 'settings/mutate',
+    args: {
+      ns: 'ui-chat',
+      ops: [{ op: 'set', path: ['performanceUsage'], value: 'detailed' }],
+    },
+  },
 ])(
   'retires the account document only after its admitted $endpoint settles',
   async ({ endpoint, args }) => {

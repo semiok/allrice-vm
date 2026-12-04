@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright-core';
+import { parse as parseYaml } from 'yaml';
 import {
   afterAll,
   afterEach,
@@ -33,6 +34,7 @@ interface SettingsEvidence {
 }
 declare global {
   interface Window {
+    __allriceDetailedUsagePainted?: boolean;
     __allriceSettingsIntegration?: {
       evidence: () => SettingsEvidence;
       markStage: (name: string) => void;
@@ -359,6 +361,136 @@ suite(
         path: join(artifacts, 'general-settings-allrice-zh.png'),
         animations: 'disabled',
       });
+    });
+
+    it('opens with compact usage and restores the choice from native Host settings on reload', async () => {
+      const stats = '[data-composer-stat] button[aria-haspopup="dialog"]';
+      await page.addInitScript((selector) => {
+        window.__allriceDetailedUsagePainted = false;
+        new MutationObserver(() => {
+          if (document.querySelector(selector))
+            window.__allriceDetailedUsagePainted = true;
+        }).observe(document, { subtree: true, childList: true });
+      }, stats);
+      const profilePatch = join(
+        host.root,
+        'dsh/profiles/allrice-web/cordis.patch.yml',
+      );
+      const savedUsage = async () =>
+        (
+          parseYaml(await readFile(profilePatch, 'utf8')) as Array<{
+            id?: string;
+            config?: { performanceUsage?: string };
+          }>
+        ).find(({ id }) => id === 'ui-chat')?.config?.performanceUsage;
+      expect(await savedUsage()).toBeUndefined();
+
+      const history = page.getByText(
+        '请核对三条销售记录，计算合计，并简要说明结果。',
+        { exact: true },
+      );
+      const row = () =>
+        nativePanel().getByText('性能与用量', { exact: true }).locator('../..');
+      const selected = (name: string) =>
+        row().getByRole('button', { name, exact: true });
+      const close = async () => {
+        await nativePanel()
+          .getByRole('button', { name: '关闭', exact: true })
+          .click();
+        await nativePanel().waitFor({ state: 'hidden' });
+      };
+      let initialReads = 0;
+      await page.route(
+        '**/api/settings/describe',
+        async (route) => {
+          if (++initialReads === 1) {
+            const { rpcId } = route.request().postDataJSON();
+            await route.fulfill({
+              json: {
+                type: 'server-response',
+                rpcId,
+                result: {
+                  ok: false,
+                  error: {
+                    code: 'gateway/internal',
+                    message: 'Fixture first read unavailable',
+                  },
+                },
+              },
+            });
+            return;
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 650));
+          await route.continue();
+        },
+        { times: 2 },
+      );
+      await page.reload();
+      await history.waitFor();
+      const evidence = process.env.ALLRICE_RUN_BRAND_EVIDENCE;
+      const target = evidence
+        ? resolve(process.env.HOME!, '..', 'evidence', evidence)
+        : artifacts;
+      await mkdir(target, { recursive: true });
+      for (const theme of ['light', 'dark'] as const) {
+        await page.evaluate(
+          (theme) => window.__allriceSettingsIntegration!.setTheme(theme),
+          theme,
+        );
+        await page.waitForFunction(
+          (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+          theme === 'dark',
+        );
+        await page.evaluate(() => document.fonts.ready);
+        expect(await page.locator(stats).count()).toBe(0);
+        await page.screenshot({
+          path: join(target, `usage-compact-1440-${theme}.png`),
+          animations: 'disabled',
+        });
+        await openSettings();
+        await selected('简洁').waitFor();
+        await page.screenshot({
+          path: join(target, `usage-general-1440-${theme}.png`),
+          animations: 'disabled',
+        });
+        await close();
+      }
+      expect(
+        await page.evaluate(() => window.__allriceDetailedUsagePainted),
+      ).toBe(false);
+      expect(initialReads).toBe(2);
+
+      async function setUsage(
+        previous: string,
+        next: string,
+        override: 'detailed' | undefined,
+      ) {
+        await openSettings();
+        await selected(previous).click();
+        await page.getByRole('menuitem', { name: next, exact: true }).click();
+        await selected(next).waitFor();
+        await expect.poll(savedUsage).toBe(override);
+        await close();
+      }
+      await setUsage('简洁', '详细', 'detailed');
+      await page.locator(stats).first().waitFor();
+      await page.screenshot({
+        path: join(target, 'usage-detailed-1440-dark.png'),
+        animations: 'disabled',
+      });
+      await page.reload();
+      await history.waitFor();
+      await page.locator(stats).first().waitFor();
+      await setUsage('详细', '简洁', undefined);
+      await page.reload();
+      await history.waitFor();
+      await openSettings();
+      await selected('简洁').waitFor();
+      expect(await page.locator(stats).count()).toBe(0);
+      expect(
+        await page.evaluate(() => window.__allriceDetailedUsagePainted),
+      ).toBe(false);
+      await close();
     });
 
     it('clicks the only AllRice trigger in the real native shell and feeds native open state back', async () => {

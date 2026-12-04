@@ -338,7 +338,6 @@ export function EmployeeSidebarView({
                     </span>
                   }
                   onToggle={() => {
-                    onEmployeeNavigate?.(group.key);
                     setExpansion((current) => ({
                       ...current,
                       [group.key]: !group.expanded,
