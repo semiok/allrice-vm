@@ -55,8 +55,14 @@ import {
   createEmployeeBrandMediaClient,
   EmployeeBrandMediaRequestError,
 } from './employee-brand-media-client';
-import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
-import { BrandMediaEnterprisePicker } from './employee-brand-media-references';
+import {
+  EmployeePluginUnavailableError,
+  type EmployeePluginWriteTarget,
+} from './employee-plugin-carrier-authority';
+import {
+  BrandMediaEnterprisePicker,
+  BrandMediaSavedReference,
+} from './employee-brand-media-references';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import css from './employee-brand-media.module.css';
 
@@ -109,8 +115,10 @@ type Operation =
       input: AiDialog;
       article?: BrandMediaArticle;
       title?: string;
-      chooseMaterials?: boolean;
+      referenceSource?: 'enterprise' | 'upload';
+      savedReferences?: BrandMediaArticle['references'];
       materials?: ReferenceRevision[];
+      file?: File;
     }
   | {
       kind: 'add-topic';
@@ -135,6 +143,21 @@ type Operation =
       file?: File;
       requestId: string;
     };
+
+function referenceKey(pin: BrandMediaArticle['references'][number]) {
+  return pin.origin === 'reference'
+    ? 'reference:' + pin.sourceId
+    : 'file:' + pin.file.objectId;
+}
+
+function combineReferences(
+  saved: BrandMediaArticle['references'],
+  added: BrandMediaArticle['references'],
+) {
+  const distinct = new Map(saved.map((pin) => [referenceKey(pin), pin]));
+  for (const pin of added) distinct.set(referenceKey(pin), pin);
+  return [...distinct.values()];
+}
 
 export type BrandMediaUploadRetry = {
   pending?: { fingerprint: string; requestId: string };
@@ -705,6 +728,62 @@ export function EmployeeBrandMediaWorkspace({
     setOperation(undefined);
   }
 
+  async function uploadAsset(
+    active: ReturnType<typeof createEmployeeBrandMediaClient>,
+    target: EmployeePluginWriteTarget,
+    key: string,
+    file: File | undefined,
+    media: UploadKind,
+  ) {
+    if (!file || file.size < 1 || file.size > platformFileMaximumBytes)
+      throw Error('请选择不超过 9 MB 的非空文件。');
+    if (media === 'image' && !['image/png', 'image/jpeg'].includes(file.type))
+      throw Error('请选择 PNG 或 JPEG 配图。');
+    const checksum =
+      'sha256:' +
+      Array.from(
+        new Uint8Array(
+          await crypto.subtle.digest('SHA-256', await file.arrayBuffer()),
+        ),
+        (byte) => byte.toString(16).padStart(2, '0'),
+      ).join('');
+    target.signal.throwIfAborted();
+    const mediaType = file.type || 'application/octet-stream';
+    const fingerprint = JSON.stringify({
+      scope: target.scope,
+      grant: target.grant,
+      key,
+      media,
+      fileName: file.name,
+      mediaType,
+      checksum,
+    });
+    const upload =
+      uploadRetry.pending?.fingerprint === fingerprint
+        ? uploadRetry.pending
+        : { fingerprint, requestId: crypto.randomUUID() };
+    uploadRetry.pending = upload;
+    const contentBase64 = await fileToBase64(file);
+    target.signal.throwIfAborted();
+    const { objectId } = await active
+      .upload({
+        requestId: upload.requestId,
+        fileName: file.name,
+        mediaType,
+        contentBase64,
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof EmployeeBrandMediaRequestError &&
+          error.status === 410 &&
+          uploadRetry.pending === upload
+        )
+          delete uploadRetry.pending;
+        throw error;
+      });
+    return { pin: { objectId, checksum }, upload };
+  }
+
   async function submit() {
     if (
       !operation ||
@@ -720,13 +799,39 @@ export function EmployeeBrandMediaWorkspace({
     if (operation.kind === 'ai') {
       try {
         let input = operation.input;
-        if (input.operation !== 'image' && operation.materials?.length) {
-          const references = await Promise.all(
-            operation.materials.map(client.pinEnterpriseMaterial),
+        let submittedUpload: BrandMediaUploadRetry['pending'];
+        if (input.operation !== 'image') {
+          const added: BrandMediaArticle['references'] = await Promise.all(
+            (operation.materials ?? []).map(client.pinEnterpriseMaterial),
           );
-          input = { ...input, references };
+          if (operation.file) {
+            const key = input.operation === 'draft' ? input.topicId : 'topics';
+            const { pin, upload } = await panel.write((target) =>
+              uploadAsset(
+                createEmployeeBrandMediaClient({ ...target, loginSessionId }),
+                target,
+                key,
+                operation.file,
+                'reference',
+              ),
+            );
+            added.push({ origin: 'upload', file: pin });
+            submittedUpload = upload;
+          }
+          if (input.operation === 'draft' || added.length)
+            input = {
+              ...input,
+              references: combineReferences(
+                operation.savedReferences ?? [],
+                added,
+              ),
+            };
         }
-        if (await ai.start(input)) setOperation(undefined);
+        if (await ai.start(input)) {
+          if (submittedUpload && uploadRetry.pending === submittedUpload)
+            delete uploadRetry.pending;
+          setOperation(undefined);
+        }
       } catch (error) {
         if (!panel.signal.aborted) setError(message(error));
       } finally {
@@ -801,68 +906,18 @@ export function EmployeeBrandMediaWorkspace({
           return active.command({
             ...identity,
             operation: 'article.references',
-            references: [
-              ...article.references.filter(
-                (pin) =>
-                  pin.origin !== 'reference' ||
-                  !references.some(({ sourceId }) => pin.sourceId === sourceId),
-              ),
-              ...references,
-            ],
+            references: combineReferences(article.references, references),
           });
         }
-        const { file, media } = operation;
-        if (!file || file.size < 1 || file.size > platformFileMaximumBytes)
-          throw Error('请选择不超过 9 MB 的非空文件。');
-        if (
-          media === 'image' &&
-          !['image/png', 'image/jpeg'].includes(file.type)
-        )
-          throw Error('请选择 PNG 或 JPEG 配图。');
-        const checksum =
-          'sha256:' +
-          Array.from(
-            new Uint8Array(
-              await crypto.subtle.digest('SHA-256', await file.arrayBuffer()),
-            ),
-            (byte) => byte.toString(16).padStart(2, '0'),
-          ).join('');
-        target.signal.throwIfAborted();
-        const mediaType = file.type || 'application/octet-stream';
-        const fingerprint = JSON.stringify({
-          scope: target.scope,
-          grant: target.grant,
-          articleId: article.id,
+        const { media } = operation;
+        const { pin, upload } = await uploadAsset(
+          active,
+          target,
+          article.id,
+          operation.file,
           media,
-          fileName: file.name,
-          mediaType,
-          checksum,
-        });
-        const upload =
-          uploadRetry.pending?.fingerprint === fingerprint
-            ? uploadRetry.pending
-            : { fingerprint, requestId: crypto.randomUUID() };
-        uploadRetry.pending = upload;
+        );
         submittedUpload = upload;
-        const contentBase64 = await fileToBase64(file);
-        target.signal.throwIfAborted();
-        const { objectId } = await active
-          .upload({
-            requestId: upload.requestId,
-            fileName: file.name,
-            mediaType,
-            contentBase64,
-          })
-          .catch((error: unknown) => {
-            if (
-              error instanceof EmployeeBrandMediaRequestError &&
-              error.status === 410 &&
-              uploadRetry.pending === upload
-            )
-              delete uploadRetry.pending;
-            throw error;
-          });
-        const pin = { objectId, checksum };
         const attached =
           media === 'image'
             ? article.images.some(({ file }) => file.objectId === pin.objectId)
@@ -1038,7 +1093,7 @@ export function EmployeeBrandMediaWorkspace({
               input: {
                 operation: 'topics',
                 requestId: crypto.randomUUID(),
-                direction: '结合品牌现有资料，提出一组可发布的选题。',
+                direction: '为当前品牌提出一组可发布的选题。',
               },
             })
           }
@@ -1201,6 +1256,7 @@ export function EmployeeBrandMediaWorkspace({
                           openOperation({
                             kind: 'ai',
                             title: topic.candidate.title,
+                            savedReferences: topic.references,
                             input: {
                               operation: 'draft',
                               topicId: topic.id,
@@ -1501,38 +1557,146 @@ export function EmployeeBrandMediaWorkspace({
                       size="sm"
                       variant="outline"
                       disabled={busy}
-                      aria-expanded={Boolean(operation.chooseMaterials)}
+                      aria-expanded={!!operation.referenceSource}
                       onClick={() =>
                         setOperation({
                           ...operation,
-                          chooseMaterials: !operation.chooseMaterials,
+                          referenceSource: operation.referenceSource
+                            ? undefined
+                            : 'enterprise',
                         })
                       }
                     >
-                      从企业资料选
+                      添加参考资料
                     </Button>
-                    {!!operation.materials?.length && (
-                      <small>
-                        已选 {operation.materials.length} 份参考资料
-                      </small>
-                    )}
                   </div>
-                  {operation.chooseMaterials && (
-                    <BrandMediaEnterprisePicker
-                      client={client}
-                      selected={operation.materials ?? []}
-                      disabled={busy}
-                      onChange={(materials) =>
-                        setOperation({
-                          ...operation,
-                          materials,
-                          input: {
-                            ...operation.input,
-                            requestId: crypto.randomUUID(),
+                  {(operation.savedReferences ?? [])
+                    .filter(
+                      (pin) =>
+                        pin.origin !== 'reference' ||
+                        !operation.materials?.some(
+                          ({ sourceId }) => sourceId === pin.sourceId,
+                        ),
+                    )
+                    .map((reference) => (
+                      <BrandMediaSavedReference
+                        key={referenceKey(reference)}
+                        client={client}
+                        reference={reference}
+                        disabled={busy}
+                        remove={() =>
+                          setOperation({
+                            ...operation,
+                            savedReferences: operation.savedReferences?.filter(
+                              (pin) => pin !== reference,
+                            ),
+                            input: {
+                              ...operation.input,
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      />
+                    ))}
+                  {operation.file && (
+                    <span className={css['reference-chip']}>
+                      <Tag tone="info">{operation.file.name}</Tag>
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        onClick={() =>
+                          setOperation({
+                            ...operation,
+                            file: undefined,
+                            input: {
+                              ...operation.input,
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      >
+                        移除上传文件
+                      </Button>
+                    </span>
+                  )}
+                  {operation.referenceSource && (
+                    <>
+                      <SegmentedTabs
+                        label="AI 参考资料来源"
+                        value={operation.referenceSource}
+                        onChange={(referenceSource) =>
+                          setOperation({ ...operation, referenceSource })
+                        }
+                        items={[
+                          {
+                            value: 'enterprise',
+                            label: '从企业资料选',
+                            id: 'brand-ai-enterprise-tab',
+                            panelId: 'brand-ai-enterprise',
                           },
-                        })
-                      }
-                    />
+                          {
+                            value: 'upload',
+                            label: '上传文件',
+                            id: 'brand-ai-upload-tab',
+                            panelId: 'brand-ai-upload',
+                          },
+                        ]}
+                      />
+                      {operation.referenceSource === 'enterprise' ? (
+                        <div
+                          role="tabpanel"
+                          id="brand-ai-enterprise"
+                          aria-labelledby="brand-ai-enterprise-tab"
+                        >
+                          <BrandMediaEnterprisePicker
+                            client={client}
+                            selected={operation.materials ?? []}
+                            disabled={busy}
+                            onChange={(materials) =>
+                              setOperation({
+                                ...operation,
+                                materials,
+                                input: {
+                                  ...operation.input,
+                                  requestId: crypto.randomUUID(),
+                                },
+                              })
+                            }
+                          />
+                        </div>
+                      ) : (
+                        <div
+                          role="tabpanel"
+                          id="brand-ai-upload"
+                          aria-labelledby="brand-ai-upload-tab"
+                        >
+                          <input
+                            ref={picker}
+                            type="file"
+                            hidden
+                            onChange={(event) =>
+                              setOperation({
+                                ...operation,
+                                file: event.target.files?.[0],
+                                input: {
+                                  ...operation.input,
+                                  requestId: crypto.randomUUID(),
+                                },
+                              })
+                            }
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() => picker.current?.click()}
+                          >
+                            选择文件
+                          </Button>
+                          <small>文件将保存到你的交付成果。</small>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               )}

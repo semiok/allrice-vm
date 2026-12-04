@@ -82,7 +82,11 @@ export async function startAccountBrandMedia(
     if (previousText.length > brandMediaAiDraftLimit)
       throw new BrandMediaError('source_too_long');
   }
-  const references = [...(material?.excerpts ?? [])];
+  const excerpts = material?.excerpts ?? [];
+  const references = excerpts.map(({ content, citation }) => ({
+    label: citation.label,
+    content,
+  }));
   let referenceCharacters = references.reduce(
     (size, { content }) => size + content.length,
     0,
@@ -163,7 +167,12 @@ export async function startAccountBrandMedia(
       },
       {
         requestId: ticket.input.requestId,
-        input: brandMediaAiQueueInput(frozen, root.nativeSessionId, prompt),
+        input: brandMediaAiQueueInput(
+          frozen,
+          root.nativeSessionId,
+          prompt,
+          excerpts,
+        ),
       },
       active,
       async (tx, source) => {

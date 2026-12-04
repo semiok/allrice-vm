@@ -68,8 +68,10 @@ export async function openBrandMediaAiBrowserRunner(input: {
       const inbox = await prepared.reserve();
       const gate = Promise.withResolvers<void>();
       const operation = ticket.input.operation;
-      if (operation !== 'image')
+      if (operation !== 'image') {
         expect(prepared.text).toContain(input.referenceText);
+        expect(prepared.text).toContain('本次门店活动的暗号是山茶拿铁。');
+      }
       const conflict =
         operation === 'rewrite' && ticket.input.instructions === '保留冲突稿';
       const output: BrandMediaAiOutput = {

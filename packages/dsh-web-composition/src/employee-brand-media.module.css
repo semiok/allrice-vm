@@ -375,6 +375,12 @@
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   overflow-wrap: anywhere;
 }
+.reference-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
 .error,
 .notice,
 .ai-status {

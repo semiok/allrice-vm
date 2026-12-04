@@ -223,7 +223,7 @@ async function assertImages(
   for (const image of images) {
     await holdFileAuthority(tx, context, scope, image.file, lock);
     if ('origin' in image)
-      await assertUpload(tx, scope, image.file, lock, true);
+      await assertBrandMediaUpload(tx, scope, image.file, lock, true);
   }
   // Media types, exact versions and generated-operation receipts remain core.
   await assertBrandContentImages(
@@ -240,7 +240,7 @@ async function assertImages(
     lock,
   );
 }
-async function assertUpload(
+export async function assertBrandMediaUpload(
   tx: Tx,
   scope: BrandMediaScope,
   file: { objectId: string; checksum: string },
@@ -266,7 +266,7 @@ async function assertReferences(
       await holdFileAuthority(tx, context, scope, pin.file, lock);
       await assertBrandContentFile(tx, context, scope, pin.file, false, lock);
       if (pin.origin === 'upload')
-        await assertUpload(tx, scope, pin.file, lock);
+        await assertBrandMediaUpload(tx, scope, pin.file, lock);
     } else {
       const selected = await readReferenceSelection(
         { ...context, workspaceId: scope.workspaceId },
@@ -639,6 +639,34 @@ export async function commandBrandMediaUser(
     return result;
   });
 }
+async function canReadBrandMediaListItem(
+  validate: () => Promise<void>,
+  hideUnavailable: boolean,
+) {
+  try {
+    await validate();
+    return true;
+  } catch (error) {
+    if (
+      hideUnavailable &&
+      (error instanceof ReferenceRuntimeError ||
+        ((error instanceof BrandMediaError ||
+          error instanceof BrandContentError ||
+          error instanceof DataAccessError) &&
+          [
+            'not_found',
+            'authorization_denied',
+            'authority_denied',
+            'source_unavailable',
+            'source_changed',
+            'source_reference_invalid',
+          ].includes(error.code)))
+    )
+      return false;
+    throw error;
+  }
+}
+
 export function readBrandMedia(
   context: BrandContentIdentity,
   raw: unknown,
@@ -687,17 +715,35 @@ export async function readBrandMedia(
       if (result.view === 'article')
         await assertArticle(tx, context, scope, result.article, false);
       else if (result.view === 'topics') {
+        const visible = [];
         for (const topic of result.items)
-          await assertResult(
-            tx,
-            context,
-            scope,
-            { kind: 'topic', topic },
-            false,
-          );
-      } else
+          if (
+            await canReadBrandMediaListItem(
+              () =>
+                assertResult(
+                  tx,
+                  context,
+                  scope,
+                  { kind: 'topic', topic },
+                  false,
+                ),
+              Boolean(access),
+            )
+          )
+            visible.push(topic);
+        result.items = visible;
+      } else {
+        const visible = [];
         for (const article of result.items)
-          await assertArticle(tx, context, scope, article, false);
+          if (
+            await canReadBrandMediaListItem(
+              () => assertArticle(tx, context, scope, article, false),
+              Boolean(access),
+            )
+          )
+            visible.push(article);
+        result.items = visible;
+      }
       access?.signal.throwIfAborted();
       return result;
     },

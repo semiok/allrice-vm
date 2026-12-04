@@ -8,6 +8,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   referenceSearchPolicy,
+  type BrandMediaArticle,
   type ReferenceRevision,
 } from '@allrice/contracts';
 import type { BrandMediaClient } from './employee-brand-media-files';
@@ -65,9 +66,12 @@ export function BrandMediaEnterprisePicker({
   const rows = page?.references.filter(
     (file) =>
       file.status === 'active' &&
+      file.publication &&
       file.readCapabilities?.text &&
       !file.companyTemplate,
   );
+  const loadingMore =
+    !!request.cursor && request.cursor === page?.nextCursor && !error;
   return (
     <div className={css['reference-picker']}>
       <Input
@@ -134,24 +138,79 @@ export function BrandMediaEnterprisePicker({
       {page?.nextCursor && (
         <Button
           size="sm"
-          disabled={disabled || request.cursor === page.nextCursor}
+          disabled={disabled || loadingMore || error}
           onClick={() => {
             setError(false);
             setRequest({ cursor: page.nextCursor! });
           }}
         >
-          加载更多资料
+          {loadingMore ? '正在读取更多资料…' : '加载更多资料'}
         </Button>
       )}
       {selected.length > 0 && (
         <div className={css['dialog-tabs']} aria-label="已选参考资料">
           {selected.map((file) => (
-            <Tag tone="info" key={file.revisionId}>
-              {file.fileName}
-            </Tag>
+            <span className={css['reference-chip']} key={file.revisionId}>
+              <Tag tone="info">{file.fileName}</Tag>
+              <Button
+                size="sm"
+                disabled={disabled}
+                aria-label={`移除 ${file.fileName}`}
+                onClick={() =>
+                  onChange(
+                    selected.filter(
+                      ({ revisionId }) => revisionId !== file.revisionId,
+                    ),
+                  )
+                }
+              >
+                移除
+              </Button>
+            </span>
           ))}
         </div>
       )}
     </div>
+  );
+}
+
+export function BrandMediaSavedReference({
+  client,
+  reference,
+  disabled,
+  remove,
+}: {
+  client: BrandMediaClient;
+  reference: BrandMediaArticle['references'][number];
+  disabled: boolean;
+  remove(): void;
+}) {
+  const [name, setName] = useState<string>();
+  useEffect(() => {
+    let current = true;
+    void client.referenceName(reference).then(
+      (name) => {
+        if (current) setName(name);
+      },
+      () => {
+        if (current) setName('原参考资料不可用');
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [client, reference]);
+  return (
+    <span className={css['reference-chip']}>
+      <Tag tone="info">{name ?? '正在读取资料名称…'}</Tag>
+      <Button
+        size="sm"
+        disabled={disabled}
+        aria-label={`移除 ${name ?? '原参考资料'}`}
+        onClick={remove}
+      >
+        移除
+      </Button>
+    </span>
   );
 }

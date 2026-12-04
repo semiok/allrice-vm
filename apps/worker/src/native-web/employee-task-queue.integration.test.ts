@@ -5821,6 +5821,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       );
       expect(topics.receipt.state).toBe('succeeded');
+      const [proof] = await db`select input->'referenceReads' as reads
+        from allrice_d_entry_task_queue where id=${topics.receipt.id}`;
+      expect(proof?.reads).toEqual([
+        expect.objectContaining({
+          sourceId: enterprise.pin.sourceId,
+          revisionId: enterprise.pin.revisionId,
+          documentId: expect.any(String),
+          locator: expect.objectContaining({ start: expect.any(Number) }),
+          contentChecksum: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        }),
+      ]);
       expect(
         (await listChatSessions(context, root.workspaceId)).sessions.some(
           ({ id }) => id === topics.binding.threadId,
@@ -5867,6 +5878,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const original = await article();
       expect(original.references).toEqual([enterprise.pin]);
+      await expect(
+        commandBrandMediaUser(
+          context,
+          {
+            ...scope,
+            operation: 'article.references',
+            articleId,
+            expectedRevision: original.revision,
+            references: original.references,
+            requestId: randomUUID(),
+          },
+          db,
+          access,
+        ),
+      ).resolves.toMatchObject({
+        result: { article: { revision: original.revision } },
+      });
       const rewrite = await submit(
         {
           operation: 'rewrite',
@@ -6074,7 +6102,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tx,
         );
       });
+      const personal = await commandBrandMediaUser(
+        context,
+        {
+          ...scope,
+          operation: 'topic.add',
+          candidate: {
+            title: '独立人工选题',
+            summary: '来源权限变化不影响这条记录。',
+          },
+          sourceRunId: null,
+          publicationPlatform: 'wechat',
+          requestId: randomUUID(),
+        },
+        db,
+        access,
+      );
+      if (personal.result.kind !== 'topic') throw Error('Missing manual topic');
       await enterprise.revoke();
+      await expect(
+        readBrandMedia(context, { ...scope, view: 'topics' }, db, access),
+      ).resolves.toMatchObject({ items: [{ id: personal.result.topic.id }] });
+      await expect(
+        readBrandMedia(context, { ...scope, view: 'articles' }, db, access),
+      ).resolves.toMatchObject({ items: [] });
       await expect(
         readWorkbenchFile(context, derived.object_id, db),
       ).rejects.toMatchObject({ code: 'not_found' });
@@ -6097,8 +6148,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await db`select id from allrice_brand_media_topics where source_run_id=${revoked.task.id}`,
       ).toEqual([]);
       const successor = await f.takeover(true);
-      await queue.recoverNext(successor);
-      const adopted = await queue.recoverNext(successor);
+      let adopted = await queue.recoverNext(successor);
+      while (
+        adopted &&
+        (adopted.kind !== 'reconcile' ||
+          adopted.task.id !== interrupted.task.id)
+      )
+        adopted = await queue.recoverNext(successor);
       if (adopted?.kind !== 'reconcile')
         throw Error('Missing adopted BrandMedia image');
       expect(adopted.task.id).toBe(interrupted.task.id);

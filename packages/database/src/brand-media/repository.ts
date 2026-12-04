@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type postgres from 'postgres';
 import {
   BrandMediaArticleSchema,
@@ -292,9 +293,11 @@ export async function applyBrandMediaUserCommand(
         fail('invalid_state');
       throw error;
     }
-  } else if (action.operation === 'article.references')
+  } else if (action.operation === 'article.references') {
+    if (isDeepStrictEqual(article.references, action.references))
+      return { kind: 'article', article };
     references = action.references;
-  else if (action.operation === 'article.image.add')
+  } else if (action.operation === 'article.image.add')
     images = BrandMediaImagesSchema.parse([...images, action.image]);
   else {
     const matches = (image: BrandMediaArticle['images'][number]) =>

@@ -15,6 +15,7 @@ import {
   type BrandMediaAiOutput,
   type BrandMediaArticle,
   type DEntryEmployeeSessionBinding,
+  type KnowledgeRetrievalResult,
   type RequestContext,
   type StorageObject,
   type StoragePort,
@@ -41,6 +42,7 @@ import {
 } from '../reference-runtime.ts';
 import {
   assertArticle,
+  assertBrandMediaUpload,
   holdFileAuthority,
   requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
@@ -293,17 +295,22 @@ async function resolveWritingSources(
   const body = sources.body ? (await readFile(sources.body)).object : undefined;
   const references = await Promise.all(
     sources.references.map(async (pin) => {
-      if (pin.origin !== 'reference')
-        return {
-          file: await readFile(pin.file),
-        };
+      if (pin.origin !== 'reference') {
+        const file = await readFile(pin.file);
+        if (pin.origin === 'upload')
+          await assertBrandMediaUpload(tx, scope, pin.file, true);
+        return { file };
+      }
       const reference = await readReferenceSelection(
         context,
         pin.revisionId,
         tx,
         true,
       );
-      if (reference.selection.sourceId !== pin.sourceId)
+      if (
+        !reference.publication ||
+        reference.selection.sourceId !== pin.sourceId
+      )
         throw new BrandMediaError('source_reference_invalid');
       return { reference };
     }),
@@ -337,7 +344,7 @@ async function writingMaterial(
   const selections = references.flatMap(({ reference }) =>
     reference?.readCapabilities.text ? [reference.selection] : [],
   );
-  const excerpts: { label: string; content: string }[] = [];
+  const excerpts: KnowledgeRetrievalResult[] = [];
   for (let start = 0; start < selections.length; start += 3) {
     const matches = await retrieveReferenceKnowledgeInTransaction(
       {
@@ -348,13 +355,17 @@ async function writingMaterial(
       },
       tx,
     );
-    excerpts.push(
-      ...matches.map(({ content, citation }) => ({
-        label: citation.label,
-        content,
-      })),
-    );
+    excerpts.push(...matches);
   }
+  if (
+    selections.some(
+      ({ revisionId }) =>
+        !excerpts.some(
+          ({ citation }) => citation.knowledgeRevisionId === revisionId,
+        ),
+    )
+  )
+    throw new BrandMediaError('source_text_unavailable');
   return {
     sources,
     body,
@@ -372,21 +383,6 @@ async function writingMaterial(
       ),
     ),
   };
-}
-
-function draftReferences(
-  saved: NonNullable<BrandMediaAiTicket['sources']>['references'],
-  selected: NonNullable<BrandMediaAiTicket['sources']>['references'],
-) {
-  const sources = new Map(
-    [...saved, ...selected].map((pin) => [
-      pin.origin === 'reference'
-        ? 'reference:' + pin.sourceId
-        : 'file:' + pin.file.objectId,
-      pin,
-    ]),
-  );
-  return [...sources.values()];
 }
 
 async function readArticle(
@@ -485,7 +481,7 @@ export async function prepareBrandMediaAiInput(
         scope,
         {
           body: null,
-          references: draftReferences(topic.references, input.references ?? []),
+          references: input.references ?? topic.references,
         },
         topic.candidate.title + '\n' + input.instructions,
       ),
@@ -782,10 +778,26 @@ export function brandMediaAiQueueInput(
   ticket: BrandMediaAiTicket,
   nativeSessionId: string,
   prompt: string,
+  excerpts: KnowledgeRetrievalResult[] = [],
 ) {
+  const referenceReads = excerpts.map(({ citation, content }) => {
+    const source = citation.reference;
+    if (!source) throw new BrandMediaError('source_reference_invalid');
+    return {
+      sourceId: source.sourceId,
+      revisionId: source.revisionId,
+      revisionDigest: source.digest,
+      fileChecksum: source.checksum,
+      documentId: citation.documentId,
+      locator: citation.locator,
+      contentChecksum:
+        'sha256:' + createHash('sha256').update(content).digest('hex'),
+    };
+  });
   return {
     brandMediaAi: ticket,
     brandMediaAiTarget: targetKey(ticket.input),
+    ...(referenceReads.length > 0 && { referenceReads }),
     request: {
       requestId: ticket.input.requestId,
       sessionId: nativeSessionId,

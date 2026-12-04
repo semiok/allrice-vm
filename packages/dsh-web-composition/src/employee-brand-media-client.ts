@@ -12,6 +12,7 @@ import {
   brandMediaRelease,
   type BrandMediaReadInput,
   type BrandMediaAiInput,
+  type BrandMediaArticle,
   type BrandMediaWorkspaceCommand,
   type ReferencePublicationQuery,
   type ReferenceRevision,
@@ -83,7 +84,12 @@ export function createEmployeeBrandMediaClient(
   const materials = createEmployeePanelsHttpClient(
     { ...selections, employeeInstanceId: scope.employeeInstanceId },
     {
-      fetch: fetcher,
+      fetch(input, init) {
+        const headers = new Headers(init?.headers);
+        headers.set('x-allrice-organization-id', scope.organizationId);
+        headers.set('x-allrice-workspace-id', scope.workspaceId);
+        return fetcher(input, { ...init, headers });
+      },
       expectedViewerId: scope.personId,
       lifetimeSignal: signal,
     },
@@ -139,6 +145,42 @@ export function createEmployeeBrandMediaClient(
     return `/api/v1/workbench/files/${UuidSchema.parse(objectId)}/${action}?${query}`;
   }
 
+  async function selectEnterpriseMaterial(
+    revision: Pick<ReferenceRevision, 'sourceId' | 'revisionId'>,
+  ) {
+    const result = await materials.selectMaterial(
+      { workspaceId: scope.workspaceId, revisionId: revision.revisionId },
+      signal,
+    );
+    if (
+      result.viewerId !== scope.personId ||
+      result.workspaceId !== scope.workspaceId ||
+      result.selection.sourceId !== revision.sourceId ||
+      result.selection.revisionId !== revision.revisionId ||
+      !result.readCapabilities?.text
+    )
+      throw Error('企业资料的版本或读取权限已变化，请重新选择。');
+    return result.selection;
+  }
+
+  async function fileInfo(file: { objectId: string; checksum: string }) {
+    const objectId = UuidSchema.parse(file.objectId);
+    const query = new URLSearchParams({ workspaceId: scope.workspaceId });
+    const result = fileMetadata.parse(
+      await (
+        await call(`/api/v1/workbench/files/${objectId}?${query}`, signal)
+      ).json(),
+    );
+    signal.throwIfAborted();
+    if (
+      result.viewerId !== scope.personId ||
+      result.objectId !== objectId ||
+      result.checksum !== file.checksum
+    )
+      throw Error('当前版本的文件不可用。');
+    return result;
+  }
+
   return {
     async enterpriseMaterials(
       query: Partial<ReferencePublicationQuery>,
@@ -153,23 +195,19 @@ export function createEmployeeBrandMediaClient(
       return result;
     },
     async pinEnterpriseMaterial(revision: ReferenceRevision) {
-      const result = await materials.selectMaterial(
-        { workspaceId: scope.workspaceId, revisionId: revision.revisionId },
-        signal,
-      );
-      if (
-        result.viewerId !== scope.personId ||
-        result.workspaceId !== scope.workspaceId ||
-        result.selection.sourceId !== revision.sourceId ||
-        result.selection.revisionId !== revision.revisionId ||
-        !result.readCapabilities?.text
-      )
-        throw Error('企业资料的版本或读取权限已变化，请重新选择。');
+      const selected = await selectEnterpriseMaterial(revision);
       return {
         origin: 'reference' as const,
-        sourceId: result.selection.sourceId,
-        revisionId: result.selection.revisionId,
+        sourceId: selected.sourceId,
+        revisionId: selected.revisionId,
       };
+    },
+    async referenceName(pin: BrandMediaArticle['references'][number]) {
+      const reference =
+        pin.origin === 'reference'
+          ? await selectEnterpriseMaterial(pin)
+          : await fileInfo(pin.file);
+      return reference.fileName;
     },
     async aiRuns() {
       return z.array(BrandMediaAiRunSchema).parse(await json('/ai'));
@@ -242,25 +280,7 @@ export function createEmployeeBrandMediaClient(
         await json('/files', upload.parse(input)),
       );
     },
-    async fileInfo(file: { objectId: string; checksum: string }) {
-      const objectId = UuidSchema.parse(file.objectId);
-      const query = new URLSearchParams({
-        workspaceId: scope.workspaceId,
-      });
-      const result = fileMetadata.parse(
-        await (
-          await call(`/api/v1/workbench/files/${objectId}?${query}`, signal)
-        ).json(),
-      );
-      signal.throwIfAborted();
-      if (
-        result.viewerId !== scope.personId ||
-        result.objectId !== objectId ||
-        result.checksum !== file.checksum
-      )
-        throw Error('当前版本的文件不可用。');
-      return result;
-    },
+    fileInfo,
     async previewFile(
       objectId: string,
       page?: { source?: boolean; offset?: number },

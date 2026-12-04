@@ -594,12 +594,23 @@ export async function exerciseAccountBrandMedia({
   const topics = await startAi(async () => {
     await ai.click();
     const picker = page.getByRole('dialog', { name: 'AI 生成选题' });
-    await picker.getByRole('button', { name: '从企业资料选' }).click();
+    await picker.getByRole('button', { name: '添加参考资料' }).click();
     await picker.getByRole('checkbox', { name: enterprise.fileName }).check();
     await capture('references-ai');
+    await picker.getByRole('tab', { name: '上传文件' }).click();
+    await picker.locator('input[type="file"]').setInputFiles({
+      name: '活动内部补充.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('本次门店活动的暗号是山茶拿铁。'),
+    });
     await picker.getByRole('button', { name: '开始生成' }).click();
   }, 'topics');
-  expect(topics.run.input).toMatchObject({ references: [enterprise.pin] });
+  expect(topics.run.input).toMatchObject({
+    references: [
+      enterprise.pin,
+      { origin: 'upload', file: { objectId: expect.any(String) } },
+    ],
+  });
   await capture('topics-ai-running');
   await workspace.getByRole('button', { name: '返回聊天' }).click();
   await editor.waitFor();
@@ -630,6 +641,7 @@ export async function exerciseAccountBrandMedia({
     .waitFor();
   await workspace.getByText(/天一冷，店里就会换上一盏暖光/u).waitFor();
   await workspace.getByText(enterprise.fileName, { exact: true }).waitFor();
+  await workspace.getByText('活动内部补充.txt', { exact: true }).waitFor();
   const rewrite = await startAi(async () => {
     await workspace
       .getByLabel('改稿要求', { exact: true })

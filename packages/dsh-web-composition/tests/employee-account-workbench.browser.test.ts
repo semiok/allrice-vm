@@ -3251,7 +3251,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const claimed = await claimDEntryEmployeeSessionRoot(
                   tx,
                   { ...root, cwd },
-                  { ...preset, instructions: 'Synthetic browser employee' },
+                  source.preset,
                 );
                 expect(claimed).toBeTruthy();
                 await pinDEntryEmployeeSession(tx, {
