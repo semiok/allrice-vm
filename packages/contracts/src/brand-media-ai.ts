@@ -15,6 +15,7 @@ export const BrandMediaAiInputSchema = z.discriminatedUnion('operation', [
     operation: z.literal('topics'),
     requestId: id,
     direction: instruction.min(1),
+    references: BrandMediaReferencesSchema.optional(),
   }),
   z.strictObject({
     operation: z.literal('draft'),
@@ -22,6 +23,7 @@ export const BrandMediaAiInputSchema = z.discriminatedUnion('operation', [
     topicId: id,
     expectedRevision: revision,
     instructions: instruction,
+    references: BrandMediaReferencesSchema.optional(),
   }),
   z.strictObject({
     operation: z.literal('rewrite'),

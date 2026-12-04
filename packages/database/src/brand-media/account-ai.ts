@@ -197,7 +197,10 @@ export async function assertBrandMediaAiTicket(
   );
   await requireCapabilities(tx, ticket);
   if (runId) {
-    if (!ticket.sources && ticket.input.operation !== 'topics')
+    if (
+      !ticket.sources &&
+      (ticket.input.operation !== 'topics' || ticket.input.references?.length)
+    )
       throw new BrandMediaError('source_reference_invalid');
     if (
       (await readBrandMediaAiReceipt(tx, scope, runId))?.state === 'cancelled'
@@ -307,7 +310,11 @@ async function writingMaterial(
     context,
     scope,
     sources,
-  );
+  ).catch((error: unknown) => {
+    if (error instanceof ReferenceRuntimeError)
+      throw new BrandMediaError('source_unavailable');
+    throw error;
+  });
   if (
     references.some(
       ({ reference }) => reference && !reference.readCapabilities.text,
@@ -352,6 +359,21 @@ async function writingMaterial(
       ),
     ),
   };
+}
+
+function draftReferences(
+  saved: NonNullable<BrandMediaAiTicket['sources']>['references'],
+  selected: NonNullable<BrandMediaAiTicket['sources']>['references'],
+) {
+  const sources = new Map(
+    [...saved, ...selected].map((pin) => [
+      pin.origin === 'reference'
+        ? 'reference:' + pin.sourceId
+        : 'file:' + pin.file.objectId,
+      pin,
+    ]),
+  );
+  return [...sources.values()];
 }
 
 async function readArticle(
@@ -412,6 +434,15 @@ export async function prepareBrandMediaAiInput(
         direction: input.direction,
         brands: brands.map(({ name }) => name),
       },
+      ...(input.references?.length && {
+        material: await writingMaterial(
+          tx,
+          context,
+          scope,
+          { body: null, references: input.references },
+          input.direction,
+        ),
+      }),
     };
   }
   if (input.operation === 'draft') {
@@ -434,7 +465,10 @@ export async function prepareBrandMediaAiInput(
         tx,
         context,
         scope,
-        { body: null, references: topic.references },
+        {
+          body: null,
+          references: draftReferences(topic.references, input.references ?? []),
+        },
         topic.candidate.title + '\n' + input.instructions,
       ),
     };
@@ -699,13 +733,13 @@ export async function guardBrandMediaAiEnqueue(
   const existing = await findBrandMediaAiRun(tx, ticket);
   if (existing) throw new BrandMediaAiAlreadyAdmitted(existing);
   const { input } = ticket;
-  if (input.operation !== 'topics') {
+  if (input.operation !== 'topics' || input.references?.length) {
     // Recheck the frozen version before creating the A4 ticket, after root setup.
     const current = await prepareBrandMediaAiInput(tx, context, ticket, signal);
     const sources = current.material?.sources ?? current.sources;
     if (
-      sources &&
-      brandContentDigest(sources) !== brandContentDigest(ticket.sources ?? null)
+      brandContentDigest(sources ?? null) !==
+      brandContentDigest(ticket.sources ?? null)
     )
       throw new BrandMediaError('source_changed');
   }
@@ -791,7 +825,7 @@ export async function settleBrandMediaAi(
         candidate,
         sourceRunId: runId,
         direction: input.direction,
-        references: [],
+        references: ticket.sources?.references ?? [],
       });
     return writeReceipt(tx, scope, runId, { state: 'succeeded' });
   }
@@ -823,13 +857,15 @@ export async function settleBrandMediaAi(
         throw new BrandMediaError('source_reference_invalid');
       let article: Pick<BrandMediaArticle, 'id' | 'revision'>;
       if (input.operation === 'draft') {
+        if (!ticket.sources)
+          throw new BrandMediaError('source_reference_invalid');
         const topic = await readTopic(sql, scope, input.topicId);
         const created = await applyBrandMediaUserCommand(sql, scope, {
           ...common,
           operation: 'article.start',
           topicId: input.topicId,
           expectedRevision: input.expectedRevision,
-          references: topic.references,
+          references: ticket.sources.references,
           requirements: [
             'publicationPlatform' in topic &&
               '目标栏目：' + topic.publicationPlatform,

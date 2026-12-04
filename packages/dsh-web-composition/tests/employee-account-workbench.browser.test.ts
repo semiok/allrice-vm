@@ -63,6 +63,7 @@ import {
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
+import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
 import {
   createRuntimeFixtureDatabase,
@@ -6123,6 +6124,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await taskQueue.terminal(hostKey, armed, 'succeeded', randomUUID()),
           ).toBe(true);
           await preparePersonNativeWebRoster(context, db);
+          const enterprise = await publishBrandMediaReference(
+            isolated,
+            context,
+          );
           const aiRunner = (brandAi = await openBrandMediaAiBrowserRunner({
             host: hostKey,
             store: accountStore,
@@ -6130,14 +6135,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             jobId,
             nativeWorkspaceId: pendingB.nativeWorkspaceId,
             storageRoot: isolated.storageRoot,
+            referenceText: enterprise.text,
             signal: active,
           }));
+          const originalWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
           vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://' + workerAddress);
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
+            enterprise,
             finishAi: (id) => aiRunner.finish(id),
             promptCount: () =>
               calls.filter(({ method }) => method === 'session/prompt').length,
@@ -7810,20 +7818,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 binding: { revision: binding.revision + 1 },
               });
             },
-          }).catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                browser: browser?.version(),
-                ui: await page.locator('body').ariaSnapshot(),
-                exchanges,
-                consoleErrors,
-                errors,
-              }),
-              { cause },
+          })
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  browser: browser?.version(),
+                  ui: await page.locator('body').ariaSnapshot(),
+                  exchanges,
+                  consoleErrors,
+                  errors,
+                }),
+                { cause },
+              );
+            })
+            .finally(() =>
+              vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', originalWorkerUrl),
             );
-          });
           await aiRunner.close();
           brandAi = undefined;
+          await enterprise.revoke();
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();

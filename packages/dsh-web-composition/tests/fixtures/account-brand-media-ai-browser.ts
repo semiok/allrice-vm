@@ -26,6 +26,7 @@ export async function openBrandMediaAiBrowserRunner(input: {
   jobId: string;
   nativeWorkspaceId: string;
   storageRoot: string;
+  referenceText: string;
   signal: AbortSignal;
 }) {
   const db = getDatabase();
@@ -67,6 +68,8 @@ export async function openBrandMediaAiBrowserRunner(input: {
       const inbox = await prepared.reserve();
       const gate = Promise.withResolvers<void>();
       const operation = ticket.input.operation;
+      if (operation !== 'image')
+        expect(prepared.text).toContain(input.referenceText);
       const conflict =
         operation === 'rewrite' && ticket.input.instructions === '保留冲突稿';
       const output: BrandMediaAiOutput = {

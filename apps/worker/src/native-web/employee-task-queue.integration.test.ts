@@ -160,6 +160,7 @@ import { openBrandMediaControlFixture } from '../../test/account-brand-media-con
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
 import { enqueueBrandMediaFixture } from '../../test/account-brand-media-ai.fixture.js';
 import { openBrandMediaImageFixture } from '../../test/account-brand-media-image.fixture.js';
+import { publishBrandMediaReference } from '../../test/account-brand-media-reference.fixture.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import type { NativeWebOwner } from './owner.js';
@@ -5706,6 +5707,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       requestId: 'fixture-image-response',
       outputTokens: 21,
     });
+    const enterprise = await publishBrandMediaReference(isolated, context);
     async function enqueue(input: BrandMediaAiInput) {
       const ticket = BrandMediaAiTicketSchema.parse({
         identity,
@@ -5729,6 +5731,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ) {
       const prepared = await enqueue(input);
       const { binding, task } = prepared;
+      if (input.operation !== 'image')
+        expect(prepared.text).toContain(enterprise.text);
       const inbox = await prepared.reserve();
       const args = {
         id: binding.nativeSessionId,
@@ -5807,6 +5811,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           operation: 'topics',
           direction: '门店冬季活动',
           requestId: randomUUID(),
+          references: [enterprise.pin],
         },
         {
           candidates: [
@@ -5828,7 +5833,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       if (list.view !== 'topics') throw Error('Missing fixture topics');
       const [topic] = list.items;
-      expect(topic).toMatchObject({ sourceRunId: topics.receipt.id });
+      expect(topic).toMatchObject({
+        sourceRunId: topics.receipt.id,
+        references: [enterprise.pin],
+      });
       const draft = await submit(
         {
           operation: 'draft',
@@ -5857,6 +5865,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         return record.article;
       }
       const original = await article();
+      expect(original.references).toEqual([enterprise.pin]);
       const rewrite = await submit(
         {
           operation: 'rewrite',
@@ -5913,6 +5922,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         description: '冬季门店画面',
         requestId: randomUUID(),
       } satisfies BrandMediaAiInput;
+      await db`update allrice_platform_model_settings set configuration=jsonb_set(configuration,'{imagesEnabled}','true') where singleton`;
       await db`update allrice_storage_objects set retention_until=clock_timestamp()-interval '1 second' where id=${sourceId}`;
       try {
         const expired = (await readBrandMediaAiRuns(context, access)).find(
@@ -6060,6 +6070,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tx,
         );
       });
+      await enterprise.revoke();
+      await expect(
+        readWorkbenchFile(context, derived.object_id, db),
+      ).rejects.toMatchObject({ code: 'not_found' });
       await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where instance_id=${root.employeeInstanceId} and module_id=${brandMediaRelease.moduleId}`;
       await expect(

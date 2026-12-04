@@ -183,6 +183,7 @@ type CaptureAccountBrandMedia = (
     | 'workspace'
     | 'topics-empty'
     | 'topic-form'
+    | 'references-ai'
     | 'topics-ai-running'
     | 'topics-ai-complete'
     | 'article-ai-running'
@@ -252,6 +253,7 @@ export async function exerciseAccountBrandMedia({
   editor,
   instanceId,
   title,
+  enterprise,
   capture,
   openFromCatalog,
   revoke,
@@ -263,6 +265,10 @@ export async function exerciseAccountBrandMedia({
   editor: Locator;
   instanceId: string;
   title: string;
+  enterprise: {
+    fileName: string;
+    pin: { origin: 'reference'; sourceId: string; revisionId: string };
+  };
   capture: CaptureAccountBrandMedia;
   openFromCatalog: (capture: CaptureAccountBrandMedia) => Promise<void>;
   revoke: () => Promise<void>;
@@ -500,9 +506,16 @@ export async function exerciseAccountBrandMedia({
     .getByRole('button', { name: '创建稿件', exact: true })
     .click();
   await workspace.getByRole('heading', { name: title, exact: true }).waitFor();
+  await workspace.getByRole('button', { name: '添加参考资料' }).click();
+  const materials = page.getByRole('dialog', { name: '添加参考资料' });
+  await materials.getByRole('checkbox', { name: enterprise.fileName }).check();
+  await materials.getByRole('button', { name: '添加', exact: true }).click();
+  await materials.waitFor({ state: 'hidden' });
+  await workspace.getByText(enterprise.fileName, { exact: true }).waitFor();
   const name = '品牌账号工作台验收.txt';
   const bytes = Buffer.from('账号主区通过授权接口下载这份原件。');
-  await workspace.getByRole('button', { name: '上传参考资料' }).click();
+  await workspace.getByRole('button', { name: '添加参考资料' }).click();
+  await page.getByRole('tab', { name: '上传文件' }).click();
   const dialog = page.getByRole('dialog');
   await dialog
     .locator('input[type="file"]')
@@ -567,7 +580,15 @@ export async function exerciseAccountBrandMedia({
     if (fill) await dialog.getByLabel(fill.label).fill(fill.value);
     await dialog.getByRole('button', { name: '开始生成', exact: true }).click();
   }
-  const topics = await startAi(() => startDialog(ai), 'topics');
+  const topics = await startAi(async () => {
+    await ai.click();
+    const picker = page.getByRole('dialog', { name: 'AI 生成选题' });
+    await picker.getByRole('button', { name: '从企业资料选' }).click();
+    await picker.getByRole('checkbox', { name: enterprise.fileName }).check();
+    await capture('references-ai');
+    await picker.getByRole('button', { name: '开始生成' }).click();
+  }, 'topics');
+  expect(topics.run.input).toMatchObject({ references: [enterprise.pin] });
   await capture('topics-ai-running');
   await workspace.getByRole('button', { name: '返回聊天' }).click();
   await editor.waitFor();
@@ -597,6 +618,7 @@ export async function exerciseAccountBrandMedia({
     .getByRole('heading', { name: '这一年，谢谢你常来', exact: true })
     .waitFor();
   await workspace.getByText(/天一冷，店里就会换上一盏暖光/u).waitFor();
+  await workspace.getByText(enterprise.fileName, { exact: true }).waitFor();
   const rewrite = await startAi(async () => {
     await workspace
       .getByLabel('改稿要求', { exact: true })

@@ -13,8 +13,11 @@ import {
   type BrandMediaReadInput,
   type BrandMediaAiInput,
   type BrandMediaWorkspaceCommand,
+  type ReferencePublicationQuery,
+  type ReferenceRevision,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { createSseDataConsumer } from '../../../apps/web/app/chatflow/sse-data-consumer';
 import { parseArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
 import {
@@ -77,6 +80,14 @@ export function createEmployeeBrandMediaClient(
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
   };
+  const materials = createEmployeePanelsHttpClient(
+    { ...selections, employeeInstanceId: scope.employeeInstanceId },
+    {
+      fetch: fetcher,
+      expectedViewerId: scope.personId,
+      lifetimeSignal: signal,
+    },
+  );
 
   async function call(url: string, active: AbortSignal, body?: unknown) {
     active.throwIfAborted();
@@ -129,6 +140,37 @@ export function createEmployeeBrandMediaClient(
   }
 
   return {
+    async enterpriseMaterials(
+      query: Partial<ReferencePublicationQuery>,
+      active: AbortSignal,
+    ) {
+      const result = await materials.queryMaterials(
+        { workspaceId: scope.workspaceId, query },
+        active,
+      );
+      if (result.viewerId !== scope.personId)
+        throw new EmployeePluginUnavailableError();
+      return result;
+    },
+    async pinEnterpriseMaterial(revision: ReferenceRevision) {
+      const result = await materials.selectMaterial(
+        { workspaceId: scope.workspaceId, revisionId: revision.revisionId },
+        signal,
+      );
+      if (
+        result.viewerId !== scope.personId ||
+        result.workspaceId !== scope.workspaceId ||
+        result.selection.sourceId !== revision.sourceId ||
+        result.selection.revisionId !== revision.revisionId ||
+        !result.readCapabilities?.text
+      )
+        throw Error('企业资料的版本或读取权限已变化，请重新选择。');
+      return {
+        origin: 'reference' as const,
+        sourceId: result.selection.sourceId,
+        revisionId: result.selection.revisionId,
+      };
+    },
     async aiRuns() {
       return z.array(BrandMediaAiRunSchema).parse(await json('/ai'));
     },

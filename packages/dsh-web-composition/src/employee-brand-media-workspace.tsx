@@ -28,6 +28,7 @@ import {
   type BrandMediaPublication,
   type BrandMediaReadInput,
   type BrandMediaWorkspaceTopic,
+  type ReferenceRevision,
 } from '@allrice/contracts';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import { SelectField } from '../../../apps/web/components/select-field';
@@ -55,6 +56,7 @@ import {
   EmployeeBrandMediaRequestError,
 } from './employee-brand-media-client';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
+import { BrandMediaEnterprisePicker } from './employee-brand-media-references';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import css from './employee-brand-media.module.css';
 
@@ -102,7 +104,14 @@ type AiDialog = Extract<
 >;
 type Operation =
   | { kind: 'help' }
-  | { kind: 'ai'; input: AiDialog; article?: BrandMediaArticle; title?: string }
+  | {
+      kind: 'ai';
+      input: AiDialog;
+      article?: BrandMediaArticle;
+      title?: string;
+      chooseMaterials?: boolean;
+      materials?: ReferenceRevision[];
+    }
   | {
       kind: 'add-topic';
       title: string;
@@ -121,6 +130,8 @@ type Operation =
       kind: 'upload';
       article: BrandMediaArticle;
       media: UploadKind;
+      referenceSource?: 'enterprise' | 'upload';
+      materials?: ReferenceRevision[];
       file?: File;
       requestId: string;
     };
@@ -469,7 +480,7 @@ function ArticleDetail({
             variant="outline"
             onClick={() => upload('reference')}
           >
-            上传参考资料
+            添加参考资料
           </Button>
         </div>
       )}
@@ -681,7 +692,16 @@ export function EmployeeBrandMediaWorkspace({
     setError('');
     if (operation.kind === 'ai') {
       try {
-        if (await ai.start(operation.input)) setOperation(undefined);
+        let input = operation.input;
+        if (input.operation !== 'image' && operation.materials?.length) {
+          const references = await Promise.all(
+            operation.materials.map(client.pinEnterpriseMaterial),
+          );
+          input = { ...input, references };
+        }
+        if (await ai.start(input)) setOperation(undefined);
+      } catch (error) {
+        if (!panel.signal.aborted) setError(message(error));
       } finally {
         inFlight.current = false;
         if (!panel.signal.aborted) setBusy(false);
@@ -744,6 +764,26 @@ export function EmployeeBrandMediaWorkspace({
                   : localSchedule(operation.value, timezone),
             },
           });
+        if (
+          operation.media === 'reference' &&
+          operation.referenceSource !== 'upload'
+        ) {
+          const references = await Promise.all(
+            (operation.materials ?? []).map(active.pinEnterpriseMaterial),
+          );
+          return active.command({
+            ...identity,
+            operation: 'article.references',
+            references: [
+              ...article.references.filter(
+                (pin) =>
+                  pin.origin !== 'reference' ||
+                  !references.some(({ sourceId }) => pin.sourceId === sourceId),
+              ),
+              ...references,
+            ],
+          });
+        }
         const { file, media } = operation;
         if (!file || file.size < 1 || file.size > platformFileMaximumBytes)
           throw Error('请选择不超过 9 MB 的非空文件。');
@@ -875,7 +915,7 @@ export function EmployeeBrandMediaWorkspace({
           : operation?.kind === 'upload'
             ? operation.media === 'image'
               ? '加配图'
-              : '上传参考资料'
+              : '添加参考资料'
             : '使用说明';
   const action = manualTopic
     ? '保存选题'
@@ -890,7 +930,10 @@ export function EmployeeBrandMediaWorkspace({
     (manualTopic &&
       (!manualTopic.title.trim() || !manualTopic.summary.trim())) ||
     (operation?.kind === 'schedule' && !operation.value) ||
-    (operation?.kind === 'upload' && !operation.file) ||
+    (operation?.kind === 'upload' &&
+      (operation.media === 'reference' && operation.referenceSource !== 'upload'
+        ? !operation.materials?.length
+        : !operation.file)) ||
     (operation?.kind === 'ai' &&
       (operation.input.operation === 'topics'
         ? !operation.input.direction.trim()
@@ -1407,22 +1450,66 @@ export function EmployeeBrandMediaWorkspace({
             </>
           )}
           {operation.kind === 'ai' && (
-            <AiFields
-              input={operation.input}
-              title={operation.title}
-              disabled={busy}
-              onChange={(input) => setOperation({ ...operation, input })}
-              upload={
-                operation.article &&
-                (() =>
-                  openOperation({
-                    kind: 'upload',
-                    article: operation.article!,
-                    media: 'image',
-                    requestId: crypto.randomUUID(),
-                  }))
-              }
-            />
+            <>
+              <AiFields
+                input={operation.input}
+                title={operation.title}
+                disabled={busy}
+                onChange={(input) => setOperation({ ...operation, input })}
+                upload={
+                  operation.article &&
+                  (() =>
+                    openOperation({
+                      kind: 'upload',
+                      article: operation.article!,
+                      media: 'image',
+                      requestId: crypto.randomUUID(),
+                    }))
+                }
+              />
+              {operation.input.operation !== 'image' && (
+                <div className={css['reference-picker']}>
+                  <div className={css['dialog-tabs']}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      aria-expanded={Boolean(operation.chooseMaterials)}
+                      onClick={() =>
+                        setOperation({
+                          ...operation,
+                          chooseMaterials: !operation.chooseMaterials,
+                        })
+                      }
+                    >
+                      从企业资料选
+                    </Button>
+                    {!!operation.materials?.length && (
+                      <small>
+                        已选 {operation.materials.length} 份参考资料
+                      </small>
+                    )}
+                  </div>
+                  {operation.chooseMaterials && (
+                    <BrandMediaEnterprisePicker
+                      client={client}
+                      selected={operation.materials ?? []}
+                      disabled={busy}
+                      onChange={(materials) =>
+                        setOperation({
+                          ...operation,
+                          materials,
+                          input: {
+                            ...operation.input,
+                            requestId: crypto.randomUUID(),
+                          },
+                        })
+                      }
+                    />
+                  )}
+                </div>
+              )}
+            </>
           )}
           {manualTopic && (
             <form
@@ -1503,58 +1590,111 @@ export function EmployeeBrandMediaWorkspace({
           )}
           {operation.kind === 'upload' && (
             <>
-              {operation.media === 'image' && loginSessionId && (
-                <div className={css['dialog-tabs']}>
-                  <Button
-                    size="sm"
-                    onClick={() =>
-                      openOperation({
-                        kind: 'ai',
-                        article: operation.article,
-                        input: {
-                          operation: 'image',
-                          articleId: operation.article.id,
-                          expectedRevision: operation.article.revision,
-                          description: '',
-                          requestId: crypto.randomUUID(),
-                        },
+              {operation.media === 'reference' && (
+                <SegmentedTabs
+                  label="参考资料来源"
+                  value={operation.referenceSource ?? 'enterprise'}
+                  onChange={(referenceSource) =>
+                    setOperation({ ...operation, referenceSource })
+                  }
+                  items={[
+                    {
+                      value: 'enterprise',
+                      label: '从企业资料选',
+                      id: 'brand-reference-enterprise-tab',
+                      panelId: 'brand-reference-enterprise',
+                    },
+                    {
+                      value: 'upload',
+                      label: '上传文件',
+                      id: 'brand-reference-upload-tab',
+                      panelId: 'brand-reference-upload',
+                    },
+                  ]}
+                />
+              )}
+              {operation.media === 'reference' &&
+              operation.referenceSource !== 'upload' ? (
+                <div
+                  role="tabpanel"
+                  id="brand-reference-enterprise"
+                  aria-labelledby="brand-reference-enterprise-tab"
+                >
+                  <BrandMediaEnterprisePicker
+                    client={client}
+                    selected={operation.materials ?? []}
+                    disabled={busy}
+                    onChange={(materials) =>
+                      setOperation({
+                        ...operation,
+                        materials,
+                        requestId: crypto.randomUUID(),
                       })
                     }
-                  >
-                    让 Rice 生成
-                  </Button>
-                  <Button size="sm" aria-pressed="true">
-                    自己上传
-                  </Button>
+                  />
                 </div>
-              )}
-              <input
-                ref={picker}
-                hidden
-                type="file"
-                accept={
-                  operation.media === 'image'
-                    ? 'image/png,image/jpeg'
-                    : undefined
-                }
-                onChange={(event) =>
-                  setOperation({
-                    ...operation,
-                    file: event.target.files?.[0],
-                    requestId: crypto.randomUUID(),
-                  })
-                }
-              />
-              <Button
-                data-modal-autofocus
-                variant="outline"
-                disabled={busy}
-                onClick={() => picker.current?.click()}
-              >
-                选择文件
-              </Button>
-              {operation.file && (
-                <p className={css.wrap}>{operation.file.name}</p>
+              ) : (
+                <div
+                  {...(operation.media === 'reference' && {
+                    role: 'tabpanel',
+                    id: 'brand-reference-upload',
+                    'aria-labelledby': 'brand-reference-upload-tab',
+                  })}
+                >
+                  {operation.media === 'image' && loginSessionId && (
+                    <div className={css['dialog-tabs']}>
+                      <Button
+                        size="sm"
+                        onClick={() =>
+                          openOperation({
+                            kind: 'ai',
+                            article: operation.article,
+                            input: {
+                              operation: 'image',
+                              articleId: operation.article.id,
+                              expectedRevision: operation.article.revision,
+                              description: '',
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      >
+                        让 Rice 生成
+                      </Button>
+                      <Button size="sm" aria-pressed="true">
+                        自己上传
+                      </Button>
+                    </div>
+                  )}
+                  <input
+                    ref={picker}
+                    hidden
+                    type="file"
+                    accept={
+                      operation.media === 'image'
+                        ? 'image/png,image/jpeg'
+                        : undefined
+                    }
+                    onChange={(event) =>
+                      setOperation({
+                        ...operation,
+                        file: event.target.files?.[0],
+                        requestId: crypto.randomUUID(),
+                      })
+                    }
+                  />
+                  <Button
+                    data-modal-autofocus
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => picker.current?.click()}
+                  >
+                    选择文件
+                  </Button>
+                  {operation.file && (
+                    <p className={css.wrap}>{operation.file.name}</p>
+                  )}
+                </div>
               )}
             </>
           )}

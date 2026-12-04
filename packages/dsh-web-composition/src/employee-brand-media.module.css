@@ -353,7 +353,27 @@
 }
 .dialog-tabs {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+}
+.reference-picker {
+  display: grid;
+  gap: 8px;
+  margin-block: 8px;
+}
+.reference-options {
+  max-block-size: min(30vh, 240px);
+  overflow: auto;
+}
+.reference-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  overflow-wrap: anywhere;
 }
 .error,
 .notice,
