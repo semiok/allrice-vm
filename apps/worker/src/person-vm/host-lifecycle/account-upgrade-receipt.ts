@@ -241,14 +241,14 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
     personId: string,
     options: Parameters<PostgresPersonVmStore['withLease']>[1],
     work: (lease: VmLease) => Promise<T>,
-  ) {
+  ): Promise<T> {
     // The previous owner may have released normally after an incomplete
     // detach. Maintenance can replay its join under a regular new lease.
     const scope = stop.getStore();
     if (!scope?.active || scope.binding.personId !== personId)
       return super.withLease(personId, options, work);
-    return this.withBoundedClaim(
-      (joined) => super.withLease(personId, options, joined),
+    return this.withBoundedClaim<T>(
+      (joined) => super.withLease<T>(personId, options, joined),
       (lease) => this.replayJoinedStop(lease, work),
     );
   }
@@ -257,12 +257,12 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
     personId: string,
     options: Parameters<PostgresPersonVmStore['recover']>[1],
     work: (lease: VmLease) => Promise<T>,
-  ) {
+  ): Promise<T> {
     const run = (joined: (lease: VmLease) => Promise<T>) =>
-      super.recover(personId, options, joined);
+      super.recover<T>(personId, options, joined);
     const replay = (lease: VmLease) => this.replayJoinedStop(lease, work);
     return isAccountUpgradeStop()
-      ? this.withBoundedClaim(run, replay)
+      ? this.withBoundedClaim<T>(run, replay)
       : run(replay);
   }
 }
