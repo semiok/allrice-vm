@@ -38,6 +38,7 @@ import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
 import { describe, expect, it, vi } from 'vitest';
+import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
   createAccountAntCollab,
   createAccountAntCollabPreferenceStore,
@@ -898,6 +899,44 @@ describe('scoped native Ant Collaboration composition', () => {
       });
       expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
     } finally {
+      await f.service.close();
+    }
+  });
+
+  it('refuses a stored receipt until a disconnected write finishes committing', async () => {
+    const f = fixture();
+    const started = deferred();
+    const release = deferred();
+    const caller = new AbortController();
+    f.compareAndSet.mockImplementationOnce(async (_root, epoch, _, value) => {
+      started.resolve();
+      await release.promise;
+      f.records.set(epoch, value);
+    });
+    const write = expect(
+      f.service.set(
+        f.a.id,
+        { enabled: true, revision: 0 },
+        f.epoch,
+        caller.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    const receipt = () =>
+      f.service.readReturnPreference(f.a.id, f.epoch, f.generation.signal);
+    try {
+      await started.promise;
+      caller.abort();
+      await expect(receipt()).rejects.toThrow('ANT_COLLAB_UNAVAILABLE');
+      expect(f.records.get(f.epoch)).toBeUndefined();
+      release.resolve();
+      await write;
+      await expect(receipt()).resolves.toEqual({ enabled: true, revision: 1 });
+      await expect(
+        f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
+      ).resolves.toEqual({ enabled: false, revision: 2 });
+    } finally {
+      release.resolve();
+      await write.catch(() => {});
       await f.service.close();
     }
   });

@@ -84,6 +84,7 @@ function fixture(hasInitialRoot = true) {
     enabled: false,
     revision: 0,
     grantEpoch: crypto.randomUUID(),
+    rootProof: 'A'.repeat(43),
   };
   let latestDirectory = bootstrap.directory;
   vi.stubGlobal(
@@ -141,6 +142,11 @@ function fixture(hasInitialRoot = true) {
       });
     }
     if (body.endpoint === 'allrice-ant-collab/set') {
+      expect(envelope.payload.args).toHaveProperty(
+        'rootProof',
+        state.rootProof,
+      );
+      expect(envelope.payload.args.state).not.toHaveProperty('rootProof');
       return new Promise<Response>((resolve) => {
         writes.push({
           sessionId: envelope.payload.args.sessionId,
@@ -182,7 +188,7 @@ function fixture(hasInitialRoot = true) {
     retainTeamHistory: workbench.retainTeamHistory!,
     writes,
     state,
-    enable: (target: typeof first, cancelBeforeDispatch: AbortSignal) =>
+    enable: (target: typeof first, cancelBeforeDispatch?: AbortSignal) =>
       workbench.antCollab!(
         target,
         { ...state, enabled: true },
@@ -444,6 +450,30 @@ describe('account workbench browser focus', () => {
     await stale;
     await expect(write).resolves.toMatchObject({ enabled: true });
     navigation.abort();
+  });
+
+  it('keeps a composer write on its original root through another selection and aborts it on removal', async () => {
+    const { first, next, pending, commit, enable, writes, publishDirectory } =
+      fixture();
+    commit(next);
+    const response = enable(first);
+    expect(writes[0]?.sessionId).toBe(first.nativeSessionId);
+    pending[0]!.acknowledge();
+    expect(writes[0]?.signal.aborted).toBe(false);
+    writes[0]!.reply();
+    await expect(response).resolves.toMatchObject({ enabled: true });
+
+    const revoked = expect(enable(first)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await publishDirectory([next]);
+    expect(writes[1]?.signal.aborted).toBe(true);
+    writes[1]!.reply();
+    await revoked;
+    await expect(enable(first)).rejects.toMatchObject({
+      name: 'NotAllowedError',
+    });
+    expect(writes).toHaveLength(2);
   });
 
   it('rejects a different thread or employee before joining pending focus', async () => {

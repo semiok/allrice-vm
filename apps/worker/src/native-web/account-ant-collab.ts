@@ -646,6 +646,7 @@ export function createAccountAntCollab(
   >();
   const pending = new Map<string, Promise<unknown>>();
   const unknown = new Set<string>();
+  const saving = new Set<string>();
   function isUnknown(epoch: string) {
     return unknown.has(epoch) || store?.isUnconfirmed(epoch);
   }
@@ -680,6 +681,9 @@ export function createAccountAntCollab(
     if (isUnknown(epoch))
       await serialize(`grant:${epoch}`, () => reconcile(epoch, checking));
     checking.throwIfAborted();
+    // The control socket can close while the durable put is still running.
+    // Report an unavailable receipt until the previous value is settled.
+    if (saving.has(epoch)) throw unavailable();
     const current = read(rootId, epoch, true);
     const legacyRevision = store.legacyRevision?.(rootId, epoch);
     // A conservative OFF import may still have a previously authorized
@@ -855,6 +859,7 @@ export function createAccountAntCollab(
         const current = preference(grant);
         if (current.revision !== wanted.revision) throw unavailable();
         if (current.enabled !== wanted.enabled) {
+          saving.add(grant);
           try {
             await store.compareAndSet(rootId, grant, current.revision, {
               enabled: wanted.enabled,
@@ -866,6 +871,8 @@ export function createAccountAntCollab(
             unknown.add(grant);
             await retireGrant(grant);
             throw error;
+          } finally {
+            saving.delete(grant);
           }
         }
         if (wanted.enabled) {
