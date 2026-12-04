@@ -1147,9 +1147,13 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             };
             const lifetime = new AbortController();
             const employees = [
-              { id: target.employeeInstanceId, name: '产品策划' },
-              { id: other, name: '运营助理' },
-            ].map(({ id, name }) => ({
+              {
+                id: target.employeeInstanceId,
+                name: '产品策划',
+                accentColor: 'blue',
+              },
+              { id: other, name: '运营助理', accentColor: 'orange' },
+            ].map(({ id, name, accentColor }) => ({
               id,
               instanceId: id,
               employeeId: id,
@@ -1157,7 +1161,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               versions: [],
               currentVersion: {
                 id,
-                manifest: { name, appearance: { accentColor: 'amber' } },
+                manifest: { name, appearance: { accentColor } },
               },
             }));
             const directory = {
@@ -1622,7 +1626,54 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             .getByRole('switch', { name: `产品策划 · ${title}`, exact: true })
             .waitFor();
         }
+        const otherEmployee = shelf.getByRole('button', {
+          name: '运营助理',
+          exact: true,
+        });
+        async function expectExpanded(selected: boolean, other: boolean) {
+          expect(await selectedEmployee.getAttribute('aria-expanded')).toBe(
+            String(selected),
+          );
+          expect(await otherEmployee.getAttribute('aria-expanded')).toBe(
+            String(other),
+          );
+        }
+        const cardHeight = (header: Locator) =>
+          header
+            .locator('..')
+            .evaluate((card) => card.getBoundingClientRect().height);
+        await expectExpanded(true, false);
+        const collapsedHeight = await cardHeight(otherEmployee);
+        expect(collapsedHeight).toBeLessThan(
+          await cardHeight(selectedEmployee),
+        );
+
+        await otherEmployee.click();
+        await expectExpanded(true, true);
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
+        await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
+        await expectExpanded(true, true);
+        for (const [header, glyph, background] of [
+          [selectedEmployee, '产', 'rgb(59, 130, 246)'],
+          [otherEmployee, '运', 'rgb(249, 115, 22)'],
+        ] as const) {
+          const avatar = header.locator('span[aria-hidden="true"]');
+          expect(await avatar.textContent()).toBe(glyph);
+          expect(
+            await avatar.evaluate(
+              (element) => getComputedStyle(element).backgroundColor,
+            ),
+          ).toBe(background);
+        }
         await capture('employee-toggles', shelf);
+
+        await selectedEmployee.click();
+        await expectExpanded(false, true);
+        await otherEmployee.click();
+        await expectExpanded(false, false);
+        await selectedEmployee.click();
+        await expectExpanded(true, false);
+        expect(await cardHeight(otherEmployee)).toBe(collapsedHeight);
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
         expect(await filters.getByRole('tab').allTextContents()).toEqual([

@@ -213,18 +213,6 @@
   text-align: start;
 }
 
-.personAvatar {
-  display: grid;
-  flex: none;
-  inline-size: 36px;
-  block-size: 36px;
-  place-items: center;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-primary);
-  font: var(--ar-font-heading);
-}
-
 .personIdentity {
   display: grid;
   flex: 1;
