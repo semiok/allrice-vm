@@ -904,6 +904,7 @@ export function createEmployeeTaskDispatcher(input: {
       signal: AbortSignal,
       wantedIds?: readonly string[],
       commit?: (operation: () => Promise<void>) => Promise<void>,
+      start?: (taskId: string, observe: () => Promise<void>) => void,
     ) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
@@ -926,7 +927,7 @@ export function createEmployeeTaskDispatcher(input: {
             task.state === 'uncertain' ||
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
-      const observations = observedAttempts.map(async (task) => {
+      async function observe(task: DEntryTaskClaim) {
         const retryResume =
           task.source === 'delegation' &&
           task.input.teamReturnToLead !== true &&
@@ -971,10 +972,15 @@ export function createEmployeeTaskDispatcher(input: {
           }
         };
         await (commit ? commit(apply) : apply());
-      });
+      }
+      if (start) {
+        for (const task of observedAttempts)
+          start(task.id, () => observe(task));
+        return observedAttempts.length > 0 || unoffered.size > 0;
+      }
       // Join every read and settlement. One transient read must not hide
       // an independent native receipt violation in the same batch.
-      const outcomes = await Promise.allSettled(observations);
+      const outcomes = await Promise.allSettled(observedAttempts.map(observe));
       const failures = outcomes.flatMap((outcome) =>
         outcome.status === 'rejected' ? [outcome.reason as unknown] : [],
       );

@@ -170,12 +170,11 @@ export function createExecutionMethods(
       updated_at=clock_timestamp()
       where person_id=${host.personId} and organization_id=${host.organizationId}
         and vm_id<>${host.vmId} and source<>'goal'
-        and state in ${sqlStateList(tx, queueTransitions.retireReplacedVm.from)} returning id`;
-    for (const row of retired)
+        and state in ${sqlStateList(tx, queueTransitions.retireReplacedVm.from)}`;
+    if (retired.count)
       await stageDEntryTaskWake(tx, {
         personId: host.personId,
         kind: 'settled',
-        taskId: row.id,
       });
     const [count] = await tx<
       { used: number }[]

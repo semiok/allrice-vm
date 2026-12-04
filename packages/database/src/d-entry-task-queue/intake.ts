@@ -559,8 +559,10 @@ export function createIntakeMethods(
      * hint. Returned tickets still require the full per-login receipt read. */
     async readWaitingPromptIds(host: DEntryTaskHost, ids: readonly string[]) {
       if (!ids.length) return new Set<string>();
-      const rows = await transaction(
-        async (tx) => tx<{ id: string }[]>`
+      const rows = await transaction(async (tx) => {
+        await tx`select set_config('lock_timeout', '500ms', true),
+          set_config('statement_timeout', '1500ms', true)`;
+        return tx<{ id: string }[]>`
         select q.id from allrice_d_entry_task_queue q
         join allrice_sessions login on login.id=q.login_session_id and login.user_id=q.person_id
         join allrice_users u on u.id=q.person_id and u.status='active'
@@ -573,8 +575,8 @@ export function createIntakeMethods(
             where m.user_id=q.person_id and m.organization_id=q.organization_id
               and m.active and m.role in ('admin','member')
               and (m.workspace_id is null or m.workspace_id=q.workspace_id))
-          and ${visible(tx, { actor: { type: 'user', id: host.personId }, organizationId: host.organizationId, workspaceId: null })}`,
-      );
+          and ${visible(tx, { actor: { type: 'user', id: host.personId }, organizationId: host.organizationId, workspaceId: null })}`;
+      });
       return new Set(rows.map(({ id }) => id));
     },
 

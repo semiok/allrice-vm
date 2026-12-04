@@ -330,6 +330,21 @@ export function createAccountTaskRuntime(input: {
 
   // Native reads do not hold the serialized writer. Their checked settlements
   // rejoin the same dispatch order, including a native checkpoint resume.
+  const nativeReads = new Map<string, Promise<void>>();
+  let nativeFailure: { cause: unknown } | undefined;
+  function observeTask(taskId: string, observe: () => Promise<void>) {
+    if (lifetime.aborted || nativeReads.has(taskId)) return;
+    const pending = observe()
+      .catch((error: unknown) => {
+        if (lifetime.aborted || retryableAccountObservation(error)) return;
+        nativeFailure = { cause: error };
+        closing.abort(error);
+      })
+      .finally(() => {
+        nativeReads.delete(taskId);
+      });
+    nativeReads.set(taskId, pending);
+  }
   const nativeObservation = (async () => {
     try {
       while (!lifetime.aborted) {
@@ -344,6 +359,7 @@ export function createAccountTaskRuntime(input: {
               lifetime,
               full ? undefined : tickets,
               write,
+              observeTask,
             );
             if (full || observing)
               fullObservationAt = Math.min(
@@ -366,20 +382,15 @@ export function createAccountTaskRuntime(input: {
         );
       }
     } catch (error) {
-      if (!lifetime.aborted) throw error;
+      if (!lifetime.aborted) {
+        closing.abort(error);
+        throw error;
+      }
+    } finally {
+      await Promise.all(nativeReads.values());
     }
+    if (nativeFailure) throw nativeFailure.cause;
   })();
-  const loops = [dispatchDone, nativeObservation].map((loop) =>
-    loop.catch((error: unknown) => {
-      closing.abort(error);
-      throw error;
-    }),
-  );
-  const done = Promise.allSettled(loops).then((outcomes) => {
-    const failed = outcomes.find((outcome) => outcome.status === 'rejected');
-    if (failed) throw failed.reason;
-  });
-  const joined = done.catch(() => {});
 
   const receiptObservation = (async () => {
     try {
@@ -400,11 +411,7 @@ export function createAccountTaskRuntime(input: {
           for (const ticket of tickets)
             if (!stillWaiting.has(ticket)) pulseReceipts(ticket);
         } catch (error) {
-          if (
-            !retryableAccountQueueConnection(error) &&
-            !accountTaskDatabaseUnavailable(error)
-          )
-            throw error;
+          if (!retryableAccountObservation(error)) throw error;
           // Keep waits attached to their original ticket through a PG outage.
         }
       }
@@ -412,7 +419,18 @@ export function createAccountTaskRuntime(input: {
       if (!lifetime.aborted) throw error;
     }
   })();
-  void receiptObservation.catch((error: unknown) => closing.abort(error));
+  const loops = [dispatchDone, nativeObservation, receiptObservation].map(
+    (loop) =>
+      loop.catch((error: unknown) => {
+        closing.abort(error);
+        throw error;
+      }),
+  );
+  const done = Promise.allSettled(loops).then((outcomes) => {
+    const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+    if (failed) throw failed.reason;
+  });
+  const joined = done.catch(() => {});
 
   const observeGoalWork = input.observeGoalWork;
   const goalObservation = (async () => {
@@ -530,12 +548,11 @@ export function createAccountTaskRuntime(input: {
       // Join the revoked dispatcher and observers before disposal.
       try {
         signal.throwIfAborted();
-        const [, goal, team, receipt, feed] = await waitForPromptFact(
+        const [, goal, team, feed] = await waitForPromptFact(
           Promise.allSettled([
             joined,
             goalObservation,
             teamObservation,
-            receiptObservation,
             detachFeed(),
           ]),
           signal,
@@ -548,7 +565,6 @@ export function createAccountTaskRuntime(input: {
         );
         if (goal.status === 'rejected') throw goal.reason;
         if (team.status === 'rejected') throw team.reason;
-        if (receipt.status === 'rejected') throw receipt.reason;
         if (feed.status === 'rejected') throw feed.reason;
       } catch (cause) {
         throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
