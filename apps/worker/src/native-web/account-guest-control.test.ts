@@ -332,6 +332,28 @@ it('never retries a plugin grant read cancelled by the Guest or caller', async (
   }
 });
 
+it('makes a fresh subagent grant read after an unconfirmed egress reply', async () => {
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(
+      Response.json({ code: 'UNAVAILABLE' }, { status: 502 }),
+    )
+    .mockResolvedValueOnce(Response.json({ epoch: null }));
+  try {
+    await expect(
+      readAccountGuestSubagentGrant(
+        accountReverse,
+        'native-session',
+        new AbortController().signal,
+        z,
+      ),
+    ).resolves.toBeNull();
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    send.mockRestore();
+  }
+});
+
 it('keeps the longer subagent read deadline for assembly and a shorter deadline for execution', async () => {
   const timeout = vi.spyOn(AbortSignal, 'timeout');
   const send = vi

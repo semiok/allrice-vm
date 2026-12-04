@@ -872,7 +872,10 @@ async function readAccountGuestToolGrant(
   };
   const first = AbortSignal.timeout(firstTimeoutMs);
   try {
-    return await read(first);
+    const result = await read(first);
+    // Egress can lose its admission read before returning a grant. A fresh
+    // authenticated read is still required after its generic 502 response.
+    if (result.ok || result.status !== 502) return result;
   } catch (error) {
     caller.throwIfAborted();
     const cause = error instanceof TypeError ? error.cause : undefined;
@@ -889,10 +892,9 @@ async function readAccountGuestToolGrant(
       )
     )
       throw error;
-    // Retry only the read after a local timeout or interrupted transport.
-    // Caller cancellation and the original Guest lifetime still fence it.
-    return read(AbortSignal.timeout(1_000));
   }
+  caller.throwIfAborted();
+  return read(AbortSignal.timeout(1_000));
 }
 
 export async function readAccountGuestTeamGrant(
