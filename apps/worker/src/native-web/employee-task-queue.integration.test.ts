@@ -3982,12 +3982,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       b.id,
       c.id,
     ]);
+    const publish = vi.fn();
     const board = await readDEntryDelegationTeam(
       f.context,
       host,
       b.root.threadId,
       signal,
+      publish,
     );
+    expect(publish).toHaveBeenCalledExactlyOnceWith(board);
     expect(board).toMatchObject({
       lead: { employeeName: 'Queue A', threadId: f.a.threadId },
       leadRunning: true,

@@ -37,6 +37,8 @@ import type { bindEmployeeDelegationSidebar } from './employee-delegation-sideba
 import css from './employee-delegation-team.module.css';
 
 const header = 'conversation.session.header.actions';
+const panelGap = 5;
+const panelMargin = 16;
 const status: Record<DEntryTaskQueueState, [string, StateDotState]> = {
   queued: ['待处理', 'idle'],
   reserved: ['准备中', 'ongoing'],
@@ -158,7 +160,7 @@ function TaskCard({
   onOpen(): void;
 }) {
   const [label, dot] = status[task.state];
-  const summary = useRef<HTMLElement>(null);
+  const summary = useRef<HTMLParagraphElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [clamped, setClamped] = useState(false);
   useLayoutEffect(() => {
@@ -174,41 +176,41 @@ function TaskCard({
   return (
     <article className={css.task}>
       <div className={css.taskTitle}>
-        <strong
-          ref={summary}
-          className={expanded ? undefined : css.clampedDescription}
-        >
-          {task.description || '委派任务'}
-        </strong>
+        <strong>{task.employeeName}</strong>
         <span className={css.taskState}>
           <StateDot state={dot} /> {task.state === 'running' ? '进行中' : label}
         </span>
       </div>
+      {task.description && (
+        <p
+          ref={summary}
+          className={expanded ? undefined : css.clampedDescription}
+        >
+          {task.description}
+        </p>
+      )}
       <div className={css.meta}>
-        <span>{task.employeeName}</span>
-        <div className={css.taskActions}>
-          {(clamped || expanded) && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className={css.taskAction}
-              aria-expanded={expanded}
-              onClick={() => setExpanded(!expanded)}
-            >
-              {expanded ? '收起' : '展开'}
-              <IconChevronDownOutlineRegular size={12} />
-            </Button>
-          )}
+        {(clamped || expanded) && (
           <Button
             variant="ghost"
             size="sm"
             className={css.taskAction}
-            disabled={disabled}
-            onClick={onOpen}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
           >
-            查看会话
+            {expanded ? '收起' : '展开'}
+            <IconChevronDownOutlineRegular size={12} />
           </Button>
-        </div>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          className={css.taskAction}
+          disabled={disabled}
+          onClick={onOpen}
+        >
+          查看会话
+        </Button>
       </div>
     </article>
   );
@@ -238,12 +240,33 @@ export function bindEmployeeDelegationTeam(
     const trigger = useRef<HTMLButtonElement>(null);
     const label = useRef<HTMLSpanElement>(null);
     const panel = useRef<HTMLDivElement>(null);
+    const [roomBelow, setRoomBelow] = useState<number>();
+    useLayoutEffect(() => {
+      if (!open) return;
+      const measure = () => {
+        const bounds = trigger.current?.getBoundingClientRect();
+        if (bounds)
+          setRoomBelow(
+            Math.max(
+              0,
+              Math.floor(innerHeight - bounds.bottom - panelGap - panelMargin),
+            ),
+          );
+      };
+      measure();
+      window.addEventListener('resize', measure);
+      window.addEventListener('scroll', measure, true);
+      return () => {
+        window.removeEventListener('resize', measure);
+        window.removeEventListener('scroll', measure, true);
+      };
+    }, [open]);
     const position = useAnchoredPosition({
       open,
       anchorRef: trigger,
       panelRef: panel,
-      gap: 5,
-      margin: 16,
+      gap: panelGap,
+      margin: panelMargin,
     });
     const positioned = position !== null;
     const threadId = owner.root.target.threadId;
@@ -363,7 +386,13 @@ export function bindEmployeeDelegationTeam(
                 compact ? css.panel + ' ' + css.panelCompact : css.panel
               }
               ref={panel}
-              style={position ?? { visibility: 'hidden', left: 0, top: 0 }}
+              style={{
+                ...(position ?? { visibility: 'hidden', left: 0, top: 0 }),
+                maxBlockSize:
+                  roomBelow === undefined
+                    ? undefined
+                    : Math.min(680, roomBelow),
+              }}
               role="dialog"
               tabIndex={-1}
               aria-label="智能体团队"

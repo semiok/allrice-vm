@@ -19,7 +19,7 @@ const root = {
   personId: 'person',
   vmId: 'vm',
   employeeInstanceId: 'current-employee',
-  threadId: 'current-thread',
+  threadId: '1dd67473-72ff-43d3-b836-bce9596eacf0',
   nativeWorkspaceId: 'owned-native-workspace',
   nativeSessionId: 'owned-native-session',
 };
@@ -103,12 +103,27 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
     vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
       injections: [],
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
-    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
-      roots: peer.workspaceId === root.workspaceId ? [root, peer] : [root],
-    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    const ordinaryRoots =
+      peer.workspaceId === root.workspaceId ? [root, peer] : [root];
+    const directory = vi
+      .spyOn(database, 'readDEntryAccountDirectory')
+      .mockResolvedValue({
+        roots: ordinaryRoots,
+      } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    const liveBoard: typeof database.readDEntryDelegationTeam = async (
+      _context,
+      _host,
+      _threadId,
+      signal,
+      publish,
+    ) => {
+      signal.throwIfAborted();
+      publish?.(team);
+      return team;
+    };
     const roster = vi
       .spyOn(database, 'readDEntryDelegationTeam')
-      .mockResolvedValue(team);
+      .mockImplementation(liveBoard);
     vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
       async (
         identity,
@@ -193,12 +208,13 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       signal: stop.signal,
       initial: root,
     });
-    const response = (endpoint: string, args: object) =>
+    const response = (endpoint: string, args: object, teamThreadId?: string) =>
       carrier.rpc(
         context,
         {
           accountId: 'account',
           endpoint,
+          teamThreadId,
           envelope: JSON.stringify({
             type: 'client-request',
             rpcId: 'history-rpc',
@@ -211,11 +227,12 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
     const historyArgs = (sessionId: string) => ({
       request: { address: { kind: 'session', sessionId }, throughSeq: 4 },
     });
-    const history = (sessionId: string) =>
-      response('session/page', historyArgs(sessionId));
+    const history = (sessionId: string, source?: string) =>
+      response('session/page', historyArgs(sessionId), source);
+    const teamHistory = () => history(peer.nativeSessionId, root.threadId);
     const catalog = () => response('session/list', { _request: {} });
     async function publish(reply: Response) {
-      let body = await reply.text();
+      let body = await reply.clone().text();
       const guard = accountResponseGuard.get(reply);
       if (guard && 'publish' in guard)
         await guard.publish((value) => {
@@ -240,12 +257,21 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       expect(await publish(await catalog())).toMatchObject({
         result: { value: { items: allowedRows.slice(0, 2) } },
       });
-      const pendingHistory = await history(peer.nativeSessionId);
+      const pendingHistory = await teamHistory();
       const pendingCatalog = await catalog();
       expect(accountResponseGuard.get(pendingHistory)).toBeDefined();
-      expect(await publish(await history(peer.nativeSessionId))).toMatchObject({
+      expect(await publish(await teamHistory())).toMatchObject({
         result: { ok: true },
       });
+      await expect(
+        history(peer.nativeSessionId, peer.threadId),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      if (cross)
+        await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
       expect(pin).toHaveBeenCalledWith(
         expect.objectContaining({ workspaceId: peer.workspaceId }),
         team.tasks[0],
@@ -274,12 +300,18 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
             new database.DataAccessError('authorization_denied'),
           );
         } else {
-          roster.mockResolvedValue({ ...team, tasks: [] });
+          roster.mockImplementation(
+            async (_context, _host, _thread, _signal, publish) => {
+              const current = { ...team, tasks: [] };
+              publish?.(current);
+              return current;
+            },
+          );
         }
         for (const change of authorityChanged) change();
       };
       // Commit the withdrawal while the final HTTP guard is pinning A1.
-      const guarded = await history(peer.nativeSessionId);
+      const guarded = await teamHistory();
       const pinStarted = deferred<void>();
       const pinReleased = deferred<void>();
       const pinRoot = pin.getMockImplementation()!;
@@ -304,7 +336,7 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       }
       await checkedWrite;
       expect(write).not.toHaveBeenCalled();
-      roster.mockResolvedValue(team);
+      roster.mockImplementation(liveBoard);
 
       const frames: unknown[] = [];
       mux = carrier
@@ -321,6 +353,7 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
               streamId: 'team-history',
               endpoint: 'session/follow',
               payload: {
+                teamThreadId: root.threadId,
                 args: {
                   request: {
                     address: {
@@ -352,14 +385,26 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         streamId: 'team-history',
         value: { marker: 'withdrawn' },
       });
-      await expect(history(peer.nativeSessionId)).rejects.toMatchObject({
+      await expect(teamHistory()).rejects.toMatchObject({
         code: 'authorization_denied',
       });
+      if (!cross)
+        expect(
+          await publish(await history(peer.nativeSessionId)),
+        ).toMatchObject({
+          result: { ok: true },
+        });
       await expect(publish(pendingHistory)).rejects.toMatchObject({
         code: 'authorization_denied',
       });
       expect(await publish(pendingCatalog)).toMatchObject({
         result: { value: { items: allowedRows.slice(0, cross ? 1 : 2) } },
+      });
+      directory.mockResolvedValue({ roots: [root] } as Awaited<
+        ReturnType<typeof database.readDEntryAccountDirectory>
+      >);
+      expect(await publish(pendingCatalog)).toMatchObject({
+        result: { value: { items: allowedRows.slice(0, 1) } },
       });
     } finally {
       stop.abort();

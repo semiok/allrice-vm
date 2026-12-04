@@ -552,13 +552,20 @@ async function assertTeamSidebar(
   for (const name of ['实验助理', '协作会话']) await closeTab(name);
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
 
-  await page.setViewportSize({ width: 390, height: 900 });
+  await page.setViewportSize({ width: 390, height: 650 });
   for (const mode of ['light', 'dark'] as const) {
     await theme(mode);
     await show();
+    const expand = summary.getByRole('button', { name: '展开', exact: true });
+    await expand.click();
     const bounds = (await menu.boundingBox())!;
+    const anchor = (await trigger.boundingBox())!;
     expect(bounds.x).toBeGreaterThanOrEqual(0);
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(390);
+    expect(bounds.y - (anchor.y + anchor.height)).toBeGreaterThanOrEqual(0);
+    expect(bounds.y - (anchor.y + anchor.height)).toBeLessThanOrEqual(8);
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(650);
+    await collapseTask.click();
     await capture('team-menu-390-' + mode);
     await trigger.press('Escape');
     await menu.waitFor({ state: 'hidden' });

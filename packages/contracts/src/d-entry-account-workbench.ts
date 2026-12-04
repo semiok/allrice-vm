@@ -171,6 +171,7 @@ export const accountRpcSchema = z
   .strictObject({
     accountId: UuidSchema,
     endpoint: accountRpcEndpointSchema,
+    teamThreadId: UuidSchema.optional(),
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(({ endpoint, envelope }) => {

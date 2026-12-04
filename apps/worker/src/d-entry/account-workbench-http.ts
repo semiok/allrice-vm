@@ -756,9 +756,7 @@ export function createDEntryAccountWorkbenchHandlers(
         active.throwIfAborted();
         if (!response.destroyed) json(response, result);
       } else if (rpc) {
-        const { accountId, endpoint, envelope } = rpc;
-        const input = { accountId, endpoint, envelope };
-        const reply = await document.rpc(login, input, active);
+        const reply = await document.rpc(login, rpc, active);
         const guard = accountResponseGuard.get(reply);
         let writing = false;
         const release = () => {

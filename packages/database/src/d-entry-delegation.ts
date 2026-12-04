@@ -4,6 +4,7 @@ import {
   DEntryDelegationTeamSchema,
   type DEntryAccountHostKey,
   type DEntryDelegationOrigin,
+  type DEntryDelegationTeam,
   type DEntryTaskQueueState,
   type RequestContext,
 } from '@allrice/contracts';
@@ -166,6 +167,7 @@ export async function readDEntryDelegationTeam(
   host: DEntryAccountHostKey,
   threadId: string,
   signal: AbortSignal,
+  publish?: (team: DEntryDelegationTeam) => void,
 ) {
   const deny = () => new DataAccessError('authorization_denied');
   if (
@@ -251,11 +253,15 @@ export async function readDEntryDelegationTeam(
     // root requires the employee's current application plugin grant.
     if (
       !delegated &&
-      !(await readTeamTaskPluginGrant(tx, {
-        ...selected,
-        organizationId: host.organizationId,
-        personId: host.personId,
-      }))
+      !(await readTeamTaskPluginGrant(
+        tx,
+        {
+          ...selected,
+          organizationId: host.organizationId,
+          personId: host.personId,
+        },
+        publish !== undefined,
+      ))
     )
       throw deny();
     const [upstream] = delegated
@@ -283,6 +289,10 @@ export async function readDEntryDelegationTeam(
       q.employee_instance_id as "employeeInstanceId",q.thread_id as "threadId",
       q.native_session_id as "nativeSessionId",q.input->'request'->'content'->0->>'text' as description
       from allrice_d_entry_task_queue q
+      join allrice_d_entry_employee_sessions n on n.thread_id=q.thread_id
+        and n.native_session_id=q.native_session_id and n.vm_id=q.vm_id
+        and n.employee_instance_id=q.employee_instance_id and n.parent_native_session_id is null
+        and n.person_id=q.person_id and n.organization_id=q.organization_id and n.workspace_id=q.workspace_id
       join allrice_chat_sessions s on s.id=q.thread_id and s.owner_id=q.person_id
         and s.organization_id=q.organization_id and s.workspace_id=q.workspace_id
         and s.employee_instance_id=q.employee_instance_id and s.archived_at is null
@@ -306,13 +316,46 @@ export async function readDEntryDelegationTeam(
           description: (member.description ?? '').slice(0, 1000),
         });
     }
+    // For a buffered HTTP response, share-lock the exact roots and their
+    // assignment rows through the synchronous bytes write. Revocation writes
+    // cannot commit between the final authorization read and that write.
+    if (publish) {
+      const rootsToPublish = [
+        ...new Set([
+          selected.threadId,
+          lead.threadId,
+          ...tasks.map((task) => task.threadId),
+        ]),
+      ];
+      const current = await tx`select n.thread_id
+        from allrice_d_entry_employee_sessions n
+        join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
+          and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
+          and s.employee_instance_id=n.employee_instance_id and s.archived_at is null
+          and s.visibility='private' and s.execution_generation='4.0'
+        join allrice_employee_instances i on i.id=n.employee_instance_id
+          and i.owner_id=n.person_id and i.organization_id=n.organization_id and i.workspace_id=n.workspace_id
+          and i.archived_at is null
+        join allrice_employee_assignments a on a.id=i.assignment_id
+          and a.active and a.user_id=n.person_id
+          and a.organization_id=n.organization_id and a.workspace_id=n.workspace_id
+        join allrice_employees e on e.id=a.employee_id and e.status='active'
+          and e.organization_id=n.organization_id and e.workspace_id=n.workspace_id
+        where n.person_id=${host.personId} and n.organization_id=${host.organizationId}
+          and n.vm_id=${host.vmId} and n.parent_native_session_id is null
+          and n.thread_id=any(${rootsToPublish}::uuid[])
+        order by n.thread_id for share of n,s,i,a,e`;
+      if (current.length !== rootsToPublish.length) throw deny();
+    }
     signal.throwIfAborted();
     await assertDEntryAccountHostWriter(tx, host, true, true);
     signal.throwIfAborted();
-    return DEntryDelegationTeamSchema.parse({
+    const board = DEntryDelegationTeamSchema.parse({
       lead,
       leadRunning: activity?.running === true,
       tasks,
     });
+    publish?.(board);
+    return board;
   });
 }

@@ -81,6 +81,11 @@ export interface EmployeeAccountWorkbenchPort {
     id: string,
     signal: AbortSignal,
   ): Promise<DEntryDelegationStatus>;
+  retainTeamHistory?(
+    source: DEntryAccountWorkbenchRoot,
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ): void;
   readDelegationTeam?(
     root: DEntryAccountWorkbenchRoot,
     signal: AbortSignal,

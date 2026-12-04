@@ -117,7 +117,7 @@ export function bindEmployeeDelegationSidebar(
   ctx: Context,
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    'getDirectory' | 'subscribeDirectory' | 'principal'
+    'getDirectory' | 'subscribeDirectory' | 'principal' | 'retainTeamHistory'
   >,
   selection: EmployeeAccountSelection,
   dock: EmployeeTeamTaskDock,
@@ -308,6 +308,7 @@ export function bindEmployeeDelegationSidebar(
                 },
                 { once: true },
               );
+              port.retainTeamHistory?.(target.source.root.target, id, signal);
               const reference = ctx.sessions.retain(id, {
                 source: 'allriceTeamConversation',
                 signal,
