@@ -78,10 +78,7 @@ describe('Codex image transport', () => {
     expect(request).toHaveBeenCalledTimes(1);
     await expect(
       generateCodexImage(models, params, async () => stream([failedImage])),
-    ).resolves.toMatchObject({
-      status: 'unknown',
-      usage: { inputTokens: 3, outputTokens: 2, cachedInputTokens: 1 },
-    });
+    ).resolves.toMatchObject({ status: 'unknown', usage: null });
     await expect(
       generateCodexImage(models, params, async () => stream([completed])),
     ).resolves.toMatchObject({ status: 'unknown', requestId: 'synthetic' });
@@ -171,7 +168,10 @@ describe('Codex image transport', () => {
       generateCodexImage(models, params, async () =>
         stream([output, output, completed]),
       ),
-    ).resolves.toMatchObject({ status: 'unknown', usage: null });
+    ).resolves.toMatchObject({
+      status: 'unknown',
+      usage: { inputTokens: 3, outputTokens: 2, cachedInputTokens: 1 },
+    });
   });
   it.each([
     [

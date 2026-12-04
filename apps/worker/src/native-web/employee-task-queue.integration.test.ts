@@ -32,6 +32,7 @@ import {
 import {
   addEmployeeInstanceModule,
   assertDEntryAccountHostWriter,
+  assertBrandMediaToolSources,
   authenticateSession,
   closeDEntryAuthorityFeeds,
   commandBrandMediaUser,
@@ -5391,6 +5392,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         db,
         { identity, signal },
       );
+      const enterprise = await publishBrandMediaReference(isolated, context);
       const { result } = await commandBrandMediaUser(
         context,
         {
@@ -5403,7 +5405,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             summary: 'Synthetic only',
           },
           sourceRunId: f.historicalRunId,
-          references: [],
+          references: [enterprise.pin],
         },
         db,
         { identity, bindingRevision: module.revision, signal },
@@ -5632,6 +5634,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(readNative()).rejects.toMatchObject({
           code: 'source_unavailable',
         });
+        await db.begin(async (tx) => {
+          const current = await assertBrandMediaToolSources(
+            tx,
+            context,
+            root,
+            active.id,
+          );
+          current?.();
+        });
+        await enterprise.revoke();
+        await expect(
+          db.begin((tx) =>
+            assertBrandMediaToolSources(tx, context, root, active.id),
+          ),
+        ).rejects.toThrow();
         await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
           and owner_id=${root.personId} and instance_id=${root.employeeInstanceId}
