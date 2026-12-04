@@ -6038,6 +6038,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   where organization_id=${organizationId} and workspace_id=${workspaceId}
                     and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}
                     and module_id=${brandMediaRelease.moduleId} returning revision`;
+              async function waitForFocusedRoot(root: {
+                threadId: string;
+                nativeSessionId: string;
+              }) {
+                // A remounted editor can be visible before the Host has
+                // acknowledged the previous restoration. Start each case
+                // with the same committed browser and Host selection.
+                await page.waitForFunction(
+                  ({ threadId, nativeSessionId }) => {
+                    const selected = window.__a6Observed?.inspect() as
+                      { active?: string; account?: string } | undefined;
+                    const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+                    const bound = port
+                      ?.getDirectory()
+                      ?.roots.find((root) => root.target.threadId === threadId);
+                    return (
+                      selected?.active === nativeSessionId &&
+                      selected.account === threadId &&
+                      bound &&
+                      !bound.signal.aborted &&
+                      port?.isHostSelectionCurrent?.(bound.target) === true
+                    );
+                  },
+                  {
+                    threadId: root.threadId,
+                    nativeSessionId: root.nativeSessionId,
+                  },
+                  { timeout: 7_000 },
+                );
+              }
               for (const invalidate of [
                 'silent-revoke',
                 'close-details',
@@ -6050,6 +6080,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'close-opening-panel',
                 'deny-restoration',
               ] as const) {
+                await waitForFocusedRoot(directory.roots[0]!);
                 await unloadBrandThread();
                 const browserRevision = directory.revision;
                 const selectedOnHost = Promise.withResolvers<number>();
@@ -6260,23 +6291,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       modelCarrier!,
                       'setSelection',
                     );
+                    const isRestoration = (request: PlaywrightRequest) =>
+                      request.method() === 'POST' &&
+                      request.url() === selectUrl &&
+                      request.postDataJSON().selection?.threadId === threadId;
                     const restoreReceipt = async (route: Route) => {
-                      if (
-                        route.request().postDataJSON().selection?.threadId !==
-                        threadId
-                      )
+                      if (!isRestoration(route.request()))
                         return route.fallback();
-                      if (invalidate === 'deny-restoration') {
-                        await route.fulfill({ status: 403 });
-                        restoredOnHost.resolve(403);
-                        return;
+                      try {
+                        if (invalidate === 'deny-restoration') {
+                          await route.fulfill({ status: 403 });
+                          restoredOnHost.resolve(403);
+                          return;
+                        }
+                        const reply = await route.fetch();
+                        await route.abort('connectionreset');
+                        restoredOnHost.resolve(reply.status());
+                      } catch (error) {
+                        restoredOnHost.reject(error);
                       }
-                      const reply = await route.fetch();
-                      if (invalidate === 'restore-success')
-                        await route.fulfill({ response: reply });
-                      else await route.abort('connectionreset');
-                      restoredOnHost.resolve(reply.status());
                     };
+                    void restoredOnHost.promise.catch(() => {});
                     try {
                       const before = page.url();
                       const marker = new URL(before);
@@ -6293,6 +6328,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         panel.requested,
                       );
                       await editor(roots[1]!).waitFor();
+                      await waitForFocusedRoot(pendingB);
                       expect(
                         new URL(page.url()).searchParams.get('threadId'),
                       ).toBe(threadId);
@@ -6311,17 +6347,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         (url) => history.replaceState(history.state, '', url),
                         pendingAddress.href,
                       );
-                      await page.route(selectUrl, restoreReceipt);
+                      let receipt = restoredOnHost.promise;
+                      if (invalidate === 'restore-success') {
+                        // Observe the real browser response. Fetching it again
+                        // through a Playwright handler adds a second transport
+                        // to the restoration that this case needs to witness.
+                        receipt = page
+                          .waitForResponse((reply) =>
+                            isRestoration(reply.request()),
+                          )
+                          .then(async (reply) => {
+                            expect(await reply.finished()).toBeNull();
+                            return reply.status();
+                          });
+                        void receipt.catch(() => {});
+                      } else await page.route(selectUrl, restoreReceipt);
                       await closeDetails('数据分析');
                       expect(
                         await waitForAccountFixture(
                           `Host restoration after ${invalidate}`,
-                          restoredOnHost.promise,
+                          whileFixtureOpen(receipt),
                         ),
                       ).toBe(invalidate === 'deny-restoration' ? 403 : 200);
-                      await page.unroute(selectUrl, restoreReceipt);
+                      if (invalidate !== 'restore-success')
+                        await page.unroute(selectUrl, restoreReceipt);
                       if (invalidate === 'restore-success') {
                         await editor(roots[0]!).waitFor();
+                        await waitForFocusedRoot(directory.roots[0]!);
                         expect(hostRestoration).toHaveBeenLastCalledWith(
                           expect.objectContaining({
                             threadId,
@@ -6349,7 +6401,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       );
                     } finally {
                       hostRestoration.mockRestore();
-                      await page.unroute(selectUrl, restoreReceipt);
+                      if (invalidate !== 'restore-success')
+                        await page.unroute(selectUrl, restoreReceipt);
                       await panel.release();
                     }
                   }
