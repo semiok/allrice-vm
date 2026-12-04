@@ -126,7 +126,8 @@ export async function deliverAccountBrandMedia(
       await tx`select pg_advisory_xact_lock(hashtextextended(${'image:' + runId},0))`;
       const [prior] =
         await tx`select status from allrice_image_operations where run_id=${runId}`;
-      if (prior) return null;
+      if (prior)
+        return { state: prior.status === 'failed' ? 'failed' : 'uncertain' };
       const id = randomUUID();
       const imageModel = resolveImageModel(configuration, {});
       await tx`insert into allrice_image_operations
@@ -156,6 +157,7 @@ export async function deliverAccountBrandMedia(
     }),
   );
   if (!claim) return { state: 'uncertain' };
+  if (!('meter' in claim)) return { state: claim.state };
   let settleMeter: typeof claim.meter | undefined = claim.meter;
   let dispatchObserved: boolean | null = false;
   type ProviderReceipt = Pick<CodexImageReceipt, 'usage' | 'requestId'>;

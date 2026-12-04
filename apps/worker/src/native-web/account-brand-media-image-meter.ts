@@ -60,17 +60,19 @@ export async function reconcileAdoptedBrandMediaImage(
         gateway_call: string | null;
         attempt_id: string | null;
         owner_id: string | null;
+        predecessor: boolean | null;
         receipt: ModelAttemptReceipt | null;
       }[]
     >`select i.id,i.error_code,c.id as gateway_call,a.id as attempt_id,
-               a.owner_id,a.receipt from allrice_image_operations i
+               a.owner_id,a.receipt,
+               (c.binding#>>'{vm,vmId}'=${host.vmId}
+                and c.binding#>>'{vm,instanceId}'=${previous.instanceId}
+                and c.binding#>>'{vm,leaseEpoch}'=${String(previous.leaseEpoch)}) as predecessor
+      from allrice_image_operations i
       left join allrice_model_gateway_calls c on c.organization_id=i.organization_id and c.person_id=i.owner_id
         and c.binding#>>'{native,callId}'=i.id::text
         and c.binding#>>'{execution,runId}'=i.run_id::text
         and c.binding->>'allriceThreadRef'=i.session_id::text
-        and c.binding#>>'{vm,vmId}'=${host.vmId}
-        and c.binding#>>'{vm,instanceId}'=${previous.instanceId}
-        and c.binding#>>'{vm,leaseEpoch}'=${String(previous.leaseEpoch)}
       left join allrice_model_gateway_attempts a on a.call_id=c.id and a.person_id=c.person_id
       where i.run_id=${task.id} and i.session_id=${task.threadId}
         and i.organization_id=${host.organizationId} and i.owner_id=${host.personId}
@@ -79,38 +81,46 @@ export async function reconcileAdoptedBrandMediaImage(
     if (!operation) return;
     signal.throwIfAborted();
     const knownUnsent =
-      operation.receipt?.dispatchObserved === false ||
-      (!operation.receipt &&
-        (operation.error_code === brandMediaImageBeforeSend ||
-          !operation.gateway_call));
+      !operation.gateway_call ||
+      (operation.predecessor &&
+        (operation.receipt?.dispatchObserved === false ||
+          (!operation.receipt &&
+            operation.error_code === brandMediaImageBeforeSend)));
     if (
       knownUnsent &&
-      !operation.receipt &&
+      operation.predecessor &&
       operation.attempt_id &&
       operation.gateway_call &&
       operation.owner_id
     ) {
       const store = createPostgresModelGatewayStore(db, undefined, tx);
-      await store.finishAttempt({
-        id: operation.attempt_id,
-        callId: operation.gateway_call,
-        personId: host.personId,
-        ownerId: operation.owner_id,
-        kind: 'model',
-        protocol: 'openai-responses',
-        dispatchObserved: false,
-        httpStatus: null,
-        terminal: null,
-        outcome: 'failed',
-        usage: {
-          inputTokens: null,
-          outputTokens: null,
-          totalTokens: null,
-          cachedInputTokens: null,
-          usageComplete: false,
-          cacheUsageKnown: false,
-        },
-      });
+      if (operation.receipt?.outcome === 'unknown')
+        await store.reconcileOwner(
+          operation.owner_id,
+          'brand-media-before-send:' + previous.attemptId,
+          operation.attempt_id,
+        );
+      else if (!operation.receipt)
+        await store.finishAttempt({
+          id: operation.attempt_id,
+          callId: operation.gateway_call,
+          personId: host.personId,
+          ownerId: operation.owner_id,
+          kind: 'model',
+          protocol: 'openai-responses',
+          dispatchObserved: false,
+          httpStatus: null,
+          terminal: null,
+          outcome: 'failed',
+          usage: {
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: null,
+            cachedInputTokens: null,
+            usageComplete: false,
+            cacheUsageKnown: false,
+          },
+        });
     }
     await tx`update allrice_image_operations
       set status=${knownUnsent ? 'failed' : 'unknown'},completed_at=now(),

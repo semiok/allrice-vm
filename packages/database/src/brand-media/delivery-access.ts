@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { TransactionSql } from 'postgres';
 import {
   BrandMediaAiTicketSchema,
   brandMediaRelease,
@@ -13,10 +12,13 @@ import {
   ReferenceRuntimeError,
   readReferenceSelection,
 } from '../reference-runtime.ts';
-import { workbenchOriginFileAccess } from '../workbench-file-access.ts';
+import {
+  workbenchOriginFileAccess,
+  type FilePolicyDatabase,
+} from '../workbench-file-access.ts';
 
 type FileWalk = {
-  tx: TransactionSql;
+  tx: FilePolicyDatabase;
   checked: Map<string, boolean>;
   visiting: Set<string>;
 };
@@ -25,7 +27,7 @@ const fileWalk = new AsyncLocalStorage<FileWalk>();
 /** Derived drafts keep the authority of their fixed inputs on every file
  * surface, including downloads outside the BrandMedia panel. */
 export function canReadBrandMediaDelivery(
-  tx: TransactionSql,
+  tx: FilePolicyDatabase,
   context: ContentIdentity,
   objectId: string,
   input: unknown,

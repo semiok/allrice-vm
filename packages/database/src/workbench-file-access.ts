@@ -211,16 +211,13 @@ export async function workbenchOriginFileAccess(
   if (origin.brand_media) {
     const { canReadBrandMediaDelivery } =
       await import('./brand-media/delivery-access.ts');
-    const verify = (tx: TransactionSql) =>
-      canReadBrandMediaDelivery(
-        tx,
-        context,
-        origin.id,
-        origin.brand_media!.ticket,
-        lockForWrite,
-      );
-    const permitted =
-      'savepoint' in sql ? await verify(sql) : await sql.begin(verify);
+    const permitted = await canReadBrandMediaDelivery(
+      sql,
+      context,
+      origin.id,
+      origin.brand_media.ticket,
+      lockForWrite,
+    );
     if (!permitted) return denied;
   }
   if (current) {

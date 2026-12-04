@@ -140,6 +140,11 @@ import {
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import {
+  brandMediaImageBeforeSend,
+  openBrandMediaImageMeter,
+  reconcileAdoptedBrandMediaImage,
+} from './account-brand-media-image-meter.js';
+import {
   readAccountGuestSession,
   readCurrentAccountGuestSessionOrigin,
 } from './production-account-control.js';
@@ -6011,6 +6016,50 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           requestId: randomUUID(),
         }),
       ).rejects.toMatchObject({ code: 'generation_busy' });
+      const interrupted = await enqueue({
+        ...imageInput,
+        expectedRevision: (await article()).revision,
+        requestId: randomUUID(),
+      });
+      const interruptedInbox = await interrupted.reserve();
+      await interruptedInbox.accept(randomUUID(), 5);
+      const [previousMeter] = await db<
+        { binding: ModelCallBinding; owner_id: string }[]
+      >`select c.binding,a.owner_id from allrice_model_gateway_calls c
+        join allrice_model_gateway_attempts a on a.call_id=c.id
+        where c.binding#>>'{execution,runId}'=${image.receipt.id}
+          and c.binding->>'model'='gpt-image-2.5-flare'`;
+      if (!previousMeter) throw Error('Missing BrandMedia meter fixture');
+      const operationId = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_image_operations
+          (id,organization_id,workspace_id,owner_id,run_id,session_id,call_id,input_digest,operation,work_model,image_model,status,error_code)
+          values (${operationId},${root.organizationId},${root.workspaceId},${root.personId},
+            ${interrupted.task.id},${interrupted.binding.threadId},'brand-media:ai-image',
+            'fixture-interrupted-before-send','generate','gpt-6.2-sol','gpt-image-2.5-flare',
+            'running',${brandMediaImageBeforeSend})`;
+        await openBrandMediaImageMeter(
+          {
+            ...previousMeter.binding,
+            ownerId: previousMeter.owner_id,
+            allriceThreadRef: interrupted.binding.threadId,
+            execution: {
+              ...previousMeter.binding.execution!,
+              runId: interrupted.task.id,
+            },
+            native: {
+              ...previousMeter.binding.native,
+              sessionId: interrupted.binding.nativeSessionId,
+              rootSessionId: interrupted.binding.nativeSessionId,
+            },
+          },
+          operationId,
+          'gpt-image-2.5-flare',
+          '未送出的配图',
+          signal,
+          tx,
+        );
+      });
       await db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
         where instance_id=${root.employeeInstanceId} and module_id=${brandMediaRelease.moduleId}`;
       await expect(
@@ -6024,6 +6073,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(
         await db`select id from allrice_brand_media_topics where source_run_id=${revoked.task.id}`,
       ).toEqual([]);
+      const successor = await f.takeover(true);
+      await queue.recoverNext(successor);
+      const adopted = await queue.recoverNext(successor);
+      if (adopted?.kind !== 'reconcile')
+        throw Error('Missing adopted BrandMedia image');
+      expect(adopted.task.id).toBe(interrupted.task.id);
+      await reconcileAdoptedBrandMediaImage(successor, adopted.task, signal);
+      await reconcileAdoptedBrandMediaImage(successor, adopted.task, signal);
+      expect(
+        await db`select status,error_code from allrice_image_operations where id=${operationId}`,
+      ).toEqual([{ status: 'failed', error_code: brandMediaImageBeforeSend }]);
+      expect(
+        await db`select a.receipt->>'dispatchObserved' as sent,s.attempt_id as slot
+          from allrice_model_gateway_calls c
+          join allrice_model_gateway_attempts a on a.call_id=c.id
+          left join allrice_model_gateway_slots s on s.attempt_id=a.id
+          where c.binding#>>'{native,callId}'=${operationId}`,
+      ).toEqual([{ sent: 'false', slot: null }]);
+      expect(imageProvider.provider).toHaveBeenCalledOnce();
     } finally {
       try {
         await Promise.all([imageProvider.close(), relay.close()]);
