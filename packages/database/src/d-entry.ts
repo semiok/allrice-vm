@@ -329,12 +329,16 @@ export async function readDEntryEmployeeDirectory(
       return { employees, sessions, revision: policy.revision };
     },
   );
+  const currentPrincipal =
+    !employee || options.accountVmId
+      ? await readContentPrincipal(scope)
+      : undefined;
   const current = employee
     ? sameDEntryIdentity(
         await requireDEntryNativeIdentity(context, selection),
         employee,
       )
-    : Boolean(await readContentPrincipal(scope));
+    : Boolean(currentPrincipal);
   const currentPolicy = await readDEntryReleasePolicy();
   signal.throwIfAborted();
   if (!current || currentPolicy.revision !== result.revision)
@@ -345,5 +349,8 @@ export async function readDEntryEmployeeDirectory(
     viewerId: identity.personId,
     employees: result.employees,
     sessions: result.sessions,
+    ...(options.accountVmId && {
+      writable: currentPrincipal?.writable === true,
+    }),
   };
 }

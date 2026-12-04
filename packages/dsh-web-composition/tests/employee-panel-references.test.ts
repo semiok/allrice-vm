@@ -6,7 +6,12 @@ import {
   apply,
   employeePanelReferences,
 } from '../src/employee-panel-references';
-import { conversationCandidate } from '../src/employee-mention-source';
+import {
+  conversationCandidate,
+  employeeMentionSource,
+  refreshEmployeeMentionRows,
+} from '../src/employee-mention-source';
+import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
 import { createEmployeePanelsDataPort } from '../src/employee-panels-data';
 import type { EmployeePanelsSnapshot } from '../src/employee-panels-port';
 import { syntheticPanelSnapshot } from './fixtures/employee-panels/presentation';
@@ -160,6 +165,141 @@ const fixture = (deferred = false) => {
 };
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('offers the live employee names in the native mention group and rechecks the selected identity', async () => {
+  const manifest = {
+    name: '小明 同事',
+    appearance: { accentColor: 'teal' as const },
+  };
+  const employee = (id: string, name: string) => ({
+    id,
+    instanceId: id,
+    employeeId: id,
+    isDefault: false,
+    currentVersion: { id, manifest: { ...manifest, name } },
+    versions: [],
+  });
+  const workspace: Workspace = {
+    organizationId,
+    workspaceId: panelsWorkspace,
+    viewerId: panelsViewer,
+    employees: [
+      employee(uid(31), manifest.name),
+      employee(uid(32), '小红'),
+      employee(uid(30), '当前员工'),
+    ],
+    employeeProfiles: [],
+    sessions: [],
+    sessionModels: [],
+    canAdminister: false,
+  };
+  let current: Workspace | undefined = workspace;
+  const source = employeeMentionSource((id) =>
+    id === sessionId ? current : undefined,
+  );
+  const request = {
+    position: 'inline' as const,
+    drilled: false,
+    signal: new AbortController().signal,
+  };
+  const session = { sessionId };
+  const candidates = (query: string) =>
+    source.candidates(session, { ...request, query });
+  expect(source).toMatchObject({ trigger: '@', order: -1 });
+  expect((await candidates('')).map(({ name }) => name)).toEqual([
+    '小明 同事',
+    '小红',
+    '当前员工',
+  ]);
+  const shown = await candidates('');
+  expect(refreshEmployeeMentionRows(workspace, shown, '')).toBeUndefined();
+  const remaining = { ...workspace, employees: workspace.employees.slice(1) };
+  const refreshed = refreshEmployeeMentionRows(remaining, shown, '');
+  expect(refreshed).toEqual([
+    { name: '员工名单已更新', section: 'AI 员工' },
+    shown[1],
+    shown[2],
+  ]);
+  expect(refreshEmployeeMentionRows(undefined, shown, '')).toEqual([
+    { name: '员工名单已更新', section: 'AI 员工' },
+  ]);
+  current = { ...workspace, employees: [workspace.employees[2]!] };
+  expect(await candidates('')).toEqual([
+    expect.objectContaining({ section: 'AI 员工', name: '当前员工' }),
+  ]);
+  current = workspace;
+  expect(await candidates('企业资料/')).toEqual([]);
+  const [candidate] = await candidates('小明');
+  expect(candidate).toEqual({
+    section: 'AI 员工',
+    name: '小明 同事',
+    value: uid(31) + ':teal',
+    icon: expect.any(Function),
+  });
+  expect(
+    await source.candidates(session, {
+      ...request,
+      quoted: true,
+      query: '小明 同',
+    }),
+  ).toEqual([
+    expect.objectContaining({ name: '小明 同事', value: uid(31) + ':teal' }),
+  ]);
+  const pick = {
+    session,
+    candidate: candidate!,
+    position: request.position,
+    action: 'pick' as const,
+    via: 'menu' as const,
+    span: { start: 0, end: 3, draftRev: 1 },
+  };
+  expect(source.onPick(pick)).toEqual({ text: '@小明 同事 ' });
+  current = {
+    ...workspace,
+    employees: [employee(uid(31), '明哥'), workspace.employees[1]!],
+  };
+  expect(source.onPick(pick)).toBeUndefined();
+  const [renamed] = await candidates('明哥');
+  expect(source.onPick({ ...pick, candidate: renamed! })).toEqual({
+    text: '@明哥 ',
+  });
+  current = {
+    ...workspace,
+    employees: [employee(uid(33), '企业资料/分析员')],
+  };
+  expect(await candidates('企业资料/')).toEqual([]);
+  expect(
+    await source.candidates(session, {
+      ...request,
+      query: '企业资料/',
+      drilled: true,
+      quoted: true,
+    }),
+  ).toEqual([]);
+  expect(
+    (
+      await source.candidates(session, {
+        ...request,
+        query: '分析员',
+        drilled: true,
+      })
+    ).map(({ name }) => name),
+  ).toEqual(['企业资料/分析员']);
+  current = { ...workspace, employees: [workspace.employees[1]!] };
+  expect(await candidates('小明')).toEqual([]);
+  expect(source.onPick(pick)).toBeUndefined();
+  expect(
+    await source.candidates(
+      { sessionId: 'other-session' as SessionIdOf },
+      {
+        ...request,
+        query: '',
+      },
+    ),
+  ).toEqual([]);
+  current = undefined;
+  expect(await candidates('')).toEqual([]);
+});
 
 it('binds the saved reference to the currently selected root after an in-place switch', async () => {
   const f = fixture();

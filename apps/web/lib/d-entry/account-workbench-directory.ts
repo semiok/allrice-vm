@@ -1,5 +1,4 @@
 import type { DEntrySelectionInput } from '@allrice/contracts';
-import type { Workspace } from '../../app/chatflow/chatflow-types';
 import type {
   AccountWorkbenchDirectory,
   AccountWorkbenchRoot,
@@ -58,7 +57,7 @@ export function createAccountDirectory(
     )
       throw Error('Account directory authority changed');
     if (directory.revision === revision) return true;
-    const workspace: Workspace = {
+    const workspace: AccountWorkbenchDirectory['workspace'] = {
       ...directory.workspace,
       canAdminister: false,
       employeeProfiles: [],

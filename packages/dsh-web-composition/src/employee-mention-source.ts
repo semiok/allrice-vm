@@ -1,4 +1,8 @@
-import type { InputTriggerCandidate } from '@deepseek-ai/dsh-client-ui-input-trigger/client';
+import { createElement } from 'react';
+import type {
+  InputTriggerCandidate,
+  InputTriggerSource,
+} from '@deepseek-ai/dsh-client-ui-input-trigger/client';
 import {
   EmployeeFileMentionPinSchema,
   ReferenceSelectionSchema,
@@ -6,6 +10,18 @@ import {
   type ReferenceRevision,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
+import {
+  employeeChoice,
+  employeeChoiceId,
+  employeeChoices,
+} from '../../../apps/web/app/chatflow/employee-instances';
+import {
+  employeeAccent,
+  employeeAccentStyle,
+} from '../../../apps/web/app/chatflow/employee-navigation';
+import sidebarCss from '../../../apps/web/app/chatflow/employee-sidebar.module.css';
+
 type MentionPage<T, Cursor> = { choices: T[]; next: Cursor | null };
 export async function mentionChoices<T, Cursor>(
   load: (cursor?: Cursor) => Promise<MentionPage<T, Cursor>>,
@@ -29,6 +45,110 @@ export const materialFolder = '企业资料';
 export const materialPath = materialFolder + '/';
 export const filesSection = '文件与文件夹';
 export const nativeReferenceSource = 'reference';
+
+export function isMaterialMentionPath(query: string) {
+  // r1-exempt(format): Routes the fixed virtual materials directory prefix.
+  return query.startsWith(materialPath);
+}
+
+const employeeSection = 'AI 员工';
+const outdatedEmployee: InputTriggerCandidate = {
+  name: '员工名单已更新',
+  section: employeeSection,
+};
+
+const mentionedEmployeeId = (candidate: InputTriggerCandidate) =>
+  candidate.value?.split(':', 1)[0];
+
+function employeeMentionRows(
+  workspace: Workspace | undefined,
+  query: string,
+): InputTriggerCandidate[] {
+  if (!workspace || isMaterialMentionPath(query)) return [];
+  const search = query.toLowerCase();
+  return employeeChoices(workspace).flatMap((employee) => {
+    const { name, appearance } = employee.currentVersion.manifest;
+    if (!name.toLowerCase().includes(search)) return [];
+    const color = employeeAccent(name, appearance?.accentColor);
+    const accent = employeeAccentStyle(name, color);
+    return [
+      {
+        name,
+        section: employeeSection,
+        value: employeeChoiceId(employee) + ':' + color,
+        icon: ({ size = 14 }) =>
+          createElement('span', {
+            className: sidebarCss.initial,
+            style: {
+              ...accent,
+              // Center the compact swatch inside DSH's icon slot.
+              width: size - 4,
+              height: size - 4,
+              borderRadius: 'var(--dsw-radius-xs)',
+            },
+          }),
+      },
+    ];
+  });
+}
+
+export function refreshEmployeeMentionRows(
+  workspace: Workspace | undefined,
+  shown: readonly InputTriggerCandidate[],
+  query: string,
+) {
+  const current = new Map(
+    employeeMentionRows(workspace, query).map((row) => [
+      mentionedEmployeeId(row),
+      row,
+    ]),
+  );
+  const rows = shown.map((previous) => {
+    const id = mentionedEmployeeId(previous);
+    if (!id) return previous;
+    const next = current.get(id);
+    if (!next || next.name !== previous.name) return outdatedEmployee;
+    current.delete(id);
+    return next.value === previous.value ? previous : next;
+  });
+  // A native pick addresses its row by index. Keep existing choices in place.
+  rows.push(...current.values());
+  if (
+    rows.length === shown.length &&
+    rows.every((row, index) => row === shown[index])
+  )
+    return;
+  return rows.some((row) => row.value) ? rows : [outdatedEmployee];
+}
+
+export function employeeMentionSource(
+  currentWorkspace: (sessionId: string) => Workspace | undefined,
+  refreshRows?: (
+    sessionId: string,
+  ) => readonly InputTriggerCandidate[] | undefined,
+): InputTriggerSource {
+  return {
+    trigger: '@',
+    name: 'allrice-ai-employees',
+    order: -1,
+    showGroupTitle: false,
+    async candidates({ sessionId }, { query, signal }) {
+      if (signal.aborted) return [];
+      return (
+        refreshRows?.(sessionId) ??
+        employeeMentionRows(currentWorkspace(sessionId), query)
+      );
+    },
+    onPick({ session, candidate }) {
+      const workspace = currentWorkspace(session.sessionId);
+      const id = mentionedEmployeeId(candidate);
+      if (!workspace || !id) return;
+      const name = employeeChoice(workspace, id)?.currentVersion.manifest.name;
+      if (name === candidate.name) return { text: '@' + name + ' ' };
+    },
+  };
+}
+
 export const materialPin = ReferenceSelectionSchema.pick({
   sourceId: true,
   revisionId: true,
