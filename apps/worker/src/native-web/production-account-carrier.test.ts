@@ -435,6 +435,16 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
           result: { value: { items: [] } },
         });
       }
+      if (changedScope === 'target') {
+        await carrier.delegationTeam?.(context, root.threadId, stop.signal);
+        roster.mockClear();
+        const refreshed = await catalog();
+        expect(accountResponseGuard.has(refreshed)).toBe(false);
+        expect(await publish(refreshed)).toMatchObject({
+          result: { value: { items: allowedRows.slice(0, 1) } },
+        });
+        expect(roster).not.toHaveBeenCalled();
+      }
     } finally {
       stop.abort();
       socketEnd.resolve();

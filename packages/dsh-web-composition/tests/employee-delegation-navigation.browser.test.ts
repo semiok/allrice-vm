@@ -114,7 +114,7 @@ function accountFixture(native: NativeRoot[], crossWorkspace = false) {
             employeeAssignmentId: employees[i]!.id,
             employeeInstanceId,
             employeeVersionId: employees[i]!.currentVersion.id,
-            visibility: 'private',
+            visibility: 'private' as const,
             archivedAt: null,
             updatedAt: '2026-12-03T00:00:00Z',
             ...(i > 0 && { teamSession: true }),
@@ -943,9 +943,18 @@ suite(
                       .locator('[data-team-conversation]:visible')
                       .count(),
                   ).toBe(0);
-                  const reply = page.getByText('A6-b-start A6-b-complete', {
-                    exact: true,
-                  });
+                  const visibleMain = page
+                    .locator(
+                      `[data-conversation-session="${target.nativeSessionId}"]:visible`,
+                    )
+                    .filter({
+                      has: page.locator(
+                        '[data-composer-input][contenteditable="true"]',
+                      ),
+                    });
+                  const reply = visibleMain
+                    .getByText('A6-b-start A6-b-complete', { exact: true })
+                    .filter({ visible: true });
                   await expect.poll(() => reply.count()).toBe(1);
                   await composer(page, target.nativeSessionId).fill(
                     '验证主会话收到新回复',

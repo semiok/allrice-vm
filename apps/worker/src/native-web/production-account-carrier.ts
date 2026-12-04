@@ -1174,19 +1174,23 @@ export function createProductionAccountCarrier(
             const scoped = AbortSignal.any([caller, revoked, focus]);
             const publish = (team: Team, assertLive: () => void) => {
               scoped.throwIfAborted();
-              if (teamCatalog?.signal !== focus)
-                teamCatalog = {
-                  signal: focus,
-                  sessions: new Set(),
-                  crossWorkspace: new Set(),
-                };
-              for (const member of membersOf(team)) {
-                if (member.nativeSessionId === source.nativeSessionId) continue;
-                teamCatalog.sessions.add(member.nativeSessionId);
-                if (member.workspaceId !== input.workspaceId)
-                  teamCatalog.crossWorkspace.add(member.nativeSessionId);
-              }
+              const members = membersOf(team).filter(
+                (member) => member.nativeSessionId !== source.nativeSessionId,
+              );
               deliver?.(team, assertLive);
+              teamCatalog = {
+                signal: focus,
+                sessions: new Set(
+                  members.map((member) => member.nativeSessionId),
+                ),
+                crossWorkspace: new Set(
+                  members
+                    .filter(
+                      (member) => member.workspaceId !== input.workspaceId,
+                    )
+                    .map((member) => member.nativeSessionId),
+                ),
+              };
             };
             await native.assertCurrent(context, scoped);
             if (deliver) await pin(context, source, scoped);
