@@ -975,8 +975,8 @@ suite('U1 Rice full persona from the real employee entry', () => {
           lineHeight: '28px',
           weight: '600',
         });
-        expect(layout.backBounds.width).toBe(32);
-        expect(layout.backBounds.height).toBe(32);
+        expect(layout.backBounds.width).toBe(width < 600 ? 44 : 32);
+        expect(layout.backBounds.height).toBe(width < 600 ? 44 : 32);
         expect(layout.titleBounds.x - layout.backBounds.right).toBe(12);
         expect(layout.titleBounds.y + layout.titleBounds.height / 2).toBe(
           layout.backBounds.y + layout.backBounds.height / 2,
@@ -1060,11 +1060,12 @@ suite('U1 Rice full persona from the real employee entry', () => {
             `rice-editor-${width}-${dark ? 'dark' : 'light'}.png`,
           ),
         });
-        // The native dialog keeps its focus trap and footer while only the
-        // edit fieldset scrolls in a short viewport. No product CSS is replaced.
+        // The shared dialog retains focus and its pinned footer as the fields scroll.
         await f.page.setViewportSize({ width, height: 480 });
         await paint(editor);
-        const fields = editor.locator('form > fieldset'),
+        const fields = editor
+            .locator('form > div')
+            .filter({ has: editor.locator('fieldset') }),
           footer = editor.locator('footer'),
           saveButton = editor.getByRole('button', {
             name: '保存',

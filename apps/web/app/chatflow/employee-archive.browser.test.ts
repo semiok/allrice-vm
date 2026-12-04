@@ -20,6 +20,8 @@ import type {
 } from '../../../worker/node_modules/playwright-core/index.js';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
 
+import { registerEmployeeManagementBrowserCases } from '../../../../packages/dsh-web-composition/tests/employee-management.browser-cases';
+
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe.sequential
@@ -46,6 +48,7 @@ async function expectMobileRoot(dialog: Locator) {
     return {
       x: rect.x,
       y: rect.y,
+      gutter: innerWidth <= 600 ? 16 : 24,
       width: rect.width,
       height: rect.height,
       viewportWidth: document.documentElement.clientWidth,
@@ -57,14 +60,16 @@ async function expectMobileRoot(dialog: Locator) {
     };
   });
   expect(geometry.preset).toBe('default');
-  expect(geometry.width).toBe(Math.min(560, geometry.viewportWidth - 32));
+  expect(geometry.width).toBe(
+    Math.min(560, geometry.viewportWidth - geometry.gutter * 2),
+  );
   expect(geometry.x + geometry.width / 2).toBeCloseTo(
     geometry.viewportWidth / 2,
     0,
   );
-  expect(geometry.y).toBeGreaterThanOrEqual(16);
+  expect(geometry.y).toBeGreaterThanOrEqual(geometry.gutter);
   expect(geometry.y + geometry.height).toBeLessThanOrEqual(
-    geometry.viewportHeight - 16,
+    geometry.viewportHeight - geometry.gutter,
   );
   expect(geometry.radius).toBe('28px');
   expect(geometry.font).toBe('20px');
@@ -88,19 +93,20 @@ async function expectMobileConfirmation(dialog: Locator) {
       font: getComputedStyle(node.querySelector('h2')!).fontSize,
       line: getComputedStyle(node.querySelector('h2')!).lineHeight,
       buttons: [...node.querySelectorAll('footer button')].map(
-        (button) => button.getBoundingClientRect().height,
+        (button) => getComputedStyle(button, '::before').height,
       ),
     };
   });
   expect(card.preset).toBe('confirm');
-  expect(card.left).toBe(16);
-  expect(card.right).toBe(16);
-  expect(card.width).toBe(card.layoutWidth - 32);
-  expect(card.height).toBeLessThan(card.layoutHeight - 32);
+  const gutter = card.windowWidth <= 600 ? 16 : 24;
+  expect(card.width).toBe(Math.min(528, card.layoutWidth - gutter * 2));
+  expect(card.left).toBeCloseTo((card.layoutWidth - card.width) / 2, 0);
+  expect(card.right).toBeCloseTo(card.left, 0);
+  expect(card.height).toBeLessThan(card.layoutHeight - gutter * 2);
   expect(card.radius).toBe('28px');
   expect(card.font).toBe('20px');
   expect(card.line).toBe('28px');
-  expect(card.buttons).toEqual([32, 36]);
+  expect(card.buttons).toEqual(['32px', '36px']);
   console.info('U1 archive mobile confirmation geometry', JSON.stringify(card));
 }
 function instance(n: number, archived = false) {
@@ -1217,7 +1223,12 @@ suite('U1 employee archive lifecycle', () => {
             height: rect.height,
           };
         });
-        expect(clearance.height).toBeGreaterThanOrEqual(36);
+        expect(clearance.height).toBeGreaterThanOrEqual(32);
+        expect(
+          await archive.evaluate(
+            (node) => getComputedStyle(node, '::before').height,
+          ),
+        ).toBe('32px');
         expect(clearance.bottom).toBeGreaterThanOrEqual(16);
         expect(clearance.top).toBeGreaterThanOrEqual(0);
         await page.screenshot({
@@ -1358,11 +1369,7 @@ suite('U1 employee archive lifecycle', () => {
             await confirm
               .getByRole('button', { name: '取消', exact: true })
               .click();
-          else
-            await confirm
-              .locator('..')
-              .locator(':scope > [aria-hidden="true"]')
-              .click({ position: { x: 2, y: 2 } });
+          else await f.page.mouse.click(2, 2);
           const returned = f.page.getByRole('dialog', {
             name: '流程哥员工详情',
             exact: true,
@@ -2252,6 +2259,8 @@ suite('U1 employee archive lifecycle', () => {
         '复制对话编号',
       ]);
       await f.page.keyboard.press('Escape');
+      await f.page.getByRole('menuitem').waitFor({ state: 'hidden' });
+      expect(await dialog.isVisible()).toBe(true);
       await row.getByText('保留的员工旧对话', { exact: true }).click();
       await f.page.getByText('撤回员工的旧对话正文', { exact: true }).waitFor();
       await f.page
@@ -2279,6 +2288,7 @@ suite('U1 employee archive lifecycle', () => {
       const dialog = f.page.getByRole('dialog', {
         name: '已归档',
         exact: true,
+        includeHidden: true,
       });
       await dialog.getByRole('tab', { name: '对话', exact: true }).click();
       const row = dialog.locator(`[data-row-key="session:${id(1)}"]`);
@@ -2526,7 +2536,7 @@ suite('U1 employee archive lifecycle', () => {
     }
   });
 
-  it('uses the approved full-screen archive root through the 641 to 700 px mobile breakpoint', async () => {
+  it('uses the shared workbench presets at the former full-screen breakpoint', async () => {
     const f = await fixture({ width: 680 });
     try {
       const confirm = await f.begin();
@@ -2574,8 +2584,8 @@ suite('U1 employee archive lifecycle', () => {
         expect(paint.background).not.toBe('rgb(255, 255, 255)');
         expect(paint.color).not.toBe(paint.background);
         expect(paint.width).toBeLessThanOrEqual(paint.viewport);
-        expect(paint.headingFont).toBe('16px');
-        expect(paint.headingLine).toBe('24px');
+        expect(paint.headingFont).toBe('20px');
+        expect(paint.headingLine).toBe('28px');
         if (width === 390) await expectMobileRoot(dialog);
         await dialog.screenshot({
           path: resolve(evidence, `archive-employees-dark-${width}.png`),
@@ -2586,3 +2596,6 @@ suite('U1 employee archive lifecycle', () => {
     },
   );
 });
+
+if (process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1')
+  registerEmployeeManagementBrowserCases();

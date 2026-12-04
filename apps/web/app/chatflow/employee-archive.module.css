@@ -62,6 +62,10 @@
   overflow: visible;
   scrollbar-gutter: auto;
 }
+.conversations [role='treeitem'][data-row-key^='workspace:'] {
+  min-height: 36px;
+  padding: var(--ar-space-1) var(--ar-space-2);
+}
 .conversations [role='treeitem'][data-row-key^='workspace:'] > span:first-child,
 .conversations
   [role='treeitem'][data-row-key^='workspace:']

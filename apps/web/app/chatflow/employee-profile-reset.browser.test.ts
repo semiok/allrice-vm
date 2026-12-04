@@ -250,8 +250,8 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(await success.locator('header button').count()).toBe(1);
         const back = await success.locator('header button').boundingBox();
         expect(back).not.toBeNull();
-        expect(back!.width).toBe(32);
-        expect(back!.height).toBe(32);
+        expect(back!.width).toBe(width === 390 ? 44 : 32);
+        expect(back!.height).toBe(width === 390 ? 44 : 32);
         const box = await success.boundingBox();
         expect(box).not.toBeNull();
         expect(await success.getAttribute('data-size')).toBe('default');

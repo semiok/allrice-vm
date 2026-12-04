@@ -229,7 +229,12 @@ export function EmployeeArchiveDialog({
         disablePointerDismissal={busy || sessionArchive.dialogOpen}
         onOpenChange={(open, event) => {
           if (open) return;
-          if (busy || sessionArchive.dialogOpen) event.cancel();
+          const menuOwnsEscape =
+            event.reason === 'escape-key' &&
+            event.event.target instanceof Element &&
+            event.event.target.closest('[role="menu"]');
+          if (busy || sessionArchive.dialogOpen || menuOwnsEscape)
+            event.cancel();
           else close();
         }}
       >

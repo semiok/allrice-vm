@@ -55,13 +55,15 @@ export function EmployeeDetailsModal({
   const portal = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const dismiss = useRef<HTMLButtonElement>(null);
+  const editing = !!onBack;
   useLayoutEffect(() => {
-    if (focusEditor) {
-      popup.current
-        ?.querySelector<HTMLElement>('[data-employee-name]')
-        ?.focus({ preventScroll: true });
-    }
-  }, [focusEditor]);
+    const dialog = popup.current;
+    if (!dialog) return;
+    const target = focusEditor
+      ? dialog.querySelector<HTMLElement>('[data-employee-name]')
+      : dismiss.current;
+    target?.focus({ preventScroll: true });
+  }, [editing, focusEditor]);
   return (
     <>
       <div ref={portal} />
