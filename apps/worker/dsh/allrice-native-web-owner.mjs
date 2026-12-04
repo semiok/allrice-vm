@@ -465,6 +465,7 @@ async function observePromptOrigins(
   purpose,
   delegations,
   signal,
+  canCompactBeforeStep = () => false,
 ) {
   if (
     !Number.isSafeInteger(cursor) ||
@@ -510,8 +511,20 @@ async function observePromptOrigins(
       !origin.prompts.length &&
       isNativeOrdinaryRoot(header)
     ) {
-      const waiting = delegations.pendingTeamPrompts(live, turn);
-      if (waiting?.length)
+      // rc.2 can compact in pre-step after the inbox claims the current
+      // prompt and before it writes user/message. A4 still requires the
+      // current acceptance of this exact occurrence.
+      const bracket = observed.events[cursor];
+      const claimed =
+        bracket?.type === 'compaction/start' && bracket.data.turn === turn
+          ? delegations.pendingCompactionPrompt(live, turn)
+          : null;
+      const direct = claimed && canCompactBeforeStep(claimed) ? claimed : null;
+      const waiting = direct
+        ? null
+        : delegations.pendingTeamPrompts(live, turn);
+      if (direct) origin = { ...origin, prompts: [direct] };
+      else if (waiting?.length)
         origin = {
           ...origin,
           prompts: waiting,
@@ -1550,6 +1563,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
           id,
           key,
           existing,
+          allowPreStepCompaction: value.allowPreStepCompaction === true,
           handlerRecords: 0,
           registryResult: false,
           memoryReplies: new Map(),
@@ -1623,6 +1637,29 @@ export function observeNativePrompts(scope, lifetime, capture) {
   };
   return Object.assign(read, {
     attest,
+    canCompactBeforeStep(occurrence) {
+      const {
+        sessionId,
+        parentSessionId,
+        scopeId,
+        requestId,
+        messageId,
+        turn,
+      } = occurrence;
+      if (parentSessionId !== undefined) return false;
+      const group = sources.get(
+        sourceKey(sessionId, parentSessionId, scopeId, requestId),
+      );
+      return (
+        group?.size === 1 &&
+        [...group].some(
+          (observer) =>
+            observer.allowPreStepCompaction &&
+            observer.itemId === messageId &&
+            observer.turn === turn,
+        )
+      );
+    },
     hasVocationalClaim(session, origin) {
       const occurrence = origin?.request?.human?.occurrence;
       if (
@@ -1769,6 +1806,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       session,
       claims.map(({ origin }) => origin),
     )?.prompts;
+  }
+
+  function pendingCompactionPrompt(session, turn) {
+    const state = turns.get(original(session));
+    return state && state.turn === turn ? (state.preStepPrompt ?? null) : null;
   }
 
   function pendingSubagentPrompts(session, turn) {
@@ -1968,11 +2010,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       if (state?.turn !== turn) return;
       if (record) state.claimed.set(message.id, record);
       if (!isNativeOrdinaryRoot(session.header)) return;
+      const direct = nativePromptOccurrence(session, message, turn);
+      // An undefined slot has seen no claim. Any competing input closes it.
+      state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;
       if (message.source?.kind === 'schedule') state.brandMediaBlocked = true;
       if (readScheduledMessage(message)) {
         state.firstInput ??= 'schedule';
       } else if (nativeOriginInput(message.source)) {
-        const direct = nativePromptOccurrence(session, message, turn);
         state.firstInput ??= direct === null ? 'delegated' : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
         else {
@@ -2009,6 +2053,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       }
       const state = turns.get(session);
       if (!state) return;
+      if (event.type === 'step/start' && event.data.turn === state.turn)
+        state.preStepPrompt = null;
       if (event.type === 'turn/end') {
         if (event.data.turn === state.turn) {
           state.stop.abort();
@@ -2178,6 +2224,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     root,
     claimed,
     isTeamRelay,
+    pendingCompactionPrompt,
     pendingTeamPrompts,
     pendingSubagentPrompts,
     claimedSubagentEpoch: (session, message, turn) =>
@@ -2815,6 +2862,7 @@ export function applyNativeWebOwner(
                   value.purpose,
                   delegations,
                   globalThis.AbortSignal.any([found.signal, request.signal]),
+                  promptFacts.canCompactBeforeStep,
                 );
                 if (!origin || !current())
                   return new globalThis.Response(null, { status: 404 });

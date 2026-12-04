@@ -56,7 +56,11 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
   issue: DEntryPrincipalIssue,
   context: RequestContext,
   requestId: string,
-  features: Readonly<{ memory: boolean; vocational?: boolean }>,
+  features: Readonly<{
+    memory: boolean;
+    vocational?: boolean;
+    allowPreStepCompaction?: boolean;
+  }>,
   signal: AbortSignal,
   send: (
     scope: DEntryPrincipalControlScope,
@@ -83,6 +87,9 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
         scopeId: issue.scopeId,
         requestId,
         sessionId: issue.root.nativeSessionId,
+        ...(features.allowPreStepCompaction && {
+          allowPreStepCompaction: true as const,
+        }),
       },
       owner.revoked,
       features.memory,

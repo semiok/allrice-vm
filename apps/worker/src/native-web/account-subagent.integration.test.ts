@@ -42,16 +42,19 @@ import {
 import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
+  createDshGatewayProvider,
   createModelGateway,
   createOwnedModelTransport,
   createPostgresModelGatewayStore,
   selectScopedModel,
   type GatewayModelInput,
+  type GatewayProvider,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import {
   ReasoningEffortId,
+  resolveRetryPolicy,
   ToolCallId,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
@@ -72,8 +75,10 @@ import type { ProductionAccountModelOwner } from '../person-vm/production-accoun
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
+import type { NativeInboxLookup } from './account-guest-control.js';
 import { resolveAccountModelRoute } from './account-model-selection.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
+import { createAccountTaskObserver } from './account-task-observer.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import {
@@ -225,15 +230,23 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const fallback = { provider, model: 'gpt-6.1-sol' };
       const { connectionId } = (await readPlatformModelSettings(db))
         .configuration;
-      const option = { connectionId, reasoningEffort: 'high' as const };
+      const option = {
+        connectionId,
+        reasoningEffort: selected.reasoningEffort,
+      };
       await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
       const modelInfo = (id: string) => ({
         provider,
         id,
         name: id,
+        defaultMaxTokens: 512,
+        context: { contextWindow: 110_000 },
         reasoning: {
-          efforts: [{ id: ReasoningEffortId('high'), name: '高' }],
-          defaultEffort: ReasoningEffortId('high'),
+          efforts: ['low', 'high', 'xhigh'].map((id) => ({
+            id: ReasoningEffortId(id),
+            name: id,
+          })),
+          defaultEffort: ReasoningEffortId('low'),
         },
       });
       const billed = createServer((request, response) => {
@@ -265,6 +278,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const result = deferred<number>();
       const calls = new Map<string, ModelCallBinding>();
       const childCalls: ModelCallBinding[] = [];
+      const compactions: ModelCallBinding[] = [];
       let peakChildSlots = 0;
       const rootTools: string[][] = [];
       const rootCursors: number[] = [];
@@ -272,6 +286,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let accepting: Promise<void> | undefined;
       let startChildren = false;
       let dispatchedChildren = false;
+      let denyAssistantReference = false;
+      const blockedCompaction = { armed: false, started: deferred() };
       let summary = '';
       const reinstallation = {
         active: false,
@@ -285,6 +301,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       const restoredReply = '热重装最终答案：4';
       const ordinaryReply = '普通对话已完成。';
+      const compactedSummary = '保留批号 A52 和观察值 37。';
       let parallelListId: string | undefined;
       let droppedTeamReads = 0;
       let dropTeamRecheck = false;
@@ -301,13 +318,54 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           argumentsDelta: JSON.stringify(args),
         };
       }
+      // Keep the deterministic model responses while exercising the real
+      // Host provider's request preparation ahead of the billed fixture.
+      function withNativePreparation(
+        upstream: GatewayProvider,
+      ): GatewayProvider {
+        return {
+          ...upstream,
+          stream(call, input, active, onError) {
+            const prepared = createDshGatewayProvider(
+              {
+                async prepareCall(config) {
+                  return {
+                    config,
+                    adapterDefaults: {},
+                    retryPolicy: resolveRetryPolicy(
+                      { mode: 'normal', maxRetries: 0 },
+                      'native fixture',
+                    ),
+                    stream: (request) => upstream.stream(call, request, active),
+                  };
+                },
+              },
+              {
+                provider,
+                model,
+                transport: 'sse',
+                classify: upstream.classify,
+              },
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              async () => modelInfo(model),
+            );
+            return prepared.stream(call, input, active, onError);
+          },
+        };
+      }
       const gatewayStore = createPostgresModelGatewayStore(db);
       const server = createServer((request, response) => {
         const lifetime = new AbortController();
         response.once('close', () => lifetime.abort());
         const active = AbortSignal.any([lifetime.signal, signal]);
         void (async () => {
-          if (request.url === '/v1/reference') {
+          if (
+            request.url === '/v1/reference' ||
+            request.url === '/v1/reference/compaction'
+          ) {
             if (!armed) throw Error('Missing armed A4 task');
             const task = armed;
             accepting ??= (async () => {
@@ -327,7 +385,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               rootCursors.push(accepted.cursor);
             })();
             await accepting;
-            const resolved = await resolveReference(request, binding, active);
+            if (denyAssistantReference && request.url === '/v1/reference') {
+              response.writeHead(403).end();
+              return;
+            }
+            const resolve = attached.references?.find(
+              ({ path }) => path === request.url,
+            )?.resolve;
+            if (!resolve) throw Error('Missing production reference route');
+            const resolved = await resolve(request, binding, active);
             await resolved.dispatch(response, active);
             // Lose both Team recheck replies after the reference is issued.
             // The child turns and native list result have already succeeded.
@@ -548,22 +614,41 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           throw Error('Missing native control result for ' + command);
         return reply.value;
       }
+      function readInboxFor(
+        id: string,
+        wanted: NativeInboxLookup,
+        active: AbortSignal,
+      ) {
+        return readControl('read-inbox', { id, ...wanted }, active) as Promise<{
+          messageId: string;
+          cursor: number;
+          terminal: 'succeeded' | 'failed' | null;
+        } | null>;
+      }
       function readInbox(
         requestId: string,
         scopeId: string,
         active: AbortSignal,
       ) {
-        return readControl(
-          'read-inbox',
-          {
-            id,
-            requestId,
-            scopeId,
-            source: 'prompt',
-          },
+        return readInboxFor(
+          id,
+          { requestId, scopeId, source: 'prompt' },
           active,
-        ) as Promise<{ messageId: string; cursor: number } | null>;
+        );
       }
+      const observeTask = createAccountTaskObserver({
+        host,
+        readInbox: readInboxFor,
+        readCheckpoint: async () => null,
+        readTeam: async () => ({ busy: false, revision: 0 }),
+        readActivity: (root, active, purpose) =>
+          fixture.owner.readNativeActivity(
+            (checking) => fixture.current(context!, binding, checking),
+            active,
+            root,
+            purpose,
+          ),
+      });
       const workspaceCwd = await realpath(dirname(fixture.launch.auth.dshHome));
       const sessions: DEntryEmployeeSessionNativePort = {
         async inspect(nativeSessionId, workspaceId, active) {
@@ -639,10 +724,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             transaction,
           ) {
             expect(call.accountModelSelection).toEqual(option);
-            expect(effort).toBe('high');
+            if (call.native.attemptKind === 'assistant')
+              expect(effort).toBe(selected.reasoningEffort);
             return withDEntryAccountModelPoolDispatch(
               root,
-              { connectionId, model, reasoningEffort: 'high' },
+              { ...option, model },
               active,
               (tx) =>
                 withDEntryAccountFirstModelDispatch(
@@ -665,7 +751,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
         admission: new FixtureAdmission().injection,
         store: gatewayStore,
-        provider: {
+        provider: withNativePreparation({
           classify(input) {
             return String(input instanceof Request ? input.url : input) ===
               upstream
@@ -679,10 +765,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               model,
               employeeInstanceId: employee.id,
             });
+            const maintenance = call.native.attemptKind === 'compaction';
+            expect(input.reasoningEffort).toBe(
+              maintenance ? 'low' : selected.reasoningEffort,
+            );
             const wire = await fetch(upstream, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ model: call.model }),
+              body: JSON.stringify({
+                model: call.model,
+                reasoning_effort: input.reasoningEffort,
+              }),
               signal: active,
             });
             if (!wire.ok) throw Error('Unexpected isolated provider status');
@@ -691,7 +784,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             const messages = JSON.stringify(input.messages);
             let chunks: StreamChunk[];
-            if (call.native.parentSessionId) {
+            if (maintenance) {
+              expect(input.purpose).toBe('compaction');
+              compactions.push(call);
+              chunks = [
+                {
+                  type: 'text-delta',
+                  index: 0,
+                  text: compactedSummary,
+                },
+              ];
+            } else if (call.native.parentSessionId) {
               expect(schemas).not.toContain('subagent');
               expect(schemas).not.toContain(DEntryDelegationToolName);
               expect(schemas).not.toContain(employeeSkillAuthorTool);
@@ -829,6 +932,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                 }
               } else if (!startChildren) {
+                if (compactions.length)
+                  expect(messages).toContain(compactedSummary);
                 chunks = [
                   { type: 'text-delta', index: 0, text: ordinaryReply },
                 ];
@@ -881,6 +986,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             }
             await wire.text();
+            if (maintenance && blockedCompaction.armed) {
+              blockedCompaction.started.resolve();
+              await waitForPromptFact(new Promise<never>(() => {}), active);
+            }
             yield* chunks;
             yield {
               type: 'usage',
@@ -891,7 +1000,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               reason: { kind: 'name' in chunks[0]! ? 'tool-calls' : 'stop' },
             };
           },
-        },
+        }),
       });
       cleanup.push(() => gateway.close());
       type Attach = typeof modelExecution.attach;
@@ -938,12 +1047,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       );
       cleanup.push(() => attached.close());
-      const resolve = attached.references?.find(
-        ({ path }) => path === '/v1/reference',
-      )?.resolve;
-      if (!resolve) throw Error('Missing production reference route');
-      const resolveReference = resolve;
-
       async function prompt(
         text: string,
         expected?: {
@@ -951,6 +1054,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           completion: Promise<number>;
           persisted?: { reply: string; toolCallId(): string | undefined };
         },
+        terminalReason: 'completed' | 'error' | 'aborted' = 'completed',
       ) {
         const rootRequests = rootTools.length;
         const requestId = randomUUID();
@@ -985,7 +1089,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           issue,
           context!,
           requestId,
-          { vocational: true, memory: false },
+          { vocational: true, memory: false, allowPreStepCompaction: true },
           AbortSignal.any([signal, dispatch.signal]),
           async (scope, observer) => {
             await scope.invoke(
@@ -1001,6 +1105,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             const messageId = await observer.readInsertedMessageId(signal);
             if (!messageId) throw Error('Missing native input message');
+            if (terminalReason === 'aborted') {
+              await waitForPromptFact(
+                Promise.race([
+                  blockedCompaction.started.promise,
+                  error.promise,
+                ]),
+                AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+              );
+              await scope.invoke(
+                {
+                  endpoint: 'session/cancel',
+                  scopeId: issue.scopeId,
+                  args: TYPERT_REMOTE.methods['session/cancel']
+                    .input({ strict: true })
+                    .create()
+                    .parse({ request: { sessionId: id } }),
+                },
+                signal,
+              );
+            }
             return {
               kind: 'accepted' as const,
               settled: observer.settled,
@@ -1040,19 +1164,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
             `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
           ).resolves.toBe(expected.value);
-        if (!expected || expected.persisted)
+        if (terminalReason !== 'aborted' && (!expected || expected.persisted))
           await expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
-            reason: { kind: 'completed' },
-            reply: expected?.persisted?.reply ?? ordinaryReply,
+            reason: { kind: terminalReason },
+            reply:
+              terminalReason === 'completed'
+                ? (expected?.persisted?.reply ?? ordinaryReply)
+                : null,
           });
         expect(
-          rootTools.length,
+          rootTools.length > rootRequests,
           JSON.stringify({
             title: text,
             diagnostics: fixture.nativeDiagnostics(),
             accepted: await readInbox(requestId, issue.scopeId, signal),
           }),
-        ).toBeGreaterThan(rootRequests);
+        ).toBe(terminalReason === 'completed');
         const journalOwner = {
           ...binding,
           vmInstanceId: binding.instanceId,
@@ -1088,7 +1215,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 async () => {
                   const terminal = await readTerminal();
                   return (
-                    terminal?.reason === 'completed' &&
+                    terminal?.reason ===
+                      (candidate.runId === task.id
+                        ? terminalReason
+                        : 'completed') &&
                     publishDEntryNativeRunTerminal(
                       candidate,
                       terminal,
@@ -1121,9 +1251,47 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           }
         }
-        expect(
-          await queue.terminal(host, task, 'succeeded', randomUUID()),
-        ).toBe(true);
+        if (terminalReason === 'completed') {
+          expect(
+            await queue.terminal(host, task, 'succeeded', randomUUID()),
+          ).toBe(true);
+        } else {
+          const accepted = await readInbox(requestId, issue.scopeId, signal);
+          if (!accepted) throw Error('Missing accepted native prompt');
+          const currentTask = await queue.readModelAdmission(
+            host,
+            root,
+            'prompt',
+            accepted.messageId,
+            accepted.cursor,
+          );
+          if (!currentTask) throw Error('Missing running A4 prompt');
+          let observation: Awaited<ReturnType<typeof observeTask>> | undefined;
+          await expect
+            .poll(async () => {
+              observation = await observeTask(currentTask, signal);
+              return observation;
+            })
+            .toMatchObject({
+              kind: 'failed',
+              acceptance: {
+                messageId: ack.messageId,
+                cursor: accepted.cursor,
+              },
+            });
+          if (observation?.kind !== 'failed')
+            throw Error('Missing failed native prompt');
+          expect(
+            await queue.terminal(
+              host,
+              currentTask,
+              observation.kind,
+              observation.receiptId,
+              observation.acceptance,
+            ),
+          ).toBe(true);
+        }
+        return ack.messageId;
       }
       const pluginScope = { ...identity, threadId: null };
       await changeTeamTaskPlugin(
@@ -1288,6 +1456,77 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         },
       ]);
+      reinstallation.active = false;
+      // Cross the native token-meter pressure threshold only after the second
+      // long prompt. The following turn starts compression before step/start.
+      const history = ' Batch A52 reports observation value 37.'.repeat(2500);
+      await prompt('第一份观测。' + history);
+      await prompt('第二份观测。' + history);
+      expect(compactions).toHaveLength(0);
+      const messageId = await prompt('继续讨论刚才的批次。');
+      expect(compactions).toHaveLength(1);
+      expect(compactions[0]).toMatchObject({
+        execution: { runId: armed!.id },
+        native: { attemptKind: 'compaction', sessionId: id },
+      });
+      const trace = await readControl(
+        'fixture-subagent-turn',
+        { id, messageId, readPreStepCompaction: true },
+        signal,
+      );
+      expect(trace).toMatchObject({
+        preStepCompaction: [
+          { type: 'compaction/start', id: expect.any(String), error: null },
+          { type: 'compaction/summary', id: expect.any(String), error: null },
+          { type: 'compaction/end', id: expect.any(String), error: null },
+        ],
+      });
+      const { preStepCompaction } = trace as {
+        preStepCompaction: { id: string }[];
+      };
+      expect(new Set(preStepCompaction.map(({ id }) => id)).size).toBe(1);
+      expect(
+        await db`select a.receipt from allrice_model_gateway_attempts a
+          join allrice_model_gateway_calls c on c.id=a.call_id
+          where c.person_id=${user} and c.binding->'execution'->>'runId'=${armed!.id}
+            and c.binding->'native'->>'attemptKind'='compaction'`,
+      ).toMatchObject([
+        {
+          receipt: {
+            dispatchObserved: true,
+            outcome: 'closed',
+            usage: { totalTokens: 22, usageComplete: true },
+          },
+        },
+      ]);
+      await prompt('补充观测。' + history);
+      denyAssistantReference = true;
+      await prompt('继续讨论，并模拟回复引用被拒。', undefined, 'error');
+      expect(compactions).toHaveLength(2);
+      expect(compactions[1]!.execution.runId).toBe(armed!.id);
+      expect(
+        await db`select state from allrice_runs where id=${armed!.id}`,
+      ).toEqual([{ state: 'failed' }]);
+      denyAssistantReference = false;
+      await prompt('新增观测。' + history);
+      blockedCompaction.armed = true;
+      const canceled = await prompt(
+        '在压缩中取消此请求。',
+        undefined,
+        'aborted',
+      );
+      expect(
+        await readControl(
+          'fixture-subagent-turn',
+          { id, messageId: canceled },
+          signal,
+        ),
+      ).toBeNull();
+      expect(compactions).toHaveLength(3);
+      expect(compactions[2]!.execution.runId).toBe(armed!.id);
+      expect(
+        await db`select state from allrice_runs where id=${armed!.id}`,
+      ).toEqual([{ state: 'canceled' }]);
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();
