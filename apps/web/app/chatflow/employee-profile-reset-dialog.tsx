@@ -41,8 +41,9 @@ export function EmployeeProfileResetDialog({
   const pending = phase === 'pending';
   const success = phase === 'success';
   useLayoutEffect(() => {
-    if (success) primary.current?.focus({ preventScroll: true });
-  }, [success]);
+    if (phase === 'success') primary.current?.focus({ preventScroll: true });
+    if (phase === 'rejected') cancel.current?.focus({ preventScroll: true });
+  }, [phase]);
 
   return (
     <Dialog

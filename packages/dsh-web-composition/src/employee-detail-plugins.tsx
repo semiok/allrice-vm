@@ -435,7 +435,7 @@ export function bindEmployeeDetailPlugins(
     >({});
     const [refresh, setRefresh] = useState(0);
     const [teamRoot, setTeamRoot] = useState<EmployeeAccountActiveRoot>();
-    const teamLayer = useRef<HTMLDivElement>(null);
+    const [teamLayer, setTeamLayer] = useState<HTMLDivElement | null>(null);
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
     const brandDirectoryRevision = useRef(0);
@@ -785,74 +785,76 @@ export function bindEmployeeDetailPlugins(
         {canShowTeam &&
           teamState &&
           createPortal(
-            <div ref={teamLayer} className={css.teamLayer}>
+            <div ref={setTeamLayer} className={css.teamLayer}>
               <div
                 className={css.teamMask}
                 aria-hidden="true"
                 onClick={() => closeTeam()}
               />
-              <Dialog
-                open
-                disablePointerDismissal
-                onOpenChange={(open) => {
-                  if (!open) closeTeam();
-                }}
-              >
-                <DialogContent aria-modal="true" container={teamLayer}>
-                  <DialogHeader className={css.teamHeader}>
-                    <div>
-                      <DialogTitle className={css.teamTitle}>
-                        团队任务
-                      </DialogTitle>
-                      <DialogDescription>
-                        让当前员工请同事帮忙，并在对话里汇总结果。
-                      </DialogDescription>
-                    </div>
-                    <IconButton aria-label="关闭" onClick={() => closeTeam()}>
-                      <IconCloseOutlineRegular size={16} />
-                    </IconButton>
-                  </DialogHeader>
-                  <DialogBody className={css.teamContent}>
-                    {teamState.busy && !teamState.granted && (
-                      <p role="status">正在核对团队任务权限…</p>
-                    )}
-                    <Switch
-                      checked={teamEnabled}
-                      disabled={
-                        teamState.enabled === undefined ||
-                        teamState.busy ||
-                        working
-                      }
-                      label="团队任务"
-                      onCheckedChange={(enabled) =>
-                        void setTeamEnabled(enabled)
-                      }
-                    />
-                    <p>
-                      对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。
-                    </p>
-                    <p>{teamExample}</p>
-                    {error && <p role="alert">{error}</p>}
-                  </DialogBody>
-                  <DialogFooter>
-                    {teamState.enabled === undefined && !teamState.busy ? (
-                      <Button
-                        variant="outline"
-                        onClick={() => teamDock?.retry(teamRoot)}
-                      >
-                        重新读取团队任务
-                      </Button>
-                    ) : (
-                      <Button
-                        disabled={teamState.busy || working}
-                        onClick={() => void insertTeamExample()}
-                      >
-                        {teamEnabled ? '填入示例到对话' : '开启并填入示例'}
-                      </Button>
-                    )}
-                  </DialogFooter>
-                </DialogContent>
-              </Dialog>
+              {teamLayer && (
+                <Dialog
+                  open
+                  disablePointerDismissal
+                  onOpenChange={(open) => {
+                    if (!open) closeTeam();
+                  }}
+                >
+                  <DialogContent aria-modal="true" container={teamLayer}>
+                    <DialogHeader className={css.teamHeader}>
+                      <div>
+                        <DialogTitle className={css.teamTitle}>
+                          团队任务
+                        </DialogTitle>
+                        <DialogDescription>
+                          让当前员工请同事帮忙，并在对话里汇总结果。
+                        </DialogDescription>
+                      </div>
+                      <IconButton aria-label="关闭" onClick={() => closeTeam()}>
+                        <IconCloseOutlineRegular size={16} />
+                      </IconButton>
+                    </DialogHeader>
+                    <DialogBody className={css.teamContent}>
+                      {teamState.busy && !teamState.granted && (
+                        <p role="status">正在核对团队任务权限…</p>
+                      )}
+                      <Switch
+                        checked={teamEnabled}
+                        disabled={
+                          teamState.enabled === undefined ||
+                          teamState.busy ||
+                          working
+                        }
+                        label="团队任务"
+                        onCheckedChange={(enabled) =>
+                          void setTeamEnabled(enabled)
+                        }
+                      />
+                      <p>
+                        对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。
+                      </p>
+                      <p>{teamExample}</p>
+                      {error && <p role="alert">{error}</p>}
+                    </DialogBody>
+                    <DialogFooter>
+                      {teamState.enabled === undefined && !teamState.busy ? (
+                        <Button
+                          variant="outline"
+                          onClick={() => teamDock?.retry(teamRoot)}
+                        >
+                          重新读取团队任务
+                        </Button>
+                      ) : (
+                        <Button
+                          disabled={teamState.busy || working}
+                          onClick={() => void insertTeamExample()}
+                        >
+                          {teamEnabled ? '填入示例到对话' : '开启并填入示例'}
+                        </Button>
+                      )}
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
+              )}
             </div>,
             document.body,
           )}

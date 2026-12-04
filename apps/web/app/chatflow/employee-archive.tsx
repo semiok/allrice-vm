@@ -232,7 +232,18 @@ export function EmployeeArchiveDialog({
           if (open) return;
           // The native row menu portals to the document and may leave focus on
           // its trigger. Let that menu consume Escape before closing the list.
-          if (event.reason === 'escape-key' && event.event.defaultPrevented) {
+          const key = event.event;
+          if (
+            event.reason === 'escape-key' &&
+            (key.defaultPrevented ||
+              (key instanceof KeyboardEvent &&
+                (key.shiftKey ||
+                  key.altKey ||
+                  key.ctrlKey ||
+                  key.metaKey ||
+                  key.repeat ||
+                  key.isComposing)))
+          ) {
             event.cancel();
             event.allowPropagation();
             return;

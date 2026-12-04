@@ -2260,10 +2260,21 @@ suite('U1 employee archive lifecycle', () => {
         await dialog.getByText('Rice 的工作', { exact: true }).count(),
       ).toBe(0);
       const row = dialog.locator(`[data-row-key="session:${id(1)}"]`);
-      await row.getByRole('button', { name: /^会话.*的操作$/ }).click();
+      const actions = row.getByRole('button', { name: /^会话.*的操作$/ });
+      const menu = f.page.getByRole('menu');
+      await actions.click();
+      await menu.waitFor();
       expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
         '复制对话编号',
       ]);
+      await f.page.keyboard.press('Shift+Escape');
+      expect(await menu.isVisible()).toBe(true);
+      expect(await dialog.isVisible()).toBe(true);
+      await f.page.keyboard.press('Escape');
+      await menu.waitFor({ state: 'hidden' });
+      expect(await dialog.isVisible()).toBe(true);
+      await actions.click();
+      await menu.waitFor();
       await f.page.keyboard.press('ArrowDown');
       await expect
         .poll(() =>

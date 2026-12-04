@@ -381,6 +381,13 @@ suite('U1 Rice reset controlled presentation', () => {
       expect(await dialog.getByRole('alert').textContent()).toBe(
         '恢复失败，请重试。',
       );
+      await expect
+        .poll(() =>
+          dialog
+            .getByRole('button', { name: '取消', exact: true })
+            .evaluate((node) => node === document.activeElement),
+        )
+        .toBe(true);
       expect(
         await f.page.getByRole('dialog', { name: '恢复完成' }).count(),
       ).toBe(0);

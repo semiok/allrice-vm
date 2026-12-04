@@ -314,6 +314,13 @@ export function registerEmployeeManagementBrowserCases() {
           ).toBe(true);
           await shot('create');
           await escape(create);
+          await expect
+            .poll(() =>
+              page
+                .getByRole('button', { name: '创建员工', exact: true })
+                .evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
 
           await open('员工详情');
           const details = dialog('Rice员工详情');
@@ -387,6 +394,15 @@ export function registerEmployeeManagementBrowserCases() {
           await page.mouse.click(closePoint.x, closePoint.y);
           await guide.waitFor({ state: 'detached' });
           expect(await details.isVisible()).toBe(true);
+          await team.click();
+          await guide.waitFor();
+          await escape(guide);
+          expect(await details.isVisible()).toBe(true);
+          await expect
+            .poll(() =>
+              team.evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
 
           await details.getByRole('button', { name: '编辑员工' }).click();
           const edit = dialog('编辑人设');

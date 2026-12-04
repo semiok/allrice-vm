@@ -206,7 +206,6 @@ export function EmployeeCreateDialog({
           </DialogHeader>
           <EmployeeProfileForm
             mode="create"
-            focusNameOnMount
             initialValue={defaultEmployeeProfileFormValues}
             busy={busy}
             disabled={!canCreate}
