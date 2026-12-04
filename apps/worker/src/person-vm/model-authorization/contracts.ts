@@ -1,0 +1,90 @@
+import type {
+  DEntryAccountHostKey,
+  DEntryGoalModelReceipt,
+} from '@allrice/contracts';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import type { ManagedHostService } from '@allrice/egress-gateway';
+import type { PersonVmBinding } from '@allrice/person-vm';
+import type { ReadTeamReturnPreference } from '../../native-web/account-team-return-authority.js';
+import type {
+  NativeGoalModelInput,
+  NativeWebOwner,
+} from '../../native-web/owner.js';
+import type { NativeRunJournalOwners } from '../production-native-run-reconciliation.js';
+
+export type AccountNativeModelGuest = Pick<
+  NativeWebOwner,
+  | 'nativeInstanceId'
+  | 'modelAdapterId'
+  | 'readNativeAttemptFor'
+  | 'readScheduleCatalog'
+  | 'readScheduleDelivery'
+  | 'readManagedModelImageFor'
+> & {
+  readonly revoked: AbortSignal;
+  accountMemoryPrompt?: NativeWebOwner['accountMemoryPrompt'];
+  readVocationalFilesFor?: NativeWebOwner['readVocationalFilesFor'];
+  observeNativeSearchCallFor?: NativeWebOwner['observeNativeSearchCallFor'];
+  readPersistedRunTerminalFor?: NativeWebOwner['readPersistedRunTerminalFor'];
+};
+
+export type ProductionAccountModelOwner = NativeRunJournalOwners & {
+  /** Authenticate the exact current native Job of the A3 generation. No value
+   * here can be derived from the public browser or model request body. */
+  currentModel(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<{
+    key: DEntryAccountHostKey;
+    guest: AccountNativeModelGuest;
+    sessions: DEntryEmployeeSessionNativePort;
+    readTeamReturnPreference?: ReadTeamReturnPreference;
+    openAiSolHigh?(): boolean;
+    readAcceptedMessage(
+      nativeSessionId: string,
+      messageId: string,
+      signal: AbortSignal,
+    ): Promise<{ messageId: string; cursor: number } | null>;
+    readAcceptedPrompt?(
+      prompt: {
+        sessionId: string;
+        messageId: string;
+        requestId: string;
+        scopeId: string;
+      },
+      signal: AbortSignal,
+    ): Promise<{ messageId: string; cursor: number } | null>;
+    readGoalAttempt?(
+      nativeSessionId: string,
+      fact: NativeGoalModelInput & {
+        kind: 'assistant' | 'compaction';
+        nativeAttemptId: string;
+        nativeAttemptCursor: number;
+        nativeInstanceId: string;
+      },
+      signal: AbortSignal,
+    ): Promise<DEntryGoalModelReceipt | null>;
+  }>;
+};
+
+type ResolveManagedService = NonNullable<ManagedHostService['resolve']>;
+export type ProductionAccountControlService = Omit<
+  ManagedHostService,
+  'id' | 'resolve' | 'handle'
+> & {
+  readonly id: 'account-control';
+  resolve(...args: Parameters<ResolveManagedService>): Promise<
+    Awaited<ReturnType<ResolveManagedService>> & {
+      assertCurrent(signal: AbortSignal): Promise<void>;
+    }
+  >;
+};
+
+export type AccountModelAdmissionStage =
+  | 'account_host'
+  | 'account_session'
+  | 'native_attempt'
+  | 'schedule_receipt'
+  | 'schedule_adoption'
+  | 'account_task'
+  | 'account_authority';
