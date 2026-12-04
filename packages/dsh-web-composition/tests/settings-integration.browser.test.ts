@@ -11,6 +11,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from 'vitest';
 import { startInstalledProfile } from './installed-profile';
 import { createBrowserArtifacts } from './browser-artifacts';
@@ -579,6 +580,27 @@ suite('production settings owner in the installed rc.2 workbench', () => {
     artifacts = await createBrowserArtifacts();
     host = await startInstalledProfile(
       new URL('./fixtures/settings-workbench-client.js', import.meta.url),
+      {
+        hostFixture: {
+          source: new URL(
+            './fixtures/account-workbench-host.js',
+            import.meta.url,
+          ),
+          patch: [
+            {
+              id: 'composition-test-fixture',
+              config: { sidebarSchedules: true },
+            },
+            {
+              id: 'agent-default-model',
+              config: {
+                provider: 'account-workbench-fixture',
+                model: 'workbench-model',
+              },
+            },
+          ],
+        },
+      },
     );
     browser = await chromium.launch({
       headless: true,
@@ -693,12 +715,149 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         { exact: true },
       );
       await conversation.waitFor();
+      const evidence = process.env.ALLRICE_RUN_BRAND_EVIDENCE;
+      const target = evidence
+        ? resolve(process.env.HOME!, '..', 'evidence', evidence)
+        : artifacts;
+      await mkdir(target, { recursive: true });
+      console.info('Production non-brand screenshots: ' + target);
+      const { schedules } = await vi.waitFor(async () => {
+        const seed = JSON.parse(
+          await readFile(
+            join(host.root, 'fixture-plugin', 'account-workbench.json'),
+            'utf8',
+          ),
+        ) as { schedules: Record<string, string> };
+        expect(Object.keys(seed.schedules)).toHaveLength(2);
+        return seed;
+      });
+      await page.evaluate(
+        (directory) => {
+          Object.defineProperty(
+            document,
+            Symbol.for('allrice.d-entry.schedule-directory'),
+            {
+              configurable: true,
+              value: directory,
+            },
+          );
+          document.dispatchEvent(
+            new Event('allrice:d-entry:schedule-directory'),
+          );
+        },
+        {
+          employees: [
+            { id: id(4), workspaceId: id(2), name: '虚拟哥', available: true },
+            {
+              id: id(8),
+              workspaceId: id(2),
+              name: '数据分析',
+              available: true,
+            },
+          ],
+          tasks: Object.entries(schedules).map(([sessionId, taskId]) => ({
+            id: taskId,
+            sessionId,
+            employeeId: id(4),
+            threadId: id(5),
+          })),
+        },
+      );
       const schedule = sidebar.getByRole('button', {
         name: '自动化任务',
         exact: true,
       });
       await schedule.click();
       await conversation.waitFor({ state: 'hidden' });
+      const taskManager = page.getByTestId('task-manager-page');
+      await taskManager
+        .getByText('侧栏定时任务', { exact: true })
+        .first()
+        .waitFor();
+      const createTask = taskManager.getByRole('button', {
+        name: '新建',
+        exact: true,
+      });
+      const employeePicker = page.getByRole('dialog', {
+        name: '选择员工',
+        exact: true,
+      });
+      const setTheme = (mode: 'light' | 'dark') =>
+        page.evaluate((theme) => {
+          const fixture = window as unknown as {
+            __allriceSettingsWorkbench: { setTheme(theme: string): void };
+          };
+          fixture.__allriceSettingsWorkbench.setTheme(theme);
+        }, mode);
+      for (const mode of ['light', 'dark'] as const) {
+        await setTheme(mode);
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          await settle(page);
+          await page.screenshot({
+            path: join(
+              target,
+              'automation-list-' + width + '-' + mode + '.png',
+            ),
+            animations: 'disabled',
+          });
+          await createTask.click();
+          await employeePicker
+            .getByRole('button', { name: '数据分析', exact: true })
+            .waitFor();
+          expect(
+            await employeePicker.evaluate(
+              (popup) => popup.getBoundingClientRect().width,
+            ),
+          ).toBeCloseTo(width === 1440 ? 528 : 358, 0);
+          await page.screenshot({
+            path: join(
+              target,
+              'automation-create-' + width + '-' + mode + '.png',
+            ),
+            animations: 'disabled',
+          });
+          await page.keyboard.press('Escape');
+          await employeePicker.waitFor({ state: 'hidden' });
+          await expect
+            .poll(() =>
+              createTask.evaluate(
+                (button) => button === document.activeElement,
+              ),
+            )
+            .toBe(true);
+        }
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await taskManager
+        .getByText('侧栏定时任务', { exact: true })
+        .first()
+        .click();
+      const taskName = taskManager.getByLabel('自动化任务名称', {
+        exact: true,
+      });
+      await taskName.fill('汇总每周工作');
+      const saveRule = taskManager.getByRole('button', {
+        name: '保存修改',
+        exact: true,
+      });
+      await saveRule.waitFor();
+      for (const mode of ['light', 'dark'] as const) {
+        await setTheme(mode);
+        await settle(page);
+        await page.screenshot({
+          path: join(target, 'automation-rule-1440-' + mode + '.png'),
+          animations: 'disabled',
+        });
+      }
+      await saveRule.click();
+      await taskManager
+        .getByText('汇总每周工作', { exact: true })
+        .first()
+        .waitFor();
+      await taskManager
+        .getByRole('button', { name: '关闭详情', exact: true })
+        .click();
       const trigger = sidebar.getByRole('button', {
         name: '设置',
         exact: true,
@@ -733,35 +892,39 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       expect(await dialog.getByText('语言', { exact: true }).count()).toBe(0);
       expect(await dialog.getByText(/当前版本|0\.2\.1-rc\.2/).count()).toBe(0);
 
-      const evidence = process.env.ALLRICE_RUN_BRAND_EVIDENCE;
-      const target = evidence
-        ? resolve(process.env.HOME!, '..', 'evidence', evidence)
-        : artifacts;
-      await mkdir(target, { recursive: true });
-      console.info('Production settings screenshots: ' + target);
       for (const mode of ['light', 'dark'] as const) {
-        await page.evaluate((theme) => {
-          const fixture = window as unknown as {
-            __allriceSettingsWorkbench: { setTheme(theme: string): void };
-          };
-          fixture.__allriceSettingsWorkbench.setTheme(theme);
-        }, mode);
-        await general.click();
-        await appearance.waitFor();
-        await settle(page);
-        await page.screenshot({
-          path: join(target, `general-1440-${mode}.png`),
-          animations: 'disabled',
-        });
-        await account.click();
-        await password.click();
-        await currentPassword.waitFor();
-        await logout.waitFor();
-        await page.screenshot({
-          path: join(target, `account-1440-${mode}.png`),
-          animations: 'disabled',
-        });
+        await setTheme(mode);
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          await general.click();
+          await appearance.waitFor();
+          await settle(page);
+          expect(
+            await dialog.evaluate(
+              (popup) => popup.getBoundingClientRect().width,
+            ),
+          ).toBeCloseTo(width === 1440 ? 640 : 358, 0);
+          const [generalBox, accountBox] = await Promise.all([
+            general.boundingBox(),
+            account.boundingBox(),
+          ]);
+          expect(accountBox!.y).toBeCloseTo(generalBox!.y, 0);
+          expect(accountBox!.x).toBeGreaterThan(generalBox!.x);
+          await page.screenshot({
+            path: join(target, 'general-' + width + '-' + mode + '.png'),
+            animations: 'disabled',
+          });
+          await account.click();
+          await password.click();
+          await currentPassword.waitFor();
+          await logout.waitFor();
+          await page.screenshot({
+            path: join(target, 'account-' + width + '-' + mode + '.png'),
+            animations: 'disabled',
+          });
+        }
       }
+      await page.setViewportSize({ width: 1440, height: 900 });
 
       const submit = dialog.getByRole('button', { name: '修改密码并重新登录' });
       const enterPasswords = async () => {

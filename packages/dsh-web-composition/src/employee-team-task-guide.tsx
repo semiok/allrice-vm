@@ -1,0 +1,95 @@
+import {
+  Button as WorkbenchButton,
+  Dialog,
+  DialogBody,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+} from '@allrice/ui/workbench';
+import {
+  IconCloseOutlineRegular,
+  Switch,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import styles from './employee-team-task-guide.module.css';
+
+// The parent keeps ownership of its existing directory or shortcut surface.
+export function renderEmployeeTeamTaskGuide({
+  state,
+  enabled,
+  working,
+  example,
+  error,
+  close,
+  change,
+  retry,
+  insert,
+}: {
+  state: { enabled: boolean | undefined; granted: boolean; busy: boolean };
+  enabled: boolean;
+  working: boolean;
+  example: string;
+  error: string;
+  close: () => void;
+  change: (enabled: boolean) => void;
+  retry: () => void;
+  insert: () => void;
+}) {
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) close();
+      }}
+    >
+      <DialogContent>
+        <DialogHeader className={styles.teamHeader}>
+          <div>
+            <DialogTitle>团队任务</DialogTitle>
+            <DialogDescription>
+              让当前员工请同事帮忙，并在对话里汇总结果。
+            </DialogDescription>
+          </div>
+          <DialogClose
+            render={
+              <IconButton aria-label="关闭">
+                <IconCloseOutlineRegular />
+              </IconButton>
+            }
+          />
+        </DialogHeader>
+        <DialogBody className={styles.teamContent}>
+          {state.busy && !state.granted && (
+            <p role="status">正在核对团队任务权限…</p>
+          )}
+          <label className={styles.teamSwitch}>
+            <span>团队任务</span>
+            <Switch
+              checked={enabled}
+              disabled={state.enabled === undefined || state.busy || working}
+              label="团队任务"
+              onChange={change}
+            />
+          </label>
+          <p>对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。</p>
+          <blockquote>{example}</blockquote>
+          {error && <p role="alert">{error}</p>}
+        </DialogBody>
+        <DialogFooter>
+          {state.enabled === undefined && !state.busy ? (
+            <WorkbenchButton variant="outline" onClick={retry}>
+              重新读取团队任务
+            </WorkbenchButton>
+          ) : (
+            <WorkbenchButton loading={state.busy || working} onClick={insert}>
+              {enabled ? '填入示例到对话' : '开启并填入示例'}
+            </WorkbenchButton>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

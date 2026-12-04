@@ -13,8 +13,6 @@ import {
   IconChevronRightOutlineRegular,
   IconListPenOutlineRegular,
   IconUsersOutlineRegular,
-  Modal,
-  Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaRelease,
@@ -46,6 +44,7 @@ import {
 import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import { vocationalSkillHeaders } from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
+import { renderEmployeeTeamTaskGuide } from './employee-team-task-guide';
 import css from './employee-detail-plugins.module.css';
 
 const dockSlot = 'conversation.input.dock';
@@ -777,54 +776,19 @@ export function bindEmployeeDetailPlugins(
           )}
           {error && !canShowTeam && <p role="alert">{error}</p>}
         </div>
-        {canShowTeam && teamState && (
-          <Modal
-            open
-            title="团队任务"
-            closeLabel="关闭"
-            description="让当前员工请同事帮忙，并在对话里汇总结果。"
-            className={css.teamDialog}
-            onClose={() => closeTeam()}
-            footer={
-              teamState.enabled === undefined && !teamState.busy ? (
-                <Button
-                  size="md"
-                  variant="outline"
-                  onClick={() => teamDock?.retry(teamRoot)}
-                >
-                  重新读取团队任务
-                </Button>
-              ) : (
-                <Button
-                  size="md"
-                  variant="primary"
-                  disabled={teamState.busy || working}
-                  onClick={() => void insertTeamExample()}
-                >
-                  {teamEnabled ? '填入示例到对话' : '开启并填入示例'}
-                </Button>
-              )
-            }
-          >
-            <div className={css.teamContent}>
-              {teamState.busy && !teamState.granted && (
-                <p role="status">正在核对团队任务权限…</p>
-              )}
-              <Switch
-                className={css.teamSwitch}
-                checked={teamEnabled}
-                disabled={
-                  teamState.enabled === undefined || teamState.busy || working
-                }
-                label="团队任务"
-                onChange={(enabled) => void setTeamEnabled(enabled)}
-              />
-              <p>对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。</p>
-              <p>{teamExample}</p>
-              {error && <p role="alert">{error}</p>}
-            </div>
-          </Modal>
-        )}
+        {canShowTeam &&
+          teamState &&
+          renderEmployeeTeamTaskGuide({
+            state: teamState,
+            enabled: teamEnabled,
+            working,
+            example: teamExample,
+            error,
+            close: closeTeam,
+            change: (enabled) => void setTeamEnabled(enabled),
+            retry: () => teamDock?.retry(teamRoot),
+            insert: () => void insertTeamExample(),
+          })}
       </section>
     );
   };
