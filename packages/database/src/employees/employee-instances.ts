@@ -46,7 +46,10 @@ import {
 } from '../d-entry-a2-write-revocation.ts';
 import { platformEmployeeModelPolicy } from '../providers/platform-model-settings.ts';
 import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
-import { assertNativeWebEmployeeCapacity } from './native-web-capacity.ts';
+import {
+  assertNativeWebEmployeeCapacity,
+  hasNativeWebEmployeeRestoreCapacity,
+} from './native-web-capacity.ts';
 import { frozenPackageSkills } from '../skill-bundles.ts';
 import {
   runtimePackageChecksum,
@@ -705,6 +708,7 @@ async function authority(
   const principal = await readContentPrincipal(context, sql, lock);
   if (!principal || (lock && !principal.writable))
     throw new DataAccessError('authorization_denied');
+  return principal;
 }
 
 async function auditInstance(
@@ -736,13 +740,17 @@ async function assignment(
     join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
     where a.id=${UuidSchema.parse(id)} and a.organization_id=${context.organizationId}
       and a.workspace_id=${context.workspaceId} and a.user_id=${actorId(context)}
-      and a.active and e.status='active'
-      and not exists(select 1 from allrice_platform_employee_tenant_assignments d
-        where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
-          and d.tenant_employee_id=a.employee_id and not d.active)
+      and ${activeAssignmentPredicate(sql)}
     ${lock ? sql`for share of a` : sql``}`;
   if (!rows[0]) throw new DataAccessError('authorization_denied');
   return rows[0];
+}
+
+function activeAssignmentPredicate(sql: Sql) {
+  return sql`a.active and e.status='active'
+    and not exists(select 1 from allrice_platform_employee_tenant_assignments d
+      where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
+        and d.tenant_employee_id=a.employee_id and not d.active)`;
 }
 
 /** Stable default mapping for old and newly assigned employees. This never
@@ -791,10 +799,13 @@ async function mapInstances(
     select s.employee_version_id,s.platform_employee_id,s.platform_revision_id,r.revision,r.checksum
     from allrice_employee_version_sources s join allrice_platform_employee_revisions r
       on r.id=s.platform_revision_id and r.employee_id=s.platform_employee_id
-    where s.employee_version_id in ${sql(ids)}`
+    where s.employee_version_id=any(string_to_array(${ids.join(',')}, ',')::uuid[])`
     : [];
+  const byVersion = new Map(
+    sources.map((row) => [row.employee_version_id, row]),
+  );
   const source = (id: string) => {
-    const row = sources.find((s) => s.employee_version_id === id);
+    const row = byVersion.get(id);
     return EmployeeVersionSourceSchema.parse(
       row
         ? {
@@ -910,8 +921,8 @@ export async function getEmployeeInstanceHistory(
   };
 }
 
-/** Owner-only discovery also includes archived and withdrawn instances. This
- * list grants no execution or editing authority. */
+/** Owner history includes withdrawn instances. The final page also carries
+ * one snapshot of restore authority for the whole owner/workspace. */
 export async function listHistoricalEmployeeInstances(
   context: Identity,
   workspaceId: string,
@@ -923,7 +934,7 @@ export async function listHistoricalEmployeeInstances(
   return getDatabase().begin(
     'isolation level repeatable read read only',
     async (tx) => {
-      await authority(scope, tx);
+      const principal = await authority(scope, tx);
       const rows = await tx<
         InstanceRow[]
       >`select i.*,a.employee_version_id current_version_id
@@ -931,12 +942,52 @@ export async function listHistoricalEmployeeInstances(
       where i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId}
         and i.owner_id=${actorId(scope)} ${cursor ? tx`and i.id<${cursor}` : tx``}
       order by i.id desc limit 101`;
+      const page = rows.slice(0, 100);
+      const nextBeforeId = rows.length > 100 ? page.at(-1)!.id : null;
       return {
-        instances: await mapInstances(rows.slice(0, 100), tx),
-        nextBeforeId: rows.length > 100 ? rows[99]!.id : null,
+        instances: await mapInstances(page, tx),
+        nextBeforeId,
+        ...(nextBeforeId === null
+          ? {
+              restorableInstances: principal.writable
+                ? await tx
+                    .savepoint((snapshot) =>
+                      readRestorableEmployeeInstances(scope, snapshot),
+                    )
+                    .catch(() => [])
+                : [],
+            }
+          : {}),
       };
     },
   );
+}
+
+async function readRestorableEmployeeInstances(scope: Identity, tx: Tx) {
+  // An unavailable advisory read must not roll back the history query.
+  await tx`set local lock_timeout='500ms'`;
+  const owner = {
+    organizationId: scope.organizationId.toLowerCase(),
+    personId: actorId(scope).toLowerCase(),
+  };
+  const rows = await tx<InstanceRow[]>`
+    select i.*,a.employee_version_id current_version_id
+    from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+    join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+    where i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId}
+      and i.owner_id=${owner.personId} and i.archived_at is not null
+      and ${activeAssignmentPredicate(tx)}
+      and exists(select 1 from allrice_employee_instance_revisions r
+        where r.instance_id=i.id and r.revision=i.revision)
+    order by i.id desc`;
+  if (!rows.length) return [];
+  if (
+    hasDEntryPersonRelease(await readDEntryReleasePolicy(tx), owner) &&
+    !(await hasNativeWebEmployeeRestoreCapacity(owner, tx))
+  )
+    return [];
+  return mapInstances(rows, tx);
 }
 
 export async function createEmployeeInstance(

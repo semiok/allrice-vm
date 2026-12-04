@@ -255,6 +255,7 @@ suite('U1 employee archive lifecycle', () => {
       sessionArchived?: boolean;
       failArchivedSessions?: boolean;
       selectedRice?: boolean;
+      withdrawn?: boolean;
       archiveSamples?: boolean;
     } = {},
   ) {
@@ -272,6 +273,7 @@ suite('U1 employee archive lifecycle', () => {
       selectedGate = gate();
     const state = {
       instances: [instance(7), instance(17, options.archived)],
+      withdrawnInstanceIds: new Set(options.withdrawn ? [id(17)] : []),
       writes: [] as Array<{
         path: string;
         body: ReturnType<typeof EmployeeInstanceLifecycleInputSchema.parse>;
@@ -283,6 +285,7 @@ suite('U1 employee archive lifecycle', () => {
       heldHistory: null as Promise<void> | null,
       failWrite: false,
       deny: false,
+      restoreQuotaFull: false,
       dropReceipt: false,
       readbackStatus: 200,
       failReadback: false,
@@ -450,7 +453,11 @@ suite('U1 employee archive lifecycle', () => {
           );
           state.writes.push({ path, body });
           if (state.heldWrite) await state.heldWrite;
-          if (state.deny)
+          if (
+            state.deny ||
+            (body.operation === 'restore' &&
+              state.withdrawnInstanceIds.has(current.id))
+          )
             return route.fulfill(
               json(
                 {
@@ -460,6 +467,18 @@ suite('U1 employee archive lifecycle', () => {
                   },
                 },
                 403,
+              ),
+            );
+          if (body.operation === 'restore' && state.restoreQuotaFull)
+            return route.fulfill(
+              json(
+                {
+                  error: {
+                    code: 'QUOTA_EXCEEDED',
+                    message: '每人最多 3 个员工',
+                  },
+                },
+                409,
               ),
             );
           if (current.id === id(7) && body.operation === 'archive')
@@ -563,13 +582,24 @@ suite('U1 employee archive lifecycle', () => {
             json({ error: { message: '没有访问权限。' } }, state.historyStatus),
           );
         const first = options.paginate && !url.searchParams.has('beforeId');
+        const instances = first
+          ? [state.instances[0]!]
+          : options.paginate
+            ? [state.instances[1]!]
+            : state.instances;
         return route.fulfill(
           json({
-            instances: first
-              ? [state.instances[0]!]
-              : options.paginate
-                ? [state.instances[1]!]
-                : state.instances,
+            instances,
+            ...(first
+              ? {}
+              : {
+                  restorableInstances: state.restoreQuotaFull
+                    ? []
+                    : state.instances.filter(
+                        ({ id, archivedAt }) =>
+                          archivedAt && !state.withdrawnInstanceIds.has(id),
+                      ),
+                }),
             nextBeforeId: first ? id(7) : null,
           }),
         );
@@ -665,6 +695,8 @@ suite('U1 employee archive lifecycle', () => {
       if (path === '/api/v1/sessions' && request.method() === 'GET') {
         const target = url.searchParams.get('employeeInstanceId');
         const archived = url.searchParams.get('archived');
+        const includeEmployeeHistory =
+          url.searchParams.get('includeArchivedEmployeeHistory') === 'true';
         if (options.native || options.zero) {
           expect(url.searchParams.get('entry')).toBe('4.0');
           expect(request.headers()['x-allrice-expected-viewer-id']).toBe(id(5));
@@ -699,7 +731,13 @@ suite('U1 employee archive lifecycle', () => {
           (row) =>
             (!target || row.employeeInstanceId === target) &&
             (archived === 'only'
-              ? Boolean(row.archivedAt)
+              ? Boolean(
+                  row.archivedAt ||
+                  (includeEmployeeHistory &&
+                    state.instances.find(
+                      (instance) => instance.id === row.employeeInstanceId,
+                    )?.archivedAt),
+                )
               : archived === 'true' || !row.archivedAt),
         );
         return route.fulfill(
@@ -764,7 +802,12 @@ suite('U1 employee archive lifecycle', () => {
                 {
                   id: id(90),
                   role: 'assistant',
-                  content: { text: '原有对话内容继续可读' },
+                  content: {
+                    text:
+                      options.withdrawn && history[1] === id(1)
+                        ? '撤回员工的旧对话正文'
+                        : '原有对话内容继续可读',
+                  },
                   runId: null,
                   status: 'completed',
                   createdAt: now,
@@ -1010,7 +1053,11 @@ suite('U1 employee archive lifecycle', () => {
         expect(new URL(request.url()).pathname).toBe(
           `/api/v1/sessions/${id(1)}`,
         );
-        await conversation.waitFor({ state: 'detached' });
+        // The conversation has been restored, but its employee remains
+        // archived. Keep the row in retained history without the archive badge.
+        await expect
+          .poll(() => conversation.getAttribute('aria-description'))
+          .toBeNull();
         await neighboringConversation.waitFor();
         expect(state.sessionWrites).toEqual([{ archived: false }]);
         await dialog.getByRole('tab', { name: '员工' }).click();
@@ -1213,16 +1260,31 @@ suite('U1 employee archive lifecycle', () => {
     const { page, state, close } = await fixture({
       zero: true,
       archived: true,
+      paginate: true,
     });
     try {
+      state.instances[0]!.archivedAt = now;
+      state.withdrawnInstanceIds.add(id(7));
       await page.route('**/chatflow/4.0?**', (route) =>
         route.fulfill({ body: 'Entry rechecked' }),
       );
       await page.getByRole('button', { name: '查看归档' }).click();
-      await page
+      const dialog = page.getByRole('dialog', { name: '已归档', exact: true });
+      await dialog
         .getByRole('heading', { name: '流程哥', exact: true })
         .waitFor();
-      await page.getByRole('button', { name: '恢复员工' }).click();
+      expect(state.historyReads).toContain(id(7));
+      expect(
+        await dialog
+          .getByRole('heading', { name: 'Rice', exact: true })
+          .count(),
+      ).toBe(0);
+      const restore = dialog.getByRole('button', {
+        name: '恢复员工',
+        exact: true,
+      });
+      expect(await restore.count()).toBe(1);
+      await restore.click();
       await page.waitForURL(
         (url) =>
           url.pathname === '/chatflow/4.0' &&
@@ -1233,6 +1295,9 @@ suite('U1 employee archive lifecycle', () => {
         revision: 3,
       });
       expect(state.writes).toHaveLength(1);
+      expect(state.writes[0]?.path).toBe(
+        `/api/v1/employee-instances/${id(17)}/lifecycle`,
+      );
     } finally {
       await close();
     }
@@ -1361,7 +1426,9 @@ suite('U1 employee archive lifecycle', () => {
         expect(f.state.instances[1]!.profile).toEqual(before);
         await expect
           .poll(() =>
-            archived.getByText('还没有已归档员工', { exact: true }).count(),
+            archived
+              .getByText('当前没有可恢复的已归档员工', { exact: true })
+              .count(),
           )
           .toBe(1);
         expect(f.state.blockedWrites).toEqual([]);
@@ -2047,10 +2114,152 @@ suite('U1 employee archive lifecycle', () => {
         .click();
       await expect
         .poll(() =>
-          dialog.getByText('还没有已归档员工', { exact: true }).count(),
+          dialog
+            .getByText('当前没有可恢复的已归档员工', { exact: true })
+            .count(),
         )
         .toBe(1);
       expect(f.state.blockedWrites).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['withdrawn', 'quota'] as const)(
+    'removes a restore option rejected by %s while keeping its history readable',
+    async (reason) => {
+      const f = await fixture({ archived: true });
+      try {
+        await f.page
+          .getByRole('button', { name: '查看归档', exact: true })
+          .last()
+          .click();
+        const dialog = f.page.getByRole('dialog', {
+          name: '已归档',
+          exact: true,
+        });
+        const restore = dialog.getByRole('button', {
+          name: '恢复员工',
+          exact: true,
+        });
+        await restore.waitFor();
+        if (reason === 'withdrawn') f.state.withdrawnInstanceIds.add(id(17));
+        else f.state.restoreQuotaFull = true;
+        const rejection = f.page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname ===
+            `/api/v1/employee-instances/${id(17)}/lifecycle`,
+        );
+        const reads = f.state.selectedReads;
+        await restore.click();
+        expect((await rejection).status()).toBe(
+          reason === 'withdrawn' ? 403 : 409,
+        );
+        await dialog
+          .getByText('当前没有可恢复的已归档员工', { exact: true })
+          .waitFor();
+        expect(await restore.count()).toBe(0);
+        expect(
+          await dialog
+            .getByText('恢复失败，员工仍处于归档状态。请重试。')
+            .count(),
+        ).toBe(0);
+        expect(f.state.selectedReads).toBeGreaterThanOrEqual(reads + 2);
+        expect(f.state.writes).toHaveLength(1);
+        expect(f.state.instances[1]!.archivedAt).toBe(now);
+        await dialog.getByRole('button', { name: '关闭归档' }).click();
+        await f.page
+          .getByText('原有对话内容继续可读', { exact: true })
+          .waitFor();
+        expect(
+          await f.page
+            .getByRole('button', { name: '恢复员工', exact: true })
+            .count(),
+        ).toBe(0);
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it('keeps history readable while clearing the restore action during revalidation', async () => {
+    const f = await fixture({ archived: true });
+    const history = gate();
+    try {
+      const contents = f.page.getByText('原有对话内容继续可读', {
+        exact: true,
+      });
+      const restore = f.page.getByRole('button', {
+        name: '恢复员工',
+        exact: true,
+      });
+      await restore.waitFor();
+      const lists = f.state.historyReads.length;
+      f.state.heldHistory = history.promise;
+      f.state.withdrawnInstanceIds.add(id(17));
+      await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await expect
+        .poll(() => f.state.historyReads.length)
+        .toBeGreaterThan(lists);
+      await restore.waitFor({ state: 'hidden' });
+      expect(await contents.isVisible()).toBe(true);
+      history.release();
+      await f.page.getByRole('button', { name: '查看归档' }).last().click();
+      const dialog = f.page.getByRole('dialog', {
+        name: '已归档',
+        exact: true,
+      });
+      await dialog
+        .getByText('当前没有可恢复的已归档员工', { exact: true })
+        .waitFor();
+      expect(f.state.writes).toEqual([]);
+    } finally {
+      history.release();
+      await f.close();
+    }
+  });
+
+  it('reopens a withdrawn employee’s unarchived conversation from a different employee', async () => {
+    const f = await fixture({
+      archived: true,
+      selectedRice: true,
+      withdrawn: true,
+    });
+    try {
+      await f.page.getByRole('button', { name: '查看归档' }).last().click();
+      const dialog = f.page.getByRole('dialog', {
+        name: '已归档',
+        exact: true,
+      });
+      await dialog
+        .getByText('当前没有可恢复的已归档员工', { exact: true })
+        .waitFor();
+      await dialog.getByRole('tab', { name: '对话', exact: true }).click();
+      const group = dialog.locator(`[data-row-key="workspace:${id(17)}"]`);
+      await group.waitFor();
+      if ((await group.getAttribute('aria-expanded')) === 'false')
+        await group.click();
+      expect(
+        await dialog.getByText('Rice 的工作', { exact: true }).count(),
+      ).toBe(0);
+      const row = dialog.locator(`[data-row-key="session:${id(1)}"]`);
+      await row.getByRole('button', { name: /^会话.*的操作$/ }).click();
+      expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
+        '复制对话编号',
+      ]);
+      await f.page.keyboard.press('Escape');
+      await row.getByText('保留的员工旧对话', { exact: true }).click();
+      await f.page.getByText('撤回员工的旧对话正文', { exact: true }).waitFor();
+      await f.page
+        .getByText('AI 员工已归档，可以查看历史；恢复后才能继续工作。')
+        .waitFor();
+      expect(await dialog.count()).toBe(0);
+      expect(
+        await f.page
+          .getByRole('button', { name: '恢复员工', exact: true })
+          .count(),
+      ).toBe(0);
+      expect(f.state.writes).toEqual([]);
     } finally {
       await f.close();
     }
@@ -2242,7 +2451,9 @@ suite('U1 employee archive lifecycle', () => {
       await row.getByRole('button', { name: '恢复员工', exact: true }).click();
       await expect
         .poll(() =>
-          dialog.getByText('还没有已归档员工', { exact: true }).count(),
+          dialog
+            .getByText('当前没有可恢复的已归档员工', { exact: true })
+            .count(),
         )
         .toBe(1);
       expect(f.state.instances[1]!.profile).toEqual({});
@@ -2289,7 +2500,9 @@ suite('U1 employee archive lifecycle', () => {
         name: '已归档',
         exact: true,
       });
-      await archived.getByText('还没有已归档员工', { exact: true }).waitFor();
+      await archived
+        .getByText('当前没有可恢复的已归档员工', { exact: true })
+        .waitFor();
       await expectMobileRoot(archived);
       expect(await pagePolicy()).toEqual({
         gutter: 'auto',

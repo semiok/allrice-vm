@@ -17,7 +17,9 @@ import { EmployeeSidebarView } from './employee-sidebar-view';
 import { EmployeeSidebar } from './employee-sidebar';
 import { employeeAccentStyle } from './employee-navigation';
 import {
+  employeeChoiceId,
   employeeChoiceProfile,
+  employeeChoices,
   sessionEmployeeKey,
 } from './employee-instances';
 import type { useEmployeeArchive } from './use-employee-archive';
@@ -156,6 +158,7 @@ export function EmployeeArchiveDialog({
       (session) => session.id === activeId,
     ),
     initialFilter: 'only',
+    includeArchivedEmployeeHistory: true,
     entry,
     lifetime,
     onAuthenticationRequired,
@@ -164,7 +167,7 @@ export function EmployeeArchiveDialog({
   const [tab, setTab] = useState<'employees' | 'conversations'>('employees');
   const [employeeId, setEmployeeId] = useState<string>();
   const tabsId = useId();
-  const archived = archive.instances.filter((instance) => instance.archivedAt);
+  const archived = archive.restorableInstances;
   const busy = Boolean(archive.mutation?.busy);
   const close = () => {
     if (!busy) onClose();
@@ -187,6 +190,19 @@ export function EmployeeArchiveDialog({
         (session) => sessionEmployeeKey(session) === employeeId,
       )
     : sessionArchive.sessions;
+  const archiveOnly = sessionArchive.filter === 'only';
+  const conversationGroups = new Set(
+    [...sessions, ...(sessionArchive.employeeGroups ?? [])].map(
+      sessionEmployeeKey,
+    ),
+  );
+  const excludedEmployeeInstanceIds = archiveOnly
+    ? new Set(
+        employeeChoices(workspace)
+          .map(employeeChoiceId)
+          .filter((id) => !conversationGroups.has(id)),
+      )
+    : undefined;
   return (
     <>
       <Modal
@@ -324,7 +340,7 @@ export function EmployeeArchiveDialog({
                   ) : (
                     <div className={css.empty}>
                       <IconArchiveOutlineRegular size={28} />
-                      <p>还没有已归档员工</p>
+                      <p>当前没有可恢复的已归档员工</p>
                     </div>
                   )}
                   {archived.length > 0 && (
@@ -354,20 +370,23 @@ export function EmployeeArchiveDialog({
                   <p className={css.loading} role="status">
                     正在读取…
                   </p>
-                ) : sessions.length || employeeId ? (
+                ) : conversationGroups.size || employeeId ? (
                   <div
                     className={css.conversations}
-                    data-archived-only={
-                      sessionArchive.filter === 'only' || undefined
-                    }
+                    data-archived-only={archiveOnly || undefined}
                   >
                     <Sidebar
                       workspace={workspace}
                       sessions={sessions}
-                      archive={sessionArchive}
+                      archive={
+                        archiveOnly
+                          ? { ...sessionArchive, filter: 'show' }
+                          : sessionArchive
+                      }
                       activeId={activeId}
                       collapsed={false}
                       onlyEmployeeInstanceId={employeeId}
+                      excludedEmployeeInstanceIds={excludedEmployeeInstanceIds}
                       onSelectSession={onSelectSession}
                       onPrepareSession={onPrepareSession}
                     />
@@ -398,13 +417,15 @@ export function EmployeeArchiveReadOnly({
   return (
     <div className={css.readOnly} role="status">
       <span>AI 员工已归档，可以查看历史；恢复后才能继续工作。</span>
-      <Button
-        variant="outline"
-        disabled={Boolean(archive.mutation?.busy)}
-        onClick={() => void archive.restore(instance)}
-      >
-        恢复员工
-      </Button>
+      {archive.restorableInstances.some(({ id }) => id === instance.id) && (
+        <Button
+          variant="outline"
+          disabled={Boolean(archive.mutation?.busy)}
+          onClick={() => void archive.restore(instance)}
+        >
+          恢复员工
+        </Button>
+      )}
       <MutationFeedback archive={archive} instanceId={instance.id} />
     </div>
   );
