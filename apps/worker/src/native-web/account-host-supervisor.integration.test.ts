@@ -829,6 +829,10 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       await expect(replacement.reconcile(vm, signal())).resolves.toEqual(
         current,
       );
+      expect(await store.read(vm.personId)).toMatchObject({
+        phase: 'running',
+        lastActivityAt: new Date(baseline),
+      });
       expect(
         await fixture.db`select lease_owner from person_virtual_machines
       where person_id=${vm.personId}`,

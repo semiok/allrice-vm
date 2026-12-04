@@ -860,8 +860,9 @@ export function createDEntryAccountHostStore(
             existing.jobId !== joined.jobId)
         )
           denied();
-        // Withdrawing an undispatched live stop is not an activity write.
-        const observedAt = evidence.kind === 'observed' ? await now(tx) : null;
+        // Keep prior activity for a running Guest, including a stop withdrawn
+        // by a replacement Worker. A joined crash still records its time.
+        const observedAt = joined ? await now(tx) : null;
         const [row] = await tx`update allrice_d_entry_account_hosts
           set phase=${joined ? 'stopped' : 'running'},stop_reason=${joined ? 'crash' : null},
             stop_receipt=${joined?.receiptId ?? null},stop_id=null,stop_freeze_owner=null,

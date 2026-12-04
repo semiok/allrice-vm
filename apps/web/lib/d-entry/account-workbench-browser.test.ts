@@ -235,10 +235,18 @@ function fixture(hasInitialRoot = true) {
 it('retries an unavailable settings refresh after the first read and returns authority errors directly', async () => {
   vi.useFakeTimers();
   const { transport } = fixture();
+  const cutOffBody = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.error(new TypeError('settings response disconnected'));
+      },
+    }),
+  );
   const upstream = vi
     .fn()
     .mockResolvedValueOnce(Response.json({ revision: 1 }))
     .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(cutOffBody)
     .mockResolvedValueOnce(Response.json({ revision: 2 }))
     .mockResolvedValueOnce(new Response(null, { status: 403 }));
   vi.stubGlobal('fetch', upstream);
@@ -246,10 +254,10 @@ it('retries an unavailable settings refresh after the first read and returns aut
     transport.fetch('api/settings/describe', { method: 'POST', body: '{}' });
   expect(await (await read()).json()).toEqual({ revision: 1 });
   const refresh = read();
-  await vi.advanceTimersByTimeAsync(250);
+  await vi.advanceTimersByTimeAsync(750);
   expect(await (await refresh).json()).toEqual({ revision: 2 });
   expect((await read()).status).toBe(403);
-  expect(upstream).toHaveBeenCalledTimes(4);
+  expect(upstream).toHaveBeenCalledTimes(5);
 });
 
 describe('account workbench browser focus', () => {

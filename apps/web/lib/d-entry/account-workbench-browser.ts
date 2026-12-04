@@ -404,15 +404,23 @@ export function createAccountWorkbenchBrowser(
   ) {
     const active = caller ? AbortSignal.any([signal, caller]) : signal;
     for (let backoff = 250; ; backoff = Math.min(backoff * 2, 5_000)) {
-      const reply = await request('rpc', fields, active).catch(
-        (error: unknown) => {
+      try {
+        const reply = await request('rpc', fields, active);
+        if (reply.status === 200) {
+          // A network failure can arrive after the headers. Accept this
+          // read only after the whole original envelope can be consumed.
+          const body = await reply.text();
           active.throwIfAborted();
-          if (!(error instanceof TypeError)) throw error;
-          return null;
-        },
-      );
-      if (reply && ![502, 503, 504].includes(reply.status)) return reply;
-      void reply?.body?.cancel().catch(() => {});
+          JSON.parse(body);
+          return new Response(body, reply);
+        }
+        if (![502, 503, 504].includes(reply.status)) return reply;
+        void reply.body?.cancel().catch(() => {});
+      } catch (error) {
+        active.throwIfAborted();
+        if (!(error instanceof TypeError || error instanceof SyntaxError))
+          throw error;
+      }
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await waitForAcknowledgement(
