@@ -48,14 +48,21 @@ export function bindEmployeeAntCollab(
     granted: boolean;
     enabled: boolean | undefined;
   };
+  type ComposerIntent = {
+    employeeInstanceId: string;
+    grantEpoch: string;
+    enabled: boolean;
+    stop: AbortController;
+  };
   const employeeViews = new Map<string, Verified>();
   let workspace: string | undefined;
   let preferenceEvents: BroadcastChannel | undefined;
   let preferenceInvalidated = false;
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let composerPreview: Verified | undefined;
-  let composerIntent: { enabled: boolean } | undefined;
-  let composerFailure: boolean | undefined;
+  let composerIntent: ComposerIntent | undefined;
+  let composerWriting = false;
+  let composerFailure: { enabled: boolean } | undefined;
   let state: Preference | undefined;
   let busy = false;
   let granted = false;
@@ -75,7 +82,7 @@ export function bindEmployeeAntCollab(
     root: current,
     installed,
     enabled: state?.enabled,
-    busy,
+    busy: busy || composerWriting || !!composerIntent,
     granted,
     retryable,
   });
@@ -84,7 +91,7 @@ export function bindEmployeeAntCollab(
     ...snapshot,
     enabled:
       composerIntent?.enabled ?? state?.enabled ?? composerPreview?.enabled,
-    busy: busy && !composerIntent,
+    canToggle: !!composerIntent || (granted && !snapshot.busy && !!state),
     preview: composerPreview,
     failure: composerFailure,
   });
@@ -95,6 +102,11 @@ export function bindEmployeeAntCollab(
     listeners.forEach((listener) => listener());
   }
 
+  function clearComposerIntent() {
+    composerIntent?.stop.abort();
+    composerIntent = undefined;
+  }
+
   function remember(owns: EmployeeAccountActiveRoot) {
     employeeViews.set(owns.root.target.employeeInstanceId, {
       installed,
@@ -103,12 +115,8 @@ export function bindEmployeeAntCollab(
     });
   }
 
-  async function load(
-    enabled?: boolean,
-    caller?: AbortSignal,
-    verifiedComposerWrite = false,
-  ) {
-    if (!current || busy || !read || caller?.aborted) return;
+  async function load(enabled?: boolean, caller?: AbortSignal) {
+    if (!current || busy || composerWriting || !read || caller?.aborted) return;
     const owns = current;
     const signal = AbortSignal.any([owns.signal, read.signal]);
     const target = owns.root.target;
@@ -117,30 +125,26 @@ export function bindEmployeeAntCollab(
       enabled !== undefined && state ? { ...state, enabled } : undefined;
     busy = true;
     publish();
-    // Composer writes carry the selected root's verified epoch. The
-    // authenticated set RPC checks the live grant again at the Worker and
-    // Guest. The directory check still gates reads and guide actions.
-    let checkedGrant = verifiedComposerWrite;
+    let checkedGrant = false;
     try {
       const request = AbortSignal.any([
         signal,
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
-      if (!checkedGrant) {
-        const plugin = await requestTeamTaskPlugin(target, request);
-        if (signal.aborted) return;
-        retryEntitlement = false;
-        installed = plugin.installed;
-        if (!hasGrant(plugin, owns)) {
-          granted = false;
-          retryable = false;
-          state = undefined;
-          composerPreview = undefined;
-          remember(owns);
-          return;
-        }
-        checkedGrant = true;
+      const plugin = await requestTeamTaskPlugin(target, request);
+      if (signal.aborted) return;
+      retryEntitlement = false;
+      installed = plugin.installed;
+      if (!hasGrant(plugin, owns)) {
+        clearComposerIntent();
+        granted = false;
+        retryable = false;
+        state = undefined;
+        composerPreview = undefined;
+        remember(owns);
+        return;
       }
+      checkedGrant = true;
       // A dismissed guide can cancel an unissued write. Once sent, still
       // reconcile with the server and publish the authoritative employee state.
       if (wanted && caller?.aborted) return;
@@ -152,7 +156,6 @@ export function bindEmployeeAntCollab(
         composerPreview = undefined;
         remember(owns);
         if (wanted) channel?.postMessage(target.employeeInstanceId);
-        return true;
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -169,6 +172,10 @@ export function bindEmployeeAntCollab(
         retryable = false;
         retryEntitlement = true;
         return;
+      }
+      if (composerIntent) {
+        composerFailure = { enabled: composerIntent.enabled };
+        clearComposerIntent();
       }
       employeeViews.delete(target.employeeInstanceId);
       composerPreview = undefined;
@@ -199,12 +206,15 @@ export function bindEmployeeAntCollab(
       if (!signal.aborted) {
         busy = false;
         publish();
+        void writeComposerIntent();
         if (preferenceInvalidated) void renewGrant();
       }
     }
   }
 
-  function reloadEntitlement(cached?: Verified) {
+  function reloadEntitlement(cached?: Verified, preserveIntent = false) {
+    if (!preserveIntent) clearComposerIntent();
+    composerFailure = undefined;
     retryEntitlement = false;
     read?.abort();
     read = new AbortController();
@@ -213,24 +223,15 @@ export function bindEmployeeAntCollab(
     installed = false;
     retryable = false;
     composerPreview = cached;
-    composerIntent = undefined;
-    composerFailure = undefined;
     busy = false;
     // Only the composer renders the preview. The dock's grant stays closed
     // until this root has completed its own authority check.
-    if (current) void load();
+    if (current && !composerWriting) void load();
     else publish();
   }
 
   async function renewGrant() {
-    if (
-      !current ||
-      !read ||
-      busy ||
-      composerIntent ||
-      renewing ||
-      document.hidden
-    )
+    if (!current || !read || snapshot.busy || renewing || document.hidden)
       return;
     const invalidated = preferenceInvalidated;
     preferenceInvalidated = false;
@@ -256,7 +257,7 @@ export function bindEmployeeAntCollab(
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
       const next = await readOrWrite(target, undefined, lease);
-      if (signal.aborted || busy || state !== previous) return;
+      if (signal.aborted || snapshot.busy || state !== previous) return;
       const changed =
         previous?.enabled !== next.enabled ||
         previous.revision !== next.revision ||
@@ -265,11 +266,13 @@ export function bindEmployeeAntCollab(
       remember(owns);
       if (changed) publish();
     } catch (error) {
-      if (signal.aborted || busy || state !== previous) return;
+      if (signal.aborted || snapshot.busy || state !== previous) return;
       if (error instanceof DOMException && error.name === 'AbortError') {
         // While the old root waits for a new selection, read the employee's
         // directory independently. Its actions stay closed until root RPCs resume.
-        reloadEntitlement(employeeViews.get(target.employeeInstanceId));
+        if (composerIntent?.employeeInstanceId !== target.employeeInstanceId)
+          clearComposerIntent();
+        reloadEntitlement(employeeViews.get(target.employeeInstanceId), true);
         return;
       }
       employeeViews.delete(target.employeeInstanceId);
@@ -297,13 +300,15 @@ export function bindEmployeeAntCollab(
     const next = selection.getSnapshot();
     if (current === next && !current?.signal.aborted) return;
     current?.signal.removeEventListener('abort', refresh);
+    if (current?.root.signal.aborted) clearComposerIntent();
     preferenceInvalidated = false;
     nextAvailabilityRead = Date.now() + teamAvailabilityRefreshMs;
     current = next?.signal.aborted ? null : next;
     current?.signal.addEventListener('abort', refresh, { once: true });
     const target = current?.root.target;
     if (!target) {
-      reloadEntitlement();
+      // Selection can briefly be null while the native composer moves.
+      reloadEntitlement(undefined, true);
       return;
     }
     const scope = JSON.stringify([
@@ -312,6 +317,7 @@ export function bindEmployeeAntCollab(
       target.workspaceId,
     ]);
     if (workspace !== scope) {
+      clearComposerIntent();
       employeeViews.clear();
       workspace = scope;
       stopPluginChanges?.();
@@ -341,7 +347,9 @@ export function bindEmployeeAntCollab(
         void renewGrant();
       };
     }
-    reloadEntitlement(employeeViews.get(target.employeeInstanceId));
+    if (composerIntent?.employeeInstanceId !== target.employeeInstanceId)
+      clearComposerIntent();
+    reloadEntitlement(employeeViews.get(target.employeeInstanceId), true);
   }
 
   const stop = selection.subscribe(refresh);
@@ -356,8 +364,7 @@ export function bindEmployeeAntCollab(
     if (
       !ownsCurrent(owns) ||
       !granted ||
-      busy ||
-      composerIntent ||
+      snapshot.busy ||
       !state ||
       caller?.aborted
     )
@@ -371,44 +378,127 @@ export function bindEmployeeAntCollab(
     );
   }
   function toggleComposer(owns: EmployeeAccountActiveRoot) {
-    if (!ownsCurrent(owns) || !granted || !state || (busy && !composerIntent))
-      return;
+    if (!ownsCurrent(owns) || !composerSnapshot.canToggle) return;
     composerFailure = undefined;
-    if (composerIntent) {
-      composerIntent.enabled = !composerIntent.enabled;
+    if (composerIntent) composerIntent.enabled = !composerIntent.enabled;
+    else if (state)
+      composerIntent = {
+        employeeInstanceId: owns.root.target.employeeInstanceId,
+        grantEpoch: state.grantEpoch,
+        enabled: !state.enabled,
+        stop: new AbortController(),
+      };
+    publish();
+    void writeComposerIntent();
+  }
+
+  async function writeComposerIntent() {
+    const intent = composerIntent;
+    const owns = current;
+    if (
+      !intent ||
+      !owns ||
+      !read ||
+      !granted ||
+      !state ||
+      busy ||
+      composerWriting
+    )
+      return;
+    if (
+      state.grantEpoch !== intent.grantEpoch ||
+      state.enabled === intent.enabled
+    ) {
+      clearComposerIntent();
       publish();
       return;
     }
-    const intent = { enabled: !state.enabled };
-    composerIntent = intent;
-    void commitComposerIntent(owns, intent);
-  }
 
-  async function commitComposerIntent(
-    owns: EmployeeAccountActiveRoot,
-    intent: { enabled: boolean },
-  ) {
+    const target = owns.root.target;
+    const wanted = { ...state, enabled: intent.enabled };
+    const selected = AbortSignal.any([owns.signal, read.signal]);
+    const lifetime = AbortSignal.any([intent.stop.signal, owns.root.signal]);
+    const acceptsReply = () =>
+      composerIntent === intent && !selected.aborted && !lifetime.aborted;
+    composerWriting = true;
+    publish();
     try {
-      while (
-        composerIntent === intent &&
-        ownsCurrent(owns) &&
-        granted &&
-        state &&
-        state.enabled !== intent.enabled
+      // A committed view has an epoch from a live read. The set RPC rechecks
+      // it on both sides of the Guest call. Let an issued write settle when
+      // moving to another root of the same employee, without issuing on it
+      // until the new root has revalidated.
+      const request = AbortSignal.any([
+        lifetime,
+        AbortSignal.timeout(teamGrantResponseMs),
+      ]);
+      let denied = false;
+      const reply = await readOrWrite(target, wanted, request, selected).catch(
+        async (error: unknown) => {
+          if (!acceptsReply()) return;
+          if (
+            error instanceof DOMException &&
+            error.name === 'NotAllowedError'
+          ) {
+            denied = true;
+            return;
+          }
+          // The durable write can succeed even when its reply is lost.
+          // Keep accepting clicks and use the recovered revision for the next.
+          const recovery = AbortSignal.any([
+            lifetime,
+            selected,
+            AbortSignal.timeout(teamGrantResponseMs),
+          ]);
+          return readOrWrite(target, undefined, recovery).catch(
+            (error: unknown) => {
+              denied =
+                error instanceof DOMException &&
+                error.name === 'NotAllowedError';
+              return undefined;
+            },
+          );
+        },
+      );
+      if (!acceptsReply()) {
+        if (
+          composerIntent === intent &&
+          !lifetime.aborted &&
+          reply?.grantEpoch === intent.grantEpoch
+        )
+          preferenceEvents?.postMessage(target.employeeInstanceId);
+        return;
+      }
+      if (!reply) {
+        const cached = denied
+          ? undefined
+          : employeeViews.get(target.employeeInstanceId);
+        if (denied) employeeViews.delete(target.employeeInstanceId);
+        reloadEntitlement(cached);
+        composerFailure = { enabled: intent.enabled };
+        return;
+      }
+      state = reply;
+      remember(owns);
+      if (
+        reply.grantEpoch === intent.grantEpoch &&
+        reply.enabled === wanted.enabled
       ) {
-        const enabled = intent.enabled;
-        const committed = await load(enabled, undefined, true);
-        if (composerIntent !== intent || !ownsCurrent(owns)) return;
-        if (!committed || state?.enabled !== enabled) {
-          if (state?.enabled !== intent.enabled)
-            composerFailure = intent.enabled;
-          return;
-        }
+        preferenceEvents?.postMessage(target.employeeInstanceId);
+      } else {
+        if (
+          reply.grantEpoch === intent.grantEpoch &&
+          reply.enabled !== intent.enabled
+        )
+          composerFailure = { enabled: intent.enabled };
+        clearComposerIntent();
       }
     } finally {
-      if (composerIntent === intent) {
-        composerIntent = undefined;
+      if (composerIntent === intent && lifetime.aborted) clearComposerIntent();
+      composerWriting = false;
+      if (current && !granted && !busy) void load();
+      else {
         publish();
+        void writeComposerIntent();
         if (preferenceInvalidated) void renewGrant();
       }
     }
@@ -441,31 +531,29 @@ export function bindEmployeeAntCollab(
               (active.preview?.installed && active.preview.granted)) && (
               <label
                 className={styles.toggle}
-                aria-busy={active.busy || !!active.preview}
+                aria-busy={
+                  !active.canToggle && (active.busy || !!active.preview)
+                }
               >
                 <span>团队任务</span>
                 <Switch
                   label="当前员工的团队任务"
                   className={styles.switch}
                   checked={active.enabled === true}
-                  disabled={
-                    !active.granted ||
-                    active.busy ||
-                    active.enabled === undefined
-                  }
+                  disabled={!active.canToggle}
                   onChange={() => toggleComposer(owns)}
                 />
               </label>
             )}
-            {active.failure !== undefined && (
+            {active.failure && (
               <Toast
                 text={
-                  active.failure
+                  active.failure.enabled
                     ? '暂时无法确认团队任务已开启，请重试。'
                     : '暂时无法确认团队任务已关闭，请重试。'
                 }
                 onDone={() => {
-                  if (ownsCurrent(owns) && composerFailure === active.failure) {
+                  if (composerFailure === active.failure) {
                     composerFailure = undefined;
                     publish();
                   }
@@ -485,6 +573,7 @@ export function bindEmployeeAntCollab(
     document.removeEventListener('visibilitychange', onForeground);
     stopPluginChanges?.();
     preferenceEvents?.close();
+    clearComposerIntent();
     read?.abort();
     current?.signal.removeEventListener('abort', refresh);
     current = null;

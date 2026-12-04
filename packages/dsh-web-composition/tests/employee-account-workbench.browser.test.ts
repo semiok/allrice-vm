@@ -4500,6 +4500,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request.method() === 'POST' &&
             request.postDataJSON()?.endpoint === 'allrice-ant-collab/set';
 
+          async function holdTeamRpc(
+            matches: (request: PlaywrightRequest) => boolean,
+            mode: 'before' | 'after' | 'lose-reply' = 'before',
+          ) {
+            const entered = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            let held = false;
+            const hold = async (route: Route) => {
+              if (held || !matches(route.request())) return route.fallback();
+              held = true;
+              try {
+                const reply =
+                  mode === 'before' ? undefined : await route.fetch();
+                entered.resolve();
+                await release.promise;
+                if (mode === 'lose-reply') await route.abort();
+                else if (reply) await route.fulfill({ response: reply });
+                else await route.fallback();
+              } catch (error) {
+                entered.reject(error);
+                await route.abort().catch(() => {});
+              }
+            };
+            await page.route(teamRpcUrl, hold);
+            return {
+              entered: whileFixtureOpen(entered.promise),
+              release: release.resolve,
+              async dispose() {
+                release.resolve();
+                await page.unroute(teamRpcUrl, hold);
+              },
+            };
+          }
+
           async function clickComposerAndWaitForSave(enabled: boolean) {
             const response = page.waitForResponse((reply) =>
               isTeamSave(reply.request()),
@@ -4553,20 +4587,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const thumb = button.firstElementChild!;
               const dark = document.body.hasAttribute('data-ds-dark-theme');
               const canvas = new OffscreenCanvas(1, 1).getContext('2d')!;
-              const paint = (color: string) => {
+              const paint = (color: string, under = 'transparent') => {
                 canvas.clearRect(0, 0, 1, 1);
+                canvas.fillStyle = under;
+                canvas.fillRect(0, 0, 1, 1);
                 canvas.fillStyle = color;
                 canvas.fillRect(0, 0, 1, 1);
                 return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
               };
               const sendStyle = getComputedStyle(send);
               const opacity = Number(sendStyle.opacity);
-              const surface = paint(getComputedStyle(card).backgroundColor);
+              const surfaceColor = getComputedStyle(card).backgroundColor;
+              const surface = paint(surfaceColor);
               const mix = (color: string) =>
                 paint(color).map((channel, i) =>
                   Math.round(channel * opacity + surface[i]! * (1 - opacity)),
                 );
-              const track = paint(getComputedStyle(button).backgroundColor);
+              const track = paint(
+                getComputedStyle(button).backgroundColor,
+                surfaceColor,
+              );
+              const checked = button.getAttribute('aria-checked') === 'true';
               const thumbStyle = getComputedStyle(thumb);
               const expectedThumb = dark
                 ? mix(sendStyle.color)
@@ -4592,7 +4633,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return {
                 dark,
                 track,
-                expectedTrack: mix(sendStyle.backgroundColor),
+                expectedTrack: checked ? mix(sendStyle.backgroundColor) : track,
                 thumb: paint(thumbStyle.backgroundColor),
                 expectedThumb,
                 outlineContrast: (levels[0]! + 0.05) / (levels[1]! + 0.05),
@@ -4617,7 +4658,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             pending = false,
           ) {
             await composerTeamState(enabled).waitFor();
-            if (enabled) await verifyTeamComposerPalette();
+            await verifyTeamComposerPalette();
             if (!pluginEvidence) return;
             const viewport = page.viewportSize()!;
             const dark = await page
@@ -4636,7 +4677,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     theme === 'dark',
                   );
                   await composerTeamState(enabled).waitFor();
-                  if (enabled) await verifyTeamComposerPalette();
+                  await verifyTeamComposerPalette();
                   await page.screenshot({
                     path: join(
                       pluginEvidence,
@@ -5246,29 +5287,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             };
             page.on('request', recordWrite);
-            async function holdComposerWrite() {
-              const entered = Promise.withResolvers<void>();
-              const release = Promise.withResolvers<void>();
-              const hold = async (route: Route) => {
-                if (!isTeamSave(route.request())) return route.fallback();
-                entered.resolve();
-                await release.promise;
-                await route.fallback();
-              };
-              await page.route(teamRpcUrl, hold);
-              return {
-                entered: whileFixtureOpen(entered.promise),
-                release: release.resolve,
-                async dispose() {
-                  release.resolve();
-                  await page.unroute(teamRpcUrl, hold);
-                },
-              };
-            }
             try {
               phase = 'team-composer-write-failed';
               failTeamWrite = true;
-              const failing = await holdComposerWrite();
+              const failing = await holdTeamRpc(isTeamSave);
               try {
                 await clickComposerFirstFrame(false);
                 await failing.entered;
@@ -5289,7 +5311,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               phase = 'first';
               requestedWrites.length = 0;
-              const held = await holdComposerWrite();
+              const held = await holdTeamRpc(isTeamSave);
               try {
                 const firstFrameMs = await clickComposerFirstFrame(false);
                 await held.entered;
@@ -5318,7 +5340,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await held.dispose();
               }
               requestedWrites.length = 0;
-              const alternating = await holdComposerWrite();
+              const alternating = await holdTeamRpc(isTeamSave, 'lose-reply');
+              const recovery = await holdTeamRpc(
+                (request) =>
+                  request.method() === 'POST' &&
+                  request.postDataJSON()?.endpoint ===
+                    'allrice-ant-collab/read',
+              );
               try {
                 const closed = page.waitForResponse((response) => {
                   const request = response.request();
@@ -5334,7 +5362,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(requestedWrites).toEqual([
                   { enabled: true, revision: 2 },
                 ]);
+                expect(antPreferences.get(employeeInstanceId)).toEqual({
+                  enabled: true,
+                  revision: 3,
+                });
                 alternating.release();
+                await recovery.entered;
+                await clickComposerFirstFrame(true);
+                await clickComposerFirstFrame(false);
+                recovery.release();
                 expect(await (await closed).json()).toMatchObject({
                   result: { ok: true, value: { enabled: false, revision: 4 } },
                 });
@@ -5344,6 +5380,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ]);
               } finally {
                 await alternating.dispose();
+                await recovery.dispose();
               }
             } finally {
               page.off('request', recordWrite);
@@ -8895,8 +8932,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await panel.release();
             hostSelection.mockRestore();
           }
-          await navigateTo(createdUrl);
-          await createdEditor.waitFor();
+          const heldPreference = await holdTeamRpc(isTeamSave, 'after');
+          try {
+            await clickComposerFirstFrame(true);
+            await heldPreference.entered;
+            const saved = antPreferences.get(employeeInstanceId)!;
+            expect(saved.enabled).toBe(true);
+            await clickComposerFirstFrame(false);
+            const applied = page.waitForResponse((response) => {
+              const request = response.request();
+              if (!isTeamSave(request)) return false;
+              const { sessionId, state } = JSON.parse(
+                request.postDataJSON().envelope,
+              ).payload.args;
+              return (
+                sessionId === created.nativeSessionId && state.enabled === false
+              );
+            });
+            await navigateTo(createdUrl);
+            await createdEditor.waitFor();
+            await composerTeamState(false).waitFor();
+            heldPreference.release();
+            expect(await (await applied).json()).toMatchObject({
+              result: {
+                ok: true,
+                value: { enabled: false, revision: saved.revision + 1 },
+              },
+            });
+          } finally {
+            await heldPreference.dispose();
+          }
           phase = 'model-refresh';
           expect((await page.reload())?.status()).toBe(200);
           await createdEditor.waitFor();
