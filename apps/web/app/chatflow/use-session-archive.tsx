@@ -2,7 +2,7 @@
 
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import { sessionEmployeeKey } from './employee-instances';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconCopyOutlineRegular,
   IconEditOutlineRegular,
@@ -47,6 +47,7 @@ export function useSessionArchive({
   onActivities,
   selectedSession,
   initialFilter = 'default',
+  includeArchivedEmployeeHistory = false,
   onShowArchived,
   entry,
   lifetime,
@@ -62,6 +63,7 @@ export function useSessionArchive({
   onUpdated: (session: Session) => void;
   onActivities: (sessions: SessionActivity[], scope: string) => void;
   initialFilter?: ArchivedFilter;
+  includeArchivedEmployeeHistory?: boolean;
   onShowArchived?: () => void;
   entry?: '4.0';
   lifetime?: AbortSignal;
@@ -76,6 +78,15 @@ export function useSessionArchive({
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const [filter, setFilter] = useState<ArchivedFilter>(initialFilter);
+  const archiveQuery = useMemo(
+    () => ({
+      archived: filter === 'only' ? 'only' : String(filter === 'show'),
+      ...(includeArchivedEmployeeHistory && {
+        includeArchivedEmployeeHistory: 'true',
+      }),
+    }),
+    [filter, includeArchivedEmployeeHistory],
+  );
   const [page, setPage] = useState<
     (Page & { scope: string; filter: ArchivedFilter }) | null
   >(null);
@@ -141,7 +152,7 @@ export function useSessionArchive({
       try {
         const query = new URLSearchParams({
           workspaceId,
-          archived: filter === 'only' ? 'only' : String(filter === 'show'),
+          ...archiveQuery,
           ...(entry && { entry }),
         });
         if (cursor) query.set('cursor', cursor);
@@ -278,6 +289,7 @@ export function useSessionArchive({
       onActivities,
       entry,
       initialFilter,
+      archiveQuery,
       lifetime,
     ],
   );
@@ -386,7 +398,7 @@ export function useSessionArchive({
       const query = new URLSearchParams({
         workspaceId,
         employeeInstanceId: employeeId,
-        archived: filter === 'only' ? 'only' : String(filter === 'show'),
+        ...archiveQuery,
         ...(entry && { entry }),
       });
       if (cursor) query.set('cursor', cursor);
@@ -642,9 +654,13 @@ export function useSessionArchive({
     )
       return null;
     const closeMenu = () => context.hookContext[1](false);
+    const readOnlyHistory =
+      includeArchivedEmployeeHistory &&
+      filter === 'only' &&
+      !session.archivedAt;
     return (
       <>
-        {!entry && !session.archivedAt ? (
+        {!readOnlyHistory && !entry && !session.archivedAt ? (
           <MenuItemButton
             icon={<IconPinOutlineRegular size={14} />}
             disabled={editing === session.id}
@@ -656,7 +672,7 @@ export function useSessionArchive({
             {session.pinnedAt ? '取消置顶' : '置顶对话'}
           </MenuItemButton>
         ) : null}
-        {(!entry || !session.archivedAt) && (
+        {!readOnlyHistory && (!entry || !session.archivedAt) && (
           <MenuItemButton
             icon={<IconEditOutlineRegular size={14} />}
             disabled={editing === session.id}
@@ -696,11 +712,13 @@ export function useSessionArchive({
             重命名
           </MenuItemButton>
         )}
-        <ArchiveSessionMenuItem
-          {...injected}
-          useMenuOpenState={() => context.hookContext}
-        />
-        {!entry && (
+        {!readOnlyHistory && (
+          <ArchiveSessionMenuItem
+            {...injected}
+            useMenuOpenState={() => context.hookContext}
+          />
+        )}
+        {(!entry || readOnlyHistory) && (
           <MenuItemButton
             icon={<IconCopyOutlineRegular size={14} />}
             onSelect={() => {

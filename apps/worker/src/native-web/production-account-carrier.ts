@@ -69,10 +69,10 @@ import { readProductionAccountSchedule } from './production-account-schedules.js
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 import {
   accountRpcFailures,
-  accountThemeInvalidationArgs,
-  accountThemeMutationArgs,
+  accountPresentationInvalidationArgs,
+  accountPresentationMutationArgs,
   renameAccountSession,
-  writeAccountTheme,
+  writeAccountPresentation,
 } from './account-presentation-rpc.js';
 
 import {
@@ -278,7 +278,7 @@ export function projectAccountCatalog(
     frame.type === 'emit' &&
     frame.event === 'settings/document-updated'
   ) {
-    const args = accountThemeInvalidationArgs.safeParse(frame.args);
+    const args = accountPresentationInvalidationArgs.safeParse(frame.args);
     if (args.success)
       return { type: 'emit', event: frame.event, args: args.data };
   }
@@ -1169,8 +1169,10 @@ export function createProductionAccountCarrier(
     ) {
       const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(payload);
       const renaming = method === 'session/rename';
-      if (!renaming && args.ns !== 'ui-theme') return;
-      const theme = renaming ? undefined : accountThemeMutationArgs.parse(args);
+      const presentation = renaming
+        ? undefined
+        : accountPresentationMutationArgs.safeParse(args);
+      if (presentation && !presentation.success) return;
       const checked = renaming
         ? await invocation(context, method, payload, 'http', signal)
         : undefined;
@@ -1178,11 +1180,11 @@ export function createProductionAccountCarrier(
         checked?.resource.proof ?? (await pin(context, selection, signal));
       return use(context, facts, signal, async (scope, scopeId, active) => {
         try {
-          const reply = theme
-            ? await writeAccountTheme(
+          const reply = presentation
+            ? await writeAccountPresentation(
                 context,
                 facts.identity,
-                theme,
+                presentation.data,
                 scope,
                 scopeId,
                 active,

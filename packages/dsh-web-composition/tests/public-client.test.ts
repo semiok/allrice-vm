@@ -251,12 +251,17 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
     return baseline[name as keyof typeof baseline];
   });
   const disposers: (() => void)[] = [];
-  (exports.apply as (ctx: object) => void)({
+  const ensure = vi.fn(() => Promise.resolve());
+  await (exports.apply as (ctx: object) => Promise<void>)({
     slots: { inject: vi.fn() },
     theme: { overrideTokens: () => () => {} },
+    configForms: {
+      describe: () => ({ getSnapshot: () => ({ status: 'ready' }), ensure }),
+    },
     inject: vi.fn(),
     effect: (effect: () => () => void) => disposers.push(effect()),
   });
+  expect(ensure).toHaveBeenCalledOnce();
   expect(sheets).toHaveLength(1);
   const Frame = exports.ChatSidebarFrame as typeof ChatSidebarFrame;
   const markup = renderToStaticMarkup(

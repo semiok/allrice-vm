@@ -47,6 +47,58 @@ function field(value: unknown, key: string): unknown {
   return Reflect.get(value, key);
 }
 
+export async function readEmployeeArchiveHistory(
+  fetchPage: (beforeId: string | null) => Promise<Response>,
+  validate: (value: unknown) => EmployeeInstance,
+  signal: AbortSignal,
+  onAuthenticationRequired?: () => void,
+) {
+  const instances = new Map<string, EmployeeInstance>();
+  const cursors = new Set<string>();
+  const restorableInstanceIds = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const response = await fetchPage(cursor);
+    let body: unknown;
+    try {
+      body = await readJson<unknown>(response, { onAuthenticationRequired });
+    } catch (cause) {
+      throw new InstanceReadError(response.status, cause);
+    }
+    for (const raw of EmployeeInstanceSchema.array().parse(
+      field(body, 'instances'),
+    )) {
+      const instance = validate(raw);
+      instances.set(instance.id, instance);
+    }
+    cursor = UuidSchema.nullable().parse(field(body, 'nextBeforeId'));
+    if (cursor && cursors.has(cursor))
+      throw new Error('归档列表读取失败，请重试。');
+    if (cursor) cursors.add(cursor);
+    // The final page carries fresh rows for the whole restore list, including
+    // employees archived after an earlier history page was read.
+    if (!cursor) {
+      const restorable = EmployeeInstanceSchema.array()
+        .optional()
+        .parse(
+          body && typeof body === 'object' && 'restorableInstances' in body
+            ? body.restorableInstances
+            : undefined,
+        );
+      for (const raw of restorable ?? []) {
+        const instance = validate(raw);
+        if (!instance.archivedAt) continue;
+        instances.set(instance.id, instance);
+        restorableInstanceIds.add(instance.id);
+      }
+    }
+  } while (cursor && !signal.aborted);
+  return {
+    instances,
+    restorableInstanceIds,
+  };
+}
+
 export function useEmployeeArchive({
   workspace,
   headers,
@@ -72,6 +124,7 @@ export function useEmployeeArchive({
   const [page, setPage] = useState<{
     scope: string;
     instances: EmployeeInstance[];
+    restorableInstanceIds?: ReadonlySet<string>;
     loading: boolean;
     error?: string;
     denied?: boolean;
@@ -86,6 +139,7 @@ export function useEmployeeArchive({
   const selectedKey = `${scope}/${selectedInstanceId}`;
   const [mutation, setMutation] = useState<Mutation>();
   const write = useRef<AbortController | null>(null);
+  const historyRead = useRef<AbortController | null>(null);
   const requests = useRef(new Map<string, LifecycleInput>());
 
   const validate = useCallback(
@@ -139,6 +193,10 @@ export function useEmployeeArchive({
         return {
           scope,
           loading: previous?.scope === scope && previous.loading,
+          restorableInstanceIds:
+            previous?.scope === scope
+              ? previous.restorableInstanceIds
+              : undefined,
           ...(previous?.scope === scope && previous.error
             ? { error: previous.error }
             : {}),
@@ -154,7 +212,13 @@ export function useEmployeeArchive({
     },
     [scope],
   );
-  const reload = useCallback(() => setRevision((value) => value + 1), []);
+  const reload = useCallback(() => {
+    historyRead.current?.abort();
+    setPage((old) =>
+      old ? { ...old, loading: true, restorableInstanceIds: undefined } : old,
+    );
+    setRevision((value) => value + 1);
+  }, []);
 
   useEffect(() => {
     requests.current.clear();
@@ -167,6 +231,7 @@ export function useEmployeeArchive({
   useEffect(() => {
     if (!organizationId || !workspaceId || !ownerId) return;
     const controller = new AbortController();
+    historyRead.current = controller;
     setPage((old) => ({
       scope,
       instances: old?.scope === scope ? old.instances : [],
@@ -176,36 +241,21 @@ export function useEmployeeArchive({
         : {}),
     }));
     void (async () => {
-      const instances = new Map<string, EmployeeInstance>();
-      const cursors = new Set<string>();
-      let cursor: string | null = null;
-      do {
-        const query = new URLSearchParams({ workspaceId, view: 'history' });
-        if (cursor) query.set('beforeId', cursor);
-        const response = await fetch(`/api/v1/employee-instances?${query}`, {
-          headers,
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        let body: unknown;
-        try {
-          body = await readJson<unknown>(response, {
-            onAuthenticationRequired,
-          });
-        } catch (cause) {
-          throw new InstanceReadError(response.status, cause);
-        }
-        for (const raw of EmployeeInstanceSchema.array().parse(
-          field(body, 'instances'),
-        )) {
-          const instance = validate(raw);
-          instances.set(instance.id, instance);
-        }
-        cursor = UuidSchema.nullable().parse(field(body, 'nextBeforeId'));
-        if (cursor && cursors.has(cursor))
-          throw new Error('归档列表读取失败，请重试。');
-        if (cursor) cursors.add(cursor);
-      } while (cursor && !controller.signal.aborted);
+      const { instances, restorableInstanceIds } =
+        await readEmployeeArchiveHistory(
+          (cursor) => {
+            const query = new URLSearchParams({ workspaceId, view: 'history' });
+            if (cursor) query.set('beforeId', cursor);
+            return fetch(`/api/v1/employee-instances?${query}`, {
+              headers,
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+          },
+          validate,
+          controller.signal,
+          onAuthenticationRequired,
+        );
       if (controller.signal.aborted || currentScope.current !== scope) return;
       setPage((old) => {
         // A selected-instance read or lifecycle receipt may be newer than a
@@ -215,8 +265,22 @@ export function useEmployeeArchive({
           if (incoming && instance.revision > incoming.revision)
             instances.set(instance.id, instance);
         }
-        return { scope, loading: false, instances: [...instances.values()] };
+        return {
+          scope,
+          loading: false,
+          instances: [...instances.values()],
+          restorableInstanceIds,
+        };
       });
+      setMutation((old) =>
+        old?.scope === scope &&
+        old.operation === 'restore' &&
+        old.denied &&
+        !old.busy &&
+        restorableInstanceIds.has(old.instanceId)
+          ? undefined
+          : old,
+      );
     })().catch((cause: unknown) => {
       if (!controller.signal.aborted && currentScope.current === scope)
         setPage((old) => ({
@@ -237,7 +301,10 @@ export function useEmployeeArchive({
             (old?.scope === scope && old.denied),
         }));
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (historyRead.current === controller) historyRead.current = null;
+    };
   }, [
     organizationId,
     workspaceId,
@@ -313,6 +380,7 @@ export function useEmployeeArchive({
     let input = requests.current.get(key);
     let knownFailure = false;
     let denied = false;
+    let restoreBlocked = false;
     let attempted = false;
     let settle: ReturnType<typeof beginEmployeePageWrite>;
     let confirmed = false;
@@ -361,6 +429,16 @@ export function useEmployeeArchive({
       );
       knownFailure = response.status >= 400 && response.status < 500;
       denied = [401, 403, 404].includes(response.status);
+      if (operation === 'restore') {
+        const conflict =
+          response.status === 409
+            ? ((await response
+                .clone()
+                .json()
+                .catch(() => null)) as { error?: { code?: string } } | null)
+            : null;
+        restoreBlocked = denied || conflict?.error?.code === 'QUOTA_EXCEEDED';
+      }
       const receipt = validate(
         field(
           await readJson<unknown>(response, { onAuthenticationRequired }),
@@ -436,6 +514,7 @@ export function useEmployeeArchive({
         return true;
       }
       if (knownFailure) requests.current.delete(key);
+      if (restoreBlocked) reload();
       const confirmedFailure = knownFailure && current !== undefined;
       confirmed = confirmedFailure || denied;
       let refreshedTarget: EmployeeDetailsProfile | undefined;
@@ -461,17 +540,17 @@ export function useEmployeeArchive({
         instanceId,
         operation,
         busy: false,
-        denied: denied || readDenied,
+        denied: denied || readDenied || restoreBlocked,
         target: refreshedTarget,
         uncertain: attempted && !confirmedFailure && !denied && !readDenied,
-        ...(confirmedFailure
+        ...(confirmedFailure && !restoreBlocked
           ? {
               error:
                 operation === 'archive'
                   ? '归档失败，员工尚未归档。请重试。'
                   : '恢复失败，员工仍处于归档状态。请重试。',
             }
-          : denied || readDenied || !attempted
+          : denied || readDenied || restoreBlocked || !attempted
             ? {
                 error:
                   cause instanceof Error
@@ -505,13 +584,21 @@ export function useEmployeeArchive({
       ),
     [instances],
   );
+  const restorableInstances = useMemo(
+    () =>
+      instances.filter(
+        (instance) =>
+          instance.archivedAt && page?.restorableInstanceIds?.has(instance.id),
+      ),
+    [instances, page?.restorableInstanceIds],
+  );
   const selectedRead = selected?.key === selectedKey ? selected : undefined;
   // A history-list rejection revokes the shared scope authority, even if a
   // concurrent detail read fails or returns an older successful snapshot.
   const scopeDenied = page?.scope === scope && page.denied;
   return {
     scope,
-    instances,
+    restorableInstances,
     archivedIds,
     loading: !page || page.scope !== scope || page.loading,
     error: page?.scope === scope ? page.error : undefined,
