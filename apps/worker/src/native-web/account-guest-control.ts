@@ -904,7 +904,6 @@ export async function readAccountGuestTeamGrant(
   caller: AbortSignal,
   z: typeof Zod,
   forExecution?: true,
-  firstTimeoutMs?: number,
 ) {
   const active = AbortSignal.any([caller, lifetime]);
   const response = await readAccountGuestToolGrant(
@@ -912,7 +911,6 @@ export async function readAccountGuestTeamGrant(
     'read-ant-collab-grant',
     { id, forExecution },
     active,
-    firstTimeoutMs,
   );
   active.throwIfAborted();
   if (!response.ok) {
@@ -933,14 +931,16 @@ export async function readAccountGuestSubagentGrant(
   id: string,
   caller: AbortSignal,
   z: typeof Zod,
-  firstTimeoutMs = 2_000,
+  forExecution?: true,
 ) {
   const response = await readAccountGuestToolGrant(
     config,
     'read-subagent-grant',
     { id },
     caller,
-    firstTimeoutMs,
+    // A live tool keeps its existing, shorter authority lease. Let a healthy
+    // read finish within that lease, even if little time remains for retry.
+    forExecution ? 1_000 : 2_000,
   );
   caller.throwIfAborted();
   if (!response.ok) {
@@ -1356,13 +1356,13 @@ export async function apply(ctx: Context, config: Configuration) {
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
-    (id, signal, firstTimeoutMs) =>
+    (id, signal, forExecution) =>
       readAccountGuestSubagentGrant(
         config,
         id,
         AbortSignal.any([signal, closing.signal]),
         z,
-        firstTimeoutMs,
+        forExecution,
       ),
   );
   const guest = await createStageAAccountGuest(ctx, {
@@ -1553,7 +1553,7 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     {
       signal: closing.signal,
-      readGrant: (id, signal, forExecution, firstTimeoutMs) =>
+      readGrant: (id, signal, forExecution) =>
         readAccountGuestTeamGrant(
           config,
           closing.signal,
@@ -1561,7 +1561,6 @@ export async function apply(ctx: Context, config: Configuration) {
           signal,
           z,
           forExecution,
-          firstTimeoutMs,
         ),
     },
   );

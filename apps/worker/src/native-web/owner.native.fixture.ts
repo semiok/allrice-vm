@@ -571,8 +571,8 @@ export async function setupNativeWebFixture(
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              if (${isolated.accountSubagentControl === true}) {
-               subagents = createAccountSubagentAuthority(ctx, (id, signal, firstTimeoutMs) =>
-                 readAccountGuestSubagentGrant(config, id, signal, z, firstTimeoutMs));
+               subagents = createAccountSubagentAuthority(ctx, (id, signal, forExecution) =>
+                 readAccountGuestSubagentGrant(config, id, signal, z, forExecution));
                const native = (binding) => {
                  if (!binding) return null;
                  const workspace = enrolled.get(binding.employeeInstanceId);
@@ -640,8 +640,8 @@ export async function setupNativeWebFixture(
                },
              }, {
                signal: lifetime.signal,
-               readGrant: (id, signal, forExecution, firstTimeoutMs) =>
-                 readAccountGuestTeamGrant(config, lifetime.signal, id, signal, z, forExecution, firstTimeoutMs),
+               readGrant: (id, signal, forExecution) =>
+                 readAccountGuestTeamGrant(config, lifetime.signal, id, signal, z, forExecution),
              });
              ctx.effect(() => () => antCollab.close());
              const sessions = createNativeEmployeeSessionPort(ctx, accountEmployeePresetTools(config.plugins));

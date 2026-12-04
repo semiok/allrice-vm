@@ -3193,6 +3193,7 @@ export function createProductionStageAAccountControl(input: {
           if (body.command === 'read-session') {
             if (!origin) throw denied();
             let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
+            let projectionFailure: unknown;
             const projection = await readWithCurrentHost(
               active,
               async (checking) => {
@@ -3207,6 +3208,7 @@ export function createProductionStageAAccountControl(input: {
                   signal: checking,
                 }).catch((error: unknown) => {
                   if (error instanceof DEntryA2WriteFrozenError) return null;
+                  if (error !== checking.reason) projectionFailure = error;
                   throw error;
                 });
                 stage = 'delivery';
@@ -3214,6 +3216,11 @@ export function createProductionStageAAccountControl(input: {
                 return result;
               },
             ).catch((error: unknown) => {
+              if (
+                projectionFailure !== undefined &&
+                projectionFailure !== error
+              )
+                logGuestReadFailure('projection', projectionFailure, active);
               logGuestReadFailure(stage, error, active);
               throw error;
             });

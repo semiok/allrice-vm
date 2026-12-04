@@ -44,7 +44,6 @@ type ToolAuthority = Readonly<{
     rootId: string,
     signal: AbortSignal,
     forExecution?: true,
-    firstTimeoutMs?: number,
   ): Promise<string | null | undefined>;
   waitForPreviousGrant?(rootId: string, epoch: string): Promise<void>;
   assertExecution?(
@@ -532,15 +531,9 @@ export function createAccountAntCollab(
     rootId: string,
     signal: AbortSignal,
     forExecution?: true,
-    firstTimeoutMs?: number,
   ) {
     try {
-      return await active.readGrant(
-        rootId,
-        signal,
-        forExecution,
-        firstTimeoutMs,
-      );
+      return await active.readGrant(rootId, signal, forExecution);
     } catch {
       // An unavailable read grants nothing. Keep its distinction from a
       // confirmed deletion so the next request can recheck the same opt-in.
@@ -646,18 +639,14 @@ export function createAccountAntCollab(
     return mountedFor(agent)?.scope.definitions(agent);
   }
 
-  async function liveGrant(
-    agent: Agent,
-    caller: AbortSignal,
-    firstTimeoutMs?: number,
-  ) {
+  async function liveGrant(agent: Agent, caller: AbortSignal) {
     if (!mounted.size && !draining.size) return;
     const root = rootOf(agent);
     if (!root) return;
     const owner = mounted.get(root.id);
     if (owner) {
       const signal = AbortSignal.any([caller, active.signal]);
-      const grant = await presentGrant(root.id, signal, true, firstTimeoutMs);
+      const grant = await presentGrant(root.id, signal, true);
       signal.throwIfAborted();
       if (grant === undefined) return;
       if (grant !== owner.epoch) retire(root.id, owner);
@@ -691,12 +680,8 @@ export function createAccountAntCollab(
         return false;
       }
     },
-    async liveDefinitions(
-      agent: Agent,
-      caller: AbortSignal,
-      firstTimeoutMs?: number,
-    ) {
-      return (await liveGrant(agent, caller, firstTimeoutMs))?.definitions;
+    async liveDefinitions(agent: Agent, caller: AbortSignal) {
+      return (await liveGrant(agent, caller))?.definitions;
     },
     isRelay(sender: string, recipient: string) {
       const proof = relay.getStore();

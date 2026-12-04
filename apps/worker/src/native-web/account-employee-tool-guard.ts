@@ -178,7 +178,7 @@ export function createAccountSubagentAuthority(
   readGrant: (
     id: string,
     signal: AbortSignal,
-    firstTimeoutMs?: number,
+    forExecution?: true,
   ) => Promise<string | null>,
 ) {
   const parentCall = new AsyncLocalStorage<{ id: string; epoch: string }>();
@@ -476,7 +476,7 @@ const renewAfterMs = 1_000;
 const authorityLeaseMs = 2_000;
 
 export async function superviseToolAuthority(
-  assertCurrent: (expiresAt: number) => Promise<void>,
+  assertCurrent: () => Promise<void>,
   checkedAt: number,
   signal: AbortSignal,
   retiring: AbortController,
@@ -501,7 +501,7 @@ export async function superviseToolAuthority(
         );
         checkedAt = performance.now();
         if (checkedAt >= expiresAt) throw Error(unavailable);
-        await assertCurrent(expiresAt);
+        await assertCurrent();
         if (performance.now() >= expiresAt) throw Error(unavailable);
       } finally {
         clearTimeout(expiry);
@@ -1053,36 +1053,24 @@ export function installAccountEmployeeToolGuard(
       active.throwIfAborted();
       if (approved(exec.agent, exec.name)?.definition !== access.definition)
         throw Error(unavailable);
-      const assertCurrent = async (
-        readSignal: AbortSignal,
-        expiresAt: number,
-      ) => {
+      const assertCurrent = async (readSignal: AbortSignal) => {
         const fresh = await options.readCurrent(access.agent, readSignal);
         readSignal.throwIfAborted();
         fresh.revoked.throwIfAborted();
         if (!isDeepStrictEqual(fresh.binding, binding))
           throw Error(unavailable);
-        const remaining = expiresAt - performance.now();
-        if (remaining <= 0) throw Error(unavailable);
-        // The prior proof stays in force only until its original deadline.
-        // Leave part of that window for a second authenticated grant read.
-        const firstTimeoutMs = Math.max(1, Math.floor(remaining / 2));
         if (
           epoch &&
           ((childEpoch &&
             authority?.childEpoch(access.agent.id) !== childEpoch) ||
-            (await authority?.readGrant(
-              access.agent.id,
-              readSignal,
-              firstTimeoutMs,
-            )) !== epoch)
+            (await authority?.readGrant(access.agent.id, readSignal, true)) !==
+              epoch)
         )
           throw Error(unavailable);
         if (access.ant) {
           const live = await options.antCollab!.liveDefinitions(
             access.agent,
             readSignal,
-            firstTimeoutMs,
           );
           if (live?.get(exec.name) !== access.definition)
             throw Error(unavailable);
@@ -1093,10 +1081,8 @@ export function installAccountEmployeeToolGuard(
           if (approved(exec.agent, exec.name)?.definition !== access.definition)
             throw Error(unavailable);
         }
-        if (performance.now() >= expiresAt) throw Error(unavailable);
       };
-      if (vocational || epoch)
-        await assertCurrent(read, checkedAt + authorityLeaseMs);
+      if (vocational || epoch) await assertCurrent(read);
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
       if (observed) {
@@ -1104,7 +1090,7 @@ export function installAccountEmployeeToolGuard(
           throw Error(unavailable);
         const watching = AbortSignal.any([active, joined.signal]);
         supervision = superviseToolAuthority(
-          (expiresAt) => assertCurrent(watching, expiresAt),
+          () => assertCurrent(watching),
           checkedAt,
           watching,
           retiring,
@@ -1156,14 +1142,10 @@ export function installAccountEmployeeToolGuard(
       )
         return result;
       active.throwIfAborted();
-      const finalExpiry = observed
-        ? performance.now() + authorityLeaseMs
-        : Infinity;
       await assertCurrent(
         observed
           ? AbortSignal.any([active, AbortSignal.timeout(authorityLeaseMs)])
           : active,
-        finalExpiry,
       );
       return result;
     } finally {
