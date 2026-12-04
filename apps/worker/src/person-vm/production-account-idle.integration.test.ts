@@ -1401,7 +1401,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       vi.fn<Parameters<typeof createAccountUpgradeLeaseFence>[1]>();
     const f = await setup({ verifyDetached });
     verifyDetached.mockImplementation(async () =>
-      f.h.mounts.has(f.host.vmId) ? 'mounted' : 'detached',
+      f.h.mounts.has(f.host.vmId) ? 'attached' : 'absent',
     );
     const held = deferred();
     const release = deferred();
@@ -1436,10 +1436,12 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       await lock;
       detach.mockRestore();
     }
+    await expect(f.drain()).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+    expect(verifyDetached).not.toHaveBeenCalled();
     f.h.advance(f.h.options.leaseTtlMs + 1);
     const beforeRetry = await f.store.read(f.host.personId);
-    verifyDetached.mockRejectedValueOnce(new PersonVmError('PROVIDER_FAILED'));
-    await expect(f.drain()).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    verifyDetached.mockResolvedValueOnce('unknown');
+    await expect(f.drain()).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
     expect((await f.store.read(f.host.personId))?.leaseOwner).toBe(
       beforeRetry?.leaseOwner,
     );
@@ -1696,7 +1698,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       const f = await setup({ verifyDetached });
       verifyDetached.mockImplementation(async () => {
         expect(f.h.mounts.has(f.host.vmId)).toBe(false);
-        return 'detached';
+        return 'absent';
       });
       await f.db`create function v1_drop_terminal_connection() returns trigger language plpgsql as $$
       begin
@@ -1818,7 +1820,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
               const [closed] = await f.db`select
                 pg_terminate_backend(${backend.pid}, 1000) as joined`;
               expect(closed?.joined).toBe(true);
-              return 'detached';
+              return 'absent';
             });
             await expect(replay()).rejects.toBeDefined();
             expect(await assertInterrupted()).toBe(first);

@@ -147,10 +147,10 @@ class AccountRecoveryDiskMounted extends PersonVmError {
 
 export function createAccountUpgradeLeaseFence(
   database: Sql,
-  verifyDetached: (
+  readMount: (
     disk: PersonDisk,
     active: AbortSignal,
-  ) => Promise<'detached' | 'mounted'>,
+  ) => Promise<'absent' | 'attached' | 'unknown'>,
 ): PersonVmLeaseFencePort {
   return {
     async confirmSettled(owner, signal) {
@@ -179,12 +179,13 @@ export function createAccountUpgradeLeaseFence(
         },
       );
       if (!row?.instance_id) throw new PersonVmError('LEASE_CONFLICT');
-      const disk = await verifyDetached(
+      const mount = await readMount(
         { vmId: owner.vmId, tier: row.disk_tier },
         signal,
       );
       signal.throwIfAborted();
-      if (disk === 'mounted') throw new AccountRecoveryDiskMounted();
+      if (mount === 'attached') throw new AccountRecoveryDiskMounted();
+      if (mount !== 'absent') throw new PersonVmError('ACTIVITY_UNKNOWN');
       const claim = claimingLease.getStore();
       if (claim)
         claim.detachedPredecessor = {
@@ -442,9 +443,12 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
       const [gate] = await client<{ locked: boolean }[]>`select
         pg_try_advisory_lock(hashtextextended(${'person-vm:' + personId.toLowerCase()},0)) as locked`;
       if (!gate?.locked) throw new PersonVmError('LEASE_CONFLICT');
-      const [prior] = await client<PersonVmLeaseOwner[]>`select
+      const [prior] = await client<
+        (PersonVmLeaseOwner & { expiresAt: Date | null })[]
+      >`select
           vm.person_id as "personId",vm.vm_id as "vmId",
-          vm.lease_owner as "ownerToken",vm.lease_epoch as "leaseEpoch"
+          vm.lease_owner as "ownerToken",vm.lease_epoch as "leaseEpoch",
+          vm.lease_expires_at as "expiresAt"
         from person_virtual_machines vm
         where vm.person_id=${personId}
           and vm.lease_owner is not null
@@ -454,6 +458,8 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
               and a.request_id=vm.lease_owner and a.action=${detachAction}
               and a.result='succeeded')`;
       if (prior) {
+        if (!prior.expiresAt || prior.expiresAt > options.now())
+          throw new PersonVmError('LEASE_CONFLICT');
         if (!this.upgradeFence) throw new PersonVmError('LEASE_CONFLICT');
         try {
           await this.upgradeFence.confirmSettled(

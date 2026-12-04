@@ -890,9 +890,9 @@ export function createProductionPersonVmHost(input: {
             async (disk, active) => {
               await assertNoPreviousWorker(diskRoot, active);
               const mount = await accountDisk.inspectMount(disk, active);
-              if (mount.state === 'attached') return 'mounted';
+              if (mount.state !== 'absent') return mount.state;
               await accountDisk.verifyDeletionDetached(disk, active);
-              return 'detached';
+              return 'absent';
             },
           ),
         budget === undefined ? undefined : Math.floor(budget / (4096 + 512)),
