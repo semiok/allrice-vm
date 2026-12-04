@@ -46,14 +46,33 @@ describe('account browser directory', () => {
       workspaceId: colleague.nativeWorkspaceId,
       sessionIds: [colleague.nativeSessionId],
     };
-    const session = { sessionId: colleague.nativeSessionId };
+    const session = {
+      sessionId: colleague.nativeSessionId,
+      agentAvailable: true,
+      blank: false,
+      running: false,
+      updatedAt: 1,
+    };
     const childId = 'owned-direct-child';
+    const child = {
+      ...session,
+      sessionId: childId,
+      parentSessionId: root.nativeSessionId,
+      origin: 'subagent',
+      running: true,
+    };
+    const childWithPrivatePath = { ...child, cwd: '/private' };
     const ownedStatus = {
       type: 'emit',
       event: 'api-session/status',
       args: [childId, true],
     };
     const foreignStatus = { ...ownedStatus, args: [foreignId, true] };
+    const added = {
+      type: 'emit',
+      event: 'api-session/added',
+      args: [childWithPrivatePath],
+    };
     const reminderChanged = {
       type: 'emit',
       event: 'schedule/changed',
@@ -70,7 +89,7 @@ describe('account browser directory', () => {
         scopeId,
         value: { type: 'ready', clientId: 'client', host: { home: '/work' } },
       };
-      for (const value of [foreignStatus, ownedStatus, reminderChanged])
+      for (const value of [foreignStatus, added, ownedStatus, reminderChanged])
         yield { scopeId, value };
       attached.add('$events');
       await finished;
@@ -103,7 +122,10 @@ describe('account browser directory', () => {
                   },
                 }),
               async invokePage() {
-                return { value: { items: [session] }, attachments: [] };
+                return {
+                  value: { items: [session, childWithPrivatePath] },
+                  attachments: [],
+                };
               },
             };
           },
@@ -117,9 +139,14 @@ describe('account browser directory', () => {
     vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
       injections: [],
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
-    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
-      roots: [root, colleague],
-    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    let roots = [root, colleague];
+    let withdrawDuringChildProof = false;
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
+      async () =>
+        ({ roots }) as Awaited<
+          ReturnType<typeof database.readDEntryAccountDirectory>
+        >,
+    );
     vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
       async ({ nativeSessionId }) => {
         if (
@@ -127,6 +154,8 @@ describe('account browser directory', () => {
           nativeSessionId !== root.nativeSessionId
         )
           return null;
+        if (nativeSessionId === childId && withdrawDuringChildProof)
+          roots = [root];
         return {
           binding: {
             ...root,
@@ -194,8 +223,34 @@ describe('account browser directory', () => {
         value,
       });
       expect(received).toContainEqual(eventItem(ownedStatus));
+      expect(received).toContainEqual(eventItem({ ...added, args: [child] }));
       expect(received).toContainEqual(eventItem(reminderChanged));
       expect(received).not.toContainEqual(eventItem(foreignStatus));
+      const catalog = async () => {
+        const reply = await carrier.rpc(
+          input.context,
+          {
+            endpoint: 'session/list',
+            accountId: 'test-account',
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId: 'sidebar-catalog',
+              method: 'session/list',
+              payload: { args: {} },
+            }),
+          },
+          lifetime.signal,
+        );
+        expect(reply.status).toBe(200);
+        return (await reply.json()).result;
+      };
+      expect(await catalog()).toEqual({
+        ok: true,
+        value: { items: [session, child] },
+      });
+      withdrawDuringChildProof = true;
+      expect(await catalog()).toEqual({ ok: true, value: { items: [child] } });
+      roots = [root, colleague];
       carrier.setSelection?.(colleague);
       await expect
         .poll(() => received)

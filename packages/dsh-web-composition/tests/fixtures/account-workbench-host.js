@@ -219,6 +219,12 @@ export function apply(
             });
             schedules[sessionId] = task.id;
           }
+        } else if (sidebarSchedules && employee === 'b') {
+          await ctx.schedule.create(receipt.sessionId, {
+            title: '后台定时投递',
+            prompt: '生成后台员工的工作摘要',
+            after_seconds: 1,
+          });
         }
         roots.push({
           employee,

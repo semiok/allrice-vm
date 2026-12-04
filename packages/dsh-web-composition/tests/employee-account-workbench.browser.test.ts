@@ -196,8 +196,6 @@ declare global {
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
-      setSidebarPending(sessionId: string, kind?: string): void;
-      deleteSidebarSchedule(sessionId: string, id: string): Promise<boolean>;
       clearDraft(): void;
       seedDraftReference(label: string): boolean;
       openMain(): void;
@@ -268,10 +266,6 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             ),
             patch: [
               {
-                id: 'composition-test-fixture',
-                config: { sidebarSchedules: true },
-              },
-              {
                 id: 'agent-default-model',
                 config: {
                   provider: 'account-workbench-fixture',
@@ -289,9 +283,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             const value: unknown = JSON.parse(
               await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
             );
-            return receipt
-              .extend({ schedules: z.record(z.string(), z.string()) })
-              .parse(value);
+            return receipt.parse(value);
           },
           { timeout: 15000 },
         );
@@ -419,8 +411,6 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                   employeeVersionId: 'version-' + employee,
                   visibility: 'private' as const,
                   archivedAt: null,
-                  pinnedAt:
-                    threadId === 'thread-a' ? '2026-11-30T10:00:00Z' : null,
                   updatedAt: threadId.startsWith('thread-')
                     ? '2026-11-30T10:00:00Z'
                     : '2026-11-29T10:00:00Z',
@@ -608,14 +598,6 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 { cause },
               );
             });
-          const row = (id: string) =>
-            page.locator(`[data-row-key="session:${id}"]`);
-          const aRow = row('thread-a');
-          const bRow = row('thread-b');
-          const clock = '[data-session-schedule-mark]';
-          const dot = (state: string) => `[data-state="${state}"]`;
-          await aRow.locator(clock).waitFor();
-          await aRow.getByRole('img', { name: '已置顶' }).waitFor();
           const firstBubble = await bubble(a.nativeSessionId);
           const newConversation = page.getByRole('button', {
             name: '和 产品策划 开新会话',
@@ -675,12 +657,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             }
           };
           await expect.poll(modelRequests).toEqual(['a']);
-          await aRow.locator('svg' + dot('ongoing')).waitFor();
-          expect(await aRow.locator(clock).count()).toBe(0);
           await button('b').click();
           await send(b.nativeSessionId, '发送给员工 B');
           await expect.poll(modelRequests).toEqual(['a', 'b']);
-          await bRow.locator(dot('ongoing')).waitFor();
           const draftWithReference = async (
             root: (typeof native.roots)[number],
             text: string,
@@ -763,97 +742,11 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               .first()
               .innerText(),
           ).toContain(a.referenceTitle);
-          if (!(await bRow.isVisible())) {
-            await button('b').click();
-            await editor(b.nativeSessionId).waitFor();
-            await aRow.click();
-          }
-          await editor(a.nativeSessionId).waitFor();
           await writeFile(join(fixture, 'release-b'), '');
-          await bRow.locator(dot('done')).waitFor();
-          await aRow.locator(dot('ongoing')).waitFor();
-          for (const [kind, label] of [
-            ['approval', '待审批'],
-            ['plan-review', '计划待审'],
-            ['question', '待回答'],
-          ]) {
-            await page.evaluate(
-              ({ id, kind }) =>
-                window.__a6Observed!.setSidebarPending(id, kind),
-              {
-                id: b.nativeSessionId,
-                kind,
-              },
-            );
-            await bRow.locator(dot('warning')).waitFor();
-            await bRow.getByText(label, { exact: true }).waitFor();
-            expect(await bRow.locator(dot('done')).count()).toBe(0);
-          }
-          // A pending request is primary even when its Session is running.
-          await page.evaluate(
-            (id) => window.__a6Observed!.setSidebarPending(id, 'question'),
-            a.nativeSessionId,
-          );
-          await aRow.locator(dot('warning')).waitFor();
-          expect(await aRow.locator(dot('ongoing')).count()).toBe(0);
-          await page.evaluate(
-            (id) => window.__a6Observed!.setSidebarPending(id),
-            a.nativeSessionId,
-          );
-          await aRow.locator(dot('ongoing')).waitFor();
-          await bRow.locator(dot('done')).waitFor();
-
-          const referenceClock = row('reference-a').locator(clock);
-          await referenceClock.waitFor();
-          const evidence =
-            process.env.ALLRICE_CAPTURE_SIDEBAR_STATES === '1'
-              ? await createBrowserArtifacts()
-              : undefined;
-          if (evidence) console.info('Sidebar status screenshots ' + evidence);
-          const captureSidebarState = async (phase: string) => {
-            if (!evidence) return;
-            for (const theme of ['light', 'dark'] as const) {
-              await page.evaluate(
-                (mode) => window.__a6Observed!.setTheme(mode),
-                theme,
-              );
-              await page.waitForFunction(
-                (dark) =>
-                  document.body.hasAttribute('data-ds-dark-theme') === dark,
-                theme === 'dark',
-              );
-              await page.screenshot({
-                path: join(evidence, `${phase}-1440-${theme}.png`),
-              });
-            }
-            await page.evaluate(() => window.__a6Observed!.setTheme('light'));
-          };
-          await captureSidebarState('live');
-          await bRow.click();
-          await visibleText(page, 'A6-b-start A6-b-complete');
-          await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
-          await aRow.locator(dot('ongoing')).waitFor();
-          await captureSidebarState('read');
           await writeFile(join(fixture, 'release-a'), '');
-          await aRow.locator(dot('done')).waitFor();
-          expect(await aRow.locator(clock).count()).toBe(0);
-          await aRow.click();
           await visibleText(page, 'A6-a-start A6-a-complete');
-          await aRow.locator(clock).waitFor();
-          await aRow.getByRole('img', { name: '已置顶' }).waitFor();
-          expect(
-            await page.evaluate(
-              ({ sessionId, id }) =>
-                window.__a6Observed!.deleteSidebarSchedule(sessionId, id),
-              {
-                sessionId: a.referenceNativeSessionId,
-                id: native.schedules[a.referenceNativeSessionId]!,
-              },
-            ),
-          ).toBe(true);
-          await referenceClock.waitFor({ state: 'hidden' });
-          await aRow.locator(clock).waitFor();
-          await bRow.click();
+          await button('b').click();
+          await visibleText(page, 'A6-b-start A6-b-complete');
           expect(await modelRequests()).toEqual(['a', 'b']);
           expect(docRequests).toEqual([host.origin + '/']);
           expect(sockets).toEqual(['/api/remote.mux']);
@@ -2800,6 +2693,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
 
                   owner: {
+                    async runSchedule(
+                      endpoint: string,
+                      _args: unknown,
+                      assertCurrent: (signal: AbortSignal) => Promise<void>,
+                      signal: AbortSignal,
+                    ) {
+                      expect(endpoint).toBe('schedule/catalog');
+                      await assertCurrent(signal);
+                      return { ok: true, value: [] };
+                    },
                     acquirePrincipal(
                       _issue: unknown,
                       _signal: AbortSignal,

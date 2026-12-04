@@ -165,6 +165,23 @@ const sessionEvents = new Set([
 ]);
 const nativeStatusArgs = z.tuple([z.string().min(1), z.boolean()]);
 const nativeRemovalArgs = z.tuple([z.string().min(1)]);
+const nativeSessionList = TYPERT_REMOTE.methods['session/list'].result.create();
+type NativeSessionRow = z.output<typeof nativeSessionList>['items'][number];
+
+function subagentActivityRow(
+  item: NativeSessionRow,
+  parentSessionId: NonNullable<NativeSessionRow['parentSessionId']>,
+) {
+  return {
+    sessionId: item.sessionId,
+    parentSessionId,
+    origin: 'subagent' as const,
+    running: item.running,
+    agentAvailable: item.agentAvailable,
+    blank: item.blank,
+    updatedAt: item.updatedAt,
+  };
+}
 
 export function projectAccountJobRows(
   value: unknown,
@@ -607,15 +624,21 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
     ) {
       const current = await directory(context, signal);
-      const projected = TYPERT_REMOTE.methods['session/list'].result
-        .create()
-        .parse(projectAccountCatalog('session/list', value, current));
-      const { items } = TYPERT_REMOTE.methods['session/list'].result
-        .create()
-        .parse(value);
-      const visible = [...projected.items];
+      const { items } = nativeSessionList.parse(value);
+      const parents = new Map(
+        current.roots.map((root) => [root.nativeSessionId, root]),
+      );
+      const running: ReturnType<typeof subagentActivityRow>[] = [];
+      let checkedChildren = false;
       for (const item of items) {
-        if (item.origin !== 'subagent' || !item.running) continue;
+        if (
+          item.origin !== 'subagent' ||
+          !item.running ||
+          !item.parentSessionId ||
+          !parents.has(item.parentSessionId)
+        )
+          continue;
+        checkedChildren = true;
         const parent = await directSubagentParent(
           context,
           item.sessionId,
@@ -624,17 +647,31 @@ export function createProductionAccountCarrier(
         );
         if (parent && parent === item.parentSessionId)
           // Seed activity on reconnect without publishing child paths or logs.
-          visible.push({
-            origin: 'subagent',
-            sessionId: item.sessionId,
-            parentSessionId: item.parentSessionId,
-            running: item.running,
-            agentAvailable: item.agentAvailable,
-            blank: item.blank,
-            updatedAt: item.updatedAt,
-          });
+          running.push(subagentActivityRow(item, item.parentSessionId));
       }
-      return { items: visible };
+      // Resolving child origins may wait on other employees. Project the root
+      // rows and the child facts against the directory current after that work.
+      const latest = checkedChildren
+        ? await directory(context, signal)
+        : current;
+      const visible = new Map(
+        latest.roots.map((root) => [root.nativeSessionId, root]),
+      );
+      return {
+        items: [
+          ...items.filter((row) => visible.has(row.sessionId)),
+          ...running.filter((row) => {
+            const prior = parents.get(row.parentSessionId);
+            const root = visible.get(row.parentSessionId);
+            return (
+              root &&
+              prior?.threadId === root.threadId &&
+              prior.employeeInstanceId === root.employeeInstanceId &&
+              prior.nativeWorkspaceId === root.nativeWorkspaceId
+            );
+          }),
+        ],
+      };
     }
 
     async function projectNativeStreamItem(
@@ -650,6 +687,30 @@ export function createProductionAccountCarrier(
       if (value !== undefined || endpoint !== '$events') return value;
       const frame = jsonObject.parse(item);
       const event = frame.event;
+      if (
+        event === 'api-session/added' &&
+        Array.isArray(frame.args) &&
+        frame.args.length === 1
+      ) {
+        const child = nativeSessionList.safeParse({ items: frame.args }).data
+          ?.items[0];
+        if (
+          child?.origin === 'subagent' &&
+          child.parentSessionId &&
+          (await directSubagentParent(
+            context,
+            child.sessionId,
+            current,
+            signal,
+          )) === child.parentSessionId
+        )
+          return {
+            type: 'emit',
+            event,
+            args: [subagentActivityRow(child, child.parentSessionId)],
+          };
+        return;
+      }
       if (event !== 'api-session/status' && event !== 'api-session/removed')
         return;
       const status =

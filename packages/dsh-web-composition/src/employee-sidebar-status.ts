@@ -1,12 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client';
 import type { Session } from '../../../apps/web/app/chatflow/chatflow-types';
-import { sessionEmployeeKey } from '../../../apps/web/app/chatflow/employee-instances';
 import {
-  findAccountWorkbenchRoot,
-  type AccountWorkbenchDirectory,
-  type AccountWorkbenchPrincipal,
-  type AccountWorkbenchRoot,
+  employeeChoices,
+  employeeChoiceId,
+  sessionEmployeeKey,
+} from '../../../apps/web/app/chatflow/employee-instances';
+import type {
+  AccountWorkbenchDirectory,
+  AccountWorkbenchPrincipal,
+  AccountWorkbenchRoot,
 } from '../../../apps/web/lib/d-entry/account-workbench';
 
 export type SidebarNativeSessionId = SessionListState['ids'][number];
@@ -18,6 +21,80 @@ function pendingKind(kind: string | undefined): Session['pendingInteraction'] {
     case 'question':
       return kind;
   }
+}
+
+function indexRoots(
+  directory: AccountWorkbenchDirectory,
+  rows: readonly Session[],
+  principal: AccountWorkbenchPrincipal,
+) {
+  const workspace = directory.workspace;
+  const employees = new Set(employeeChoices(workspace).map(employeeChoiceId));
+  const threads = new Map(rows.map((row) => [row.id, sessionEmployeeKey(row)]));
+  const byThread = new Map<string, AccountWorkbenchRoot | null>();
+  const byNative = new Map<string, number>();
+  for (const root of directory.roots) {
+    if (root.signal.aborted) continue;
+    const target = root.target;
+    byNative.set(
+      target.nativeSessionId,
+      (byNative.get(target.nativeSessionId) ?? 0) + 1,
+    );
+    if (
+      target.workspaceId === workspace.workspaceId &&
+      target.personId === principal.personId &&
+      target.organizationId === principal.organizationId &&
+      target.vmId === principal.vmId &&
+      target.employeeInstanceId === threads.get(target.threadId) &&
+      employees.has(target.employeeInstanceId)
+    )
+      byThread.set(
+        target.threadId,
+        byThread.has(target.threadId) ? null : root,
+      );
+  }
+  const roots = new Map<string, AccountWorkbenchRoot>();
+  for (const [id, root] of byThread) {
+    if (
+      root?.target.nativeSessionId &&
+      root.target.nativeWorkspaceId &&
+      byNative.get(root.target.nativeSessionId) === 1
+    )
+      roots.set(id, root);
+  }
+  return roots;
+}
+
+type Projections =
+  SessionListState['projectionsBySession'][SidebarNativeSessionId]['values'];
+
+function hasContinuedQuestion(
+  projections: Projections | undefined,
+  hint: Projections | undefined,
+) {
+  const questions = (projections?.userQuestions ?? hint?.userQuestions)?.active;
+  if (!questions?.length) return false;
+  const inbox = projections?.inbox ?? hint?.inbox;
+  const queued = new Set<string>();
+  for (const message of [
+    ...(inbox?.['next-step'] ?? []),
+    ...(inbox?.['next-turn'] ?? []),
+  ]) {
+    if (typeof message !== 'object' || !message || Array.isArray(message))
+      continue;
+    const source = message.source;
+    if (
+      typeof source === 'object' &&
+      source &&
+      !Array.isArray(source) &&
+      source.kind === 'user-question-reply' &&
+      typeof source.callId === 'string'
+    )
+      queued.add(source.callId);
+  }
+  return questions.some(
+    (row) => row.state === 'continued' && !queued.has(row.callId),
+  );
 }
 
 /** Observe the account's native catalog without retaining or opening a Session. */
@@ -54,16 +131,10 @@ export function createEmployeeSidebarStatus(
                 !thread.teamSession,
             )
           : [];
-      roots = new Map();
-      if (workspace)
-        for (const thread of rows) {
-          const root = findAccountWorkbenchRoot(principal, directory, {
-            workspaceId: workspace.workspaceId,
-            employeeInstanceId: sessionEmployeeKey(thread),
-            threadId: thread.id,
-          });
-          if (root) roots.set(thread.id, root);
-        }
+      roots =
+        directory && rows.length
+          ? indexRoots(directory, rows, principal)
+          : new Map();
     }
 
     const activity = native.activity.getSnapshot();
@@ -78,20 +149,23 @@ export function createEmployeeSidebarStatus(
           : undefined;
       if (id) ids.set(thread.id, id);
       const live = id ? activity.get(id) : undefined;
-      const running =
-        live?.running ?? (id ? byId[id]?.running : undefined) ?? thread.running;
-      const pendingInteraction = live
-        ? pendingKind(live.pendingInteraction?.kind)
-        : thread.pendingInteraction;
+      const nativeRow = id ? byId[id] : undefined;
+      const projections = id ? projectionsBySession[id]?.values : undefined;
+      const running = live?.running ?? nativeRow?.running ?? thread.running;
+      const pendingInteraction =
+        pendingKind(live?.pendingInteraction?.kind) ??
+        (hasContinuedQuestion(projections, nativeRow?.projectionValues)
+          ? 'question'
+          : live
+            ? undefined
+            : thread.pendingInteraction);
       const completed = live?.completionUnread === true;
-      const children = id
-        ? projectionsBySession[id]?.values.subagentCatalog
-        : undefined;
+      const children =
+        projections?.subagentCatalog ??
+        nativeRow?.projectionValues?.subagentCatalog;
       const runningSubagentCount =
         children?.filter(
-          (child) =>
-            (activity.get(child.id)?.running ?? byId[child.id]?.running) ===
-            true,
+          (child) => byId[child.id]?.parentId === id && byId[child.id]?.running,
         ).length ?? 0;
       const previous = snapshot.sessions[index];
       if (

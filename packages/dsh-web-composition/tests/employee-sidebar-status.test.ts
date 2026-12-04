@@ -113,9 +113,22 @@ it('projects live native status by account root and retains it through the nativ
   const b1 = nativeId('b1');
   f.list.publish({
     ...f.list.getSnapshot(),
+    ids: [childId],
+    byId: {
+      [childId]: {
+        id: childId,
+        parentId: b1,
+        displayTitle: '子智能体',
+        blank: false,
+        running: true,
+        retainedBy: {},
+        updatedAt: 1,
+      },
+    },
     projectionsBySession: {
       [b1]: {
-        asOfSeq: 2,
+        state: 'ready',
+        error: null,
         values: {
           subagentCatalog: [{ id: childId, createdAt: 1, mode: 'one-shot' }],
         },
@@ -201,19 +214,52 @@ it('projects live native status by account root and retains it through the nativ
       [
         childId,
         {
-          running: false,
+          // A scope may miss the stop event while reconnecting.
+          running: true,
           pendingInteraction: undefined,
           completionUnread: true,
         },
       ],
     ]),
   );
+  f.list.publish({ ...f.list.getSnapshot(), ids: [], byId: {} });
   expect(derived()).toMatchObject([
     { id: 'a1', completed: true, running: false, pinned: true },
     { id: 'a2', completed: false },
     { id: 'b1', completed: false, runningSubagentCount: 0 },
   ]);
   off();
+});
+
+it('shows a continued question in an unopened employee Session until its native inbox has the reply', () => {
+  const f = fixture();
+  const b1 = nativeId('b1');
+  const display = () =>
+    f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1')
+      ?.pendingInteraction;
+  const publish = (reply?: { source: { kind: string; callId: string } }) =>
+    f.list.publish({
+      ...f.list.getSnapshot(),
+      projectionsBySession: {
+        [b1]: {
+          state: 'ready',
+          error: null,
+          values: {
+            userQuestions: {
+              active: [
+                { callId: 'question-call', state: 'continued', questions: [] },
+              ],
+              settled: [],
+            },
+            ...(reply && { inbox: { 'next-turn': [reply] } }),
+          },
+        },
+      },
+    });
+  publish();
+  expect(display()).toBe('question');
+  publish({ source: { kind: 'user-question-reply', callId: 'question-call' } });
+  expect(display()).toBeUndefined();
 });
 
 it('does not republish unchanged list projections or use a stale native root', () => {

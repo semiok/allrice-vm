@@ -1,0 +1,295 @@
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
+import { createBrowserArtifacts } from './browser-artifacts';
+import { startInstalledProfile } from './installed-profile';
+import { routeManagedAccountEntry } from './managed-account-boot.fixture';
+
+declare global {
+  interface Window {
+    __sidebarStatusFixture: {
+      pending(sessionId: string, kind?: string): void;
+      deleteSchedule(sessionId: string, id: string): Promise<boolean>;
+      theme(mode: 'light' | 'dark'): void;
+    };
+  }
+}
+
+const receipt = z.object({
+  roots: z
+    .array(
+      z.object({
+        employee: z.enum(['a', 'b']),
+        nativeWorkspaceId: z.string().min(1),
+        nativeSessionId: z.string().min(1),
+        referenceNativeSessionId: z.string().min(1),
+        referenceTitle: z.string().min(1),
+      }),
+    )
+    .length(2),
+  schedules: z.record(z.string(), z.string()),
+});
+
+it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
+  'renders native attention, running, unread, schedule and pin state across two account employees',
+  { timeout: 90_000 },
+  async () => {
+    const host = await startInstalledProfile(
+      new URL('./fixtures/sidebar-status-client.js', import.meta.url),
+      {
+        expectedDshVersion: '0.2.1-rc.2',
+        stockLayout: true,
+        hostFixture: {
+          source: new URL(
+            './fixtures/account-workbench-host.js',
+            import.meta.url,
+          ),
+          patch: [
+            {
+              id: 'composition-test-fixture',
+              config: { sidebarSchedules: true },
+            },
+            {
+              id: 'agent-default-model',
+              config: {
+                provider: 'account-workbench-fixture',
+                model: 'workbench-model',
+              },
+            },
+          ],
+        },
+      },
+    );
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      const fixture = join(host.root, 'fixture-plugin');
+      const { roots, schedules } = await vi.waitFor(
+        async () =>
+          receipt.parse(
+            JSON.parse(
+              await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
+            ),
+          ),
+        { timeout: 15_000 },
+      );
+      const a = roots.find(({ employee }) => employee === 'a')!;
+      const b = roots.find(({ employee }) => employee === 'b')!;
+      browser = await chromium.launch({
+        headless: true,
+        executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+      });
+      const login = await browser.newPage();
+      await login.goto(host.authUrl);
+      const proceed = login.getByRole('button', { name: /^(Continue|继续)$/ });
+      if (await proceed.isVisible()) await proceed.click();
+      const storageState = await login.context().storageState();
+      await login.close();
+      const page = await browser.newPage({
+        storageState,
+        viewport: { width: 1440, height: 900 },
+        deviceScaleFactor: 1,
+        reducedMotion: 'reduce',
+      });
+      page.setDefaultTimeout(8000);
+      await page.addInitScript((nativeRoots) => {
+        const principal = {
+          organizationId: 'fixture-org',
+          personId: 'fixture-person',
+          vmId: 'fixture-vm',
+        };
+        const workspaceId = 'fixture-workspace';
+        const control = new AbortController();
+        const entries = nativeRoots.flatMap((root) => [
+          {
+            ...root,
+            id: 'thread-' + root.employee,
+            title: root.employee === 'a' ? '策划工作' : '分析工作',
+          },
+          {
+            ...root,
+            id: 'reference-' + root.employee,
+            title: root.referenceTitle,
+            nativeSessionId: root.referenceNativeSessionId,
+          },
+        ]);
+        const directory: AccountWorkbenchDirectory = {
+          workspace: {
+            organizationId: principal.organizationId,
+            viewerId: principal.personId,
+            workspaceId,
+            canAdminister: false,
+            employeeProfiles: [],
+            sessionModels: [],
+            employees: nativeRoots.map(({ employee }) => ({
+              id: employee,
+              employeeId: 'profile-' + employee,
+              isDefault: employee === 'a',
+              versions: [],
+              currentVersion: {
+                id: 'version-' + employee,
+                manifest: { name: employee === 'a' ? '产品策划' : '数据分析' },
+              },
+            })),
+            sessions: entries.map(({ id, employee, title }) => ({
+              id,
+              title,
+              ownerId: principal.personId,
+              employeeAssignmentId: employee,
+              employeeVersionId: 'version-' + employee,
+              visibility: 'private',
+              archivedAt: null,
+              updatedAt: id.startsWith('thread-')
+                ? '2026-12-02T10:00:00Z'
+                : '2026-12-01T10:00:00Z',
+              pinnedAt: id === 'thread-a' ? '2026-12-02T10:00:00Z' : null,
+            })),
+          },
+          roots: entries.map(
+            ({ id, employee, nativeWorkspaceId, nativeSessionId }) => ({
+              target: {
+                ...principal,
+                workspaceId,
+                threadId: id,
+                employeeInstanceId: employee,
+                nativeWorkspaceId,
+                nativeSessionId,
+              },
+              signal: control.signal,
+            }),
+          ),
+        };
+        window.__a6Sockets = [];
+        window.__a6Admission = {
+          principal,
+          signal: control.signal,
+          initial: {
+            workspaceId,
+            employeeInstanceId: 'a',
+            threadId: 'thread-a',
+          },
+          sidebar: { createEmployee() {}, openEmployeeSettings() {} },
+          getDirectory: () => directory,
+          subscribeDirectory: () => () => {},
+          async openThread() {
+            throw Error('Expected a retained native catalog entry');
+          },
+        };
+      }, roots);
+      await routeManagedAccountEntry(page, host.origin);
+      await page.goto(host.origin);
+      await page.waitForFunction(() => !!window.__sidebarStatusFixture);
+      const row = (id: string) =>
+        page.locator(`[data-row-key="session:${id}"]`);
+      const dot = (state: string) => `[data-state="${state}"]`;
+      const clock = '[data-session-schedule-mark]';
+      const aRow = row('thread-a');
+      const bRow = row('thread-b');
+      const aClock = aRow.locator(clock);
+      const referenceClock = row('reference-a').locator(clock);
+      const composer = (id: string) =>
+        page.locator(
+          `[data-conversation-session="${id}"] [data-composer-input][contenteditable="true"]`,
+        );
+      const send = async (id: string, message: string) => {
+        await composer(id).fill(message);
+        await page
+          .getByRole('button', { name: '发送消息', exact: true })
+          .click();
+      };
+      const pending = (sessionId: string, kind?: string) =>
+        page.evaluate(
+          ({ sessionId, kind }) =>
+            window.__sidebarStatusFixture.pending(sessionId, kind),
+          { sessionId, kind },
+        );
+
+      await aClock.waitFor();
+      await aRow.getByRole('img', { name: '已置顶' }).waitFor();
+      await page.getByRole('treeitem', { name: /数据分析.*个工作/ }).click();
+      await bRow.waitFor();
+      await aRow.click();
+      await composer(a.nativeSessionId).waitFor();
+      // The native scheduled inbox starts B while A owns the open view.
+      await bRow.locator('svg' + dot('ongoing')).waitFor({ timeout: 15_000 });
+      await send(a.nativeSessionId, '当前员工的工作');
+      await aRow.locator('svg' + dot('ongoing')).waitFor();
+      await bRow.locator(dot('ongoing')).waitFor();
+      expect(await aClock.count()).toBe(0);
+
+      await writeFile(join(fixture, 'release-b'), '');
+      await bRow.locator(dot('done')).waitFor();
+      for (const [kind, label] of [
+        ['approval', '待审批'],
+        ['plan-review', '计划待审'],
+        ['question', '待回答'],
+      ]) {
+        await pending(b.nativeSessionId, kind);
+        await bRow.locator(dot('warning')).waitFor();
+        await bRow
+          .getByText(label, { exact: true })
+          .and(bRow.locator('span[aria-hidden="true"]'))
+          .waitFor();
+        expect(await bRow.locator(dot('done')).count()).toBe(0);
+      }
+      await pending(a.nativeSessionId, 'question');
+      await aRow.locator(dot('warning')).waitFor();
+      expect(await aRow.locator(dot('ongoing')).count()).toBe(0);
+      expect(await aClock.count()).toBe(0);
+      await pending(a.nativeSessionId);
+      await aRow.locator(dot('ongoing')).waitFor();
+      await bRow.locator(dot('done')).waitFor();
+      await referenceClock.waitFor();
+
+      const evidence =
+        process.env.ALLRICE_CAPTURE_SIDEBAR_STATES === '1'
+          ? await createBrowserArtifacts()
+          : undefined;
+      if (evidence) console.info('Sidebar status screenshots ' + evidence);
+      async function capture(phase: string) {
+        if (!evidence) return;
+        for (const mode of ['light', 'dark'] as const) {
+          await page.evaluate(
+            (theme) => window.__sidebarStatusFixture.theme(theme),
+            mode,
+          );
+          await page.waitForFunction(
+            (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+            mode === 'dark',
+          );
+          await page.screenshot({
+            path: join(evidence, `${phase}-1440-${mode}.png`),
+          });
+        }
+      }
+      await capture('live');
+      await bRow.click();
+      await page.getByText('A6-b-start A6-b-complete').waitFor();
+      await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
+      await aRow.locator(dot('ongoing')).waitFor();
+      await capture('read');
+
+      await writeFile(join(fixture, 'release-a'), '');
+      await aRow.locator(dot('done')).waitFor();
+      expect(await aClock.count()).toBe(0);
+      await aRow.click();
+      await aClock.waitFor();
+      await aRow.getByRole('img', { name: '已置顶' }).waitFor();
+      const sessionId = a.referenceNativeSessionId;
+      expect(
+        await page.evaluate(
+          ({ sessionId, id }) =>
+            window.__sidebarStatusFixture.deleteSchedule(sessionId, id),
+          { sessionId, id: schedules[sessionId]! },
+        ),
+      ).toBe(true);
+      await referenceClock.waitFor({ state: 'hidden' });
+      await aClock.waitFor();
+    } finally {
+      await browser?.close();
+      await host.close();
+    }
+  },
+);
