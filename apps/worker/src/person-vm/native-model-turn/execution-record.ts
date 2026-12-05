@@ -25,7 +25,14 @@ import { reject } from './reference-request.js';
 
 export async function persistExecution(
   call: ModelCallBinding,
-  prompt: PromptOwner,
+  prompt: Pick<
+    PromptOwner,
+    | 'identity'
+    | 'requestId'
+    | 'adapterId'
+    | 'forkedFromNativeSessionId'
+    | 'scheduled'
+  >,
   contributingRequestIds: readonly string[],
   directRequestIds: readonly string[],
   delegated: boolean,
@@ -137,35 +144,48 @@ export async function persistExecution(
   signal.throwIfAborted();
   const write = async (tx: BusinessTransaction, active: AbortSignal) => {
     active.throwIfAborted();
-    if (!provenance.recoveredOriginalRequestId && !business?.recovering)
-      await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
-      values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
-      on conflict (id) do nothing`;
-    // Step sequence allocation needs exclusive writers. A child holding
-    // the parent identity for attribution can use a compatible key lock.
-    const [run] =
-      await tx`select id from allrice_runs where id=${execution.runId}
-      and organization_id=${vm.organizationId} and workspace_id=${identity.workspaceId} and owner_id=${vm.personId}
-      and (${business?.recovering === true} or execution_spec=${tx.json(runSource)})
-      and (${!business?.recovering && !provenance.recoveredOriginalRequestId} or state='running') for no key update`;
-    if (!run) return reject();
-    if (business?.recovering) {
-      const [seen] = await tx`select id from allrice_run_events
-        where run_id=${execution.runId} and event_type='step.started' and id<>${execution.executionId}
-          and payload->>'sessionId'=${native.sessionId}
-          and payload->>'attemptId'=${native.attemptId ?? ''}
-          and payload->>'kind'=${native.attemptKind ?? ''} limit 1`;
-      if (seen) return reject();
+    const canCreate =
+      !provenance.recoveredOriginalRequestId && !business?.recovering;
+    const [created] = canCreate
+      ? await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
+        values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
+        on conflict (id) do nothing returning id`
+      : [];
+    if (!created) {
+      // The insert owns a new Run. Existing Runs need the sequence writer
+      // lock, compatible with a child's key lock on its parent's identity.
+      const [run] =
+        await tx`select id from allrice_runs where id=${execution.runId}
+        and organization_id=${vm.organizationId} and workspace_id=${identity.workspaceId} and owner_id=${vm.personId}
+        and (${business?.recovering === true} or execution_spec=${tx.json(runSource)})
+        and (${canCreate} or state='running') for no key update`;
+      if (!run) return reject();
     }
-    const [event] =
-      await tx`select id from allrice_run_events where id=${execution.executionId}
-      and run_id=${execution.runId} and event_type='step.started' and payload=${tx.json(invocation)}`;
-    if (!event) {
-      await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+    // Use a new statement snapshot after acquiring the Run lock. A preceding
+    // writer may have committed a step or a replay witness while we waited.
+    const payload = tx.json(invocation);
+    const [event] = await tx<{ existed: boolean; conflict: boolean }[]>`
+      with facts as materialized (
+        select exists (
+          select 1 from allrice_run_events where id=${execution.executionId}
+          and run_id=${execution.runId} and event_type='step.started' and payload=${payload}
+        ) as existed,
+        case when ${business?.recovering === true} then exists (
+          select 1 from allrice_run_events
+          where run_id=${execution.runId} and event_type='step.started' and id<>${execution.executionId}
+            and payload->>'sessionId'=${native.sessionId}
+            and payload->>'attemptId'=${native.attemptId ?? ''}
+            and payload->>'kind'=${native.attemptKind ?? ''}
+        ) else false end as conflict
+      ), appended as (
+        insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
         select ${execution.executionId},${vm.organizationId},${identity.workspaceId},${execution.runId},
-          coalesce(max(sequence)+1,0),'step.started',${tx.json(invocation)}
-        from allrice_run_events where run_id=${execution.runId}`;
-    }
+          (select coalesce(max(sequence)+1,0) from allrice_run_events where run_id=${execution.runId}),
+          'step.started',${payload}
+        from facts where not existed and not conflict
+      )
+      select existed, conflict from facts`;
+    if (!event || event.conflict) return reject();
     const observed = provenance.observation;
     // A delegated input can still prove the actual model configuration.
     // Its receipt cannot attest to a human statement or inherit one.
@@ -237,7 +257,7 @@ export async function persistExecution(
               adoptedModelConfiguration,
             },
             contributingRequestIds,
-            !!event,
+            event.existed,
             provenance.toolDelegation ? undefined : observed?.originalHuman,
             provenance.managedTools,
           )

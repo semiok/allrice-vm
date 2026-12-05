@@ -71,6 +71,10 @@ import { accountEmployeeToolPromptProof } from '../native-web/account-employee-t
 import * as nativeWeb from '../native-web/owner.js';
 import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
 import {
+  assertPersistedExecution,
+  persistExecution,
+} from '../person-vm/native-model-turn/execution-record.js';
+import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
 } from '../person-vm/production-account-model.js';
@@ -494,6 +498,96 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     ]);
   }, 12_000);
 
+  it('serializes Run steps and accepts only exact replays on the authorized root', async () => {
+    const f = await setup();
+    const root = f.a.address.nativeSessionId;
+    const request = f.request(f.a.address);
+    const original = f.call(f.a);
+    async function bind(executionId: string, cursor: number) {
+      return f.business.bindModel(
+        request,
+        {
+          ...original,
+          execution: { ...original.execution, executionId },
+          native: {
+            ...original.native,
+            callId: randomUUID(),
+            attemptId: 'attempt-' + cursor,
+            attemptKind: 'assistant',
+            attemptTurn: 1,
+            attemptCursor: cursor,
+          },
+        },
+        signal,
+      );
+    }
+    const first = await bind(randomUUID(), 4);
+    const second = await bind(randomUUID(), 8);
+    const prompt = {
+      identity: {
+        organizationId: f.host.organizationId,
+        workspaceId: f.a.address.workspaceId,
+        personId: f.host.personId,
+        employeeInstanceId: f.a.employee.id,
+        employeeRevision: f.a.employee.revision,
+        employeeVersionId: first.call.employeeRelease,
+        threadId: f.a.address.threadId,
+      },
+      requestId: 'native-input',
+      adapterId: first.call.native.profile,
+    };
+    const provenance = { build: null, observation: null, prompts: [] };
+    const write = (bound: typeof first, requestId = prompt.requestId) =>
+      persistExecution(
+        bound.call,
+        prompt,
+        [requestId],
+        [],
+        false,
+        provenance,
+        signal,
+        bound,
+      );
+    const rows = () => f.db`select id,sequence,payload from allrice_run_events
+      where run_id=${first.call.execution.runId} and event_type='step.started' order by sequence`;
+    const [one, two, exact] = await Promise.all([
+      write(first),
+      write(second),
+      write(first),
+    ]);
+    expect(one?.request).toEqual(exact?.request);
+    expect(two?.request.nativeCursor).toBe(8);
+    const durable = await rows();
+    expect(durable).toHaveLength(2);
+    expect(durable[0]?.sequence).toBe(0);
+    expect(Number(durable[1]?.sequence)).toBeGreaterThan(0);
+    expect(durable.map(({ id }) => id).sort()).toEqual(
+      [
+        first.call.execution.executionId,
+        second.call.execution.executionId,
+      ].sort(),
+    );
+    expect(durable.every(({ payload }) => payload.sessionId === root)).toBe(
+      true,
+    );
+    await expect(write(first, 'different-contribution')).rejects.toMatchObject({
+      code: '23505',
+    });
+    expect(await rows()).toEqual(durable);
+    await assertPersistedExecution(first.call, signal, undefined, first);
+    await expect(
+      assertPersistedExecution(
+        {
+          ...first.call,
+          context: { ...first.call.context, organizationId: randomUUID() },
+        },
+        signal,
+        undefined,
+        first,
+      ),
+    ).rejects.toMatchObject({ code: 'not_found' });
+  }, 20_000);
+
   it('issues A5 for the real A4 Goal receipt and keeps stable per-round Runs', async () => {
     const f = await setup();
     const host = { ...f.host, generation: randomUUID() };
@@ -671,43 +765,28 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           },
           signal,
         );
-        await bound.persist(signal, async (tx) => {
-          const spec = {
-            generation: '4.0',
-            source: 'dsh-native-goal',
-            threadId: f.a.address.threadId,
-            vmId: host.vmId,
-            personId: host.personId,
-            rootSessionId: scope.nativeSessionId,
+        await persistExecution(
+          bound.call,
+          {
+            identity: selection.identity,
+            requestId: current.messageId,
             adapterId: modelAdapterId,
-            loginSessionId: scope.loginSessionId,
-            nativeRequestId: current.messageId,
-            employeeInstanceId: scope.employeeInstanceId,
-            employeeRelease: selection.identity.employeeVersionId,
-            accountGoal: dEntryGoalRoundFromModelReceipt(current),
-          };
-          await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-            values (${current.runId},${host.organizationId},${f.a.address.workspaceId},${host.personId},'running',${tx.json(spec)})
-            on conflict (id) do nothing`;
-          const step = {
-            source: 'dsh-native-attempt',
-            profile: modelAdapterId,
-            sessionId: scope.nativeSessionId,
-            parentSessionId: null,
-            nativeInstanceId,
-            vmInstanceId: host.instanceId,
-            leaseEpoch: host.leaseEpoch,
-            attemptId: current.nativeAttemptId,
-            kind: 'assistant',
-            cursor: current.nativeAttemptCursor,
-            turn: current.nativeTurn,
-            contributingRequestIds: [current.messageId],
-            goalReceiptId: current.receiptId,
-          };
-          await tx`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-            select ${selection.execution.executionId},${host.organizationId},${f.a.address.workspaceId},${current.runId},
-              coalesce(max(sequence)+1,0),'step.started',${tx.json(step)} from allrice_run_events where run_id=${current.runId}`;
-        });
+          },
+          [current.messageId],
+          [],
+          false,
+          { build: null, observation: null, prompts: [], accountGoal: current },
+          signal,
+          bound,
+        );
+        await assertPersistedExecution(
+          bound.call,
+          signal,
+          undefined,
+          bound,
+          undefined,
+          current,
+        );
         await bound.withDispatch(signal, provider);
         return bound;
       }

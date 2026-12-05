@@ -3,7 +3,7 @@ import { ModelGatewayError } from './contract.ts';
 import type { ModelGatewayPort } from './contract.ts';
 import type { PersonVmAdmissionPermit } from '@allrice/person-vm';
 import { installScopedFetch } from './transport.ts';
-import { runGatewayAdmission } from './admission.ts';
+import { runGatewayReferenceAdmission } from './admission.ts';
 import { assertBinding, vmKey } from './turn/binding.ts';
 import { createModelTurnHandler } from './turn/execute.ts';
 import type {
@@ -60,14 +60,13 @@ export function createModelGateway(
       const signal = AbortSignal.any([hostSignal, controller.signal]);
       if (closed || revoked.has(key))
         throw new ModelGatewayError('ADMISSION_CLOSED');
-      const task = runGatewayAdmission(
+      const task = runGatewayReferenceAdmission(
         options.admission,
         binding,
         `${options.ownerId}:reference:${randomUUID()}`,
         signal,
-        async (active, activate) => {
+        async (active) => {
           try {
-            await activate();
             active.throwIfAborted();
             await options.authority.assertCall(binding, active);
             return { ok: true, value: await issue(active) };
@@ -91,7 +90,11 @@ export function createModelGateway(
       };
       active.add(entry);
       try {
-        return await task;
+        const reference = await task;
+        // The active permit joins before returning the reference. A Host or
+        // VM withdrawn while finish was committing cannot publish it.
+        signal.throwIfAborted();
+        return reference;
       } finally {
         active.delete(entry);
       }
