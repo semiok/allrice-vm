@@ -31,6 +31,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
   saveDEntryAccountModelSelection,
+  waitForDEntryAccountRead,
   watchDEntryIdentityAuthority,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
@@ -2271,7 +2272,10 @@ export function createProductionAccountCarrier(
                         };
                         if (!focused.aborted) {
                           try {
-                            const ordinary = await directory(context, focused);
+                            const ordinary = await waitForDEntryAccountRead(
+                              directory(context, focused),
+                              focused,
+                            );
                             await readDEntryDelegationTeam(
                               context,
                               native.host,
@@ -2319,7 +2323,10 @@ export function createProductionAccountCarrier(
                         }
                         // Losing the independent team proof must not suppress
                         // the regular same-workspace catalog.
-                        const ordinary = await directory(context, active);
+                        const ordinary = await waitForDEntryAccountRead(
+                          directory(context, active),
+                          active,
+                        );
                         await publishDEntryAccountHistoryCatalog(
                           context,
                           native.host,

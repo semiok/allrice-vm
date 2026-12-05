@@ -539,6 +539,50 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     );
 
     it.each(['grant', 'renewal'] as const)(
+      'waits for a short membership writer before publishing %s',
+      async (path) => {
+        const f = await setup();
+        const active = new AbortController();
+        const read = await publication(f, path, active.signal);
+        const count = read.writes.length;
+        const locked = deferred<number>();
+        const release = deferred<void>();
+        const writer = f.db.begin(async (tx) => {
+          await tx`select id from allrice_memberships
+            where id=${f.fixture.membership} for no key update`;
+          const [row] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          locked.resolve(row!.pid);
+          await release.promise;
+        });
+        const pid = await locked.promise;
+        const reading = read.run();
+        void reading.catch(() => {});
+        try {
+          await vi.waitFor(
+            async () => {
+              await expect(f.db`select 1 as waiting from pg_stat_activity
+              where query like '%for share of m%' and ${pid}=any(pg_blocking_pids(pid))`).resolves.toEqual(
+                [{ waiting: 1 }],
+              );
+            },
+            { interval: 10, timeout: 700 },
+          );
+          expect(read.writes).toHaveLength(count);
+          release.resolve();
+          await writer;
+          await reading;
+          expect(read.writes).toHaveLength(count + 1);
+        } finally {
+          active.abort();
+          release.resolve();
+          await Promise.allSettled([writer, reading, read.stream]);
+        }
+      },
+    );
+
+    it.each(['grant', 'renewal'] as const)(
       'orders %s against an independent root archive',
       async (path) => {
         const f = await setup();
@@ -832,6 +876,47 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ),
       ).rejects.toBe(conflict);
       expect(deliver).toHaveBeenCalledOnce();
+    });
+
+    it('ends the response wait after publication when COMMIT acknowledgement is delayed', async () => {
+      const f = await setup();
+      const active = new AbortController();
+      const read = await publication(f, 'catalog', active.signal);
+      const committed = deferred<void>();
+      const acknowledge = deferred<void>();
+      const begin = f.db.begin;
+      const transactions = vi.spyOn(f.db, 'begin').mockImplementationOnce(((
+        ...args: unknown[]
+      ) =>
+        (Reflect.apply(begin, f.db, args) as Promise<unknown>).then(
+          async (result) => {
+            committed.resolve();
+            await acknowledge.promise;
+            return result;
+          },
+        )) as typeof begin);
+      const result = read.run();
+      void result.catch(() => {});
+      try {
+        await committed.promise;
+        expect(read.writes).toEqual([new Set([f.root.threadId])]);
+        const timeout = new DOMException('Caller deadline', 'TimeoutError');
+        active.abort(timeout);
+        let rejected: unknown;
+        void result.catch((error: unknown) => {
+          rejected = error;
+        });
+        await vi.waitFor(() => expect(rejected).toBe(timeout), {
+          timeout: 500,
+        });
+        expect(transactions).toHaveBeenCalledOnce();
+        expect(read.writes).toHaveLength(1);
+      } finally {
+        active.abort();
+        acknowledge.resolve();
+        await Promise.allSettled([result]);
+        transactions.mockRestore();
+      }
     });
   },
 );

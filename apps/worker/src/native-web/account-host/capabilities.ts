@@ -29,6 +29,8 @@ import {
   readCurrentPersonVmWakeEmployee,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
+  createDEntryAccountReadBudget,
+  waitForDEntryAccountRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -136,10 +138,16 @@ export function createAccountHostCapabilityHandler(
       if (!origin) throw denied();
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
       let projectionFailure: { error: unknown; elapsedMs: number } | undefined;
-      const checking = AbortSignal.any([active, entry.stop.signal]);
+      const budget = createDEntryAccountReadBudget(
+        AbortSignal.any([active, entry.stop.signal]),
+      );
+      const checking = budget.signal;
       const deliver = async () => {
-        await readWithCurrentHost(checking, (proof) =>
-          assertExact(entry, proof, true, job.jobId),
+        await waitForDEntryAccountRead(
+          readWithCurrentHost(checking, (proof) =>
+            assertExact(entry, proof, true, job.jobId),
+          ),
+          checking,
         );
         stage = 'projection';
         const transactionStarted = performance.now();
@@ -152,7 +160,7 @@ export function createAccountHostCapabilityHandler(
               tx,
               origin.binding,
               origin.binding.employeeInstanceId,
-              'dispatch',
+              'publication',
             );
             if (employee?.workspaceId !== origin.binding.workspaceId)
               throw denied();
@@ -177,7 +185,7 @@ export function createAccountHostCapabilityHandler(
               response.end(payload);
             });
           },
-          { waitForHost: verify },
+          { budget, waitForHost: verify },
         ).catch((error: unknown) => {
           const elapsedMs = Math.round(performance.now() - transactionStarted);
           if (response.headersSent) {

@@ -343,7 +343,7 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
       sql,
       binding,
       binding.employeeInstanceId,
-      'dispatch',
+      'publication',
     );
     expect(readEmployee.mock.invocationCallOrder[0]!).toBeLessThan(
       assertOpen.mock.invocationCallOrder[0]!,

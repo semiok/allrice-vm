@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { stageDEntryTaskWake } from './d-entry-task-queue/wakeups.ts';
 import {
   PlatformPersonVmPolicySchema,
@@ -221,22 +222,23 @@ export function createDEntryAccountReadBudget(signal: AbortSignal) {
     AbortSignal.timeout(readPublicationMs),
   ]);
   let transactions = 0;
+  const remaining = () => {
+    active.throwIfAborted();
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0)
+      throw new DOMException('Account read deadline', 'TimeoutError');
+    return ms;
+  };
   return {
     signal: active,
-    remaining() {
-      active.throwIfAborted();
-      const ms = Math.ceil(deadline - performance.now());
-      if (ms <= 0)
-        throw new DOMException('Account read deadline', 'TimeoutError');
-      return ms;
-    },
+    remaining,
     canStart() {
       return (
         transactions < 2 && !active.aborted && deadline > performance.now()
       );
     },
     start() {
-      const ms = this.remaining();
+      const ms = remaining();
       if (transactions >= 2) throw Error('D_ENTRY_ACCOUNT_READ_BUDGET_USED');
       transactions++;
       return ms;
@@ -247,6 +249,23 @@ export function createDEntryAccountReadBudget(signal: AbortSignal) {
 export type DEntryAccountReadBudget = ReturnType<
   typeof createDEntryAccountReadBudget
 >;
+
+/** Bound a response wait while the driver keeps custody of its queued work. */
+export async function waitForDEntryAccountRead<T>(
+  operation: Promise<T>,
+  signal: AbortSignal,
+) {
+  let reject!: (error: unknown) => void;
+  const cancelled = new Promise<never>((_, fail) => {
+    reject = fail;
+  });
+  const listener = addAbortListener(signal, () => reject(signal.reason));
+  try {
+    return await Promise.race([operation, cancelled]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
+}
 
 /** Rebuild one read publication on a fresh snapshot after contention. The
  * callback must put its first externally visible write behind publish(). */
@@ -270,6 +289,10 @@ export async function withDEntryAccountReadPublication<T>(
 ): Promise<T> {
   const budget = options?.budget ?? createDEntryAccountReadBudget(signal);
   const active = AbortSignal.any([signal, budget.signal]);
+  const wait = <Result>(operation: Promise<Result>) =>
+    options?.joinDriver
+      ? operation
+      : waitForDEntryAccountRead(operation, active);
   const remaining = (current: AbortSignal) => {
     current.throwIfAborted();
     return budget.remaining();
@@ -309,22 +332,11 @@ export async function withDEntryAccountReadPublication<T>(
     };
     // A queued BEGIN is still owned by the driver after cancellation.
     // If checkout happens later, run() fences it before reading any data.
-    let abort: (() => void) | undefined;
-    const cancelled = options?.joinDriver
-      ? undefined
-      : new Promise<never>((_, reject) => {
-          abort = () => {
-            if (!published) reject(active.reason);
-          };
-          active.addEventListener('abort', abort, { once: true });
-        });
     try {
       const operation = options?.repeatableRead
         ? sql.begin('isolation level repeatable read', run)
         : sql.begin(run);
-      const result = await (cancelled
-        ? Promise.race([operation, cancelled])
-        : operation);
+      const result = await wait(operation);
       if (!published) check();
       return result as T;
     } catch (error) {
@@ -335,10 +347,9 @@ export async function withDEntryAccountReadPublication<T>(
       remaining(active);
       if (!budget.canStart()) throw error;
       if (error instanceof DEntryAccountHostLeaseBusy && options?.waitForHost)
-        await options.waitForHost(active);
+        await wait(options.waitForHost(active));
       else if (!isDEntryAccountReadConflict(error)) throw error;
     } finally {
-      if (abort) active.removeEventListener('abort', abort);
       settled.abort();
     }
   }

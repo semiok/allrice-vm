@@ -1085,16 +1085,17 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       // Retained Host adoption requires a materialized roster for every
       // assignment, including the unused assignment seeded by setup().
       await preparePersonNativeWebRoster(f.context, db);
-      const cutover = createDEntryCutoverGateStore(db);
-      const plan = {
-        cutoverId: randomUUID(),
-        generation: '41',
-        fence: randomUUID(),
-        plan: 'a'.repeat(64),
-      };
-      await cutover.freeze(plan);
-      const receipt = 'b'.repeat(64);
-      await cutover.openOnce(plan, receipt, async () => receipt);
+      // Seed the already-open release within this isolated schema. Other
+      // fixture schemas share the database-level cutover advisory lock.
+      await db`insert into allrice_settings(scope_type,key,value) values
+        ('system','d_entry_account_cutover',${db.json({
+          state: 'new-open',
+          cutoverId: randomUUID(),
+          generation: '41',
+          fence: randomUUID(),
+          plan: 'a'.repeat(64),
+          activation: 'b'.repeat(64),
+        })})`;
       const vmStore = new PostgresPersonVmStore(() =>
         createDedicatedDatabase(db),
       );
