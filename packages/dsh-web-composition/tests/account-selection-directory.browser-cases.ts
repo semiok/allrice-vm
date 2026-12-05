@@ -1,0 +1,980 @@
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { brandMediaRelease } from '@allrice/contracts';
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Route,
+} from 'playwright-core';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  accountFramePrefix,
+  type AccountBootstrap,
+  type AccountDirectory,
+} from '../../../apps/web/lib/d-entry/account-workbench-wire';
+import { createBrowserArtifacts } from './browser-artifacts';
+import { observeBrandInventory } from './fixtures/account-fixture-wait';
+import { startInstalledProfile } from './installed-profile';
+import { buildF0BrowserFixture } from './fixtures/account-selection-directory-browser';
+import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-fixture';
+
+type NativeRoot = {
+  employee: 'a' | 'b';
+  nativeWorkspaceId: string;
+  nativeSessionId: string;
+};
+type Selection = AccountBootstrap['initial'];
+const controls = '/api/v1/d-entry/account/';
+const title = { a: '内部工作计划', b: '季度数据分析' };
+const name = { a: '产品策划', b: '数据分析' };
+const pendingPlugin = '[data-allrice-plugin-pending]';
+
+declare global {
+  interface Window {
+    __f0Document: {
+      publish(directory: AccountDirectory): void;
+      withdraw(reason: 'revoked' | 'sign-in' | 'retired'): void;
+      reconnect(): void;
+      startFocusCheck(): void;
+      currentTitle(threadId: string): string | undefined;
+      hasAuthority(): boolean;
+    };
+    __f0: {
+      openReadScope(): Promise<void>;
+      selection(): { native?: string; thread?: string };
+      queryStatus(): { pending: number; aborted: number; settled: string[] };
+      releaseLate(): void;
+      withdrawModule(): void;
+    };
+    __f0ClickAt: number;
+    __f0FeedbackAt?: number;
+  }
+}
+
+function fixture(roots: readonly NativeRoot[]) {
+  const organizationId = randomUUID();
+  const viewerId = randomUUID();
+  const workspaceId = randomUUID();
+  const vmId = randomUUID();
+  const records = roots.map((native) => {
+    const employee = {
+      id: randomUUID(),
+      instanceId: randomUUID(),
+      employeeId: randomUUID(),
+      isDefault: native.employee === 'a',
+      currentVersion: {
+        id: randomUUID(),
+        manifest: { name: name[native.employee] },
+      },
+      versions: [],
+    };
+    const selection = {
+      workspaceId,
+      employeeInstanceId: employee.instanceId,
+      threadId: randomUUID(),
+    };
+    return {
+      employee,
+      selection,
+      root: {
+        ...selection,
+        organizationId,
+        personId: viewerId,
+        vmId,
+        nativeWorkspaceId: native.nativeWorkspaceId,
+        nativeSessionId: native.nativeSessionId,
+      },
+      session: {
+        id: selection.threadId,
+        title: title[native.employee],
+        ownerId: viewerId,
+        employeeAssignmentId: employee.id,
+        employeeInstanceId: employee.instanceId,
+        employeeVersionId: employee.currentVersion.id,
+        visibility: 'private' as const,
+        archivedAt: null,
+        updatedAt: '2026-12-04T00:00:00Z',
+      },
+    };
+  });
+  const [first, next] = records;
+  if (!first || !next) throw Error('Missing native fixture roots');
+  const entry = { id: 'fixture', url: 'plugins/??fixture', rev: '1' };
+  const bootstrap: AccountBootstrap = {
+    accountId: randomUUID(),
+    vmId,
+    initial: first.selection,
+    profile: {
+      manifestSha256: 'a'.repeat(64),
+      graph: {
+        rev: entry.rev,
+        release: { version: '0.2.1-rc.2' },
+        entries: [entry],
+        batches: [
+          {
+            url: entry.url,
+            rev: entry.rev,
+            phase: 'bootstrap',
+            entries: [entry.id],
+          },
+        ],
+      },
+      injections: [{ kind: 'global', name: '__DSH_BOOT__', value: true }],
+    },
+    directory: {
+      revision: 1,
+      workspace: {
+        organizationId,
+        viewerId,
+        workspaceId,
+        writable: true,
+        employees: records.map(({ employee }) => employee),
+        sessions: records.map(({ session }) => session),
+      },
+      roots: [first.root],
+    },
+  };
+  return { bootstrap, first, next };
+}
+
+function recordClick(row: ReturnType<Page['locator']>, panel?: string) {
+  return row.evaluate(
+    (element, selector) =>
+      element.addEventListener(
+        'click',
+        () => {
+          const start = performance.now();
+          window.__f0ClickAt = start;
+          window.__f0FeedbackAt = undefined;
+          function frame(now: number) {
+            if (window.__f0ClickAt !== start) return;
+            const painted = selector
+              ? document.querySelector(selector)
+              : element.getAttribute('aria-selected') === 'true';
+            if (painted) window.__f0FeedbackAt = performance.now();
+            else if (now - start < 2_000) requestAnimationFrame(frame);
+          }
+          requestAnimationFrame(frame);
+        },
+        { once: true, capture: true },
+      ),
+    panel,
+  );
+}
+
+function nextPaint(page: Page, selector: string) {
+  return page.evaluate(
+    (selector) =>
+      new Promise<{
+        visible: boolean;
+        feedbackMs: number | null;
+        sampledMs: number;
+      }>((resolve) =>
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            const element = document.querySelector(selector);
+            resolve({
+              visible: !!element?.getClientRects().length,
+              feedbackMs:
+                window.__f0FeedbackAt === undefined
+                  ? null
+                  : window.__f0FeedbackAt - window.__f0ClickAt,
+              sampledMs: performance.now() - window.__f0ClickAt,
+            });
+          }),
+        ),
+      ),
+    selector,
+  );
+}
+
+describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
+  'F0 selection and document reads in the installed rc.2 workbench',
+  () => {
+    let host: Awaited<ReturnType<typeof startInstalledProfile>>;
+    let browser: Browser;
+    let records: NativeRoot[];
+    let storage: Awaited<ReturnType<BrowserContext['storageState']>>;
+    let bundle: string;
+
+    beforeAll(async () => {
+      host = await startInstalledProfile(
+        new URL(
+          './fixtures/account-selection-directory-client.js',
+          import.meta.url,
+        ),
+        {
+          expectedDshVersion: '0.2.1-rc.2',
+          stockLayout: true,
+          hostFixture: {
+            source: new URL(
+              './fixtures/account-workbench-host.js',
+              import.meta.url,
+            ),
+            patch: [
+              {
+                id: 'agent-default-model',
+                config: {
+                  provider: 'account-workbench-fixture',
+                  model: 'workbench-model',
+                },
+              },
+            ],
+          },
+        },
+      );
+      const directory = join(
+        host.root,
+        'fixture-plugin',
+        'account-workbench.json',
+      );
+      records = await vi.waitFor(
+        async () => {
+          const { roots } = JSON.parse(await readFile(directory, 'utf8')) as {
+            roots: NativeRoot[];
+          };
+          expect(roots).toHaveLength(2);
+          return roots;
+        },
+        { timeout: 15_000 },
+      );
+      bundle = await buildF0BrowserFixture();
+      browser = await chromium.launch({
+        executablePath:
+          process.env.ALLRICE_BROWSER_EXECUTABLE ||
+          process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE,
+      });
+      const login = await browser.newPage();
+      try {
+        await login.goto(host.authUrl);
+        const proceed = login.getByRole('button', {
+          name: /^(Continue|继续)$/,
+        });
+        if (await proceed.isVisible()) await proceed.click();
+        storage = await login.context().storageState();
+      } finally {
+        await login.close();
+      }
+    }, 90_000);
+
+    afterAll(async () => {
+      try {
+        await browser?.close();
+      } finally {
+        await host?.close();
+      }
+    });
+
+    async function open() {
+      const page = await browser.newPage({
+        storageState: storage,
+        viewport: { width: 1440, height: 900 },
+        reducedMotion: 'reduce',
+      });
+      const scenario = fixture(records);
+      const loginSessionId = randomUUID();
+      try {
+        await page.addInitScript({
+          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)});`,
+        });
+        const calls: Selection[] = [];
+        let select = (route: Route) =>
+          route.fulfill({
+            json: {
+              threadId: calls.at(-1)!.threadId,
+              directory: scenario.bootstrap.directory,
+            },
+          });
+        await page.route('**' + controls + 'select', (route) => {
+          calls.push(route.request().postDataJSON().selection);
+          return select(route);
+        });
+        await page.route('**' + controls + 'retire', (route) =>
+          route.fulfill({ status: 204 }),
+        );
+        await page.route('**' + controls + 'status', (route) =>
+          route.fulfill({ json: scenario.bootstrap.directory }),
+        );
+        const modules = (route: Route) => {
+          const instanceId = new URL(route.request().url()).pathname
+            .split('/')
+            .at(-2);
+          const member = [scenario.first, scenario.next].find(
+            ({ employee }) => employee.instanceId === instanceId,
+          );
+          if (!member) return route.fulfill({ status: 403 });
+          return route.fulfill({
+            json: {
+              instanceId,
+              modules: [
+                {
+                  release: brandMediaRelease,
+                  revision: 1,
+                  employee: {
+                    revision: 1,
+                    versionId: member.employee.currentVersion.id,
+                  },
+                },
+                {
+                  release: {
+                    moduleId: 'f0-fixture',
+                    contractVersion: 1,
+                    contentVersion: '1.0.0',
+                    digest: 'sha256:' + 'a'.repeat(64),
+                  },
+                  revision: 1,
+                },
+              ],
+            },
+          });
+        };
+        await page.route('**/panels/*/modules?*', modules);
+        for (const { employee } of [scenario.first, scenario.next]) {
+          await page.route(
+            '**/employee-instances/' + employee.instanceId + '/content?*',
+            (route) => {
+              const details = employeeDetailsFixture();
+              details.profile.instanceId = employee.instanceId;
+              details.profile.name = employee.currentVersion.manifest.name;
+              details.content.instanceId = employee.instanceId;
+              details.content.employeeId = employee.employeeId;
+              return route.fulfill({ json: details });
+            },
+          );
+        }
+        await page.route('**/employee-instances/*/modules?*', (route) => {
+          const instanceId = new URL(route.request().url()).pathname
+            .split('/')
+            .at(-2);
+          return route.fulfill({
+            json: {
+              modules: [
+                {
+                  descriptor: {
+                    id: brandMediaRelease.moduleId,
+                    displayName: '品牌自媒体',
+                  },
+                  enabled: true,
+                  available: true,
+                  binding: {
+                    instanceId,
+                    workspaceId: scenario.first.root.workspaceId,
+                    organizationId: scenario.first.root.organizationId,
+                    ownerId: scenario.first.root.personId,
+                    release: brandMediaRelease,
+                    revision: 1,
+                    enabledAt: '2026-12-04T00:00:00.000Z',
+                    revokedAt: null,
+                  },
+                },
+              ],
+            },
+          });
+        });
+        await page.route('**/team-task-plugin?*', (route) =>
+          route.fulfill({
+            json: { installed: false, revision: 1, enabledEmployeeIds: [] },
+          }),
+        );
+        await page.goto(host.origin);
+        await page.waitForFunction(
+          (threadId) => window.__f0?.selection().thread === threadId,
+          scenario.first.selection.threadId,
+        );
+        return {
+          page,
+          ...scenario,
+          calls,
+          loginSessionId,
+          interceptSelect(handler: typeof select) {
+            select = handler;
+          },
+        };
+      } catch (error) {
+        await page.close();
+        throw error;
+      }
+    }
+
+    it(
+      'paints selection intent and the plugin shell before held receipts',
+      { timeout: 50_000 },
+      async () => {
+        const { page, bootstrap, first, next, calls, interceptSelect } =
+          await open();
+        const held = Promise.withResolvers<void>();
+        const requested = Promise.withResolvers<void>();
+        const directory: AccountDirectory = {
+          ...bootstrap.directory,
+          revision: 3,
+          roots: [first.root, next.root],
+          workspace: {
+            ...bootstrap.directory.workspace,
+            sessions: bootstrap.directory.workspace.sessions.map((entry) =>
+              entry.id === first.session.id
+                ? { ...entry, title: '已更新的工作计划' }
+                : entry,
+            ),
+          },
+        };
+        try {
+          interceptSelect(async (route) => {
+            const threadId = calls.at(-1)!.threadId;
+            if (threadId === next.root.threadId) {
+              requested.resolve();
+              await held.promise;
+              await route
+                .fulfill({
+                  json: {
+                    threadId,
+                    directory: {
+                      ...bootstrap.directory,
+                      revision: 2,
+                      roots: directory.roots,
+                    },
+                  },
+                })
+                .catch(() => {});
+            } else {
+              await route.fulfill({ json: { threadId, directory } });
+            }
+          });
+          const sidebar = page.locator('#chat-sidebar');
+          const group = sidebar.getByRole('region', {
+            name: name.b,
+            exact: true,
+          });
+          await group.getByText(name.b, { exact: true }).click();
+          const nextRow = group
+            .getByRole('treeitem')
+            .filter({ hasText: title.b });
+          const firstRow = sidebar
+            .getByRole('treeitem')
+            .filter({ hasText: title.a });
+          await recordClick(nextRow);
+          await nextRow.click();
+          await requested.promise;
+          const selection = await nextPaint(
+            page,
+            '#chat-sidebar [aria-selected="true"]',
+          );
+          const highlighted =
+            (await nextRow.getAttribute('aria-selected')) === 'true';
+          expect(
+            await page.evaluate(() => window.__f0.selection().thread),
+          ).toBe(first.root.threadId);
+          await firstRow.click();
+          await vi.waitFor(() =>
+            expect(calls.at(-1)?.threadId).toBe(first.root.threadId),
+          );
+          await page.evaluate(
+            (snapshot) => window.__f0Document.publish(snapshot),
+            directory,
+          );
+          held.resolve();
+          await page.evaluate(
+            (snapshot) => window.__f0Document.publish(snapshot),
+            {
+              ...bootstrap.directory,
+              revision: 2,
+            },
+          );
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            first.root.threadId,
+          );
+          expect(
+            await page.evaluate(
+              (threadId) => window.__f0Document.currentTitle(threadId),
+              first.root.threadId,
+            ),
+          ).toBe('已更新的工作计划');
+
+          const detail = page.getByRole('dialog', {
+            name: name.a + '员工详情',
+            exact: true,
+          });
+          await sidebar
+            .getByRole('button', {
+              name: '查看' + name.a + '详情',
+              exact: true,
+            })
+            .click();
+          const brand = detail.getByRole('button', {
+            name: '品牌自媒体',
+            exact: true,
+          });
+          await brand
+            .waitFor({ timeout: 7_000 })
+            .catch(async (cause: unknown) => {
+              throw Error(await page.locator('body').ariaSnapshot(), { cause });
+            });
+          const selectCount = calls.length;
+          const grantRequested = Promise.withResolvers<void>();
+          const grant = Promise.withResolvers<void>();
+          await page.route(
+            (url) =>
+              url.pathname.endsWith('/modules') &&
+              url.searchParams.get('threadId') === first.root.threadId,
+            async (route) => {
+              grantRequested.resolve();
+              await grant.promise;
+              await route.fulfill({ status: 403 }).catch(() => {});
+            },
+          );
+          try {
+            await recordClick(brand, pendingPlugin);
+            await brand.click();
+            await grantRequested.promise;
+            const shell = await nextPaint(page, pendingPlugin);
+            const sample = {
+              selection: {
+                highlighted,
+                feedbackMs: selection.feedbackMs,
+                sampledMs: selection.sampledMs,
+              },
+              shell,
+              focusedEmployeeSelects: calls.length - selectCount,
+              browser: browser.version(),
+            };
+            const artifacts = await createBrowserArtifacts();
+            await writeFile(
+              join(artifacts, 'f0-timing.json'),
+              JSON.stringify(sample, null, 2),
+            );
+            console.info(
+              'F0 Chromium timing',
+              JSON.stringify(sample),
+              artifacts,
+            );
+            expect(sample.selection.highlighted).toBe(true);
+            expect(sample.focusedEmployeeSelects).toBe(0);
+            expect(shell.visible).toBe(true);
+            expect(await detail.locator(pendingPlugin).isVisible()).toBe(true);
+            expect(
+              await page.locator('[data-employee-brand-media]').count(),
+            ).toBe(0);
+          } finally {
+            grant.resolve();
+          }
+          await page.locator(pendingPlugin).waitFor({ state: 'detached' });
+          await detail
+            .getByText('暂时无法打开品牌自媒体，请重试。', { exact: true })
+            .waitFor();
+          expect(
+            await page.evaluate(() => window.__f0.selection().thread),
+          ).toBe(first.root.threadId);
+        } finally {
+          held.resolve();
+          await page.close();
+        }
+      },
+    );
+
+    it('clears a superseded sidebar highlight while an explicit create waits', async () => {
+      const { page, first, next, calls, interceptSelect } = await open();
+      const release = Promise.withResolvers<void>();
+      const selecting = Promise.withResolvers<void>();
+      const creating = Promise.withResolvers<void>();
+      try {
+        interceptSelect(async (route) => {
+          const { threadId } = calls.at(-1)!;
+          if (threadId === next.root.threadId) selecting.resolve();
+          if (!threadId) creating.resolve();
+          await release.promise;
+          await route.fulfill({ status: 403 }).catch(() => {});
+        });
+        const sidebar = page.locator('#chat-sidebar');
+        const group = sidebar.getByRole('region', {
+          name: name.b,
+          exact: true,
+        });
+        await group.getByText(name.b, { exact: true }).click();
+        const row = group.getByRole('treeitem').filter({ hasText: title.b });
+        await row.click();
+        await selecting.promise;
+        expect(await row.getAttribute('aria-selected')).toBe('true');
+        await sidebar
+          .getByRole('button', {
+            name: '和 ' + name.a + ' 开新会话',
+          })
+          .click();
+        await creating.promise;
+        expect(await row.getAttribute('aria-selected')).toBe('false');
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          first.root.threadId,
+        );
+      } finally {
+        release.resolve();
+        await page.close();
+      }
+    }, 30_000);
+
+    it('commits a new session with only its creation request when the receipt arrives first', async () => {
+      const { page, bootstrap, first, next, calls, interceptSelect } =
+        await open();
+      try {
+        interceptSelect(async (route) => {
+          const { operationId, selection } = route.request().postDataJSON();
+          expect(operationId).toEqual(expect.any(String));
+          expect(selection).toEqual({
+            workspaceId: next.root.workspaceId,
+            employeeInstanceId: next.root.employeeInstanceId,
+          });
+          await route.fulfill({
+            json: {
+              threadId: operationId,
+              directory: {
+                ...bootstrap.directory,
+                revision: 2,
+                workspace: {
+                  ...bootstrap.directory.workspace,
+                  sessions: [
+                    first.session,
+                    { ...next.session, id: operationId },
+                  ],
+                },
+                roots: [first.root, { ...next.root, threadId: operationId }],
+              },
+            },
+          });
+        });
+        await page
+          .getByRole('button', {
+            name: '和 ' + name.b + ' 开新会话',
+            exact: true,
+          })
+          .click();
+        await page.waitForFunction(
+          (nativeId) => window.__f0.selection().native === nativeId,
+          next.root.nativeSessionId,
+        );
+        const selected = await page.evaluate(() => window.__f0.selection());
+        expect(selected.thread).toEqual(expect.any(String));
+        expect(selected.thread).not.toBe(first.root.threadId);
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          selected.thread,
+        );
+        expect(calls).toEqual([
+          {
+            workspaceId: next.root.workspaceId,
+            employeeInstanceId: next.root.employeeInstanceId,
+          },
+        ]);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('keeps an acknowledged root exact while waiting for the native lists', async () => {
+      const { page, bootstrap, first, next, interceptSelect } = await open();
+      const acknowledged = {
+        ...next.root,
+        nativeSessionId: 'pending-native-session',
+      };
+      const accepted = {
+        ...bootstrap.directory,
+        revision: 2,
+        roots: [first.root, acknowledged],
+      };
+      try {
+        interceptSelect((route) =>
+          route.fulfill({
+            json: { threadId: acknowledged.threadId, directory: accepted },
+          }),
+        );
+        const group = page.locator('#chat-sidebar').getByRole('region', {
+          name: name.b,
+          exact: true,
+        });
+        await group.getByText(name.b, { exact: true }).click();
+        await group.getByRole('treeitem').filter({ hasText: title.b }).click();
+        await page.waitForFunction(
+          (root) =>
+            window.__ALLRICE_ACCOUNT_WORKBENCH__?.isHostSelectionCurrent?.(
+              root,
+            ),
+          acknowledged,
+        );
+        await page.evaluate(
+          (snapshot) => window.__f0Document.publish(snapshot),
+          { ...accepted, revision: 3, roots: [first.root, next.root] },
+        );
+        await page.getByText('暂时无法打开会话。', { exact: true }).waitFor();
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          first.root.threadId,
+        );
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          first.root.threadId,
+        );
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it.each(['continue', 'close'] as const)(
+      'handles a %s intent in B while the recovered A focus is denied',
+      { timeout: 30_000 },
+      async (intent) => {
+        const { page, bootstrap, first, next, calls, interceptSelect } =
+          await open();
+        const original = Promise.withResolvers<void>();
+        const focus = Promise.withResolvers<void>();
+        const beforeReconnect = Promise.withResolvers<void>();
+        const denyFocus = Promise.withResolvers<void>();
+        let disposeInventory: (() => Promise<void>) | undefined;
+        const brandEvents = Promise.withResolvers<URL>();
+        let checks = 0;
+        const nextEmployee = next.root.employeeInstanceId;
+        try {
+          interceptSelect(async (route) => {
+            const { threadId } = route.request().postDataJSON()
+              .selection as Selection;
+            if (threadId === first.root.threadId) {
+              if (++checks === 1) {
+                original.resolve();
+                await beforeReconnect.promise;
+              } else {
+                focus.resolve();
+                await denyFocus.promise;
+              }
+              await route.fulfill({ status: 403 }).catch(() => {});
+              return;
+            }
+            expect(threadId).toBe(next.root.threadId);
+            await route.fulfill({
+              json: {
+                threadId,
+                directory: {
+                  ...bootstrap.directory,
+                  revision: 2,
+                  roots: [first.root, next.root],
+                },
+              },
+            });
+          });
+          await page.evaluate(() => window.__f0Document.startFocusCheck());
+          await original.promise;
+          const status = page.waitForResponse((response) =>
+            response.url().endsWith(controls + 'status'),
+          );
+          await page.evaluate(() => window.__f0Document.reconnect());
+          await status;
+          await page.waitForFunction(
+            () =>
+              !document.querySelector(
+                '[data-allrice-account-reconnect-status]',
+              ),
+          );
+          beforeReconnect.resolve();
+          await page.evaluate(() => window.__f0Document.startFocusCheck());
+          await focus.promise;
+
+          await page
+            .getByRole('button', {
+              name: '查看' + name.b + '详情',
+              exact: true,
+            })
+            .click();
+          const details = page.getByRole('dialog', {
+            name: name.b + '员工详情',
+            exact: true,
+          });
+          const brand = details.getByRole('button', {
+            name: '品牌自媒体',
+            exact: true,
+          });
+          await brand.waitFor();
+          const inventory = await observeBrandInventory(
+            brand,
+            '/api/v1/employee-instances/' + nextEmployee + '/modules',
+          );
+          disposeInventory = () => inventory.close();
+          const held = await inventory.hold('opening');
+          disposeInventory = async () => {
+            await held.release();
+            await inventory.close();
+          };
+          await page.route(
+            '**/panels/' + nextEmployee + '/brand-media/workspace/events?*',
+            async (route) => {
+              brandEvents.resolve(new URL(route.request().url()));
+              await route.fulfill({ status: 403 });
+            },
+          );
+          await brand.click();
+          await held.requested;
+          denyFocus.resolve();
+          await page.getByText('当前会话不可用。', { exact: true }).waitFor();
+          expect(
+            await page.evaluate(() => window.__f0.selection().thread),
+          ).toBeUndefined();
+          expect(
+            await page.evaluate(() => window.__f0Document.hasAuthority()),
+          ).toBe(true);
+          if (intent === 'close') {
+            const aborted = page.waitForEvent(
+              'requestfailed',
+              (request) =>
+                request.headers()['x-allrice-fixture-inventory-source'] ===
+                'opening',
+            );
+            await details
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await aborted;
+            await details.waitFor({ state: 'hidden' });
+            expect(
+              calls.filter((call) => call.employeeInstanceId === nextEmployee),
+            ).toEqual([]);
+            return;
+          }
+          await held.release();
+          const observation = await brandEvents.promise;
+          expect(observation.searchParams.get('threadId')).toBe(
+            next.root.threadId,
+          );
+          expect(
+            calls.filter((call) => call.employeeInstanceId === nextEmployee),
+          ).toEqual([next.selection]);
+          await details
+            .getByText('暂时无法打开品牌自媒体，请重试。', {
+              exact: true,
+            })
+            .waitFor();
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === next.root.threadId,
+          );
+          expect(await page.evaluate(() => window.__f0.selection())).toEqual({
+            native: next.root.nativeSessionId,
+            thread: next.root.threadId,
+          });
+        } finally {
+          beforeReconnect.resolve();
+          denyFocus.resolve();
+          try {
+            await disposeInventory?.();
+          } finally {
+            await page.close();
+          }
+        }
+      },
+    );
+
+    it.each(['open', 'closed'] as const)(
+      'retires protected reads on the logout receipt with settings %s',
+      { timeout: 30_000 },
+      async (settings) => {
+        const { page, loginSessionId } = await open();
+        const requested = Promise.withResolvers<void>();
+        const receipt = Promise.withResolvers<void>();
+        let sessionChecks = 0;
+        try {
+          await page.route('**/api/v1/auth/session', (route) => {
+            sessionChecks++;
+            return route.fulfill({ status: 401 });
+          });
+          await page.route('**/api/v1/auth/logout', async (route) => {
+            expect(route.request().method()).toBe('POST');
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(loginSessionId);
+            requested.resolve();
+            await receipt.promise;
+            await route.fulfill({ status: 204 });
+          });
+          await page.evaluate(() => window.__f0.openReadScope());
+          const content = page.locator('[data-f0-query-content]');
+          await content.filter({ hasText: '当前受权业务资料' }).waitFor();
+          await page.waitForFunction(
+            () => window.__f0.queryStatus().pending === 1,
+          );
+          await page
+            .locator('#chat-sidebar')
+            .getByRole('button', { name: '设置', exact: true })
+            .click();
+          const dialog = page.getByRole('dialog', {
+            name: '设置',
+            exact: true,
+          });
+          await dialog
+            .getByRole('button', { name: '账号管理', exact: true })
+            .click();
+          await dialog
+            .getByRole('button', { name: '退出登录', exact: true })
+            .click();
+          await requested.promise;
+          if (settings === 'closed') {
+            await page.keyboard.press('Escape');
+            await dialog.waitFor({ state: 'hidden' });
+          }
+          expect(
+            await page.evaluate(() => window.__f0Document.hasAuthority()),
+          ).toBe(true);
+          const retired = page.waitForFunction(
+            () => !window.__f0Document.hasAuthority(),
+          );
+          receipt.resolve();
+          await retired;
+          const { aborted } = await page.evaluate(() => {
+            window.__f0.releaseLate();
+            return window.__f0.queryStatus();
+          });
+          expect(aborted).toBe(1);
+          expect(sessionChecks).toBe(0);
+          await content.waitFor({ state: 'detached' });
+          await expect
+            .poll(() => page.evaluate(() => window.__f0.queryStatus().settled))
+            .toEqual(['aborted']);
+          expect(
+            await page.getByText('迟到业务资料', { exact: true }).count(),
+          ).toBe(0);
+        } finally {
+          receipt.resolve();
+          await page.close();
+        }
+      },
+    );
+
+    it.each(['revoked', 'sign-in', 'retired', 'module'] as const)(
+      'hides admitted query data and retires a late read on %s',
+      { timeout: 30_000 },
+      async (reason) => {
+        const { page } = await open();
+        try {
+          await page.evaluate(() => window.__f0.openReadScope());
+          const content = page.locator('[data-f0-query-content]');
+          await content.filter({ hasText: '当前受权业务资料' }).waitFor();
+          await page.waitForFunction(
+            () => window.__f0.queryStatus().pending === 1,
+          );
+          const immediate = await page.evaluate((cause) => {
+            if (cause === 'module') window.__f0.withdrawModule();
+            else window.__f0Document.withdraw(cause);
+            const authority = window.__f0Document.hasAuthority();
+            const { aborted } = window.__f0.queryStatus();
+            window.__f0.releaseLate();
+            return { authority, aborted };
+          }, reason);
+          expect(immediate).toEqual({
+            authority: reason === 'module',
+            aborted: 1,
+          });
+          await content.waitFor({ state: 'detached' });
+          await expect
+            .poll(() => page.evaluate(() => window.__f0.queryStatus()))
+            .toEqual({
+              pending: 1,
+              aborted: 1,
+              settled: ['aborted'],
+            });
+          expect(await page.getByText('迟到业务资料').count()).toBe(0);
+        } finally {
+          await page.close();
+        }
+      },
+    );
+  },
+);

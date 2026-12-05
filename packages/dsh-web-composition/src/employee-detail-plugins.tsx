@@ -159,12 +159,17 @@ export function bindEmployeeDetailPlugins(
   selectEmployee: (
     target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
+    authorize: (signal: AbortSignal) => Promise<void>,
     admission?: EmployeePluginSelectionAdmission,
-  ) => Promise<{
-    root: EmployeeAccountActiveRoot;
-    restore?: () => void;
-    confirm?: () => void;
-  } | null>,
+  ) => Promise<
+    | {
+        root: EmployeeAccountActiveRoot;
+        restore?: () => void;
+        confirm?: () => void;
+      }
+    | null
+    | undefined
+  >,
   lifetime: AbortSignal,
   teamDock?: TeamDock,
   readTeamMode?: EmployeeAccountWorkbenchPort['antCollab'],
@@ -551,7 +556,6 @@ export function bindEmployeeDetailPlugins(
       setError('');
       let restoreSelection: (() => void) | undefined;
       try {
-        const navigation = ctx.layout.beginNavigation();
         let observedRevision = brandDirectoryRevision.current;
         const currentRevision = () =>
           plugin.id !== brand.id ||
@@ -569,20 +573,16 @@ export function bindEmployeeDetailPlugins(
           } while (!currentRevision());
           return enabled;
         }
-        const enabled = await readCurrent(
-          AbortSignal.any([signal, navigation]),
-        ).catch((error: unknown) => {
-          if (navigation.aborted) return false;
-          throw error;
-        });
-        if (signal.aborted || navigation.aborted) return;
-        if (!enabled) {
-          setDirectory((current) => ({ ...current, [plugin.id]: 'absent' }));
-          throw Error('Employee plugin grant withdrawn');
-        }
         const selectedEmployee = await selectEmployee(
           { workspaceId, employeeInstanceId },
           signal,
+          async (pending) => {
+            const enabled = await readCurrent(pending);
+            pending.throwIfAborted();
+            if (enabled) return;
+            setDirectory((current) => ({ ...current, [plugin.id]: 'absent' }));
+            throw Error('Employee plugin grant withdrawn');
+          },
           plugin.id === brand.id
             ? {
                 current: currentRevision,
@@ -592,7 +592,7 @@ export function bindEmployeeDetailPlugins(
         );
         if (plugin.id === brand.id)
           restoreSelection = selectedEmployee?.restore;
-        if (signal.aborted) return;
+        if (signal.aborted || selectedEmployee === undefined) return;
         const owns = selectedEmployee?.root;
         if (!owns || owns.signal.aborted || selection.getSnapshot() !== owns)
           throw Error('The requested employee was not selected');
