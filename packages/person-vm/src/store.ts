@@ -27,6 +27,7 @@ import {
 import {
   createDedicatedPostgresClient,
   createPostgresShortReadPool,
+  readDedicatedPostgresTarget,
   type PostgresShortReadOptions,
 } from './postgres-short-read.ts';
 
@@ -628,19 +629,8 @@ export class PostgresPersonVmStore implements PersonVmStore {
     read: (tx: postgres.TransactionSql) => Promise<T>,
   ) {
     active.throwIfAborted();
-    if (options.target_session_attrs) {
-      // The driver can also detach its startup role probe. Reuse the
-      // cancellable role check with a slot owned only by this read.
-      const reader = createPostgresShortReadPool(options, {
-        max: 1,
-        retain: false,
-      });
-      try {
-        return await reader.read(active, read);
-      } finally {
-        await reader.close();
-      }
-    }
+    if (options.target_session_attrs)
+      return readDedicatedPostgresTarget(options, active, read);
     const sql = createDedicatedPostgresClient({
       ...options,
       // postgres.js can reject its internal type discovery outside the caller
