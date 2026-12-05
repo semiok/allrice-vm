@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaAiInput, BrandMediaAiRun } from '@allrice/contracts';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
@@ -57,6 +57,7 @@ export function useBrandMediaAiRuns(
   const [readError, setReadError] = useState('');
   const [actionError, setActionError] = useState('');
   const currentRuns = useRef<BrandMediaAiRun[]>([]);
+  const observedHistory = useRef(false);
   const version = useRef(0);
   const reading = useRef<Promise<void> | undefined>(undefined);
   const unconfirmed = useRef(new Set<string>());
@@ -87,11 +88,13 @@ export function useBrandMediaAiRuns(
           if (recovered) setActionError('');
           if (
             (run.state === 'succeeded' || run.state === 'conflict') &&
-            (recovered || (prior && prior.state !== run.state))
+            (recovered ||
+              (prior ? prior.state !== run.state : observedHistory.current))
           )
             changed.push(run.input);
         }
         if (changed.length) reload(changed);
+        observedHistory.current = true;
         currentRuns.current = result;
         setRuns(result);
         setReadError('');
@@ -181,6 +184,58 @@ export function useBrandMediaAiRuns(
       change(() => write((current) => current.startAi(input)), input),
     cancel: (id: string) =>
       change(() => write((current) => current.cancelAi(id))),
+  };
+}
+
+export function useBrandMediaArticleReceipts(
+  client: BrandMediaClient,
+  signal: AbortSignal,
+  articleId: string | undefined,
+) {
+  const [attempt, setAttempt] = useState(0);
+  const request = useMemo(
+    () => ({ articleId, attempt, client, signal }),
+    [articleId, attempt, client, signal],
+  );
+  const [receipt, setReceipt] = useState<{
+    request: typeof request;
+    runs?: BrandMediaAiRun[];
+  }>();
+  useEffect(() => {
+    const { articleId, client, signal } = request;
+    if (!articleId || signal.aborted) return;
+    const lifetime = new AbortController();
+    const active = AbortSignal.any([signal, lifetime.signal]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function read(id: string) {
+      try {
+        const runs = await client.aiArticleReceipts(id, active);
+        if (active.aborted) return;
+        setReceipt({ request, runs });
+        if (
+          runs.some(
+            (run) => brandMediaAiActive(run) || run.state === 'uncertain',
+          )
+        )
+          timer = setTimeout(() => void read(id), 5_000);
+      } catch {
+        if (!active.aborted) setReceipt({ request });
+      }
+    }
+    void read(articleId);
+    return () => {
+      lifetime.abort();
+      clearTimeout(timer);
+    };
+  }, [request]);
+  const current = receipt?.request === request ? receipt : undefined;
+  return {
+    runs: current?.runs,
+    failed: Boolean(current && !current.runs),
+    retry: () => {
+      setReceipt(undefined);
+      setAttempt((value) => value + 1);
+    },
   };
 }
 

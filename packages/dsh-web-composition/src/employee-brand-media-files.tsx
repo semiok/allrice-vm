@@ -58,10 +58,25 @@ function BrandMediaPdfPreview({
     <TextShimmer>正在读取 PDF…</TextShimmer>
   );
 }
+type FilePin = { objectId: string; checksum: string };
 type Asset = { label: string } & (
-  | { objectId: string; checksum: string }
-  | { revisionId: string; sourceId: string }
+  FilePin | { revisionId: string; sourceId: string }
 );
+
+export function useBrandMediaFileAccess(signal: AbortSignal) {
+  const [epochs, setEpochs] = useState<Record<string, number>>({});
+  const key = ({ objectId, checksum }: FilePin) => objectId + ':' + checksum;
+  return {
+    epoch(file: FilePin) {
+      return epochs[key(file)] ?? 0;
+    },
+    retire(file: FilePin) {
+      if (signal.aborted) return;
+      const id = key(file);
+      setEpochs((current) => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
+    },
+  };
+}
 
 export function BrandMediaReadError({
   message,
@@ -92,11 +107,9 @@ export function useBrandMediaAsset(
     ? `${file.objectId}:${file.versionId}:${file.checksum}`
     : null;
   const [body, setBody] = useState<{ key: string; text: string }>();
-  const reading = useRef<{ key: string; abort: AbortController }>(null);
   useEffect(() => {
     if (!key || !objectId || !checksum) return;
     const abort = new AbortController();
-    reading.current = { key, abort };
     void client
       .fileInfo({ objectId, checksum })
       .then(() => client.previewFile(objectId, undefined, abort.signal))
@@ -109,23 +122,19 @@ export function useBrandMediaAsset(
       });
     return () => abort.abort();
   }, [client, key, objectId, checksum]);
-  return {
-    text: body?.key === key ? body?.text : undefined,
-    forget() {
-      if (reading.current?.key === key) reading.current.abort.abort();
-      setBody((current) => (current?.key === key ? undefined : current));
-    },
-  };
+  return body?.key === key ? body?.text : undefined;
 }
 
 export function BrandMediaFiles({
   article,
   panel,
   client,
+  access,
 }: {
   article: BrandMediaArticle;
   panel: EmployeePluginPanel;
   client: BrandMediaClient;
+  access: ReturnType<typeof useBrandMediaFileAccess>;
 }) {
   const { scope, signal } = panel;
   const source = useMemo(
@@ -163,28 +172,47 @@ export function BrandMediaFiles({
   ];
   const row = (file: Asset) => (
     <BrandMediaFileRow
-      key={file.label + ('objectId' in file ? file.objectId : file.revisionId)}
+      key={
+        file.label +
+        ('objectId' in file
+          ? file.objectId + ':' + file.checksum
+          : file.revisionId)
+      }
       file={file}
       scope={scope}
       client={client}
       source={source}
       signal={signal}
+      epoch={'objectId' in file ? access.epoch(file) : 0}
+      retire={access.retire}
     />
   );
   return (
     <>
       {article.images.length > 0 && (
         <div className={css['image-grid']}>
-          {article.images.map(({ file }, index) => (
-            <div key={file.objectId} className={css['image-card']}>
-              <BrandMediaThumbnail
-                client={client}
-                file={file}
-                label={index === 0 ? '封面图' : '配图 ' + index}
-              />
-              {row({ ...file, label: '配图' })}
-            </div>
-          ))}
+          {article.images.map(({ file }, index) => {
+            const label = index === 0 ? '封面图' : '配图 ' + index;
+            return (
+              <div
+                key={file.objectId + ':' + file.checksum}
+                className={css['image-card']}
+              >
+                {access.epoch(file) ? (
+                  <div className={css['image-preview']}>
+                    <small>{label}</small>
+                  </div>
+                ) : (
+                  <BrandMediaThumbnail
+                    client={client}
+                    file={file}
+                    label={label}
+                  />
+                )}
+                {row({ ...file, label: '配图' })}
+              </div>
+            );
+          })}
         </div>
       )}
       {files.map(row)}
@@ -240,19 +268,27 @@ function BrandMediaFileRow({
   source,
   scope,
   signal,
+  epoch,
+  retire,
 }: {
   file: Asset;
   client: BrandMediaClient;
   source: ReturnType<typeof createEmployeePanelsHttpClient>;
   scope: EmployeePluginPanel['scope'];
   signal: AbortSignal;
+  epoch: number;
+  retire(file: FilePin): void;
 }) {
   const objectId = 'objectId' in file ? file.objectId : undefined;
   const checksum = 'checksum' in file ? file.checksum : undefined;
   const revisionId = 'revisionId' in file ? file.revisionId : undefined;
   const sourceId = 'sourceId' in file ? file.sourceId : undefined;
   const [name, setName] = useState(file.label);
-  const [preview, setPreview] = useState<ArtifactPreview>();
+  const [record, setRecord] = useState<{
+    epoch: number;
+    preview: ArtifactPreview;
+  }>();
+  const preview = record?.epoch === epoch ? record.preview : undefined;
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -315,9 +351,12 @@ function BrandMediaFileRow({
       if (!fileName) throw Error('无法读取这份文件。');
       if (action === 'preview') {
         const extension = fileName.split('.').at(-1)?.toLowerCase();
-        if (extension && ['xlsx', 'xls', 'csv', 'tsv'].includes(extension))
-          setPreview({ kind: 'download_only', reason: '请下载查看表格原件。' });
-        else setPreview(await readFile());
+        const value =
+          extension && ['xlsx', 'xls', 'csv', 'tsv'].includes(extension)
+            ? { kind: 'download_only' as const, reason: '请下载查看表格原件。' }
+            : await readFile();
+        signal.throwIfAborted();
+        setRecord({ epoch, preview: value });
         setOpen(true);
         return;
       }
@@ -334,8 +373,9 @@ function BrandMediaFileRow({
       saveBrandMediaFile(blob, fileName);
     } catch (error) {
       if (!signal.aborted) {
+        if ('objectId' in file) retire(file);
         setOpen(false);
-        setPreview(undefined);
+        setRecord(undefined);
         setError(error instanceof Error ? error.message : '无法读取这份文件。');
       }
     } finally {
@@ -413,7 +453,8 @@ function BrandMediaFileRow({
                 fileName={name}
                 readPage={readFile}
                 onReadFailure={() => {
-                  setPreview(undefined);
+                  if ('objectId' in file) retire(file);
+                  setRecord(undefined);
                   setOpen(false);
                   if (!signal.aborted)
                     setError('无法继续读取这份文件，请重新核对资料权限。');

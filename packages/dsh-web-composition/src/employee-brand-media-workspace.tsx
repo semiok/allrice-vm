@@ -36,6 +36,7 @@ import {
   BrandMediaAiStatus,
   brandMediaAiActive,
   useBrandMediaAiRuns,
+  useBrandMediaArticleReceipts,
 } from './employee-brand-media-ai';
 import { fileToBase64 } from '../../../apps/web/app/chatflow/chatflow-utils';
 import {
@@ -49,6 +50,7 @@ import {
   BrandMediaReadError,
   saveBrandMediaFile,
   useBrandMediaAsset,
+  useBrandMediaFileAccess,
 } from './employee-brand-media-files';
 import {
   createEmployeeBrandMediaClient,
@@ -359,8 +361,12 @@ function ArticleDetail({
   schedule,
   upload,
   addImage,
+  instructions,
+  setInstructions,
   rewrite,
   aiRuns,
+  articleReceipts,
+  imageRun,
   aiEnabled,
   aiStatus,
 }: {
@@ -371,58 +377,29 @@ function ArticleDetail({
   schedule: () => void;
   upload: (media: UploadKind, manualOnly?: boolean) => void;
   addImage: () => void;
-  rewrite: (instructions: string) => Promise<boolean>;
+  instructions: string;
+  setInstructions(instructions: string): void;
+  rewrite: (instructions: string) => Promise<void>;
   aiRuns: BrandMediaAiRun[];
+  articleReceipts: ReturnType<typeof useBrandMediaArticleReceipts>;
+  imageRun: BrandMediaAiRun | undefined;
   aiEnabled: boolean;
   aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
 }) {
-  const body = useBrandMediaAsset(client, article.body);
-  const [instructions, setInstructions] = useState('');
+  const access = useBrandMediaFileAccess(panel.signal);
+  const body = useBrandMediaAsset(
+    client,
+    article.body && access.epoch(article.body) === 0 ? article.body : null,
+  );
   const [copied, setCopied] = useState(false);
   const [rewriting, setRewriting] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [fileError, setFileError] = useState('');
-  const [receipts, setReceipts] = useState<{
-    client: typeof client;
-    runs: BrandMediaAiRun[];
-  }>();
-  const [receiptError, setReceiptError] = useState(false);
-  const [receiptRetry, setReceiptRetry] = useState(0);
-  const articleReceipts = receipts?.client === client ? receipts.runs : [];
-  const imageRun =
-    aiRuns.find(({ input }) => input.operation === 'image') ??
-    articleReceipts.find(({ input }) => input.operation === 'image');
   const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     title.current?.focus({ preventScroll: true });
   }, [article.id]);
-  useEffect(() => {
-    if (!aiEnabled) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function readReceipts() {
-      try {
-        const runs = await client.aiArticleReceipts(article.id);
-        if (!active) return;
-        setReceipts({ client, runs });
-        setReceiptError(false);
-        if (
-          runs.some(
-            (run) => brandMediaAiActive(run) || run.state === 'uncertain',
-          )
-        )
-          timer = setTimeout(readReceipts, 5_000);
-      } catch {
-        if (active && !panel.signal.aborted) setReceiptError(true);
-      }
-    }
-    void readReceipts();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [aiEnabled, article.id, client, panel.signal, receiptRetry]);
   const writable = article.publication.state !== 'published';
   async function copyBody() {
     if (!article.body) return;
@@ -435,7 +412,7 @@ function ArticleDetail({
       panel.signal.throwIfAborted();
     } catch {
       if (!panel.signal.aborted) {
-        body.forget();
+        access.retire(article.body);
         setFileError('无法读取稿件正文，请核对资料权限。');
       }
       return;
@@ -450,14 +427,17 @@ function ArticleDetail({
   async function downloadImages() {
     setDownloading(true);
     setFileError('');
+    let reading: BrandMediaArticle['images'][number]['file'] | undefined;
     try {
       for (const { file } of article.images) {
+        reading = file;
         const { fileName } = await client.fileInfo(file);
         const data = await client.downloadFile(file.objectId);
         panel.signal.throwIfAborted();
         saveBrandMediaFile(data, fileName);
       }
     } catch {
+      if (reading) access.retire(reading);
       if (!panel.signal.aborted) setFileError('部分配图未能下载，请重试。');
     } finally {
       setDownloading(false);
@@ -484,7 +464,12 @@ function ArticleDetail({
             </Button>
           )}
           {writable && (
-            <Button size="sm" variant="primary" onClick={schedule}>
+            <Button
+              size="sm"
+              variant="primary"
+              data-brand-media-return="schedule"
+              onClick={schedule}
+            >
               排期
             </Button>
           )}
@@ -494,8 +479,8 @@ function ArticleDetail({
         <h2 ref={title} tabIndex={-1}>
           {article.title}
         </h2>
-        {body.text ? (
-          <p>{body.text}</p>
+        {body ? (
+          <p>{body}</p>
         ) : (
           <p>{article.body ? '可在下方打开稿件正文。' : '还没有正文。'}</p>
         )}
@@ -508,6 +493,7 @@ function ArticleDetail({
               size="sm"
               variant="outline"
               icon={<IconPlusOutlineRegular size={16} />}
+              data-brand-media-return="image"
               disabled={imageRun && brandMediaAiActive(imageRun)}
               onClick={
                 aiEnabled && imageRun?.state !== 'uncertain'
@@ -532,12 +518,18 @@ function ArticleDetail({
       </div>
       {fileError && <BrandMediaReadError message={fileError} />}
       {aiStatus(imageRun)}
-      <BrandMediaFiles article={article} client={client} panel={panel} />
+      <BrandMediaFiles
+        article={article}
+        client={client}
+        panel={panel}
+        access={access}
+      />
       {writable && (
         <div className={css['reference-actions']}>
           <Button
             size="sm"
             variant="outline"
+            data-brand-media-return="reference"
             onClick={() => upload('reference')}
           >
             添加参考资料
@@ -552,7 +544,7 @@ function ArticleDetail({
             if (rewriting || !instructions.trim()) return;
             setRewriting(true);
             try {
-              if (await rewrite(instructions.trim())) setInstructions('');
+              await rewrite(instructions.trim());
             } finally {
               setRewriting(false);
             }
@@ -589,15 +581,14 @@ function ArticleDetail({
       {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
       {aiStatus(
         loadedDraft ??
-          articleReceipts.find(({ input }) => input.operation === 'draft'),
+          articleReceipts.runs?.find(
+            ({ input }) => input.operation === 'draft',
+          ),
       )}
-      {receiptError && (
+      {articleReceipts.failed && (
         <BrandMediaReadError
           message="生成回执暂时无法读取。"
-          retry={() => {
-            setReceiptError(false);
-            setReceiptRetry((value) => value + 1);
-          }}
+          retry={articleReceipts.retry}
         />
       )}
       {aiEnabled && (
@@ -745,6 +736,10 @@ function BrandMediaWorkspaceContent({
   const [filter, setFilter] = useState<(typeof filters)[number]>('all');
   const [cursor, setCursor] = useState<Cursor>();
   const [selected, setSelected] = useState<string>();
+  const [rewriteDraft, setRewriteDraft] = useState<{
+    articleId: string;
+    instructions: string;
+  }>();
   const [revision, setRevision] = useState<Record<BrandMediaReadGroup, number>>(
     {
       context: 0,
@@ -814,6 +809,32 @@ function BrandMediaWorkspaceContent({
         run(createEmployeeBrandMediaClient({ ...target, loginSessionId })),
       ),
   );
+  const articleReceipts = useBrandMediaArticleReceipts(
+    client,
+    panel.signal,
+    loginSessionId ? selected : undefined,
+  );
+  const imageReceipts = [
+    ai.runs.find(
+      ({ input }) =>
+        input.operation === 'image' && input.articleId === selected,
+    ),
+    articleReceipts.runs?.find(({ input }) => input.operation === 'image'),
+  ];
+  const imageRun =
+    imageReceipts.find(
+      (run) => run && (run.state === 'uncertain' || brandMediaAiActive(run)),
+    ) ??
+    imageReceipts[0] ??
+    imageReceipts[1];
+  function canGenerateImage(articleId: string) {
+    return (
+      selected === articleId &&
+      Boolean(articleReceipts.runs) &&
+      (!imageRun ||
+        (imageRun.state !== 'uncertain' && !brandMediaAiActive(imageRun)))
+    );
+  }
   const loadContext = useCallback(
     (signal: AbortSignal) => reads.context(signal),
     [reads, revision.context],
@@ -855,7 +876,30 @@ function BrandMediaWorkspaceContent({
   // A confirmed write receipt lets the user proceed when unrelated old
   // references make the refreshed collection unavailable.
   const topics =
-    topicList?.items ?? (savedTopic && !cursor ? [savedTopic] : undefined);
+    savedTopic &&
+    !cursor &&
+    !topicList?.items.some(({ id }) => id === savedTopic.id)
+      ? [savedTopic, ...(topicList?.items ?? [])]
+      : topicList?.items;
+
+  const resolveOperationFocus = useCallback((trigger: HTMLElement | null) => {
+    const root = surface.current;
+    const created = root?.querySelector<HTMLElement>(
+      '[data-brand-media-created-topic]',
+    );
+    if (pendingTopicFocus.current && created) return created;
+    if (trigger?.isConnected) return trigger;
+    const control = trigger?.dataset.brandMediaReturn;
+    return (
+      (control
+        ? root?.querySelector<HTMLElement>(
+            `[data-brand-media-return="${CSS.escape(control)}"]`,
+          )
+        : undefined) ??
+      root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ??
+      null
+    );
+  }, []);
 
   useEffect(() => {
     const button = surface.current?.querySelector<HTMLButtonElement>(
@@ -871,12 +915,12 @@ function BrandMediaWorkspaceContent({
       return;
     const previous = document.activeElement;
     const frame = requestAnimationFrame(() => {
-      pendingTopicFocus.current = undefined;
       if (
         !panel.signal.aborted &&
         button.isConnected &&
         (document.activeElement === previous ||
-          document.activeElement === document.body)
+          document.activeElement === document.body ||
+          document.activeElement?.hasAttribute('data-brand-media-new-topic'))
       )
         button.focus({ preventScroll: true });
     });
@@ -886,6 +930,7 @@ function BrandMediaWorkspaceContent({
   function changeTab(next: Tab) {
     setTab(next);
     setSelected(undefined);
+    setRewriteDraft(undefined);
     setCursor(undefined);
     setNotice('');
     setSavedTopic(undefined);
@@ -898,10 +943,12 @@ function BrandMediaWorkspaceContent({
       setCursor(undefined);
       setTab('articles');
     }
+    if (id !== selected) setRewriteDraft(undefined);
     setSelected(id);
   }
 
   function openOperation(next: Operation) {
+    if (!operation) pendingTopicFocus.current = undefined;
     setError('');
     setNeedsRevision(false);
     setOperation(next);
@@ -1226,7 +1273,7 @@ function BrandMediaWorkspaceContent({
         ? !operation.input.direction.trim()
         : operation.input.operation === 'image' &&
           (!operation.input.description.trim() ||
-            imageUnsettled(operation.input.articleId))));
+            !canGenerateImage(operation.input.articleId))));
   const latestArticle =
     operation &&
     (operation.kind === 'schedule' || operation.kind === 'upload') &&
@@ -1266,6 +1313,7 @@ function BrandMediaWorkspaceContent({
         <Button
           size="sm"
           variant="outline"
+          data-brand-media-new-topic
           disabled={busy}
           onClick={() =>
             openOperation({
@@ -1340,14 +1388,6 @@ function BrandMediaWorkspaceContent({
         }
       />
     );
-  }
-
-  function imageUnsettled(articleId: string) {
-    const run = ai.runs.find(
-      ({ input }) =>
-        input.operation === 'image' && input.articleId === articleId,
-    );
-    return run?.state === 'uncertain' || (run && brandMediaAiActive(run));
   }
 
   const opening =
@@ -1607,15 +1647,30 @@ function BrandMediaWorkspaceContent({
                     run.input.articleId === article.id),
               )}
               aiStatus={(run) => aiStatus(run, true)}
-              rewrite={(instructions) =>
-                ai.start({
+              articleReceipts={articleReceipts}
+              imageRun={imageRun}
+              instructions={
+                rewriteDraft?.articleId === article.id
+                  ? rewriteDraft.instructions
+                  : ''
+              }
+              setInstructions={(instructions) =>
+                setRewriteDraft({ articleId: article.id, instructions })
+              }
+              rewrite={async (instructions) => {
+                const submitted = rewriteDraft;
+                const accepted = await ai.start({
                   operation: 'rewrite',
                   articleId: article.id,
                   expectedRevision: article.revision,
                   instructions,
                   requestId: crypto.randomUUID(),
-                })
-              }
+                });
+                if (accepted)
+                  setRewriteDraft((current) =>
+                    current === submitted ? undefined : current,
+                  );
+              }}
               addImage={() =>
                 openOperation({
                   kind: 'ai',
@@ -1631,6 +1686,7 @@ function BrandMediaWorkspaceContent({
               }
               onBack={() => {
                 setSelected(undefined);
+                setRewriteDraft(undefined);
                 requestAnimationFrame(() => {
                   const previous = focusArticle.current;
                   (previous?.isConnected
@@ -1669,13 +1725,10 @@ function BrandMediaWorkspaceContent({
     <main
       ref={surface}
       onKeyDownCapture={(event) => {
-        if (
-          event.key === 'Escape' &&
-          (event.repeat || composition.current?.guards(event.nativeEvent))
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
+        if (event.key !== 'Escape') return;
+        const composing = composition.current?.guards(event.nativeEvent);
+        if (composing || event.repeat) event.stopPropagation();
+        if (!composing && event.repeat) event.preventDefault();
       }}
       className={css.surface}
       aria-label="品牌自媒体工作区"
@@ -1698,6 +1751,7 @@ function BrandMediaWorkspaceContent({
             operation.kind === 'help' ? '关闭使用说明' : '关闭' + operationTitle
           }
           onClose={closeOperation}
+          resolveReturnFocus={resolveOperationFocus}
           footer={
             operation.kind === 'help' ? (
               <Button data-modal-autofocus onClick={closeOperation}>
@@ -2053,7 +2107,7 @@ function BrandMediaWorkspaceContent({
                   {operation.media === 'image' &&
                     loginSessionId &&
                     !operation.manualOnly &&
-                    !imageUnsettled(operation.article.id) && (
+                    canGenerateImage(operation.article.id) && (
                       <div className={css['dialog-tabs']}>
                         <Button
                           size="sm"

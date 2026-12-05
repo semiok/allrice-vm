@@ -17,7 +17,13 @@ import {
   IconCloseOutlineRegular,
   observeComposition,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import css from './employee-brand-media.module.css';
 
 export function BrandMediaButton({
@@ -120,6 +126,7 @@ export function BrandMediaDialog({
   busy,
   size = 'confirm',
   returnFocus,
+  resolveReturnFocus,
   onClose,
   footer,
   children,
@@ -129,6 +136,7 @@ export function BrandMediaDialog({
   busy?: boolean;
   size?: 'confirm' | 'wide';
   returnFocus?: HTMLElement | null;
+  resolveReturnFocus?(trigger: HTMLElement | null): HTMLElement | null;
   onClose(): void;
   footer: ReactNode;
   children: ReactNode;
@@ -143,14 +151,19 @@ export function BrandMediaDialog({
         ? document.activeElement
         : null),
   );
+  const focusTarget = useCallback(
+    () =>
+      resolveReturnFocus?.(trigger) ?? (trigger?.isConnected ? trigger : null),
+    [resolveReturnFocus, trigger],
+  );
   useEffect(() => {
     return () => {
       queueMicrotask(() => {
-        if (trigger?.isConnected && document.activeElement === document.body)
-          trigger.focus({ preventScroll: true });
+        if (document.activeElement === document.body)
+          focusTarget()?.focus({ preventScroll: true });
       });
     };
-  }, [trigger]);
+  }, [focusTarget]);
 
   return (
     <Dialog
@@ -181,7 +194,7 @@ export function BrandMediaDialog({
       <DialogContent
         size={size}
         aria-modal="true"
-        finalFocus={() => (trigger?.isConnected ? trigger : false)}
+        finalFocus={() => focusTarget() ?? false}
         initialFocus={() =>
           content.current
             ?.closest('[role="dialog"]')

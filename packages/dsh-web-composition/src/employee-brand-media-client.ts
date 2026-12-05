@@ -213,7 +213,7 @@ export function createEmployeeBrandMediaClient(
     async aiRuns() {
       return z.array(BrandMediaAiRunSchema).parse(await json('/ai'));
     },
-    async aiArticleReceipts(articleId: string) {
+    async aiArticleReceipts(articleId: string, reader?: AbortSignal) {
       const query = new URLSearchParams({
         ...selections,
         articleId,
@@ -221,7 +221,7 @@ export function createEmployeeBrandMediaClient(
       });
       return z
         .array(BrandMediaAiRunSchema)
-        .parse(await json('/ai', undefined, query));
+        .parse(await json('/ai', undefined, query, reader));
     },
     async aiConflicts(articleId: string, before?: string) {
       const query = new URLSearchParams({ ...selections, articleId });
