@@ -2602,6 +2602,9 @@ suite('U1 employee archive lifecycle', () => {
       await f.page.setViewportSize({ width: 1440, height: 950 });
       expect((await archived.boundingBox())!.width).toBe(560);
       await expectLocked();
+      await f.page.setViewportSize({ width: 390, height: 950 });
+      await expectMobileRoot(archived);
+      await expectLocked();
       await archived
         .getByRole('button', { name: '关闭归档', exact: true })
         .click();
