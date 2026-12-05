@@ -2462,7 +2462,7 @@ export function createProductionNativeModelExecution(
                         );
                       },
                     );
-                    current.throwIfAborted();
+                    authorization.throwIfAborted();
                     issued = true;
                     response.writeHead(200, {
                       'content-type': 'application/json',
