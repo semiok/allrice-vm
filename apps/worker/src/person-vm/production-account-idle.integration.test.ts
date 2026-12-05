@@ -460,7 +460,7 @@ suite('production account idle ownership', () => {
           key: host,
           guest: owner,
           sessions: guest.sessions,
-        } as NonNullable<Entry['model']>;
+        } as unknown as NonNullable<Entry['model']>;
         entry.tasks = { revoked: signal } as NonNullable<Entry['tasks']>;
         const vmReads = vi.spyOn(readers.vm, 'read');
         const hostReads = vi.spyOn(readers.account, 'read');
