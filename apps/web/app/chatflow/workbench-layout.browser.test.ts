@@ -9696,7 +9696,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 css.height,
               ];
             }),
-          ).toEqual(['rgb(9, 13, 22)', '600', '16px', '40px', '40px']);
+          ).toEqual(['rgb(255, 255, 255)', '600', '16px', '40px', '40px']);
           await capture('create-empty');
           const emptyScroll = await scrollForm(dialog, true);
           await capture('create-empty', '-bottom', {
@@ -10351,7 +10351,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               color: s.color,
             };
           });
-        expect(original.font).toBe(heading.font);
+        expect(heading.font.split(',')[0]).toBe('Inter');
+        expect(original.font.split(',')[0]).toBe('-apple-system');
         expect(original.color).toBe(heading.color);
         expect(original.size).toBe('17px');
         expect(original.line).toBe('24px');
@@ -10685,9 +10686,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         ).toBe('');
         await form.getByRole('button', { name: '取消', exact: true }).click();
         await dialog.waitFor();
-        expect(await composer.inputValue()).toBe(
-          '保留这份已有草稿，不要自动发送。',
-        );
+        expect(
+          await f.page
+            .getByRole('textbox', {
+              name: '给 Rice 的消息',
+              exact: true,
+              includeHidden: true,
+            })
+            .inputValue(),
+        ).toBe('保留这份已有草稿，不要自动发送。');
         expect(f.state.messageInputs).toEqual([]);
         expect(f.writes).toEqual([]);
         await dialog.getByRole('button', { name: '关闭', exact: true }).click();
@@ -23023,7 +23030,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       await archiveEntry.click();
       const archives = await archiveConversations(f.page);
       await archives.locator(`[data-row-key="session:${A}"]`).waitFor();
-      expect(await archiveEntry.getAttribute('aria-pressed')).toBe('true');
+      expect(
+        await f.page
+          .getByRole('button', {
+            name: '查看归档',
+            exact: true,
+            includeHidden: true,
+          })
+          .getAttribute('aria-pressed'),
+      ).toBe('true');
       await archives
         .getByRole('button', { name: '关闭归档', exact: true })
         .click();
