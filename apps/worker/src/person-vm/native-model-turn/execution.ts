@@ -1,4 +1,8 @@
-import { awaitAccountAuthorityRead } from '../../d-entry/account-stream-authority.js';
+import {
+  AccountAuthorityLeaseBusy,
+  awaitAccountAuthorityRead,
+} from '../../d-entry/account-stream-authority.js';
+import { lockAccountSchedule } from '../../native-web/production-account-schedules.js';
 import {
   boundBusinessFirstWrite,
   type BusinessTransaction,
@@ -1562,7 +1566,9 @@ export function createProductionNativeModelExecution(
             if (
               !owned ||
               !account ||
-              (!owned.scheduled && !account.prepareTeamReturn)
+              (!owned.scheduled &&
+                !account.prepareTeamReturn &&
+                !account.withTeamFirstWrite)
             )
               return send();
             if (
@@ -1584,7 +1590,7 @@ export function createProductionNativeModelExecution(
             const write = () => {
               current.throwIfAborted();
               if (calls.get(call.native.callId) !== owned) return reject();
-              return send();
+              return account.withTeamFirstWrite?.(current, send) ?? send();
             };
             if (!owned.scheduled) return write();
             await withPreparedOwnerSchedule(
@@ -1687,6 +1693,22 @@ export function createProductionNativeModelExecution(
             current: AbortSignal,
             tx?: BusinessTransaction,
           ) => {
+            if (owned.account) {
+              if (!tx) return reject();
+              const ids = new Set(
+                owned.scheduled!.flatMap(({ scheduleIds }) => scheduleIds),
+              );
+              for (const id of [...ids].sort())
+                if (
+                  !(await lockAccountSchedule(
+                    tx,
+                    call.vm,
+                    call.native.sessionId,
+                    id,
+                  ))
+                )
+                  throw new AccountAuthorityLeaseBusy();
+            }
             const observe = (checking: AbortSignal) => verify(checking, tx);
             await assertOwnerSchedule(
               profile.owner,

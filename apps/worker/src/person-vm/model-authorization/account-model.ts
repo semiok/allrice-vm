@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
@@ -24,6 +25,7 @@ import {
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
+  readDEntryLoginDispatchDeadline,
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
   type DEntryBusinessRequest,
@@ -53,6 +55,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import type { NativeModelAttemptKind } from '../../native-web/owner.js';
 import type { TeamHistoryReturn } from '../../native-web/account-capabilities/team-history.js';
 import {
+  boundBusinessFirstWrite,
   createProductionDEntryBusiness,
   type BusinessTransaction,
 } from '../production-dentry-business.js';
@@ -88,6 +91,10 @@ const modules = createApplicationBuiltinModuleAuthority('worker');
 export function createProductionAccountModel(
   owner: ProductionAccountModelOwner,
 ) {
+  const firstWrite = new AsyncLocalStorage<{
+    attempt: object;
+    signal: AbortSignal;
+  }>();
   const store = createDEntryAccountHostStore(undefined, undefined, {
     requireCutover: true,
   });
@@ -605,21 +612,47 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
-      if (
-        tx &&
-        kind === 'assistant' &&
-        (wanted.teamGrantEpoch || messages) &&
-        guest.recheckNativeAssistantAttempt
-      ) {
-        const current = await guest.recheckNativeAssistantAttempt(
+      if (tx && (wanted.teamGrantEpoch || messages || teamReturnTask)) {
+        const pinned = firstWrite.getStore();
+        if (pinned?.attempt === attempt) {
+          const active = AbortSignal.any([signal, pinned.signal]);
+          await assertHostCurrent(active, tx);
+          return attempt;
+        }
+        // A retained Guest and compaction still require a live opening
+        // frame. Do not use the adopted-session cache at the write boundary.
+        return guest.readNativeAttemptFor(
+          context,
           address,
-          attempt!,
           signal,
+          kind,
           (active) => assertHostCurrent(active, tx),
+          true,
         );
-        if (current !== undefined) return current;
       }
       return readAttempt(context, signal, tx);
+    }
+    function withTeamFirstWrite(
+      signal: AbortSignal,
+      write: () => Promise<void>,
+    ) {
+      if (!guest.withNativeAssistantFirstWrite || kind !== 'assistant')
+        return write();
+      return guest.withNativeAssistantFirstWrite(
+        address,
+        attempt!,
+        signal,
+        async (fenced) => {
+          if (!fenced) return write();
+          const scope = new AbortController();
+          const active = AbortSignal.any([fenced, scope.signal]);
+          try {
+            await firstWrite.run({ attempt: attempt!, signal: active }, write);
+          } finally {
+            scope.abort();
+          }
+        },
+      );
     }
     const brandMediaAi = task.input.brandMediaAi;
     if (
@@ -779,9 +812,11 @@ export function createProductionAccountModel(
           throw error;
         }
       }
-      if (!assertHistoryCurrent) return assertSourcesCurrent;
+      const pinned = firstWrite.getStore();
+      if (!assertHistoryCurrent && !pinned) return assertSourcesCurrent;
       return () => {
-        assertHistoryCurrent();
+        pinned?.signal.throwIfAborted();
+        assertHistoryCurrent?.();
         assertSourcesCurrent?.();
       };
     }
@@ -796,9 +831,17 @@ export function createProductionAccountModel(
         if (retrying) await prepareTeamReturn(signal);
         retrying = true;
         await getDatabase().begin(async (tx) => {
-          const assertCurrent = await assertPluginGrants(signal, tx);
+          await boundBusinessFirstWrite(tx);
+          const assertCurrent = await lockAdmission(signal, tx);
+          const [running] = await tx`select id from allrice_runs
+            where id=${runId} and organization_id=${identity.organizationId}
+              and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
+              and state='running' for share`;
+          if (!running) return denied();
+          const deadline = await readDEntryLoginDispatchDeadline(tx, context);
           signal.throwIfAborted();
           assertCurrent?.();
+          if (performance.now() >= deadline) return denied();
           // The gateway calls response.write synchronously. Join any
           // downstream drain after releasing the disclosure row locks.
           written = write();
@@ -997,6 +1040,10 @@ export function createProductionAccountModel(
         ? withTeamReturnDelivery
         : undefined,
       prepareTeamReturn: teamReturnTask ? prepareTeamReturn : undefined,
+      withTeamFirstWrite:
+        wanted.teamGrantEpoch || messages || teamReturnTask
+          ? withTeamFirstWrite
+          : undefined,
       readAttempt: recheckAttempt,
       memoryPrompt:
         kind === 'assistant' &&

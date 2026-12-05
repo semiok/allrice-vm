@@ -408,7 +408,10 @@ export async function openNativeWebOwner(input: {
   const managedAttempts = new WeakMap<SessionAddress, ReusableNativeAttempt>();
   const managedAssistantProofs = new WeakMap<
     object,
-    Omit<ReusableNativeAttempt, 'key'> & { address: SessionAddress }
+    Omit<ReusableNativeAttempt, 'key'> & {
+      address: SessionAddress;
+      fenced: boolean;
+    }
   >();
   const accountPrompts = new Map<
     string,
@@ -812,7 +815,6 @@ export async function openNativeWebOwner(input: {
     attempt: NonNullable<ReturnType<typeof readNativeModelAttempt>>,
     active: AbortSignal,
     expected?: { managedId: string; recipient: string },
-    exactAssistant = false,
   ) {
     const proof = await transport.readManagedModelProof(
       JSON.stringify({
@@ -827,11 +829,7 @@ export async function openNativeWebOwner(input: {
         }),
         cursor: attempt.cursor,
         turn: attempt.turn,
-        ...(exactAssistant &&
-          expected && {
-            managedAttemptId: expected.managedId,
-            recipient: expected.recipient,
-          }),
+        ...(attempt.kind === 'assistant' && { firstWriteFence: true }),
       }),
       active,
     );
@@ -850,7 +848,7 @@ export async function openNativeWebOwner(input: {
       teamChild?: unknown;
       subagentGrantEpoch?: unknown;
       observation?: unknown;
-      assistantCurrent?: unknown;
+      firstWriteFence?: unknown;
     };
     const id = UuidSchema.safeParse(value?.id);
     if (
@@ -881,9 +879,9 @@ export async function openNativeWebOwner(input: {
           (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
           (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
           (Object.hasOwn(value, 'goal') ? 1 : 0) +
-          (Object.hasOwn(value, 'assistantCurrent') ? 1 : 0) ||
-      (Object.hasOwn(value, 'assistantCurrent') &&
-        (!exactAssistant || value.assistantCurrent !== true)) ||
+          (Object.hasOwn(value, 'firstWriteFence') ? 1 : 0) ||
+      (Object.hasOwn(value, 'firstWriteFence') &&
+        (attempt.kind !== 'assistant' || value.firstWriteFence !== true)) ||
       !Number.isSafeInteger(value.sourceTurn) ||
       (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
       typeof value.rootSessionId !== 'string' ||
@@ -955,7 +953,7 @@ export async function openNativeWebOwner(input: {
     const witness = observation.success ? observation.data : null;
     return {
       managedId: id.data,
-      assistantCurrent: value.assistantCurrent === true,
+      fenced: value.firstWriteFence === true,
       adopted:
         !value.delegated &&
         witness?.proofState === 'adopted' &&
@@ -2222,6 +2220,7 @@ export async function openNativeWebOwner(input: {
         kind: NativeModelAttemptKind = 'assistant',
         assertCurrent = (active: AbortSignal) =>
           input.vm.assertCurrentBinding(context, binding, active),
+        freshOpening = false,
       ) {
         const current = AbortSignal.any([
           caller,
@@ -2230,6 +2229,7 @@ export async function openNativeWebOwner(input: {
         const target = { ...address };
         const adapterId = installedModelAdapter;
         const key =
+          !freshOpening &&
           adapterId &&
           input.account &&
           kind === 'assistant' &&
@@ -2247,7 +2247,9 @@ export async function openNativeWebOwner(input: {
         const previous =
           key === undefined ? undefined : managedAttempts.get(address);
         let next: ReusableNativeAttempt | undefined;
-        let opening: Omit<ReusableNativeAttempt, 'key'> | undefined;
+        let opening:
+          | (Omit<ReusableNativeAttempt, 'key'> & { fenced: boolean })
+          | undefined;
         return readCurrent(current, assertCurrent, async (active) => {
           if (adapterId && previous && previous.key === key) {
             const result = await readManagedAttempt(
@@ -2261,7 +2263,7 @@ export async function openNativeWebOwner(input: {
             // the live native opening frame. Never reuse the proof body.
             if (result?.adopted) {
               next = previous;
-              opening = previous;
+              opening = { ...previous, fenced: result.fenced };
               return result.proof;
             }
           }
@@ -2313,6 +2315,7 @@ export async function openNativeWebOwner(input: {
                 attempt,
                 managedId: result.managedId,
                 recipient: result.proof.recipient,
+                fenced: result.fenced,
               };
             if (key && result?.adopted) {
               next = {
@@ -2341,13 +2344,13 @@ export async function openNativeWebOwner(input: {
           return proof;
         });
       },
-      /** Recheck the live managed call after an opening frame proved its
-       * native coordinates. The receipt is local to this owner and address. */
-      async recheckNativeAssistantAttempt(
+      /** Serialize this write with retirement of the exact native recipient.
+       * Only the proof minted by this owner can acquire the Guest fence. */
+      async withNativeAssistantFirstWrite(
         address: SessionAddress,
         proof: object,
-        signal: AbortSignal,
-        assertCurrent: (active: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+        write: (fenced?: AbortSignal) => Promise<void>,
       ) {
         const opening = managedAssistantProofs.get(proof);
         const adapterId = installedModelAdapter;
@@ -2357,20 +2360,54 @@ export async function openNativeWebOwner(input: {
           !isDeepStrictEqual(address, opening.address)
         )
           throw new PersonVmError('AUTHORIZATION_DENIED');
-        return readCurrent(signal, assertCurrent, async (active) => {
-          const current = await readManagedAttempt(
-            adapterId,
-            opening.address,
-            opening.attempt,
-            active,
-            opening,
-            true,
+        if (!opening.fenced) return write();
+        const active = AbortSignal.any([signal, caller]);
+        active.throwIfAborted();
+        if (!ready || closing) throw new PersonVmError('RUNTIME_NOT_READY');
+        const args = {
+          adapterId,
+          sessionId:
+            address.kind === 'session'
+              ? address.sessionId
+              : address.childSessionId,
+          purpose: opening.attempt.kind,
+          nativeAttemptId: opening.attempt.id,
+          turn: opening.attempt.turn,
+          cursor: opening.attempt.cursor,
+          managedAttemptId: opening.managedId,
+          recipient: opening.recipient,
+          pin: randomUUID(),
+        };
+        const statement = (action: string, checking: AbortSignal) =>
+          transport.readManagedModelProof(
+            JSON.stringify({ ...args, action }),
+            checking,
           );
-          if (!current) return null;
-          // A retained Guest predating the live check needs its original
-          // opening-frame read under the fence. An explicit refusal stays a refusal.
-          return current.assistantCurrent ? current.proof : undefined;
-        });
+        const release = async () => {
+          // Even when acquisition lost its reply, finish fences a late
+          // arrival. The call cancellation must not cancel this cleanup.
+          const released = await statement(
+            'finish-first-write',
+            AbortSignal.any([signal, AbortSignal.timeout(2_500)]),
+          );
+          if (released !== 'true') throw new PersonVmError('RUNTIME_NOT_READY');
+        };
+        await own(
+          (async () => {
+            try {
+              const accepted = await statement(
+                'begin-first-write',
+                AbortSignal.any([active, AbortSignal.timeout(1_000)]),
+              );
+              if (accepted !== 'true')
+                throw new PersonVmError('AUTHORIZATION_DENIED');
+              active.throwIfAborted();
+              await write(active);
+            } finally {
+              await release();
+            }
+          })(),
+        );
       },
       waitNativeTurnEnd(
         context: RequestContext,

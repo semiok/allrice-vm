@@ -26,6 +26,7 @@ import {
   type DEntryBusinessSource,
   type DEntryBusinessTransaction,
   type DEntryLiveModelAttempt,
+  type withDEntryAccountFirstModelDispatch,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -45,6 +46,29 @@ export type BusinessTransaction = Parameters<
 export async function boundBusinessFirstWrite(tx: BusinessTransaction) {
   await tx`select set_config('lock_timeout', '500ms', true),
     set_config('statement_timeout', '1500ms', true)`;
+}
+
+type AccountDispatchTransaction = Parameters<
+  typeof withDEntryAccountFirstModelDispatch
+>[4];
+
+/** A bare scheduled call needs the same real transaction for route and
+ * business authorization. An existing memory/reference writer already owns it. */
+export async function withAccountModelDispatchTransaction(
+  scheduled: boolean,
+  signal: AbortSignal,
+  transaction: AccountDispatchTransaction,
+  dispatch: (transaction: AccountDispatchTransaction) => Promise<void>,
+) {
+  signal.throwIfAborted();
+  if (!transaction && scheduled) {
+    await getDatabase().begin((tx) => {
+      signal.throwIfAborted();
+      return dispatch(tx);
+    });
+  } else {
+    await dispatch(transaction);
+  }
 }
 
 export type NativeModelBusinessAdmission = Readonly<{

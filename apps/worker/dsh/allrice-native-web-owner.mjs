@@ -2645,18 +2645,37 @@ export function applyNativeWebOwner(
             'agent/assistant-stream',
             ({ agent, frame }) => {
               const session = original(agent.session);
-              if (frame.type === 'start') {
-                assistantOpenings.set(session, {
-                  id: frame.attemptId,
-                  turn: frame.turn,
-                  cursor: session.seq - 1,
-                });
-              } else if (
-                frame.type === 'end' &&
-                assistantOpenings.get(session)?.id === frame.attemptId
-              ) {
-                assistantOpenings.delete(session);
-              }
+              const previous = assistantOpenings.get(session);
+              const revision =
+                frame.type === 'start' && frame.revision === 1
+                  ? 0
+                  : (previous?.revision ?? 0);
+              const live =
+                frame.revision === revision + 1 &&
+                (frame.type === 'start' ||
+                  (frame.type === 'chunk' &&
+                    previous?.active?.id === frame.attemptId &&
+                    previous.active.next === frame.index));
+              assistantOpenings.set(session, {
+                revision: frame.revision,
+                active:
+                  live &&
+                  (frame.type === 'start'
+                    ? {
+                        id: frame.attemptId,
+                        turn: frame.turn,
+                        cursor: session.seq - 1,
+                        next: 0,
+                      }
+                    : { ...previous.active, next: previous.active.next + 1 }),
+              });
+            },
+            { global: true },
+          );
+          scope.on(
+            'agent/disposed',
+            ({ agent }) => {
+              assistantOpenings.delete(original(agent.session));
             },
             { global: true },
           );
@@ -2906,31 +2925,56 @@ export function applyNativeWebOwner(
                 value.purpose,
               ]);
               const found = modelCalls.get(modelCallKey);
+              if (value.action === 'finish-first-write') {
+                if (
+                  found &&
+                  found.id === value.managedAttemptId &&
+                  found.recipient === value.recipient
+                ) {
+                  // A timed-out acquisition may arrive after its cleanup.
+                  found.finishedPins.add(value.pin);
+                  if (found.firstWrite?.id === value.pin) {
+                    const pin = found.firstWrite;
+                    found.firstWrite = undefined;
+                    if (found.retiring) modelCalls.delete(modelCallKey);
+                    pin.done.resolve();
+                  }
+                }
+                return globalThis.Response.json(true);
+              }
               if (!found || found.signal.aborted)
                 return new globalThis.Response(null, { status: 404 });
               const headers = { 'cache-control': 'no-store' };
-              if (value.action === undefined) {
-                const exact =
-                  value.managedAttemptId !== undefined ||
-                  value.recipient !== undefined;
-                const assistantCurrent = () => {
-                  const opening = assistantOpenings.get(
-                    original(found.session),
-                  );
-                  return (
-                    value.purpose === 'assistant' &&
-                    opening?.id === value.nativeAttemptId &&
-                    opening?.turn === value.turn &&
-                    opening?.cursor === value.cursor
-                  );
-                };
+              if (value.action === 'begin-first-write') {
+                const opening = assistantOpenings.get(
+                  original(found.session),
+                )?.active;
                 if (
-                  exact &&
-                  (value.managedAttemptId !== found.id ||
-                    value.recipient !== found.recipient ||
-                    !assistantCurrent())
+                  request.signal.aborted ||
+                  value.purpose !== 'assistant' ||
+                  !opening ||
+                  opening.id !== value.nativeAttemptId ||
+                  opening.turn !== value.turn ||
+                  opening.cursor !== value.cursor ||
+                  currentSession(value.sessionId) !== original(found.session) ||
+                  value.managedAttemptId !== found.id ||
+                  value.recipient !== found.recipient ||
+                  found.retiring ||
+                  found.firstWrite ||
+                  found.finishedPins.has(value.pin) ||
+                  typeof value.pin !== 'string' ||
+                  !/^[0-9a-f-]{36}$/.test(value.pin)
                 )
                   return new globalThis.Response(null, { status: 404 });
+                // Native cancellation retires this slot only after this
+                // exact writer has joined its socket receipt.
+                found.firstWrite = {
+                  id: value.pin,
+                  done: Promise.withResolvers(),
+                };
+                return globalThis.Response.json(true, { headers });
+              }
+              if (value.action === undefined) {
                 const origin = await observePromptOrigins(
                   scope,
                   found.session,
@@ -2946,8 +2990,7 @@ export function applyNativeWebOwner(
                   !current() ||
                   found.signal.aborted ||
                   modelCalls.get(modelCallKey) !== found ||
-                  currentSession(value.sessionId) !== original(found.session) ||
-                  (exact && !assistantCurrent())
+                  currentSession(value.sessionId) !== original(found.session)
                 )
                   return new globalThis.Response(null, { status: 404 });
                 const inherited = new Set(
@@ -2957,7 +3000,9 @@ export function applyNativeWebOwner(
                   {
                     id: found.id,
                     recipient: found.recipient,
-                    ...(exact && { assistantCurrent: true }),
+                    ...(value.firstWriteFence === true && {
+                      firstWriteFence: true,
+                    }),
                     rootSessionId: origin.rootSessionId,
                     sourceTurn: origin.turn,
                     prompts: origin.prompts,
@@ -3152,10 +3197,13 @@ export function applyNativeWebOwner(
               recipient: randomBytes(32).toString('base64url'),
               session,
               signal: active,
+              finishedPins: new Set(),
             };
             modelCalls.set(key, owned);
             const release = () => {
               active.removeEventListener('abort', release);
+              owned.retiring = true;
+              if (owned.firstWrite) return owned.firstWrite.done.promise;
               if (modelCalls.get(key) === owned) modelCalls.delete(key);
             };
             active.addEventListener('abort', release, { once: true });
@@ -3193,7 +3241,7 @@ export function applyNativeWebOwner(
                 release,
               };
             } catch (error) {
-              release();
+              await release();
               throw error;
             }
           }

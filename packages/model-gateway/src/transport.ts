@@ -853,7 +853,10 @@ export function createMeteredTransport(options: {
                       ? proofPending
                       : error;
                   stopWire.abort(denial);
-                  if (options.requireCompleteBody)
+                  if (
+                    options.requireCompleteBody ||
+                    options.withFirstWritePreparation
+                  )
                     await wire.abortRequestWrites();
                   throw denial;
                 }

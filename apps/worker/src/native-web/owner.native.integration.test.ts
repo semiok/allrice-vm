@@ -841,10 +841,10 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli)(
-  'rechecks an adopted account model attempt on its original native carrier',
+it.skipIf(!cli).each(['completion', 'cancellation'] as const)(
+  'rechecks an adopted account model attempt on its original native carrier (%s)',
   { tags: [tag], timeout: 30_000 },
-  async () => {
+  async (outcome) => {
     const signal = AbortSignal.timeout(25_000);
     const capability = randomBytes(32).toString('base64url');
     const started = deferred<string>();
@@ -1004,28 +1004,44 @@ it.skipIf(!cli)(
         },
       });
       if (!native) throw Error('Missing native opening frame');
-      const recheck = (proof: object = native) =>
-        f.owner.recheckNativeAssistantAttempt(
-          address,
-          proof,
-          signal,
-          async (active) => active.throwIfAborted(),
-        );
       const originalWire = { ...wire };
-      await expect(recheck({ ...native })).rejects.toMatchObject({
+      const pin = (
+        body: (lease?: AbortSignal) => Promise<void>,
+        proof = native,
+      ) => f.owner.withNativeAssistantFirstWrite(address, proof, signal, body);
+      const protectedWrite = vi.fn(async (lease?: AbortSignal) => {
+        expect(lease?.aborted).toBe(false);
+      });
+      await expect(pin(protectedWrite, { ...native })).rejects.toMatchObject({
         code: 'AUTHORIZATION_DENIED',
       });
-      await expect(recheck()).resolves.toEqual(native);
-      expect(wire).toEqual({
-        follows: originalWire.follows,
-        proofs: originalWire.proofs + 1,
-      });
+      await pin(protectedWrite);
+      expect(protectedWrite).toHaveBeenCalledOnce();
+      expect(wire).toEqual(originalWire);
       replaceProof = (raw) => {
-        const retained = JSON.parse(raw) as { assistantCurrent?: true };
-        delete retained.assistantCurrent;
+        const retained = JSON.parse(raw) as { firstWriteFence?: true };
+        delete retained.firstWriteFence;
         return JSON.stringify(retained);
       };
-      await expect(recheck()).resolves.toBeUndefined();
+      const retained = await f.owner.readNativeAttemptFor(
+        f.context,
+        address,
+        signal,
+      );
+      if (!retained) throw Error('Retained Guest lost its attempt');
+      await pin(async (lease) => expect(lease).toBeUndefined(), retained);
+      const beforeFresh = wire.follows;
+      await expect(
+        f.owner.readNativeAttemptFor(
+          f.context,
+          address,
+          signal,
+          'assistant',
+          undefined,
+          true,
+        ),
+      ).resolves.toEqual(native);
+      expect(wire.follows).toBe(beforeFresh + 1);
       const before = { ...wire };
       const guard = vi.fn(async (active: AbortSignal) =>
         active.throwIfAborted(),
@@ -1081,6 +1097,37 @@ it.skipIf(!cli)(
         proofs: before.proofs + 7,
       });
 
+      if (outcome === 'cancellation') {
+        let settled = false;
+        void observer.settled.then(
+          () => {
+            settled = true;
+          },
+          () => {},
+        );
+        await pin(async (lease) => {
+          expect(lease?.aborted).toBe(false);
+          await expect(
+            principal.scope.invoke(
+              {
+                endpoint: 'session/cancel',
+                scopeId: principal.issue.scopeId,
+                args: NATIVE_REMOTE.methods['session/cancel']
+                  .input({ strict: true })
+                  .create()
+                  .parse({ request: { sessionId } }),
+              },
+              signal,
+            ),
+          ).resolves.toMatchObject({ value: { accepted: true } });
+          // The native cancellation is admitted, but the original attempt
+          // cannot publish settlement until the first writer has joined.
+          await expect(pin(protectedWrite)).rejects.toMatchObject({
+            code: 'AUTHORIZATION_DENIED',
+          });
+          expect(settled).toBe(false);
+        });
+      }
       resume.resolve();
       await expect(waitForPromptFact(observer.settled, signal)).resolves.toBe(
         'ended',
@@ -1100,10 +1147,13 @@ it.skipIf(!cli)(
         follows: before.follows + 5,
         proofs: before.proofs + 8,
       });
-      await expect(recheck()).resolves.toBeNull();
+      await expect(pin(protectedWrite)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      expect(protectedWrite).toHaveBeenCalledOnce();
       expect(wire).toEqual({
         follows: before.follows + 5,
-        proofs: before.proofs + 9,
+        proofs: before.proofs + 8,
       });
     } finally {
       resume.resolve();

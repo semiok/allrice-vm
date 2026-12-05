@@ -97,6 +97,7 @@ import {
   createNativeModelCallReferences,
   createOwnedModelTransport,
   createPostgresModelGatewayStore,
+  ModelGatewayError,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
@@ -148,6 +149,7 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { withAccountModelDispatchTransaction } from '../person-vm/production-dentry-business.js';
 import {
   createProductionNativeMemorySource,
   selectNativeMemoryConfiguration,
@@ -161,6 +163,7 @@ import {
 } from '../d-entry/account-workbench-http.js';
 import { startAccountBrandMedia } from '../d-entry/account-brand-media-start.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
+import { lockAccountSchedule } from './production-account-schedules.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import {
   brandMediaImageBeforeSend,
@@ -670,20 +673,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const follow = vi.fn<AccountNativeModelGuest['readNativeAttemptFor']>(
       async () => attempt,
     );
+    const pin = vi.fn<
+      NonNullable<AccountNativeModelGuest['withNativeAssistantFirstWrite']>
+    >(async (address, opening, active, send) => {
+      expect(address).toEqual({
+        kind: 'session',
+        sessionId: binding.nativeSessionId,
+      });
+      expect(opening).toBe(attempt);
+      if (!recipientLive) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      await send(active);
+    });
     const guest: AccountNativeModelGuest = {
       nativeInstanceId: randomUUID(),
       modelAdapterId: 'd'.repeat(64),
       revoked: signal,
       readNativeAttemptFor: follow,
-      async recheckNativeAssistantAttempt(address, opening, active, verify) {
-        expect(address).toEqual({
-          kind: 'session',
-          sessionId: binding.nativeSessionId,
-        });
-        expect(opening).toBe(attempt);
-        await verify(active);
-        return recipientLive ? attempt : null;
-      },
+      withNativeAssistantFirstWrite: pin,
       async readScheduleCatalog() {
         return [];
       },
@@ -722,23 +728,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     return {
       admission,
       follow,
+      pin,
       retireRecipient() {
         recipientLive = false;
       },
       async send(pool: typeof isolated.db, write: () => Promise<void>) {
-        await pool.begin((tx) =>
-          withDEntryAccountFirstModelDispatch(
-            admission.context,
-            binding,
-            signal,
-            async (assertCurrent) => {
-              assertCurrent?.();
-              await write();
-            },
-            tx,
-            () => admission.lockAdmission(signal, tx),
-          ),
-        );
+        const send = async () => {
+          await pool.begin((tx) =>
+            withDEntryAccountFirstModelDispatch(
+              admission.context,
+              binding,
+              signal,
+              async (assertCurrent) => {
+                assertCurrent?.();
+                await write();
+              },
+              tx,
+              () => admission.lockAdmission(signal, tx),
+            ),
+          );
+        };
+        await (admission.withTeamFirstWrite?.(signal, send) ?? send());
       },
       async finish() {
         if (armed)
@@ -837,29 +847,28 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     if (!teamGrantEpoch) throw Error('Missing Team grant');
     const team = await modelInbox(f, f.a, { teamGrantEpoch });
     const pool = database.createDedicatedDatabase(db, {
-      max: 4,
+      max: 1,
       lockTimeoutMs: 500,
       statementTimeoutMs: 1500,
     });
     try {
       const concurrent = await independentFirstWrites(f, pool);
       const write = vi.fn(async () => {});
-      const read = team.follow.getMockImplementation()!;
+      const acquire = team.pin.getMockImplementation()!;
       await whileGuestIsSlow(async (block) => {
-        team.follow.mockImplementationOnce(async (...args) => {
+        team.pin.mockImplementationOnce(async (...args) => {
           await block();
-          return read(...args);
+          return acquire(...args);
         });
-        await team.admission.readAttempt(team.admission.context, signal);
         await team.send(pool, write);
       }, concurrent);
-      expect(team.follow).toHaveBeenCalledTimes(2);
+      expect(team.follow).toHaveBeenCalledOnce();
       expect(write).toHaveBeenCalledOnce();
       team.retireRecipient();
       await expect(team.send(pool, write)).rejects.toMatchObject({
         code: 'AUTHORIZATION_DENIED',
       });
-      expect(team.follow).toHaveBeenCalledTimes(2);
+      expect(team.follow).toHaveBeenCalledOnce();
       expect(write).toHaveBeenCalledOnce();
     } finally {
       await pool.end({ timeout: 0 });
@@ -4613,8 +4622,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         readTeamReturnPreference: preference,
         accepted: { receipt: received, requestId: dispatched.requestId },
       });
+      const returnRun = model.admission.execution.runId;
+      await db`insert into allrice_runs (id, organization_id, workspace_id, owner_id, state, execution_spec)
+        values (${returnRun},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
       const pool = database.createDedicatedDatabase(db, {
-        max: 4,
+        max: 1,
         lockTimeoutMs: 500,
         statementTimeoutMs: 1500,
       });
@@ -4641,9 +4653,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
         expect(preference.checkReady).toHaveBeenCalledTimes(2);
         expect(response).toHaveBeenCalledOnce();
+        await db`update allrice_runs set state='canceled' where id=${returnRun}`;
+        currentRevision = 1;
+        await expect(
+          model.admission.withTeamReturnDelivery!(signal, response),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(response).toHaveBeenCalledOnce();
       } finally {
         getDatabase.mockReturnValue(db);
         await pool.end({ timeout: 0 });
+        await db`delete from allrice_runs where id=${returnRun}`;
       }
 
       const history = {
@@ -7542,6 +7561,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const transport = createOwnedModelTransport('scheduled-model-fixture');
       cleanup.push(() => transport.close());
       let origin: string;
+      let bareScheduleWrites = 0;
       const reminder = 'Isolated automation reminder.';
       const gateway = createModelGateway({
         ownerId: randomUUID(),
@@ -7553,7 +7573,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             routeAuthority,
             _effort,
             send,
-            transaction,
+            existingTransaction,
           ) {
             if (!routeAuthority?.codex)
               throw Error('Missing exact Codex grant');
@@ -7562,35 +7582,61 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               : session;
             if (!target) throw Error('Missing model target');
             const scope = { ...target, codex: routeAuthority.codex };
-            await withDEntryAccountModelPoolDispatch(
-              scope,
-              {
-                connectionId,
-                model: call.model,
-                reasoningEffort: model.reasoningEffort,
-              },
+            await withAccountModelDispatchTransaction(
+              !!call.native.scheduledMessageIds,
               signal,
-              (tx) =>
-                withDEntryAccountFirstModelDispatch(
-                  call.native.scheduledOnly ? undefined : call.context,
+              existingTransaction,
+              async (transaction) =>
+                withDEntryAccountModelPoolDispatch(
                   scope,
+                  {
+                    connectionId,
+                    model: call.model,
+                    reasoningEffort: model.reasoningEffort,
+                  },
                   signal,
-                  (assertLoginCurrent) => send(transaction, assertLoginCurrent),
-                  tx,
-                  call.native.scheduledMessageIds
-                    ? undefined
-                    : (modelExecution.authority.teamModelDispatchGuard?.(
-                        call,
-                        signal,
-                      ) ??
-                        ((locked) =>
-                          modelExecution.authority.lockAccountExecution!(
+                  async (tx) => {
+                    if (
+                      call.native.scheduledMessageIds &&
+                      !existingTransaction
+                    ) {
+                      if (!transaction)
+                        throw Error('Schedule lost its route transaction');
+                      const [route] = await tx<
+                        { pid: number }[]
+                      >`select pg_backend_pid() as pid`;
+                      const [business] = await transaction<
+                        { pid: number }[]
+                      >`select pg_backend_pid() as pid`;
+                      expect(route?.pid).toBe(business?.pid);
+                      bareScheduleWrites += 1;
+                    }
+                    await withDEntryAccountFirstModelDispatch(
+                      call.native.scheduledOnly ? undefined : call.context,
+                      scope,
+                      signal,
+                      (assertLoginCurrent) =>
+                        send(
+                          transaction as Parameters<typeof send>[0],
+                          assertLoginCurrent,
+                        ),
+                      tx,
+                      call.native.scheduledMessageIds
+                        ? undefined
+                        : (modelExecution.authority.teamModelDispatchGuard?.(
                             call,
                             signal,
-                            locked,
-                          ))),
+                          ) ??
+                            ((locked) =>
+                              modelExecution.authority.lockAccountExecution!(
+                                call,
+                                signal,
+                                locked,
+                              ))),
+                    );
+                  },
+                  transaction,
                 ),
-              transaction,
             );
           },
         },
@@ -8907,6 +8953,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 event.data.source.summary === 'schedule_list × 3',
             ),
         ).toBe(true);
+        expect(bareScheduleWrites).toBeGreaterThan(0);
         expect(scheduledTools).toHaveLength(4);
         for (const tools of scheduledTools) {
           expect(
@@ -10005,6 +10052,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).resolves.toBeUndefined();
         turns.push({
           fixture: f,
+          scheduleId: String(catalog[0]!.id),
           execution,
           call,
           runtimeStop,
@@ -10020,13 +10068,39 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const slow = turns[0]!;
       const otherWrites = await independentFirstWrites(slow.fixture, pool);
+      async function provePoolFree() {
+        const entered = deferred();
+        const release = deferred();
+        const backends = new Set<number>();
+        const readers = Array.from({ length: poolSize }, () =>
+          pool.begin(async (tx) => {
+            const [row] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            backends.add(row!.pid);
+            if (backends.size === poolSize) entered.resolve();
+            await release.promise;
+          }),
+        );
+        try {
+          await waitForPromptFact(
+            Promise.race([entered.promise, Promise.all(readers)]),
+            AbortSignal.timeout(1_800),
+          );
+          expect(backends.size).toBe(poolSize);
+        } finally {
+          release.resolve();
+          await Promise.allSettled(readers);
+        }
+        await otherWrites();
+      }
       const writeSchedule = vi.fn(async () => {});
-      const dispatchSchedule = () =>
+      const dispatchSchedule = (write = writeSchedule as () => Promise<void>) =>
         pool.begin((tx) =>
           slow.execution.authority.withScheduledDispatch!(
             slow.call,
             active,
-            writeSchedule,
+            write,
             tx as unknown as Parameters<
               NonNullable<typeof slow.execution.authority.withScheduledDispatch>
             >[3],
@@ -10036,13 +10110,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         slow.execution.authority.withFirstWritePreparation!;
       await whileGuestIsSlow(async (block) => {
         slow.waitForHistory(block);
-        await prepareSchedule(slow.call, active, dispatchSchedule);
-      }, otherWrites);
+        await prepareSchedule(slow.call, active, () => dispatchSchedule());
+      }, provePoolFree);
       expect(writeSchedule).toHaveBeenCalledOnce();
       expect(slow.historyReads()).toBe(1);
       await expect(
-        prepareSchedule(slow.call, active, () => {
-          slow.removeSchedule(true);
+        prepareSchedule(slow.call, active, async () => {
+          await db.begin(async (tx) => {
+            await lockAccountSchedule(
+              tx,
+              slow.call.vm,
+              slow.call.native.sessionId,
+              slow.scheduleId,
+              true,
+            );
+            slow.removeSchedule(true);
+          });
           return dispatchSchedule();
         }),
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
@@ -10050,6 +10133,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(slow.historyReads()).toBe(2);
       slow.removeSchedule(false);
       slow.waitForHistory(undefined);
+      const atWire = deferred();
+      const written = deferred();
+      const fenced = prepareSchedule(slow.call, active, () =>
+        dispatchSchedule(async () => {
+          atWire.resolve();
+          await written.promise;
+        }),
+      );
+      void fenced.catch(() => {});
+      try {
+        await waitForPromptFact(
+          Promise.race([atWire.promise, fenced]),
+          AbortSignal.timeout(2_000),
+        );
+        // The catalog and exact grants have returned. A concurrent editor
+        // cannot commit deletion while first bytes still belong to this tx.
+        await db
+          .begin(async (tx) => {
+            await tx`set local lock_timeout = '50ms'`;
+            await expect(
+              lockAccountSchedule(
+                tx,
+                slow.call.vm,
+                slow.call.native.sessionId,
+                slow.scheduleId,
+                true,
+              ),
+            ).rejects.toMatchObject({ code: '55P03' });
+          })
+          .catch((error: unknown) => {
+            expect(error).toMatchObject({ code: '55P03' });
+          });
+      } finally {
+        written.resolve();
+      }
+      await fenced;
 
       for (const { execution, call, carrierReads } of turns) {
         const scheduledDispatch = execution.authority.withScheduledDispatch!;
