@@ -201,6 +201,100 @@ it('cleans up just the old entry when its confirmed job join returns after repla
   expect(uploads.get('replacement')?.entry).toBe(replacement);
 });
 
+it.each([
+  { command: 'read-session', pinsJob: true },
+  { command: 'read-ant-collab-grant', pinsJob: true },
+  { command: 'read-subagent-grant', pinsJob: true },
+  { command: 'watch-tool-grants', pinsJob: true },
+  { command: 'read-model', pinsJob: false },
+])(
+  'opts $command into a bounded physical VM proof',
+  async ({ command, pinsJob }) => {
+    const current = entry();
+    const rejected = Error('physical proof rejected');
+    const assertExact = vi.fn().mockRejectedValue(rejected);
+    const dispatch = vi.fn();
+    const service = createAccountHostReverseService(
+      new Map([[current.host.personId, current]]),
+      { assertExact },
+      dispatch,
+    );
+    const signal = new AbortController().signal;
+    const id = 'native-root';
+    const request = new IncomingMessage(new Socket());
+    request.headers = { 'x-allrice-account-control': current.secret };
+    request.push(
+      JSON.stringify({
+        command,
+        generation: current.host.generation,
+        args: { id },
+      }),
+    );
+    request.push(null);
+
+    await expect(service.resolve(request, current.host, signal)).rejects.toBe(
+      rejected,
+    );
+    expect(assertExact).toHaveBeenCalledExactlyOnceWith(
+      current,
+      expect.any(AbortSignal),
+      true,
+      pinsJob ? current.job!.jobId : undefined,
+      command === 'watch-tool-grants'
+        ? { shortRead: true, toolLeaseId: id }
+        : { shortRead: true },
+    );
+    expect(dispatch).not.toHaveBeenCalled();
+  },
+);
+
+it('rejects a pooled model proof when the Host is revoked while the read is pending', async () => {
+  const current = entry();
+  const proofStarted = deferred<AbortSignal>();
+  const proofFinished = deferred<void>();
+  const assertExact = async (_entry: Entry, checking: AbortSignal) => {
+    proofStarted.resolve(checking);
+    await proofFinished.promise;
+  };
+  const reverse = createAccountHostReverseService(
+    new Map([[current.host.personId, current]]),
+    { assertExact },
+    vi.fn(),
+  );
+  const request = new IncomingMessage(new Socket());
+  request.headers = { 'x-allrice-account-control': current.secret };
+  request.push(
+    JSON.stringify({
+      command: 'read-model',
+      generation: current.host.generation,
+      args: { id: 'native-root' },
+    }),
+  );
+  request.push(null);
+  const caller = new AbortController();
+  const rejected = Error('Host revoked during the physical read');
+  const checked = reverse
+    .resolve(request, current.host, caller.signal)
+    .catch((error: unknown) => error);
+  try {
+    const checking = await Promise.race([
+      proofStarted.promise,
+      checked.then(() => {
+        throw Error('Model proof did not start');
+      }),
+    ]);
+    current.stop.abort(rejected);
+    expect(caller.signal.aborted).toBe(false);
+    expect(checking.reason).toBe(rejected);
+    proofFinished.resolve(undefined);
+    await expect(checked).resolves.toBe(rejected);
+  } finally {
+    proofFinished.resolve(undefined);
+    await checked;
+    request.socket.destroy();
+  }
+});
+
 it('admits original finish receipts during retirement and fences writes and replaced jobs', async () => {
   const old = entry();
   const entries = new Map([[old.host.personId, old]]);

@@ -2592,6 +2592,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           id: first.skill.id,
         }),
       ]);
+      const assertSkillVm = vi.fn(async () => {});
       const skillSource = source(
         context,
         {
@@ -2605,13 +2606,47 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         },
         binding,
-        { async assertCurrentBinding() {} },
+        { assertCurrentBinding: assertSkillVm },
         true,
       );
-      expect(await skillSource?.read({ kind: 'list' }, signal)).toMatchObject({
+      const catalog = await skillSource?.read({ kind: 'list' }, signal);
+      expect(catalog).toMatchObject({
         kind: 'catalog',
         entries: expect.arrayContaining([expect.objectContaining({ name })]),
       });
+      expect(assertSkillVm).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ workspaceId: workspace }),
+        binding,
+        signal,
+      );
+      const listed =
+        catalog?.kind === 'catalog'
+          ? catalog.entries.find((entry) => entry.name === name)
+          : undefined;
+      if (!listed || !skillSource) throw Error('Missing authored Skill');
+      assertSkillVm.mockClear();
+      expect(
+        await skillSource.read(
+          { kind: 'body', name, revision: listed.revision },
+          signal,
+        ),
+      ).toMatchObject({
+        kind: 'body',
+        content: expect.stringContaining(marker),
+      });
+      expect(assertSkillVm).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ workspaceId: workspace }),
+        binding,
+        signal,
+        { shortRead: true },
+      );
+      expect(assertSkillVm).toHaveBeenLastCalledWith(
+        expect.objectContaining({ workspaceId: workspace }),
+        binding,
+        signal,
+      );
       reads.length = 0;
       const load = await prompt(false, false, {
         name: 'skill',

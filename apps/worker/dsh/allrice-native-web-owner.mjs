@@ -2311,15 +2311,19 @@ export function managedModelRequest(
 ) {
   return async ({ agent, signal }, next) => {
     const config = await next();
-    signal.throwIfAborted();
-    lifetime.throwIfAborted();
+    const active =
+      signal === lifetime
+        ? signal
+        : globalThis.AbortSignal.any([signal, lifetime]);
+    active.throwIfAborted();
     const owner = accountModelOwner(
       select,
       rules,
       agent.session,
       isManagedSubagent,
     );
-    const selected = owner && (await readAccountModel?.(owner, signal));
+    const selected = owner && (await readAccountModel?.(owner, active));
+    active.throwIfAborted();
     const route =
       selected ??
       managedModelRoute(
@@ -2348,8 +2352,10 @@ export function managedModelPrompt(
 ) {
   return async (_assembly, context, next) => {
     const prompt = await next();
-    context.signal?.throwIfAborted();
-    lifetime.throwIfAborted();
+    const active = context.signal
+      ? globalThis.AbortSignal.any([context.signal, lifetime])
+      : lifetime;
+    active.throwIfAborted();
     if (!context.agent) return prompt;
     const owner = accountModelOwner(
       select,
@@ -2357,7 +2363,8 @@ export function managedModelPrompt(
       context.agent.session,
       isManagedSubagent,
     );
-    const selected = owner && (await readAccountModel?.(owner, context.signal));
+    const selected = owner && (await readAccountModel?.(owner, active));
+    active.throwIfAborted();
     const route =
       selected ??
       managedModelRoute(

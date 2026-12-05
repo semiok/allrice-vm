@@ -12,6 +12,7 @@ import {
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
 import type { z } from 'zod';
 import type { StageAAccountControlPort } from '../account-runtime.js';
+import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountPreviewPath,
   assertAccountPreviewBaseFile,
@@ -61,7 +62,12 @@ export function createAccountHostDocument(
     signal: AbortSignal;
   }) {
     const entry = entries.get(args.host.personId);
-    const guest = await control.get(args.host, args.jobId, args.signal);
+    const opening = entry
+      ? AbortSignal.any([args.signal, entry.stop.signal])
+      : args.signal;
+    const guest = await awaitAccountVmShortRead(opening, () =>
+      control.get(args.host, args.jobId, opening, { shortRead: true }),
+    );
     if (!entry?.owner || !guest?.revoked) throw unavailable();
     const owner = entry.owner;
     const assertCurrent = async (
@@ -76,7 +82,13 @@ export function createAccountHostDocument(
         context.workspaceId !== args.workspaceId
       )
         throw denied();
-      await assertCarrier(entry, owner, signal, { shortRead: true });
+      const checking = AbortSignal.any([
+        owner.revoked,
+        entry.stop.signal,
+        signal,
+      ]);
+      await assertCarrier(entry, owner, checking, { shortRead: true });
+      checking.throwIfAborted();
     };
     const authorizePreview = async (
       context: RequestContext,

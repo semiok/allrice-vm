@@ -40,6 +40,15 @@ function authorityConnectionBusy(error: unknown) {
   );
 }
 
+export function accountVmShortReadPoolBusy(error: unknown) {
+  return (
+    error instanceof Error &&
+    error.message === 'DATABASE_SHORT_READ_POOL_BUSY' &&
+    'code' in error &&
+    error.code === '53300'
+  );
+}
+
 export function accountAuthorityTemporarilyUnavailable(error: unknown) {
   const reason =
     error instanceof Error && error.name === 'AbortError' ? error.cause : error;
@@ -54,6 +63,7 @@ export function accountAuthorityTemporarilyUnavailable(error: unknown) {
 export async function awaitAccountAuthorityRead<T>(
   signal: AbortSignal,
   read: () => Promise<T>,
+  retry = accountAuthorityTemporarilyUnavailable,
 ) {
   let waiting = signal;
   let budget: ModelDispatchRetryBudget | undefined;
@@ -66,7 +76,7 @@ export async function awaitAccountAuthorityRead<T>(
       return result;
     } catch (error) {
       signal.throwIfAborted();
-      if (!accountAuthorityTemporarilyUnavailable(error)) throw error;
+      if (!retry(error)) throw error;
       if (
         !budget &&
         error instanceof AccountAuthorityLeaseBusy &&
@@ -89,4 +99,23 @@ export async function awaitAccountAuthorityRead<T>(
       );
     }
   }
+}
+
+/** One retry for a transient PG failure. Leave a full local queue and
+ * rejected authority to the caller. */
+export function awaitAccountVmShortRead<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+) {
+  let retryAvailable = true;
+  return awaitAccountAuthorityRead(signal, read, (error) => {
+    if (
+      !retryAvailable ||
+      accountVmShortReadPoolBusy(error) ||
+      !authorityConnectionBusy(error)
+    )
+      return false;
+    retryAvailable = false;
+    return true;
+  });
 }
