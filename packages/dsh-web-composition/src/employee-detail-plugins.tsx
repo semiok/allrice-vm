@@ -7,9 +7,10 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { BrandMediaOpening } from './employee-plugin-carrier';
-import type {
-  BrandMediaCalendar,
-  BrandMediaOpeningSeed,
+import {
+  readBrandMediaOpening,
+  type BrandMediaCalendar,
+  type BrandMediaOpeningSeed,
 } from './employee-brand-media-reads';
 import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
@@ -36,6 +37,7 @@ import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import {
   employeePluginDirectoryChanged,
+  readEmployeePluginGrant,
   employeePluginGrantChanged,
 } from './employee-plugin-carrier-http';
 import {
@@ -83,7 +85,7 @@ type PluginStatus = 'enabled' | 'absent' | 'failed';
 
 export interface EmployeePluginSelectionAdmission {
   current(): boolean;
-  refresh(signal: AbortSignal): Promise<boolean>;
+  refresh(signal: AbortSignal, seed?: BrandMediaOpeningSeed): Promise<boolean>;
 }
 
 const modifierKeys = new Set([
@@ -579,7 +581,10 @@ export function bindEmployeeDetailPlugins(
         const currentRevision = () =>
           plugin.id !== brand.id ||
           brandDirectoryRevision.current === observedRevision;
-        async function readCurrent(pending: AbortSignal) {
+        async function readCurrent(
+          pending: AbortSignal,
+          seed?: BrandMediaOpeningSeed,
+        ) {
           const lease = AbortSignal.any([
             pending,
             AbortSignal.timeout(directoryTimeoutMs),
@@ -587,7 +592,21 @@ export function bindEmployeeDetailPlugins(
           let enabled: boolean;
           do {
             observedRevision = brandDirectoryRevision.current;
-            enabled = await readPlugin(scope, plugin, lease);
+            if (seed) {
+              const target = seed.root;
+              const grant = await readEmployeePluginGrant(
+                target,
+                brand.id,
+                lease,
+              );
+              if (!grant) return false;
+              await readBrandMediaOpening(
+                seed,
+                { scope: target, grant, signal: lease },
+                lease,
+              );
+              enabled = true;
+            } else enabled = await readPlugin(scope, plugin, lease);
             lease.throwIfAborted();
           } while (!currentRevision());
           return enabled;

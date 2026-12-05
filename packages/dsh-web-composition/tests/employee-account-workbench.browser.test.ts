@@ -7108,6 +7108,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               for (const invalidate of [
                 'silent-revoke',
+                'replace-grant-before-commit',
                 'close-details',
                 'return-from-shell',
                 'deny-before-commit',
@@ -7162,11 +7163,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         )
                       : undefined;
                   void restored?.catch(() => {});
-                  if (invalidate === 'silent-revoke') {
+                  if (
+                    invalidate === 'silent-revoke' ||
+                    invalidate === 'replace-grant-before-commit'
+                  ) {
                     // Keep the browser unaware until the exact precommit read.
                     expect(await revokeBrand(true)).toHaveLength(1);
-                    const checked = page.waitForResponse((reply) =>
-                      brandInventory(new URL(reply.url())),
+                    if (invalidate === 'replace-grant-before-commit')
+                      expect(await revokeBrand(false)).toHaveLength(1);
+                    const checked = page.waitForResponse(
+                      (reply) =>
+                        new URL(reply.url()).pathname ===
+                        `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/modules`,
                     );
                     releaseSelection.resolve();
                     expect((await checked).status()).toBe(200);

@@ -27,6 +27,10 @@ export interface BrandMediaOpeningSeed {
     signal: AbortSignal,
   ): Promise<BrandMediaWorkspaceBootstrapResult>;
 }
+export type BrandMediaMonth = Omit<
+  BrandMediaWorkspaceBootstrapResult['calendar'],
+  'complete'
+>;
 export type BrandMediaReadGroup = 'context' | View['view'];
 export const brandMediaReadGroups = [
   'context',
@@ -196,15 +200,11 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
           input.timezone === calendar.timezone
         ) {
           calendarSeed = false;
+          if (panel.brandMediaOpeningMonth) return panel.brandMediaOpeningMonth;
           const {
-            calendar: { complete, requiresSourceRecheck, ...result },
+            calendar: { complete, ...result },
           } = await initial();
-          if (
-            complete &&
-            (requiresSourceRecheck === false ||
-              (requiresSourceRecheck === undefined && !result.items.length))
-          )
-            return result;
+          if (complete && !result.items.length) return result;
         }
         return client.read(input, active);
       });

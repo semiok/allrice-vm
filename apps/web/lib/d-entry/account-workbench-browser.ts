@@ -423,7 +423,11 @@ export function createAccountWorkbenchBrowser(
         request(
           'select',
           {
-            selection: target,
+            selection: {
+              workspaceId: target.workspaceId,
+              employeeInstanceId: target.employeeInstanceId,
+              threadId: target.threadId,
+            },
             navigation,
             ...(createId && { operationId: createId }),
           },
@@ -497,10 +501,15 @@ export function createAccountWorkbenchBrowser(
       caller.throwIfAborted();
       if (!sameSelection(catalogSelection, selection))
         throw Error('Session unavailable');
-      if (catalogFocus || !hostOwns(selection))
-        await waitForCatalogFocus(syncCatalogSelection(selection), caller);
+      if (
+        catalogFocus &&
+        !catalogFocus.failed &&
+        !catalogFocus.stop.signal.aborted &&
+        sameSelection(catalogFocus.selection, selection)
+      )
+        await waitForCatalogFocus(catalogFocus, caller);
       caller.throwIfAborted();
-      if (!sameSelection(catalogSelection, selection) || !hostOwns(selection))
+      if (!sameSelection(catalogSelection, selection))
         throw Error('Session unavailable');
     }
     const { active, authority, withTicket } = beginSelection(caller);
@@ -567,6 +576,7 @@ export function createAccountWorkbenchBrowser(
       const current = observed.confirms(root);
       if (!current) throw Error('BrandMedia unavailable');
       hostRoot = current;
+      if (focused) publishSelectedAddress();
       const admitted = AbortSignal.any([authority, current.signal]);
       return {
         root: current.target,
@@ -856,6 +866,12 @@ export function createAccountWorkbenchBrowser(
       return true;
     },
     queryReadAuthority: () => businessReads.signal,
+    brandMediaReadAuthority: () =>
+      AbortSignal.any([
+        signal,
+        businessReads.signal,
+        navigationPeer.controller.signal,
+      ]),
     sidebar: {
       createEmployee: {
         workspace: { organizationId, workspaceId, viewerId },

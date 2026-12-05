@@ -92,6 +92,7 @@ export interface EmployeeAccountWorkbenchPort {
   confirmLogout?(expectedSessionId: string): boolean;
   /** Fences protected reads while the authenticated document is revalidating. */
   queryReadAuthority?(): AbortSignal;
+  brandMediaReadAuthority?(): AbortSignal;
   readonly sidebar: Pick<
     EmployeeSidebarPort,
     'createEmployee' | 'management' | 'openArchive' | 'openEmployeeSettings'
@@ -616,6 +617,7 @@ export function bindEmployeeAccountWorkbench(
         const retained =
           admission || source === 'restore' ? activeRoot() : null;
         let dispatched = false;
+        let openingSeed: BrandMediaOpeningSeed | undefined;
         const currentIntent = () =>
           order === selectionOrder && !active.aborted && !caller?.aborted;
         const cancel = () => {
@@ -663,7 +665,7 @@ export function bindEmployeeAccountWorkbench(
             if (outcome === 'recheck' && admission && !rechecking) {
               rechecking = true;
               void admission
-                .refresh(signal)
+                .refresh(signal, openingSeed)
                 .then((allowed) => {
                   rechecking = false;
                   if (signal.aborted) return;
@@ -810,6 +812,7 @@ export function bindEmployeeAccountWorkbench(
                     signal,
                   },
                 );
+                openingSeed = receipt;
                 brandMedia?.accept(receipt);
               }
               // Carry the admitted root through waits for both native lists.
@@ -891,7 +894,9 @@ export function bindEmployeeAccountWorkbench(
             !signal.aborted &&
             (!request || request.signal.aborted) &&
             getSelected() === focusedEmployee &&
-            port.isHostSelectionCurrent?.(focusedEmployee.root.target) === true;
+            (brandMedia !== undefined ||
+              port.isHostSelectionCurrent?.(focusedEmployee.root.target) ===
+                true);
           if (stillFocused()) {
             if (
               !admission.current() &&
@@ -1021,6 +1026,7 @@ export function bindEmployeeAccountWorkbench(
             : null;
         },
         readGrant: readEmployeePluginGrant,
+        brandMediaReadAuthority: port.brandMediaReadAuthority,
         ...(port.openBrandMedia && {
           async bootstrapBrandMedia(selection, calendar, signal) {
             const view = getSelected();

@@ -514,22 +514,36 @@ export async function exerciseAccountBrandMedia({
   await shelf.waitFor({ state: 'hidden' });
   const enabledDraft = await editor.innerHTML();
   expect(enabledDraft).toBe(before);
-  // Returning from the shelf's pending main-area shell is a user
-  // cancellation, not a denied grant. Restore the launcher after it unlocks.
+  // The bounded first page cannot replace the full month. Until the
+  // latter arrives, the shelf remains mounted and can receive restored focus.
   const resume = Promise.withResolvers<void>();
+  const workspaceUrl = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
   const bootstrap = (url: URL) =>
-    url.pathname ===
-      `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace` &&
+    url.pathname === workspaceUrl &&
     url.searchParams.get('operation') === 'bootstrap';
+  const calendar = (url: URL) =>
+    url.pathname === workspaceUrl &&
+    url.searchParams.get('view') === 'calendar';
+  const partial = async (route: Route) => {
+    const response = await route.fetch();
+    const result = await response.json();
+    await route.fulfill({
+      response,
+      json: {
+        ...result,
+        calendar: { ...result.calendar, complete: false },
+      },
+    });
+  };
   const hold = async (route: Route) => {
     await resume.promise;
     await route.fallback().catch(() => {});
   };
   await openShelf();
-  await page.route(bootstrap, hold);
+  await page.route(bootstrap, partial, { times: 1 });
+  await page.route(calendar, hold);
   const requested = page.waitForRequest(
-    (request) =>
-      request.method() === 'POST' && bootstrap(new URL(request.url())),
+    (request) => request.method() === 'GET' && calendar(new URL(request.url())),
   );
   void requested.catch(() => {});
   try {
@@ -539,6 +553,7 @@ export async function exerciseAccountBrandMedia({
       '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
     );
     await shell.waitFor();
+    await shelf.waitFor();
     await capture('h3-waiting-shell');
     await shell.getByRole('button', { name: '返回聊天' }).click();
     await shell.waitFor({ state: 'hidden' });
@@ -555,7 +570,8 @@ export async function exerciseAccountBrandMedia({
     expect(await workspace.count()).toBe(0);
   } finally {
     resume.resolve();
-    await page.unroute(bootstrap, hold);
+    await page.unroute(calendar, hold);
+    await page.unroute(bootstrap, partial);
   }
   await back.click();
   expect(await editor.innerHTML()).toBe(before);

@@ -46,6 +46,7 @@ function observable<T>(initial: T) {
 function fixture(
   moduleId = 'plugin-a',
   bootstrapBrandMedia?: EmployeePluginCarrierOwner['bootstrapBrandMedia'],
+  brandMediaReadAuthority?: EmployeePluginCarrierOwner['brandMediaReadAuthority'],
 ) {
   const session = 'native-session' as PluginNativeSessionId;
   const scope: EmployeePluginScope = {
@@ -123,6 +124,7 @@ function fixture(
     },
     readGrant: authorize,
     bootstrapBrandMedia,
+    brandMediaReadAuthority,
     subscribe: owner.subscribe,
   });
   const register = () => carrier.register(definition);
@@ -220,6 +222,25 @@ it('keeps the originating surface until grant and live observation are ready', a
   expect(f.ready()).toBe(true);
   expect(caller.signal.aborted).toBe(true);
   expect(f.panel().signal.aborted).toBe(false);
+});
+
+it('does not resume an employee details click from the previous mux after preflight', async () => {
+  let peer = new AbortController();
+  const bootstrap = vi.fn(async () => {
+    throw Error('Stale opening must not bootstrap');
+  });
+  const f = fixture(brandMediaRelease.moduleId, bootstrap, () => peer.signal);
+  const opening = f.carrier.beginBrandMediaOpening(
+    new AbortController().signal,
+  );
+  peer.abort();
+  peer = new AbortController();
+  expect(opening.signal.aborted).toBe(true);
+  await expect(
+    f.carrier.open(f.moduleId, undefined, undefined, { opening }),
+  ).rejects.toBeInstanceOf(EmployeePluginUnavailableError);
+  expect(bootstrap).not.toHaveBeenCalled();
+  expect(f.authorize).not.toHaveBeenCalled();
 });
 
 it('cancels grant observation when the seed loses its peer before SSE readiness', async () => {

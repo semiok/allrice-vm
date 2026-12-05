@@ -68,6 +68,7 @@ function fixture(documentGeneration = 'document-1', useQueries = true) {
     selection = scope,
     exactGrant = grant,
     source?: BrandMediaPanel['brandMediaBootstrap'],
+    openingMonth?: BrandMediaPanel['brandMediaOpeningMonth'],
   ) {
     const lifetime = new AbortController();
     const panel: BrandMediaPanel = {
@@ -89,6 +90,7 @@ function fixture(documentGeneration = 'document-1', useQueries = true) {
           )
         : undefined,
       brandMediaBootstrap: source,
+      brandMediaOpeningMonth: openingMonth,
     };
     const fetcher = vi.fn<typeof fetch>(async (input) => {
       const url = new URL(String(input), 'https://brand.test');
@@ -248,9 +250,9 @@ it.each([true, false])(
   },
 );
 
-it.each([true, undefined, false])(
-  'checks current calendar ACLs before accepting a complete populated receipt with source-recheck %s',
-  async (requiresSourceRecheck) => {
+it.each([true, false])(
+  'uses only the fresh full month for populated snapshots, preloaded by the carrier: %s',
+  async (preloaded) => {
     const old = {
       id: id(11),
       topicId: id(12),
@@ -270,23 +272,26 @@ it.each([true, undefined, false])(
         links: null,
       },
     };
-    const { reads, fetcher } = fixture().start(scope, grant, {
-      root,
-      calendar: date,
-      signal: new AbortController().signal,
-      read: async () => ({
-        ...ready,
-        calendar: { ...ready.calendar, requiresSourceRecheck, items: [old] },
-      }),
-    });
+    const { reads, fetcher } = fixture().start(
+      scope,
+      grant,
+      {
+        root,
+        calendar: date,
+        signal: new AbortController().signal,
+        read: async () => ({
+          ...ready,
+          calendar: { ...ready.calendar, items: [old] },
+        }),
+      },
+      preloaded ? { view: 'calendar', items: [] } : undefined,
+    );
     const reader = new AbortController().signal;
     await expect(reads.read(calendar, reader)).resolves.toEqual({
       view: 'calendar',
-      items: requiresSourceRecheck === false ? [old] : [],
+      items: [],
     });
-    expect(fetcher).toHaveBeenCalledTimes(
-      requiresSourceRecheck === false ? 0 : 1,
-    );
+    expect(fetcher).toHaveBeenCalledTimes(preloaded ? 0 : 1);
   },
 );
 

@@ -20,12 +20,7 @@ export const BrandMediaWorkspaceBootstrapResultSchema = z.strictObject({
   context: BrandMediaWorkspaceContextSchema,
   // A full first page leaves completeness unspecified. The existing calendar
   // read can fetch the rest without inspecting any extra item in bootstrap.
-  calendar: BrandMediaCalendarReadSchema.extend({
-    complete: z.boolean(),
-    // The module observer does not carry source ACLs. A populated older
-    // receipt without this fact also requires the authorized calendar read.
-    requiresSourceRecheck: z.boolean().optional(),
-  }),
+  calendar: BrandMediaCalendarReadSchema.extend({ complete: z.boolean() }),
   // Always return the exact root, including after a lost response and retry.
   root: DEntryAccountWorkbenchRootSchema,
 });

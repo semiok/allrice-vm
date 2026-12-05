@@ -23,6 +23,7 @@ import {
   brandMediaInitialCalendar,
   readBrandMediaOpening,
   type BrandMediaCalendar,
+  type BrandMediaMonth,
   type BrandMediaOpeningSeed,
 } from './employee-brand-media-reads';
 import css from './employee-brand-media.module.css';
@@ -38,6 +39,7 @@ export interface EmployeePluginCarrierOwner {
     moduleId: string,
     signal: AbortSignal,
   ): Promise<EmployeePluginGrant | null>;
+  brandMediaReadAuthority?(): AbortSignal;
   bootstrapBrandMedia?(
     selection: EmployeePluginSelection,
     calendar: BrandMediaCalendar,
@@ -54,6 +56,7 @@ export interface EmployeePluginCarrierOwner {
 export interface EmployeePluginPanel extends EmployeePluginWriteTarget {
   readonly queries?: EmployeeAccountQueryBinding['scope'];
   readonly brandMediaBootstrap?: BrandMediaOpeningSeed;
+  readonly brandMediaOpeningMonth?: BrandMediaMonth;
   returnToChat(options?: { restoreFocus?: boolean }): void;
   /** The endpoint must check the supplied grant in its write transaction.
    * Surface an explicit access denial as EmployeePluginUnavailableError. */
@@ -66,6 +69,11 @@ export interface EmployeePluginRegistration {
   readonly moduleId: string;
   readonly Panel: ComponentType<EmployeePluginPanel>;
   readonly Opening?: ComponentType<{ onBack(): void }>;
+  readOpeningMonth?(
+    target: EmployeePluginWriteTarget,
+    calendar: BrandMediaCalendar,
+    signal: AbortSignal,
+  ): Promise<BrandMediaMonth>;
   /** An observed revocation can only invalidate a lease. Grants come from the owner. */
   subscribeRevoked?(listener: () => void): () => void;
   observeGrant?(
@@ -115,6 +123,7 @@ export function bindEmployeePluginCarrier(
         revision: number;
         observeGrant?: EmployeePluginRegistration['observeGrant'];
         Opening?: EmployeePluginRegistration['Opening'];
+        readOpeningMonth?: EmployeePluginRegistration['readOpeningMonth'];
       };
       const registrations = new Map<string, Registration>();
       const lifetime = new AbortController();
@@ -245,10 +254,12 @@ export function bindEmployeePluginCarrier(
         const moduleId = brandMediaModule.id;
         const Shell = registrations.get(moduleId)?.Opening;
         const controller = new AbortController();
+        const authority = owner.brandMediaReadAuthority?.();
         const signal = AbortSignal.any([
           ownerSignal,
           caller,
           controller.signal,
+          ...(authority ? [authority] : []),
         ]);
         signal.throwIfAborted();
         const previous = brandOpening;
@@ -355,6 +366,7 @@ export function bindEmployeePluginCarrier(
             revision: 0,
             observeGrant: definition.observeGrant,
             Opening: definition.Opening,
+            readOpeningMonth: definition.readOpeningMonth,
           };
           const key = keyFor(moduleId);
           const remove = native.slots.inject('main', () =>
@@ -555,13 +567,24 @@ export function bindEmployeePluginCarrier(
               registration.observeGrant?.(target, openSignal, interrupt),
             ]);
             assertOpening();
+            let brandMediaOpeningMonth: BrandMediaMonth | undefined;
             if (brandMediaBootstrap) {
-              await readBrandMediaOpening(
+              const { calendar } = await readBrandMediaOpening(
                 brandMediaBootstrap,
                 target,
                 openSignal,
               );
               assertOpening();
+              // Keep the source open through any full-month read. A populated
+              // snapshot predates the live grant and its articles can change.
+              if (!calendar.complete || calendar.items.length) {
+                brandMediaOpeningMonth = await registration.readOpeningMonth?.(
+                  target,
+                  brandMediaBootstrap.calendar,
+                  openSignal,
+                );
+                assertOpening();
+              }
             }
             // A directory read authorizes the open. Scoped caching also
             // needs the module's live withdrawal observer.
@@ -583,6 +606,7 @@ export function bindEmployeePluginCarrier(
                 ...target,
                 queries: queries?.scope,
                 brandMediaBootstrap,
+                brandMediaOpeningMonth,
                 returnToChat(options) {
                   if (active !== use) return;
                   pending?.abort.abort();
