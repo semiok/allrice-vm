@@ -409,6 +409,7 @@ export async function exerciseAccountBrandMedia({
   title: string;
   enterprise: {
     fileName: string;
+    text: string;
     pin: { origin: 'reference'; sourceId: string; revisionId: string };
   };
   capture: CaptureAccountBrandMedia;
@@ -577,12 +578,18 @@ export async function exerciseAccountBrandMedia({
         .poll(async () => {
           const bounds = await originalPanel.boundingBox();
           const frame = await layer.boundingBox();
-          if (!bounds || !frame) return Infinity;
+          const visible = await shell.boundingBox();
+          if (!bounds || !frame || !visible) return Infinity;
+          const margin = width === 1440 ? 12 : 0;
           return Math.max(
             Math.abs(bounds.x - frame.x),
             Math.abs(bounds.y - frame.y),
             Math.abs(bounds.width - frame.width),
             Math.abs(bounds.height - frame.height),
+            Math.abs(bounds.x + margin - visible.x),
+            Math.abs(bounds.y + margin - visible.y),
+            Math.abs(bounds.width - 2 * margin - visible.width),
+            Math.abs(bounds.height - 2 * margin - visible.height),
           );
         })
         .toBeLessThanOrEqual(1);
@@ -794,11 +801,15 @@ export async function exerciseAccountBrandMedia({
   await materials.waitFor({ state: 'hidden' });
   await workspace.getByText(enterprise.fileName, { exact: true }).waitFor();
   for (const action of ['preview', 'download'] as const) {
-    const path = `/api/v1/d-entry/panels/${instanceId}/materials/revisions/${enterprise.pin.revisionId}/${action}`;
+    const path = `/api/v1/d-entry/panels/${instanceId}/materials/revisions/${enterprise.pin.revisionId}/`;
     const receipt = page.waitForResponse(
-      (reply) => new URL(reply.url()).pathname === path,
+      (reply) => new URL(reply.url()).pathname === path + action,
+    );
+    const selection = page.waitForResponse(
+      (reply) => new URL(reply.url()).pathname === path + 'selection',
     );
     void receipt.catch(() => {});
+    void selection.catch(() => {});
     const download =
       action === 'download' ? page.waitForEvent('download') : undefined;
     void download?.catch(() => {});
@@ -809,18 +820,27 @@ export async function exerciseAccountBrandMedia({
       })
       .click();
     const response = await receipt;
+    const named = await selection;
+    expect(named.status()).toBe(200);
+    expect(named.request().headers()['x-allrice-expected-session-id']).toBe(
+      loginSessionId,
+    );
     expect(response.status()).toBe(200);
     expect(response.request().headers()['x-allrice-expected-session-id']).toBe(
       loginSessionId,
     );
     if (download) {
-      expect((await download).suggestedFilename()).toBe(enterprise.fileName);
+      const artifact = await download;
+      expect(artifact.suggestedFilename()).toBe(enterprise.fileName);
+      const downloaded = await artifact.path();
+      if (!downloaded) throw Error('Missing enterprise download');
+      expect(await readFile(downloaded, 'utf8')).toBe(enterprise.text);
     } else {
       const preview = page.getByRole('dialog', {
         name: '稿件预览',
         exact: true,
       });
-      await preview.waitFor();
+      await preview.getByText(enterprise.text, { exact: true }).waitFor();
       await preview
         .getByRole('button', { name: '关闭稿件预览', exact: true })
         .click();

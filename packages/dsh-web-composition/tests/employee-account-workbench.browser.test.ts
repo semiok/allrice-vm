@@ -7109,6 +7109,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'close-details',
                 'return-from-shell',
                 'return-during-month',
+                'keyboard-during-restore',
+                'pointer-during-restore',
                 'deny-before-commit',
                 'deny-after-navigation-start',
                 'mismatch-before-commit',
@@ -7122,11 +7124,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await unloadBrandThread();
                 const browserRevision = directory.revision;
                 const selectedOnHost = Promise.withResolvers<number>();
+                const returnsDuringMonth =
+                  invalidate === 'return-during-month' ||
+                  invalidate === 'keyboard-during-restore' ||
+                  invalidate === 'pointer-during-restore';
                 const releaseSelection = Promise.withResolvers<void>();
                 const holdSelection = async (route: Route) => {
                   const reply = await route.fetch();
                   const firstPage =
-                    invalidate === 'return-during-month' && reply.ok()
+                    returnsDuringMonth && reply.ok()
                       ? await reply.json()
                       : undefined;
                   selectedOnHost.resolve(reply.status());
@@ -7159,7 +7165,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     invalidate === 'restore-success' ||
                     invalidate === 'close-opening-panel' ||
                     invalidate === 'deny-restoration' ||
-                    invalidate === 'return-during-month';
+                    returnsDuringMonth;
                   const rejectedBeforeCommit =
                     invalidate === 'deny-before-commit' ||
                     invalidate === 'deny-after-navigation-start' ||
@@ -7211,7 +7217,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       otherwiseAuthorized: number;
                       materialsStatus: number;
                       materialsOtherwiseAuthorized: number;
-                      referenceStatus: number[];
+                      referenceStatuses: number[][];
                     }>();
                     void checked.promise.catch(() => {});
                     await page.route(
@@ -7238,13 +7244,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             /modules$/,
                             'materials',
                           );
-                          const revokedReference = ['preview', 'download'].map(
-                            (action) => {
-                              const resource = new URL(materials);
-                              resource.pathname += `/revisions/${enterprise.pin.revisionId}/${action}`;
-                              return fetch(resource, { headers });
-                            },
-                          );
+                          const referenceReads = [
+                            'selection',
+                            'preview',
+                            'download',
+                          ].map((action) => {
+                            const resource = new URL(materials);
+                            resource.pathname += `/revisions/${enterprise.pin.revisionId}/${action}`;
+                            return Promise.all([
+                              fetch(resource, { headers }),
+                              fetch(resource, { headers: control }),
+                            ]);
+                          });
                           const [
                             reply,
                             authorized,
@@ -7256,7 +7267,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             fetch(request.url(), { headers: control }),
                             fetch(materials, { headers }),
                             fetch(materials, { headers: control }),
-                            Promise.all(revokedReference),
+                            Promise.all(referenceReads),
                           ]);
                           const receipt = {
                             status: reply.status,
@@ -7265,15 +7276,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             materialsStatus: deniedMaterials.status,
                             materialsOtherwiseAuthorized:
                               allowedMaterials.status,
-                            referenceStatus: reference.map(
-                              ({ status }) => status,
+                            referenceStatuses: reference.map((replies) =>
+                              replies.map(({ status }) => status),
                             ),
                           };
                           await Promise.all([
                             authorized.body?.cancel(),
                             deniedMaterials.body?.cancel(),
                             allowedMaterials.body?.cancel(),
-                            ...reference.map(({ body }) => body?.cancel()),
+                            ...reference
+                              .flat()
+                              .map(({ body }) => body?.cancel()),
                           ]);
                           await route.fulfill({
                             status: reply.status,
@@ -7299,7 +7312,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       otherwiseAuthorized: 200,
                       materialsStatus: 403,
                       materialsOtherwiseAuthorized: 200,
-                      referenceStatus: [403, 403],
+                      referenceStatuses: [
+                        [403, 200],
+                        [403, 200],
+                        [403, 200],
+                      ],
                     });
                     await detail
                       .getByText('暂时无法打开品牌自媒体，请重试。')
@@ -7340,7 +7357,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .toBe(true);
                     await closeDetails('数据分析');
                     releaseSelection.resolve();
-                  } else if (invalidate === 'return-during-month') {
+                  } else if (returnsDuringMonth) {
                     const calendar = (url: URL) =>
                       url.pathname.endsWith('/brand-media/workspace') &&
                       url.searchParams.get('view') === 'calendar';
@@ -7352,6 +7369,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       await route.fallback().catch(() => {});
                     };
                     await page.route(calendar, holdMonth);
+                    const restoration = await delayHostSelection(threadId);
                     try {
                       releaseSelection.resolve();
                       await waitForAccountFixture(
@@ -7363,17 +7381,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       await brandOpening
                         .getByRole('button', { name: '返回聊天' })
                         .click();
+                      await waitForAccountFixture(
+                        'source restore waiting for its Host receipt',
+                        restoration.requested,
+                      );
+                      if (invalidate === 'keyboard-during-restore')
+                        await page.keyboard.press('ArrowDown');
+                      if (invalidate === 'pointer-during-restore')
+                        await detail
+                          .getByRole('heading', { name: 'AI 员工详情' })
+                          .click();
+                      restoration.resume();
                       await waitForFocusedRoot(directory.roots[0]!);
+                      await page.evaluate(
+                        () =>
+                          new Promise<void>((resolve) =>
+                            requestAnimationFrame(() =>
+                              requestAnimationFrame(() => resolve()),
+                            ),
+                          ),
+                      );
                       await expect
                         .poll(() =>
                           brandShortcut.evaluate(
                             (node) => node === document.activeElement,
                           ),
                         )
-                        .toBe(true);
+                        .toBe(invalidate === 'return-during-month');
                       expect(await brandWorkspace.isVisible()).toBe(false);
                       await closeDetails('数据分析');
                     } finally {
+                      await restoration.close();
                       releaseMonth.resolve();
                       await page.unroute(calendar, holdMonth);
                     }
@@ -7861,16 +7899,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     currentSelection.requested,
                   );
                   expect(await brandWorkspace.isVisible()).toBe(false);
-                  const confirmed = selectOnHost.mock.calls.map(
-                    ([selection]) => selection?.threadId,
-                  );
-                  // A model catalog read can join the retained root's ordinary
-                  // confirmation after the superseded history request aborts.
-                  expect(confirmed.length, outcome).toBeLessThanOrEqual(1);
-                  expect(
-                    confirmed.every((id) => id === pendingB.threadId),
-                    outcome,
-                  ).toBe(true);
+                  expect(selectOnHost, outcome).not.toHaveBeenCalled();
                   currentSelection.resume();
                   await waitForAccountFixture(
                     'the BrandMedia event stream after selection',
@@ -7879,9 +7908,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                     threadId,
                   );
-                  expect(selectOnHost, outcome).toHaveBeenCalledTimes(
-                    confirmed.length,
-                  );
+                  expect(selectOnHost, outcome).not.toHaveBeenCalled();
                   if (outcome === 'open') {
                     await openingPanel.release();
                     await brandWorkspace.waitFor();
@@ -7900,6 +7927,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       url.searchParams.get('threadId') === pendingB.threadId,
                   );
                   await draft.waitFor();
+                  await previousSelection.close();
+                  await waitForFocusedRoot(pendingB);
+                  expect(selectOnHost, outcome).not.toHaveBeenCalled();
                 } finally {
                   selectOnHost.mockRestore();
                   await openingPanel.release();
@@ -7911,6 +7941,58 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
               }
 
+              // Let a real cross-employee H3 response commit on the Host,
+              // then cancel before the browser consumes it. History already
+              // points at B, while the retained editor is A.
+              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await waitForFocusedRoot(directory.roots[0]!);
+              await unloadBrandThread();
+              const historyB = await delayHostSelection(pendingB.threadId);
+              const dispatchedBrand = Promise.withResolvers<number>();
+              const lateBrand = Promise.withResolvers<void>();
+              const holdDispatchedBrand = async (route: Route) => {
+                const response = await route.fetch();
+                dispatchedBrand.resolve(response.status());
+                await lateBrand.promise;
+                await route.fulfill({ response }).catch(() => {});
+              };
+              await page.route(bootstrapBrand, holdDispatchedBrand);
+              try {
+                await page.goBack();
+                await waitForAccountFixture(
+                  'history has switched addresses to B',
+                  historyB.requested,
+                );
+                await openDetails('数据分析');
+                await brandShortcut.click();
+                expect(
+                  await waitForAccountFixture(
+                    'cross-employee H3 committed on the Host',
+                    dispatchedBrand.promise,
+                  ),
+                ).toBe(200);
+                expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                  pendingB.threadId,
+                );
+                expect(await editor(roots[0]!).isVisible()).toBe(true);
+                await brandOpening
+                  .getByRole('button', { name: '返回聊天' })
+                  .click();
+                await page.waitForURL(
+                  (url) => url.searchParams.get('threadId') === threadId,
+                );
+                await waitForFocusedRoot(directory.roots[0]!);
+                expect(await brandWorkspace.isVisible()).toBe(false);
+                await closeDetails('数据分析');
+              } finally {
+                lateBrand.resolve();
+                await page.unroute(bootstrapBrand, holdDispatchedBrand);
+                await historyB.close();
+                unlistedThread = undefined;
+                directory.revision++;
+                await publishDirectory(browserDirectory());
+              }
+              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
               const stableOpening = await holdBrandPanelOpening(
                 pendingB.employeeInstanceId,

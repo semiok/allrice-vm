@@ -616,6 +616,8 @@ export function bindEmployeeAccountWorkbench(
           admission && (() => refreshed && admission.current());
         const retained =
           admission || source === 'restore' ? activeRoot() : null;
+        const retainedAuthority =
+          brandMedia && port.brandMediaReadAuthority?.();
         let dispatched = false;
         let openingSeed: BrandMediaOpeningSeed | undefined;
         const currentIntent = () =>
@@ -637,20 +639,15 @@ export function bindEmployeeAccountWorkbench(
           // Restore the retained root only if a newer navigation hasn't won.
           const stillRetained = () =>
             !active.aborted &&
+            !retainedAuthority?.aborted &&
             request?.controller === current &&
             activeRoot() === retained;
           queueMicrotask(() => {
             if (!stillRetained()) return;
-            const { workspaceId, employeeInstanceId, threadId } =
-              retained.target;
-            observeFocus(
-              retained,
-              port.onSelectionFocused?.({
-                workspaceId,
-                employeeInstanceId,
-                threadId,
-              }),
-            );
+            const acknowledgement = brandMedia
+              ? port.onSelectionCommitted?.(retained.target, true)
+              : port.onSelectionFocused?.(retained.target);
+            observeFocus(retained, acknowledgement);
           });
         };
         if (signal.aborted) cancel();
@@ -850,6 +847,7 @@ export function bindEmployeeAccountWorkbench(
           signal,
           preflight.signal,
         ]);
+        if (brandMedia) port.onSelectionStarted?.(signal);
         let navigation = native.layout.beginNavigation();
         const abandon = () => preflight.abort();
         const intent = {
@@ -887,8 +885,10 @@ export function bindEmployeeAccountWorkbench(
           throw error;
         } finally {
           navigation.removeEventListener('abort', abandon);
-          if (pluginPreflight === intent) pluginPreflight = undefined;
+          const ownsPreflight = pluginPreflight === intent;
+          if (ownsPreflight) pluginPreflight = undefined;
           if (
+            ownsPreflight &&
             !authorized &&
             retainedBeforePreflight &&
             !brandAuthority?.aborted &&
