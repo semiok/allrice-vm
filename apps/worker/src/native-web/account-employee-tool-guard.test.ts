@@ -132,6 +132,10 @@ it('projects human-only tool bodies and their native reminder out of an automate
     ];
   }
   const publicResult = call(names[3]!, 'reused-id', 'isolated schedule');
+  const compactionNote = {
+    role: 'user' as const,
+    content: [{ type: 'text' as const, text: 'Compact this history' }],
+  };
   const messages = [
     ...call(names[0]!, 'reused-id', 'private memory'),
     ...call(names[2]!, 'vocational-id', 'private vocational result'),
@@ -144,6 +148,7 @@ it('projects human-only tool bodies and their native reminder out of an automate
       content: [{ type: 'text', text: 'Do not repeat the memory lookup' }],
     }),
     ...publicResult,
+    compactionNote,
   ];
   try {
     const prepare = installAccountEmployeeToolGuard(ctx, {
@@ -158,10 +163,11 @@ it('projects human-only tool bodies and their native reminder out of an automate
       provider: 'openai',
       model: 'fixture',
       sessionId: randomUUID() as Agent['id'],
+      purpose: 'compaction',
       messages,
       tools: names.map((name) => ({ name, description: name, parameters: {} })),
     });
-    expect(result?.request.messages).toEqual(publicResult);
+    expect(result?.request.messages).toEqual([...publicResult, compactionNote]);
     expect(result?.request.tools?.map(({ name }) => name)).toEqual([
       'schedule_list',
     ]);

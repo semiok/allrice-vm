@@ -1003,7 +1003,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
       const session = original(agent.session);
-      if (capture?.()) {
+      if (capture?.() && !isNativeRuntimeContext(message.source)) {
         const previous = inboxClaims.get(session);
         inboxClaims.set(session, {
           turn,

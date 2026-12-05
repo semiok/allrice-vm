@@ -336,6 +336,61 @@ it('withholds later calls and results derived from a revoked brand read', () => 
   expect(output.messages).toEqual([initial, next, ordinary, ordinaryResult]);
 });
 
+it('withholds old BrandMedia-derived reminders and preserves the current automation reminder', () => {
+  function assistant(name: string, text: string) {
+    return createAssistantMessage({
+      source: { provider: 'openai', model: 'placeholder' },
+      content: [
+        {
+          type: 'tool-call',
+          name,
+          id: name as ToolCallId,
+          arguments: JSON.stringify({ text }),
+        },
+      ],
+    });
+  }
+  function reminder(name: string, text: string) {
+    return createUserMessage({
+      content: [{ type: 'text', text }],
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: name + ' × 5',
+      },
+    });
+  }
+  const secret = 'Private brand topic passed to a todo';
+  const goal = createUserMessage({
+    content: [{ type: 'text', text: 'Current Goal' }],
+    source: { kind: 'goal', goalId: 'test-goal', round: 1, revision: 1 },
+  });
+  const currentCall = assistant('get_goal', 'Current round result');
+  const currentReminder = reminder('get_goal', 'Current round reminder');
+  const request = {
+    provider: 'openai',
+    model: 'placeholder',
+    messages: [
+      assistant(wire, 'Prior authorized lookup'),
+      assistant('todo_write', secret),
+      goal,
+      reminder('todo_write', secret),
+      currentCall,
+      currentReminder,
+    ],
+  } satisfies GenerateOptions;
+  const output = projectAccountBrandMediaRequest(
+    request,
+    false,
+    joinContextSections,
+    accountBrandMediaDescriptor,
+    -1,
+    false,
+    { automationInputId: goal.id },
+  );
+  expect(output.messages).toEqual([goal, currentCall, currentReminder]);
+});
+
 it('keeps ordinary history and other skills while stripping native BrandMedia replay', () => {
   const content = [{ type: 'text', text: 'ordinary user sentence' }] as const;
   const tools = [

@@ -1212,6 +1212,22 @@ it('binds the real same-ID steer and rejects a second claimed native input', asy
       human: { ...human, kind: 'adopted-steering' },
       proofState: 'adopted',
     });
+    f.emit(
+      'claimed',
+      {
+        id: 'stock-reminder',
+        source: {
+          kind: 'repeat-tool-reminder',
+          form: 'notice',
+          summary: 'schedule_list × 3',
+        },
+      },
+      1,
+    );
+    expect(f.observe.attest(f.agent.session, 'root:1', 4, 1, human)).toEqual({
+      human: { ...human, kind: 'adopted-steering' },
+      proofState: 'adopted',
+    });
     f.emit('claimed', { id: 'timer', source: { kind: 'schedule' } }, 1);
     expect(f.observe.attest(f.agent.session, 'root:1', 4, 1, human)).toEqual({
       human: null,

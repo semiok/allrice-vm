@@ -122,6 +122,8 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
+import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import {
   assertToolBrokerSourceFile,
   getToolBrokerFile,
@@ -144,6 +146,10 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import {
+  createProductionNativeMemorySource,
+  selectNativeMemoryConfiguration,
+} from '../person-vm/production-native-memory.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
 import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
@@ -7132,6 +7138,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         title: '真人授权读取的历史选题',
         summary: '只在具备品牌读取授权的真人轮出现。',
       };
+      const humanSteps = 9;
+      const remembered = {
+        summary: '隔离员工已确认的测试记忆',
+        details: 'exact body of the isolated employee memory',
+      };
+      const build = {
+        sourceSha: 'a'.repeat(40),
+        sourceTree: 'b'.repeat(40),
+        manifestDigest: 'sha256:' + 'c'.repeat(64),
+        webBuildId: 'schedule-capability-fixture',
+      };
+      const memory = selectNativeMemoryConfiguration(
+        createProductionNativeMemorySource(),
+        build,
+      );
       const { skills } = await readOfficialSkillSources(
         active,
         vocationalManagedTools,
@@ -7142,6 +7163,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         market.requiredToolRefs.includes(ref),
       );
       expect(marketTools).toHaveLength(2);
+      const quote = marketTools.find(({ ref }) => ref === 'market.quote');
+      if (!quote) throw Error('Missing market quote declaration');
       const modelExecution = createProductionNativeModelExecution(
         undefined,
         undefined,
@@ -7208,6 +7231,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
         },
         store,
+        readTrustedContext(...args) {
+          if (!installedModel.readMemoryIndex)
+            throw Error('Missing native memory context');
+          return installedModel.readMemoryIndex(...args);
+        },
+        withTrustedContext(...args) {
+          if (!installedModel.withMemoryIndex)
+            throw Error('Missing native memory dispatch');
+          return installedModel.withMemoryIndex(...args);
+        },
         admission: new FixtureAdmission().injection,
         provider: {
           classify(input) {
@@ -7228,6 +7261,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
               expect(JSON.stringify(input.messages)).not.toContain(
                 historicalTopic.title,
+              );
+              expect(JSON.stringify(input.messages)).not.toContain(
+                remembered.details,
               );
             }
             const response = await fetch(origin + '/fixture-upstream', {
@@ -7274,10 +7310,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               };
               return;
             }
-            const read = !call.native.scheduledOnly && step === 1;
-            const create = !call.native.scheduledOnly && step === 2;
-            const list = step === (call.native.scheduledOnly ? 1 : 3);
-            if (read) {
+            const human = !call.native.scheduledOnly && step > 0;
+            const memoryRead = human && step === 4;
+            const marketRead = human && step === 5;
+            const read = human && step === 6;
+            const create = human && step === 7;
+            const list = call.native.scheduledOnly
+              ? step === 1
+              : human && (step <= 3 || step === 8);
+            if (memoryRead) {
               expect(input.tools).toEqual(
                 expect.arrayContaining([
                   expect.objectContaining({ name: 'schedule_create' }),
@@ -7295,6 +7336,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   }),
                 ]),
               );
+              expect(input.messages).toContainEqual(
+                expect.objectContaining({
+                  source: expect.objectContaining({
+                    kind: 'repeat-tool-reminder',
+                    summary: 'schedule_list × 3',
+                  }),
+                }),
+              );
+              yield {
+                type: 'tool-call-delta',
+                index: 0,
+                id: ToolCallId(randomUUID()),
+                name: 'mcp__allrice__memory_read',
+                argumentsDelta: '{"number":1}',
+              };
+            } else if (marketRead) {
+              expect(JSON.stringify(input.messages)).toContain(
+                remembered.details,
+              );
+              yield {
+                type: 'tool-call-delta',
+                index: 0,
+                id: ToolCallId(randomUUID()),
+                name: quote.name,
+                argumentsDelta: '{"symbol":"AAPL"}',
+              };
+            } else if (read) {
+              expect(JSON.stringify(input.messages)).toContain('123');
               yield {
                 type: 'tool-call-delta',
                 index: 0,
@@ -7349,7 +7418,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             }
             yield {
               type: 'finish',
-              reason: { kind: read || create || list ? 'tool-calls' : 'stop' },
+              reason: {
+                kind:
+                  memoryRead || marketRead || read || create || list
+                    ? 'tool-calls'
+                    : 'stop',
+              },
             };
           },
         },
@@ -7552,6 +7626,52 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let session: DEntryEmployeeSessionBinding;
       const failures: unknown[] = [];
       try {
+        const seal = vi
+          .spyOn(buildIdentity, 'readServiceBuildIdentity')
+          .mockResolvedValue({
+            ...build,
+            schemaVersion: 1,
+            environment: 'dev',
+            repository: 'semiok/allrice-vm',
+            repositoryId: 1469490636,
+            service: 'worker',
+            mode: 'production',
+            artifactDigest: 'sha256:' + 'd'.repeat(64),
+            runtimeGraphDigest: 'sha256:' + 'e'.repeat(64),
+            bootId: randomUUID(),
+            pid: 1,
+            startedAt: new Date().toISOString(),
+            nodeVersion: 'v22.23.2',
+            protocols: {
+              identity: 1,
+              ordinaryConsumer: 1,
+              releaseAdmission: 'disabled',
+            },
+          });
+        cleanup.push(async () => {
+          seal.mockRestore();
+        });
+        const fetchOutsideMarket = globalThis.fetch;
+        const marketFetch = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async (input, init) => {
+            const url = new URL(
+              input instanceof Request ? input.url : String(input),
+            );
+            if (url.hostname !== 'query1.finance.yahoo.com')
+              return fetchOutsideMarket(input, init);
+            expect(url.pathname).toBe('/v8/finance/chart/AAPL');
+            return Response.json({
+              chart: {
+                result: [
+                  { meta: { currency: 'USD', regularMarketPrice: 123 } },
+                ],
+              },
+            });
+          });
+        cleanup.push(async () => {
+          marketFetch.mockRestore();
+        });
         origin = await listen(server);
         cleanup.push(() => closeServer(server));
         const installed = createRequire(
@@ -7626,6 +7746,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           active,
         );
+        const [employee] = await db<{ employee_id: string }[]>`
+          select employee_id from allrice_employee_instances where id=${session.employeeInstanceId}
+        `;
+        if (!employee) throw Error('Missing employee for the memory fixture');
+        await insertEmployeeMemoryPair(
+          db,
+          context,
+          {
+            organizationId: host.organizationId,
+            workspaceId: session.workspaceId,
+            ownerId: host.personId,
+            instanceId: session.employeeInstanceId,
+            employeeId: employee.employee_id,
+          },
+          remembered,
+          {
+            sourceType: 'user',
+            sourceId: null,
+            sourceLabel: 'fixture owner confirmed',
+            trust: 'user_confirmed',
+            lifecycleState: 'durable',
+            confidence: 1,
+            memoryClass: 'work_note',
+          },
+        );
         await saveDEntryAccountModelSelection(
           context,
           host,
@@ -7682,9 +7827,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           {
             current,
             lifetime: fixture.lifetime.signal,
-            providers: {
-              applicationBuild: { manifestDigest: 'schedule-fixture' },
-            },
+            providers: { applicationBuild: build },
+            nativeExecutionBuild: build,
+            nativeMemory: memory,
             account: {
               runJournalOwners: () => [],
               async currentModel() {
@@ -7935,7 +8080,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
         if (diagnostics.length)
           throw new AggregateError(diagnostics, 'Human reference failed');
-        expect(assistantCalls).toHaveLength(4);
+        expect(assistantCalls).toHaveLength(humanSteps);
         async function finishRun(id: string) {
           const journalOwner = {
             ...host,
@@ -7981,6 +8126,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }
         await finishRun(task.id);
         expect(await f.state(task.id)).toBe('succeeded');
+        const tools = await db`
+          select payload from allrice_run_events where run_id=${task.id}
+          and event_type='harness.native'
+          and payload->>'kind' in ('memory-tool', 'witness')
+        `;
+        expect(tools.map(({ payload }) => payload)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              kind: 'memory-tool',
+              tool: expect.objectContaining({
+                name: 'mcp__allrice__memory_read',
+                dispatch: {
+                  kind: 'sealed-handler',
+                  version: memory.toolVersions.memory_read,
+                },
+              }),
+            }),
+            expect.objectContaining({
+              kind: 'witness',
+              tool: quote.ref,
+              toolVersion: quote.version,
+            }),
+          ]),
+        );
         const readsAfterHuman = accountReads.length;
 
         async function transcript() {
@@ -8014,11 +8183,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const humanResults = (await transcript()).flatMap((event) =>
           event.type === 'tool/result' ? [event.data.message] : [],
         );
-        expect(humanResults).toEqual([
-          expect.objectContaining({ isError: false }),
-          expect.objectContaining({ isError: false }),
-          expect.objectContaining({ isError: false }),
-        ]);
+        expect(humanResults).toHaveLength(humanSteps - 1);
+        expect(humanResults.every(({ isError }) => !isError)).toBe(true);
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
           kind: 'every',
@@ -8061,7 +8227,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(await readScheduled()).toMatchObject({
             terminal: 'succeeded',
           });
-          expect(assistantCalls).toHaveLength(4 + 2 * count);
+          expect(assistantCalls).toHaveLength(humanSteps + 2 * count);
           const call = assistantCalls.at(-1)!;
           expect(call).toMatchObject({
             provider: model.provider,
@@ -8269,7 +8435,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(10);
+        expect(assistantCalls).toHaveLength(humanSteps + 6);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue

@@ -4,6 +4,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
+import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
@@ -451,6 +452,7 @@ export function projectAccountBrandMediaRequest(
     (!toolNames.includes(name) || (showReader && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
+  const redactedRepeatedTools = new Set<string>();
   let brandHistory = false;
   const messages = request.messages.flatMap(
     (message, index): GenerateOptions['messages'] => {
@@ -491,6 +493,9 @@ export function projectAccountBrandMediaRequest(
           revokedCalls.add(call.id);
           return false;
         });
+        for (const { name } of ordinary) redactedRepeatedTools.delete(name);
+        for (const { id, name } of calls)
+          if (revokedCalls.has(id)) redactedRepeatedTools.add(name);
         // Text and replay state from a reply after a BrandMedia call can
         // restate its result. Keep the Session transcript, but project only
         // unrelated structured calls from this part of the model history.
@@ -509,6 +514,21 @@ export function projectAccountBrandMediaRequest(
       }
       if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
         return [];
+      if (
+        !allowHistory &&
+        message.role === 'user' &&
+        source?.kind === 'repeat-tool-reminder' &&
+        source.form === 'notice' &&
+        typeof source.summary === 'string'
+      ) {
+        const separator = source.summary.lastIndexOf(' × ');
+        if (
+          brandHistory ||
+          (separator >= 0 &&
+            redactedRepeatedTools.has(source.summary.slice(0, separator)))
+        )
+          return [];
+      }
       if (
         (!allowHistory || projection.hideReader) &&
         message.role === 'user' &&
