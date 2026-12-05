@@ -145,6 +145,45 @@ async function fixture() {
   };
 }
 
+it('matches ready stock inode proofs and rejects a cold image with the same reference', async () => {
+  const f = await fixture();
+  const platform = f.adapter();
+  const ref = randomUUID();
+  await platform.createEncryptedDisk(ref, signal());
+  const stock = { ref, source: platform.source };
+  const proof = await platform.inspectStock(stock, signal());
+  const slots = [
+    {
+      index: 0,
+      revision: 2,
+      entry: { ...stock, proof, state: 'ready' as const },
+    },
+  ];
+  const verify = () =>
+    MacosPersonVmDiskPool.verifyStockInventory(
+      { root: f.diskRoot, keyRoot: f.keyRoot, capacityGiB: 8 },
+      slots,
+      signal(),
+    );
+  const stockRoot = join(f.diskRoot, '.preprovision-images');
+  const image = join(stockRoot, 'warm', ref + '.sparseimage');
+  const saved = join(f.root, 'original-image');
+  await expect(verify()).resolves.toBe(true);
+  await fs.rename(image, saved);
+  await expect(verify()).resolves.toBe(false);
+  await fs.writeFile(image, 'replacement', { flag: 'wx', mode: 0o600 });
+  await expect(verify()).resolves.toBe(false);
+  expect(await fs.readFile(image, 'utf8')).toBe('replacement');
+  await fs.unlink(image);
+  await fs.rename(saved, image);
+  const cold = join(stockRoot, 'cold', ref + '.sparseimage');
+  await fs.copyFile(image, cold);
+  await expect(verify()).resolves.toBe(false);
+  expect(await fs.readFile(cold, 'utf8')).toBe('synthetic physical image');
+  await fs.unlink(cold);
+  await expect(verify()).resolves.toBe(true);
+});
+
 it('checks the foreground guard after platform preflight and before the first key or image write', async () => {
   const f = await fixture();
   const ref = randomUUID();

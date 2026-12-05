@@ -21,6 +21,7 @@ import {
   missing,
   publishDiskPoolRecord,
   syncDiskPoolDirectory,
+  type DiskPoolSlot,
 } from './disk-pool-ledger.ts';
 import {
   DiskPoolBudgetExceeded,
@@ -66,6 +67,25 @@ function invalid(): never {
   throw new PersonVmError('CLEANUP_INCOMPLETE');
 }
 const warm = (vmId: string): PersonDisk => ({ vmId, tier: 'warm' });
+type StockStorageOptions = Readonly<{
+  root: string;
+  keyRoot: string;
+  capacityGiB: number;
+  runner?: CommandRunner;
+}>;
+function stockStorage(options: StockStorageOptions) {
+  const root = join(options.root, '.preprovision-images');
+  const keyRoot = join(options.keyRoot, '.preprovision-keys');
+  const keys = new FilePersonVmKeyStore(keyRoot);
+  const disk = new ApfsPersonVmDisk({
+    root,
+    keys,
+    capacityGiB: options.capacityGiB,
+    ...(options.runner && { runner: options.runner }),
+  });
+  return { root, keyRoot, keys, disk };
+}
+
 const sameInode = (file: Inode, expected: Inode) =>
   file.device === expected.device && file.inode === expected.inode;
 function checkedInode(value: Inode) {
@@ -229,16 +249,12 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       runner?: CommandRunner;
     }>,
   ) {
-    this.stockRoot = join(options.root, '.preprovision-images');
+    const stock = stockStorage(options);
+    this.stockRoot = stock.root;
     this.ledger = new DiskPoolLedger(options.root);
-    this.stockKeyRoot = join(options.keyRoot, '.preprovision-keys');
-    this.stockKeys = new FilePersonVmKeyStore(this.stockKeyRoot);
-    this.stockDisk = new ApfsPersonVmDisk({
-      root: this.stockRoot,
-      keys: this.stockKeys,
-      capacityGiB: options.capacityGiB,
-      ...(options.runner && { runner: options.runner }),
-    });
+    this.stockKeyRoot = stock.keyRoot;
+    this.stockKeys = stock.keys;
+    this.stockDisk = stock.disk;
     this.imageCache = checkedPublicImageCache(
       options.imageCache,
       options.image,
@@ -253,6 +269,50 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     this.source =
       `${options.image} ${this.imageCache.manifestSha256}` +
       (template ? ` work:${template.sha256}` : '');
+  }
+
+  /** Observe only anonymous files, including after preprovision is disabled. */
+  static async verifyStockInventory(
+    options: StockStorageOptions,
+    slots: readonly DiskPoolSlot[],
+    signal: AbortSignal,
+  ) {
+    const { disk, keys } = stockStorage(options);
+    const known = new Set(
+      slots.flatMap(({ entry }) =>
+        entry?.state === 'ready' ||
+        entry?.state === 'claiming' ||
+        entry?.state === 'claim-quarantined'
+          ? [entry.ref]
+          : [],
+      ),
+    );
+    const observed = await disk.listFormalDiskIds(signal);
+    for (const ref of observed) {
+      signal.throwIfAborted();
+      const cold = disk.poolFiles({ vmId: ref, tier: 'cold' }).image;
+      if (!known.has(ref) || (await identity(cold))) return false;
+    }
+    for (const { entry } of slots) {
+      if (entry?.state !== 'ready') continue;
+      signal.throwIfAborted();
+      const { image, manifest } = disk.poolFiles(warm(entry.ref));
+      const proof = checkedStockProof(entry.proof);
+      const present = await identity(image);
+      const key = await identity(keys.filePath(entry.ref));
+      if (
+        !present ||
+        present.links !== 1n ||
+        !sameInode(present, proof.image) ||
+        !key ||
+        key.links !== 1n ||
+        !sameInode(key, proof.key) ||
+        !(await identity(manifest))
+      )
+        return false;
+    }
+    signal.throwIfAborted();
+    return true;
   }
 
   private async layout(signal: AbortSignal) {

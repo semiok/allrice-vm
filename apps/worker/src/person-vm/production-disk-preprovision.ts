@@ -90,6 +90,7 @@ export function startProductionAccountDiskPoolRefill(input: {
   let wake: (() => void) | undefined;
   let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
+  let inventoryUnverified = false;
   let pendingPause: { task: Promise<void>; finished: AbortSignal } | undefined;
   async function waitForPause(finished: AbortSignal, wait: AbortSignal) {
     wait.throwIfAborted();
@@ -150,9 +151,9 @@ export function startProductionAccountDiskPoolRefill(input: {
   }
   const work = (async () => {
     while (!signal.aborted && !failedClose) {
-      // An expired drain may reopen the Host while the old probe is still
-      // joining its SQL session. No refill can pass until its result is known.
-      if (paused || pendingPause || !requested) {
+      // Reopening foreground work cannot reopen refill while a probe owns
+      // its SQL session or while the last stock observation is unconfirmed.
+      if (paused || pendingPause || inventoryUnverified || !requested) {
         await park();
         continue;
       }
@@ -190,6 +191,7 @@ export function startProductionAccountDiskPoolRefill(input: {
         if (refill) await input.inForeground(() => refill);
         wait.throwIfAborted();
         assertCleanupConfirmed();
+        inventoryUnverified = true;
         const settled = await input
           .checkRefillSettled(wait)
           .catch((error: unknown) => {
@@ -202,6 +204,7 @@ export function startProductionAccountDiskPoolRefill(input: {
             throw error;
           });
         if (!settled) throw new PersonVmError('CLEANUP_INCOMPLETE');
+        inventoryUnverified = false;
       })().finally(() => {
         pendingPause = undefined;
         finished.abort();

@@ -259,7 +259,7 @@ it('does not start another stock refill after a probe reports unconfirmed SQL cl
   }
 });
 
-it('holds a requested refill until the timed-out pause has joined its SQL session', async () => {
+it('holds a requested refill until inventory is confirmed after a timed-out pause', async () => {
   const checking = latch();
   const releaseCheck = latch();
   const refilling = latch();
@@ -275,10 +275,10 @@ it('holds a requested refill until the timed-out pause has joined its SQL sessio
     lifetime: new AbortController().signal,
     refill,
     inForeground,
-    async checkRefillSettled() {
+    async checkRefillSettled(signal) {
       checking.resolve();
       await releaseCheck.promise;
-      wait.signal.throwIfAborted();
+      signal.throwIfAborted();
       return true;
     },
     observe: vi.fn(),
@@ -292,6 +292,10 @@ it('holds a requested refill until the timed-out pause has joined its SQL sessio
     await turn();
     expect(refill).toHaveBeenCalledOnce();
     releaseCheck.resolve();
+    await turn();
+    expect(refill).toHaveBeenCalledOnce();
+    await owner.pause(new AbortController().signal);
+    owner.resume();
     await refilling.promise;
     expect(refill).toHaveBeenCalledTimes(2);
   } finally {

@@ -54,6 +54,7 @@ import {
   type ManagedHostService,
 } from '@allrice/egress-gateway';
 import {
+  MacosPersonVmDiskPool,
   PersonVmError,
   PersonVmDiskPool,
   PersonVmService,
@@ -1907,12 +1908,11 @@ export function createProductionPersonVmHost(input: {
       if (accountWorkbench) {
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
-          refill: (signal) =>
-            diskPool.refill(signal, { retryPreflightErrors: true }),
+          refill: (signal) => diskPool.refill(signal, { lane: 'account' }),
           inForeground: (work) => diskPool.inForeground(work),
           checkRefillSettled: (signal) =>
-            diskPool.checkRefillSettled(signal, (active) =>
-              PersonVmDiskPool.readApfsStockInventory(disk, active),
+            diskPool.checkRefillSettled(signal, (slots, active) =>
+              MacosPersonVmDiskPool.verifyStockInventory(disk, slots, active),
             ),
           observe: (event) =>
             console.warn('[person-vm.account-disk-pool]', event),

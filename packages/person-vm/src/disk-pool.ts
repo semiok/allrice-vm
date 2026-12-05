@@ -1,11 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
-import { join } from 'node:path';
 import { PersonVmError } from './contract.ts';
 import {
   DiskPoolLedger,
   diskPoolSize,
-  missing,
   type DiskPoolRecord,
   type DiskPoolSlot,
 } from './disk-pool-ledger.ts';
@@ -21,7 +18,6 @@ import {
   type DiskPoolOwner,
   type DiskPoolPlatform,
 } from './disk-pool-platform.ts';
-import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 
 export type PersonVmDiskPoolOptions = Readonly<{
   platform: DiskPoolPlatform;
@@ -32,10 +28,6 @@ export type PersonVmDiskPoolOptions = Readonly<{
   cleanupTimeoutMs: number;
 }>;
 export type DiskPoolRefill = 'settled' | 'retry' | 'continue';
-type StockInventory = Readonly<{
-  refs: ReadonlySet<string>;
-  warmImages: ReadonlySet<string>;
-}>;
 type Claiming = DiskPoolClaim & { state: 'claiming' };
 type Bind = { slot: DiskPoolSlot; entry: Claiming };
 type ClaimGuard = Readonly<{
@@ -103,6 +95,8 @@ const unsettledFill = (entry: DiskPoolRecord | null) =>
   entry?.state === 'filling' ||
   entry?.state === 'retiring' ||
   (entry?.state === 'quarantined' && entry.reason === 'cleanup-unconfirmed');
+const unsettledAccountStock = (entry: DiskPoolRecord | null) =>
+  entry?.state === 'quarantined' || unsettledFill(entry);
 
 /** Storage policy only. Call claim and person-specific reads under the existing
  * per-person lease. The inventory lane is always acquired after that lease.
@@ -390,7 +384,7 @@ export class PersonVmDiskPool {
             ],
       );
       let measured: DiskPoolCapacity | undefined;
-      let mismatch: unknown;
+      let mismatch: DiskPoolInventoryMismatch | undefined;
       try {
         measured = await options.platform.readCapacity(inventory, signal);
       } catch (cause) {
@@ -408,8 +402,10 @@ export class PersonVmDiskPool {
           !measured ||
           measured.availableBytes < 0n ||
           measured.allocatedBytes < 0n
-        )
+        ) {
+          if (retryPreflightErrors && mismatch) throw mismatch;
           incomplete(mismatch);
+        }
         return measured;
       }
       slots = latest;
@@ -720,69 +716,23 @@ export class PersonVmDiskPool {
     }
   }
 
-  /** The anonymous APFS namespace is independent of refill configuration. */
-  static async readApfsStockInventory(
-    disk: Readonly<{ root: string; keyRoot: string; capacityGiB: number }>,
-    signal: AbortSignal,
-  ): Promise<StockInventory> {
-    const anonymous = new ApfsPersonVmDisk({
-      root: join(disk.root, '.preprovision-images'),
-      keys: new FilePersonVmKeyStore(join(disk.keyRoot, '.preprovision-keys')),
-      capacityGiB: disk.capacityGiB,
-    });
-    const refs = new Set(await anonymous.listFormalDiskIds(signal));
-    const warmImages = new Set<string>();
-    for (const ref of refs) {
-      signal.throwIfAborted();
-      const { image } = anonymous.poolFiles({ vmId: ref, tier: 'warm' });
-      const present = await lstat(image).catch((error: unknown) => {
-        if (!missing(error)) throw error;
-        return null;
-      });
-      if (!present) continue;
-      if (
-        !present.isFile() ||
-        present.uid !== process.getuid?.() ||
-        (present.mode & 0o7777) !== 0o600
-      )
-        incomplete();
-      warmImages.add(ref);
-    }
-    signal.throwIfAborted();
-    return { refs, warmImages };
-  }
-
   /** Confirm the durable stock state after the local refill loop is paused. */
   async checkRefillSettled(
     signal: AbortSignal,
-    readInventory: (signal: AbortSignal) => Promise<StockInventory>,
+    verifyInventory: (
+      slots: readonly DiskPoolSlot[],
+      signal: AbortSignal,
+    ) => Promise<boolean>,
   ) {
     const settled = await this.locks.withLock('fill', signal, async (fill) => {
       const { slots } = await this.readStockLedger(fill.signal, true);
-      // A failed seed can leave an anonymous disk in quarantine even when
-      // the refill loop can retry other slots.
-      if (
-        slots.some(
-          ({ entry }) => entry?.state === 'quarantined' || unsettledFill(entry),
-        )
-      )
-        return false;
-      const inventory = await readInventory(fill.signal).catch(
+      if (slots.some(({ entry }) => unsettledAccountStock(entry))) return false;
+      const confirmed = await verifyInventory(slots, fill.signal).catch(
         (cause: unknown) => {
           throw stockInspectionError(cause, fill.signal);
         },
       );
-      const known = new Set(
-        slots.flatMap(({ entry }) => (vacant(entry) ? [] : [entry!.ref])),
-      );
-      if (
-        [...inventory.refs].some((ref) => !known.has(ref)) ||
-        slots.some(
-          ({ entry }) =>
-            entry?.state === 'ready' && !inventory.warmImages.has(entry.ref),
-        )
-      )
-        return false;
+      if (!confirmed) return false;
       // A concurrent claim can move the anonymous image while we read it.
       const latest = (await this.readStockLedger(fill.signal, true)).slots;
       await fill.assertOwned();
@@ -795,10 +745,13 @@ export class PersonVmDiskPool {
 
   async refill(
     signal: AbortSignal,
-    { retryPreflightErrors = false } = {},
+    { lane = 'employee' }: { lane?: 'employee' | 'account' } = {},
   ): Promise<DiskPoolRefill> {
     const options = this.options;
     if (!options) return 'settled';
+    const retryPreflightErrors = lane === 'account';
+    const unsettledStock =
+      lane === 'account' ? unsettledAccountStock : unsettledFill;
     const delayed = () => {
       this.observe({ event: 'foreground-deferred' });
       return 'retry' as const;
@@ -816,7 +769,7 @@ export class PersonVmDiskPool {
           active,
           retryPreflightErrors,
         );
-        if (snapshot.slots.some(({ entry }) => unsettledFill(entry))) {
+        if (snapshot.slots.some(({ entry }) => unsettledStock(entry))) {
           this.observe({ event: 'interrupted-fill' });
           return 'retry';
         }
@@ -901,7 +854,7 @@ export class PersonVmDiskPool {
               retryPreflightErrors,
             );
             if (this.foreground) return null;
-            if (slots.some(({ entry }) => unsettledFill(entry))) {
+            if (slots.some(({ entry }) => unsettledStock(entry))) {
               this.observe({ event: 'interrupted-fill' });
               return null;
             }
