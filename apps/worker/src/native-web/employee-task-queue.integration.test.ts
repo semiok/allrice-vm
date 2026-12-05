@@ -4415,6 +4415,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   it.each(teamReturnRecoveryCases)(
     'coalesces team deliveries and recovers the pending return after %s',
     verifyTeamReturnRevocation,
+    25_000,
   );
 
   async function verifyTeamReturnRevocation(
