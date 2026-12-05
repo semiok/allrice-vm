@@ -21,6 +21,7 @@ const shortReadLimits = {
 };
 const shortReadTimeoutMs = 5_000;
 const transactionTimeoutMs = 4_000;
+const serverCloseMarginMs = 100;
 const shortReadQueueLimit = 32;
 
 // postgres.js accepts its parsed options as input at runtime. The public
@@ -101,7 +102,6 @@ function setShortReadTimeouts(tx: postgres.TransactionSql) {
     .unsafe(
       `set local statement_timeout = ${shortReadLimits.statementTimeoutMs};
        set local lock_timeout = ${shortReadLimits.lockTimeoutMs};
-       set local transaction_timeout = ${transactionTimeoutMs};
        set local client_connection_check_interval = 100`,
     )
     .simple();
@@ -170,6 +170,7 @@ function openShortReadConnection(options: ClientOptions, endpoint: number) {
       ...options.connection,
       // Reclaim an abandoned server transaction even if a network proxy
       // acknowledged local close and retained its upstream connection.
+      transaction_timeout: transactionTimeoutMs,
       idle_in_transaction_session_timeout: transactionTimeoutMs,
       idle_session_timeout: transactionTimeoutMs,
     },
@@ -373,8 +374,9 @@ export function createPostgresShortReadPool(
   }
 
   function release(slot: Slot) {
+    if (stopped.signal.aborted) return;
     const remaining = (slot.fencedUntil ?? 0) - performance.now();
-    if (remaining > 0 && !stopped.signal.aborted) {
+    if (remaining > 0) {
       slot.fenceTimer = setTimeout(() => {
         slot.fenceTimer = undefined;
         release(slot);
@@ -495,41 +497,51 @@ export function createPostgresShortReadPool(
     }
     const connection = slot.connection;
     let started = false;
-    let serverUntil = 0;
+    let finalizing = false;
+    let transactionUntil: number | undefined;
     let work: Promise<{ value: T }> | undefined;
     let abort!: () => void;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
+    function retireUnconfirmed() {
+      if (connection.authenticated && !slot.fencedUntil) {
+        // COMMIT or ROLLBACK may have reached PostgreSQL even if its reply
+        // did not reach us. In that case the idle session has its own limit.
+        const now = performance.now();
+        const until = finalizing
+          ? Math.max(now, transactionUntil ?? now) + transactionTimeoutMs
+          : (transactionUntil ?? now + transactionTimeoutMs);
+        slot.fencedUntil = until + serverCloseMarginMs;
+      }
+      retire(slot);
+    }
     const cancelled = new Promise<never>((_, reject) => {
       abort = () => {
         reject(active.reason);
-        // A proxy can retain the server transaction after local close. Keep
-        // its slot until the server's transaction or idle limit has elapsed.
-        if (connection.authenticated)
-          slot.fencedUntil =
-            serverUntil || performance.now() + transactionTimeoutMs + 100;
-        retire(slot);
+        retireUnconfirmed();
       };
       active.addEventListener('abort', abort, { once: true });
       if (endpoints > 1)
         startupTimer = setTimeout(() => {
-          if (connection.authenticated)
-            slot.fencedUntil = performance.now() + transactionTimeoutMs + 100;
           reject(new ShortReadStartupTimeout());
-          retire(slot);
+          retireUnconfirmed();
         }, startupTimeout).unref();
     });
     try {
       const transaction = connection.sql.begin('read only', (tx) => {
         active.throwIfAborted();
+        transactionUntil = performance.now() + transactionTimeoutMs;
         work = (async () => {
-          await connection.assertTarget(tx, active, allowPrimary);
-          await setShortReadTimeouts(tx);
-          active.throwIfAborted();
-          if (slot.ending) throw new ShortReadStartupTimeout();
-          clearTimeout(startupTimer);
-          serverUntil = performance.now() + transactionTimeoutMs;
-          started = true;
-          return { value: await read(tx, active) };
+          try {
+            await connection.assertTarget(tx, active, allowPrimary);
+            await setShortReadTimeouts(tx);
+            active.throwIfAborted();
+            if (slot.ending) throw new ShortReadStartupTimeout();
+            clearTimeout(startupTimer);
+            started = true;
+            return { value: await read(tx, active) };
+          } finally {
+            finalizing = true;
+          }
         })();
         return work;
       });
@@ -537,7 +549,8 @@ export function createPostgresShortReadPool(
       active.throwIfAborted();
       return result.value;
     } catch (error) {
-      if (!started) retire(slot);
+      if (connection.closed) retireUnconfirmed();
+      else if (!started) retire(slot);
       active.throwIfAborted();
       // Each endpoint independently authenticates and validates its TLS
       // peer. Failover ends once any caller SQL has been dispatched.
@@ -575,6 +588,13 @@ export function createPostgresShortReadPool(
       for (const slot of slots) clearTimeout(slot.fenceTimer);
       return (closing ??= Promise.allSettled([...pending]).then(async () => {
         await Promise.all(slots.map((slot) => retire(slot, true)));
+        // The process can reopen the same binding as soon as this resolves.
+        // Keep closed slots charged until any unconfirmed backend has expired.
+        const remaining = Math.max(
+          0,
+          ...slots.map((slot) => (slot.fencedUntil ?? 0) - performance.now()),
+        );
+        if (remaining > 0) await delay(Math.ceil(remaining));
       }));
     },
   };

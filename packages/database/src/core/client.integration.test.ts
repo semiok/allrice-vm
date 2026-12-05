@@ -100,7 +100,10 @@ function blackholePrimary(url: URL, primaryPort: number, onDial?: () => void) {
 async function pauseStatement(
   url: URL,
   matches: (sql: string) => boolean = () => true,
-  { keepUpstream = false }: { keepUpstream?: boolean } = {},
+  {
+    keepUpstream = false,
+    forwardStatement = false,
+  }: { keepUpstream?: boolean; forwardStatement?: boolean } = {},
 ) {
   const first = deferred<string>();
   const released = deferred();
@@ -132,7 +135,7 @@ async function pauseStatement(
     let frames = Buffer.alloc(0);
     let startup = true;
     client.on('data', (data) => {
-      if (paused) return;
+      if (paused && !forwardStatement) return;
       frames = Buffer.concat([frames, data]);
       // Forward authentication and queries until the matching SQL statement.
       for (;;) {
@@ -160,7 +163,7 @@ async function pauseStatement(
             upstream.resume();
             client.once('close', () => released.resolve());
             first.resolve(statement);
-            return;
+            if (!forwardStatement) return;
           }
         }
         upstream.write(frame);
@@ -864,6 +867,91 @@ suite('short reads on real PostgreSQL', () => {
       mode: 'on',
     });
   });
+
+  it.each(['next checkout', 'database reopen'])(
+    'retains an unconfirmed COMMIT backend through %s',
+    async (path) => {
+      const url = fixtureUrl();
+      const proxy = await pauseStatement(
+        url,
+        (statement) => statement === 'commit',
+        { keepUpstream: true, forwardStatement: true },
+      );
+      const admin = postgres(url.href, { max: 1 });
+      const source =
+        path === 'next checkout'
+          ? postgres(proxy.endpoint.href, { max: 1 })
+          : undefined;
+      vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
+      const caller = new AbortController();
+      const reason = Error('quit with an unconfirmed COMMIT');
+      const backend = deferred<number>();
+      const reading = withDatabaseShortRead(
+        caller.signal,
+        async (tx) => {
+          const [row] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          backend.resolve(row!.pid);
+          await tx`select pg_sleep(2)`;
+        },
+        source,
+      ).catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          proxy.statement,
+          reading.then(() => {
+            throw Error('Reader stopped before COMMIT was intercepted');
+          }),
+        ]);
+        const pid = await backend.promise;
+        await vi.waitFor(async () => {
+          await expect(
+            admin`select xact_start, state from pg_stat_activity where pid = ${pid}`,
+          ).resolves.toEqual([{ xact_start: null, state: 'idle' }]);
+        });
+        caller.abort(reason);
+        await expect(reading).resolves.toBe(reason);
+        await proxy.released;
+        await expect(
+          admin`select pid from pg_stat_activity where pid = ${pid}`,
+        ).resolves.toHaveLength(1);
+
+        // In the retained process case the new pool must inherit the old
+        // capacity boundary even though the close has joined the client.
+        if (!source) await closeDatabase();
+        const checkReplacement = () =>
+          withDatabaseShortRead(
+            new AbortController().signal,
+            async (tx) => {
+              const rows = await tx<{ pid: number }[]>`
+                select pid from pg_stat_activity where pid = ${pid} or pid = pg_backend_pid()`;
+              expect(rows).toHaveLength(1);
+              expect(rows[0]!.pid).not.toBe(pid);
+              return readOnlyProbe(tx);
+            },
+            source,
+          );
+        if (source)
+          await expect(checkReplacement()).rejects.toMatchObject({
+            code: 'CONNECT_TIMEOUT',
+            message: 'DATABASE_SHORT_READ_DEADLINE',
+          });
+        await expect(checkReplacement()).resolves.toEqual({
+          ready: 1,
+          mode: 'on',
+        });
+      } finally {
+        caller.abort(reason);
+        await Promise.all([
+          source?.end({ timeout: 2 }),
+          admin.end({ timeout: 2 }),
+          proxy.close(),
+        ]);
+      }
+    },
+    12_000,
+  );
 
   it('retires a live PostgreSQL query before readmission to the same slot', async () => {
     const url = fixtureUrl();

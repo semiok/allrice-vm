@@ -59,7 +59,10 @@ import {
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
 import { createStageAAccountRuntime } from '../native-web/account-runtime.js';
-import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
+import {
+  createProductionStageAAccountControl,
+  readCurrentAccountGuestSessionOrigin,
+} from '../native-web/production-account-control.js';
 import { accountGuestProviderProof } from '../native-web/account-terminal-provider.js';
 import { accountEmployeeToolPromptProof } from '../native-web/account-employee-tool-guard.js';
 import * as nativeWeb from '../native-web/owner.js';
@@ -319,6 +322,67 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       session,
     };
   }
+
+  it.each(['persisted Run dispatch', 'guest receipt'])(
+    'cancels a locked employee origin lookup for %s without waiting for the writer',
+    async (path) => {
+      const f = await setup();
+      const request = f.request(f.a.address);
+      const call = f.call(f.a);
+      await f.issue(request, call);
+      const host = { ...f.host, generation: randomUUID() };
+      const caller = new AbortController();
+      const reason = Error('model origin proof revoked');
+      const lookup = (active: AbortSignal) =>
+        path === 'persisted Run dispatch'
+          ? f.business.assertModelCall(request, call, active)
+          : readCurrentAccountGuestSessionOrigin(
+              host,
+              f.a.address.nativeSessionId,
+              active,
+            );
+      try {
+        await f.db.begin(async (writer) => {
+          await writer`lock table allrice_d_entry_employee_presets in access exclusive mode`;
+          const reading = lookup(caller.signal);
+          const outcome = reading.catch((error: unknown) => error);
+          const appName = f.db.options.connection.application_name;
+          let pid: number | undefined;
+          await vi.waitFor(async () => {
+            const [row] = await f.db<
+              { pid: number; application_name: string }[]
+            >`
+              select pid, application_name from pg_stat_activity
+              where application_name in (${appName}, ${appName + '-short-read'})
+                and wait_event_type = 'Lock'
+                and query like '%join allrice_d_entry_employee_presets%' `;
+            expect(row?.application_name).toBe(appName + '-short-read');
+            pid = row?.pid;
+          });
+          caller.abort(reason);
+          await expect(
+            Promise.race([
+              outcome,
+              delay(1_500, 'still blocked', { ref: false }),
+            ]),
+          ).resolves.toBe(reason);
+          await vi.waitFor(async () => {
+            const rows =
+              await f.db`select pid from pg_stat_activity where pid = ${pid!}`;
+            expect(rows).toHaveLength(0);
+          });
+        });
+      } finally {
+        caller.abort(reason);
+      }
+      await expect(lookup(signal)).resolves.toEqual(
+        path === 'persisted Run dispatch'
+          ? undefined
+          : expect.objectContaining({ binding: f.a.address }),
+      );
+    },
+    15_000,
+  );
 
   it('issues A5 for the real A4 Goal receipt and keeps stable per-round Runs', async () => {
     const f = await setup();
