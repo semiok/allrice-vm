@@ -67,7 +67,7 @@ const firstQualificationQuery = [
   Buffer.from('begin isolation level repeatable read read only'),
 ];
 const poll = { timeout: 5_000, interval: 25 };
-type Hold = 'startup' | 'listen' | 'qualification' | null;
+type Hold = 'startup' | 'listen' | 'qualification' | 'refill-lock' | null;
 type ScannerInput = Parameters<typeof startProductionDiskPreprovision>[0];
 
 // Both endpoints connect to real drivers. Observe only fixed query markers,
@@ -88,9 +88,11 @@ async function relay(dbUrl: URL, hold: Hold = null) {
     let markers =
       peers.length === 0 && hold === 'listen'
         ? [firstListen]
-        : peers.length === 1 && hold === 'qualification'
-          ? firstQualificationQuery
-          : [];
+        : peers.length === 0 && hold === 'refill-lock'
+          ? [Buffer.from('select pg_try_advisory_lock')]
+          : peers.length === 1 && hold === 'qualification'
+            ? firstQualificationQuery
+            : [];
     const tailSize = Math.max(...markers.map((marker) => marker.length), 1) - 1;
     let tail = Buffer.alloc(0);
     const upstream = createConnection({
@@ -454,6 +456,55 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       }
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels and joins a read-only inventory probe whose PostgreSQL lock reply stalls', async () => {
+    const { root, signal, locks, createPool, readInventory } =
+      await stockPoolFixture();
+    const proxy = await relay(databaseUrl, 'refill-lock');
+    const probeLocks = new PostgresPersonVmStore(() =>
+      createDedicatedDatabase({
+        options: { ...fixture.db.options, port: [Number(proxy.url.port)] },
+      }),
+    ).diskPoolLocks(root, { cancelReadOnAbort: true });
+    const pool = createPool();
+    const owner = startProductionAccountDiskPoolRefill({
+      lifetime: signal,
+      refill: async () => 'settled',
+      inForeground: (work) => pool.inForeground(work),
+      checkRefillSettled: (wait) =>
+        pool.checkRefillSettled(wait, readInventory, probeLocks),
+      observe: vi.fn(),
+    });
+    try {
+      const wait = new AbortController();
+      const deadline = new DOMException('Maintenance expired', 'TimeoutError');
+      const pause = owner.pause(wait.signal);
+      void pause.catch(() => {});
+      await vi.waitFor(() => expect(proxy.peers[0]?.held).toBe(true), poll);
+      const peer = proxy.peers[0]!;
+      expect((await backends(peer))[0]?.query).toContain(
+        'pg_try_advisory_lock',
+      );
+      await expect(
+        locks.withLock('fill', signal, async () => 'acquired'),
+      ).resolves.toBeUndefined();
+      wait.abort(deadline);
+      await expect(pause).rejects.toBe(deadline);
+      await closed(peer);
+      await expect(owner.pause(signal)).resolves.toBeUndefined();
+      await expect(
+        locks.withLock('fill', signal, async () => 'acquired'),
+      ).resolves.toBe('acquired');
+      await expect(owner.close()).resolves.toBeUndefined();
+    } finally {
+      try {
+        await proxy.close();
+        await owner.close();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
     }
   });
 

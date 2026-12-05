@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type postgres from 'postgres';
 import {
@@ -332,14 +333,19 @@ export class VmSqlSession {
       throw error;
     }
   }
-  async end() {
+  async end({ abortPending = false }: { abortPending?: boolean } = {}) {
     if (this.ending) return this.ending;
     this.disposing = true;
     // Close stops new steps, then joins the ACTUAL queries, not just their
     // connection-loss race. No transaction-library scope may outlive this owner.
+    const settled = Promise.allSettled([...this.pending]);
     return (this.ending = (async () => {
-      await Promise.allSettled([...this.pending]);
-      await this.client.end({ timeout: 0 });
+      if (!abortPending) await settled;
+      try {
+        await this.client.end({ timeout: 0 });
+      } finally {
+        await settled;
+      }
     })());
   }
 }
@@ -594,7 +600,10 @@ export class PostgresPersonVmStore implements PersonVmStore {
       await end();
     }
   }
-  diskPoolLocks(namespace: string): DiskPoolLocks {
+  diskPoolLocks(
+    namespace: string,
+    { cancelReadOnAbort = false }: { cancelReadOnAbort?: boolean } = {},
+  ): DiskPoolLocks {
     return {
       withLock: async (kind, signal, work) => {
         signal.throwIfAborted();
@@ -602,12 +611,20 @@ export class PostgresPersonVmStore implements PersonVmStore {
         const sql = session.client;
         const active = AbortSignal.any([signal, session.signal]);
         const key = `person-vm:disk-pool:${kind}:${namespace}`;
+        const interrupted = () => cancelReadOnAbort && signal.aborted;
+        // Only the inventory observation may end its connection to cancel
+        // a query. Mutating leases must retain their session through cleanup.
+        const abort = cancelReadOnAbort
+          ? addAbortListener(signal, () => {
+              void session.end({ abortPending: true }).catch(() => {});
+            })
+          : undefined;
         let locked = false;
         let primary: { error: unknown } | undefined;
         async function release() {
           const errors: unknown[] = [];
           try {
-            if (locked && !session.connectionFailure) {
+            if (locked && !session.connectionFailure && !interrupted()) {
               const [released] = await session.query(
                 () =>
                   sql`select pg_advisory_unlock(hashtextextended(${key},0)) as unlocked`,
@@ -618,10 +635,10 @@ export class PostgresPersonVmStore implements PersonVmStore {
                 );
             }
           } catch (error) {
-            errors.push(error);
+            if (!interrupted()) errors.push(error);
           }
           try {
-            await session.end();
+            await session.end({ abortPending: interrupted() });
           } catch (error) {
             errors.push(error);
           }
@@ -668,10 +685,14 @@ export class PostgresPersonVmStore implements PersonVmStore {
           active.throwIfAborted();
           return result;
         } catch (error) {
-          primary = { error };
-          throw error;
+          primary = { error: interrupted() ? signal.reason : error };
+          throw primary.error;
         } finally {
-          await release();
+          try {
+            await release();
+          } finally {
+            abort?.[Symbol.dispose]();
+          }
         }
       },
     };

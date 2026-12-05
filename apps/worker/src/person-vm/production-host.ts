@@ -1906,13 +1906,19 @@ export function createProductionPersonVmHost(input: {
       }).catch(() => {}); // Host close aborts and joins the inventory loop.
       const { disk } = providers.configuration;
       if (accountWorkbench) {
+        const refillProofLocks = store.diskPoolLocks(diskRoot, {
+          cancelReadOnAbort: true,
+        });
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
           refill: (signal) => diskPool.refill(signal, { lane: 'account' }),
           inForeground: (work) => diskPool.inForeground(work),
           checkRefillSettled: (signal) =>
-            diskPool.checkRefillSettled(signal, (slots, active) =>
-              MacosPersonVmDiskPool.verifyStockInventory(disk, slots, active),
+            diskPool.checkRefillSettled(
+              signal,
+              (slots, active) =>
+                MacosPersonVmDiskPool.verifyStockInventory(disk, slots, active),
+              refillProofLocks,
             ),
           observe: (event) =>
             console.warn('[person-vm.account-disk-pool]', event),

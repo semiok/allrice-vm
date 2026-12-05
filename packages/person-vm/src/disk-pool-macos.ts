@@ -109,46 +109,6 @@ function checkedStockProof(value: string) {
     invalid();
   return proof;
 }
-async function matchesStockManifest(path: string, ref: string, image: Inode) {
-  const file = await open(
-    path,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  ).catch((error: unknown) => {
-    if (!missing(error)) throw error;
-    return null;
-  });
-  if (!file) return false;
-  try {
-    const stat = await file.stat();
-    if (
-      !stat.isFile() ||
-      stat.uid !== process.getuid!() ||
-      (stat.mode & 0o7777) !== 0o600 ||
-      stat.nlink !== 1 ||
-      stat.size > 1024
-    )
-      return false;
-    const bytes = Buffer.alloc(1025);
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== stat.size) return false;
-    let receipt: unknown;
-    try {
-      receipt = JSON.parse(bytes.toString('utf8', 0, bytesRead));
-    } catch {
-      return false;
-    }
-    if (!receipt || typeof receipt !== 'object') return false;
-    const record = receipt as Record<string, unknown>;
-    return (
-      record.version === 1 &&
-      record.vmId === ref &&
-      record.device === image.device &&
-      record.inode === image.inode
-    );
-  } finally {
-    await file.close();
-  }
-}
 async function identity(
   path: string,
   strict = true,
@@ -217,7 +177,7 @@ async function syncFile(path: string) {
   }
   await syncDiskPoolDirectory(dirname(path));
 }
-async function manifest(path: string) {
+async function manifest(path: string, requireSingleLink = false) {
   const file = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -232,10 +192,14 @@ async function manifest(path: string) {
       !stat.isFile() ||
       stat.uid !== process.getuid?.() ||
       (stat.mode & 0o7777) !== 0o600 ||
+      (requireSingleLink && stat.nlink !== 1) ||
       stat.size > 1024
     )
       invalid();
-    return JSON.parse(await file.readFile('utf8')) as Inode & {
+    const bytes = Buffer.alloc(1025);
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    if (bytesRead !== stat.size) invalid();
+    return JSON.parse(bytes.toString('utf8', 0, bytesRead)) as Inode & {
       version: 1;
       vmId: string;
       poolClaimId?: string;
@@ -319,6 +283,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     signal: AbortSignal,
   ) {
     const { root, keyRoot, disk, keys } = stockStorage(options);
+    await privatePersonVmDirectory(root);
     const images = new Set<string>();
     const manifests = new Set<string>();
     const keyNames = new Set<string>();
@@ -354,9 +319,9 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       if (entry?.state !== 'ready') continue;
       signal.throwIfAborted();
       const stock = warm(entry.ref);
-      const { image, manifest } = disk.poolFiles(stock);
+      const paths = disk.poolFiles(stock);
       const proof = checkedStockProof(entry.proof);
-      const present = await identity(image);
+      const present = await identity(paths.image);
       const key = await identity(keys.filePath(entry.ref));
       if (
         !present ||
@@ -364,20 +329,25 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
         !sameInode(present, proof.image) ||
         !key ||
         key.links !== 1n ||
-        !sameInode(key, proof.key) ||
-        !(await matchesStockManifest(manifest, entry.ref, proof.image))
+        !sameInode(key, proof.key)
       )
         return false;
       try {
-        await disk.verifyOffline(stock, signal);
-      } catch (cause) {
-        signal.throwIfAborted();
+        const receipt = await manifest(paths.manifest, true);
         if (
-          cause instanceof PersonVmError &&
-          cause.code === 'CLEANUP_INCOMPLETE'
+          !receipt ||
+          receipt.version !== 1 ||
+          receipt.vmId !== entry.ref ||
+          receipt.poolClaimId !== undefined ||
+          receipt.poolSource !== undefined ||
+          !sameInode(receipt, proof.image)
         )
           return false;
-        throw cause;
+        await disk.verifyOffline(stock, signal);
+        await disk.verifyImageKey(stock, signal);
+      } catch {
+        signal.throwIfAborted();
+        return false;
       }
     }
     signal.throwIfAborted();

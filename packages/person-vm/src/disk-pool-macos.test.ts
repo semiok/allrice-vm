@@ -184,7 +184,32 @@ it('requires offline ready stock, exact receipts, and known anonymous files', as
   const receipt = await fs.readFile(manifest);
   await fs.writeFile(manifest, '');
   await expect(verify()).resolves.toBe(false);
+  await fs.writeFile(
+    manifest,
+    JSON.stringify({
+      ...JSON.parse(receipt.toString('utf8')),
+      poolClaimId: randomUUID(),
+    }),
+  );
+  await expect(verify()).resolves.toBe(false);
   await fs.writeFile(manifest, receipt);
+  await fs.chmod(stockRoot, 0o755);
+  try {
+    await expect(verify()).rejects.toMatchObject({
+      code: 'CLEANUP_INCOMPLETE',
+    });
+  } finally {
+    await fs.chmod(stockRoot, 0o700);
+  }
+  const key = join(f.keyRoot, '.preprovision-keys', ref + '.key');
+  const keyBytes = await fs.readFile(key);
+  try {
+    await fs.writeFile(key, Buffer.alloc(keyBytes.length));
+    await expect(verify()).resolves.toBe(false);
+  } finally {
+    await fs.writeFile(key, keyBytes);
+    keyBytes.fill(0);
+  }
   await fs.rename(image, saved);
   await expect(verify()).resolves.toBe(false);
   await fs.writeFile(image, 'replacement', { flag: 'wx', mode: 0o600 });

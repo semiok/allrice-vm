@@ -442,13 +442,12 @@ export class PersonVmDiskPool {
     entry: DiskPoolRecord,
     fill: DiskPoolLock,
     signal: AbortSignal,
-    beforeAppend?: () => void,
+    beforeLink?: () => Promise<void>,
   ) {
     return this.inventory(signal, async (lock) => {
       await fill.assertOwned();
       await lock.assertOwned();
-      beforeAppend?.();
-      await this.ledger.append(slot, entry, lock.signal);
+      await this.ledger.append(slot, entry, lock.signal, beforeLink);
       return { ...slot, entry, revision: slot.revision + 1 };
     });
   }
@@ -473,6 +472,7 @@ export class PersonVmDiskPool {
         ? () => {
             signal.throwIfAborted();
             if (this.foreground) throw new DiskPoolForegroundDeferred();
+            return Promise.resolve();
           }
         : undefined,
     );
@@ -731,8 +731,9 @@ export class PersonVmDiskPool {
       slots: readonly DiskPoolSlot[],
       signal: AbortSignal,
     ) => Promise<boolean>,
+    locks = this.locks,
   ) {
-    const settled = await this.locks.withLock('fill', signal, async (fill) => {
+    const settled = await locks.withLock('fill', signal, async (fill) => {
       const { slots } = await this.readStockLedger(fill.signal, true);
       if (slots.some(({ entry }) => unsettledAccountStock(entry))) return false;
       const confirmed = await verifyInventory(slots, fill.signal).catch(
