@@ -1,16 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Llm, {
+  ReasoningEffortId,
+  resolveRetryPolicy,
   type GenerateOptions,
+  type LlmRuntime,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
 import { Context } from '@deepseek-ai/cordis';
 import {
+  createDshGatewayProvider,
   GatewayLlmAdapter,
   registerManagedGatewayAdapter,
 } from './dsh-provider.ts';
 import { createNativeModelCallReferences } from './native-call-reference.ts';
-import { MODEL_CALL_REFERENCE_HEADER } from './contract.ts';
-import { modelBinding } from './gateway.fixture.ts';
+import {
+  MODEL_CALL_REFERENCE_HEADER,
+  type GatewayProvider,
+} from './contract.ts';
+import { gatewayFixture, modelBinding } from './gateway.fixture.ts';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -41,6 +48,140 @@ function input(): GenerateOptions {
     signal: new AbortController().signal,
   };
 }
+
+it.each([
+  ['assistant', 'compaction'],
+  ['assistant', 'session-title'],
+  ['compaction', 'session-title'],
+  ['session-title', undefined],
+] as const)(
+  'rejects a %s attempt with mismatched purpose %s before metering',
+  async (attemptKind, purpose) => {
+    const binding = modelBinding();
+    const provider = vi.fn<() => GatewayProvider>();
+    const f = await gatewayFixture({
+      binding: { ...binding, native: { ...binding.native, attemptKind } },
+      provider,
+    });
+    try {
+      expect(await f.collect({ ...f.input(), purpose })).toMatchObject([
+        {
+          type: 'finish',
+          reason: { kind: 'error', failure: { code: 'BINDING_INVALID' } },
+        },
+      ]);
+      expect(provider).not.toHaveBeenCalled();
+      expect(f.store.calls.size).toBe(0);
+      expect(f.store.rows.size).toBe(0);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  {
+    kind: 'session-title',
+    purpose: 'session-title',
+    reasoning: true,
+    expected: 'low',
+  },
+  {
+    kind: 'compaction',
+    purpose: 'compaction',
+    reasoning: true,
+    expected: 'low',
+  },
+  {
+    kind: 'compaction',
+    purpose: 'compaction',
+    reasoning: false,
+    expected: undefined,
+  },
+  { kind: 'assistant', purpose: undefined, reasoning: true, expected: 'xhigh' },
+] as const)(
+  'passes $kind with the exact route effort ($expected)',
+  async ({ kind, purpose, reasoning, expected }) => {
+    const base = modelBinding();
+    const selection = {
+      connectionId: 'fixture-connection',
+      reasoningEffort: 'xhigh' as const,
+    };
+    const call = {
+      ...base,
+      native: { ...base.native, attemptKind: kind },
+      accountModelSelection: selection,
+    };
+    const send = vi.fn(async function* () {
+      yield chunks.at(-1)!;
+    });
+    const prepareCall = vi.fn<LlmRuntime['prepareCall']>(async (config) => ({
+      config,
+      retryPolicy: resolveRetryPolicy(
+        { mode: 'normal', maxRetries: 0 },
+        'test',
+      ),
+      adapterDefaults: {},
+      stream: send,
+    }));
+    const readInfo = vi.fn(async () => ({
+      provider: call.provider,
+      id: call.model,
+      name: call.model,
+      ...(reasoning && {
+        reasoning: {
+          efforts: ['low', 'high', 'xhigh'].map((id) => ({
+            id: ReasoningEffortId(id),
+            name: id,
+          })),
+        },
+      }),
+    }));
+    const gateway = createDshGatewayProvider(
+      { prepareCall },
+      {
+        provider: call.provider,
+        model: call.model,
+        transport: 'sse',
+        classify: () => null,
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      readInfo,
+    );
+    const request = {
+      ...input(),
+      messages: [
+        {
+          role: 'user' as const,
+          content: [
+            {
+              type: 'text' as const,
+              text: '帮我给这个项目起个标题，再压缩成一段摘要。',
+            },
+          ],
+        },
+      ],
+      purpose,
+      reasoningEffort: ReasoningEffortId('xhigh'),
+    };
+    for await (const chunk of gateway.stream(call, request, request.signal!))
+      expect(chunk).toBe(chunks.at(-1));
+    expect(readInfo).toHaveBeenCalledTimes(purpose ? 1 : 0);
+    expect(prepareCall).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ provider: call.provider, model: call.model }),
+      request.signal,
+    );
+    expect(prepareCall.mock.calls[0]![0].reasoningEffort).toBe(expected);
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ purpose, reasoningEffort: expected }),
+    );
+    expect(call.accountModelSelection).toEqual(selection);
+  },
+);
+
 async function collect(adapter: GatewayLlmAdapter, options: GenerateOptions) {
   const result: StreamChunk[] = [];
   for await (const chunk of adapter.stream(options)) result.push(chunk);

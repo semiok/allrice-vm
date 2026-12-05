@@ -720,6 +720,96 @@ it('settles an exact claimed team return whose native turn failed before appendi
   ).toBeNull();
 });
 
+it('settles a prompt canceled while its claimed turn is compacting before the first step', () => {
+  const claim: SessionEvent = {
+    type: 'agent/inbox/spliced',
+    seq: SessionSeq(2),
+    time: 2,
+    data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+  };
+  const compaction = {
+    type: 'compaction/start',
+    seq: SessionSeq(3),
+    time: 3,
+    data: { turn: 1, compactionId: 'first-compaction' },
+  } as SessionEvent;
+  const aborted: SessionEvent = {
+    type: 'turn/end',
+    seq: SessionSeq(4),
+    time: 4,
+    data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+  };
+  expect(
+    nativeInboxFacts(
+      log([insertion, start, claim, compaction, aborted]),
+      original,
+    ),
+  ).toMatchObject({ messageId: prompt.id, cursor: 0, terminal: 'failed' });
+  expect(
+    nativeInboxFacts(log([insertion, start, claim, aborted]), original)
+      ?.terminal,
+  ).toBeNull();
+  for (const kind of ['forked', 'max-tokens'] as const) {
+    const ended = { ...aborted, data: { turn: 1, reason: { kind } } };
+    expect(
+      nativeInboxFacts(
+        log([insertion, start, claim, compaction, ended]),
+        original,
+      )?.terminal,
+    ).toBeNull();
+  }
+  const canceled: SessionEvent = {
+    ...claim,
+    data: { ...claim.data, outcome: 'canceled' },
+  };
+  expect(
+    nativeInboxFacts(
+      log([insertion, start, canceled, compaction, aborted]),
+      original,
+    )?.terminal,
+  ).toBeNull();
+  const seed: SessionEvent = {
+    type: 'session/end-seed',
+    seq: SessionSeq(1),
+    time: 1,
+    data: {},
+  };
+  const resequence = (events: SessionEvent[]) =>
+    events.map((event, seq) => ({ ...event, seq: SessionSeq(seq), time: seq }));
+  const resumed = resequence([
+    insertion,
+    seed,
+    canceled,
+    insertion,
+    start,
+    claim,
+    compaction,
+    aborted,
+  ]);
+  expect(nativeInboxFacts(log(resumed), original)).toMatchObject({
+    messageId: prompt.id,
+    cursor: 0,
+    terminal: 'failed',
+  });
+  const edit: SessionEvent = {
+    ...claim,
+    data: {
+      ...claim.data,
+      inserted: [{ ...prompt, content: [{ type: 'text', text: 'edited' }] }],
+    },
+  };
+  const editedFork = resequence([
+    insertion,
+    seed,
+    edit,
+    start,
+    claim,
+    compaction,
+    aborted,
+  ]);
+  expect(nativeInboxFacts(log(editedFork, 1), original)).toBeNull();
+});
+
 it('rejects another request, a mislabeled schedule and inherited events', () => {
   const events = [insertion, start, used, completed];
   expect(

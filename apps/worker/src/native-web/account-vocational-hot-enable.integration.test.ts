@@ -49,6 +49,7 @@ import {
   lockTeamTaskEmployee,
 } from '@allrice/database/team-task-plugin';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -331,6 +332,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       let toggleProfile: ToggleProfile | undefined;
       const issued = new Map<string, ModelCallBinding | null>();
+      const chosenEffort = ReasoningEffortId('xhigh');
       const server = createServer((request, response) => {
         void (async () => {
           if (request.url === '/v1/reference') {
@@ -586,6 +588,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const turn = modelCall && turns.get(modelCall.native.rootSessionId);
           if (modelCall && !turn) throw Error('Missing native model turn');
           if (modelCall && turn) {
+            expect(body.reasoningEffort).toBe(chosenEffort);
             const stream = new AbortController();
             response.once('close', () => stream.abort());
             const active = AbortSignal.any([signal, stream.signal]);
@@ -894,6 +897,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           id: model,
           name: model,
           toolUpdate: 'in-history' as const,
+          reasoning: {
+            defaultEffort: ReasoningEffortId('high'),
+            efforts: ['low', 'high', chosenEffort].map((id) => ({
+              id: ReasoningEffortId(id),
+              name: id,
+            })),
+          },
         },
       };
       const fixture = await setupNativeWebFixture(
@@ -1340,6 +1350,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { memory: true, vocational: true },
           AbortSignal.any([active, dispatch.signal]),
           async (scope, observer) => {
+            expect(
+              await scope.invoke(
+                {
+                  endpoint: 'session/selectModel',
+                  scopeId: issue.scopeId,
+                  args: TYPERT_REMOTE.methods['session/selectModel']
+                    .input({ strict: true })
+                    .create()
+                    .parse({
+                      request: {
+                        sessionId: root.nativeSessionId,
+                        provider: adapter.provider,
+                        model,
+                        reasoningEffort: chosenEffort,
+                      },
+                    }),
+                },
+                active,
+              ),
+            ).toMatchObject({
+              value: { selected: { reasoningEffort: chosenEffort } },
+            });
             const prompt = TYPERT_REMOTE.methods['session/prompt']
               .input({ strict: true })
               .create()
