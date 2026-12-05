@@ -69,6 +69,7 @@ export async function createProductionModelRouting(
           reasoningEffort: fallback.reasoningEffort,
         }
       : undefined;
+  const scoped = config !== undefined || accountModelSelection !== undefined;
   const runtimes: Runtime[] = [fallback];
   const definitions = new Map<string, ModelRouteKey>([
     ['default', fallback.route],
@@ -225,7 +226,7 @@ export async function createProductionModelRouting(
     }
     const providers = new Map(
       runtimes.map(
-        ({ route, llm, transport, scopeStream }) =>
+        ({ route, llm, transport, scopeStream, readCatalogModelMetadata }) =>
           [
             route,
             createDshGatewayProvider(
@@ -234,7 +235,9 @@ export async function createProductionModelRouting(
               transport.fetchOwned,
               transport.beforeDispatch,
               scopeStream,
-              transport.confirmClosed,
+              scoped ? transport.confirmClosed : undefined,
+              async (signal) =>
+                (await readCatalogModelMetadata(signal)).modelInfo,
             ),
           ] as const,
       ),
@@ -337,7 +340,7 @@ export async function createProductionModelRouting(
     return {
       fallback,
       close,
-      scoped: config !== undefined || accountModelSelection !== undefined,
+      scoped,
       accountModelSelection,
       offersOpenAiSolHigh,
       readAccountSearchSlot: accountSearch?.readSearchSlot,

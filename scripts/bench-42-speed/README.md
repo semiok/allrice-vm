@@ -1,6 +1,6 @@
 # 4.2 B0 隔离配对测速
 
-从 Chromium 的实际发送按钮操作同代 DSH Web 和 AllRice 账号工作台。两侧使用同一 Chromium 二进制和配置，各自启动进程，避免一侧的页面加载改变另一侧的渲染状态。当前用例是普通聊天的短答和正常长度答复。工具集中在本目录，隔离环境的原生 inbox 与 provider 观测通过显式 Node preload 启用。
+从 Chromium 的实际发送按钮操作同代 DSH Web 和 AllRice 账号工作台。两侧使用同一 Chromium 二进制和配置，各自启动进程，避免一侧的页面加载改变另一侧的渲染状态。用例覆盖普通聊天的短答和正常长度答复，以及创建定时任务。隔离环境的原生 inbox、模型调用和 provider 观测通过显式 Node preload 启用。
 
 ## 运行
 
@@ -18,7 +18,7 @@ node --import tsx scripts/bench-42-speed/bench-42-speed.ts \
   --browser /absolute/chromium --out /absolute/new-evidence
 ```
 
-原生单跑用 `--engine native-dsh`，AllRice 单跑用 `--engine allrice`。正式暖态档使用 `--warmup 30 --runs 200 --concurrency 1,4`。每档分别预热和测量。每个并发批次按 `--seed` 随机决定两边的先后，同批两边等宽，实际不足额的尾批单独统计。同一 seed 和用例的样本正文可复跑。并发 8 作为竞争组。短答和正常长度用 `--case chat-short` 或 `--case chat-normal` 分开运行。
+原生单跑用 `--engine native-dsh`，AllRice 单跑用 `--engine allrice`。正式暖态档使用 `--warmup 30 --runs 200 --concurrency 1,4`。每档分别预热和测量。每个并发批次按 `--seed` 随机决定两边的先后，同批两边等宽，实际不足额的尾批单独统计。同一 seed 和用例的样本正文可复跑。并发 8 作为竞争组。用 `--case chat-short`、`--case chat-normal` 或 `--case schedule-create` 分开运行。默认为 `--probe heavy`，保留 PG 连接及断开日志并记录 SQL 和长锁等待。`--probe light` 关闭这些 PG 日志和驱动探针，保留链路时标与 A4 提交证据，仅用于旁证。两档的 provider 空闲超时均为 5 秒。
 
 ## 隔离实例
 
@@ -35,5 +35,8 @@ M1 夹具每轮创建候选 SHA 的临时 checkout，从本机 pnpm store 离线
 - Chromium 以实际可信点击为零点。仅观察同一 native turn 的可见 assistant 正文，连续两帧确认首字和终帧。终点还要求 Chromium 收到对应的原生 completed，并看到正确全文、回合尾及可用编辑器。浏览器时延、同机 Node 单调时标和 PG 提交时标分别标注来源。
 - `gate.json`、`paired.csv`、`summary.md` 给出每档计划样本数、成功率、每对的差值、最近秩 P50/P95 及 95% bootstrap 区间。重采样保留同批全部配对。失败、超时和缺腿计入成功率分母，正文失配与并发未确认会削减有效配对覆盖。已开始计时的超时端点使用浏览器实际观测时长作为下界，未发出 prompt RPC 的样本单列。每批完成或确认中止后才送下一批。暖态正式档要求成功率至少 99%，绝对和配对延迟都达标。计划样本的时延上下界或配对区间跨门限时进入复核。
 - PostgreSQL 用同一隔离库的认证连接和断开日志计算物理连接，包括已存连接、期间新开、关闭和峰值，以 backend session ID 区分。只读标记连接从统计中排除。原生侧无 PG。`provider-connections.jsonl` 覆盖原始 TCP 建连、TLS 握手和断开，包括未完成握手或未发出 HTTP 请求的连接。报告绑定候选 SHA、tree、锁文件、DSH、codec、Chromium、机器与运行矩阵。首次样本失败会尽量留截图，所有样本留存固定技术状态和时标。
+- 定时 fixture 首次回放 `schedule_create` 的参数增量，第二次回放确认文案，并用发出的调用 ID 核对浏览器工具回执和确认请求。浏览器分别记录同一回合的结构化 `tool/result` 帧和同一张真实任务卡连续可见的两帧。测量完成后关闭原连接，在新上下文通过原生 `schedule/list` 验证。随后重启持有定时存储的 DSH 进程，AllRice 保留隔离 VM 和盘，验证原 job 退出和新 job 进入运行态，再用新连接读取。按原批次及配对顺序发读，记录实际并发重叠。用原会话、任务 ID、标题、内容和下次执行时间核对唯一记录。读取计时从浏览器发起请求到解析完整响应，重启及连接就绪单列。小矩阵使用两小时，中长矩阵按计划延长触发时刻。四个端点独立用 P95 12 秒和同对 Δ P95 1.2 秒判定，整对成功需同一对四项均有效。断腿计入计划分母，`schedule-durability.jsonl` 保存逐笔读回。
+- `trace-segments.jsonl` 按真实浏览器请求、Worker 绑定的 nativeCallId 和已受理的 provider wire 串接。reference 仅保留散列，用于对齐 Guest 解析和 Worker 写帧。Guest 与宿主各自使用单调时钟，跨时钟转发显示可证的上下界。Worker 探针仅在隔离进程内装载，退出前收集 Guest 侧观测。未签发 reference 的失败可按已解析的专属空会话对应回样本，无法绑定的失败与锁日志另存。`trace-summary.md` 提供分段覆盖和分位数。
+- PG checkout 从 Worker 驱动向池取连接计到取得连接。SQL 记录驱动排队和发起查询到 ReadyForQuery 的时长，使用 PostgreSQL 服务端长锁日志（默认 1 秒）和唯一 backend PID 归属锁等待。PG 内容、模型请求、reference 和原生调用 ID 的原文不会写入探针日志。事件循环延迟是同一 Worker 的公共时间窗口，逐样本报告重叠窗口。
 
 退出码 `0` 表示本档通过且资源回收已确认，`1` 表示失败或门限待复核，`2` 表示参数或产物错误。输出必须是新目录，原结果始终保留。

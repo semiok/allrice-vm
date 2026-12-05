@@ -1,6 +1,8 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { constants, createReadStream } from 'node:fs';
 import {
   appendFile,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -10,6 +12,7 @@ import {
 } from 'node:fs/promises';
 import { arch, cpus, platform, release, totalmem } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Browser } from '../../apps/web/node_modules/playwright-core';
 import {
@@ -20,6 +23,7 @@ import {
 import type { Lane } from './browser.ts';
 import {
   connectionSummary,
+  monoMs,
   outputFor,
   startProvider,
 } from './bench-42-provider-fixture.ts';
@@ -51,53 +55,99 @@ import {
   optionsFrom,
   promptFor,
   route,
+  scheduleDelay,
 } from './contracts.ts';
 import type { Engine, Options, Slot } from './contracts.ts';
 import { nativeDsh } from './native-dsh.ts';
 import { repository, wireEnvironment, wireLog } from './owner.ts';
-import type { Owner, OwnerInput } from './owner.ts';
+import type { ConfirmRestart, Owner, OwnerInput } from './owner.ts';
 import { startPostgres } from './postgres.ts';
 import type { BenchPostgres } from './postgres.ts';
 import { exec } from './sandbox.ts';
 import { createM1AllRiceOwner } from './fixtures/m1-owner.mjs';
+import { concurrentScheduleReads } from './schedule.ts';
+import type { ScheduleRead } from './schedule.ts';
+import {
+  guestEvents,
+  pgLockEvents,
+  segmentedTraces,
+  traceSummary,
+} from './trace-report.ts';
+import type { ClockBridge, WireEvent, WorkerEvent } from './trace-report.ts';
 
 const help = [
   'bench-42-speed.ts --out <new absolute directory> [--engine paired|native-dsh|allrice]',
   '  [--person-vm-template <private JSON>] [--pg-bin <PostgreSQL 17 bin directory>] [--browser <Chromium>]',
-  '  [--case chat-short|chat-normal] [--heat warm|cold] [--seed 42] [--timeout-ms 45000]',
+  '  [--case chat-short|chat-normal|schedule-create] [--heat warm|cold]',
+  '  [--probe heavy|light] [--seed 42] [--timeout-ms 45000]',
   '  Smoke defaults to --warmup 1 --runs 3 --concurrency 1.',
   '  P0 profile uses --warmup 30 --runs 200 --concurrency 1,4.',
 ].join('\n');
 
 const keyOf = (id: string) =>
   createHash('sha256').update(id).digest('hex').slice(0, 24);
-type WireEvent = {
-  stage: string;
-  wire?: string;
-  trace?: string;
-  requestId?: string;
+type ClientEvidence = ProviderReceipt & {
   atMonoMs: number;
+  nativeCallKey?: string;
 };
-type ClientEvidence = ProviderReceipt & { atMonoMs: number; trace?: string };
 type Leg = {
   sample: Sample;
   lane?: Lane;
   measurement?: Awaited<ReturnType<Lane['prepare']>>;
   guestAckMonoMs?: number;
+  failedAtMonoMs?: number;
+};
+type ScheduledSession = { sample: Sample; session: string };
+type ObservedFailure = Pick<
+  Sample,
+  'trace' | 'index' | 'phase' | 'concurrency' | 'engine'
+> & {
+  stage: string;
+  failure?: string;
 };
 
 async function wireEvents(root: string, engine: Engine) {
-  const text = await readFile(wireLog(root, engine), 'utf8').catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return '';
-      throw error;
-    },
-  );
+  return jsonLines<WireEvent>(await optionalFile(wireLog(root, engine)));
+}
+
+function optionalFile(path: string) {
+  return readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  });
+}
+
+function jsonLines<T>(text: string) {
   return text
     .slice(0, text.lastIndexOf('\n') + 1)
     .split('\n')
     .filter(Boolean)
-    .map((line) => JSON.parse(line) as WireEvent);
+    .map((line) => JSON.parse(line) as T);
+}
+
+async function readWorkerTrace(path: string) {
+  const events: WorkerEvent[] = [];
+  const stream = createReadStream(path, { encoding: 'utf8' });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of lines)
+      if (line) events.push(JSON.parse(line) as WorkerEvent);
+    return events;
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
+}
+
+function clockBridge(): ClockBridge {
+  const before = monoMs();
+  const hostEpochMs = Date.now();
+  const after = monoMs();
+  return {
+    hostEpochMs,
+    hostMonoMs: (before + after) / 2,
+    uncertaintyMs: 1 + (after - before) / 2,
+  };
 }
 
 async function prepareUi(
@@ -105,6 +155,7 @@ async function prepareUi(
   engine: Engine,
   slot: Slot,
   options: Options,
+  delaySeconds: number | undefined,
   concurrency: number,
   width: number,
   order: number,
@@ -113,6 +164,7 @@ async function prepareUi(
 ): Promise<Leg> {
   const sample: Sample = {
     engine,
+    scenario: options.scenario,
     trace: slot.trace,
     phase: slot.phase,
     index: slot.index,
@@ -128,15 +180,17 @@ async function prepareUi(
     stop.throwIfAborted();
     check(lane, 'browser-lane-unavailable');
     leg.measurement = await lane.prepare(
-      promptFor(options.scenario, slot.trace),
-      outputFor(options.scenario),
+      promptFor(options.scenario, slot.trace, delaySeconds),
+      outputFor(options.scenario, delaySeconds),
       seen.has(lane.session),
       preparation,
+      delaySeconds,
     );
     check(!seen.has(leg.measurement.session), 'concurrency-root-reused');
     seen.add(leg.measurement.session);
     sample.sessionKey = keyOf(leg.measurement.session);
   } catch (error) {
+    leg.failedAtMonoMs = monoMs();
     sample.failure = failureCode(error);
     sample.status = sample.failure === 'timeout' ? 'timeout' : 'failed';
     if (Object.keys(preparation).length) sample.preparation = preparation;
@@ -144,6 +198,20 @@ async function prepareUi(
     leg.measurement = undefined;
   }
   return leg;
+}
+
+function measuredWithin(browser: Sample['browser'], options: Options) {
+  if (!finishedWithin(browser, options.timeoutMs)) return false;
+  if (options.scenario !== 'schedule-create') return true;
+  const receipt = browser?.schedule?.receipt?.elapsedMs;
+  const paint = browser?.schedule?.paintedMs;
+  return (
+    receipt !== undefined &&
+    paint !== undefined &&
+    receipt >= 0 &&
+    paint >= 0 &&
+    Math.max(receipt, paint) <= options.timeoutMs
+  );
 }
 
 async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
@@ -162,7 +230,7 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
       if (attempt.error) throw new BenchError(attempt.error);
       sample.browser = (await measurement.marks(timer)) ?? sample.browser;
       if (attempt.error) throw new BenchError(attempt.error);
-      if (finishedWithin(sample.browser, options.timeoutMs)) {
+      if (measuredWithin(sample.browser, options)) {
         sample.status = 'ok';
         break;
       }
@@ -170,18 +238,19 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
     }
   } catch (error) {
     const failure = failureCode(error);
+    const failedAtMonoMs = monoMs();
     const finalRead = AbortSignal.any([stop, AbortSignal.timeout(2_000)]);
-    sample.browser =
-      (await measurement.marks(finalRead).catch(() => undefined)) ??
-      sample.browser;
+    await measurement.marks(finalRead).catch(() => {});
+    sample.browser = measurement.snapshot() ?? sample.browser;
     if (
       !stop.aborted &&
       failure === 'timeout' &&
       !measurement.attempt.error &&
-      finishedWithin(sample.browser, options.timeoutMs)
+      measuredWithin(sample.browser, options)
     ) {
       sample.status = 'ok';
     } else {
+      leg.failedAtMonoMs = failedAtMonoMs;
       sample.failure = failure;
       sample.status = sample.failure === 'timeout' ? 'timeout' : 'failed';
     }
@@ -191,7 +260,12 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   }
 }
 
-function finalizeLeg(leg: Leg, provider: ProviderFixture, wire: WireEvent[]) {
+function finalizeLeg(
+  leg: Leg,
+  provider: ProviderFixture,
+  wire: WireEvent[],
+  options: Options,
+) {
   const { sample } = leg;
   const requestId = leg.measurement?.attempt.requestId;
   const droppedAt = sample.providerDisconnectedMonoMs;
@@ -222,29 +296,65 @@ function finalizeLeg(leg: Leg, provider: ProviderFixture, wire: WireEvent[]) {
     }
     const nativeError = leg.measurement?.attempt.error;
     const taskState = sample.a4?.state;
+    if (
+      options.scenario === 'schedule-create' &&
+      sample.browser?.foreground &&
+      sample.browser.nativeTurnBound
+    )
+      sample.schedule = sample.browser.schedule;
     if (nativeError || taskState === 'failed' || taskState === 'cancelled') {
       sample.status = 'failed';
       sample.failure ??= nativeError ?? 'a4-' + taskState;
+      leg.failedAtMonoMs ??= monoMs();
     }
-    if (sample.status !== 'ok') return;
     const attempt = sample.provider[0];
+    const scheduled = options.scenario === 'schedule-create';
+    const evidence = sample.schedule;
+    const receipt = evidence?.receipt;
+    const issued = attempt?.scheduleCall;
+    const confirmation = sample.provider[1]?.scheduleReceipt;
+    if (
+      evidence &&
+      receipt &&
+      issued &&
+      attempt?.deltaKind === 'tool' &&
+      receipt.toolCallId === issued.callId + '|' + issued.itemId
+    )
+      evidence.receiptBound = true;
+    if (sample.status !== 'ok') return;
+    const expected = scheduled ? 2 : 1;
     check(
-      clientWrites.length === 1 &&
-        clientWrites[0]?.wire === attempt?.wire &&
-        sample.providerClientAttempts.length === 1 &&
-        sample.providerClientAttempts[0] === attempt?.wire,
+      clientWrites.length === expected &&
+        sample.providerClientAttempts.length === expected &&
+        sample.provider.every(
+          ({ wire }, index) =>
+            clientWrites[index]?.wire === wire &&
+            sample.providerClientAttempts?.[index] === wire,
+        ),
       'provider-wire-attempt-mismatch',
     );
     check(
-      sample.provider.length === 1 &&
-        attempt?.status === 'completed' &&
-        attempt.firstBodyWriteMonoMs !== undefined &&
-        attempt.receivedBodyMonoMs !== undefined &&
-        attempt.firstDeltaMonoMs !== undefined &&
-        attempt.eofMonoMs !== undefined &&
-        attempt.firstDeltaMonoMs >= attempt.firstBodyWriteMonoMs,
+      attempt &&
+        sample.provider.length === expected &&
+        sample.provider.every(
+          (part) =>
+            part.status === 'completed' &&
+            part.firstBodyWriteMonoMs !== undefined &&
+            part.receivedBodyMonoMs !== undefined &&
+            part.firstDeltaMonoMs !== undefined &&
+            part.eofMonoMs !== undefined &&
+            part.firstDeltaMonoMs >= part.firstBodyWriteMonoMs,
+        ),
       'provider-timeline-unconfirmed',
     );
+    if (scheduled)
+      check(
+        evidence?.receiptBound &&
+          receipt &&
+          confirmation?.id === receipt.id &&
+          confirmation.scheduledAt === receipt.scheduledAt,
+        'schedule-receipt-binding-unconfirmed',
+      );
     if (droppedAt !== undefined)
       check(
         provider.openedAfter(attempt.connection, droppedAt) && !attempt.reused,
@@ -262,6 +372,7 @@ function finalizeLeg(leg: Leg, provider: ProviderFixture, wire: WireEvent[]) {
         'a4-claim-or-native-receipt-unconfirmed',
       );
   } catch (error) {
+    leg.failedAtMonoMs ??= monoMs();
     sample.failure ??= failureCode(error);
     if (sample.status === 'ok')
       sample.status = sample.failure === 'timeout' ? 'timeout' : 'failed';
@@ -293,13 +404,17 @@ async function drainLeg(
             ['succeeded', 'failed', 'cancelled'].includes(
               sample.a4?.state ?? '',
             )
-          )
+          ) {
+            if (sample.a4?.state !== 'succeeded')
+              leg.failedAtMonoMs ??= monoMs();
             return true;
+          }
         } else if (attempt.endedMonoMs !== undefined) return true;
       }
       await delay(65, undefined, { signal: stop });
     }
   } catch (error) {
+    leg.failedAtMonoMs ??= monoMs();
     sample.failure ??= failureCode(error);
     if (sample.status === 'ok') sample.status = 'failed';
     return false;
@@ -367,6 +482,16 @@ function spans({ sample, guestAckMonoMs }: Leg, timeoutMs: number) {
       browser?.nativeTerminalElapsedMs,
     ),
     ...span('ui.native_ack_received', 'chromium-elapsed', browser?.ackMs),
+    ...span(
+      'schedule.tool_result',
+      'chromium-elapsed',
+      sample.schedule?.receipt?.elapsedMs,
+    ),
+    ...span(
+      'schedule.card_painted',
+      'chromium-elapsed',
+      sample.schedule?.paintedMs,
+    ),
     ...span(
       'native.terminal_observed',
       'host-monotonic',
@@ -436,16 +561,46 @@ async function run(options: Options, signal: AbortSignal) {
   let stock: Awaited<ReturnType<typeof nativeDsh>> | undefined;
   let candidate: ReturnType<Owner['runtime']> | undefined;
   const samples: Sample[] = [],
+    scheduled: ScheduledSession[] = [],
     pg: PgWindow[] = [],
     cleanup: string[] = [];
   const writes: ClientEvidence[] = [],
     fetches: ClientEvidence[] = [],
     rejected: ClientEvidence[] = [];
+  const wireTrace: WireEvent[] = [];
+  const clocks = new Map<string, ClockBridge>([['run', clockBridge()]]);
+  let workerTrace: WorkerEvent[] = [];
+  let guestTrace: ReturnType<typeof guestEvents> = [];
+  let lockTrace: ReturnType<typeof pgLockEvents> = [];
+  let guestTraceFailure: string | undefined;
+  let guestTraceCollected = false;
+  const collectGuest = async () => {
+    if (
+      !owner ||
+      !candidate ||
+      guestTraceCollected ||
+      !samples.some(
+        (sample) => sample.engine === 'allrice' && sample.requestKey,
+      )
+    )
+      return;
+    guestTraceCollected = true;
+    try {
+      guestTrace = guestEvents(
+        await owner.collectGuestTrace(AbortSignal.timeout(45_000)),
+      );
+    } catch (error) {
+      guestTraceFailure = failureCode(error);
+    }
+  };
   let sha = '',
     tree = '',
     chrome = '',
     lockSha256 = '',
     setupFailure: string | undefined;
+  let firstObservedFailure: ObservedFailure | undefined;
+  const delaySeconds =
+    options.scenario === 'schedule-create' ? scheduleDelay(options) : undefined;
   let unexpectedBrowserPrompt = false;
   const onUnexpectedPrompt = () => {
     unexpectedBrowserPrompt = true;
@@ -461,6 +616,19 @@ async function run(options: Options, signal: AbortSignal) {
   };
   const save = (name: string, data: string) =>
     writeFile(join(options.out, name), data, { flag: 'wx', mode: 0o600 });
+  const failureAt = (
+    sample: Sample,
+    stage: string,
+    failure = sample.failure,
+  ): ObservedFailure => {
+    const { trace, index, phase, concurrency, engine } = sample;
+    return { trace, index, phase, concurrency, engine, stage, failure };
+  };
+  const saveFirst = async (failure: ObservedFailure) => {
+    if (firstObservedFailure) return;
+    firstObservedFailure = failure;
+    await save('first-failure.json', JSON.stringify(failure, null, 2) + '\n');
+  };
   let phaseStart:
     | { concurrency: number; width: number; phase: Slot['phase']; log: string }
     | undefined;
@@ -497,13 +665,19 @@ async function run(options: Options, signal: AbortSignal) {
       'workspace.json',
       JSON.stringify({ runId, sha, recoveryRoot: root }, null, 2) + '\n',
     );
-    provider = await startProvider(root, options.scenario);
+    provider = await startProvider(root, options.scenario, delaySeconds);
     await save(
       'provider-script.json',
       JSON.stringify({ route, ...provider.script }, null, 2) + '\n',
     );
     if (options.engine !== 'native-dsh')
-      database = await startPostgres(root, options.pgBin!, runId, signal);
+      database = await startPostgres(
+        root,
+        options.pgBin!,
+        runId,
+        signal,
+        options.probe,
+      );
     const input: OwnerInput = {
       root,
       evidence: options.out,
@@ -513,7 +687,13 @@ async function run(options: Options, signal: AbortSignal) {
       wire(engine, runtime) {
         const existing = wire.get(engine);
         if (existing) return existing;
-        const configured = wireEnvironment(root, engine, provider!, runtime);
+        const configured = wireEnvironment(
+          root,
+          engine,
+          provider!,
+          options.probe,
+          runtime,
+        );
         wire.set(engine, configured);
         return configured;
       },
@@ -557,8 +737,6 @@ async function run(options: Options, signal: AbortSignal) {
       'native-dsh': new Set<string>(),
       allrice: new Set<string>(),
     };
-    const firstFailure = (sample: Sample) =>
-      !samples.some(({ status }) => status !== 'ok') && sample.status !== 'ok';
     for (const batch of batches(options)) {
       signal.throwIfAborted();
       const phase = batch.slots[0]!.phase;
@@ -623,7 +801,10 @@ async function run(options: Options, signal: AbortSignal) {
         };
       }
       for (const slot of batch.slots)
-        provider.expect(slot.trace, promptFor(options.scenario, slot.trace));
+        provider.expect(
+          slot.trace,
+          promptFor(options.scenario, slot.trace, delaySeconds),
+        );
       for (const [order, engine] of batch.order.entries()) {
         const legs: Leg[] = [];
         for (const slot of batch.slots) {
@@ -634,6 +815,7 @@ async function run(options: Options, signal: AbortSignal) {
               engine,
               slot,
               options,
+              delaySeconds,
               batch.concurrency,
               batch.width,
               order,
@@ -666,21 +848,37 @@ async function run(options: Options, signal: AbortSignal) {
         const observationEndConfirmed = (
           await Promise.allSettled(legs.map((leg) => leg.measurement?.end()))
         ).every(({ status }) => status === 'fulfilled');
+        for (const { sample, measurement } of legs)
+          sample.browser = measurement?.snapshot() ?? sample.browser;
         const overlap =
           prepared && overlappingSubmissions(legs.map(({ sample }) => sample));
         const events = await wireEvents(root, engine);
-        let firstFailurePage: Lane['page'] | undefined;
         for (const leg of legs) {
+          clocks.set(engine + ':' + leg.sample.trace, clockBridge());
           leg.sample.concurrentSubmissions = overlap;
           leg.sample.providerDisconnectedMonoMs = droppedAt;
-          finalizeLeg(leg, provider, events);
-          if (firstFailure(leg.sample)) firstFailurePage = leg.lane?.page;
+          finalizeLeg(leg, provider, events, options);
           samples.push(leg.sample);
+          if (leg.measurement && options.scenario === 'schedule-create')
+            scheduled.push({
+              sample: leg.sample,
+              session: leg.measurement.session,
+            });
         }
         await append(
           'runs.jsonl',
           legs.map(({ sample }) => sample),
         );
+        const first =
+          !firstObservedFailure &&
+          legs
+            .filter(({ sample }) => sample.status !== 'ok')
+            .sort(
+              (a, b) =>
+                (a.failedAtMonoMs ?? Infinity) - (b.failedAtMonoMs ?? Infinity),
+            )[0];
+        if (first) await saveFirst(failureAt(first.sample, 'creation'));
+        const firstFailurePage = first ? first.lane?.page : undefined;
         await append(
           'spans.jsonl',
           legs.map((leg) => spans(leg, options.timeoutMs)).flat(),
@@ -714,6 +912,188 @@ async function run(options: Options, signal: AbortSignal) {
         );
       }
     }
+    if (options.scenario === 'schedule-create') {
+      await endPhase();
+      await collectGuest();
+      for (const lane of lanes.values()) await lane.close();
+      const bySample = new Map(
+        scheduled.map((row) => [
+          row.sample.engine + ':' + row.sample.trace,
+          row,
+        ]),
+      );
+      let firstReadFailure = false;
+      for (const stage of ['reconnected', 'restarted'] as const) {
+        const replay = new Map<Engine, Lane>();
+        const unavailable = new Map<Engine, string>();
+        const connect = async (
+          engine: Engine,
+          confirm?: ConfirmRestart,
+          opening = AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
+        ) => {
+          const started = performance.now();
+          const lane = await openLane(
+            await engineBrowser(engine),
+            network,
+            engine,
+            engine === 'allrice' ? await owner!.target(engine) : stock!.target,
+            paintProbe,
+            signal,
+            onUnexpectedPrompt,
+            opening,
+          );
+          const readyAt = performance.now();
+          replay.set(engine, lane);
+          await append('schedule-joins.jsonl', [
+            { engine, stage, elapsedMs: readyAt - started },
+          ]);
+          if (confirm)
+            await append('schedule-restarts.jsonl', [
+              { engine, ...(await confirm(opening, readyAt)) },
+            ]);
+          return lane;
+        };
+        try {
+          for (const engine of readyOrder) {
+            if (!scheduled.some((row) => row.sample.engine === engine))
+              continue;
+            const active = AbortSignal.any([
+              signal,
+              AbortSignal.timeout(240_000),
+            ]);
+            try {
+              const confirm =
+                stage === 'restarted'
+                  ? engine === 'allrice'
+                    ? await owner!.restart(active)
+                    : await stock!.restart(active)
+                  : undefined;
+              await connect(engine, confirm, active);
+            } catch (error) {
+              unavailable.set(engine, failureCode(error));
+            }
+          }
+          for (const batch of batches(options)) {
+            for (const engine of batch.order) {
+              const rows = batch.slots.flatMap(
+                (slot) => bySample.get(engine + ':' + slot.trace) ?? [],
+              );
+              if (!rows.length) continue;
+              signal.throwIfAborted();
+              let lane = replay.get(engine);
+              let failure = unavailable.get(engine);
+              if (!failure && lane?.page.isClosed()) {
+                await lane.close();
+                try {
+                  lane = await connect(engine);
+                } catch (error) {
+                  lane = undefined;
+                  failure = failureCode(error);
+                }
+              }
+              let results: (ScheduleRead | undefined)[] = [];
+              let closeUnconfirmed = false;
+              if (!failure && lane) {
+                try {
+                  const outcome = await lane.readSchedules(
+                    rows.map(({ session, sample }) => ({
+                      session,
+                      receipt: sample.schedule?.receiptBound
+                        ? sample.schedule.receipt
+                        : undefined,
+                    })),
+                    options.timeoutMs,
+                  );
+                  results = outcome.reads;
+                  failure = outcome.interruption;
+                  closeUnconfirmed = outcome.closeUnconfirmed;
+                } catch (error) {
+                  failure = failureCode(error);
+                }
+              }
+              const concurrent = concurrentScheduleReads(
+                batch.width,
+                results.flatMap((read) => read ?? []),
+              );
+              const outcomes = rows.map(({ sample }, index) => ({
+                sample,
+                result: results[index],
+              }));
+              for (const { sample, result } of outcomes.sort(
+                (a, b) =>
+                  (a.result?.failedEpochMs ??
+                    a.result?.endedEpochMs ??
+                    Infinity) -
+                  (b.result?.failedEpochMs ??
+                    b.result?.endedEpochMs ??
+                    Infinity),
+              )) {
+                const reason =
+                  result?.failure ??
+                  (!result
+                    ? (failure ?? 'schedule-durable-connection-unconfirmed')
+                    : undefined);
+                const checkFailure =
+                  reason ??
+                  (!concurrent
+                    ? 'schedule-read-overlap-unconfirmed'
+                    : undefined);
+                const evidence = (sample.schedule ??= {});
+                if (result) evidence[stage] = { ...result, concurrent };
+                if (checkFailure) evidence.failure ??= checkFailure;
+                await append('schedule-durability.jsonl', [
+                  {
+                    trace: sample.trace,
+                    index: sample.index,
+                    phase: sample.phase,
+                    engine,
+                    stage,
+                    concurrency: batch.concurrency,
+                    width: batch.width,
+                    order: batch.order.indexOf(engine),
+                    taskId: evidence.receiptBound
+                      ? evidence.receipt?.id
+                      : undefined,
+                    result: evidence[stage],
+                    failure: checkFailure,
+                  },
+                ]);
+                if (checkFailure && !firstReadFailure) {
+                  firstReadFailure = true;
+                  const witness = failureAt(sample, stage, checkFailure);
+                  await saveFirst(witness);
+                  await save(
+                    'first-schedule-read-failure.json',
+                    JSON.stringify(witness, null, 2) + '\n',
+                  );
+                  if (!closeUnconfirmed && !lane?.page.isClosed())
+                    await lane?.page
+                      .screenshot({
+                        path: join(
+                          options.out,
+                          'first-schedule-read-failure.png',
+                        ),
+                        timeout: 2500,
+                      })
+                      .catch(() => {});
+                }
+              }
+              // Keep the interrupted batch evidence before stopping a run
+              // whose previous browser requests cannot be proven quiescent.
+              check(!closeUnconfirmed, 'schedule-read-quiescence-unconfirmed');
+            }
+          }
+        } finally {
+          const closed = await Promise.allSettled(
+            [...replay.values()].map((lane) => lane.close()),
+          );
+          check(
+            closed.every(({ status }) => status === 'fulfilled'),
+            'schedule-read-quiescence-unconfirmed',
+          );
+        }
+      }
+    }
   } catch (error) {
     setupFailure = failureCode(error);
   } finally {
@@ -725,6 +1105,7 @@ async function run(options: Options, signal: AbortSignal) {
       }
     };
     await dispose('pg-evidence', endPhase);
+    await collectGuest();
     for (const [engine, browserOwner] of browserOwners)
       await dispose('browser-' + engine, () => browserOwner.close());
     await dispose('browser-network', async () => browserNetwork?.close());
@@ -745,12 +1126,18 @@ async function run(options: Options, signal: AbortSignal) {
       if (!provider) return;
       for (const engine of engines)
         for (const event of await wireEvents(root, engine)) {
+          wireTrace.push({
+            ...event,
+            engine,
+            ...(event.requestId && { requestId: keyOf(event.requestId) }),
+          });
           if (!event.wire) continue;
           const entry = {
             engine,
             wire: event.wire,
             atMonoMs: event.atMonoMs,
             trace: event.trace,
+            nativeCallKey: event.nativeCallKey,
           };
           if (event.stage === 'provider.first_body_write') writes.push(entry);
           if (event.stage === 'provider.fetch_started') fetches.push(entry);
@@ -761,6 +1148,29 @@ async function run(options: Options, signal: AbortSignal) {
       await append('provider-rejections.jsonl', rejected);
       await append('provider-receipts.jsonl', provider.receipts());
     });
+    await dispose('trace-evidence', async () => {
+      const original = join(root, 'worker-trace.jsonl');
+      const evidence = join(options.out, 'trace-worker.jsonl');
+      const copied = await copyFile(
+        original,
+        evidence,
+        constants.COPYFILE_EXCL,
+      ).then(
+        () => true,
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return false;
+          throw error;
+        },
+      );
+      if (copied) workerTrace = await readWorkerTrace(evidence);
+      if (database && options.probe === 'heavy')
+        lockTrace = pgLockEvents(
+          await database.logSnapshot(),
+          'bench42_' + runId,
+        );
+      await append('trace-guest.jsonl', guestTrace);
+      await append('trace-pg-locks.jsonl', lockTrace);
+    });
     await dispose('postgres', async () => database?.close());
     if (!cleanup.length)
       await dispose('scratch', () =>
@@ -768,6 +1178,47 @@ async function run(options: Options, signal: AbortSignal) {
       );
   }
   const result = report(options, samples, pg, cleanup.length === 0);
+  const traces = segmentedTraces(
+    samples,
+    wireTrace,
+    workerTrace,
+    guestTrace,
+    lockTrace,
+    clocks,
+  );
+  const probeGaps = traces.rows
+    .filter(
+      (row) =>
+        row.engine === 'allrice' &&
+        row.status === 'ok' &&
+        (!row.workerLoopWindows.some((window) => (window.count ?? 0) > 0) ||
+          (options.probe === 'heavy' &&
+            (!row.postgres.checkoutMs.n || !row.postgres.sqlRoundTripMs.n))),
+    )
+    .map(({ trace, pair, phase, concurrency }) => ({
+      trace,
+      pair,
+      phase,
+      concurrency,
+    }));
+  if (probeGaps.length) setupFailure ??= 'worker-resource-probe-incomplete';
+  if (
+    engines.some(
+      (engine) =>
+        traces.coverage[engine].complete !==
+        samples.filter(
+          (sample) => sample.engine === engine && sample.status === 'ok',
+        ).length,
+    )
+  )
+    setupFailure ??= guestTraceFailure ?? 'trace-segment-incomplete';
+  await append('trace-segments.jsonl', traces.rows);
+  await append('trace-unbound-failures.jsonl', traces.unboundFailures);
+  await append('trace-unbound-locks.jsonl', traces.unmappedLocks);
+  await save(
+    'trace-summary.md',
+    traceSummary(traces, options.probe, guestTraceFailure),
+  );
   const providerConnections =
     provider && connectionSummary(provider.connections());
   const providerRequests =
@@ -777,8 +1228,23 @@ async function run(options: Options, signal: AbortSignal) {
     setupFailure ??= 'provider-request-accounting';
   const gate = {
     ...result,
+    firstObservedFailure,
+    firstFailure: firstObservedFailure
+      ? samples.find(
+          (sample) =>
+            sample.trace === firstObservedFailure!.trace &&
+            sample.engine === firstObservedFailure!.engine,
+        )
+      : result.firstFailure,
     providerConnections,
     providerRequests,
+    trace: {
+      coverage: traces.coverage,
+      guestTraceFailure,
+      unboundFailures: traces.unboundFailures.length,
+      unboundLocks: traces.unmappedLocks.length,
+      probeGaps,
+    },
     status: setupFailure ? ('fail' as const) : result.status,
     identity: {
       runId,
@@ -803,6 +1269,7 @@ async function run(options: Options, signal: AbortSignal) {
       engine: options.engine,
       case: options.scenario,
       heat: options.heat,
+      probe: options.probe,
       coldDimension: options.heat === 'cold' ? 'provider-tcp' : undefined,
       history: 'empty-root',
       titleGeneration: 'disabled',

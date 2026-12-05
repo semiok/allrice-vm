@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type postgresType from '../../packages/database/node_modules/postgres/types/index.d.ts';
 import { check, tracePattern } from './contracts.ts';
+import type { Probe } from './contracts.ts';
 import { cleanEnv, exec, freePort, launch } from './sandbox.ts';
 
 const requireDatabase = createRequire(
@@ -121,6 +122,7 @@ export async function startPostgres(
   pgBin: string,
   runId: string,
   signal: AbortSignal,
+  probe: Probe = 'heavy',
 ) {
   check(tracePattern.test(runId), 'pg-run-id');
   const directory = join(root, 'pg');
@@ -162,8 +164,9 @@ export async function startPostgres(
       "log_timezone = 'UTC'",
       'port = ' + port,
       'track_commit_timestamp = on',
-      'log_connections = on',
-      'log_disconnections = on',
+      'log_connections = ' + (probe === 'heavy' ? 'on' : 'off'),
+      'log_disconnections = ' + (probe === 'heavy' ? 'on' : 'off'),
+      'log_lock_waits = ' + (probe === 'heavy' ? 'on' : 'off'),
       "log_line_prefix = '%c|%p|%d|%a|%m|'",
       'logging_collector = off',
       'log_statement = none',

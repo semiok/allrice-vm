@@ -464,6 +464,8 @@ export function createAccountHostTaskRuntime(
             {
               memory: input.configuration.nativeMemoryEnabled,
               vocational: Boolean(entry.adapter?.vocationalTools?.length),
+              allowPreStepCompaction:
+                source === 'prompt' && task.input.brandMediaAi === undefined,
             },
             signal,
             async (scope, observer, markInboxAccepted) => {

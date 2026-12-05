@@ -705,10 +705,23 @@ export async function setupNativeWebFixture(
                    const reply = suffix.slice(0, boundary).findLast(event =>
                      event.type === 'assistant/message' && !event.data.interrupted,
                    );
+                   const start = events.findLastIndex((event, index) =>
+                     index < anchor && event.type === 'turn/start',
+                   );
+                   const step = events.findIndex((event, index) =>
+                     index > start && event.type === 'step/start',
+                   );
+                   const preStepCompaction =
+                     body.args.readPreStepCompaction && start >= 0 && step >= 0
+                       ? events.slice(start + 1, step)
+                           .filter(event => ['compaction/start', 'compaction/summary', 'compaction/end'].includes(event.type))
+                           .map(({ type, data }) => ({ type, id: data.compactionId, error: data.error ?? null }))
+                       : undefined;
                    return Response.json({ value: {
                      reason: terminal.data.reason,
                      reply: reply?.data.message.content
                        .filter(block => block.type === 'text').map(block => block.text).join('') ?? null,
+                     preStepCompaction,
                    } });
                  }
                  if (body.command === 'read-delegation-result')

@@ -7,6 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { afterEach, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
@@ -59,12 +60,25 @@ it.skipIf(!cli).each([
   'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel)',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'], timeout: 30000 },
   async ({ fixtureMemory, realDelivery, coldDelivery, denyScheduledModel }) => {
-    const references = new Map<string, boolean>();
+    type RequestKind = 'title' | 'ordinary' | 'reminder';
+    const references = new Map<string, RequestKind>();
+    const wires = {
+      title: deferredPromptFact<void>(),
+      reminder: deferredPromptFact<void>(),
+    };
+    const wireFailure = deferredPromptFact<never>();
+    void wireFailure.promise.catch(() => {});
+    const checkWire = <T>(fact: Promise<T>) =>
+      waitForPromptFact(Promise.race([wireFailure.promise, fact]), signal);
     const capability = 'a'.repeat(43);
-    let assistantRequests = 0;
+    let ordinaryStreams = 0;
+    let streamRequests = 0;
     let scheduledArmed = false;
     let refusedScheduledReference = false;
-    const delivered = deferredPromptFact<readonly NativeScheduledMessage[]>();
+    const delivered = deferredPromptFact<{
+      messages: readonly NativeScheduledMessage[];
+      turn: number;
+    }>();
     const restarted = deferredPromptFact<NativeWebOwner>();
     const readScheduleOwner = () =>
       coldDelivery ? waitForPromptFact(restarted.promise, signal) : owner;
@@ -85,6 +99,7 @@ it.skipIf(!cli).each([
     const nativeRequestId = randomUUID();
     const steerRequestId = randomUUID();
     const humanText = 'Create a test reminder in ten minutes.';
+    const chosenEffort = 'xhigh';
     const selected = deferredPromptFact<{
       id: string;
       cursor: number;
@@ -97,6 +112,7 @@ it.skipIf(!cli).each([
     const title = 'Synthetic reminder for the Host wake reader';
     const prompt = 'Acknowledge this synthetic reminder without using tools.';
     const server = createServer((request, response) => {
+      if (request.url === '/v1/stream') streamRequests++;
       void (async () => {
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -109,16 +125,15 @@ it.skipIf(!cli).each([
         ) {
           if (
             request.url === '/v1/reference' &&
-            (assistantRequests === 0 ||
-              (fixtureMemory && assistantRequests === 1))
+            (ordinaryStreams === 0 || (fixtureMemory && ordinaryStreams === 1))
           ) {
             const { sessionId } = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             );
             try {
-              await readAttempt(sessionId, assistantRequests === 1);
+              await readAttempt(sessionId, ordinaryStreams === 1);
             } catch (error) {
-              if (assistantRequests === 0) selected.reject(error);
+              if (ordinaryStreams === 0) selected.reject(error);
               else steered.reject(error);
               throw error;
             }
@@ -134,7 +149,7 @@ it.skipIf(!cli).each([
               );
               expect(attempt?.prompts).toEqual([]);
               expect(attempt?.recipient).toBe(wanted.recipient);
-              if (!attempt?.scheduled)
+              if (!attempt?.scheduled || attempt.turn == null)
                 throw Error('Native schedule input was not proven');
               await assertScheduledDelivery(
                 (active) =>
@@ -147,7 +162,10 @@ it.skipIf(!cli).each([
                 signal,
                 true,
               );
-              delivered.resolve(attempt.scheduled);
+              delivered.resolve({
+                messages: attempt.scheduled,
+                turn: attempt.turn,
+              });
               if (denyScheduledModel) {
                 // A reference refusal occurs after native inbox adoption and
                 // the delivery receipt. It cannot serve as an A4 ingress gate.
@@ -161,7 +179,12 @@ it.skipIf(!cli).each([
             }
           }
           const reference = randomBytes(32).toString('base64url');
-          references.set(reference, request.url.endsWith('/session-title'));
+          const kind = request.url.endsWith('/session-title')
+            ? 'title'
+            : scheduledArmed
+              ? 'reminder'
+              : 'ordinary';
+          references.set(reference, kind);
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify({ reference }));
           return;
@@ -169,10 +192,25 @@ it.skipIf(!cli).each([
         const reference = String(
           request.headers['x-allrice-model-call-reference'],
         );
-        const isTitle = references.get(reference);
-        if (request.url !== '/v1/stream' || isTitle === undefined)
+        const kind = references.get(reference);
+        if (request.url !== '/v1/stream' || kind === undefined)
           throw Error('Missing managed model reference');
-        const create = !isTitle && ++assistantRequests === 1;
+        references.delete(reference);
+        const payload = wireArguments.parse(
+          JSON.parse(Buffer.concat(chunks).toString('utf8')),
+        );
+        if (kind === 'title') {
+          expect(payload).toMatchObject({
+            purpose: 'session-title',
+            reasoningEffort: 'low',
+          });
+        } else {
+          expect(payload).not.toHaveProperty('purpose');
+          expect(payload.reasoningEffort).toBe(chosenEffort);
+        }
+        if (kind === 'ordinary') ordinaryStreams++;
+        else wires[kind].resolve();
+        const create = kind === 'ordinary' && ordinaryStreams === 1;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         response.end(
           [
@@ -223,9 +261,10 @@ it.skipIf(!cli).each([
             .map((chunk) => JSON.stringify(chunk) + '\n')
             .join(''),
         );
-      })().catch((error: unknown) =>
-        response.destroy(Error('Fixture model failed', { cause: error })),
-      );
+      })().catch((error: unknown) => {
+        wireFailure.reject(error);
+        response.destroy(Error('Fixture model failed', { cause: error }));
+      });
     });
     const origin = await listen(server);
     cleanup.push(() => closeServer(server));
@@ -239,6 +278,13 @@ it.skipIf(!cli).each([
         id: 'fixture-codex',
         name: 'fixture-codex',
         inputModalities: ['text'],
+        reasoning: {
+          defaultEffort: ReasoningEffortId('high'),
+          efforts: ['low', 'high', chosenEffort].map((id) => ({
+            id: ReasoningEffortId(id),
+            name: id,
+          })),
+        },
       },
     };
     const { owner, context, principalProfile, restartRetained } =
@@ -437,6 +483,28 @@ it.skipIf(!cli).each([
     );
     cleanup.push(() => execution.close());
     const promptScope = await execution.run(signal);
+    expect(
+      await promptScope.invoke(
+        {
+          endpoint: 'session/selectModel',
+          scopeId: executionId,
+          args: Native.methods['session/selectModel']
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: {
+                sessionId,
+                provider: adapter.provider,
+                model: adapter.model,
+                reasoningEffort: chosenEffort,
+              },
+            }),
+        },
+        signal,
+      ),
+    ).toMatchObject({
+      value: { selected: { reasoningEffort: chosenEffort } },
+    });
     const submit = (requestId: string, text: string, mode: 'queue' | 'steer') =>
       promptScope.invoke(
         {
@@ -459,12 +527,10 @@ it.skipIf(!cli).each([
     expect(await submit(nativeRequestId, humanText, 'queue')).toMatchObject({
       value: { accepted: true },
     });
-    const nativeAttempt = await waitForPromptFact(selected.promise, signal);
+    const nativeAttempt = await checkWire(selected.promise);
     if (fixtureMemory) {
       try {
-        expect(
-          await waitForPromptFact(memoryStarted.promise, signal),
-        ).toMatchObject({
+        expect(await checkWire(memoryStarted.promise)).toMatchObject({
           callId: memoryCallId,
           name: 'mcp__allrice__memory_remember',
           executionSessionRef: sessionId,
@@ -487,7 +553,7 @@ it.skipIf(!cli).each([
         commitMemory.resolve('committed-private-fixture-call');
       }
     }
-    const tool = await waitForPromptFact(proofs.promise, signal);
+    const tool = await checkWire(proofs.promise);
     const digest =
       'sha256:' +
       createHash('sha256')
@@ -512,11 +578,11 @@ it.skipIf(!cli).each([
     expect(tool.human).toEqual(nativeAttempt.observation);
     expect(tool.assistantSequence).toBeGreaterThan(nativeAttempt.cursor);
     expect(tool.sequence).toBeGreaterThan(tool.assistantSequence);
-    await nextChange();
+    await checkWire(nextChange());
 
-    const observation = await waitForPromptFact(opened.promise, signal);
+    const observation = await checkWire(opened.promise);
     if (fixtureMemory) {
-      const proof = await waitForPromptFact(steered.promise, signal);
+      const proof = await checkWire(steered.promise);
       expect(proof.current).toMatchObject({
         kind: 'adopted-steering',
         occurrence: {
@@ -530,7 +596,9 @@ it.skipIf(!cli).each([
         digest: nativeAttempt.observation.digest,
       });
     }
-    expect(await waitForPromptFact(observation.settled, signal)).toBe('ended');
+    expect(await checkWire(observation.settled)).toBe('ended');
+    await checkWire(wires.title.promise);
+    expect(ordinaryStreams).toBeGreaterThanOrEqual(2);
     if (fixtureMemory)
       expect(await readFile(memoryMarker(), 'utf8')).toBe(
         'committed-private-fixture-call',
@@ -607,6 +675,7 @@ it.skipIf(!cli).each([
       await invoke('schedule/history', { request: { ...selector, limit: 10 } }),
     ).toMatchObject({ id: task.id, records: [] });
     if (realDelivery) {
+      const streamsBeforeDelivery = streamRequests;
       const due = Date.now() + (coldDelivery ? 5000 : 2000);
       const time = new Date(due).toISOString().slice(11, 23);
       scheduledArmed = !coldDelivery;
@@ -628,15 +697,26 @@ it.skipIf(!cli).each([
         scheduledArmed = true;
         const next = await restartRetained(adapter);
         restarted.resolve(next.owner);
-        const messages = await waitForPromptFact(delivered.promise, signal);
-        expect(messages).toHaveLength(1);
-        expect(messages[0]?.scheduleIds).toEqual([task.id]);
-        return;
       }
-      const messages = await waitForPromptFact(delivered.promise, signal);
+      const { messages, turn } = await checkWire(delivered.promise);
       expect(messages).toHaveLength(1);
       expect(messages[0]?.scheduleIds).toEqual([task.id]);
       expect(refusedScheduledReference).toBe(denyScheduledModel === true);
+      if (denyScheduledModel) {
+        const terminal = await checkWire(
+          owner.waitNativeTurnEnd(
+            context,
+            { kind: 'session', sessionId: SessionId(sessionId) },
+            turn,
+            signal,
+          ),
+        );
+        expect(terminal.reason).toBe('error');
+        expect(streamRequests).toBe(streamsBeforeDelivery);
+      } else {
+        await checkWire(wires.reminder.promise);
+      }
+      if (coldDelivery) return;
       expect(await hostCatalog()).toMatchObject([
         {
           sessionId,

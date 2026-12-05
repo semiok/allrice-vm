@@ -4,9 +4,11 @@ import type { Socket } from 'node:net';
 import {
   createAssistantMessage,
   createToolResultMessage,
+  ReasoningEffortId,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import {
   createDshGatewayProvider,
   type ModelCallBinding,
@@ -168,12 +170,19 @@ async function fixture(
   );
   cleanups.push(() => host.close());
   const base = modelBinding();
+  const official = selected === ACCOUNT_OPENAI_SOL_HIGH.model;
   const f = await gatewayFixture({
     binding: {
       ...base,
       provider: host.route.provider,
       model: host.route.model,
       native: { ...base.native, attemptKind },
+      ...(official && {
+        accountModelSelection: {
+          connectionId: ACCOUNT_OPENAI_SOL_HIGH.connectionId,
+          reasoningEffort: ACCOUNT_OPENAI_SOL_HIGH.reasoningEffort,
+        },
+      }),
     },
     provider: createDshGatewayProvider(
       host.llm,
@@ -181,6 +190,8 @@ async function fixture(
       host.transport.fetchOwned,
       host.transport.beforeDispatch,
       host.scopeStream,
+      undefined,
+      async (signal) => (await host.readCatalogModelMetadata(signal)).modelInfo,
     ),
   });
   cleanups.push(() => f.close());
@@ -193,7 +204,10 @@ it.each([model, 'gpt-6.2-sol'])(
     vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', selected);
     vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', selected);
     const { f, requests } = await fixture();
-    const chunks = await f.collect();
+    const input = f.input();
+    if (selected === ACCOUNT_OPENAI_SOL_HIGH.model)
+      input.reasoningEffort = ReasoningEffortId('high');
+    const chunks = await f.collect(input);
     expect(chunks).toEqual(
       expect.arrayContaining([
         {
@@ -219,6 +233,9 @@ it.each([model, 'gpt-6.2-sol'])(
       model: selected,
       store: false,
       tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
+      ...(selected === ACCOUNT_OPENAI_SOL_HIGH.model && {
+        reasoning: { effort: 'high' },
+      }),
     });
     expect([...f.store.rows.values()]).toMatchObject([
       {
@@ -247,7 +264,7 @@ it.each(['compaction', 'session-title'] as const)(
 );
 
 it.each(['compaction', 'session-title'] as const)(
-  'omits both search tools when official Sol %s receives previous tool definitions',
+  'uses low and omits hosted search on the authorized official Sol %s route',
   async (purpose) => {
     vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-6.2-sol');
     const { f, requests } = await fixture(purpose);
@@ -255,6 +272,7 @@ it.each(['compaction', 'session-title'] as const)(
     await f.collect({
       ...input,
       purpose,
+      reasoningEffort: ReasoningEffortId('high'),
       tools: [
         ...(input.tools ?? []),
         {
@@ -266,6 +284,11 @@ it.each(['compaction', 'session-title'] as const)(
     });
     expect(requests[0]?.body.tools).toEqual([
       expect.objectContaining({ type: 'function', name: 'lookup' }),
+    ]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.body.reasoning).toMatchObject({ effort: 'low' });
+    expect([...f.store.rows.values()]).toMatchObject([
+      { httpStatus: 200, usage: { totalTokens: 6 } },
     ]);
   },
 );

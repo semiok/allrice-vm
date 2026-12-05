@@ -42,6 +42,128 @@ const selection = {
   turn: 1,
 };
 
+it.each(['aborted', 'error'])(
+  'reads a %s pre-step compaction turn from the durable inbox claim',
+  (reason) => {
+    const selected = { ...selection, purpose: 'compaction', cursor: 4 };
+    const inserted = {
+      id: 'native-prompt',
+      source: {
+        kind: 'user',
+        rpcId: selected.nativeRequestId,
+        principal: { kind: 'allrice-d-entry', scopeId: randomUUID() },
+      },
+    };
+    const claim = {
+      target: 'next-turn',
+      start: 0,
+      removedCount: 1,
+      inserted: [],
+    };
+    const events = [
+      { type: 'session/meta', data: {} },
+      {
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, inserted: [inserted] },
+      },
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'agent/inbox/spliced', data: claim },
+      { type: 'compaction/start', data: { compactionId: 'compact', turn: 1 } },
+      { type: 'compaction/end', data: { compactionId: 'compact', turn: 1 } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: reason } } },
+    ].map((event, seq) => ({ ...event, seq, time: seq }));
+    const journal = {
+      header: { id: sessionId },
+      events,
+      inheritedEventCount: 0,
+    };
+    expect(findDEntryNativeRunTerminal(selected, journal, 2)).toMatchObject({
+      turn: 1,
+      sequence: 6,
+      reason,
+    });
+    expect(
+      findDEntryNativeRunTerminal(
+        { ...selected, nativeRequestId: randomUUID() },
+        journal,
+        2,
+      ),
+    ).toBeNull();
+    expect(findDEntryNativeRunTerminal(selected, journal, 0)).toBeNull();
+    const canceled = events.map((event) =>
+      event.seq === 3
+        ? { ...event, data: { ...claim, outcome: 'canceled' } }
+        : event,
+    );
+    expect(
+      findDEntryNativeRunTerminal(
+        selected,
+        { ...journal, events: canceled },
+        2,
+      ),
+    ).toBeNull();
+    const restored = [
+      {
+        type: 'agent/inbox/spliced',
+        data: {
+          target: 'next-turn',
+          start: 0,
+          inserted: [{ ...inserted, id: 'retired-prompt' }],
+        },
+      },
+      { type: 'session/end-seed', data: {} },
+      {
+        type: 'agent/inbox/spliced',
+        data: { ...claim, outcome: 'canceled' },
+      },
+      ...events,
+    ].map((event, seq) => ({ ...event, seq, time: seq }));
+    expect(
+      findDEntryNativeRunTerminal(
+        { ...selected, cursor: selected.cursor + 3 },
+        { ...journal, events: restored },
+        5,
+      ),
+    ).toMatchObject({ turn: 1, sequence: 9, reason });
+    const stale = [
+      ...events.slice(0, 2),
+      { type: 'session/end-seed', data: {} },
+      ...events.slice(2),
+    ].map((event, seq) => ({ ...event, seq, time: seq }));
+    expect(
+      findDEntryNativeRunTerminal(
+        { ...selected, cursor: selected.cursor + 1 },
+        { ...journal, events: stale },
+        3,
+      ),
+    ).toBeNull();
+    const edited = [
+      ...stale.slice(0, 3),
+      {
+        type: 'agent/inbox/spliced',
+        data: { ...claim, inserted: [{ ...inserted, content: ['edited'] }] },
+      },
+      ...stale.slice(3),
+    ].map((event, seq) => ({ ...event, seq, time: seq }));
+    const parentSession = 'source-session';
+    expect(
+      findDEntryNativeRunTerminal(
+        {
+          ...selected,
+          cursor: selected.cursor + 2,
+          forkedFromNativeSessionId: parentSession,
+        },
+        {
+          header: { id: sessionId, parentSession, isSeeded: true },
+          events: edited,
+          inheritedEventCount: 2,
+        },
+        4,
+      ),
+    ).toBeNull();
+  },
+);
+
 it('closes a Goal Run only with the exact durable Goal message and turn', () => {
   const selected = {
     ...selection,

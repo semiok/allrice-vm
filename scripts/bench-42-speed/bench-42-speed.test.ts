@@ -5,6 +5,8 @@ import {
   loopbackOrigin,
   optionsFrom,
   promptFor,
+  schedule,
+  scheduleDelay,
 } from './contracts.ts';
 import {
   accountForProviderRequests,
@@ -21,6 +23,19 @@ import {
   requestShape,
 } from './bench-42-provider-fixture.ts';
 import { connectionWindow, dispatchClaim } from './postgres.ts';
+import {
+  concurrentScheduleReads,
+  scheduleProviderInput,
+  scheduleReceipt,
+  verifyScheduleList,
+} from './schedule.ts';
+import {
+  guestEvents,
+  guestFrameBounds,
+  pgLockEvents,
+  segmentedTraces,
+  traceSummary,
+} from './trace-report.ts';
 
 const args = [
   '--person-vm-template',
@@ -794,4 +809,645 @@ it('counts authenticated PostgreSQL backend lifetimes by session identity, exclu
     physical: 2,
     peak: 2,
   });
+});
+
+function scheduledRecord() {
+  return {
+    id: 'schedule-b42',
+    sessionId: 'root-1',
+    title: schedule.title,
+    prompt: schedule.prompt,
+    kind: 'after',
+    afterSeconds: schedule.delaySeconds,
+    scheduledAt: new Date(
+      Date.now() + schedule.delaySeconds * 1000,
+    ).toISOString(),
+  };
+}
+
+it('binds a native tool receipt to a unique stored task and the same confirmation history', () => {
+  const task = scheduledRecord();
+  const output = JSON.stringify([{ type: 'text', text: JSON.stringify(task) }]);
+  expect(scheduleReceipt(output, 'root-2')).toBeUndefined();
+  expect(scheduleReceipt(schedule.reply)).toBeUndefined();
+  const receipt = scheduleReceipt(output, 'root-1')!;
+  expect(verifyScheduleList([task], 'root-1', receipt)).toBe(1);
+  expect(() => verifyScheduleList([], 'root-1', receipt)).toThrow(
+    'schedule-list-not-unique',
+  );
+  expect(() => verifyScheduleList([task, task], 'root-1', receipt)).toThrow(
+    'schedule-list-not-unique',
+  );
+  expect(() =>
+    verifyScheduleList([{ ...task, id: 'schedule-other' }], 'root-1', receipt),
+  ).toThrow('schedule-list-binding-mismatch');
+  const call = {
+    type: 'function_call',
+    name: schedule.tool,
+    call_id: 'proof',
+    id: 'fc-proof',
+    arguments: JSON.stringify({
+      title: schedule.title,
+      prompt: schedule.prompt,
+      after_seconds: schedule.delaySeconds,
+    }),
+  };
+  const result = {
+    type: 'function_call_output',
+    call_id: call.call_id,
+    output,
+  };
+  const issued = { callId: call.call_id, itemId: call.id };
+  expect(scheduleProviderInput([call, result], undefined, 2, issued)).toEqual(
+    receipt,
+  );
+  expect(() =>
+    scheduleProviderInput(
+      [call, { ...result, call_id: 'another' }],
+      undefined,
+      2,
+      issued,
+    ),
+  ).toThrow('schedule-provider-tool-chain');
+  expect(() =>
+    scheduleProviderInput([call, result, result], undefined, 2, issued),
+  ).toThrow('schedule-provider-tool-chain');
+  expect(() =>
+    scheduleProviderInput(
+      [
+        { ...call, call_id: 'forged' },
+        { ...result, call_id: 'forged' },
+      ],
+      undefined,
+      2,
+      issued,
+    ),
+  ).toThrow('schedule-provider-tool-chain');
+  expect(() => scheduleProviderInput([], [], 1)).toThrow(
+    'schedule-provider-initial-shape',
+  );
+});
+
+const readTask = (elapsedMs: number, concurrent = true) => ({
+  count: 1,
+  startedEpochMs: 1000,
+  endedEpochMs: 1000 + elapsedMs,
+  elapsedMs,
+  concurrent,
+});
+
+it('keeps every planned schedule endpoint in its denominator after a partial result', () => {
+  const task = scheduledRecord();
+  const opts = optionsFrom([
+    ...args,
+    '--case',
+    'schedule-create',
+    '--runs',
+    '2',
+    '--warmup',
+    '0',
+  ]);
+  const samples = [0, 1]
+    .flatMap((i) => [run('native-dsh', i, 300), run('allrice', i, 500)])
+    .map((sample) => ({
+      ...sample,
+      schedule: {
+        receiptBound: true as const,
+        receipt: { ...task, elapsedMs: 200, toolCallId: 'proof' },
+        paintedMs: 300,
+        reconnected: readTask(50),
+        restarted:
+          sample.engine === 'allrice' && sample.index === 1
+            ? undefined
+            : readTask(60),
+      },
+    }));
+  expect(report(opts, samples, [], true).groups[0]?.schedule).toEqual([
+    expect.objectContaining({ endpoint: 'toolResult', state: 'pass' }),
+    expect.objectContaining({ endpoint: 'cardPainted', state: 'pass' }),
+    expect.objectContaining({ endpoint: 'reconnected', state: 'pass' }),
+    expect.objectContaining({
+      endpoint: 'restarted',
+      state: 'fail',
+      engines: expect.objectContaining({
+        allrice: expect.objectContaining({ n: 1, missing: 1 }),
+      }),
+    }),
+  ]);
+  expect(report(opts, samples, [], true).status).toBe('fail');
+  const failedConfirmation = samples.map((sample) =>
+    sample.engine === 'allrice' && sample.index === 0
+      ? { ...sample, status: 'failed' as const }
+      : sample,
+  );
+  expect(
+    report(opts, failedConfirmation, [], true).groups[0]?.schedule?.[0],
+  ).toMatchObject({
+    engines: { allrice: { n: 2 } },
+    delta: { n: 2 },
+  });
+});
+
+it('prices absolute and paired schedule latency independently', () => {
+  const opts = optionsFrom([
+    ...args,
+    '--case',
+    'schedule-create',
+    '--runs',
+    '1',
+    '--warmup',
+    '0',
+  ]);
+  const task = scheduledRecord();
+  const runs = [run('native-dsh', 0, 300), run('allrice', 0, 500)].map(
+    (sample) => ({
+      ...sample,
+      schedule: {
+        receiptBound: true as const,
+        receipt: {
+          ...task,
+          toolCallId: 'proof',
+          elapsedMs: sample.engine === 'allrice' ? 1500 : 200,
+        },
+        paintedMs: sample.engine === 'allrice' ? 12001 : 11000,
+      },
+    }),
+  );
+  const result = report(opts, runs, [], true).groups[0]?.schedule;
+  expect(result?.[0]).toMatchObject({ state: 'fail', delta: { p95: 1300 } });
+  expect(result?.[1]).toMatchObject({ state: 'fail', delta: { p95: 1001 } });
+  const unbound = runs.map((sample) =>
+    sample.engine === 'allrice'
+      ? { ...sample, schedule: { ...sample.schedule, receiptBound: undefined } }
+      : sample,
+  );
+  expect(
+    report(opts, unbound, [], true).groups[0]?.schedule?.[0],
+  ).toMatchObject({
+    engines: { allrice: { n: 0, missing: 1 } },
+    delta: { n: 0 },
+  });
+});
+
+it('preserves other concurrent read proofs when one overlapping response fails validation', () => {
+  const good = readTask(40);
+  const bad = {
+    ...readTask(50),
+    count: undefined,
+    failure: 'schedule-list-not-unique',
+  };
+  expect(concurrentScheduleReads(4, [good, bad, good, good])).toBe(true);
+  expect(concurrentScheduleReads(4, [good, good, good])).toBe(false);
+  expect(
+    concurrentScheduleReads(4, [
+      good,
+      good,
+      good,
+      {
+        startedEpochMs: 1000,
+        activeThroughEpochMs: 1001,
+        failure: 'aborted',
+      },
+    ]),
+  ).toBe(true);
+  expect(
+    concurrentScheduleReads(4, [
+      good,
+      { ...bad, startedEpochMs: 1040 },
+      good,
+      good,
+    ]),
+  ).toBe(false);
+});
+
+it('requires the same schedule pair to pass both durable reads, including concurrency proof', () => {
+  const opts = optionsFrom([
+    ...args,
+    '--case',
+    'schedule-create',
+    '--runs',
+    '200',
+    '--warmup',
+    '0',
+    '--concurrency',
+    '4',
+  ]);
+  expect(scheduleDelay(opts)).toBeGreaterThan(7200);
+  expect(
+    scheduleDelay(optionsFrom([...args, '--case', 'schedule-create'])),
+  ).toBe(7200);
+  const task = scheduledRecord();
+  const cases = Array.from({ length: 200 }, (_, index) => [
+    run('native-dsh', index, 100),
+    run('allrice', index, 110),
+  ])
+    .flat()
+    .map((sample) => ({
+      ...sample,
+      width: 4,
+      concurrency: 4,
+      concurrentSubmissions: true,
+      schedule: {
+        receiptBound: true as const,
+        receipt: { ...task, elapsedMs: 180, toolCallId: 'proof' },
+        paintedMs: 220,
+        reconnected: readTask(
+          40,
+          sample.engine !== 'allrice' || sample.index >= 2,
+        ),
+        restarted: readTask(
+          40,
+          sample.engine !== 'allrice' || sample.index < 2 || sample.index >= 4,
+        ),
+      },
+    }));
+  const result = report(opts, cases, [], true);
+  const group = result.groups[0];
+  expect(group?.schedule?.map((endpoint) => endpoint.state)).toEqual([
+    'pass',
+    'pass',
+    'pass',
+    'pass',
+  ]);
+  expect(group).toMatchObject({
+    matched: 196,
+    state: 'fail',
+    completeSchedules: { allrice: 196 },
+  });
+  expect(result.pairs.filter((pair) => pair.matched)).toHaveLength(196);
+});
+
+it('uses causal bounds across monotonic clock domains and rejects inconsistent ordering', () => {
+  expect(guestFrameBounds(250, 320, 100, 180, 345)).toEqual({
+    workerToGuestMs: { lower: 0, upper: 10 },
+    guestToBrowserMs: { lower: 15, upper: 25 },
+    guestToHostOffsetMs: { lower: 140, upper: 150 },
+  });
+  expect(guestFrameBounds(250, 330, 100, 160, 345)).toBeUndefined();
+  expect(() => guestEvents('{"stage":"guest.frame"}')).toThrow(
+    'guest-trace-truncated',
+  );
+  expect(() => guestEvents('{"stage":"guest.frame"}\n')).toThrow(
+    'guest-trace-invalid',
+  );
+});
+
+it('correlates failure and transfer by exact proofs when traces overlap in time', () => {
+  const sample = run('allrice', 0, 60);
+  const browser = sample.browser!;
+  browser.nativeTerminalElapsedMs = 220;
+  sample.sessionKey = 'observed-session';
+  const provider = sample.provider[0]!;
+  provider.firstResponseBodyMonoMs = 90;
+  provider.firstDeltaMonoMs = 110;
+  provider.eofMonoMs = 160;
+  const key = 'e'.repeat(24);
+  const request = sample.requestKey!;
+  const event = (stage: string, atMonoMs: number) => ({
+    stage,
+    atMonoMs,
+    workerPid: 123,
+    nativeCallKey: 'call-1',
+    referenceKey: key,
+  });
+  const input = [
+    { ...event('worker.native_call_bound', 10), requestKey: request },
+    { ...event('worker.reference_issued', 22), requestKey: request },
+    {
+      ...event('worker.failure', 23),
+      requestKey: request,
+      checkpoint: 'egress_authorization',
+      errorType: 'TimeoutError',
+    },
+    {
+      ...event('worker.failure', 24),
+      nativeCallKey: 'unrelated',
+      checkpoint: 'memory-context',
+      code: 'TIMEOUT',
+    },
+    event('worker.stream_fetch', 30),
+    { ...event('worker.first_frame', 120), kind: 'text-delta' },
+    event('worker.terminal_join', 170),
+  ];
+  browser.actionEpochMs = 1000;
+  browser.firstTextMs = 150;
+  const clock = new Map([
+    [
+      'allrice:' + sample.trace,
+      { hostEpochMs: 1000, hostMonoMs: 0, uncertaintyMs: 1 },
+    ],
+  ]);
+  const wire = [
+    { stage: 'guest.inbox.accepted', requestId: request, atMonoMs: 9 },
+    {
+      stage: 'provider.fetch_started',
+      engine: 'allrice' as const,
+      trace: sample.trace,
+      nativeCallKey: 'call-1',
+      wire: provider.wire,
+      atMonoMs: 40,
+    },
+    {
+      stage: 'provider.first_body_write',
+      engine: 'allrice' as const,
+      trace: sample.trace,
+      nativeCallKey: 'call-1',
+      wire: provider.wire,
+      atMonoMs: 80,
+    },
+  ];
+  const guest = guestEvents(
+    [
+      { stage: 'guest.stream_fetch', referenceKey: key, atGuestMonoMs: 100 },
+      {
+        stage: 'guest.frame',
+        kind: 'text-delta',
+        referenceKey: key,
+        atGuestMonoMs: 205,
+      },
+    ]
+      .map((row) => JSON.stringify(row) + '\n')
+      .join(''),
+  );
+  const result = segmentedTraces([sample], wire, input, guest, [], clock);
+  expect(result.rows[0]?.failures).toMatchObject([
+    { checkpoint: 'egress_authorization' },
+  ]);
+  expect(result.rows[0]?.timelines).toMatchObject([
+    {
+      complete: true,
+      clickToAckMs: 9,
+      ackToFetchMs: 31,
+      fetchToFirstBodyWriteMs: 40,
+      eofToTerminalJoinMs: 10,
+    },
+  ]);
+  expect(result.unboundFailures).toMatchObject([
+    { checkpoint: 'memory-context', code: 'TIMEOUT' },
+  ]);
+  const partial = segmentedTraces(
+    [{ ...sample, status: 'failed', provider: [] }],
+    wire.slice(0, 2),
+    [
+      ...input,
+      {
+        ...event('worker.failure', 26),
+        nativeCallKey: undefined,
+        checkpoint: 'stream_reference',
+      },
+    ],
+    [],
+    [],
+    clock,
+  );
+  expect(partial.rows[0]?.timelines[0]).toMatchObject({
+    complete: false,
+    ackToFetchMs: 31,
+    nativeCallKey: 'call-1',
+    firstBodyWriteMonoMs: undefined,
+  });
+  expect(
+    partial.rows[0]?.failures.some(
+      (failure) => failure.checkpoint === 'stream_reference',
+    ),
+  ).toBe(true);
+  const wrong = segmentedTraces(
+    [sample],
+    wire.map((row) =>
+      row.stage === 'provider.fetch_started'
+        ? { ...row, nativeCallKey: 'different-call' }
+        : row,
+    ),
+    input,
+    guest,
+    [],
+    clock,
+  );
+  expect(wrong.rows[0]?.timelines[0]).toMatchObject({
+    fetchMonoMs: 40,
+    linked: false,
+    ackToFetchMs: undefined,
+    firstDeltaToBrowserMs: undefined,
+  });
+  const mixed = segmentedTraces(
+    [sample],
+    [
+      ...wire,
+      {
+        ...wire[1]!,
+        wire: 'early-foreign',
+        nativeCallKey: 'foreign',
+        atMonoMs: 22,
+      },
+    ],
+    input,
+    guest,
+    [],
+    clock,
+  );
+  expect(
+    mixed.rows[0]?.timelines.map((row) => [row.leg, row.ackToFetchMs]),
+  ).toEqual([
+    [undefined, undefined],
+    [1, 31],
+  ]);
+  const retry = { ...provider, wire: 'retry-wire' };
+  const retried = segmentedTraces(
+    [{ ...sample, status: 'failed', provider: [provider, retry] }],
+    [
+      ...wire,
+      ...wire.slice(1).map((event) => ({
+        ...event,
+        wire: retry.wire,
+        atMonoMs: event.atMonoMs + 80,
+      })),
+    ],
+    input,
+    guest,
+    [],
+    clock,
+  );
+  expect(
+    retried.rows[0]?.timelines.map((timeline) => ({
+      ack: timeline.ackToFetchMs,
+      paint: timeline.firstDeltaToBrowserMs,
+      terminal: timeline.eofToNativeTerminalBrowserMs,
+    })),
+  ).toEqual([
+    { ack: 31, paint: undefined, terminal: undefined },
+    { ack: undefined, paint: undefined, terminal: undefined },
+  ]);
+  const preWrite = {
+    ...wire[1]!,
+    wire: 'pre-write',
+    atMonoMs: 25,
+  };
+  const rejected = {
+    ...preWrite,
+    stage: 'provider.fetch_rejected',
+    atMonoMs: 34,
+  };
+  const survivingBrowser = { ...browser, finishedMs: undefined };
+  const bufferedWrite = {
+    ...preWrite,
+    stage: 'provider.first_body_write',
+    atMonoMs: 27,
+  };
+  for (const maybeWrite of [[], [bufferedWrite]]) {
+    const surviving = segmentedTraces(
+      [{ ...sample, status: 'failed', browser: survivingBrowser }],
+      [...wire, preWrite, ...maybeWrite, rejected],
+      input,
+      guest,
+      [],
+      clock,
+    );
+    expect(surviving.rows[0]?.timelines).toMatchObject([
+      {
+        wire: preWrite.wire,
+        ackToFetchMs: 16,
+        fetchToFirstBodyWriteMs: maybeWrite.length ? 2 : undefined,
+        guest: undefined,
+        eofToTerminalJoinMs: undefined,
+      },
+      {
+        wire: provider.wire,
+        firstDeltaToBrowserMs: 40,
+        guest: expect.objectContaining({ workerToGuestMs: expect.anything() }),
+        eofToNativeTerminalBrowserMs: 60,
+      },
+    ]);
+  }
+  const previousCall = 'previous-call';
+  const previousEvents = [
+    ...input,
+    {
+      ...event('worker.native_call_bound', 13),
+      nativeCallKey: previousCall,
+      requestKey: request,
+    },
+    {
+      ...event('worker.reference_issued', 17),
+      nativeCallKey: previousCall,
+      requestKey: request,
+    },
+  ];
+  const rawRetry = [
+    { ...preWrite, nativeCallKey: previousCall },
+    { ...rejected, nativeCallKey: previousCall },
+  ];
+  for (const receipts of [[], [provider]]) {
+    const attempts = segmentedTraces(
+      [{ ...sample, status: 'failed', provider: receipts }],
+      [
+        ...rawRetry,
+        ...wire.filter(
+          (entry) =>
+            receipts.length || entry.stage !== 'provider.first_body_write',
+        ),
+      ],
+      previousEvents,
+      guest,
+      [],
+      clock,
+    );
+    expect(
+      attempts.rows[0]?.timelines.map((timeline) => timeline.ackToFetchMs),
+    ).toEqual([16, undefined]);
+  }
+  const visibleBeforeDisconnect = segmentedTraces(
+    [
+      {
+        ...sample,
+        status: 'failed',
+        browser: { ...browser, nativeTerminalElapsedMs: undefined },
+        provider: [
+          { ...provider, status: 'interrupted', eofMonoMs: undefined },
+        ],
+      },
+    ],
+    wire,
+    input,
+    guest,
+    [],
+    clock,
+  );
+  expect(visibleBeforeDisconnect.rows[0]?.timelines[0]).toMatchObject({
+    firstDeltaToBrowserMs: 40,
+    eofToNativeTerminalBrowserMs: undefined,
+    complete: false,
+  });
+  provider.deltaKind = 'tool';
+  sample.scenario = 'schedule-create';
+  sample.schedule = {
+    receipt: { ...scheduledRecord(), elapsedMs: 150, toolCallId: 'foreign' },
+  };
+  expect(
+    segmentedTraces([sample], wire, input, guest, [], clock).rows[0]
+      ?.timelines[0]?.firstDeltaToBrowserMs,
+  ).toBeUndefined();
+  expect(
+    segmentedTraces([sample], wire, input, guest, [], clock).rows[0]
+      ?.timelines[0]?.eofToNativeTerminalBrowserMs,
+  ).toBeUndefined();
+  const beforeFetch = segmentedTraces(
+    [{ ...sample, provider: [], status: 'failed' }],
+    [wire[0]!],
+    input,
+    [],
+    [],
+    clock,
+  );
+  expect(traceSummary(beforeFetch, 'heavy')).toContain(
+    '| 点击 → ACK | 0 · — / — | 1 · 9.000 / 9.000 |',
+  );
+  expect(
+    segmentedTraces([sample], wire, input, [], [], clock).rows[0]?.timelines[0]
+      ?.complete,
+  ).toBe(false);
+});
+
+it('records only the safe lock timing and pid from the isolated PostgreSQL log', () => {
+  expect(
+    pgLockEvents(
+      '3dd1|102|bench|allrice-worker|2026-12-04 12:00:00.000 UTC|LOG:  process 102 acquired ShareLock on transaction 33 after 1562.145 ms\n' +
+        '3dd1|102|other|allrice-worker|2026-12-04 12:00:00.000 UTC|LOG:  process 102 still waiting for ShareLock on transaction 33 after 1000.012 ms\n',
+      'bench',
+    ),
+  ).toEqual([
+    {
+      backendPid: 102,
+      atEpochMs: Date.parse('2026-12-04T12:00:00.000Z'),
+      waitedMs: 1562.145,
+      acquired: true,
+    },
+  ]);
+});
+
+it('retains a lock matched to unscoped background SQL among unassigned locks', () => {
+  const background = {
+    stage: 'pg.sql_ready',
+    atMonoMs: 400,
+    startedMonoMs: 100,
+    workerPid: 3,
+    backendPid: 7,
+  };
+  const lock = {
+    backendPid: 7,
+    atEpochMs: 1200,
+    waitedMs: 1400,
+    acquired: true,
+  };
+  const clock = new Map([
+    ['run', { hostEpochMs: 1000, hostMonoMs: 0, uncertaintyMs: 1 }],
+  ]);
+  const result = segmentedTraces(
+    [run('allrice', 0, 100)],
+    [],
+    [background],
+    [],
+    [lock],
+    clock,
+  );
+  expect(result.unmappedLocks).toEqual([lock]);
 });

@@ -329,6 +329,7 @@ function fixture(claimed = () => true) {
     teams,
     teamRelays,
     teamMounts,
+    pendingCompactionPrompt: delegations.pendingCompactionPrompt,
     pendingTeamPrompts: delegations.pendingTeamPrompts,
     antBusy: delegations.antBusy,
     drainAntChildren: delegations.drainAntChildren,
@@ -519,6 +520,35 @@ it('pins the live Team relay during native pre-step compaction', () => {
   ]);
   mount.abort();
   expect(f.pendingTeamPrompts(lead.session, 2)).toBeNull();
+});
+
+it('admits only a single native claim before the first step for compaction', () => {
+  const f = fixture();
+  const root = f.agent('root');
+  const first = userPrompt('live');
+  f.append(root, 'turn/start', { turn: 1 });
+  expect(f.pendingCompactionPrompt(root.session, 1)).toBeNull();
+  f.emit('agent/inbox/claimed', { agent: root, message: first, turn: 1 });
+  expect(f.pendingCompactionPrompt(root.session, 1)).toEqual(
+    nativePromptOccurrence(root.session, first, 1),
+  );
+  expect(f.pendingCompactionPrompt(root.session, 2)).toBeNull();
+  f.append(root, 'step/start', { turn: 1, step: 1 });
+  expect(f.pendingCompactionPrompt(root.session, 1)).toBeNull();
+  f.append(root, 'turn/end', { turn: 1 });
+  expect(f.pendingCompactionPrompt(root.session, 1)).toBeNull();
+});
+
+it('excludes a co-adopted reminder from the early compaction claim', () => {
+  const f = fixture();
+  const root = f.agent('root');
+  f.append(root, 'turn/start', { turn: 1 });
+  for (const message of [
+    userPrompt('live'),
+    { id: 'reminder', source: { kind: 'schedule' } },
+  ])
+    f.emit('agent/inbox/claimed', { agent: root, message, turn: 1 });
+  expect(f.pendingCompactionPrompt(root.session, 1)).toBeNull();
 });
 
 it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
@@ -723,6 +753,33 @@ function promptFixture(capture = false, tools = new Map()) {
     claimed: observe.claimed,
   };
 }
+
+it.each([true, false])(
+  'requires the authenticated prompt observer to allow early compaction (%s)',
+  async (allowed) => {
+    const f = promptFixture();
+    const issue = f.issue();
+    const message = f.message(issue);
+    const claim = nativePromptOccurrence(f.agent.session, message, 1);
+    const reader = f.open({
+      ...issue,
+      ...(allowed && { allowPreStepCompaction: true }),
+    });
+    try {
+      expect(await f.next(reader)).toBe('ready');
+      f.emit('inserted', message, 1);
+      expect(f.observe.canCompactBeforeStep(claim)).toBe(false);
+      f.emit('claimed', message, 1);
+      expect(f.observe.canCompactBeforeStep(claim)).toBe(allowed);
+      expect(f.observe.canCompactBeforeStep({ ...claim, turn: 2 })).toBe(false);
+      f.end(1);
+      expect(f.observe.canCompactBeforeStep(claim)).toBe(false);
+    } finally {
+      f.lifetime.abort();
+      await reader.cancel();
+    }
+  },
+);
 
 it('attests vocational declarations only for the exact current direct human claim', () => {
   const f = promptFixture(true);

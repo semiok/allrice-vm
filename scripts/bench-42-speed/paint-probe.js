@@ -56,10 +56,41 @@
   }
   const clean = (text) => text.replace(/\s+/gu, ' ').trim();
   let active;
+  function sampleSchedule(run, elapsed) {
+    if (!run.schedule) return;
+    const cards = [
+      ...run.root.querySelectorAll('[data-tool="schedule_create"]'),
+    ].filter(
+      (card) =>
+        !run.priorCards.has(card) &&
+        visible(card) &&
+        [...card.querySelectorAll('span')].some(
+          (name) =>
+            clean(name.textContent) === run.schedule && visibleText(name),
+        ) &&
+        [...card.querySelectorAll('button')].some(
+          (button) => visible(button) && !button.disabled,
+        ),
+    );
+    const card = cards.length === 1 ? cards[0] : undefined;
+    const turn = card
+      ?.closest('[data-turn-tail]')
+      ?.getAttribute('data-turn-tail');
+    if (
+      turn &&
+      run.scheduleSeen?.card === card &&
+      run.scheduleSeen.turn === turn &&
+      !run.schedulePaint.has(turn)
+    )
+      run.schedulePaint.set(turn, elapsed);
+    run.scheduleSeen = card && { card, turn };
+  }
+
   function sample(run) {
     if (active !== run || run.started === undefined) return;
     const elapsed = performance.now() - run.started;
     run.foreground &&= document.visibilityState === 'visible';
+    sampleSchedule(run, elapsed);
     const turns = new Map();
     for (const reply of run.root.querySelectorAll(
       '[data-chat-flow-kind="assistant-step"][data-chat-turn]',
@@ -134,6 +165,11 @@
         button,
         root,
         expected: clean(config.expected),
+        schedule: config.schedule,
+        schedulePaint: new Map(),
+        priorCards: config.schedule
+          ? new Set(root.querySelectorAll('[data-tool="schedule_create"]'))
+          : undefined,
         prior: new Set(
           [...root.querySelectorAll('[data-chat-turn]')].map((node) =>
             node.getAttribute('data-chat-turn'),
@@ -148,11 +184,15 @@
       active.foreground &&= document.visibilityState === 'visible';
       const marks =
         turn === undefined ? undefined : active.seen.get(String(turn));
+      const schedulePaintedMs = active.schedulePaint.get(String(turn));
       return {
         actionEpochMs: performance.timeOrigin + active.started,
         observedElapsedMs: performance.now() - active.started,
         firstTextMs: marks?.first,
         finishedPaintMs: marks?.final,
+        ...(schedulePaintedMs !== undefined && {
+          schedulePaintedMs,
+        }),
         foreground: active.foreground,
       };
     },
