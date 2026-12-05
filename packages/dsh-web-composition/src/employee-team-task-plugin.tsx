@@ -4,8 +4,8 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
+import { Button } from '@allrice/ui/workbench';
 import {
-  Button,
   IconAgentPresetOutlineRegular,
   IconUsersOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -301,7 +301,6 @@ function EmployeeApplicationPlugin({
       </p>
       <Button
         type="button"
-        size="sm"
         variant="outline"
         onClick={() => {
           setError('');
