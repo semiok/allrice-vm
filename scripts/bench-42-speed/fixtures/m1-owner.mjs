@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
   lstat,
@@ -619,6 +619,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             cwd: checkout,
             env: { ...env, ...wire },
             logPath: join(root, 'worker.log'),
+            traceIpc: true,
           },
         );
         web = await launch(
@@ -724,6 +725,10 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           );
         },
       };
+    },
+    async flushWire(signal) {
+      check(worker?.alive(), 'm1-worker-wire-barrier-unavailable');
+      await worker.traceBarrier(randomUUID(), signal);
     },
     async collectGuestTrace(signal) {
       const ids = JSON.parse((await db('owned-identities', signal)).stdout);

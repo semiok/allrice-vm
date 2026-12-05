@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { addAbortListener } from 'node:events';
 import { promisify } from 'node:util';
-import { check } from './contracts.ts';
+import { BenchError, check } from './contracts.ts';
 
 export const exec = promisify(execFile);
 
@@ -56,6 +56,7 @@ export async function launch(
     env: NodeJS.ProcessEnv;
     logPath: string;
     processGroup?: boolean;
+    traceIpc?: boolean;
   },
 ) {
   const log = await open(options.logPath, 'wx', 0o600);
@@ -63,7 +64,9 @@ export async function launch(
     cwd: options.cwd,
     env: options.env,
     detached: options.processGroup,
-    stdio: ['ignore', log.fd, log.fd],
+    stdio: options.traceIpc
+      ? ['ignore', log.fd, log.fd, 'ipc']
+      : ['ignore', log.fd, log.fd],
   });
   const exited = Promise.withResolvers<{
     code: number | null;
@@ -94,6 +97,33 @@ export async function launch(
     alive: () => alive,
     signal: (signal: NodeJS.Signals) => alive && child.kill(signal),
     output: () => readFile(options.logPath, 'utf8'),
+    async traceBarrier(id: string, signal: AbortSignal) {
+      signal.throwIfAborted();
+      check(child.connected, 'worker-wire-barrier-disconnected');
+      const reply = Promise.withResolvers<boolean>();
+      const respond = (message: {
+        benchTraceBarrier?: string;
+        ok?: boolean;
+      }) => {
+        if (message?.benchTraceBarrier === id)
+          reply.resolve(message.ok === true);
+      };
+      const disconnected = () =>
+        reply.reject(new BenchError('worker-wire-barrier-disconnected'));
+      const abort = addAbortListener(signal, () => reply.reject(signal.reason));
+      child.on('message', respond);
+      child.once('disconnect', disconnected);
+      try {
+        child.send({ benchTraceBarrier: id }, (error) => {
+          if (error) reply.reject(error);
+        });
+        check(await reply.promise, 'worker-wire-barrier-rejected');
+      } finally {
+        child.off('message', respond);
+        child.off('disconnect', disconnected);
+        abort[Symbol.dispose]();
+      }
+    },
     async wait(signal: AbortSignal) {
       signal.throwIfAborted();
       const interrupted = Promise.withResolvers<never>();

@@ -390,6 +390,8 @@ function postgresSource(source, connection) {
   if (unsafeStart < 0 || unsafeEnd < unsafeStart)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-unsafe-origin');
   const unsafeEntry = source.slice(unsafeStart, unsafeEnd);
+  const pooled = '\n  const sql = Sql(handler)\n';
+  const sqlFactory = 'function Sql(handler) {';
   const reserved = 'function handler(q) {\n      c.queue === full';
   const transaction = 'function handler(q) {\n        q.catch';
   const checkout = 'async function reserve() {';
@@ -402,10 +404,16 @@ function postgresSource(source, connection) {
   if (!beginEntry) throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-begin');
   for (const [anchor, change, label] of [
     [factory, use + '.pgFactory(options);\n  ' + factory, 'postgres-factory'],
+    [pooled, '\n  const sql = Sql(handler, true)\n', 'postgres-pooled-sql'],
+    [
+      sqlFactory,
+      'function Sql(handler, mayDial = false) {',
+      'postgres-sql-factory',
+    ],
     [
       unsafeEntry,
       unsafeEntry +
-        'if (closed.length && !open.length) ' +
+        'if (mayDial && closed.length) ' +
         use +
         '.pgQueryOrigin(query);\n      ',
       'postgres-unsafe-origin',
@@ -647,11 +655,9 @@ function sourceStack(checkout) {
     .slice(0, 8);
 }
 
-function queryStack(query, checkout) {
-  // postgres.js already captures the tagged template's call site. Read its
-  // stack only when that query opens a socket and admit only code locations.
-  if (!query?.tagged) return [];
-  return query.origin.split('\n').flatMap((line) => {
+function stackLocations(stack, checkout) {
+  if (typeof stack !== 'string') return [];
+  return stack.split('\n').flatMap((line) => {
     const start = line.lastIndexOf(checkout);
     if (start < 0) return [];
     const path = line.slice(start + checkout.length).replace(/\)$/u, '');
@@ -882,14 +888,18 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       if (factory) factory.purpose = 'short-read-pool';
     },
     pgQueryOrigin(query) {
-      // Preserve the caller while the cold query is built, before postgres.js
-      // reaches the dial in a later microtask. Only the dial writes this mark.
-      queryOrigins.set(query, sourceStack(localRoot));
+      // V8 formats this stack lazily. A pooled unsafe query can take a cold
+      // slot even if an idle socket existed when the query was constructed.
+      // Reserved/transaction SQL cannot open a socket and bypasses this path.
+      queryOrigins.set(query, new Error());
     },
     pgDial(options, query) {
       const factory = factories.get(options);
-      const callerStack =
-        queryOrigins.get(query) ?? queryStack(query, localRoot);
+      const origin = queryOrigins.get(query);
+      const callerStack = stackLocations(
+        origin?.stack ?? (query?.tagged ? query.origin : undefined),
+        localRoot,
+      );
       const connectStack = sourceStack(localRoot);
       const purpose =
         factory?.purpose ??
@@ -941,7 +951,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         globalThis[symbol].pgClosed(
           connection,
           undefined,
-          ending ? 'client-end' : hadError ? 'socket-error' : 'peer-close',
+          hadError ? 'socket-error' : ending ? 'client-end' : 'peer-close',
         );
       });
       return {
@@ -1179,4 +1189,5 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       return { ...result, source };
     },
   });
+  return writer;
 }

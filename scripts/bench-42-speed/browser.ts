@@ -1085,7 +1085,13 @@ export async function openLane(
       },
     };
   } catch (error) {
-    await close().catch(() => {});
+    try {
+      await observeRestart?.('browser-open', 'error', {
+        failure: failureCode(error),
+      });
+    } finally {
+      await close().catch(() => {});
+    }
     throw error;
   }
 }

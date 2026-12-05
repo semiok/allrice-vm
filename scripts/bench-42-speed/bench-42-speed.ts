@@ -137,51 +137,6 @@ async function wireEvents(root: string, engine: Engine) {
   return events;
 }
 
-async function batchWireEvents(
-  root: string,
-  engine: Engine,
-  legs: Leg[],
-  provider: ProviderFixture,
-  signal: AbortSignal,
-) {
-  let events = await wireEvents(root, engine);
-  if (engine !== 'allrice') return events;
-  const successful = legs.filter(({ sample }) => sample.status === 'ok');
-  const attempts = successful.flatMap(({ sample }) =>
-    provider.read(engine, sample.trace),
-  );
-  const acks = successful.flatMap(
-    ({ measurement }) => measurement?.attempt.requestId ?? [],
-  );
-  const deadline = monoMs() + 2000;
-  // Wait outside the sample interval. Keep the original evidence checks in
-  // finalizeLeg if the writer hasn't published the expected rows by then.
-  while (
-    monoMs() < deadline &&
-    (acks.some(
-      (id) =>
-        !events.some(
-          (event) =>
-            event.stage === 'guest.inbox.accepted' && event.requestId === id,
-        ),
-    ) ||
-      attempts.some(
-        ({ wire }) =>
-          !events.some(
-            (event) =>
-              event.stage === 'provider.first_body_write' &&
-              event.wire === wire,
-          ),
-      ))
-  ) {
-    await delay(Math.min(20, Math.max(0, deadline - monoMs())), undefined, {
-      signal,
-    });
-    events = await wireEvents(root, engine);
-  }
-  return events;
-}
-
 function optionalFile(path: string) {
   return readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return '';
@@ -930,13 +885,20 @@ async function run(options: Options, signal: AbortSignal) {
           sample.browser = measurement?.snapshot() ?? sample.browser;
         const overlap =
           prepared && overlappingSubmissions(legs.map(({ sample }) => sample));
-        const events = await batchWireEvents(
-          root,
-          engine,
-          legs,
-          provider,
-          signal,
-        );
+        if (engine === 'allrice') {
+          try {
+            // Visibility of prior wire marks is confirmed after measurement.
+            await owner!.flushWire(
+              AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)]),
+            );
+          } catch (error) {
+            setupFailure ??=
+              failureCode(error) === 'timeout'
+                ? 'worker-wire-drain-timeout'
+                : 'worker-wire-drain-unconfirmed';
+          }
+        }
+        const events = await wireEvents(root, engine);
         for (const leg of legs) {
           clocks.set(engine + ':' + leg.sample.trace, clockBridge());
           leg.sample.concurrentSubmissions = overlap;
@@ -1077,6 +1039,7 @@ async function run(options: Options, signal: AbortSignal) {
               return receipt;
             }),
             connect(engine, active),
+            mark,
           );
           const { startedAtMs, ...proof } = result.process;
           await append('schedule-restarts.jsonl', [

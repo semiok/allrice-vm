@@ -42,7 +42,7 @@ function finish(status) {
 try {
   file = openSync(join(root, 'worker-trace.jsonl'), 'wx', 0o600);
   if (wireFile) wire = openSync(join(root, wireFile), 'wx', 0o600);
-  parentPort.on('message', ({ events, seal }) => {
+  parentPort.on('message', ({ events, barrier, seal }) => {
     try {
       if (events) {
         writeFileSync(
@@ -55,6 +55,10 @@ try {
         if (marks.length) writeFileSync(wire, marks.join('\n') + '\n');
         lastSeq = events.at(-1).trace.seq;
         Atomics.add(state, 0, events.length);
+        return;
+      }
+      if (barrier !== undefined) {
+        parentPort.postMessage({ barrier });
         return;
       }
       closeLogs();

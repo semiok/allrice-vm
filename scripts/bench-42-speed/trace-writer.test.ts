@@ -143,10 +143,13 @@ it('seals both Worker observation files before shutdown with bound ownership', a
     `
     const { readFile } = await import('node:fs/promises');
     const { join } = await import('node:path');
-    trace.installWorkerTrace({ root, runId, checkout: process.cwd(), probe: 'light' });
+    const writer = trace.installWorkerTrace({ root, runId, checkout: process.cwd(), probe: 'light' });
     globalThis[Symbol.for('allrice.bench-42.trace')].wire({
       stage: 'guest.inbox.accepted', requestId: 'wire-only-id', atMonoMs: 42,
     });
+    await writer.barrier();
+    if (!(await readFile(join(root, 'allrice-worker-wire.jsonl'), 'utf8')).includes('wire-only-id'))
+      throw Error('Barrier resolved before the wire was readable');
     process.kill(process.pid, 'SIGUSR2');
     for (;;) {
       if (await readFile(join(root, 'worker-trace-receipt.json')).catch(() => undefined)) break;

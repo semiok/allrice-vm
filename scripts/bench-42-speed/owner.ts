@@ -42,6 +42,7 @@ export type Owner = {
   };
   target(engine: Engine): Promise<Target>;
   collectGuestTrace(signal: AbortSignal): Promise<string>;
+  flushWire(signal: AbortSignal): Promise<void>;
   restart(
     signal: AbortSignal,
     observe: RestartObserver,
@@ -93,16 +94,18 @@ export async function restartStep<T>(
 export async function joinRestart<Backend, Browser>(
   backend: Promise<Backend>,
   browser: Promise<Browser>,
+  observe?: RestartObserver,
 ) {
   const errors: unknown[] = [];
-  const preserve = <T>(work: Promise<T>) =>
-    work.catch((error: unknown) => {
+  const preserve = <T>(step: string, work: Promise<T>) =>
+    work.catch(async (error: unknown) => {
       errors.push(error);
+      await observe?.(step, 'error', { failure: failureCode(error) });
       throw error;
     });
   const [process, workbench] = await Promise.allSettled([
-    preserve(backend),
-    preserve(browser),
+    preserve('restart-backend-proof', backend),
+    preserve('restart-browser-proof', browser),
   ]);
   if (process.status === 'rejected' || workbench.status === 'rejected')
     throw errors[0];

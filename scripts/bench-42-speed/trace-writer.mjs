@@ -31,7 +31,19 @@ export function createTraceWriter({
   let peakPending = 0;
   let batch = [];
   let sealed = false;
-  const fail = () => Atomics.store(state, 1, -1);
+  let barrierId = 0;
+  const barriers = new Map();
+  const fail = () => {
+    Atomics.store(state, 1, -1);
+    for (const reply of barriers.values())
+      reply.reject(Error('BENCH_TRACE_WRITER_UNAVAILABLE'));
+    barriers.clear();
+  };
+  writer.on('message', ({ barrier }) => {
+    barriers.get(barrier)?.resolve();
+    barriers.delete(barrier);
+    if (!barriers.size) writer.unref();
+  });
   writer.on('error', fail);
   writer.on('exit', () => {
     if (Atomics.load(state, 1) !== 1) fail();
@@ -46,6 +58,17 @@ export function createTraceWriter({
   }
   const timer = setInterval(flush, 40).unref();
   return {
+    async barrier() {
+      if (sealed || Atomics.load(state, 1) !== 0 || offered !== accepted)
+        throw Error('BENCH_TRACE_WRITER_UNAVAILABLE');
+      flush();
+      const id = ++barrierId;
+      const reply = Promise.withResolvers();
+      barriers.set(id, reply);
+      writer.ref();
+      writer.postMessage({ barrier: id });
+      await reply.promise;
+    },
     stats() {
       const written = Atomics.load(state, 0);
       return {

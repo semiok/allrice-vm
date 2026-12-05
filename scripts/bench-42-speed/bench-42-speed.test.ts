@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import {
   batches,
+  BenchError,
   loopbackOrigin,
   optionsFrom,
   promptFor,
@@ -128,6 +129,19 @@ it('retains a browser stage error observed before browser cleanup finishes', asy
   await Promise.resolve();
   browser.reject(Error('page cleanup finished'));
   await expect(joined).resolves.toBe('m1-synthetic-login-unconfirmed');
+});
+
+it('retains a target acquisition error before a later backend stage timeout', async () => {
+  const journal = restartJournal(async () => {});
+  const backend = Promise.withResolvers<never>();
+  const browser = Promise.reject(new BenchError('m1-owner-not-ready'));
+  const joined = joinRestart(backend.promise, browser, journal.observe).catch(
+    journal.failure,
+  );
+  await Promise.resolve();
+  await journal.observe('new-job', 'error', { failure: 'timeout' });
+  backend.reject(new DOMException('backend timed out', 'TimeoutError'));
+  await expect(joined).resolves.toBe('m1-owner-not-ready');
 });
 
 function run(engine: Sample['engine'], index: number, first: number): Sample {
