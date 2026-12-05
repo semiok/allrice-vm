@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Button,
   IconDownloadOutlineRegular,
-  Modal,
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaArticle } from '@allrice/contracts';
@@ -11,6 +9,10 @@ import type { ArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-m
 import { NativeDocumentPreview } from '../../../apps/web/app/chatflow/native-document-preview';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import type { createEmployeeBrandMediaClient } from './employee-brand-media-client';
+import {
+  BrandMediaButton as Button,
+  BrandMediaDialog,
+} from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
 export type BrandMediaClient = ReturnType<
@@ -361,8 +363,8 @@ function BrandMediaFileRow({
       </div>
       {error && <BrandMediaReadError message={error} />}
       {open && preview && (
-        <Modal
-          open
+        <BrandMediaDialog
+          size="wide"
           title="稿件预览"
           closeLabel="关闭稿件预览"
           onClose={() => setOpen(false)}
@@ -402,7 +404,7 @@ function BrandMediaFileRow({
               />
             )}
           </div>
-        </Modal>
+        </BrandMediaDialog>
       )}
     </>
   );

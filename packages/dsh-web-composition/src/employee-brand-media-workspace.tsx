@@ -5,17 +5,15 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import {
-  Button,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconInfoOutlineRegular,
   IconPlusOutlineRegular,
   Input,
-  Modal,
-  SegmentedTabs,
   Tag,
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -64,7 +62,18 @@ import {
   BrandMediaSavedReference,
   BrandMediaSelectedReferences,
 } from './employee-brand-media-references';
+import {
+  brandMediaReadGroups,
+  createBrandMediaReads,
+  type BrandMediaPanel,
+  type BrandMediaReadGroup,
+} from './employee-brand-media-reads';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
+import {
+  BrandMediaButton as Button,
+  BrandMediaDialog,
+  BrandMediaTabs,
+} from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
 const tabs = [
@@ -171,7 +180,7 @@ function message(error: unknown) {
 }
 
 function useRead<T>(
-  load: () => Promise<T>,
+  load: (signal: AbortSignal) => Promise<T>,
   unavailable: () => void,
   signal: AbortSignal,
 ) {
@@ -181,20 +190,19 @@ function useRead<T>(
     error?: string;
   }>();
   useEffect(() => {
-    let current = true;
-    void load().then(
+    const lifetime = new AbortController();
+    const current = AbortSignal.any([signal, lifetime.signal]);
+    void load(current).then(
       (data) => {
-        if (current && !signal.aborted) setRecord({ load, data });
+        if (!current.aborted) setRecord({ load, data });
       },
       (error: unknown) => {
-        if (!current || signal.aborted) return;
+        if (current.aborted) return;
         if (error instanceof EmployeePluginUnavailableError) unavailable();
         else setRecord({ load, error: message(error) });
       },
     );
-    return () => {
-      current = false;
-    };
+    return () => lifetime.abort();
   }, [load, signal, unavailable]);
   return record?.load === load ? record : undefined;
 }
@@ -593,35 +601,153 @@ function ArticleDetail({
   );
 }
 
-export function EmployeeBrandMediaWorkspace({
+function BrandMediaHeader({
+  tab,
+  onTab,
+  onBack,
+  onHelp,
+}: {
+  tab: Tab;
+  onTab?(tab: Tab): void;
+  onBack(): void;
+  onHelp?(): void;
+}) {
+  const back = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    back.current?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <header className={css['surface-header']}>
+      <Button
+        ref={back}
+        size="sm"
+        icon={<IconChevronLeftOutlineRegular size={16} />}
+        onClick={onBack}
+      >
+        返回聊天
+      </Button>
+      <h1>
+        <span className={css['brand-icon']} aria-hidden="true">
+          文
+        </span>
+        品牌自媒体
+      </h1>
+      <BrandMediaTabs
+        items={tabs}
+        value={tab}
+        onChange={(next) => onTab?.(next)}
+        disabled={!onTab}
+        label="品牌自媒体工作区"
+        navigation
+      />
+      {onHelp && (
+        <Button
+          size="sm"
+          variant="outline"
+          className={css.help}
+          icon={<IconInfoOutlineRegular size={16} />}
+          onClick={onHelp}
+        >
+          使用说明
+        </Button>
+      )}
+    </header>
+  );
+}
+
+/** Public main-area shell. The pending navigation owner supplies its cancel
+ * action before a business grant exists. */
+export function EmployeeBrandMediaOpening({ onBack }: { onBack(): void }) {
+  return (
+    <main
+      className={css.surface}
+      aria-label="品牌自媒体工作区"
+      data-employee-brand-media-opening
+    >
+      <BrandMediaHeader tab="calendar" onBack={onBack} />
+      <p className={css.empty} role="status">
+        <TextShimmer active>正在打开品牌自媒体…</TextShimmer>
+      </p>
+    </main>
+  );
+}
+
+type WorkspaceProps = {
+  panel: BrandMediaPanel;
+  uploadRetry: BrandMediaUploadRetry;
+  loginSessionId?: string;
+};
+const workspaceLifetimes = new WeakMap<AbortSignal, number>();
+let nextWorkspaceLifetime = 0;
+
+export function EmployeeBrandMediaWorkspace(props: WorkspaceProps) {
+  const { panel } = props;
+  const signal = useMemo(
+    () =>
+      panel.queries
+        ? AbortSignal.any([panel.signal, panel.queries.signal])
+        : panel.signal,
+    [panel.signal, panel.queries],
+  );
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      signal.addEventListener('abort', listener, { once: true });
+      return () => signal.removeEventListener('abort', listener);
+    },
+    [signal],
+  );
+  const open = useCallback(() => !signal.aborted, [signal]);
+  const current = useSyncExternalStore(subscribe, open, open);
+  if (!current) return null;
+  if (!workspaceLifetimes.has(signal))
+    workspaceLifetimes.set(signal, ++nextWorkspaceLifetime);
+  return (
+    <BrandMediaWorkspaceContent
+      key={workspaceLifetimes.get(signal)}
+      {...props}
+    />
+  );
+}
+
+function BrandMediaWorkspaceContent({
   panel,
   uploadRetry,
   loginSessionId,
-}: {
-  panel: EmployeePluginPanel;
-  uploadRetry: BrandMediaUploadRetry;
-  loginSessionId?: string;
-}) {
+}: WorkspaceProps) {
   const client = useMemo(
     () => createEmployeeBrandMediaClient({ ...panel, loginSessionId }),
     [panel, loginSessionId],
   );
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const now = localDate(new Date(), timezone).slice(0, 7);
+  const [initialMonth] = useState(now);
+  const reads = useMemo(
+    () =>
+      createBrandMediaReads(client, panel, { month: initialMonth, timezone }),
+    [client, panel, initialMonth, timezone],
+  );
   const [tab, setTab] = useState<Tab>('calendar');
   const [month, setMonth] = useState(now);
   const [filter, setFilter] = useState<(typeof filters)[number]>('all');
   const [cursor, setCursor] = useState<Cursor>();
   const [selected, setSelected] = useState<string>();
-  const [revision, setRevision] = useState(0);
+  const [revision, setRevision] = useState<Record<BrandMediaReadGroup, number>>(
+    {
+      context: 0,
+      calendar: 0,
+      topics: 0,
+      articles: 0,
+      article: 0,
+    },
+  );
   const [operation, setOperation] = useState<Operation>();
   const [busy, setBusy] = useState(false);
   const [needsRevision, setNeedsRevision] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
+  const [entered, setEntered] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
-  const back = useRef<HTMLButtonElement>(null);
   const focusArticle = useRef<HTMLElement | null>(null);
   const activeFilter = useRef<HTMLButtonElement>(null);
   const savedTopicAction = useRef<HTMLButtonElement>(null);
@@ -629,22 +755,59 @@ export function EmployeeBrandMediaWorkspace({
   const inFlight = useRef(false);
   const topicFormId = useId();
 
-  const reload = useCallback(() => setRevision((next) => next + 1), []);
+  const refresh = useCallback(
+    (groups: readonly BrandMediaReadGroup[]) => {
+      void reads
+        .invalidate(groups)
+        .then(() => {
+          if (panel.signal.aborted || panel.queries?.signal.aborted) return;
+          setRevision((current) => {
+            const next = { ...current };
+            for (const group of groups) next[group]++;
+            return next;
+          });
+        })
+        .catch(() => {
+          if (!panel.signal.aborted && !panel.queries?.signal.aborted)
+            panel.returnToChat();
+        });
+    },
+    [reads, panel],
+  );
+  const reload = useCallback(() => refresh(brandMediaReadGroups), [refresh]);
+  const refreshAi = useCallback(
+    (runs: readonly BrandMediaAiRun[]) => {
+      const groups = new Set<BrandMediaReadGroup>();
+      for (const run of runs) {
+        if (run.state !== 'succeeded') continue;
+        if (run.input.operation === 'topics') groups.add('topics');
+        else
+          for (const group of ['article', 'articles', 'calendar'] as const)
+            groups.add(group);
+      }
+      if (groups.size) refresh([...groups]);
+    },
+    [refresh],
+  );
   const ai = useBrandMediaAiRuns(
     client,
     panel.signal,
     Boolean(loginSessionId),
     panel.returnToChat,
-    reload,
+    refreshAi,
     (run) =>
       panel.write((target) =>
         run(createEmployeeBrandMediaClient({ ...target, loginSessionId })),
       ),
   );
-  const loadContext = useMemo(() => () => client.context(), [client, revision]);
+  const loadContext = useCallback(
+    (signal: AbortSignal) => reads.context(signal),
+    [reads, revision.context],
+  );
+  const collectionRevision = revision[tab];
   const loadCollection = useMemo(
-    () => () =>
-      client.read(
+    () => (signal: AbortSignal) =>
+      reads.read(
         tab === 'calendar'
           ? { view: tab, month, timezone }
           : tab === 'topics'
@@ -654,13 +817,16 @@ export function EmployeeBrandMediaWorkspace({
                 state: filter === 'all' ? undefined : filter,
                 cursor,
               },
+        signal,
       ),
-    [client, cursor, filter, month, tab, timezone, revision],
+    [reads, cursor, filter, month, tab, timezone, collectionRevision],
   );
   const loadArticle = useMemo(
-    () => async () =>
-      selected ? client.read({ view: 'article', articleId: selected }) : null,
-    [client, selected, revision],
+    () => async (signal: AbortSignal) =>
+      selected
+        ? reads.read({ view: 'article', articleId: selected }, signal)
+        : null,
+    [reads, selected, revision.article],
   );
   const context = useRead(loadContext, panel.returnToChat, panel.signal);
   const collection = useRead(loadCollection, panel.returnToChat, panel.signal);
@@ -668,15 +834,14 @@ export function EmployeeBrandMediaWorkspace({
   const article =
     detail?.data?.view === 'article' ? detail.data.article : undefined;
   const list = collection?.data;
+  useEffect(() => {
+    if (context?.data && list) setEntered(true);
+  }, [context, list]);
   const topicList = list?.view === 'topics' ? list : undefined;
   // A confirmed write receipt lets the user proceed when unrelated old
   // references make the refreshed collection unavailable.
   const topics =
     topicList?.items ?? (savedTopic && !cursor ? [savedTopic] : undefined);
-
-  useEffect(() => {
-    back.current?.focus({ preventScroll: true });
-  }, []);
 
   useEffect(() => {
     const button = savedTopicAction.current;
@@ -979,7 +1144,9 @@ export function EmployeeBrandMediaWorkspace({
               : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
-      reload();
+      if (result.kind === 'topic') refresh(['topics']);
+      if (result.kind === 'article')
+        refresh(['articles', 'article', 'calendar']);
     } catch (error) {
       if (!panel.signal.aborted) {
         setError(message(error));
@@ -988,7 +1155,11 @@ export function EmployeeBrandMediaWorkspace({
           error.status === 409
         ) {
           if (operation.kind !== 'add-topic') setNeedsRevision(true);
-          reload();
+          refresh(
+            operation.kind === 'topic'
+              ? ['topics']
+              : ['article', 'articles', 'calendar'],
+          );
         }
       }
     } finally {
@@ -1151,44 +1322,27 @@ export function EmployeeBrandMediaWorkspace({
     );
   }
 
+  if (
+    !entered &&
+    !context?.error &&
+    !collection?.error &&
+    (!context?.data || !list)
+  )
+    return <EmployeeBrandMediaOpening onBack={() => panel.returnToChat()} />;
+
   return (
     <main
       className={css.surface}
       aria-label="品牌自媒体工作区"
       data-employee-brand-media
+      data-employee-brand-media-ready={context?.data && list ? '' : undefined}
     >
-      <header className={css['surface-header']}>
-        <Button
-          ref={back}
-          size="sm"
-          icon={<IconChevronLeftOutlineRegular size={16} />}
-          onClick={() => panel.returnToChat()}
-        >
-          返回聊天
-        </Button>
-        <h1>
-          <span className={css['brand-icon']} aria-hidden="true">
-            文
-          </span>
-          品牌自媒体
-        </h1>
-        <SegmentedTabs
-          items={tabs}
-          value={tab}
-          onChange={changeTab}
-          label="品牌自媒体工作区"
-          className={css.navigation}
-        />
-        <Button
-          size="sm"
-          variant="outline"
-          className={css.help}
-          icon={<IconInfoOutlineRegular size={16} />}
-          onClick={() => openOperation({ kind: 'help' })}
-        >
-          使用说明
-        </Button>
-      </header>
+      <BrandMediaHeader
+        tab={tab}
+        onTab={changeTab}
+        onBack={() => panel.returnToChat()}
+        onHelp={() => openOperation({ kind: 'help' })}
+      />
       <div
         className={css['scroll-area']}
         id={'brand-' + tab}
@@ -1495,8 +1649,8 @@ export function EmployeeBrandMediaWorkspace({
         )}
       </div>
       {operation && (
-        <Modal
-          open
+        <BrandMediaDialog
+          busy={busy}
           title={operationTitle}
           closeLabel={
             operation.kind === 'help' ? '关闭使用说明' : '关闭' + operationTitle
@@ -1651,7 +1805,7 @@ export function EmployeeBrandMediaWorkspace({
                   )}
                   {operation.referenceSource && (
                     <>
-                      <SegmentedTabs
+                      <BrandMediaTabs
                         label="AI 参考资料来源"
                         value={operation.referenceSource}
                         onChange={(referenceSource) =>
@@ -1804,7 +1958,7 @@ export function EmployeeBrandMediaWorkspace({
           {operation.kind === 'upload' && (
             <>
               {operation.media === 'reference' && (
-                <SegmentedTabs
+                <BrandMediaTabs
                   label="参考资料来源"
                   value={operation.referenceSource ?? 'enterprise'}
                   onChange={(referenceSource) =>
@@ -1919,7 +2073,7 @@ export function EmployeeBrandMediaWorkspace({
               按最新版本继续
             </Button>
           )}
-        </Modal>
+        </BrandMediaDialog>
       )}
     </main>
   );

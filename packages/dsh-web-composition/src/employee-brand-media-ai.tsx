@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Button,
-  StateDot,
-  TextShimmer,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaAiInput, BrandMediaAiRun } from '@allrice/contracts';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 import type { BrandMediaClient } from './employee-brand-media-files';
+import { BrandMediaButton as Button } from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
 export function brandMediaAiActive(run: BrandMediaAiRun) {
@@ -50,7 +47,7 @@ export function useBrandMediaAiRuns(
   signal: AbortSignal,
   enabled: boolean,
   unavailable: () => void,
-  reload: () => void,
+  reload: (runs: readonly BrandMediaAiRun[]) => void,
   write: (
     operation: (client: BrandMediaClient) => Promise<BrandMediaAiRun>,
   ) => Promise<BrandMediaAiRun>,
@@ -80,16 +77,17 @@ export function useBrandMediaAiRuns(
     try {
       const result = await client.aiRuns();
       if (signal.aborted || before !== version.current) return;
-      if (
-        result.some(
-          (run) =>
-            !brandMediaAiActive(run) &&
-            currentRuns.current.some(
-              (prior) => prior.id === run.id && brandMediaAiActive(prior),
-            ),
-        )
-      )
-        reload();
+      const completed = result.filter(
+        (run) =>
+          !brandMediaAiActive(run) &&
+          currentRuns.current.some(
+            (prior) =>
+              prior.id === run.id &&
+              (brandMediaAiActive(prior) ||
+                (prior.state === 'uncertain' && run.state !== 'uncertain')),
+          ),
+      );
+      if (completed.length) reload(completed);
       currentRuns.current = result;
       setRuns(result);
       setReadError('');
@@ -135,7 +133,7 @@ export function useBrandMediaAiRuns(
       ];
       currentRuns.current = result;
       setRuns(result);
-      if (!brandMediaAiActive(run)) reload();
+      if (!brandMediaAiActive(run)) reload([run]);
       return true;
     } catch (cause) {
       if (!signal.aborted) {

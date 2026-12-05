@@ -129,11 +129,13 @@ export function createEmployeeBrandMediaClient(
     path: string,
     body?: unknown,
     query = new URLSearchParams(selections),
+    reader?: AbortSignal,
   ) {
+    const active = reader ? AbortSignal.any([signal, reader]) : signal;
     const data: unknown = await (
-      await call(`${root}${path}?${query}`, signal, body)
+      await call(`${root}${path}?${query}`, active, body)
     ).json();
-    signal.throwIfAborted();
+    active.throwIfAborted();
     return data;
   }
 
@@ -244,10 +246,12 @@ export function createEmployeeBrandMediaClient(
         ),
       );
     },
-    async context() {
-      return BrandMediaWorkspaceContextSchema.parse(await json('/context'));
+    async context(reader?: AbortSignal) {
+      return BrandMediaWorkspaceContextSchema.parse(
+        await json('/context', undefined, undefined, reader),
+      );
     },
-    async read(input: WithoutScope<BrandMediaReadInput>) {
+    async read(input: WithoutScope<BrandMediaReadInput>, reader?: AbortSignal) {
       const query = new URLSearchParams(selections);
       const fields = BrandMediaReadInputSchema.parse({
         ...input,
@@ -266,7 +270,7 @@ export function createEmployeeBrandMediaClient(
           );
       }
       const data = BrandMediaWorkspaceReadResultSchema.parse(
-        await json('', undefined, query),
+        await json('', undefined, query, reader),
       );
       if (data.view !== input.view) throw Error('品牌自媒体读取的视图已变化。');
       return data;

@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import {
-  Button,
   Checkbox,
   Input,
   Tag,
@@ -12,6 +11,7 @@ import {
   type ReferenceRevision,
 } from '@allrice/contracts';
 import type { BrandMediaClient } from './employee-brand-media-files';
+import { BrandMediaButton as Button } from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
 type Page = Awaited<ReturnType<BrandMediaClient['enterpriseMaterials']>>;

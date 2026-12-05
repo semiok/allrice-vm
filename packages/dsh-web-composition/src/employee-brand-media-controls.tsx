@@ -1,0 +1,188 @@
+import {
+  Button,
+  Dialog,
+  DialogBody,
+  DialogClose,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  type ButtonProps,
+} from '@allrice/ui/workbench';
+import {
+  IconCloseOutlineRegular,
+  observeComposition,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import css from './employee-brand-media.module.css';
+
+export function BrandMediaButton({
+  variant = 'ghost',
+  size,
+  icon,
+  className,
+  ...props
+}: Omit<ButtonProps, 'variant' | 'startIcon' | 'className'> & {
+  variant?: 'primary' | 'outline' | 'ghost';
+  size?: 'sm';
+  icon?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <Button
+      {...props}
+      startIcon={icon}
+      variant={variant === 'primary' ? 'default' : 'outline'}
+      className={[
+        variant === 'ghost' && css['quiet-button'],
+        size === 'sm' && css['compact-button'],
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    />
+  );
+}
+
+export function BrandMediaTabs<Value extends string>({
+  items,
+  value,
+  onChange,
+  label,
+  navigation = false,
+  disabled = false,
+}: {
+  items: readonly {
+    value: Value;
+    label: string;
+    id: string;
+    panelId: string;
+  }[];
+  value: Value;
+  onChange(next: Value): void;
+  label: string;
+  navigation?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <Tabs
+      className={css['tabs-root']}
+      value={value}
+      onValueChange={(next) => {
+        const item = items.find((option) => option.value === next);
+        if (item) onChange(item.value);
+      }}
+    >
+      <TabsList
+        aria-label={label}
+        className={navigation ? css.navigation : css['source-tabs']}
+        activateOnFocus
+      >
+        {items.map((item) => (
+          <TabsTrigger
+            key={item.id}
+            id={item.id}
+            value={item.value}
+            aria-controls={item.panelId}
+            disabled={disabled}
+          >
+            {item.label}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
+  );
+}
+
+export function BrandMediaDialog({
+  title,
+  closeLabel,
+  busy,
+  size = 'confirm',
+  onClose,
+  footer,
+  children,
+}: {
+  title: string;
+  closeLabel: string;
+  busy?: boolean;
+  size?: 'confirm' | 'wide';
+  onClose(): void;
+  footer: ReactNode;
+  children: ReactNode;
+}) {
+  const popup = useRef<HTMLDivElement>(null);
+  const composition = useRef<ReturnType<typeof observeComposition>>(null);
+  const [trigger] = useState(() =>
+    typeof document !== 'undefined' &&
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null,
+  );
+  useEffect(() => {
+    const observer = observeComposition(document);
+    composition.current = observer;
+    return () => {
+      observer.dispose();
+      queueMicrotask(() => {
+        if (trigger?.isConnected && document.activeElement === document.body)
+          trigger.focus({ preventScroll: true });
+      });
+    };
+  }, [trigger]);
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(next, detail) => {
+        if (next) return;
+        if (busy) {
+          detail.cancel();
+          return;
+        }
+        if (detail.reason === 'escape-key') {
+          const key = detail.event;
+          if (
+            composition.current?.guards(key) ||
+            key.repeat ||
+            key.shiftKey ||
+            key.ctrlKey ||
+            key.altKey ||
+            key.metaKey
+          ) {
+            detail.cancel();
+            return;
+          }
+        }
+        onClose();
+      }}
+    >
+      <DialogContent
+        ref={popup}
+        size={size}
+        initialFocus={() =>
+          popup.current?.querySelector<HTMLElement>(
+            '[data-modal-autofocus]:not(:disabled)',
+          ) ?? null
+        }
+      >
+        <DialogHeader className={css['modal-header']}>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogClose
+            render={
+              <IconButton aria-label={closeLabel} disabled={busy}>
+                <IconCloseOutlineRegular size={16} />
+              </IconButton>
+            }
+          />
+        </DialogHeader>
+        <DialogBody className={css['modal-body']}>{children}</DialogBody>
+        <DialogFooter>{footer}</DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
