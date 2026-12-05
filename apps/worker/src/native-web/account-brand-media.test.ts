@@ -5,6 +5,7 @@ import {
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { GoalId } from '@deepseek-ai/dsh-goal';
 import {
   createAssistantMessage,
   createToolResultMessage,
@@ -363,7 +364,12 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
   const secret = 'Private brand topic passed to a todo';
   const goal = createUserMessage({
     content: [{ type: 'text', text: 'Current Goal' }],
-    source: { kind: 'goal', goalId: 'test-goal', round: 1, revision: 1 },
+    source: {
+      kind: 'goal',
+      goalId: GoalId('test-goal'),
+      round: 1,
+      revision: 1,
+    },
   });
   const currentCall = assistant('get_goal', 'Current round result');
   const currentReminder = reminder('get_goal', 'Current round reminder');
