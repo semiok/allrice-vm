@@ -178,6 +178,7 @@ suite('muted words stay readable in both themes', { timeout: 60_000 }, () => {
           await fits('employee');
           await forms(page, open, readable);
           await fits('forms');
+          await brandMedia(page, open, readable, fits);
           await admin(page, open, readable);
           await shared(page, open, readable);
           await fits('shared');
@@ -419,11 +420,115 @@ suite('muted words stay readable in both themes', { timeout: 60_000 }, () => {
       page.getByRole('textbox', { name: '员工名字' }),
       '::placeholder',
     );
+  }
+
+  async function brandMedia(
+    page: Page,
+    open: Open,
+    readable: Readable,
+    fits: (name: string) => Promise<void>,
+  ) {
+    await open('brand');
+    const panel = page.getByRole('main', { name: '品牌自媒体工作区' });
+    await panel
+      .and(page.locator('[data-employee-brand-media-ready]'))
+      .waitFor();
+    const tab = (name: string) => panel.getByRole('tab', { name });
+    const pane = panel.getByRole('tabpanel');
+    const fitsSurface = async (name: string, surface: Locator) => {
+      await fits(name);
+      const { left, right, hostLeft, hostRight, overflow } =
+        await surface.evaluate((root) => {
+          const { left, right } = root.getBoundingClientRect();
+          const viewportRight = document.documentElement.clientWidth;
+          const host = root
+            .closest('[data-employee-brand-media]')
+            ?.getBoundingClientRect();
+          const overflow = [root, ...root.querySelectorAll('*')]
+            .filter((element) => {
+              const style = getComputedStyle(element);
+              return (
+                (element === root || style.overflowX !== 'visible') &&
+                element.clientWidth > 0 &&
+                element.scrollWidth - element.clientWidth > 2 &&
+                element.getClientRects().length > 0 &&
+                style.clipPath === 'none'
+              );
+            })
+            .map(({ tagName, clientWidth, scrollWidth }) => ({
+              tagName,
+              clientWidth,
+              scrollWidth,
+            }));
+          return {
+            left,
+            right,
+            hostLeft: Math.max(host?.left ?? 0, 0),
+            hostRight: Math.min(host?.right ?? viewportRight, viewportRight),
+            overflow,
+          };
+        });
+      expect(left, name).toBeGreaterThanOrEqual(hostLeft);
+      expect(right, name).toBeLessThanOrEqual(hostRight);
+      expect(overflow, name).toEqual([]);
+    };
+    const fitsColumn = async (name: string, label: Locator) => {
+      expect(
+        await label.evaluate((element) => {
+          const column = element.closest('button') ?? element.parentElement!;
+          const bounds = column.getBoundingClientRect();
+          const text = document.createRange();
+          text.selectNodeContents(element);
+          const lines = [...text.getClientRects()];
+          return (
+            lines.length > 0 &&
+            lines.every(
+              (line) => line.left >= bounds.left && line.right <= bounds.right,
+            )
+          );
+        }),
+        name,
+      ).toBe(true);
+    };
+    for (const name of ['排期表', '选题库', '文章库'])
+      await readable(`品牌自媒体 ${name}`, tab(name));
+    await readable('排期表空白状态', panel.getByText('这周没有排期').first());
+    const dates = await pane.getByText(/^\d+\/\d+(?: – \d+\/\d+)?$/).all();
+    expect(dates.length).toBeGreaterThan(0);
+    for (const date of dates) await fitsColumn('排期表日期范围', date);
+    await fitsSurface('brand-media calendar', pane);
+
+    const help = panel.getByRole('button', { name: '使用说明' });
+    await help.click();
+    const dialog = page.getByRole('dialog', { name: '使用说明' });
+    await readable('使用说明品牌', dialog.getByText('品牌 纸间小岛'));
+    await fitsSurface('brand-media help', dialog);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await expect
+      .poll(() => help.evaluate((node) => node === document.activeElement))
+      .toBe(true);
+
+    const readTitle = async (name: string, title: Locator) => {
+      await readable(name, title);
+      await fitsColumn(name, title);
+    };
+    await tab('选题库').click();
+    const topic = panel.getByRole('article', {
+      name: /^纸间小岛周末策划/,
+    });
+    await readTitle('手工选题标题', topic.getByText(/^纸间小岛周末策划/));
     await readable(
-      '品牌资料占位',
-      page.getByRole('textbox', { name: '目标受众' }),
-      '::placeholder',
+      '手工选题栏目',
+      topic.getByText('微信公众号', { exact: true }),
     );
+    await fitsSurface('brand-media topics', pane);
+
+    await tab('文章库').click();
+    await readTitle(
+      '文章库长标题',
+      panel.getByRole('button', { name: /^工作坊现场手记/ }),
+    );
+    await fitsSurface('brand-media articles', pane);
   }
 
   async function admin(page: Page, open: Open, readable: Readable) {

@@ -204,7 +204,7 @@ export function inventory(root = process.cwd()) {
         step.job === 'tenant-workbench-mixed' &&
         [
           'Verify tenant workspace and composer ownership in Chromium (companion files)',
-          'Verify brand input, refresh and exact-version review in Chromium',
+          'Verify BrandMedia workspace and catalog contrast in Chromium',
           'Verify production Next HTTP-only startup',
         ].includes(step.name),
     )
