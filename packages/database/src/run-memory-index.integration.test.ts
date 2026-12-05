@@ -90,6 +90,7 @@ suite(
               employeeId: assignment!.employee_id as string,
             },
             {},
+            { inlineDetails: allowed },
           );
           return {
             systemPrompt: 'Synthetic memory policy',
@@ -588,6 +589,12 @@ suite(
         expect(await state(f.rootRunId)).toEqual(old);
       }
       const denied = await setup([defaultPair], false);
+      expect(denied.projection.employeeDocuments.memory).toContain(
+        `[1] ${defaultPair.summary}（有说明）`,
+      );
+      expect(denied.projection.employeeDocuments.memory).not.toContain(
+        defaultPair.details,
+      );
       await expect(
         readRunMemoryOrdinal(denied.auth, { number: 1 }),
       ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });

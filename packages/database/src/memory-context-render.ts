@@ -31,6 +31,7 @@ export function matchesStoredNativeMemoryIndexV2(
     .join('\n');
   return legacyNativeIndexHeaders.some(
     (header) =>
+      // r1-exempt(own-text): Checks a frozen document against a server-rendered historical V2 index.
       document ===
       `MEMORY_INDEX_V2\n${header}\n${entries}\nEND_MEMORY_INDEX_V2`,
   );

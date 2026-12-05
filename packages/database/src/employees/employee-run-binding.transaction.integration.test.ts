@@ -427,9 +427,10 @@ integration(
             schemaVersion: 2,
           });
           expect(binding.promptSnapshot.employeeDocuments!.memory).toContain(
-            `[1] ${pair.summary}\n  说明: ${pair.details}`,
+            `[1] ${pair.summary}（有说明）`,
           );
           expect(binding.promptSnapshot.memories).toEqual([]);
+          expect(JSON.stringify(binding)).not.toContain(pair.details);
           expect(binding.memoryContextStateV2).toMatchObject({
             pins: [
               {

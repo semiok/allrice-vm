@@ -93,6 +93,7 @@ function canInlineDetail(details: string) {
   if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(details)) return false;
   const normalized = details.normalize('NFKC');
   return (
+    // r1-exempt(display): Index framing and omission markers only select the detail presentation.
     !/MEMORY_(?:INDEX|DETAIL)_V2|\(有说明\)/iu.test(normalized) &&
     !/^\s*\[\s*\d+\s*\]/u.test(normalized)
   );

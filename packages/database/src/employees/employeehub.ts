@@ -1740,9 +1740,14 @@ export async function prepareEmployeeRunBinding(
             employeeId: assignment.employee_id,
           },
           organizationContext ?? {},
-          manifest.data.schemaVersion === 2
-            ? { instance, employeeId: assignment.employee_id }
-            : undefined,
+          {
+            ...(manifest.data.schemaVersion === 2
+              ? { persona: { instance, employeeId: assignment.employee_id } }
+              : {}),
+            inlineDetails:
+              grantedCapabilities.includes('storage:read') &&
+              boundToolNames.includes('workspace.memory.read'),
+          },
         )
       : (input.employeeDocuments === 'persona_only' || input.taskPersona) &&
           instance &&

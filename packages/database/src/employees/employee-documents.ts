@@ -372,14 +372,18 @@ export async function assertFrozenEmployeePersona(
     throw Error('employee_persona_snapshot_invalid');
 }
 
-/** New ordinary Run projection. Details stay in memories/revisions, never in
- * prompt snapshots or the ledger. The queue persists this one projection. */
+/** Freeze the ordinary Run's document and pins. Only a Run with the existing
+ * ordinal-read grant can put bounded details into its document. */
 export async function freezeEmployeeMemoryIndexV2(
   sql: ReturnType<typeof getDatabase> | TransactionSql,
   scope: Parameters<typeof personalMemoryIndexReadPredicate>[1],
   facts: EmployeeUserFacts,
-  personaInput?: { instance: EmployeeInstanceSnapshot; employeeId: string },
+  options: {
+    persona?: { instance: EmployeeInstanceSnapshot; employeeId: string };
+    inlineDetails?: boolean;
+  } = {},
 ) {
+  const { persona: personaInput, inlineDetails } = options;
   const persona = personaInput
     ? await freezeRunPersona(
         sql,
@@ -416,7 +420,13 @@ export async function freezeEmployeeMemoryIndexV2(
     };
   });
   const pins = entries.map(({ pin }) => pin);
-  const memory = renderMemoryIndexV2(entries.map(({ pair }) => pair));
+  const memory = renderMemoryIndexV2(
+    entries.map(({ pair, pin }) =>
+      inlineDetails
+        ? pair
+        : { summary: pair.summary, hasDetails: pin.hasDetails },
+    ),
+  );
   const bytes = Buffer.byteLength(memory, 'utf8');
   const user = selectEmployeeUserFacts(facts);
   return {
