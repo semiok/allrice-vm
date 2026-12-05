@@ -93,6 +93,7 @@ export function createTurnMemoryContext(dependencies: {
           memoryIndexDocument: string;
         },
         transaction: ReturnType<typeof getDatabase>,
+        transactionSignal: AbortSignal,
       ): Promise<void>;
     },
   ) {
@@ -157,10 +158,11 @@ export function createTurnMemoryContext(dependencies: {
         original,
         active,
         authority.codex,
-        (issued, transaction) => {
+        (issued, transaction, transactionSignal) => {
+          transactionSignal.throwIfAborted();
           scope.assertObservedNow();
           assertIssued(issued);
-          return start(issued, transaction);
+          return start(issued, transaction, transactionSignal);
         },
       );
       return;
@@ -343,15 +345,19 @@ export function createTurnMemoryContext(dependencies: {
         phase,
         {
           authority,
-          async start(issued, transaction) {
+          async start(issued, transaction, transactionSignal) {
             if (entry.account) {
               await entry.account.assertAdmission(
-                active,
+                transactionSignal,
                 transaction as unknown as BusinessTransaction,
               );
             }
             assertOriginal(issued.executionRef);
-            return start(issued.memoryIndexDocument, transaction);
+            return start(
+              issued.memoryIndexDocument,
+              transaction,
+              transactionSignal,
+            );
           },
         },
       );

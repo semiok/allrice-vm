@@ -255,18 +255,19 @@ export function createProductionPersonVmSources(
                     tx: Parameters<
                       typeof withDEntryAccountFirstModelDispatch
                     >[4] = transaction,
+                    current = active,
                   ) =>
                     withDEntryAccountFirstModelDispatch(
                       call.native.scheduledOnly ? undefined : call.context,
                       target,
-                      active,
-                      (assertLoginCurrent) => {
+                      current,
+                      (assertLoginCurrent, writer = current) => {
                         const borrowed = transaction as Parameters<
                           typeof send
                         >[0];
-                        if (active === signal)
+                        if (writer === signal)
                           return send(borrowed, assertLoginCurrent);
-                        return send(borrowed, assertLoginCurrent, active);
+                        return send(borrowed, assertLoginCurrent, writer);
                       },
                       tx,
                       call.native.scheduledMessageIds
@@ -274,16 +275,16 @@ export function createProductionPersonVmSources(
                         : transaction
                           ? execution.authority.teamModelDispatchGuard?.(
                               call,
-                              active,
+                              current,
                             )
-                          : (locked) => {
+                          : (locked, writer) => {
                               if (!execution.authority.lockAccountExecution)
                                 throw new ModelGatewayError(
                                   'AUTHORIZATION_DENIED',
                                 );
                               return execution.authority.lockAccountExecution(
                                 call,
-                                active,
+                                writer,
                                 locked,
                               );
                             },

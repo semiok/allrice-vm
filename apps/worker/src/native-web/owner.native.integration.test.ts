@@ -866,6 +866,7 @@ it
     let dropScheduleReceipt = false;
     let hideWriteCarrierReceipt = false;
     let createSchedule = outcome === 'lost schedule receipt';
+    const assistantReferences = new Set<string>();
     const lostScheduleReceipt = Error('Schedule receipt was lost');
     const updateReturned = latch();
     const releaseUpdate = latch();
@@ -947,24 +948,25 @@ it
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(Buffer.from(chunk));
         if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
           if (request.url === '/v1/reference') {
             const submission = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             ) as { recipient: string };
             started.resolve(submission.recipient);
             await resume.promise;
+            assistantReferences.add(reference);
           }
           response.writeHead(200, { 'content-type': 'application/json' });
-          response.end(
-            JSON.stringify({
-              reference: randomBytes(32).toString('base64url'),
-            }),
-          );
+          response.end(JSON.stringify({ reference }));
           return;
         }
         expect(request.url).toBe('/v1/stream');
-        const schedule = createSchedule;
-        createSchedule = false;
+        const assistant = assistantReferences.delete(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        const schedule = createSchedule && assistant;
+        if (schedule) createSchedule = false;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         for (const frame of [
           schedule
@@ -1180,15 +1182,24 @@ it
           await expect(
             waitForPromptFact(observer.settled, signal),
           ).resolves.toBe('ended');
-          const catalog = await f.owner.readScheduleCatalog(
-            async (active) => active.throwIfAborted(),
-            signal,
+          expect(createSchedule).toBe(false);
+          const previous = await vi.waitFor(
+            async () => {
+              const catalog = await f.owner.readScheduleCatalog(
+                async (active) => active.throwIfAborted(),
+                signal,
+              );
+              const row = catalog.find(
+                ({ sessionId: owner }) => owner === sessionId,
+              );
+              if (row?.kind !== 'after')
+                throw Error(
+                  `Missing original native reminder (${catalog.length} catalog rows)`,
+                );
+              return row;
+            },
+            { timeout: 5_000 },
           );
-          const previous = catalog.find(
-            ({ sessionId: owner }) => owner === sessionId,
-          );
-          if (previous?.kind !== 'after')
-            throw Error('Missing original native reminder');
           const {
             id: schedule,
             kind,

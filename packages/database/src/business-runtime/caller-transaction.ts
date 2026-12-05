@@ -228,16 +228,37 @@ export async function joinCallerSave<T>(
   return result as T;
 }
 
+type DedicatedCallerDatabase = Pick<
+  ReturnType<typeof getDatabase>,
+  'options' | 'PostgresError'
+>;
+
+/** @internal Keep external writers tied to the dedicated PostgreSQL socket. */
+export function withDedicatedCallerWriter<T>(
+  db: DedicatedCallerDatabase,
+  signal: AbortSignal,
+  work: (tx: Sql, active: AbortSignal) => Promise<T>,
+) {
+  const disconnected = new AbortController();
+  const active = AbortSignal.any([signal, disconnected.signal]);
+  return withDedicatedCallerTransaction(
+    db,
+    (tx) => work(tx, active),
+    active,
+    disconnected,
+  );
+}
+
 /** @internal Pin a session in this dedicated client's transaction until end.
  * No shared-pool reservation or native begin/scope is used.
  * The existing callers use ordinary queries/fragments, not cursors/streams. */
 export async function withDedicatedCallerTransaction<T>(
-  db: Pick<ReturnType<typeof getDatabase>, 'options' | 'PostgresError'>,
+  db: DedicatedCallerDatabase,
   work: (tx: Sql) => Promise<T>,
   signal?: AbortSignal,
+  disconnected?: AbortController,
 ): Promise<T> {
   signal?.throwIfAborted();
-  const dedicated = createDedicatedDatabase(db);
   let session: ReservedSql | undefined;
   let accepting = true,
     began = false,
@@ -248,6 +269,24 @@ export async function withDedicatedCallerTransaction<T>(
   const cleanupFailures: unknown[] = [];
   const pending = new Set<Promise<unknown>>();
   const failures: unknown[] = [];
+  const dedicated = createDedicatedDatabase(
+    disconnected
+      ? {
+          options: {
+            ...db.options,
+            onclose(id) {
+              if (session && accepting && !knownIdle)
+                disconnected.abort(
+                  Object.assign(Error('CALLER_TRANSACTION_DISCONNECTED'), {
+                    code: 'CONNECTION_CLOSED',
+                  }),
+                );
+              db.options.onclose?.(id);
+            },
+          },
+        }
+      : db,
+  );
   const check = () => {
     if (!accepting) throw new DataAccessError('authorization_denied');
     signal?.throwIfAborted();
@@ -377,7 +416,13 @@ export async function withDedicatedCallerTransaction<T>(
       error,
       ...failures.filter((item) => !includes(error, item)),
     ];
-    if (session && began && !committing && !uncertain) {
+    if (
+      session &&
+      began &&
+      !committing &&
+      !uncertain &&
+      !disconnected?.signal.aborted
+    ) {
       try {
         await session`rollback`;
         knownIdle = true;

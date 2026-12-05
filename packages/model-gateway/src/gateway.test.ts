@@ -279,6 +279,7 @@ it.each([
   'login expires',
   'schedule current',
   'schedule expires',
+  'schedule changes on socket',
   'follow expires',
   'follow renews',
   'goal follow renews',
@@ -312,7 +313,10 @@ it.each([
     >(async (_binding, signal, dispatch) =>
       dispatch(signal, () => {
         scheduleChecks++;
-        if (loginChecks >= 2 && state === 'schedule expires')
+        if (
+          (state === 'schedule expires' && loginChecks >= 2) ||
+          (state === 'schedule changes on socket' && loginChecks >= 3)
+        )
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
       }),
     );
@@ -390,6 +394,7 @@ it.each([
     expect(withGoalDispatch).toHaveBeenCalledTimes(goal ? 2 : 0);
     expect(withScheduledDispatch).toHaveBeenCalledTimes(scheduled ? 1 : 0);
     if (scheduled) expect(scheduleChecks).toBeGreaterThanOrEqual(2);
+    if (state === 'schedule changes on socket') expect(loginChecks).toBe(3);
     expect(upstream.requests).toHaveLength(shouldSend ? 1 : 0);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: shouldSend },

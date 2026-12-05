@@ -73,6 +73,7 @@ export type MemoryHostPublication = Readonly<{
         memoryIndexDocument: string;
       },
       tx: ReturnType<typeof getDatabase>,
+      active: AbortSignal,
     ) => Promise<void>,
   ): Promise<void>;
   call(

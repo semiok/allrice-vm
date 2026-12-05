@@ -15,7 +15,7 @@ import { DataAccessError } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
-import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
+import { withDedicatedCallerWriter } from './business-runtime/caller-transaction.ts';
 import {
   readDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
@@ -289,10 +289,10 @@ export async function withDEntryAccountModelPoolDispatch(
   target: ModelThread,
   route: { connectionId: string; model: string; reasoningEffort?: string },
   signal: AbortSignal,
-  send: (tx: Sql) => Promise<void>,
+  send: (tx: Sql, active: AbortSignal) => Promise<void>,
   transaction?: Sql,
 ) {
-  async function locked(tx: Sql) {
+  async function locked(tx: Sql, active: AbortSignal) {
     const api = route.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId;
     const allowed = (
       await readDEntryAccountModelPool(target, tx, true, api)
@@ -314,12 +314,12 @@ export async function withDEntryAccountModelPoolDispatch(
       )
         throw deny();
     }
-    signal.throwIfAborted();
+    active.throwIfAborted();
     if (!allowed) throw new DataAccessError('authorization_denied');
-    await send(tx);
+    await send(tx, active);
   }
-  if (transaction) return locked(transaction);
-  return withDedicatedCallerTransaction(getDatabase(), locked, signal);
+  if (transaction) return locked(transaction, signal);
+  return withDedicatedCallerWriter(getDatabase(), signal, locked);
 }
 
 /** Translate the login deadline into the Worker's monotonic clock without
@@ -349,9 +349,15 @@ export async function withDEntryAccountFirstModelDispatch(
     codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
   },
   signal: AbortSignal,
-  send: (assertLoginCurrent?: () => void) => Promise<void>,
+  send: (
+    assertLoginCurrent?: () => void,
+    active?: AbortSignal,
+  ) => Promise<void>,
   transaction?: Sql,
-  lockExecution?: (tx: Sql) => Promise<void | (() => void)>,
+  lockExecution?: (
+    tx: Sql,
+    active: AbortSignal,
+  ) => Promise<void | (() => void)>,
 ) {
   async function lockBrowser(tx: Sql, context: RequestContext) {
     if (
@@ -389,30 +395,31 @@ export async function withDEntryAccountFirstModelDispatch(
       if (performance.now() >= deadline) throw deny();
     };
   }
-  async function locked(tx: Sql) {
+  async function locked(tx: Sql, active: AbortSignal) {
     let assertExecutionCurrent: void | (() => void) = undefined;
     if (lockExecution) {
       await tx`select set_config('lock_timeout', '500ms', true),
         set_config('statement_timeout', '1500ms', true)`;
-      assertExecutionCurrent = await lockExecution(tx);
+      assertExecutionCurrent = await lockExecution(tx, active);
     }
     const assertLoginCurrent = context
       ? await lockBrowser(tx, context)
       : undefined;
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
-    signal.throwIfAborted();
-    if (!assertLoginCurrent && !assertExecutionCurrent) return send();
+    active.throwIfAborted();
+    if (!assertLoginCurrent && !assertExecutionCurrent)
+      return send(undefined, active);
     function assertCurrent() {
       assertLoginCurrent?.();
       assertExecutionCurrent?.();
     }
     assertCurrent();
-    await send(assertCurrent);
+    await send(assertCurrent, active);
   }
   if (!context && !target.codex && !lockExecution) {
     signal.throwIfAborted();
     return send();
   }
-  if (transaction) return locked(transaction);
-  return withDedicatedCallerTransaction(getDatabase(), locked, signal);
+  if (transaction) return locked(transaction, signal);
+  return withDedicatedCallerWriter(getDatabase(), signal, locked);
 }

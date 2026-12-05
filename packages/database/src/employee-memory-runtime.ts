@@ -30,6 +30,7 @@ import {
   bindCallerSourceQueries,
   closeCallerSourceQueries,
   withDedicatedCallerTransaction,
+  withDedicatedCallerWriter,
 } from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
@@ -272,6 +273,7 @@ export function nativeMemoryOperationKey(source: NativeMemorySource) {
 
 type BoundMemory = {
   tx: Sql;
+  active: AbortSignal;
   scope: EmployeeMemoryScope;
   reads: MemoryRuntimeOwnerReads;
   sources: ReturnType<typeof bindCallerSourceQueries>;
@@ -301,43 +303,43 @@ async function caller<T>(
     await assembly.current(context, target, signal),
   );
   signal.throwIfAborted();
-  return withDedicatedCallerTransaction(
-    getDatabase(),
-    async (tx) => {
-      if (operation === 'dispatch') {
-        // An occupied pin must not hold a socket or the foreground memory
-        // order indefinitely after its caller has left.
-        await tx`set local lock_timeout = '2000ms'`;
-        await tx`set local statement_timeout = '3000ms'`;
-      }
-      const scope = await employeeMemoryScope(
-        context,
-        target.workspaceId,
-        target.employeeInstanceId,
-        tx,
-        scopeLock,
-      );
-      const reads = await assembly.bind(tx, context, target, signal, preflight);
-      const current = requireCurrent(context, target, await reads.current());
-      if (!sameMemoryBusinessScope(current.scope, memoryBusinessScope(scope)))
-        return denied();
-      signal.throwIfAborted();
-      // Preserve foreground scope -> memory order -> context/source -> receipt
-      // -> m/r order. All locks survive until Workflow's outer commit/rollback.
-      await lockEmployeeMemoryOrder(tx, scope);
-      const sources = bindCallerSourceQueries(tx, scope, signal);
-      let failure: { error: unknown } | null = null;
-      try {
-        return await work({ tx, scope, reads, sources, current });
-      } catch (error) {
-        failure = { error };
-        throw error;
-      } finally {
-        await closeCallerSourceQueries(sources, failure);
-      }
-    },
-    signal,
-  );
+  const db = getDatabase();
+  async function bind(tx: Sql, active: AbortSignal) {
+    if (operation === 'dispatch') {
+      // An occupied pin must not hold a socket or the foreground memory
+      // order indefinitely after its caller has left.
+      await tx`set local lock_timeout = '2000ms'`;
+      await tx`set local statement_timeout = '3000ms'`;
+    }
+    const scope = await employeeMemoryScope(
+      context,
+      target.workspaceId,
+      target.employeeInstanceId,
+      tx,
+      scopeLock,
+    );
+    const reads = await assembly.bind(tx, context, target, active, preflight);
+    const current = requireCurrent(context, target, await reads.current());
+    if (!sameMemoryBusinessScope(current.scope, memoryBusinessScope(scope)))
+      return denied();
+    active.throwIfAborted();
+    // Preserve foreground scope -> memory order -> context/source -> receipt
+    // -> m/r order. All locks survive until Workflow's outer commit/rollback.
+    await lockEmployeeMemoryOrder(tx, scope);
+    const sources = bindCallerSourceQueries(tx, scope, active);
+    let failure: { error: unknown } | null = null;
+    try {
+      return await work({ tx, active, scope, reads, sources, current });
+    } catch (error) {
+      failure = { error };
+      throw error;
+    } finally {
+      await closeCallerSourceQueries(sources, failure);
+    }
+  }
+  return operation === 'dispatch'
+    ? withDedicatedCallerWriter(db, signal, bind)
+    : withDedicatedCallerTransaction(db, (tx) => bind(tx, signal), signal);
 }
 async function isOrdinary(
   bound: BoundMemory,
@@ -556,7 +558,7 @@ async function restoreNativeEmployeeMemoryContext(
   assembly?: MemoryRuntimeAssembly,
   dispatch?: {
     codex?: NativeMemoryCodexRoute;
-    start(document: string, tx: Sql): Promise<void> | void;
+    start(document: string, tx: Sql, active: AbortSignal): Promise<void> | void;
   },
 ) {
   const target = NativeMemoryRestoreTargetSchema.parse(input);
@@ -577,15 +579,15 @@ async function restoreNativeEmployeeMemoryContext(
       const saved = await restoreMemoryContextStorage(
         bound.tx,
         storageKey(bound, execution),
-        signal,
-        qualifier(bound, signal, context),
+        bound.active,
+        qualifier(bound, bound.active, context),
       );
       requireOriginalContextOrigin(saved.origin, execution);
       if (dispatch) {
         if (dispatch.codex)
           await lockNativeMemoryCodexDispatch(bound.tx, dispatch.codex);
-        signal.throwIfAborted();
-        await dispatch.start(saved.document, bound.tx);
+        bound.active.throwIfAborted();
+        await dispatch.start(saved.document, bound.tx, bound.active);
       }
       return saved.document;
     },
@@ -796,6 +798,7 @@ export function createNativeEmployeeMemoryHost() {
           memoryIndexDocument: string;
         },
         tx: Sql,
+        active: AbortSignal,
       ) => Promise<void> | void,
     ) {
       const { workspaceId, employeeInstanceId, threadId } = input;
@@ -813,8 +816,8 @@ export function createNativeEmployeeMemoryHost() {
         workflowMemoryRuntime({ root: input, dispatch: true }),
         {
           codex,
-          start: (memoryIndexDocument, tx) =>
-            start({ executionRef: runId, memoryIndexDocument }, tx),
+          start: (memoryIndexDocument, tx, active) =>
+            start({ executionRef: runId, memoryIndexDocument }, tx, active),
         },
       );
     },
