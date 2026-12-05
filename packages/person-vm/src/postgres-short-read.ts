@@ -59,30 +59,68 @@ function idleTimeoutFromStartupOptions(options: string) {
   return idleTimeout;
 }
 
-function startupIdleTimeout(connection: ClientOptions['connection']) {
-  const value =
-    connection.idle_session_timeout ||
-    idleTimeoutFromStartupOptions(String(connection.options ?? '')) ||
-    0;
-  const raw = String(value).trim();
-  const parts = raw.match(
-    /^([+-]?(?:0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))\s*(us|ms|s|min|h|d)?$/,
-  );
+function nearestEven(value: number) {
+  const lower = Math.floor(value);
+  return value - lower === 0.5 && lower % 2 === 0 ? lower : Math.round(value);
+}
+
+function startupTimeoutMagnitude(value: string) {
+  const hexFloat = value.match(/^0x([\da-f]+)\.([\da-f]*)(?:p([+-]?\d+))?$/i);
+  if (hexFloat) {
+    const whole = Number.parseInt(hexFloat[1]!, 16);
+    const digits = hexFloat[2]!;
+    const fraction = (Number.parseInt(digits, 16) || 0) / 16 ** digits.length;
+    return (whole + fraction) * 2 ** Number(hexFloat[3] ?? 0);
+  }
+  return /^0[0-7]+$/.test(value) ? Number.parseInt(value, 8) : Number(value);
+}
+
+function boundedStartupIdleTimeout(value: string) {
+  const parts = value
+    .trim()
+    .match(
+      /^([+-]?)(0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*(?:[pP][+-]?\d+)?)?|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(us|ms|s|min|h|d)?$/,
+    );
   if (!parts) return value; // Let PostgreSQL reject an invalid startup value.
-  const [, amount, unit = 'ms'] = parts;
-  const factor = {
-    us: 0.001,
-    ms: 1,
-    s: 1000,
-    min: 60_000,
-    h: 3_600_000,
+  const [, sign, amount, unit] = parts;
+  const milliseconds = {
     d: 86_400_000,
+    h: 3_600_000,
+    min: 60_000,
+    s: 1000,
+    ms: 1,
+    us: 0.001,
   };
-  const number = /^[+]?0[0-7]+$/.test(amount!)
-    ? Number.parseInt(amount!, 8)
-    : Number(amount!.replace(/^\+/, ''));
-  const ms = number * factor[unit as keyof typeof factor];
-  return ms > 0.5 && ms < idleSessionTimeoutMs ? value : idleSessionTimeoutMs;
+  const unitMs = milliseconds[(unit ?? 'ms') as keyof typeof milliseconds];
+  // PostgreSQL first rounds fractional values to the next smaller unit.
+  const nextUnitMs =
+    unit && Object.values(milliseconds).find((scale) => scale < unitMs);
+  const scaled =
+    (sign === '-' ? -1 : 1) * startupTimeoutMagnitude(amount!) * unitMs;
+  const ms = nearestEven(
+    nextUnitMs ? nearestEven(scaled / nextUnitMs) * nextUnitMs : scaled,
+  );
+  if (!Number.isInteger(ms) || ms < 0 || ms > 2_147_483_647) return value;
+  return ms > 0 && ms <= idleSessionTimeoutMs ? value : idleSessionTimeoutMs;
+}
+
+function dedicatedStartupSettings(source: ClientOptions['connection']) {
+  const settings = { ...source };
+  let explicit = idleTimeoutFromStartupOptions(String(source.options ?? ''));
+  for (const name of Object.keys(settings)) {
+    if (name.toLowerCase() !== 'idle_session_timeout') continue;
+    // Startup GUC names are case insensitive. The driver omits falsey values.
+    const value = settings[name];
+    if (value) explicit = String(value);
+    delete settings[name];
+  }
+  // Send a single bound even before the first SQL message reaches the server.
+  Reflect.set(
+    settings,
+    'idle_session_timeout',
+    boundedStartupIdleTimeout(explicit ?? '0'),
+  );
+  return settings;
 }
 
 function endpointStartupBudget(endpoints: number) {
@@ -178,11 +216,15 @@ async function capReadTimeouts(
 ) {
   // PostgreSQL resolves connection options and role defaults before this query.
   // pg_settings reports these timeouts in milliseconds, with zero disabled.
-  const settings = await sql`
+  // Send one Simple Query message. With extended Parse/Describe/Flush,
+  // PostgreSQL could enter an implicit transaction before Bind/Execute.
+  const settings = await sql
+    .unsafe(
+      `
     with capped as materialized (
       select settings.name,
         least(coalesce(nullif(settings.setting::integer, 0), limits.ms), limits.ms) as ms
-      from pg_catalog.pg_settings as settings
+      from pg_catalog.pg_show_all_settings() as settings
       join (values
         ('lock_timeout', ${lockTimeoutMs}::integer),
         ('statement_timeout', ${statementTimeoutMs}::integer),
@@ -199,10 +241,13 @@ async function capReadTimeouts(
       (case when capped.name = 'idle_in_transaction_session_timeout'
         then least(capped.ms, lifetime.ms - 1)
         else capped.ms end)::text,
-      ${local}
+      ${local ? 'true' : 'false'}
     )
     from capped cross join lifetime
-  `.raw();
+  `,
+    )
+    .simple()
+    .raw();
   // PostgreSQL suppresses the idle-in-transaction timer at or above the
   // transaction lifetime, even when a statement has aborted the transaction.
   if (settings.length !== 6)
@@ -281,25 +326,15 @@ function openShortReadConnection(
       transform.row.from = options.transform.row.from;
     }
   }
-  const connection = {
-    ...options.connection,
-    ...(!dedicated && serverLifetime),
-  };
-  // Protect an authenticated backend before the first SQL round trip. The
-  // startup protocol also accepts a configured PostgreSQL value with units.
-  if (dedicated)
-    Reflect.set(
-      connection,
-      'idle_session_timeout',
-      startupIdleTimeout(options.connection),
-    );
   const readerOptions = {
     ...options,
     // This socket factory owns endpoint rotation. A second host in the
     // driver's configuration would suppress a final socket factory error.
     host: [hostname],
     port: [serverPort],
-    connection,
+    connection: dedicated
+      ? dedicatedStartupSettings(options.connection)
+      : { ...options.connection, ...serverLifetime },
     // Authority reads use scalars and JSON. postgres.js does not join its
     // internal array and server-role discovery when a cold reader is closed.
     fetch_types: false,

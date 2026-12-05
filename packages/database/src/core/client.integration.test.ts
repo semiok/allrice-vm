@@ -1938,6 +1938,25 @@ suite('short reads on real PostgreSQL', () => {
       target: 'read-write',
       statement: 'pg_catalog.set_config(',
       forwarded: false,
+      extraStartup: {},
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: true,
+      extraStartup: {},
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
+      extraStartup: { options: '-c idle_session_timeout=0.001min' },
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
+      extraStartup: { idle_session_timeout: 6000, IDLE_SESSION_TIMEOUT: '0' },
     },
     { target: undefined, statement: 'begin read only', forwarded: false },
     { target: 'read-write', statement: 'begin read only', forwarded: false },
@@ -1949,7 +1968,8 @@ suite('short reads on real PostgreSQL', () => {
     },
   ] as const)(
     'tries the next dedicated endpoint after $statement stalls (target $target, forwarded $forwarded)',
-    async ({ target, statement, forwarded }) => {
+    async (probe) => {
+      const { target, statement, forwarded } = probe;
       const url = fixtureUrl();
       const application = 'dedicated_read_' + randomUUID().replaceAll('-', '');
       const proxy = await pauseStatement(
@@ -1971,6 +1991,7 @@ suite('short reads on real PostgreSQL', () => {
             application_name: application,
             options:
               '-c idle_session_timeout=0 -c idle_in_transaction_session_timeout=0 -c transaction_timeout=0',
+            ...('extraStartup' in probe && probe.extraStartup),
           },
         },
       );
@@ -2031,21 +2052,24 @@ suite('short reads on real PostgreSQL', () => {
       });
       const caller = new AbortController();
       const cancelled = Error('withdraw while the proxy holds ROLLBACK');
-      const backend = deferred<number>();
+      type Settings = {
+        pid: number;
+        lifetime: string;
+        idle_tx: string;
+        idle_session: string;
+      };
+      const observed: { settings?: Settings } = {};
       const outcome = PostgresPersonVmStore.readDedicatedSql(
         source.options,
         caller.signal,
         async (tx) => {
-          const [settings] = await tx`select pg_catalog.pg_backend_pid() as pid,
+          const [settings] = await tx<
+            Settings[]
+          >`select pg_catalog.pg_backend_pid() as pid,
             current_setting('transaction_timeout') as lifetime,
             current_setting('idle_in_transaction_session_timeout') as idle_tx,
             current_setting('idle_session_timeout') as idle_session`;
-          expect(settings).toMatchObject({
-            lifetime: '500ms',
-            idle_tx: '499ms',
-            idle_session: '1500ms',
-          });
-          backend.resolve(settings!.pid as number);
+          observed.settings = settings;
           await tx`select 1 / 0`;
         },
       ).catch((error: unknown) => error);
@@ -2056,7 +2080,12 @@ suite('short reads on real PostgreSQL', () => {
             throw Error('Reader stopped before ROLLBACK', { cause: error });
           }),
         ]);
-        const pid = await backend.promise;
+        expect(observed.settings).toMatchObject({
+          lifetime: '500ms',
+          idle_tx: '499ms',
+          idle_session: '1500ms',
+        });
+        const pid = observed.settings!.pid;
         caller.abort(cancelled);
         await expect(outcome).resolves.toBe(cancelled);
         await proxy.released;
