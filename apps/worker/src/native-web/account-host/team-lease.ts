@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostReader,
+  createDEntryAccountReadBudget,
   getDatabase,
   isDEntryAccountReadConflict,
   readCurrentPersonVmWakeEmployee,
@@ -285,7 +286,10 @@ export async function streamAccountToolGrants(
         signal,
         AbortSignal.timeout(accountToolLeaseMs),
       ]);
-      await readAccountToolLease(entry, id, current, () =>
+      const budget = createDEntryAccountReadBudget(current);
+      // End the caller's wait at the budget deadline, while retaining the root
+      // read slot until the fenced driver call actually leaves the pool.
+      await readAccountToolLease(entry, id, budget.signal, () =>
         withDEntryAccountReadPublication(
           getDatabase(),
           current,
@@ -371,7 +375,11 @@ export async function streamAccountToolGrants(
             publishedUntil = expiresAt;
             initialized = true;
           },
-          { waitForHost: (checking) => verify(checking, true) },
+          {
+            budget,
+            joinDriver: true,
+            waitForHost: (checking) => verify(checking, true),
+          },
         ),
       );
       current.throwIfAborted();

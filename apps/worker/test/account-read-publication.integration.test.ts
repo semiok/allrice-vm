@@ -614,6 +614,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           f.context,
           {
             ...f.root,
+            threadId: null,
             employeeRevision: f.root.preset.employeeRevision,
             employeeVersionId: f.root.preset.employeeVersionId,
           },
@@ -772,7 +773,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const signal = new AbortController().signal;
       const reverse = await f.reverse('read-ant-collab-grant', signal);
       const [open] = await f.db<
-        { value: unknown }[]
+        { value: Parameters<typeof f.db.json>[0] }[]
       >`delete from allrice_settings
         where scope_type='system' and key='d_entry_account_cutover' returning value`;
       try {
@@ -780,7 +781,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(reverse.end).not.toHaveBeenCalled();
       } finally {
         await f.db`insert into allrice_settings(scope_type,key,value) values
-          ('system','d_entry_account_cutover',${JSON.stringify(open!.value)}::jsonb)`;
+          ('system','d_entry_account_cutover',${f.db.json(open!.value)})`;
       }
     });
 

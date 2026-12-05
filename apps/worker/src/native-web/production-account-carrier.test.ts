@@ -368,7 +368,7 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       const withdraw = (notify = true) => {
         if (changedScope !== 'target') {
           roster.mockRejectedValue(
-            new database.DataAccessError('authorization_denied'),
+            new database.DEntryDelegationHistoryUnavailable(),
           );
         } else {
           roster.mockImplementation(

@@ -265,6 +265,7 @@ export async function withDEntryAccountReadPublication<T>(
     repeatableRead?: true;
     budget?: DEntryAccountReadBudget;
     waitForHost?: (signal: AbortSignal) => Promise<void>;
+    joinDriver?: true;
   },
 ): Promise<T> {
   const budget = options?.budget ?? createDEntryAccountReadBudget(signal);
@@ -308,18 +309,22 @@ export async function withDEntryAccountReadPublication<T>(
     };
     // A queued BEGIN is still owned by the driver after cancellation.
     // If checkout happens later, run() fences it before reading any data.
-    let abort!: () => void;
-    const cancelled = new Promise<never>((_, reject) => {
-      abort = () => {
-        if (!published) reject(active.reason);
-      };
-      active.addEventListener('abort', abort, { once: true });
-    });
+    let abort: (() => void) | undefined;
+    const cancelled = options?.joinDriver
+      ? undefined
+      : new Promise<never>((_, reject) => {
+          abort = () => {
+            if (!published) reject(active.reason);
+          };
+          active.addEventListener('abort', abort, { once: true });
+        });
     try {
       const operation = options?.repeatableRead
         ? sql.begin('isolation level repeatable read', run)
         : sql.begin(run);
-      const result = await Promise.race([operation, cancelled]);
+      const result = await (cancelled
+        ? Promise.race([operation, cancelled])
+        : operation);
       if (!published) check();
       return result as T;
     } catch (error) {
@@ -333,7 +338,7 @@ export async function withDEntryAccountReadPublication<T>(
         await options.waitForHost(active);
       else if (!isDEntryAccountReadConflict(error)) throw error;
     } finally {
-      active.removeEventListener('abort', abort);
+      if (abort) active.removeEventListener('abort', abort);
       settled.abort();
     }
   }

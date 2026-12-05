@@ -168,9 +168,10 @@ export function createDEntryAuthorityFeed(
         let rejectWitness: ((error: unknown) => void) | undefined;
         const fence: CommitFence = {
           fail(error) {
-            waiting.delete(fence);
-            cleanup();
-            reject(error);
+            if (waiting.delete(fence)) {
+              cleanup();
+              reject(error);
+            }
             rejectWitness?.(error);
           },
           async send() {
