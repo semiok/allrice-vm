@@ -32,6 +32,7 @@ export async function openBrandMediaControlFixture(
   store: DEntryAccountHostStore,
   db: ReturnType<typeof getDatabase>,
   jobId: string,
+  options?: { reusePhysicalReads: true },
 ) {
   const lifetime = new AbortController();
   let access: GuestEgressAccess | undefined;
@@ -41,6 +42,22 @@ export async function openBrandMediaControlFixture(
   }
   const openSql = () => createDedicatedDatabase(db);
   const vmStore = new PostgresPersonVmStore(openSql);
+  if (options?.reusePhysicalReads) {
+    const physicalRead = db.shortRead;
+    if (!physicalRead) throw Error('Missing isolated account proof reader');
+    const read = vmStore.read.bind(vmStore);
+    // Keep current VM SQL and transaction pins. Stand-alone proofs in the
+    // end-to-end scenario borrow its own cancelable short-read pool.
+    vmStore.read = (personId, signal, transaction) => {
+      if (transaction) return read(personId, signal, transaction);
+      const caller =
+        signal ?? PostgresPersonVmStore.proofReadSignalFor(personId);
+      return physicalRead(
+        caller ? AbortSignal.any([caller, lifetime.signal]) : lifetime.signal,
+        (tx, active) => read(personId, active, tx),
+      );
+    };
+  }
   const runtimeDigest = '1'.repeat(64);
   let secret: string | undefined;
   const control = createProductionStageAAccountControl({
@@ -192,8 +209,8 @@ export async function openBrandMediaControlFixture(
     },
   });
   let receipt: PersonVmEgressReceipt | undefined;
-  async function close() {
-    lifetime.abort();
+  async function close(reason?: unknown) {
+    lifetime.abort(reason);
     try {
       if (receipt)
         await gateway.revoke(receipt, 'stop', AbortSignal.timeout(5_000));
@@ -304,7 +321,12 @@ export async function openBrandMediaControlFixture(
         | 'brand-media'
         | 'brand-media-ai',
       args: object,
+      caller?: AbortSignal,
     ) {
+      const active = caller
+        ? AbortSignal.any([caller, lifetime.signal])
+        : lifetime.signal;
+      active.throwIfAborted();
       const body = Buffer.from(
         JSON.stringify({ generation: host.generation, command, args }),
       );
@@ -316,12 +338,8 @@ export async function openBrandMediaControlFixture(
       request.push(null);
       const response = new ServerResponse(request);
       const end = vi.spyOn(response, 'end');
-      const resolved = await control.service.resolve(
-        request,
-        host,
-        lifetime.signal,
-      );
-      await resolved.dispatch(response, lifetime.signal);
+      const resolved = await control.service.resolve(request, host, active);
+      await resolved.dispatch(response, active);
       return {
         status: response.statusCode,
         body: JSON.parse(String(end.mock.calls[0]?.[0])) as unknown,

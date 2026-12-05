@@ -183,6 +183,7 @@ export async function setupNativeWebFixture(
     startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
+    onScheduleDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
     nativeMemoryEnabled?: boolean;
     timeContextRefreshMs?: number;
@@ -191,6 +192,7 @@ export async function setupNativeWebFixture(
     employeeInstructions?: string;
     terminalIdleTimeoutMs?: number;
     historicalModels?: NativeWebModelAdapter['historicalModels'];
+    scheduleClock?: true;
   },
   managedModel?: NativeWebModelAdapter,
   beforePrompt?: Parameters<typeof openNativeWebOwner>[0]['beforePrompt'],
@@ -543,6 +545,13 @@ export async function setupNativeWebFixture(
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];
        export async function apply(ctx, config) {
+         if (${isolated.onScheduleDiagnostic !== undefined}) {
+           ctx.logger.exporter({ levels: { default: 2 }, export({ type, args }) {
+             const [warning] = args;
+             if (type === 'warn' && typeof warning === 'string' && warning.startsWith('schedule: '))
+               process.stderr.write(warning + '\\n');
+           } });
+         }
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
            // Stage the upload through the real rc.2 service on the isolated
            // CLI. This fixture does not publish into a Linux /work volume.
@@ -734,6 +743,8 @@ export async function setupNativeWebFixture(
                    return Response.json({
                      value: ctx.workspaceRegistry.list().find(workspace => workspace.sessionIds.includes(id))?.id,
                    });
+                 if (${isolated.scheduleClock === true} && body.command === 'fixture-advance-schedule-clock')
+                   return Response.json({ value: globalThis.advanceFixtureScheduleClock(body.args.scheduledAt) });
                  if (${isolated.timeContextRefreshMs !== undefined} && body.command === 'fixture-turn-facts') {
                    const { events } = await ctx.sessionController.inspect(id, signal);
                    const turn = events.slice(events.findLastIndex(event => event.type === 'turn/start'));
@@ -892,6 +903,10 @@ export async function setupNativeWebFixture(
     'node_modules/@allrice/dsh-web-composition/cordis.patch.yml',
   );
   const tracer = join(root, 'trace-profile-patch.mjs');
+  const scheduleModule = isolated?.scheduleClock
+    ? pathToFileURL(createRequire(cliPath).resolve('@deepseek-ai/dsh-schedule'))
+        .href
+    : undefined;
   if (isolateProfile) {
     // The extra loader entry keeps the real launcher before appReady, after
     // its actual owner entry has applied. No native profile bytes are replaced.
@@ -993,6 +1008,49 @@ export async function setupNativeWebFixture(
       import fs from 'node:fs';
       import { Server } from 'node:http';
       import { syncBuiltinESMExports } from 'node:module';
+      if (${scheduleModule !== undefined}) {
+        const { getCallSites } = await import('node:util');
+        const fromSchedule = () => getCallSites(3)[2]?.scriptName === ${JSON.stringify(scheduleModule)};
+        let now = Date.now();
+        let wake;
+        // Drive only the locked Schedule module's clock and single wake timer.
+        // Proxy forwarding keeps other callers' timers and promisifier intact.
+        Date.now = new Proxy(Date.now, {
+          apply(real, receiver, args) {
+            return fromSchedule() ? now : Reflect.apply(real, receiver, args);
+          },
+        });
+        globalThis.setTimeout = new Proxy(globalThis.setTimeout, {
+          apply(real, receiver, args) {
+            if (!fromSchedule()) return Reflect.apply(real, receiver, args);
+            if (wake) throw Error('Native schedule armed a second wake timer');
+            const [callback, delay, ...rest] = args;
+            const timer = { unref: () => timer };
+            wake = { due: now + delay, timer, fire: () => callback(...rest) };
+            return timer;
+          },
+        });
+        globalThis.clearTimeout = new Proxy(globalThis.clearTimeout, {
+          apply(real, receiver, args) {
+            if (wake && wake.timer === args[0]) {
+              wake = undefined;
+              return;
+            }
+            return Reflect.apply(real, receiver, args);
+          },
+        });
+        globalThis.advanceFixtureScheduleClock = (scheduledAt) => {
+          const target = Date.parse(scheduledAt);
+          if (!Number.isFinite(target)) throw Error('Expected a native schedule deadline');
+          now = Math.max(now, target + 1);
+          if (wake && wake.due <= now) {
+            const { fire } = wake;
+            wake = undefined;
+            fire();
+          }
+          return now;
+        };
+      }
       const events = ${JSON.stringify(eventPrefix)} + '.' + process.pid + '.events';
       const mark = (event) => fs.appendFileSync(events, event + '\\n');
       const emit = Server.prototype.emit;
@@ -1044,6 +1102,12 @@ export async function setupNativeWebFixture(
     job!: PersonVmManagedJob,
     exited!: Promise<{ exitCode: number; timedOut: boolean }>,
     child!: ReturnType<typeof spawn>;
+  function reportScheduleDiagnostic(line: string) {
+    const warning = line.match(
+      /\bschedule: (?:dispatch stopped:|reminders .+ were not acknowledged:).*/,
+    );
+    if (warning) isolated?.onScheduleDiagnostic?.(warning[0]);
+  }
   const scope: PersonVmBootstrapScope = {
     binding,
     signal: startup.signal,
@@ -1073,6 +1137,7 @@ export async function setupNativeWebFixture(
         const lines = createInterface({ input: child.stderr });
         lines.on('line', (line) => {
           const visible = stripVTControlCharacters(line);
+          reportScheduleDiagnostic(visible);
           if (captureStartup && vocationalStartup.length < 40)
             vocationalStartup.push(visible.slice(0, 300));
           for (const code of visible.matchAll(/\bERR_[A-Z_]+\b/g))
