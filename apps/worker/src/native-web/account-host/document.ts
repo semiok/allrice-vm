@@ -76,7 +76,7 @@ export function createAccountHostDocument(
         context.workspaceId !== args.workspaceId
       )
         throw denied();
-      await assertCarrier(entry, owner, signal);
+      await assertCarrier(entry, owner, signal, { shortRead: true });
     };
     const authorizePreview = async (
       context: RequestContext,
