@@ -52,6 +52,10 @@ import {
   type Entry,
 } from './state.js';
 import { modelForRoot } from './tasks.js';
+import {
+  streamAccountToolGrants,
+  touchAccountToolGrants,
+} from './team-lease.js';
 
 function sendAccountGuestWriteFrozen(response: ServerResponse) {
   response
@@ -108,8 +112,10 @@ export function createAccountHostCapabilityHandler(
     ].join('-');
   }
 
-  return async function dispatchCapability(
-    {
+  return async function dispatchCapability(request, response, active) {
+    if (request.body.command === 'watch-tool-grants')
+      return streamAccountToolGrants(request, response, active);
+    const {
       entry,
       job,
       body,
@@ -123,10 +129,7 @@ export function createAccountHostCapabilityHandler(
       logGuestReadFailure,
       guestReadFailure,
       verify,
-    },
-    response,
-    active,
-  ) {
+    } = request;
     if (pluginGrantRead) {
       if (!origin) throw denied();
       const transactionMs = 1_500;
@@ -250,6 +253,7 @@ export function createAccountHostCapabilityHandler(
         sendAccountGuestWriteFrozen(response);
         return;
       }
+      touchAccountToolGrants(entry, id);
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify(projection));
       return;
@@ -611,8 +615,14 @@ export function createAccountHostCapabilityHandler(
     if (!latest) throw denied();
     let value = latest.binding;
     if (body.command === 'delegate') {
-      const { callId, messageId, grantEpoch, preferenceRevision, request } =
-        body.args;
+      const {
+        callId,
+        messageId,
+        grantEpoch,
+        preferenceRevision,
+        request,
+        history,
+      } = body.args;
       try {
         const receipt = await delegate(
           entry,
@@ -623,6 +633,7 @@ export function createAccountHostCapabilityHandler(
           preferenceRevision,
           request,
           active,
+          history,
         );
         if (request.operation === 'list') await verify(active);
         response.writeHead(200, { 'content-type': 'application/json' });

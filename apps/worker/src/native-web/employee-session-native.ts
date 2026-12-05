@@ -145,7 +145,10 @@ export function createNativeEmployeeSessionPort(
 export function assertNativeEmployeeAgent(
   ctx: Context,
   agent: Agent,
-  binding: DEntryEmployeeSessionBinding | null,
+  binding: Pick<
+    DEntryEmployeeSessionBinding,
+    'nativeSessionId' | 'cwd' | 'parentNativeSessionId' | 'preset'
+  > | null,
 ) {
   const { header } = agent.session;
   if (

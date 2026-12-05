@@ -269,6 +269,8 @@ it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
 it.each([
   'current',
   'login expires',
+  'schedule current',
+  'schedule expires',
   'follow expires',
   'follow renews',
   'goal follow renews',
@@ -285,8 +287,11 @@ it.each([
     let modelGrants = 0;
     const renew = state.endsWith('renews');
     const rollbackUnknown = state === 'follow rollback unknown';
-    const shouldSend = state === 'current' || renew;
+    const shouldSend =
+      state === 'current' || state === 'schedule current' || renew;
     const goal = state.startsWith('goal ');
+    const scheduled = state.startsWith('schedule ');
+    let scheduleChecks = 0;
     const binding = modelBinding();
     const transaction = {} as Sql;
     const withGoalDispatch = vi.fn<
@@ -294,18 +299,28 @@ it.each([
     >(async (_binding, signal, dispatch) =>
       dispatch(signal, transaction, () => {}),
     );
+    const withScheduledDispatch = vi.fn<
+      NonNullable<ModelGatewayAuthority['withScheduledDispatch']>
+    >(async (_binding, signal, dispatch) =>
+      dispatch(signal, () => {
+        scheduleChecks++;
+        if (loginChecks >= 2 && state === 'schedule expires')
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      }),
+    );
     const f = await gatewayFixture({
       provider,
       store,
-      binding: goal
-        ? {
-            ...binding,
-            native: {
-              ...binding.native,
-              goal: { messageId: 'goal-message', receiptId: 'goal-receipt' },
-            },
-          }
-        : binding,
+      binding: {
+        ...binding,
+        native: {
+          ...binding.native,
+          ...(goal && {
+            goal: { messageId: 'goal-message', receiptId: 'goal-receipt' },
+          }),
+          ...(scheduled && { scheduledMessageIds: ['schedule-message'] }),
+        },
+      },
       authority: {
         async assertCall(_binding, signal) {
           signal.throwIfAborted();
@@ -322,6 +337,7 @@ it.each([
           }
         },
         withGoalDispatch,
+        withScheduledDispatch,
         async withAccountModelDispatch(
           _binding,
           _signal,
@@ -364,6 +380,8 @@ it.each([
     expect(loginChecks).toBeGreaterThanOrEqual(2);
     if (renew || rollbackUnknown) expect(modelGrants).toBe(renew ? 2 : 1);
     expect(withGoalDispatch).toHaveBeenCalledTimes(goal ? 2 : 0);
+    expect(withScheduledDispatch).toHaveBeenCalledTimes(scheduled ? 1 : 0);
+    if (scheduled) expect(scheduleChecks).toBeGreaterThanOrEqual(2);
     expect(upstream.requests).toHaveLength(shouldSend ? 1 : 0);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: shouldSend },

@@ -87,7 +87,10 @@ export interface ModelGatewayAuthority {
   withScheduledDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,
-    dispatch: (signal: AbortSignal) => Promise<void>,
+    dispatch: (
+      signal: AbortSignal,
+      assertScheduledCurrent?: () => void,
+    ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
   /** Hold this Goal round's current authority until the first upstream write. */

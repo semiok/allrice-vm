@@ -6,6 +6,7 @@ import { DataAccessError, IdentityError } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
 import { ModelGatewayError } from '@allrice/model-gateway';
 import { vocationalToolUnavailable } from '../production-vocational-tools.js';
+import { accountTeamHistoryReferenceLimit } from '../../native-web/account-capabilities/team-lease-wire.js';
 
 const wireSelection = z
   .object({
@@ -15,25 +16,39 @@ const wireSelection = z
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
     teamGrantEpoch: z.uuid().optional(),
+    teamHistorySubjects: z.array(z.uuid()).min(1).optional(),
+    teamHistoryReturns: z
+      .array(
+        z.strictObject({
+          runId: z.uuid(),
+          preferenceRevision: z.int().nonnegative(),
+          memberIds: z.array(z.uuid()),
+        }),
+      )
+      .min(1)
+      .optional(),
     subagentGrantEpoch: z.uuid().optional(),
     brandMediaGrant: z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/u)
       .optional(),
   })
-  .strict();
+  .strict()
+  .refine(({ teamGrantEpoch, teamHistorySubjects, teamHistoryReturns }) =>
+    Boolean(teamGrantEpoch || (!teamHistorySubjects && !teamHistoryReturns)),
+  );
 
 export async function readSelection(
   request: IncomingMessage,
   signal: AbortSignal,
 ) {
-  const limit = 1024;
+  const limit = accountTeamHistoryReferenceLimit;
   const length = request.headers['content-length'];
   if (
     request.headers['content-type'] !== 'application/json' ||
     request.headers['transfer-encoding'] ||
     typeof length !== 'string' ||
-    !/^[1-9][0-9]{0,3}$/.test(length) ||
+    !/^[1-9][0-9]{0,4}$/.test(length) ||
     Number(length) > limit
   )
     throw new EgressError('DENIED');
@@ -53,9 +68,16 @@ export async function readSelection(
     signal.throwIfAborted();
     if (size !== Number(length)) throw new EgressError('DENIED');
     try {
-      return wireSelection.parse(
+      const selection = wireSelection.parse(
         JSON.parse(Buffer.concat(chunks).toString('utf8')),
       );
+      if (
+        size > 1024 &&
+        !selection.teamHistorySubjects &&
+        !selection.teamHistoryReturns
+      )
+        throw new EgressError('DENIED');
+      return selection;
     } catch {
       throw new EgressError('DENIED');
     }

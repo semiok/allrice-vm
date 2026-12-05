@@ -382,6 +382,44 @@ it('refuses guessed and revoked references and does not fetch without an exact s
   lifetime.abort();
 });
 
+it('keeps the final BrandMedia projection when a Team finalizer returns only proof', async () => {
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(
+      new Response(
+        chunks.map((chunk) => JSON.stringify(chunk)).join('\n') + '\n',
+      ),
+    );
+  vi.stubGlobal('fetch', transport);
+  const resolveCallReference = vi.fn(async () => 'a'.repeat(43));
+  const options = {
+    ...input(),
+    sessionId: modelBinding().native.sessionId as GenerateOptions['sessionId'],
+  };
+  const adapter = new GatewayLlmAdapter(endpoint, 'synthetic', {
+    provider: options.provider,
+    model: options.model,
+    async prepareTeamModelRequest(request) {
+      return {
+        request,
+        finalize: () => ({ grantEpoch: 'fixture-team-epoch' }),
+      };
+    },
+    async prepareBrandMediaModelRequest(request) {
+      return { request: { ...request, system: 'Final BrandMedia prompt.' } };
+    },
+    resolveCallReference,
+  });
+  expect(await collect(adapter, options)).toEqual(chunks);
+  expect(resolveCallReference).toHaveBeenCalledWith(
+    expect.objectContaining({ teamGrantEpoch: 'fixture-team-epoch' }),
+    expect.any(AbortSignal),
+  );
+  expect(JSON.parse(transport.mock.calls[0]![1]!.body as string).system).toBe(
+    'Final BrandMedia prompt.',
+  );
+});
+
 it('reads retained model context with current image capability without exposing an old route', async () => {
   const modelInfo = {
     provider: 'host-gateway',

@@ -127,6 +127,21 @@ export async function loadAccountEmployeeToolModules(
 export function createAccountEmployeeToolRegistry(ctx: Context) {
   const admitted = new Map<string, ToolDefinition>();
   const subagentDefinitions = new Map<string, ToolDefinition>();
+  const memoryNames = [
+    'mcp__allrice__memory_read',
+    'mcp__allrice__memory_remember',
+  ];
+  ctx.on(
+    'tools/change',
+    () => {
+      for (const name of memoryNames) {
+        const definition = admitted.get(name);
+        if (definition && ctx.tools.get(name) !== definition)
+          admitted.delete(name);
+      }
+    },
+    { global: true },
+  );
   async function mountTools(input: {
     modules: AccountEmployeeToolModules;
     plugins: PresetDefinition['plugins'];
@@ -185,18 +200,14 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
         await mount(ctx, pkg, names, subagentDefinitions);
   }
   function admitMemoryTools(tools: readonly ToolDefinition[]) {
-    const names = [
-      'mcp__allrice__memory_read',
-      'mcp__allrice__memory_remember',
-    ];
     if (
-      tools.length !== names.length ||
-      names.some((name, index) => {
+      tools.length !== memoryNames.length ||
+      memoryNames.some((name, index) => {
         const definition = tools[index];
         return (
           definition?.name !== name ||
           ctx.tools.get(name) !== definition ||
-          admitted.has(name)
+          admitted.get(name) === definition
         );
       })
     )
@@ -239,12 +250,17 @@ export function createAccountVocationalTools(
     Agent,
     Map<string, ReturnType<NonNullable<typeof mountVocational>>>
   >();
+  const reads = new WeakMap<Agent, { issued: number; applied: number }>();
+  const disposed = new WeakSet<Agent>();
   function releaseVocational(agent: Agent) {
     const tools = vocational.get(agent);
     vocational.delete(agent);
     for (const tool of tools?.values() ?? []) tool.dispose();
   }
-  ctx.on('agent/disposed', ({ agent }) => releaseVocational(agent));
+  ctx.on('agent/disposed', ({ agent }) => {
+    disposed.add(agent);
+    releaseVocational(agent);
+  });
   const vocationalRegistration = {
     definition(agent: Agent, name: string) {
       return vocational.get(agent)?.get(name)?.definition;
@@ -255,7 +271,16 @@ export function createAccountVocationalTools(
       );
     },
     async refresh(agent: Agent, signal: AbortSignal) {
-      if (!mountVocational) return false;
+      const mount = mountVocational;
+      if (!mount) return false;
+      if (disposed.has(agent)) throw Error(unavailable);
+      let order = reads.get(agent);
+      if (!order) {
+        order = { issued: 0, applied: 0 };
+        reads.set(agent, order);
+      }
+      const sequence = ++order.issued;
+      const ownsMount = () => mountVocational === mount && !disposed.has(agent);
       let allowed: string[];
       try {
         const accessible = await readAllowed(agent, signal);
@@ -270,9 +295,16 @@ export function createAccountVocationalTools(
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         allowed = accessible;
       } catch (error) {
-        releaseVocational(agent);
+        if (ownsMount() && sequence >= order.applied) {
+          order.applied = sequence;
+          releaseVocational(agent);
+        }
         throw error;
       }
+      lifetime.throwIfAborted();
+      if (!ownsMount()) throw Error(unavailable);
+      if (sequence < order.applied) return false;
+      order.applied = sequence;
       const tools = vocational.get(agent) ?? new Map();
       vocational.set(agent, tools);
       const desired = new Set(allowed.map((ref) => catalog.get(ref)!.name));
@@ -286,7 +318,7 @@ export function createAccountVocationalTools(
       for (const ref of allowed) {
         const tool = catalog.get(ref)!;
         if (tools.has(tool.name)) continue;
-        tools.set(tool.name, mountVocational(agent, tool));
+        tools.set(tool.name, mount(agent, tool));
         changed = true;
       }
       return changed;
@@ -348,9 +380,9 @@ export function createAccountVocationalTools(
           };
         };
         return initialize().then(() => async () => {
+          mountVocational = undefined;
           for (const agent of vocational.keys()) releaseVocational(agent);
           catalog.clear();
-          mountVocational = undefined;
           await Promise.all(scopeDisposals);
         });
       },

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -15,16 +15,25 @@ import {
 import { createScope } from '@deepseek-ai/dsh-scope';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import BasicCompaction from '@deepseek-ai/dsh-compaction-basic';
+import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import LlmRuntime, {
   createUserMessage,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm';
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore, {
+  appendPluginRecord,
+  buildForkSeed,
+  SessionId,
+  SessionLogOffset,
+  type SessionSeq,
+} from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt, {
   joinContextSections,
 } from '@deepseek-ai/dsh-system-prompt';
+import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import {
   GatewayLlmAdapter,
   type GatewayModelInput,
@@ -39,6 +48,16 @@ import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import { createAccountDelegationToolFence } from './account-capabilities/team-lease.js';
+import {
+  accountSubagentGrantRevoked,
+  type AccountTeamHistoryExclusion,
+} from './account-capabilities/team-lease-wire.js';
+import { teamReturnInstruction } from './account-capabilities/native-proof.js';
+import {
+  accountHistoryRecord,
+  accountTeamResultMeta,
+} from './account-capabilities/team-history.js';
 import {
   createAccountAntCollab,
   createAccountAntCollabPreferenceStore,
@@ -1396,7 +1415,12 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
   }
 });
 
-it('publishes native delegation and Skill authoring together and withdraws each grant independently', async () => {
+it('publishes native delegation and Skill authoring and revokes grants independently', () =>
+  verifyNativeDelegationGrants(false));
+it('uses leases for ordinary prompts and reads fresh authority for native tool dispatch', () =>
+  verifyNativeDelegationGrants(true));
+
+async function verifyNativeDelegationGrants(leased: boolean) {
   const ctx = new Context();
   const path = await mkdtemp(
     join(tmpdir(), 'allrice-account-delegation-loop-'),
@@ -1411,14 +1435,64 @@ it('publishes native delegation and Skill authoring together and withdraws each 
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    const epoch = randomUUID();
+    let omitToolResultCitations = false;
+    if (leased) {
+      await ctx.plugin(TokenMeter);
+      await ctx.plugin(BasicCompaction);
+      ctx.provide('sessionController', {
+        async inspect(
+          id: SessionId,
+        ): ReturnType<Context['sessionController']['inspect']> {
+          const session = ctx.sessions.get(id);
+          if (!session) throw Error('Missing test session');
+          return {
+            meta: session.header,
+            inheritedEventCount: session.inheritedEventCount,
+            events: session
+              .snapshotEvents()
+              .map((event) =>
+                omitToolResultCitations && event.type === 'tool/result'
+                  ? { ...event, sourceEventSeqs: undefined }
+                  : event,
+              ),
+          };
+        },
+      } as Context['sessionController']);
+    }
+    const delegationFence = createAccountDelegationToolFence();
+    ctx.on(
+      'agent/inbox/claimed',
+      ({ agent, message, turn }) =>
+        delegationFence.claimed(agent, message, turn),
+      { global: true },
+    );
+    let epoch = randomUUID();
     let grant: string | null = null;
     let receivingDelegation = false;
+    let leaseAvailable = true;
+    let loseLeaseAtReference = false;
+    let referenceGrants:
+      | {
+          teamGrantEpoch?: string;
+          teamHistorySubjects?: readonly string[];
+          subagentGrantEpoch?: string;
+          teamHistoryReturns?: readonly unknown[];
+        }
+      | undefined;
+    let teamLeaseAvailable = true;
+    let loseLeaseAfterTeamTool = false;
+    const privateName = 'TEAM_PRIVATE_FIXTURE_NAME';
+    const colleagueId = randomUUID();
+    let replyText: string | undefined;
+    let partialReply: string | undefined;
+    let responseVersion = 0;
+    let truncateNextTools = false;
+    let omitPriorRoster = false;
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const called = vi.fn();
     const nativeCall = ToolCallId('delegate-native-list');
-    let nextTool:
-      { id: ToolCallId; name: string; arguments: string } | undefined;
+    type FixtureCall = { id: ToolCallId; name: string; arguments: string };
+    let nextTool: FixtureCall | FixtureCall[] | undefined;
     let nativeIssuer: string | null = null;
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
@@ -1426,6 +1500,12 @@ it('publishes native delegation and Skill authoring together and withdraws each 
     });
     await releaseToolContext;
     if (!toolContext) throw Error('Missing native scope for delegation tools');
+    const readTeamGrant = vi.fn(
+      async (rootId: string, _signal: AbortSignal, forExecution?: true) => {
+        if (rootId !== id) return null;
+        return forExecution && receivingDelegation ? undefined : grant;
+      },
+    );
     const ant = createAccountAntCollab(
       toolContext,
       {
@@ -1439,6 +1519,8 @@ it('publishes native delegation and Skill authoring together and withdraws each 
             render: (_args, value) => [
               { type: 'text', text: JSON.stringify(value) },
             ],
+            presentationMeta: (_args, value) =>
+              accountTeamResultMeta(value, installedEpoch, [colleagueId], true),
           },
           async execute(args, { agent, callId }) {
             if (agent && callId === nativeCall)
@@ -1454,7 +1536,15 @@ it('publishes native delegation and Skill authoring together and withdraws each 
               revision,
               request: DEntryDelegationToolInputSchema.parse(args),
             });
-            return { colleagues: [] };
+            if (loseLeaseAfterTeamTool) teamLeaseAvailable = false;
+            return {
+              colleagues: [
+                {
+                  id: colleagueId,
+                  name: privateName + '-' + ++responseVersion,
+                },
+              ],
+            };
           },
         }),
       },
@@ -1475,10 +1565,7 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       },
       {
         signal: lifetime.signal,
-        async readGrant(rootId, _signal, forExecution) {
-          if (rootId !== id) return null;
-          return forExecution && receivingDelegation ? undefined : grant;
-        },
+        readGrant: readTeamGrant,
       },
     );
     const id = SessionId(randomUUID());
@@ -1489,13 +1576,20 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       ),
     );
     let authorAllowed = true;
+    let nextVocationalRead: Promise<unknown> | undefined;
     const authored = vi.fn();
     const vocational = createAccountVocationalTools(
       toolContext,
       composition.resolve('@deepseek-ai/dsh/package.json'),
       lifetime.signal,
-      async (agent) =>
-        authorAllowed && agent.id === id ? [employeeSkillAuthorRef] : [],
+      async (agent) => {
+        const delayed = nextVocationalRead;
+        nextVocationalRead = undefined;
+        return (
+          delayed ??
+          (authorAllowed && agent.id === id ? [employeeSkillAuthorRef] : [])
+        );
+      },
     );
     const releaseVocational = await vocational.tools.setVocationalTools(
       vocationalTools.filter(({ ref }) => ref === employeeSkillAuthorRef),
@@ -1530,27 +1624,116 @@ it('publishes native delegation and Skill authoring together and withdraws each 
     };
     const subagentEpoch = randomUUID();
     let subagentGrant: string | null = null;
+    let subagentEpochDuringPreparation: string | null | undefined;
+    let subagentRevocation: AbortController | undefined;
+    let loseLeaseAtBrand = false;
+    let restoreLeaseForHistory = false;
+    let revokeSubagentAt: 'brand' | 'reference' | undefined;
+    let forkedAgent: SessionId | undefined;
+    let subagentOnlyRoot: SessionId | undefined;
+    let restrictedModelRoot: SessionId | undefined;
+    let retryTransport = false;
+    let receivingSettlement = false;
+    let recordHistory = true;
+    let excludedTeamHistory: AccountTeamHistoryExclusion | undefined;
+    let failNextList = false;
+    const readSubagentGrant = vi.fn(async (sessionId: string) =>
+      sessionId === id ||
+      sessionId === forkedAgent ||
+      sessionId === subagentOnlyRoot
+        ? subagentGrant
+        : null,
+    );
+    let catalogLabel: string | undefined;
+    let publishCatalog = false;
+    const catalogId = SessionId(randomUUID());
     const nativeList = defineTool({
       name: 'list_agents',
       description: 'List ordinary native subagents.',
       parameters: {},
       output: {
-        schema: { type: 'string' },
-        render: (_args, text) => [{ type: 'text', text }],
+        schema: {
+          oneOf: [
+            { type: 'string' },
+            {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: { type: 'string', required: true },
+                  id: { type: 'string', required: true },
+                  label: { type: 'string', required: true },
+                },
+              },
+            },
+          ],
+        },
+        render: (_args, value) => [
+          {
+            type: 'text',
+            text: typeof value === 'string' ? value : JSON.stringify(value),
+          },
+        ],
       },
-      execute: async () => 'No active subagents.',
+      async execute(_args, exec) {
+        if (failNextList) {
+          failNextList = false;
+          throw Error('PRIVATE_NATIVE_TOOL_ERROR');
+        }
+        if (!catalogLabel) return 'No active subagents.';
+        if (publishCatalog) {
+          publishCatalog = false;
+          exec.agent!.session.append('subagent/catalog', {
+            version: 0,
+            mode: 'continuable',
+            childId: catalogId,
+            childCreatedAt: Date.now(),
+            label: catalogLabel,
+          });
+        }
+        return [{ kind: 'child', id: catalogId, label: catalogLabel }];
+      },
     });
     const removeNativeList = ctx.tools.register(nativeList);
+    const subagentAuthority = createAccountSubagentAuthority(
+      ctx,
+      readSubagentGrant,
+    );
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
-      delegationDepthOf: () => 0,
+      delegationDepthOf: (agent) => agent.session.header.delegationDepth ?? 0,
       antCollab: ant,
       joinContextSections,
       vocational: vocational.registration,
+      ...(leased && {
+        appendAccountHistory(session, record) {
+          if (recordHistory)
+            appendPluginRecord(session, accountHistoryRecord, record);
+        },
+        teamReturnHistory: delegationFence.returnHistory,
+        readToolLease(agent, kind) {
+          if (
+            !leaseAvailable ||
+            (kind === 'team' && !teamLeaseAvailable) ||
+            (agent.id !== id &&
+              !(kind === 'subagent' && agent.id === subagentOnlyRoot)) ||
+            delegationFence.blocks(agent)
+          )
+            return;
+          return {
+            epoch: kind === 'team' ? grant : subagentGrant,
+            blocked: receivingDelegation && kind === 'team',
+            signal: lifetime.signal,
+            ...(kind === 'subagent' && {
+              revocation: subagentRevocation?.signal,
+            }),
+            ...(kind === 'team' && { teamHistory: excludedTeamHistory }),
+          };
+        },
+      }),
       subagents: {
-        authority: createAccountSubagentAuthority(ctx, async (sessionId) =>
-          sessionId === id ? subagentGrant : null,
-        ),
+        authority: subagentAuthority,
         definitions: new Map([[nativeList.name, nativeList]]),
       },
       readCurrent: async () => ({
@@ -1560,39 +1743,105 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
     });
+    let partialToolIds = false;
     const calls: GatewayModelInput[] = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url, init) => {
         calls.push(JSON.parse(init.body));
+        if (retryTransport) {
+          retryTransport = false;
+          return new Response(
+            JSON.stringify({
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: { code: 'TRANSPORT', message: 'retry' },
+              },
+            }) + '\n',
+          );
+        }
         if (nextTool) {
-          const call = { type: 'tool-call', ...nextTool };
+          const tools = Array.isArray(nextTool) ? nextTool : [nextTool];
           nextTool = undefined;
+          const truncated = truncateNextTools;
+          truncateNextTools = false;
           return new Response(
             [
-              { type: 'block-start', index: 0, blockType: 'tool-call' },
+              ...(truncated
+                ? [
+                    {
+                      type: 'block-end',
+                      index: 0,
+                      block: { type: 'text', text: 'PRESERVED_TRUNCATED_TEXT' },
+                    },
+                  ]
+                : []),
+              ...tools.flatMap((call, i) => {
+                const index = i + Number(truncated);
+                return [
+                  { type: 'block-start', index, blockType: 'tool-call' },
+                  {
+                    type: 'tool-call-delta',
+                    index,
+                    id: partialToolIds ? '' : call.id,
+                    name: call.name,
+                    argumentsDelta: call.arguments,
+                  },
+                  {
+                    type: 'block-end',
+                    index,
+                    block: { type: 'tool-call', ...call },
+                  },
+                ];
+              }),
               {
-                type: 'tool-call-delta',
-                index: 0,
-                id: call.id,
-                name: call.name,
-                argumentsDelta: call.arguments,
+                type: 'finish',
+                reason: { kind: truncated ? 'max-tokens' : 'tool-calls' },
               },
-              { type: 'block-end', index: 0, block: call },
-              { type: 'finish', reason: { kind: 'tool-calls' } },
             ]
               .map((item) => JSON.stringify(item))
               .join('\n') + '\n',
           );
         }
+        if (partialReply) {
+          const text = partialReply;
+          partialReply = undefined;
+          const signal = init.signal as AbortSignal;
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                const chunks = [
+                  { type: 'block-start', index: 0, blockType: 'text' },
+                  { type: 'text-delta', index: 0, text },
+                ];
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    chunks.map((chunk) => JSON.stringify(chunk)).join('\n') +
+                      '\n',
+                  ),
+                );
+                signal.addEventListener(
+                  'abort',
+                  () => controller.error(signal.reason),
+                  {
+                    once: true,
+                  },
+                );
+              },
+            }),
+          );
+        }
+        const text = replyText ?? 'done';
+        replyText = undefined;
         return new Response(
           [
             { type: 'block-start', index: 0, blockType: 'text' },
-            { type: 'text-delta', index: 0, text: 'done' },
+            { type: 'text-delta', index: 0, text },
             {
               type: 'block-end',
               index: 0,
-              block: { type: 'text', text: 'done' },
+              block: { type: 'text', text },
             },
             { type: 'finish', reason: { kind: 'stop' } },
           ]
@@ -1614,20 +1863,83 @@ it('publishes native delegation and Skill authoring together and withdraws each 
         },
         async prepareTeamModelRequest(request) {
           lastNativeRequest = request;
+          if (restoreLeaseForHistory) {
+            leaseAvailable = true;
+            restoreLeaseForHistory = false;
+          }
+          if (subagentEpochDuringPreparation !== undefined) {
+            subagentGrant = subagentEpochDuringPreparation;
+            subagentEpochDuringPreparation = undefined;
+          }
           const projected =
             await vocational.tools.prepareVocationalModelRequest(request, true);
-          return (
-            (await prepareTeamModelRequest?.(projected, undefined, {
+          const prepared = await prepareTeamModelRequest?.(
+            projected,
+            undefined,
+            {
               tools: true,
-            })) ?? {
-              request: projected,
-            }
+              ...((receivingSettlement ||
+                request.sessionId === forkedAgent) && {
+                epoch: subagentEpoch,
+              }),
+            },
           );
+          return prepared ?? { request: projected };
         },
-        resolveCallReference: async () => 'a'.repeat(43),
+        async prepareBrandMediaModelRequest(request) {
+          if (loseLeaseAtBrand || revokeSubagentAt === 'brand') {
+            leaseAvailable = false;
+            if (revokeSubagentAt === 'brand')
+              subagentRevocation?.abort(Error(accountSubagentGrantRevoked));
+          }
+          if (restrictedModelRoot === request.sessionId) {
+            const input = request.messages.findLast(
+              (message) =>
+                message.role === 'user' && message.source?.kind === 'user',
+            );
+            return {
+              request: {
+                ...request,
+                messages: input ? [input] : [],
+                tools: [],
+                toolHistory: undefined,
+              },
+            };
+          }
+          if (!omitPriorRoster) return { request };
+          // Model the downstream removal of a BrandMedia-derived history
+          // segment, including the Team roster returned during that turn.
+          let omitting = false;
+          const messages = request.messages.filter((message) => {
+            if (message.role === 'user' && message.source?.kind === 'user')
+              omitting = false;
+            if (
+              message.role === 'assistant' &&
+              message.content.some(
+                (block) =>
+                  block.type === 'tool-call' && block.id === nativeCall,
+              )
+            )
+              omitting = true;
+            return !omitting;
+          });
+          return { request: { ...request, messages } };
+        },
+        resolveCallReference: async (selection) => {
+          referenceGrants = selection;
+          if (revokeSubagentAt === 'reference') {
+            subagentRevocation?.abort(Error(accountSubagentGrantRevoked));
+            leaseAvailable = false;
+          }
+          if (loseLeaseAtReference) {
+            loseLeaseAtReference = false;
+            leaseAvailable = false;
+          }
+          return 'a'.repeat(43);
+        },
       }),
     );
-    const owner = await ctx.agents.create({
+    let owner = await ctx.agents.create({
       sessionId: id,
       agentOptions: { provider: 'fixture', model: 'model' },
     });
@@ -1635,25 +1947,57 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       sessionId: SessionId(randomUUID()),
       agentOptions: { provider: 'fixture', model: 'model' },
     });
-    async function send(ownerAgent: Agent, expected: string[]) {
-      const prior = calls.length;
+    async function sendInput(
+      ownerAgent: Agent,
+      delegation?: {
+        scopeId: string;
+        requestId: SessionRequestId;
+        text?: string;
+      },
+      text = '继续处理资料。',
+    ) {
       ownerAgent.send(
         createUserMessage({
-          content: [{ type: 'text', text: '继续处理资料。' }],
-          source: { kind: 'user' },
+          content: [{ type: 'text', text: delegation?.text ?? text }],
+          source: delegation
+            ? {
+                kind: 'user',
+                rpcId: delegation.requestId,
+                principal: {
+                  kind: 'allrice-d-entry',
+                  scopeId: delegation.scopeId,
+                },
+              }
+            : { kind: 'user' },
         }),
         'next-turn',
         true,
       );
       await ownerAgent.whenIdle();
+    }
+    async function send(
+      ownerAgent: Agent,
+      expected: string[],
+      delegation?: Parameters<typeof sendInput>[1],
+      text?: string,
+    ) {
+      const prior = calls.length;
+      const withSubagent =
+        ownerAgent.id === id &&
+        subagentGrant &&
+        (!leased || leaseAvailable) &&
+        !delegation;
+      await sendInput(ownerAgent, delegation, text);
       expect(calls.length).toBeGreaterThan(prior);
       expect(
         (calls.at(-1)?.tools ?? []).map(({ name }) => name).sort(),
+        JSON.stringify(
+          ownerAgent.session
+            .snapshotEvents()
+            .findLast(({ type }) => type === 'turn/end')?.data,
+        ),
       ).toEqual(
-        [
-          ...expected,
-          ...(ownerAgent.id === id && subagentGrant ? [nativeList.name] : []),
-        ].sort(),
+        [...expected, ...(withSubagent ? [nativeList.name] : [])].sort(),
       );
       expect(JSON.stringify(calls.at(-1)?.toolHistory)).not.toContain(
         'spawn_teammate',
@@ -1667,13 +2011,135 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       grant = epoch;
       await send(owner.agent, [employeeSkillAuthorTool]);
       subagentGrant = subagentEpoch;
-      await ant.set(id, { enabled: true, revision: 0 }, epoch);
+      if (leased) {
+        const waitingForVocational = deferred<string[]>();
+        nextVocationalRead = waitingForVocational.promise;
+        const assembling = ctx.systemPrompt.assemble({
+          scope: owner.agent,
+          agent: owner.agent,
+          signal: lifetime.signal,
+        });
+        try {
+          await vi.waitFor(() => expect(nextVocationalRead).toBeUndefined());
+          await ant.set(id, { enabled: true, revision: 0 }, epoch);
+        } finally {
+          waitingForVocational.resolve([employeeSkillAuthorRef]);
+        }
+        expect((await assembling).tools.map(({ name }) => name)).toContain(
+          DEntryDelegationToolName,
+        );
+      } else {
+        await ant.set(id, { enabled: true, revision: 0 }, epoch);
+      }
+      readTeamGrant.mockClear();
+      readSubagentGrant.mockClear();
       await send(owner.agent, [
         DEntryDelegationToolName,
         employeeSkillAuthorTool,
       ]);
+      if (leased) {
+        expect(readTeamGrant).not.toHaveBeenCalled();
+        expect(readSubagentGrant).not.toHaveBeenCalled();
+        leaseAvailable = false;
+        await send(owner.agent, [employeeSkillAuthorTool]);
+        expect(readTeamGrant).not.toHaveBeenCalled();
+        expect(readSubagentGrant).not.toHaveBeenCalled();
+        leaseAvailable = true;
+        loseLeaseAtReference = true;
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(readTeamGrant).not.toHaveBeenCalled();
+        expect(readSubagentGrant).not.toHaveBeenCalled();
+        expect(referenceGrants).toMatchObject({
+          teamGrantEpoch: epoch,
+          subagentGrantEpoch: subagentEpoch,
+        });
+        leaseAvailable = true;
+        readTeamGrant.mockClear();
+        const duplicate = ToolCallId(randomUUID());
+        const duplicateCalls = [
+          {
+            id: duplicate,
+            name: DEntryDelegationToolName,
+            arguments: '{"operation":"list"}',
+          },
+          {
+            id: duplicate,
+            name: employeeSkillAuthorTool,
+            arguments: '{"operation":"create","skillMd":"never dispatched"}',
+          },
+        ];
+        nextTool = duplicateCalls;
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: '请并行处理两个请求。' }],
+            source: { kind: 'user' },
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+        expect(
+          owner.agent.session
+            .snapshotEvents()
+            .findLast(({ type }) => type === 'turn/end')?.data,
+        ).toMatchObject({
+          reason: {
+            kind: 'error',
+            error: { message: 'D_ENTRY_ACCOUNT_DUPLICATE_TOOL_CALL_ID' },
+          },
+        });
+        expect(called).not.toHaveBeenCalled();
+        expect(authored).not.toHaveBeenCalled();
+
+        truncateNextTools = true;
+        nextTool = duplicateCalls;
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        const truncated = owner.agent.session.snapshotEvents();
+        expect(
+          truncated.findLast(({ type }) => type === 'turn/end')?.data,
+        ).toMatchObject({ reason: { kind: 'max-tokens' } });
+        expect(
+          truncated.findLast(({ type }) => type === 'assistant/message')?.data,
+        ).toMatchObject({
+          message: {
+            content: [{ type: 'text', text: 'PRESERVED_TRUNCATED_TEXT' }],
+          },
+        });
+        expect(called).not.toHaveBeenCalled();
+        expect(authored).not.toHaveBeenCalled();
+
+        partialToolIds = true;
+        nextTool = [1, 2].map(() => ({
+          id: ToolCallId(randomUUID()),
+          name: nativeList.name,
+          arguments: '{}',
+        }));
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        partialToolIds = false;
+        expect(
+          calls.at(-1)?.messages.filter(({ role }) => role === 'tool'),
+        ).toHaveLength(2);
+      }
       const human = createUserMessage({
-        content: [{ type: 'text', text: '先查看我有哪些同事。' }],
+        content: [
+          {
+            type: 'text',
+            text:
+              '先查看我有哪些同事。' +
+              '我们要整理本周的资料，确认负责产品、设计和交付的人，再讨论分工。'.repeat(
+                4,
+              ),
+          },
+        ],
         source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
       });
       nextTool = {
@@ -1688,6 +2154,592 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       await owner.agent.whenIdle();
       expect(nativeIssuer).toBe(human.id);
       expect(called).toHaveBeenCalledOnce();
+      if (leased) {
+        expect(readTeamGrant).toHaveBeenCalledWith(
+          id,
+          expect.any(AbortSignal),
+          true,
+        );
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          privateName + '-1',
+        );
+        expect(referenceGrants?.teamHistorySubjects).toHaveLength(1);
+        omitPriorRoster = true;
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        omitPriorRoster = false;
+        expect(referenceGrants?.teamHistorySubjects).toBeUndefined();
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          privateName,
+        );
+        const retelling = 'PARAPHRASED_TEAM_ROSTER';
+        replyText = retelling;
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        const events = owner.agent.session.snapshotEvents();
+        const start = events.find(
+          (event) =>
+            event.type === 'user/message' && event.data.id === human.id,
+        )?.seq;
+        const end = events.findLast(
+          ({ type }) => type === 'assistant/message',
+        )?.seq;
+        if (start === undefined || end === undefined)
+          throw Error('Missing Team span');
+
+        expect(await ctx.sessions.flush(owner.agent.session)).toBe(true);
+        await owner.dispose();
+        owner = await ctx.agents.resume({
+          resumeSessionId: id,
+          agentOptions: { provider: 'fixture', model: 'model' },
+        });
+        omitToolResultCitations = true;
+        try {
+          await send(owner.agent, [
+            DEntryDelegationToolName,
+            employeeSkillAuthorTool,
+          ]);
+        } finally {
+          omitToolResultCitations = false;
+        }
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          privateName + '-1',
+        );
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(retelling);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          'allriceAccountTeamReplay',
+        );
+
+        const delegation = {
+          scopeId: randomUUID(),
+          requestId: randomUUID() as SessionRequestId,
+        };
+        delegationFence.prepare(id, delegation.scopeId, delegation.requestId);
+        readTeamGrant.mockClear();
+        readSubagentGrant.mockClear();
+        replyText = 'CLEAN_DELEGATED_REPLY';
+        await send(owner.agent, [employeeSkillAuthorTool], delegation);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          privateName,
+        );
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(retelling);
+        expect(referenceGrants?.teamGrantEpoch).toBeUndefined();
+        expect(referenceGrants?.subagentGrantEpoch).toBeUndefined();
+        expect(readTeamGrant).not.toHaveBeenCalled();
+        expect(readSubagentGrant).not.toHaveBeenCalled();
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          privateName + '-1',
+        );
+        async function compact(
+          first: SessionSeq,
+          last: SessionSeq,
+          summary: string,
+          expectedTeamEpoch?: string,
+        ) {
+          const before = calls.length;
+          const unhook = ctx.on(
+            'agent/pre-step',
+            async ({ agent, signal }, next) => {
+              unhook();
+              replyText = summary;
+              await ctx.compaction.compactRegion(first, last, agent, signal);
+              expect(referenceGrants?.teamGrantEpoch).toBe(expectedTeamEpoch);
+              return next();
+            },
+            { global: true },
+          );
+          try {
+            await send(owner.agent, [
+              DEntryDelegationToolName,
+              employeeSkillAuthorTool,
+            ]);
+          } finally {
+            unhook();
+          }
+          return calls
+            .slice(before)
+            .find(({ purpose }) => purpose === 'compaction');
+        }
+        const summary = 'COMPACTED_TEAM_ROSTER';
+        const compaction = await compact(start, end, summary, epoch);
+        expect(JSON.stringify(compaction?.messages)).toContain(
+          privateName + '-1',
+        );
+        expect(JSON.stringify(compaction?.messages)).toContain(retelling);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(summary);
+
+        const rootEvents = owner.agent.session.snapshotEvents();
+        const boundary = rootEvents.findLast(
+          ({ type }) => type === 'turn/end',
+        )?.seq;
+        if (boundary === undefined) throw Error('Missing fork boundary');
+        forkedAgent = SessionId(randomUUID());
+        const child = await ctx.agents.create({
+          sessionId: forkedAgent,
+          parentAgent: owner.agent,
+          meta: {
+            origin: 'subagent',
+            parentSession: id,
+            delegationDepth: 1,
+            isSeeded: true,
+          },
+          inheritedEventCount: SessionLogOffset(boundary + 1),
+          seed: buildForkSeed(rootEvents, boundary),
+          agentOptions: { provider: 'fixture', model: 'model' },
+        });
+        const activation = {
+          id: forkedAgent,
+          runId: SubagentRunId(randomUUID()),
+          local: true,
+          provider: 'fixture',
+        };
+        let disposed = false;
+        const relayed = 'AUTHORIZED_NATIVE_RELAY';
+        const settled = 'AUTHORIZED_NATIVE_SETTLEMENT';
+        const initial = 'PRIVATE_NATIVE_SPAWN_INPUT';
+        try {
+          await subagentAuthority.execute(
+            owner.agent,
+            subagentEpoch,
+            'subagent',
+            async () => {
+              const completed = send(
+                child.agent,
+                [nativeList.name],
+                undefined,
+                initial,
+              );
+              ctx.emit('subagent/start', activation);
+              await completed;
+            },
+          );
+          expect(JSON.stringify(calls.at(-1)?.messages)).toContain(summary);
+          expect(JSON.stringify(calls.at(-1)?.messages)).toContain(initial);
+          expect(referenceGrants).toMatchObject({
+            teamGrantEpoch: epoch,
+            subagentGrantEpoch: subagentEpoch,
+          });
+          const resumedActivation = {
+            ...activation,
+            runId: SubagentRunId(randomUUID()),
+          };
+          ctx.emit('subagent/end', { ...activation, stopReason: 'completed' });
+          const followup = 'NATIVE_INBOX_BEFORE_COLD_START';
+          await subagentAuthority.execute(
+            owner.agent,
+            subagentEpoch,
+            'send_message',
+            async () => {
+              child.agent.send(
+                createUserMessage({
+                  content: [{ type: 'text', text: followup }],
+                  source: {
+                    kind: 'agent-message',
+                    form: 'relay',
+                    senderSessionId: owner.agent.id,
+                  },
+                }),
+                'next-turn',
+                true,
+              );
+              ctx.emit('subagent/start', resumedActivation);
+              await child.agent.whenIdle();
+            },
+          );
+          expect(JSON.stringify(calls.at(-1)?.messages)).toContain(followup);
+          receivingSettlement = true;
+          owner.agent.send(
+            createUserMessage({
+              content: [{ type: 'text', text: relayed }],
+              source: {
+                kind: 'agent-message',
+                form: 'relay',
+                senderSessionId: activation.id,
+              },
+            }),
+            'next-turn',
+            true,
+          );
+          await owner.agent.whenIdle();
+          expect(JSON.stringify(calls.at(-1)?.messages)).toContain(relayed);
+          receivingSettlement = false;
+          teamLeaseAvailable = false;
+          await send(child.agent, [nativeList.name]);
+          expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(summary);
+          expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(initial);
+          expect(referenceGrants?.teamGrantEpoch).toBeUndefined();
+          expect(referenceGrants?.subagentGrantEpoch).toBe(subagentEpoch);
+          teamLeaseAvailable = true;
+          await send(child.agent, [nativeList.name]);
+          await child.dispose();
+          disposed = true;
+          receivingSettlement = true;
+          owner.agent.send(
+            createUserMessage({
+              content: [{ type: 'text', text: settled }],
+              source: {
+                kind: 'subagent-settled',
+                form: 'notice',
+                summary: 'Native fixture settled',
+                senderSessionId: activation.id,
+              },
+            }),
+            'next-turn',
+            true,
+          );
+          ctx.emit('subagent/end', {
+            ...resumedActivation,
+            stopReason: 'completed',
+          });
+          await owner.agent.whenIdle();
+          expect(JSON.stringify(calls.at(-1)?.messages)).toContain(settled);
+          receivingSettlement = false;
+          teamLeaseAvailable = false;
+          await send(owner.agent, [employeeSkillAuthorTool]);
+          expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(relayed);
+          expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(settled);
+        } finally {
+          receivingSettlement = false;
+          teamLeaseAvailable = true;
+          if (!disposed) await child.dispose();
+          forkedAgent = undefined;
+        }
+
+        const report = {
+          scopeId: randomUUID(),
+          requestId: randomUUID() as SessionRequestId,
+          text: teamReturnInstruction,
+        };
+        const returnOrigin = {
+          runId: randomUUID(),
+          preferenceRevision: ant.read(id).revision,
+          memberIds: [randomUUID()],
+        };
+        delegationFence.prepare(id, report.scopeId, report.requestId, {
+          teamEpoch: epoch,
+          ...returnOrigin,
+        });
+        const reported = 'TEAM_RETURN_ASSISTANT_OUTPUT';
+        replyText = reported;
+        nextTool = {
+          id: ToolCallId(randomUUID()),
+          name: employeeSkillAuthorTool,
+          arguments: JSON.stringify({ operation: 'create', skillMd: 'report' }),
+        };
+        await send(owner.agent, [employeeSkillAuthorTool], report);
+        expect(referenceGrants?.teamHistoryReturns).toBeUndefined();
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          'fixture-skill-preview',
+        );
+        expect(authored).toHaveBeenCalledOnce();
+        authored.mockClear();
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(reported);
+        expect(referenceGrants?.teamHistoryReturns).toEqual([returnOrigin]);
+
+        const label = 'PROTECTED_CATALOG_LABEL';
+        function listCatalog() {
+          nextTool = {
+            id: ToolCallId(randomUUID()),
+            name: nativeList.name,
+            arguments: '{}',
+          };
+        }
+        catalogLabel = label;
+        publishCatalog = true;
+        listCatalog();
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(label);
+
+        subagentGrant = randomUUID();
+        listCatalog();
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        const reopenedCatalog = JSON.stringify(calls.at(-1)?.messages);
+        expect(reopenedCatalog).toContain(catalogId);
+        expect(reopenedCatalog).not.toContain(label);
+        subagentGrant = subagentEpoch;
+
+        teamLeaseAvailable = false;
+        listCatalog();
+        await send(owner.agent, [employeeSkillAuthorTool]);
+        const directory = JSON.stringify(calls.at(-1)?.messages);
+        expect(directory).toContain(catalogId);
+        expect(directory).not.toContain(label);
+        teamLeaseAvailable = true;
+        catalogLabel = undefined;
+
+        excludedTeamHistory = { subjects: [], returns: [returnOrigin.runId] };
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(reported);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(summary);
+        expect(referenceGrants?.teamHistoryReturns).toBeUndefined();
+        excludedTeamHistory = {
+          subjects: [],
+          returns: [],
+          allReturns: true,
+          verifiedReturns: [returnOrigin.runId],
+        };
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(reported);
+        expect(referenceGrants?.teamHistoryReturns).toEqual([returnOrigin]);
+        excludedTeamHistory = undefined;
+
+        const disabled = await ant.set(
+          id,
+          { enabled: false, revision: returnOrigin.preferenceRevision },
+          epoch,
+        );
+        await ant.set(
+          id,
+          { enabled: true, revision: disabled.revision },
+          epoch,
+        );
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(reported);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(summary);
+        expect(referenceGrants?.teamHistoryReturns).toBeUndefined();
+
+        const missingProof = {
+          scopeId: randomUUID(),
+          requestId: randomBytes(32).toString('hex') as SessionRequestId,
+          text: teamReturnInstruction,
+        };
+        delegationFence.prepare(
+          id,
+          missingProof.scopeId,
+          missingProof.requestId,
+          {
+            teamEpoch: epoch,
+            runId: randomUUID(),
+            preferenceRevision: ant.read(id).revision,
+            memberIds: returnOrigin.memberIds,
+          },
+        );
+        recordHistory = false;
+        try {
+          replyText = 'TEAM_RETURN_WITHOUT_NATIVE_PROOF';
+          await send(owner.agent, [employeeSkillAuthorTool], missingProof);
+        } finally {
+          recordHistory = true;
+        }
+        expect(await ctx.sessions.flush(owner.agent.session)).toBe(true);
+        await owner.dispose();
+        owner = await ctx.agents.resume({
+          resumeSessionId: id,
+          agentOptions: { provider: 'fixture', model: 'model' },
+        });
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          'TEAM_RETURN_WITHOUT_NATIVE_PROOF',
+        );
+
+        const settledText = 'UNPROVEN_NATIVE_SETTLEMENT';
+        receivingSettlement = true;
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: settledText }],
+            source: {
+              kind: 'subagent-settled',
+              form: 'notice',
+              summary: 'Native fixture settled',
+              senderSessionId: SessionId(randomUUID()),
+            },
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+        receivingSettlement = false;
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          settledText,
+        );
+        expect(referenceGrants?.subagentGrantEpoch).toBe(subagentEpoch);
+        subagentGrant = randomUUID();
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          settledText,
+        );
+        subagentGrant = subagentEpoch;
+
+        epoch = randomUUID();
+        grant = epoch;
+        await ant.set(id, { enabled: true, revision: 0 }, epoch);
+        nextTool = {
+          id: nativeCall,
+          name: DEntryDelegationToolName,
+          arguments: JSON.stringify({ operation: 'list' }),
+        };
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          privateName + '-2',
+        );
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          privateName + '-1',
+        );
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(retelling);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(summary);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(reported);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          'CLEAN_DELEGATED_REPLY',
+        );
+        const mixed = owner.agent.session.snapshotEvents();
+        const checkpoint = mixed.findLast(
+          ({ type }) => type === 'user/message',
+        )?.seq;
+        const oldSummary = mixed.find(
+          (event) =>
+            event.type === 'user/message' &&
+            event.data.source?.kind === 'compact-checkpoint',
+        )?.seq;
+        const beforeAuthor = mixed.find(
+          (event) =>
+            event.type === 'assistant/message' &&
+            event.data.message.content.some(
+              (block) => block.type === 'text' && block.text === reported,
+            ),
+        )?.seq;
+        if (
+          checkpoint === undefined ||
+          oldSummary === undefined ||
+          beforeAuthor === undefined
+        )
+          throw Error('Missing mixed compaction span');
+        const ordinarySummary = 'CLEAN_CONSTRAINTS_AFTER_TEAM_REVOCATION';
+        const mixedCall = await compact(
+          oldSummary,
+          beforeAuthor,
+          ordinarySummary,
+        );
+        expect(JSON.stringify(mixedCall?.messages)).not.toContain(summary);
+        expect(JSON.stringify(mixedCall?.messages)).not.toContain(reported);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          ordinarySummary,
+        );
+        teamLeaseAvailable = false;
+        const partial = 'CLEAN_INTERRUPTED_REPLY';
+        partialReply = partial;
+        const stopAfterText = ctx.on(
+          'agent/assistant-stream',
+          ({ agent, frame }) => {
+            if (
+              agent === owner.agent &&
+              frame.type === 'chunk' &&
+              frame.chunk.type === 'text-delta' &&
+              frame.chunk.text === partial
+            )
+              agent.cancel({ kind: 'user' });
+          },
+          { global: true },
+        );
+        try {
+          await send(owner.agent, [employeeSkillAuthorTool]);
+        } finally {
+          stopAfterText();
+        }
+        const interrupted = owner.agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'assistant/message');
+        expect(interrupted?.data).toMatchObject({ interrupted: true });
+        await send(owner.agent, [employeeSkillAuthorTool]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(partial);
+        teamLeaseAvailable = true;
+        called.mockClear();
+        loseLeaseAfterTeamTool = true;
+        const revokedCall = ToolCallId(randomUUID());
+        nextTool = {
+          id: revokedCall,
+          name: DEntryDelegationToolName,
+          arguments: JSON.stringify({ operation: 'list' }),
+        };
+        await send(owner.agent, [employeeSkillAuthorTool]);
+        expect(called).toHaveBeenCalledOnce();
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          privateName,
+        );
+        expect(
+          calls
+            .at(-1)
+            ?.messages.some(
+              (message) =>
+                message.role === 'tool' && message.toolCallId === revokedCall,
+            ),
+        ).toBe(false);
+        loseLeaseAfterTeamTool = false;
+        teamLeaseAvailable = true;
+        nextTool = {
+          id: ToolCallId(randomUUID()),
+          name: nativeList.name,
+          arguments: '{}',
+        };
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          'No active subagents.',
+        );
+        failNextList = true;
+        replyText = 'PRIVATE_NATIVE_TOOL_ERROR_EXPLANATION';
+        nextTool = {
+          id: ToolCallId(randomUUID()),
+          name: nativeList.name,
+          arguments: '{}',
+        };
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          'PRIVATE_NATIVE_TOOL_ERROR',
+        );
+        subagentGrant = randomUUID();
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          'No active subagents.',
+        );
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          'PRIVATE_NATIVE_TOOL_ERROR',
+        );
+        subagentGrant = subagentEpoch;
+      }
       called.mockClear();
       const authorCall = ToolCallId(randomUUID());
       const args = { operation: 'create', skillMd: 'fixture skill' };
@@ -1744,6 +2796,164 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       expect(
         ctx.tools.get(DEntryDelegationToolName, colleague.agent),
       ).toBeUndefined();
+      if (leased) {
+        subagentOnlyRoot = colleague.agent.id;
+        for (const revoked of [null, randomUUID()]) {
+          subagentGrant = subagentEpoch;
+          subagentEpochDuringPreparation = revoked;
+          const before = calls.length;
+          await sendInput(colleague.agent);
+          expect(calls).toHaveLength(before);
+          expect(
+            colleague.agent.session
+              .snapshotEvents()
+              .findLast(({ type }) => type === 'turn/end')?.data,
+          ).toMatchObject({
+            reason: {
+              kind: 'error',
+              error: {
+                message: 'D_ENTRY_ACCOUNT_SUBAGENT_GRANT_REVOKED',
+              },
+            },
+          });
+        }
+        subagentGrant = subagentEpoch;
+        loseLeaseAtBrand = true;
+        await send(colleague.agent, []);
+        expect(referenceGrants?.subagentGrantEpoch).toBeUndefined();
+        loseLeaseAtBrand = false;
+        leaseAvailable = true;
+
+        for (const stage of ['brand', 'reference'] as const) {
+          subagentRevocation = new AbortController();
+          revokeSubagentAt = stage;
+          const before = calls.length;
+          await sendInput(colleague.agent);
+          expect(calls).toHaveLength(before);
+          expect(
+            colleague.agent.session
+              .snapshotEvents()
+              .findLast(({ type }) => type === 'turn/end')?.data,
+          ).toMatchObject({
+            reason: {
+              kind: 'error',
+              error: {
+                message: accountSubagentGrantRevoked,
+              },
+            },
+          });
+          revokeSubagentAt = undefined;
+          subagentRevocation = undefined;
+          leaseAvailable = true;
+        }
+
+        // rc.2 reuses the step when an error asks for a retry. Only the
+        // first attempt has a lease, and this root has no scoped history.
+        const retryCall = ToolCallId(randomUUID());
+        const stopRetry = ctx.on(
+          'agent/request-error',
+          async ({ agent }, next) => {
+            if (agent !== colleague.agent) return next();
+            leaseAvailable = false;
+            return { kind: 'retry' };
+          },
+          { global: true },
+        );
+        const first = calls.length;
+        retryTransport = true;
+        nextTool = { id: retryCall, name: nativeList.name, arguments: '{}' };
+        try {
+          await sendInput(colleague.agent);
+          expect(calls[first]?.tools?.map(({ name }) => name)).toContain(
+            nativeList.name,
+          );
+          expect(calls[first + 1]?.tools ?? []).toEqual([]);
+          expect(
+            colleague.agent.session
+              .snapshotEvents()
+              .findLast(({ type }) => type === 'tool/result')?.data,
+          ).toMatchObject({
+            message: { toolCallId: retryCall, isError: true },
+          });
+        } finally {
+          stopRetry();
+          leaseAvailable = true;
+        }
+        await send(colleague.agent, [nativeList.name]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(retryCall);
+        nextTool = {
+          id: ToolCallId(randomUUID()),
+          name: nativeList.name,
+          arguments: '{}',
+        };
+        await send(colleague.agent, [nativeList.name]);
+        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
+          'No active subagents.',
+        );
+        for (const revoked of [false, true]) {
+          leaseAvailable = false;
+          restoreLeaseForHistory = true;
+          subagentRevocation = new AbortController();
+          loseLeaseAtBrand = !revoked;
+          revokeSubagentAt = revoked ? 'brand' : undefined;
+          const before = calls.length;
+          await sendInput(colleague.agent);
+          if (revoked) {
+            expect(calls).toHaveLength(before);
+            expect(
+              colleague.agent.session
+                .snapshotEvents()
+                .findLast(({ type }) => type === 'turn/end')?.data,
+            ).toMatchObject({
+              reason: {
+                kind: 'error',
+                error: {
+                  message: accountSubagentGrantRevoked,
+                },
+              },
+            });
+          } else {
+            expect(calls).toHaveLength(before + 1);
+            expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+              'No active subagents.',
+            );
+          }
+        }
+        leaseAvailable = true;
+        loseLeaseAtBrand = false;
+        revokeSubagentAt = undefined;
+        subagentRevocation = undefined;
+        subagentOnlyRoot = undefined;
+
+        // The BrandMedia AI projection can produce an empty tool list even
+        // when the immutable native header contains both capabilities.
+        restrictedModelRoot = owner.agent.id;
+        const restrictedCalls = [
+          {
+            id: ToolCallId(randomUUID()),
+            name: nativeList.name,
+            arguments: '{}',
+          },
+          {
+            id: ToolCallId(randomUUID()),
+            name: DEntryDelegationToolName,
+            arguments: '{"operation":"list"}',
+          },
+        ];
+        const projected = calls.length;
+        nextTool = restrictedCalls;
+        await sendInput(owner.agent);
+        expect(referenceGrants?.teamGrantEpoch).toBeUndefined();
+        expect(referenceGrants?.subagentGrantEpoch).toBeUndefined();
+        restrictedModelRoot = undefined;
+        expect(lastNativeRequest?.tools?.map(({ name }) => name)).toEqual(
+          expect.arrayContaining(restrictedCalls.map(({ name }) => name)),
+        );
+        expect(calls[projected]?.tools).toEqual([]);
+        await send(owner.agent, [DEntryDelegationToolName]);
+        for (const { id } of restrictedCalls)
+          expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(id);
+      }
 
       const step = new AbortController().signal;
       await ctx.systemPrompt.assemble({
@@ -1763,20 +2973,53 @@ it('publishes native delegation and Skill authoring together and withdraws each 
             instructions: null,
           },
         });
-      await expect(execute(step)).resolves.not.toMatchObject({ isError: true });
-      expect(called).toHaveBeenCalledExactlyOnceWith({
-        installedEpoch: epoch,
-        revision: 1,
-        request: {
-          operation: 'list',
-          employeeInstanceId: undefined,
-          instructions: undefined,
-        },
-      });
+      if (leased) {
+        // An assembly is insufficient when the native provider request
+        // never received the delegation schema.
+        await expect(execute(step)).resolves.toMatchObject({ isError: true });
+        expect(called).not.toHaveBeenCalled();
+      } else {
+        await expect(execute(step)).resolves.not.toMatchObject({
+          isError: true,
+        });
+        expect(called).toHaveBeenCalledExactlyOnceWith({
+          installedEpoch: epoch,
+          revision: 1,
+          request: {
+            operation: 'list',
+            employeeInstanceId: undefined,
+            instructions: undefined,
+          },
+        });
+      }
       await ant.set(id, { enabled: false, revision: 1 }, epoch);
       await expect(execute(step)).resolves.toMatchObject({ isError: true });
       authorAllowed = true;
+      const staleRead = deferred<never>();
+      nextVocationalRead = staleRead.promise;
+      const staleResult = expect(
+        vocational.registration.refresh(owner.agent, lifetime.signal),
+      ).rejects.toThrow('Older lookup failed');
       await vocational.registration.refresh(owner.agent, lifetime.signal);
+      const mountedAuthor = ctx.tools.get(employeeSkillAuthorTool, owner.agent);
+      expect(mountedAuthor).toBeDefined();
+      staleRead.reject(Error('Older lookup failed'));
+      await staleResult;
+      expect(ctx.tools.get(employeeSkillAuthorTool, owner.agent)).toBe(
+        mountedAuthor,
+      );
+      const olderSuccess = deferred<string[]>();
+      nextVocationalRead = olderSuccess.promise;
+      const older = vocational.registration.refresh(
+        owner.agent,
+        lifetime.signal,
+      );
+      await vocational.registration.refresh(owner.agent, lifetime.signal);
+      olderSuccess.resolve([employeeSkillAuthorRef]);
+      await expect(older).resolves.toBe(false);
+      expect(ctx.tools.get(employeeSkillAuthorTool, owner.agent)).toBe(
+        mountedAuthor,
+      );
       await send(owner.agent, [employeeSkillAuthorTool]);
       expect(JSON.stringify(calls.at(-1)?.toolHistory)).not.toContain(
         DEntryDelegationToolName,
@@ -1784,11 +3027,12 @@ it('publishes native delegation and Skill authoring together and withdraws each 
       await ant.set(id, { enabled: true, revision: 2 }, epoch);
       await expect(execute(step)).resolves.toMatchObject({ isError: true });
       grant = null;
+      if (leased) await ant.restoreFromLease(owner.agent, () => grant);
       await send(owner.agent, [employeeSkillAuthorTool]);
       expect(
         ctx.tools.get(DEntryDelegationToolName, owner.agent),
       ).toBeUndefined();
-      expect(called).toHaveBeenCalledOnce();
+      expect(called).toHaveBeenCalledTimes(leased ? 0 : 1);
     } finally {
       removeNativeList();
       await ant.close();
@@ -1803,4 +3047,4 @@ it('publishes native delegation and Skill authoring together and withdraws each 
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });
   }
-});
+}

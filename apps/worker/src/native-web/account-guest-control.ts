@@ -13,6 +13,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
+import type * as NativeSession from '@deepseek-ai/dsh-session';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -79,6 +80,15 @@ import {
   type NativeInboxLookup,
 } from './account-capabilities/native-proof.js';
 import { createAccountVocationalTools } from './account-capabilities/registry.js';
+import {
+  createAccountDelegationToolFence,
+  createAccountToolLeases,
+} from './account-capabilities/team-lease.js';
+import { accountToolLeaseRootSchema } from './account-capabilities/team-lease-wire.js';
+import {
+  accountHistoryRecord,
+  type TeamHistoryReturnProof,
+} from './account-capabilities/team-history.js';
 
 export {
   createAccountGuestBrandMedia,
@@ -195,6 +205,7 @@ export async function apply(ctx: Context, config: Configuration) {
   function reverse(
     command:
       | 'read-model'
+      | 'watch-tool-grants'
       | 'register-child'
       | 'authorize-goal'
       | 'authorize-goal-round'
@@ -228,18 +239,23 @@ export async function apply(ctx: Context, config: Configuration) {
     return selected;
   }
 
-  function readSession(
+  const toolLeaseObserver: {
+    watch?(binding: DEntryEmployeeSessionBinding): void;
+  } = {};
+  async function readSession(
     id: string,
     signal: AbortSignal,
     peers?: readonly string[],
   ) {
-    return readAccountGuestSessionBinding(
+    const session = await readAccountGuestSessionBinding(
       config,
       closing.signal,
       id,
       signal,
       peers,
     );
+    if (session) toolLeaseObserver.watch?.(session.binding);
+    return session;
   }
 
   async function observeWrite(
@@ -265,6 +281,9 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
+  const { appendPluginRecord } = (await import(
+    pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session')).href
+  )) as typeof NativeSession;
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
     (id, signal, forExecution) =>
@@ -442,12 +461,71 @@ export async function apply(ctx: Context, config: Configuration) {
         ),
     },
   );
-  ctx.on('agent/created', async ({ agent }) => {
-    if (agent.session.header.parentSession === undefined)
-      await ant.restore(agent.id).catch(() => {});
-  });
+  const toolLeases: ReturnType<typeof createAccountToolLeases> =
+    createAccountToolLeases({
+      lifetime: closing.signal,
+      generation: host.generation,
+      z,
+      open: (id, signal) => reverse('watch-tool-grants', { id }, signal),
+      matches(agent, binding) {
+        try {
+          assertNativeEmployeeAgent(ctx, agent, binding);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      teamChanged(agent) {
+        const grant = toolLeases.read(agent, 'team');
+        if (!grant) return;
+        const mounted = ant.mountGrant(agent);
+        if ((mounted?.epoch ?? null) === grant.epoch) return;
+        return ant.restoreFromLease(agent, () =>
+          toolLeases.read(agent, 'team') === grant ? grant.epoch : undefined,
+        );
+      },
+    });
+  toolLeaseObserver.watch = (binding) => {
+    if (binding.parentNativeSessionId !== null) return;
+    const agent = ctx.agents.get(binding.nativeSessionId as SessionId);
+    if (!agent) return;
+    try {
+      assertNativeEmployeeAgent(ctx, agent, binding);
+    } catch {
+      return;
+    }
+    toolLeases.watch(agent);
+  };
+  const delegationFence = createAccountDelegationToolFence();
+  ctx.on(
+    'agent/inbox/claimed',
+    ({ agent, message, turn }) => {
+      delegationFence.claimed(agent, message, turn);
+      toolLeases.watch(agent);
+    },
+    { global: true },
+  );
+  ctx.on(
+    'agent/inbox/discarded',
+    ({ agent, message }) => {
+      delegationFence.discarded(agent, message);
+    },
+    { global: true },
+  );
+  ctx.on(
+    'session/event',
+    (session, event) => {
+      if (event.type !== 'turn/end') return;
+      const agent = ctx.agents.get(session.id);
+      if (agent?.session === session)
+        delegationFence.finished(agent, event.data.turn);
+    },
+    { global: true },
+  );
+  ctx.on('agent/disposed', ({ agent }) => toolLeases.retire(agent));
   ctx.effect(() => async () => {
     closing.abort();
+    await toolLeases.close();
     await ant.close();
     await preferences.close();
   });
@@ -481,6 +559,21 @@ export async function apply(ctx: Context, config: Configuration) {
       goalDefinition: goal?.toolDefinition,
       vocational: vocational.registration,
       subagents: subagentAuthority,
+      readToolLease: (agent, kind) =>
+        delegationFence.blocks(agent)
+          ? undefined
+          : toolLeases.read(agent, kind),
+      waitForToolLease: async (agent, signal) => {
+        if (!delegationFence.blocks(agent))
+          await toolLeases.ready(agent, signal);
+      },
+      appendAccountHistory: (session, record) =>
+        appendPluginRecord(session, accountHistoryRecord, record),
+      readTeamReturnNotices(root) {
+        const agent = ctx.agents.get(root);
+        return agent && toolLeases.returnNotices(agent);
+      },
+      teamReturnHistory: delegationFence.returnHistory,
       modules: await loadAccountEmployeeToolModules(
         config.cliPath,
         config.webSearchEnabled,
@@ -558,7 +651,33 @@ export async function apply(ctx: Context, config: Configuration) {
     return proof;
   }
 
+  const teamReturnProof = z.strictObject({
+    teamEpoch: z.uuid(),
+    runId: z.uuid(),
+    preferenceRevision: z.int().nonnegative(),
+    memberIds: z.array(z.uuid()),
+  });
+  const delegationDispatch = z.strictObject({
+    binding: accountToolLeaseRootSchema(z),
+    scopeId: z.uuid(),
+    requestId: z.string().min(1).max(256),
+    teamReturn: teamReturnProof.optional(),
+  });
   const commands = {
+    'prepare-delegated-tool-prompt': (input: unknown, signal: AbortSignal) => {
+      const { binding, scopeId, requestId, teamReturn } =
+        delegationDispatch.parse(input);
+      const agent = ctx.agents.get(binding.nativeSessionId as SessionId);
+      if (agent) assertNativeEmployeeAgent(ctx, agent, binding);
+      signal.throwIfAborted();
+      delegationFence.prepare(
+        binding.nativeSessionId,
+        scopeId,
+        requestId,
+        teamReturn,
+      );
+      return null;
+    },
     prove: async () => ({
       host,
       ...(config.modelSelection &&
@@ -724,7 +843,11 @@ export async function apply(ctx: Context, config: Configuration) {
       return proof ? { checkpointId: proof.checkpointId } : null;
     },
     resume: async (
-      args: Resume & { checkpointId: string },
+      args: Resume & {
+        checkpointId: string;
+        delegated?: true;
+        teamReturn?: TeamHistoryReturnProof;
+      },
       signal: AbortSignal,
     ) => {
       const retained = await pendingResume(args, signal);
@@ -741,6 +864,12 @@ export async function apply(ctx: Context, config: Configuration) {
       assertNativeEmployeeAgent(ctx, agent, args.binding);
       if (!proof || proof.checkpointId !== args.checkpointId)
         throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
+      if (args.delegated === true)
+        delegationFence.recover(
+          agent.id,
+          proof.message.id,
+          teamReturnProof.optional().parse(args.teamReturn),
+        );
       const messageId = await activatePendingAccountRecovery(
         agent,
         proof.message,

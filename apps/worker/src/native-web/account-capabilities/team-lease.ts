@@ -1,0 +1,431 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { UserMessage } from '@deepseek-ai/dsh-llm';
+import type { z as Zod } from 'zod';
+import { matchesNativeRequest } from './native-proof.js';
+import type { TeamHistoryReturnProof } from './team-history.js';
+import {
+  accountSubagentGrantRevoked,
+  accountToolLeaseClock,
+  accountToolLeaseContent,
+  accountToolLeaseFrameLimit,
+  accountToolLeaseFrameSchema,
+  accountToolLeaseHeartbeatMs,
+  accountToolLeaseMs,
+  accountToolLeaseRefreshMs,
+  type AccountTeamHistoryExclusion,
+  type AccountToolGrantKind,
+  type AccountToolLeaseBinding,
+  type TeamReturnNotice,
+} from './team-lease-wire.js';
+
+type Grant = Readonly<{
+  epoch: string | null;
+  blocked: boolean;
+  teamHistory?: AccountTeamHistoryExclusion;
+  signal: AbortSignal;
+  revocation?: AbortSignal;
+}>;
+export type ReadAccountToolLease = (
+  agent: Agent,
+  grant: AccountToolGrantKind,
+) => Grant | undefined;
+
+export function createAccountDelegationToolFence() {
+  const pending = new Map<
+    string,
+    ({ scopeId: string; requestId: string } | { messageId: string }) & {
+      teamReturn?: TeamHistoryReturnProof;
+    }
+  >();
+  const delegatedTurns = new WeakMap<
+    Agent,
+    { turn: number; notice: UserMessage; teamReturn?: TeamHistoryReturnProof }
+  >();
+
+  function take(
+    agent: Agent,
+    message: UserMessage,
+    action: 'claim' | 'discard',
+  ) {
+    const dispatch = pending.get(agent.id);
+    if (!dispatch) return;
+    // Native recovery first removes, then reinserts the exact retained message.
+    const matches =
+      'messageId' in dispatch
+        ? action === 'claim' && message.id === dispatch.messageId
+        : matchesNativeRequest(message.source, dispatch);
+    if (!matches) return;
+    pending.delete(agent.id);
+    return dispatch;
+  }
+
+  return {
+    prepare(
+      id: string,
+      scopeId: string,
+      requestId: string,
+      teamReturn?: TeamHistoryReturnProof,
+    ) {
+      pending.set(id, { scopeId, requestId, teamReturn });
+    },
+    recover(
+      id: string,
+      messageId: string,
+      teamReturn?: TeamHistoryReturnProof,
+    ) {
+      pending.set(id, { messageId, teamReturn });
+    },
+    claimed(agent: Agent, message: UserMessage, turn: number) {
+      const delegated = take(agent, message, 'claim');
+      if (delegated)
+        delegatedTurns.set(agent, {
+          turn,
+          notice: message,
+          teamReturn: delegated.teamReturn,
+        });
+      else if (delegatedTurns.get(agent)?.turn !== turn)
+        delegatedTurns.delete(agent);
+    },
+    discarded(agent: Agent, message: UserMessage) {
+      take(agent, message, 'discard');
+    },
+    finished(agent: Agent, turn: number) {
+      if (delegatedTurns.get(agent)?.turn === turn)
+        delegatedTurns.delete(agent);
+    },
+    blocks(agent: Agent) {
+      return delegatedTurns.has(agent);
+    },
+    returnHistory(agent: Agent) {
+      const current = delegatedTurns.get(agent);
+      if (current?.teamReturn) {
+        const { teamEpoch, ...entry } = current.teamReturn;
+        return {
+          claims: { teamEpoch, teamReturns: [entry] },
+          notice: current.notice,
+        };
+      }
+    },
+  };
+}
+
+type Snapshot = {
+  grant: Grant;
+  stop: AbortController;
+  expiresAt: number;
+  timer: NodeJS.Timeout;
+};
+
+export function createAccountToolLeases(input: {
+  lifetime: AbortSignal;
+  generation: string;
+  z: typeof Zod;
+  open(id: string, signal: AbortSignal): Promise<Response>;
+  matches(agent: Agent, binding: AccountToolLeaseBinding): boolean;
+  teamChanged(agent: Agent): Promise<void> | void;
+}) {
+  const schema = accountToolLeaseFrameSchema(input.z);
+  const roots = new Map<
+    Agent,
+    {
+      stop: AbortController;
+      changed: AbortController;
+      readyThrough: number;
+      mounting?: Promise<void>;
+      reconnect?: AbortController;
+      binding?: AccountToolLeaseBinding;
+      returnNotices?: TeamReturnNotice[];
+      subagentAuthority?: { epoch: string | null; stop: AbortController };
+      grants: Partial<Record<AccountToolGrantKind, Snapshot>>;
+    }
+  >();
+  type Root = NonNullable<ReturnType<typeof roots.get>>;
+  const kinds = ['team', 'subagent'] as const;
+  const lost = () => Error('D_ENTRY_ACCOUNT_TOOL_LEASE_LOST');
+  const observers = new Set<Promise<void>>();
+
+  function wake(root: Root) {
+    const current = root.changed;
+    root.changed = new AbortController();
+    current.abort();
+  }
+
+  function invalidate(root: Root, kind: AccountToolGrantKind) {
+    const current = root.grants[kind];
+    if (!current) return;
+    delete root.grants[kind];
+    clearTimeout(current.timer);
+    current.stop.abort(lost());
+  }
+
+  const read: ReadAccountToolLease = (agent, kind) => {
+    const root = roots.get(agent);
+    if (!root || root.stop.signal.aborted || input.lifetime.aborted) return;
+    const current = root.grants[kind];
+    if (!current) return;
+    if (
+      performance.now() >= current.expiresAt ||
+      !root.binding ||
+      !input.matches(agent, root.binding)
+    ) {
+      invalidate(root, kind);
+      return;
+    }
+    return current.grant;
+  };
+
+  function mountTeam(agent: Agent, root: Root) {
+    if (root.mounting) return;
+    const grant = read(agent, 'team');
+    const mounting = input.teamChanged(agent);
+    if (!mounting) return;
+    root.mounting = mounting;
+    const settled = () => {
+      if (roots.get(agent) !== root || root.mounting !== mounting) return;
+      root.mounting = undefined;
+      // A replacement proof must complete its own mount before ready().
+      try {
+        if (grant !== read(agent, 'team')) mountTeam(agent, root);
+      } finally {
+        wake(root);
+      }
+    };
+    void mounting.then(settled, settled).catch(() => {});
+  }
+
+  async function observe(agent: Agent, root: Root, lifetime: AbortSignal) {
+    const connection = new AbortController();
+    const signal = AbortSignal.any([lifetime, connection.signal]);
+    const openedAt = performance.now();
+    let timeout: NodeJS.Timeout | undefined;
+    function armTimeout(waitMs: number) {
+      if (timeout) clearTimeout(timeout);
+      timeout = setTimeout(() => connection.abort(lost()), waitMs).unref();
+    }
+    armTimeout(accountToolLeaseMs);
+    try {
+      const response = await input.open(agent.id, signal);
+      if (
+        !response.ok ||
+        !response.body ||
+        response.headers.get('content-type') !== accountToolLeaseContent
+      ) {
+        await response.body?.cancel().catch(() => {});
+        return response.status !== 403 && response.status !== 404;
+      }
+      const clockHeader = response.headers.get(accountToolLeaseClock);
+      const clock = Number(clockHeader);
+      if (!clockHeader || !Number.isFinite(clock) || clock < 0) throw lost();
+      // The server generated its clock value after we opened the request.
+      // Mapping it to local request start charges all handshake time against
+      // freshness. A queued or delayed frame cannot renew an expired proof.
+      const toLocal = (remote: number) => openedAt + (remote - clock);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let pending = '';
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          signal.throwIfAborted();
+          if (chunk.done) return true;
+          pending += decoder.decode(chunk.value, { stream: true });
+          const lines = pending.split('\n');
+          pending = lines.pop()!;
+          if (pending.length > accountToolLeaseFrameLimit) throw lost();
+          for (const line of lines) {
+            if (!line || line.length > accountToolLeaseFrameLimit) throw lost();
+            const frame = schema.parse(JSON.parse(line));
+            armTimeout(accountToolLeaseHeartbeatMs + accountToolLeaseMs);
+            if (frame.type === 'heartbeat') continue;
+            const expiresAt = toLocal(frame.expiresAt);
+            if (
+              frame.generation !== input.generation ||
+              !input.matches(agent, frame.binding) ||
+              (root.binding &&
+                !isDeepStrictEqual(root.binding, frame.binding)) ||
+              (!root.binding &&
+                expiresAt - performance.now() <= accountToolLeaseRefreshMs) ||
+              expiresAt > performance.now() + accountToolLeaseMs
+            )
+              throw lost();
+            if (!root.binding) root.returnNotices = frame.returnNotices;
+            root.binding = frame.binding;
+            if (expiresAt <= performance.now()) {
+              for (const kind of kinds) invalidate(root, kind);
+              throw lost();
+            }
+            const subagentEpoch = frame.delegationActive
+              ? null
+              : frame.subagent;
+            if (
+              subagentEpoch !== undefined &&
+              root.subagentAuthority?.epoch !== subagentEpoch
+            ) {
+              // A later stream gap must not erase an observed revocation.
+              root.subagentAuthority?.stop.abort(
+                Error(accountSubagentGrantRevoked),
+              );
+              root.subagentAuthority = {
+                epoch: subagentEpoch,
+                stop: new AbortController(),
+              };
+            }
+            for (const kind of kinds) {
+              const epoch = frame[kind];
+              if (epoch === undefined) {
+                // A failed renewal keeps at most the old proof's remaining
+                // lifetime. A confirmed delegation suspends it immediately.
+                if (frame.delegationActive) invalidate(root, kind);
+                continue;
+              }
+              const blocked = frame.delegationActive;
+              const teamHistory =
+                kind === 'team' ? frame.teamHistory : undefined;
+              let current = root.grants[kind];
+              if (
+                current &&
+                (current.grant.epoch !== epoch ||
+                  current.grant.blocked !== blocked ||
+                  !isDeepStrictEqual(current.grant.teamHistory, teamHistory) ||
+                  current.expiresAt <= performance.now())
+              ) {
+                invalidate(root, kind);
+                current = undefined;
+              }
+              const stop = current?.stop ?? new AbortController();
+              const revocation =
+                kind === 'subagent'
+                  ? root.subagentAuthority?.stop.signal
+                  : undefined;
+              if (current) clearTimeout(current.timer);
+              root.grants[kind] = {
+                stop,
+                grant: current?.grant ?? {
+                  epoch,
+                  blocked,
+                  teamHistory,
+                  signal: stop.signal,
+                  ...(revocation && { revocation }),
+                },
+                expiresAt,
+                timer: setTimeout(
+                  () => invalidate(root, kind),
+                  Math.max(0, expiresAt - performance.now()),
+                ).unref(),
+              };
+            }
+            mountTeam(agent, root);
+            root.readyThrough = expiresAt;
+            wake(root);
+          }
+        }
+      } finally {
+        connection.abort();
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      connection.abort();
+      root.binding = undefined;
+      root.returnNotices = undefined;
+      root.readyThrough = 0;
+      for (const kind of kinds) invalidate(root, kind);
+      wake(root);
+    }
+  }
+
+  function retire(agent: Agent) {
+    const root = roots.get(agent);
+    if (!root) return;
+    roots.delete(agent);
+    root.stop.abort();
+    root.subagentAuthority?.stop.abort(lost());
+    for (const kind of kinds) invalidate(root, kind);
+  }
+
+  return {
+    read,
+    returnNotices(agent: Agent) {
+      const root = roots.get(agent);
+      if (root?.binding && input.matches(agent, root.binding))
+        return root.returnNotices;
+    },
+    retire,
+    async close() {
+      for (const agent of roots.keys()) retire(agent);
+      await Promise.all(observers);
+    },
+    async ready(agent: Agent, caller: AbortSignal) {
+      caller.throwIfAborted();
+      const root = roots.get(agent);
+      if (!root || (root.readyThrough > performance.now() && !root.mounting))
+        return;
+      const windowMs = 950;
+      const deadline = AbortSignal.any([
+        AbortSignal.timeout(windowMs),
+        caller,
+        input.lifetime,
+        root.stop.signal,
+      ]);
+      // Timed-out calls detach from the state change signal immediately.
+      while (!deadline.aborted) {
+        if (root.readyThrough > performance.now() && !root.mounting) return;
+        await delay(windowMs, undefined, {
+          signal: AbortSignal.any([deadline, root.changed.signal]),
+          ref: false,
+        }).catch(() => {});
+      }
+      caller.throwIfAborted();
+      input.lifetime.throwIfAborted();
+    },
+    watch(agent: Agent) {
+      if (
+        input.lifetime.aborted ||
+        agent.session.header.parentSession !== undefined
+      )
+        return;
+      const existing = roots.get(agent);
+      if (existing) {
+        existing.reconnect?.abort();
+        return;
+      }
+      const root: Root = {
+        stop: new AbortController(),
+        changed: new AbortController(),
+        readyThrough: 0,
+        grants: {},
+      };
+      roots.set(agent, root);
+      const signal = AbortSignal.any([input.lifetime, root.stop.signal]);
+      const observation = (async () => {
+        try {
+          while (!signal.aborted) {
+            const reconnect = await observe(agent, root, signal).catch(
+              () => true,
+            );
+            if (!reconnect) return;
+            root.reconnect = new AbortController();
+            const retry = root.reconnect;
+            try {
+              await delay(accountToolLeaseMs, undefined, {
+                signal: AbortSignal.any([signal, retry.signal]),
+                ref: false,
+              });
+            } catch {
+              signal.throwIfAborted();
+            } finally {
+              root.reconnect = undefined;
+            }
+          }
+        } finally {
+          if (roots.get(agent) === root) retire(agent);
+        }
+      })().catch(() => {});
+      observers.add(observation);
+      void observation.then(() => observers.delete(observation));
+    },
+  };
+}

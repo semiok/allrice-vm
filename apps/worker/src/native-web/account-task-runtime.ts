@@ -135,6 +135,7 @@ export function createAccountTaskRuntime(input: {
   store: ReturnType<typeof createDEntryAccountHostStore>;
   ports: NativeTaskPorts;
   businessProof: AccountBusinessProof;
+  onTaskWake?(taskId?: string): void;
   observeGoalWork?(signal: AbortSignal): Promise<void>;
   resolveTeamReturn?(
     delivery: DEntryTeamReturn,
@@ -230,6 +231,7 @@ export function createAccountTaskRuntime(input: {
 
   const detachFeed = subscribeDEntryTaskWakeups(input.host.personId, {
     receive({ kind, taskId }) {
+      if (taskId) input.onTaskWake?.(taskId);
       if (kind === 'goal') {
         goalWake.pulse();
         return;
@@ -251,6 +253,7 @@ export function createAccountTaskRuntime(input: {
       if (kind === 'receipt' || kind === 'settled') pulseReceipts(taskId);
     },
     rescan() {
+      input.onTaskWake?.();
       fullObservationAt = 0;
       observationWake.pulse();
       dispatchWake.pulse();

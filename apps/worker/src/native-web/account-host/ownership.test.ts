@@ -3,15 +3,30 @@ import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import type { DEntryAccountHostKey, RequestContext } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import * as subagents from '@allrice/database/subagent-plugin';
+import * as teams from '@allrice/database/team-task-plugin';
+import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
 import type { NativeWebOwner } from '../owner.js';
+import { accountTeamHistoryExclusionLimit } from '../account-capabilities/team-lease-wire.js';
 import { createAccountHostCapabilityHandler } from './capabilities.js';
 import { createAccountHostInbox } from './inbox.js';
 import { createAccountHostLifecycle } from './lifecycle.js';
 import { createAccountHostNative } from './native.js';
-import { createAccountHostReverseService } from './reverse-envelope.js';
+import {
+  createAccountHostReverseService,
+  type AccountHostReverseCall,
+} from './reverse-envelope.js';
 import type { AccountHostInput, AccountHostUploads, Entry } from './state.js';
+import {
+  noteAccountTeamHistoryRevoked,
+  noteAccountTeamReturnVerified,
+  notifyAccountToolGrantTaskWake,
+  readAccountToolLease,
+  streamAccountToolGrants,
+  touchAccountToolGrants,
+} from './team-lease.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -41,6 +56,35 @@ function entry(previous?: DEntryAccountHostKey): Entry {
     },
   };
 }
+
+it('keeps a canceled lease read in its root slot until the pool operation settles', async () => {
+  const host = entry();
+  const id = randomUUID();
+  const first = new AbortController();
+  const queued = deferred<void>();
+  const initial = readAccountToolLease(
+    host,
+    id,
+    first.signal,
+    () => queued.promise,
+  );
+  const lost = Error('fixture subscriber disconnected');
+  first.abort(lost);
+  await expect(initial).rejects.toBe(lost);
+
+  const followup = vi.fn(async () => 'ready');
+  const current = new AbortController().signal;
+  await expect(
+    readAccountToolLease(host, id, current, followup),
+  ).rejects.toBeInstanceOf(AccountAuthorityLeaseBusy);
+  expect(followup).not.toHaveBeenCalled();
+  queued.resolve();
+  await queued.promise;
+  await expect(readAccountToolLease(host, id, current, followup)).resolves.toBe(
+    'ready',
+  );
+  expect(followup).toHaveBeenCalledOnce();
+});
 
 it('cleans up just the old entry when its confirmed job join returns after replacement', async () => {
   const old = entry();
@@ -200,4 +244,249 @@ it('admits original finish receipts during retirement and fences writes and repl
   await expect(current.assertCurrent(signal)).rejects.toMatchObject({
     code: 'authorization_denied',
   });
+});
+
+it('pushes committed root grants after the feed barrier and fences a disconnected renewal', async () => {
+  const owner = entry();
+  const binding = {
+    organizationId: owner.host.organizationId,
+    personId: owner.host.personId,
+    vmId: owner.host.vmId,
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: 'native-root',
+    parentNativeSessionId: null,
+    nativeWorkspaceId: 'workspace',
+    cwd: '/work/root',
+    preset: {
+      agentPreset: 'native-employee-preset',
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+    },
+  };
+  const hold = deferred<void>();
+  const throughCommit = vi
+    .fn()
+    .mockReturnValueOnce(hold.promise)
+    .mockResolvedValue(undefined);
+  const changes: (() => void)[] = [];
+  const close = vi.fn();
+  vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
+    async (_root, _login, _signal, change) => {
+      changes.push(change);
+      return { close, throughCommit };
+    },
+  );
+  let delegating: string | undefined;
+  const query = vi.fn(async (strings: TemplateStringsArray) =>
+    delegating &&
+    strings[0]?.includes('select id from allrice_d_entry_task_queue')
+      ? [{ id: delegating }]
+      : [],
+  );
+  const sql = Object.assign(query, {
+    savepoint: async (read: (tx: typeof query) => Promise<unknown>) =>
+      read(query),
+  });
+  const begin = vi.fn(async (read: (tx: typeof sql) => Promise<unknown>) =>
+    read(sql),
+  );
+  vi.spyOn(database, 'getDatabase').mockReturnValue({
+    begin,
+  } as unknown as ReturnType<typeof database.getDatabase>);
+  vi.spyOn(database, 'assertDEntryAccountHostReader').mockResolvedValue(
+    undefined,
+  );
+  const readEmployee = vi
+    .spyOn(database, 'readCurrentPersonVmWakeEmployee')
+    .mockResolvedValue({
+      workspaceId: binding.workspaceId,
+      employeeInstanceId: binding.employeeInstanceId,
+      employeeRevision: binding.preset.employeeRevision,
+      employeeVersionId: binding.preset.employeeVersionId,
+    });
+  const assertOpen = vi
+    .spyOn(database, 'assertDEntryA2WriteOpen')
+    .mockResolvedValue(undefined);
+  const epoch = randomUUID();
+  const subagent = randomUUID();
+  const teamRead = vi
+    .spyOn(teams, 'readTeamTaskPluginGrant')
+    .mockResolvedValue(epoch);
+  const subagentRead = vi
+    .spyOn(subagents, 'readSubagentPluginGrant')
+    .mockResolvedValue(subagent);
+  const response = new ServerResponse(new IncomingMessage(new Socket()));
+  const write = vi.spyOn(response, 'write').mockReturnValue(true);
+  const call = {
+    entry: owner,
+    job: owner.job!,
+    id: binding.nativeSessionId,
+    receivedAt: performance.now(),
+    origin: { binding },
+    readWithCurrentHost: <T>(
+      signal: AbortSignal,
+      read: (active: AbortSignal) => Promise<T>,
+    ) => read(signal),
+  } as AccountHostReverseCall;
+  const active = new AbortController();
+  const watch = streamAccountToolGrants(call, response, active.signal);
+  const failure = Error('Fixture authority transaction lost its connection');
+  const disconnected = deferred<never>();
+  const lateMarker = deferred<void>();
+  const heldWindowCommit = deferred<void>();
+  void watch.catch(() => {});
+  try {
+    await vi.waitFor(() => expect(throughCommit).toHaveBeenCalledOnce());
+    expect(readEmployee).toHaveBeenCalledWith(
+      sql,
+      binding,
+      binding.employeeInstanceId,
+      'dispatch',
+    );
+    expect(readEmployee.mock.invocationCallOrder[0]!).toBeLessThan(
+      assertOpen.mock.invocationCallOrder[0]!,
+    );
+    expect(write).not.toHaveBeenCalled();
+    teamRead.mockResolvedValue(null);
+    changes[0]!();
+    expect(write).not.toHaveBeenCalled();
+    hold.resolve();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(JSON.parse(String(write.mock.calls[0]![0]))).toMatchObject({
+      type: 'snapshot',
+      generation: owner.host.generation,
+      team: null,
+      subagent,
+      binding: { nativeSessionId: binding.nativeSessionId },
+    });
+    subagentRead.mockRejectedValueOnce(
+      Error('Fixture subagent projection failure'),
+    );
+    changes[0]!();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    const isolated = JSON.parse(String(write.mock.calls[1]![0]));
+    expect(isolated).toMatchObject({ type: 'snapshot', team: null });
+    expect(isolated).not.toHaveProperty('subagent');
+
+    const realNow = performance.now.bind(performance);
+    let advanceMs = 0;
+    vi.spyOn(performance, 'now').mockImplementation(
+      () => realNow() + advanceMs,
+    );
+    for (const rescan of [false, true]) {
+      const taskId = randomUUID();
+      delegating = taskId;
+      const first = write.mock.calls.length;
+      touchAccountToolGrants(owner, binding.nativeSessionId, taskId);
+      await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(first + 1));
+      expect(JSON.parse(String(write.mock.calls[first]![0]))).toMatchObject({
+        type: 'snapshot',
+        delegationActive: true,
+        subagent: null,
+      });
+      if (!rescan)
+        begin.mockImplementationOnce(async (read) => {
+          await read(sql);
+          await heldWindowCommit.promise;
+        });
+      advanceMs += 29_000;
+      changes[0]!();
+      await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(first + 2));
+      const lastActive = JSON.parse(String(write.mock.calls[first + 1]![0]));
+      expect(lastActive).toMatchObject({ type: 'snapshot' });
+      expect(lastActive.expiresAt - performance.now()).toBeLessThan(1_500);
+      touchAccountToolGrants(owner, binding.nativeSessionId);
+      if (!rescan) heldWindowCommit.resolve();
+      await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(first + 3));
+      const extended = JSON.parse(String(write.mock.calls[first + 2]![0]));
+      expect(extended).toMatchObject({ type: 'snapshot' });
+      expect(extended.expiresAt - performance.now()).toBeGreaterThan(1_500);
+      advanceMs += 31_000;
+      changes[0]!();
+      await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(first + 4));
+      expect(JSON.parse(String(write.mock.calls[first + 3]![0]))).toEqual({
+        type: 'heartbeat',
+      });
+      const reads = begin.mock.calls.length;
+      delegating = undefined;
+      notifyAccountToolGrantTaskWake(owner, randomUUID());
+      await Promise.resolve();
+      expect(begin).toHaveBeenCalledTimes(reads);
+      notifyAccountToolGrantTaskWake(owner, rescan ? undefined : taskId);
+      await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(first + 5));
+      expect(JSON.parse(String(write.mock.calls[first + 4]![0]))).toMatchObject(
+        {
+          type: 'snapshot',
+          delegationActive: false,
+          subagent,
+        },
+      );
+    }
+
+    teamRead.mockResolvedValue(epoch);
+    const freshRun = randomUUID();
+    const overflow = write.mock.calls.length;
+    for (let i = 0; i <= accountTeamHistoryExclusionLimit; i++)
+      noteAccountTeamHistoryRevoked(
+        owner,
+        binding.nativeSessionId,
+        epoch,
+        'returns',
+        randomUUID(),
+      );
+    noteAccountTeamReturnVerified(
+      owner,
+      binding.nativeSessionId,
+      epoch,
+      freshRun,
+    );
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(overflow + 1));
+    expect(JSON.parse(String(write.mock.calls[overflow]![0]))).toMatchObject({
+      teamHistory: {
+        returns: [],
+        allReturns: true,
+        verifiedReturns: [freshRun],
+      },
+    });
+    noteAccountTeamHistoryRevoked(
+      owner,
+      binding.nativeSessionId,
+      epoch,
+      'returns',
+      freshRun,
+    );
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(overflow + 2));
+    expect(
+      JSON.parse(String(write.mock.calls[overflow + 1]![0])),
+    ).toMatchObject({
+      teamHistory: { returns: [], allReturns: true, verifiedReturns: [] },
+    });
+
+    const sent = write.mock.calls.length;
+    const passes = throughCommit.mock.calls.length;
+    throughCommit.mockReturnValueOnce(lateMarker.promise);
+    begin.mockImplementationOnce((read) =>
+      Promise.race([read(sql), disconnected.promise]),
+    );
+    touchAccountToolGrants(owner, binding.nativeSessionId);
+    changes[0]!();
+    await vi.waitFor(() =>
+      expect(throughCommit).toHaveBeenCalledTimes(passes + 1),
+    );
+    disconnected.reject(failure);
+    await expect(watch).rejects.toBe(failure);
+    lateMarker.resolve();
+    await Promise.resolve();
+    expect(write).toHaveBeenCalledTimes(sent);
+    expect(close).toHaveBeenCalledOnce();
+    expect(response.writableEnded).toBe(true);
+  } finally {
+    active.abort(failure);
+    hold.resolve();
+    heldWindowCommit.resolve();
+    lateMarker.resolve();
+    await watch.catch(() => {});
+  }
 });
