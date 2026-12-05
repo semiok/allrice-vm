@@ -162,6 +162,7 @@ async function readPlugin(
 export function bindEmployeeDetailPlugins(
   ctx: Context,
   principal: AccountWorkbenchPrincipal,
+  loginSessionId: string,
   selection: EmployeeAccountSelection,
   selectEmployee: (
     target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
@@ -172,7 +173,7 @@ export function bindEmployeeDetailPlugins(
   ) => Promise<
     | {
         root: EmployeeAccountActiveRoot;
-        restore?: () => void;
+        restore?: () => Promise<EmployeeAccountActiveRoot | null> | void;
         confirm?: () => void;
         brandMediaBootstrap?: BrandMediaOpeningSeed;
       }
@@ -566,7 +567,8 @@ export function bindEmployeeDetailPlugins(
       let openingBrand: BrandMediaOpening | undefined;
       setWorking(true);
       setError('');
-      let restoreSelection: (() => void) | undefined;
+      let restoreSelection:
+        (() => Promise<EmployeeAccountActiveRoot | null> | void) | undefined;
       try {
         const carrier =
           plugin.id === brand.id
@@ -598,6 +600,7 @@ export function bindEmployeeDetailPlugins(
                 target,
                 brand.id,
                 lease,
+                loginSessionId,
               );
               if (!grant) return false;
               await readBrandMediaOpening(
@@ -666,7 +669,11 @@ export function bindEmployeeDetailPlugins(
         if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
       } finally {
         openingBrand?.close();
-        restoreSelection?.();
+        const restored = restoreSelection?.();
+        if (restored && openingBrand)
+          void restored.then((view) => {
+            if (view) openingBrand?.restoreTriggerFocus();
+          });
         if (opening.current === attempt) {
           opening.current = undefined;
           setWorking(false);

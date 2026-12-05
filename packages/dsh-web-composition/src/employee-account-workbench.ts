@@ -905,9 +905,24 @@ export function bindEmployeeAccountWorkbench(
               ))
             )
               return null;
-            return stillFocused() && admission.current()
-              ? { root: focusedEmployee }
-              : null;
+            if (!stillFocused() || !admission.current()) return null;
+            return {
+              root: focusedEmployee,
+              ...(brandMedia && {
+                confirm() {
+                  if (!stillFocused()) return;
+                  // History may have moved while the previous native view
+                  // stayed mounted. Commit its address only after the open.
+                  observeFocus(
+                    focusedEmployee.root,
+                    port.onSelectionCommitted?.(
+                      focusedEmployee.root.target,
+                      false,
+                    ),
+                  );
+                },
+              }),
+            };
           }
         }
         const workspace = sidebarSnapshot?.tree.workspace;
@@ -969,7 +984,7 @@ export function bindEmployeeAccountWorkbench(
           }
           const { workspaceId, employeeInstanceId, threadId } =
             focused.root.target;
-          void select(
+          return select(
             { workspaceId, employeeInstanceId, threadId },
             false,
             'restore',
@@ -1025,7 +1040,8 @@ export function bindEmployeeAccountWorkbench(
             ? { scope: view.root.target, signal: view.signal }
             : null;
         },
-        readGrant: readEmployeePluginGrant,
+        readGrant: (scope, moduleId, signal) =>
+          readEmployeePluginGrant(scope, moduleId, signal, port.loginSessionId),
         brandMediaReadAuthority: port.brandMediaReadAuthority,
         ...(port.openBrandMedia && {
           async bootstrapBrandMedia(selection, calendar, signal) {
@@ -1182,6 +1198,7 @@ export function bindEmployeeAccountWorkbench(
           EmployeePlugins: bindEmployeeDetailPlugins(
             native,
             port.principal,
+            port.loginSessionId,
             selection,
             selectPluginEmployee,
             active,

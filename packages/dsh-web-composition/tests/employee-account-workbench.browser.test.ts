@@ -6964,8 +6964,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await openDetails('数据分析');
               await brandShortcut.waitFor();
               const brandInventoryPath = `/api/v1/employee-instances/${pendingB.employeeInstanceId}/modules`;
-              const brandInventory = (url: URL) =>
-                url.pathname === brandInventoryPath;
               const inventory = () =>
                 observeBrandInventory(brandShortcut, brandInventoryPath);
               const readsBeforeBack = await inventory();
@@ -7107,8 +7105,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               for (const invalidate of [
                 'silent-revoke',
                 'replace-grant-before-commit',
+                'replace-login-before-commit',
                 'close-details',
                 'return-from-shell',
+                'return-during-month',
                 'deny-before-commit',
                 'deny-after-navigation-start',
                 'mismatch-before-commit',
@@ -7125,9 +7125,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const releaseSelection = Promise.withResolvers<void>();
                 const holdSelection = async (route: Route) => {
                   const reply = await route.fetch();
+                  const firstPage =
+                    invalidate === 'return-during-month' && reply.ok()
+                      ? await reply.json()
+                      : undefined;
                   selectedOnHost.resolve(reply.status());
                   await releaseSelection.promise;
-                  await route.fulfill({ response: reply }).catch(() => {});
+                  await route
+                    .fulfill({
+                      response: reply,
+                      ...(firstPage && {
+                        json: {
+                          ...firstPage,
+                          calendar: { ...firstPage.calendar, complete: false },
+                        },
+                      }),
+                    })
+                    .catch(() => {});
                 };
                 const detail = await openDetails('数据分析');
                 await brandShortcut.waitFor();
@@ -7144,7 +7158,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   const panelWasOpening =
                     invalidate === 'restore-success' ||
                     invalidate === 'close-opening-panel' ||
-                    invalidate === 'deny-restoration';
+                    invalidate === 'deny-restoration' ||
+                    invalidate === 'return-during-month';
                   const rejectedBeforeCommit =
                     invalidate === 'deny-before-commit' ||
                     invalidate === 'deny-after-navigation-start' ||
@@ -7180,6 +7195,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .getByText('暂时无法打开品牌自媒体，请重试。')
                       .waitFor();
                     await closeDetails('数据分析');
+                  } else if (invalidate === 'replace-login-before-commit') {
+                    const modules = `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/modules`;
+                    const samePerson = await createSession(viewerId);
+                    const checked = Promise.withResolvers<{
+                      status: number;
+                      expectedLogin?: string;
+                    }>();
+                    await page.route(
+                      (url) => url.pathname === modules,
+                      async (route) => {
+                        const headers = await route.request().allHeaders();
+                        const reply = await route.fetch({
+                          headers: {
+                            ...headers,
+                            cookie: `allrice_session=${samePerson.token}`,
+                          },
+                        });
+                        checked.resolve({
+                          status: reply.status(),
+                          expectedLogin:
+                            headers['x-allrice-expected-session-id'],
+                        });
+                        await route
+                          .fulfill({ response: reply })
+                          .catch(() => {});
+                      },
+                      { times: 1 },
+                    );
+                    releaseSelection.resolve();
+                    expect(
+                      await waitForAccountFixture(
+                        'module grant after login changes',
+                        checked.promise,
+                      ),
+                    ).toEqual({ status: 403, expectedLogin: login.sessionId });
+                    await detail
+                      .getByText('暂时无法打开品牌自媒体，请重试。')
+                      .waitFor();
+                    expect(await editor(roots[1]!).isVisible()).toBe(false);
+                    await closeDetails('数据分析');
                   } else if (invalidate === 'return-from-shell') {
                     await brandOpening
                       .getByRole('button', { name: '返回聊天' })
@@ -7194,6 +7249,43 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .toBe(true);
                     await closeDetails('数据分析');
                     releaseSelection.resolve();
+                  } else if (invalidate === 'return-during-month') {
+                    const calendar = (url: URL) =>
+                      url.pathname.endsWith('/brand-media/workspace') &&
+                      url.searchParams.get('view') === 'calendar';
+                    const reading = Promise.withResolvers<void>();
+                    const releaseMonth = Promise.withResolvers<void>();
+                    const holdMonth = async (route: Route) => {
+                      reading.resolve();
+                      await releaseMonth.promise;
+                      await route.fallback().catch(() => {});
+                    };
+                    await page.route(calendar, holdMonth);
+                    try {
+                      releaseSelection.resolve();
+                      await waitForAccountFixture(
+                        'whole month requested',
+                        reading.promise,
+                      );
+                      await waitForFocusedRoot(pendingB);
+                      expect(await brandWorkspace.isVisible()).toBe(false);
+                      await brandOpening
+                        .getByRole('button', { name: '返回聊天' })
+                        .click();
+                      await waitForFocusedRoot(directory.roots[0]!);
+                      await expect
+                        .poll(() =>
+                          brandShortcut.evaluate(
+                            (node) => node === document.activeElement,
+                          ),
+                        )
+                        .toBe(true);
+                      expect(await brandWorkspace.isVisible()).toBe(false);
+                      await closeDetails('数据分析');
+                    } finally {
+                      releaseMonth.resolve();
+                      await page.unroute(calendar, holdMonth);
+                    }
                   } else if (invalidate === 'close-details') {
                     await closeDetails('数据分析');
                     releaseSelection.resolve();

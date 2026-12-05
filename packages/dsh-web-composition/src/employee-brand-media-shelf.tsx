@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import { Button, StatusNotice, Switch } from '@allrice/ui/workbench';
 import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -73,7 +80,7 @@ export function EmployeeBrandMediaShelf({
     }): ReactNode;
   };
   canManage: boolean;
-  open?: (signal: AbortSignal) => Promise<void>;
+  open?: (signal: AbortSignal, launcher: HTMLElement) => Promise<void>;
 }) {
   const employeeInstanceId = employee?.id ?? scope.employeeInstanceId;
   const threadId = employee ? undefined : scope.threadId;
@@ -213,7 +220,7 @@ export function EmployeeBrandMediaShelf({
     });
   }
 
-  async function openWorkspace() {
+  async function openWorkspace(launcher: HTMLElement) {
     const lifetime = active.current;
     if (
       !scope.threadId ||
@@ -230,7 +237,7 @@ export function EmployeeBrandMediaShelf({
     setBusy(true);
     setError('');
     try {
-      await open(lifetime);
+      await open(lifetime, launcher);
     } catch {
       if (!lifetime.aborted) {
         reload();
@@ -318,7 +325,8 @@ export function EmployeeBrandMediaShelf({
         kind: 'open' as const,
         label: '打开',
         disabled: busy || !!uncertain,
-        onClick: () => void openWorkspace(),
+        onClick: (event: MouseEvent<HTMLElement>) =>
+          void openWorkspace(event.currentTarget),
       }
     : !enabled && writable
       ? {

@@ -576,7 +576,6 @@ export function createAccountWorkbenchBrowser(
       const current = observed.confirms(root);
       if (!current) throw Error('BrandMedia unavailable');
       hostRoot = current;
-      if (focused) publishSelectedAddress();
       const admitted = AbortSignal.any([authority, current.signal]);
       return {
         root: current.target,

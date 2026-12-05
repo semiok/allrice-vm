@@ -547,7 +547,10 @@ export async function exerciseAccountBrandMedia({
   );
   void requested.catch(() => {});
   try {
-    await launch.click();
+    await card
+      .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
+      .focus();
+    await launch.evaluate((button: HTMLButtonElement) => button.click());
     await requested;
     const shell = page.locator(
       '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',

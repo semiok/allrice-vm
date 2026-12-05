@@ -1,6 +1,7 @@
 import {
   Badge,
   CapabilityCard,
+  type ButtonProps,
   type CapabilityCardProps,
 } from '@allrice/ui/workbench';
 import type { ReactNode } from 'react';
@@ -8,7 +9,7 @@ import css from './employee-vocational-catalog.module.css';
 
 type CardAction = {
   status: 'available' | 'installed' | 'enabled';
-  run(): void;
+  run: NonNullable<ButtonProps['onClick']>;
   busy?: boolean;
 };
 

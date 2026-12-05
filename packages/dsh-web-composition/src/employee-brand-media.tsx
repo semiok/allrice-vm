@@ -280,6 +280,7 @@ export function EmployeeBrandMediaLauncher({
           restoreLauncher(trigger.current, selection, grant);
         },
         active,
+        { launcher: trigger.current ?? undefined },
       );
     } catch {
       if (!active.aborted && !signal.aborted) {

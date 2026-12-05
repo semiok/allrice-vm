@@ -172,7 +172,10 @@ async function requireSameBrandBinding(
     throw new EmployeeModuleError('module_version_conflict');
 }
 
-async function readModuleDirectory(scope: Scope) {
+async function readModuleDirectory(scope: Scope, request: Request) {
+  const expectedLogin = request.headers.get('x-allrice-expected-session-id');
+  if (expectedLogin !== null && expectedLogin !== scope.context.sessionId)
+    throw new DataAccessError('authorization_denied');
   const { identity } = scope;
   const binding = await currentBrandBinding(scope);
   return {

@@ -87,6 +87,7 @@ export interface BrandMediaOpening {
   readonly calendar: BrandMediaCalendar;
   readonly signal: AbortSignal;
   close(): void;
+  restoreTriggerFocus(): void;
 }
 
 export interface EmployeePluginCarrier {
@@ -102,6 +103,7 @@ export interface EmployeePluginCarrier {
     options?: {
       brandMediaBootstrap?: BrandMediaOpeningSeed;
       opening?: BrandMediaOpening;
+      launcher?: HTMLElement;
     },
   ): Promise<void>;
 }
@@ -148,6 +150,7 @@ export function bindEmployeePluginCarrier(
       let active: Active | undefined;
       let bindingNavigation: { signal?: AbortSignal } | undefined;
       let brandOpening: BrandMediaOpening | undefined;
+      let brandOpeningOrder = 0;
       let opening:
         | {
             signal: AbortSignal;
@@ -263,17 +266,32 @@ export function bindEmployeePluginCarrier(
         ]);
         signal.throwIfAborted();
         const previous = brandOpening;
-        const use = {
-          calendar: brandMediaInitialCalendar(),
-          signal,
-          close: () => controller.abort(),
-        };
+        const order = ++brandOpeningOrder;
         const trigger =
           launcher ??
           (typeof document === 'undefined'
             ? undefined
             : document.activeElement);
         const source = getScope();
+        const use: BrandMediaOpening = {
+          calendar: brandMediaInitialCalendar(),
+          signal,
+          close: () => controller.abort(),
+          restoreTriggerFocus() {
+            if (
+              order !== brandOpeningOrder ||
+              signal.reason !== brandMediaBack ||
+              ownerSignal.aborted ||
+              authority?.aborted ||
+              opening ||
+              !(trigger instanceof HTMLElement) ||
+              !trigger.isConnected ||
+              getScope()?.scope !== source?.scope
+            )
+              return;
+            trigger.focus({ preventScroll: true });
+          },
+        };
         brandOpening = use;
         signal.addEventListener(
           'abort',
@@ -293,24 +311,15 @@ export function bindEmployeePluginCarrier(
               if (brandOpening !== use || signal.aborted) return;
               flushSync(() => controller.abort(brandMediaBack));
               if (!(trigger instanceof HTMLElement)) return;
-              const restoreFocus = () => {
-                if (
-                  !ownerSignal.aborted &&
-                  !brandOpening &&
-                  !opening &&
-                  getScope()?.signal === source?.signal &&
-                  trigger.isConnected
-                )
-                  trigger.focus({ preventScroll: true });
-              };
               // The shelf releases its disabled button after the cancelled
               // open settles. Detail entries remain focusable inside the dialog.
               if (trigger.matches(':disabled')) {
                 const focused = document.activeElement;
                 requestAnimationFrame(() => {
-                  if (document.activeElement === focused) restoreFocus();
+                  if (document.activeElement === focused)
+                    use.restoreTriggerFocus();
                 });
-              } else restoreFocus();
+              } else use.restoreTriggerFocus();
             },
           });
         return use;
@@ -486,7 +495,7 @@ export function bindEmployeePluginCarrier(
               registration.Opening &&
               !options?.opening
             )
-              localOpening = beginBrandMediaOpening(signal);
+              localOpening = beginBrandMediaOpening(signal, options?.launcher);
             const presentation = options?.opening ?? localOpening;
             const openSignal = AbortSignal.any([
               signal,

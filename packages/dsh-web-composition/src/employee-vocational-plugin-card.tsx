@@ -1,11 +1,11 @@
-import { Badge, Button } from '@allrice/ui/workbench';
+import { Badge, Button, type ButtonProps } from '@allrice/ui/workbench';
 import type { ReactNode } from 'react';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 
 type CardAction = {
   kind: 'open' | 'install' | 'configure' | 'enable';
   label: string;
-  onClick(): void;
+  onClick: NonNullable<ButtonProps['onClick']>;
   disabled?: boolean;
 };
 

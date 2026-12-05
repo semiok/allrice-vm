@@ -594,7 +594,7 @@ function NewSessionGuide({
     setDetail(undefined);
   }
 
-  async function openBrandMedia() {
+  async function openBrandMedia(launcher: HTMLElement) {
     if (!current() || !brandMedia || opening) return;
     const operation = new AbortController();
     detailRequest.current = operation;
@@ -605,6 +605,7 @@ function NewSessionGuide({
         brandMediaRelease.moduleId,
         undefined,
         AbortSignal.any([root.signal, operation.signal]),
+        { launcher },
       );
     } catch {
       if (!operation.signal.aborted && current()) {
@@ -853,7 +854,7 @@ function NewSessionGuide({
                 <Button
                   variant="outline"
                   disabled={opening}
-                  onClick={() => void openBrandMedia()}
+                  onClick={(event) => void openBrandMedia(event.currentTarget)}
                 >
                   打开品牌自媒体
                 </Button>
