@@ -7287,6 +7287,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 expect(
                   input.tools?.map(({ name }) => name) ?? [],
                 ).not.toContain(brandMediaAiTool);
+              if (call.native.scheduledOnly || call.native.brandMediaAi)
+                expect(input.system ?? '').not.toContain(remembered.summary);
               if (call.native.scheduledOnly) {
                 scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
                 expect(JSON.stringify(input.messages)).not.toContain(
