@@ -1,7 +1,14 @@
 import { clearInterval, setInterval } from 'node:timers';
 import { Worker } from 'node:worker_threads';
 
-export function createTraceWriter({ root, runId, capacity = 8192 }) {
+export const workerWireFile = 'allrice-worker-wire.jsonl';
+
+export function createTraceWriter({
+  root,
+  runId,
+  capacity = 8192,
+  wire = false,
+}) {
   // Shared counters keep the queue bounded even when the writer is stalled.
   // The second word is published only after the receipt has been synced.
   const state = new Int32Array(new SharedArrayBuffer(8));
@@ -10,7 +17,13 @@ export function createTraceWriter({ root, runId, capacity = 8192 }) {
     {
       execArgv: [],
       env: {},
-      workerData: { root, runId, workerPid: process.pid, state },
+      workerData: {
+        root,
+        runId,
+        workerPid: process.pid,
+        state,
+        wireFile: wire ? workerWireFile : undefined,
+      },
     },
   );
   let offered = 0;
@@ -41,16 +54,16 @@ export function createTraceWriter({ root, runId, capacity = 8192 }) {
         peakPending,
       };
     },
-    record(event) {
+    record(event, wireEvent) {
       if (sealed) return;
       const seq = ++offered;
       if (Atomics.load(state, 1) !== 0) return;
       const pending = accepted - Atomics.load(state, 0);
       if (pending >= capacity) return;
-      batch.push({ ...event, seq });
+      batch.push({ trace: { ...event, seq }, wire: wireEvent });
       accepted++;
       peakPending = Math.max(peakPending, pending + 1);
-      if (batch.length === 128) flush();
+      if (batch.length === 128 || wireEvent) flush();
     },
     seal(boundary) {
       if (sealed) return;
@@ -68,6 +81,16 @@ export function createTraceWriter({ root, runId, capacity = 8192 }) {
       Atomics.wait(state, 1, 0, 8000);
     },
   };
+}
+
+export function fixtureTraceSealed(receipt, runId, workerPid) {
+  return (
+    Number.isSafeInteger(workerPid) &&
+    receipt?.runId === runId &&
+    receipt.workerPid === workerPid &&
+    receipt.finished === true &&
+    receipt.boundary === 'fixture-stop'
+  );
 }
 
 export function completeTrace(receipt, events, runId) {

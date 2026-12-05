@@ -59,7 +59,13 @@ import {
 } from './contracts.ts';
 import type { Engine, Options, Slot } from './contracts.ts';
 import { nativeDsh } from './native-dsh.ts';
-import { joinRestart, repository, wireEnvironment, wireLog } from './owner.ts';
+import {
+  joinRestart,
+  repository,
+  restartJournal,
+  wireEnvironment,
+  wireLog,
+} from './owner.ts';
 import type {
   ConfirmRestart,
   Owner,
@@ -81,7 +87,11 @@ import {
   traceSummary,
 } from './trace-report.ts';
 import type { ClockBridge, WireEvent, WorkerEvent } from './trace-report.ts';
-import { completeTrace } from './trace-writer.mjs';
+import {
+  completeTrace,
+  fixtureTraceSealed,
+  workerWireFile,
+} from './trace-writer.mjs';
 
 const help = [
   'bench-42-speed.ts --out <new absolute directory> [--engine paired|native-dsh|allrice]',
@@ -115,7 +125,61 @@ type ObservedFailure = Pick<
 };
 
 async function wireEvents(root: string, engine: Engine) {
-  return jsonLines<WireEvent>(await optionalFile(wireLog(root, engine)));
+  const events = jsonLines<WireEvent>(
+    await optionalFile(wireLog(root, engine)),
+  );
+  if (engine === 'allrice') {
+    events.push(
+      ...jsonLines<WireEvent>(await optionalFile(join(root, workerWireFile))),
+    );
+    events.sort((a, b) => a.atMonoMs - b.atMonoMs);
+  }
+  return events;
+}
+
+async function batchWireEvents(
+  root: string,
+  engine: Engine,
+  legs: Leg[],
+  provider: ProviderFixture,
+  signal: AbortSignal,
+) {
+  let events = await wireEvents(root, engine);
+  if (engine !== 'allrice') return events;
+  const successful = legs.filter(({ sample }) => sample.status === 'ok');
+  const attempts = successful.flatMap(({ sample }) =>
+    provider.read(engine, sample.trace),
+  );
+  const acks = successful.flatMap(
+    ({ measurement }) => measurement?.attempt.requestId ?? [],
+  );
+  const deadline = monoMs() + 2000;
+  // Wait outside the sample interval. Keep the original evidence checks in
+  // finalizeLeg if the writer hasn't published the expected rows by then.
+  while (
+    monoMs() < deadline &&
+    (acks.some(
+      (id) =>
+        !events.some(
+          (event) =>
+            event.stage === 'guest.inbox.accepted' && event.requestId === id,
+        ),
+    ) ||
+      attempts.some(
+        ({ wire }) =>
+          !events.some(
+            (event) =>
+              event.stage === 'provider.first_body_write' &&
+              event.wire === wire,
+          ),
+      ))
+  ) {
+    await delay(Math.min(20, Math.max(0, deadline - monoMs())), undefined, {
+      signal,
+    });
+    events = await wireEvents(root, engine);
+  }
+  return events;
 }
 
 function optionalFile(path: string) {
@@ -576,6 +640,7 @@ async function run(options: Options, signal: AbortSignal) {
   const clocks = new Map<string, ClockBridge>([['run', clockBridge()]]);
   let workerTrace: WorkerEvent[] = [];
   let traceReceipt: unknown;
+  let traceSealPid: number | undefined;
   let guestTrace: ReturnType<typeof guestEvents> = [];
   let lockTrace: ReturnType<typeof pgLockEvents> = [];
   let guestTraceFailure: string | undefined;
@@ -865,7 +930,13 @@ async function run(options: Options, signal: AbortSignal) {
           sample.browser = measurement?.snapshot() ?? sample.browser;
         const overlap =
           prepared && overlappingSubmissions(legs.map(({ sample }) => sample));
-        const events = await wireEvents(root, engine);
+        const events = await batchWireEvents(
+          root,
+          engine,
+          legs,
+          provider,
+          signal,
+        );
         for (const leg of legs) {
           clocks.set(engine + ':' + leg.sample.trace, clockBridge());
           leg.sample.concurrentSubmissions = overlap;
@@ -939,20 +1010,28 @@ async function run(options: Options, signal: AbortSignal) {
       for (const stage of ['reconnected', 'restarted'] as const) {
         const replay = new Map<Engine, Lane>();
         const unavailable = new Map<Engine, string>();
+        const journals = new Map(
+          (stage === 'restarted' ? readyOrder : []).map(
+            (engine) =>
+              [
+                engine,
+                restartJournal((step, phase, fields) =>
+                  append('schedule-restart-steps.jsonl', [
+                    {
+                      engine,
+                      step,
+                      phase,
+                      atMonoMs: monoMs(),
+                      atEpochMs: Date.now(),
+                      ...fields,
+                    },
+                  ]),
+                ),
+              ] as const,
+          ),
+        );
         const observe = (engine: Engine): RestartObserver | undefined =>
-          stage === 'restarted'
-            ? (step, phase, fields) =>
-                append('schedule-restart-steps.jsonl', [
-                  {
-                    engine,
-                    step,
-                    phase,
-                    atMonoMs: monoMs(),
-                    atEpochMs: Date.now(),
-                    ...fields,
-                  },
-                ])
-            : undefined;
+          journals.get(engine)?.observe;
         const firstReads = new Map(
           readyOrder.flatMap((engine) => {
             const observer = observe(engine);
@@ -1020,9 +1099,11 @@ async function run(options: Options, signal: AbortSignal) {
               if (stage === 'restarted') await restart(engine, active);
               else await connect(engine, active);
             } catch (error) {
-              unavailable.set(engine, failureCode(error));
+              const failure =
+                journals.get(engine)?.failure(error) ?? failureCode(error);
+              unavailable.set(engine, failure);
               await observe(engine)?.('restart-join', 'error', {
-                failure: failureCode(error),
+                failure,
               });
             }
           }
@@ -1175,6 +1256,7 @@ async function run(options: Options, signal: AbortSignal) {
           receipt.runId === runId && receipt.released === true,
           'owner-release-unconfirmed',
         );
+        traceSealPid = receipt.traceSealPid;
       }
     });
     await dispose('provider', async () => provider?.close());
@@ -1255,7 +1337,9 @@ async function run(options: Options, signal: AbortSignal) {
       );
   }
   const result = report(options, samples, pg, cleanup.length === 0);
-  const traceComplete = completeTrace(traceReceipt, workerTrace, runId);
+  const traceComplete =
+    completeTrace(traceReceipt, workerTrace, runId) &&
+    fixtureTraceSealed(traceReceipt, runId, traceSealPid);
   if (candidate && !traceComplete)
     setupFailure ??= 'worker-trace-writer-unconfirmed';
   const attribution = postgresAttribution(workerTrace, pg);
@@ -1330,7 +1414,11 @@ async function run(options: Options, signal: AbortSignal) {
     trace: {
       coverage: traces.coverage,
       ...(candidate && {
-        writer: { complete: traceComplete, receipt: traceReceipt },
+        writer: {
+          complete: traceComplete,
+          traceSealPid,
+          receipt: traceReceipt,
+        },
       }),
       guestTraceFailure,
       unboundFailures: traces.unboundFailures.length,

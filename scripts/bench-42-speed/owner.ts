@@ -46,7 +46,9 @@ export type Owner = {
     signal: AbortSignal,
     observe: RestartObserver,
   ): Promise<ConfirmRestart>;
-  close(signal: AbortSignal): Promise<{ runId: string; released: true }>;
+  close(
+    signal: AbortSignal,
+  ): Promise<{ runId: string; released: true; traceSealPid?: number }>;
 };
 
 export type ConfirmRestart = (signal: AbortSignal) => Promise<Restart>;
@@ -55,6 +57,19 @@ export type RestartObserver = (
   phase: 'start' | 'end' | 'error',
   fields?: Record<string, string | number | boolean | undefined>,
 ) => Promise<void>;
+
+export function restartJournal(append: RestartObserver) {
+  let firstFailure: string | undefined;
+  const observe: RestartObserver = (step, phase, fields) => {
+    if (phase === 'error' && typeof fields?.failure === 'string')
+      firstFailure ??= fields.failure;
+    return append(step, phase, fields);
+  };
+  return {
+    observe,
+    failure: (error: unknown) => firstFailure ?? failureCode(error),
+  };
+}
 
 export async function restartStep<T>(
   observe: RestartObserver | undefined,

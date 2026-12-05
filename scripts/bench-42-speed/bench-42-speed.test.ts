@@ -24,7 +24,7 @@ import {
   requestShape,
 } from './bench-42-provider-fixture.ts';
 import { connectionWindow, dispatchClaim } from './postgres.ts';
-import { joinRestart } from './owner.ts';
+import { joinRestart, restartJournal } from './owner.ts';
 import {
   concurrentScheduleReads,
   firstScheduleList,
@@ -112,6 +112,22 @@ it('joins both restart witnesses while preserving the first observed error', asy
   await Promise.resolve();
   backend.reject(Error('backend timeout'));
   await expect(joined).rejects.toBe(first);
+});
+
+it('retains a browser stage error observed before browser cleanup finishes', async () => {
+  const journal = restartJournal(async () => {});
+  const backend = Promise.withResolvers<never>();
+  const browser = Promise.withResolvers<never>();
+  const joined = joinRestart(backend.promise, browser.promise).catch(
+    journal.failure,
+  );
+  await journal.observe('browser-navigation', 'error', {
+    failure: 'm1-synthetic-login-unconfirmed',
+  });
+  backend.reject(new DOMException('backend timed out', 'TimeoutError'));
+  await Promise.resolve();
+  browser.reject(Error('page cleanup finished'));
+  await expect(joined).resolves.toBe('m1-synthetic-login-unconfirmed');
 });
 
 function run(engine: Sample['engine'], index: number, first: number): Sample {

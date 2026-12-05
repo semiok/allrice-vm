@@ -22,6 +22,7 @@ import { syntheticCodexCredentials } from '../native-dsh.ts';
 import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
+import { fixtureTraceSealed } from '../trace-writer.mjs';
 import { resolveServiceBuildSource } from '../../dev-release/prepare-identity-root.mjs';
 
 async function verifiedGuest(checkout, native, signal) {
@@ -923,10 +924,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
                   if (ready) {
                     const receipt = JSON.parse(ready);
                     check(
-                      receipt.runId === input.runId &&
-                        receipt.workerPid === worker.pid &&
-                        receipt.finished === true &&
-                        receipt.boundary === 'fixture-stop',
+                      fixtureTraceSealed(receipt, input.runId, worker.pid),
                       'm1-worker-trace-seal-unconfirmed',
                     );
                     traceSeal = 'sealed';
@@ -994,7 +992,12 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           JSON.stringify(workerStop) + '\n',
           { flag: 'wx', mode: 0o600 },
         );
-      return { runId: input.runId, released: true };
+      return {
+        runId: input.runId,
+        released: true,
+        traceSealPid:
+          workerStop?.traceSeal === 'sealed' ? workerStop.pid : undefined,
+      };
     },
   };
 }

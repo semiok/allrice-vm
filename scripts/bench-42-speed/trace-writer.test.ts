@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { expect, it } from 'vitest';
-import { completeTrace } from './trace-writer.mjs';
+import {
+  completeTrace,
+  fixtureTraceSealed,
+  workerWireFile,
+} from './trace-writer.mjs';
 
 const runId = 'b'.repeat(32);
 
@@ -31,6 +35,12 @@ async function trace(code: string, module: string) {
         .map((line) => JSON.parse(line)),
       receipt: JSON.parse(
         await readFile(join(root, 'worker-trace-receipt.json'), 'utf8'),
+      ),
+      wire: await readFile(join(root, workerWireFile), 'utf8').catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return '';
+          throw error;
+        },
       ),
     };
   } finally {
@@ -63,6 +73,7 @@ it('drains ordered records and syncs the receipt on explicit Worker process exit
     Array.from({ length: 313 }, (_, index) => index),
   );
   expect(completeTrace(receipt, events, runId)).toBe(true);
+  expect(fixtureTraceSealed(receipt, runId, receipt.workerPid)).toBe(false);
   expect(completeTrace(undefined, events, runId)).toBe(false);
   expect(completeTrace(receipt, events.toReversed(), runId)).toBe(false);
 }, 15_000);
@@ -127,12 +138,15 @@ it('captures skipped loop windows and joins allowlisted Gateway timing without r
   );
 }, 15_000);
 
-it('seals the measurement independently of the Worker shutdown', async () => {
-  const { events, receipt } = await trace(
+it('seals both Worker observation files before shutdown with bound ownership', async () => {
+  const { events, receipt, wire } = await trace(
     `
     const { readFile } = await import('node:fs/promises');
     const { join } = await import('node:path');
     trace.installWorkerTrace({ root, runId, checkout: process.cwd(), probe: 'light' });
+    globalThis[Symbol.for('allrice.bench-42.trace')].wire({
+      stage: 'guest.inbox.accepted', requestId: 'wire-only-id', atMonoMs: 42,
+    });
     process.kill(process.pid, 'SIGUSR2');
     for (;;) {
       if (await readFile(join(root, 'worker-trace-receipt.json')).catch(() => undefined)) break;
@@ -148,7 +162,16 @@ it('seals the measurement independently of the Worker shutdown', async () => {
     writerThreadId: expect.any(Number),
   });
   expect(events.at(-1)).toMatchObject({ stage: 'worker.trace_sealed' });
+  expect(JSON.parse(wire)).toEqual({
+    stage: 'guest.inbox.accepted',
+    requestId: 'wire-only-id',
+    atMonoMs: 42,
+  });
+  expect(JSON.stringify(events)).not.toContain('wire-only-id');
   expect(completeTrace(receipt, events, runId)).toBe(true);
+  expect(fixtureTraceSealed(receipt, runId, receipt.workerPid)).toBe(true);
+  expect(fixtureTraceSealed(receipt, runId, undefined)).toBe(false);
+  expect(fixtureTraceSealed(receipt, runId, receipt.workerPid + 1)).toBe(false);
 }, 15_000);
 
 it('never publishes a finished receipt if syncing the receipt fails', async () => {

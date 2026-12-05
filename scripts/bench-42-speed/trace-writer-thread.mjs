@@ -8,18 +8,28 @@ import {
 import { join } from 'node:path';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 
-const { root, runId, workerPid, state } = workerData;
+const { root, runId, workerPid, state, wireFile } = workerData;
 let file;
+let wire;
 let lastSeq = 0;
 
-function durableClose() {
-  if (file === undefined) return;
-  const fd = file;
-  file = undefined;
+function durableClose(fd) {
+  if (fd === undefined) return;
   try {
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+
+function closeLogs() {
+  const trace = file;
+  const observations = wire;
+  file = wire = undefined;
+  try {
+    durableClose(trace);
+  } finally {
+    durableClose(observations);
   }
 }
 
@@ -31,18 +41,23 @@ function finish(status) {
 
 try {
   file = openSync(join(root, 'worker-trace.jsonl'), 'wx', 0o600);
+  if (wireFile) wire = openSync(join(root, wireFile), 'wx', 0o600);
   parentPort.on('message', ({ events, seal }) => {
     try {
       if (events) {
         writeFileSync(
           file,
-          events.map((event) => JSON.stringify(event)).join('\n') + '\n',
+          events.map(({ trace }) => JSON.stringify(trace)).join('\n') + '\n',
         );
-        lastSeq = events.at(-1).seq;
+        const marks = events.flatMap(({ wire }) =>
+          wire ? [JSON.stringify(wire)] : [],
+        );
+        if (marks.length) writeFileSync(wire, marks.join('\n') + '\n');
+        lastSeq = events.at(-1).trace.seq;
         Atomics.add(state, 0, events.length);
         return;
       }
-      durableClose();
+      closeLogs();
       const written = Atomics.load(state, 0);
       if (written !== seal.accepted)
         throw Error('BENCH_TRACE_WRITER_UNBALANCED');
@@ -71,12 +86,16 @@ try {
       finish(1);
     } catch {
       try {
-        durableClose();
+        closeLogs();
       } finally {
         finish(-1);
       }
     }
   });
 } catch {
-  finish(-1);
+  try {
+    closeLogs();
+  } finally {
+    finish(-1);
+  }
 }

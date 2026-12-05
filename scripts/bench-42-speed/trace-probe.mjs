@@ -384,6 +384,12 @@ function postgresSource(source, connection) {
   }
   const factory = 'const connections = [...Array(options.max)]';
   const handler = 'function handler(query) {';
+  const unsafe = 'function unsafe(string, args = [], options = {}) {';
+  const unsafeStart = source.indexOf(unsafe);
+  const unsafeEnd = source.indexOf('return query', unsafeStart);
+  if (unsafeStart < 0 || unsafeEnd < unsafeStart)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-unsafe-origin');
+  const unsafeEntry = source.slice(unsafeStart, unsafeEnd);
   const reserved = 'function handler(q) {\n      c.queue === full';
   const transaction = 'function handler(q) {\n        q.catch';
   const checkout = 'async function reserve() {';
@@ -396,6 +402,14 @@ function postgresSource(source, connection) {
   if (!beginEntry) throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-begin');
   for (const [anchor, change, label] of [
     [factory, use + '.pgFactory(options);\n  ' + factory, 'postgres-factory'],
+    [
+      unsafeEntry,
+      unsafeEntry +
+        'if (closed.length && !open.length) ' +
+        use +
+        '.pgQueryOrigin(query);\n      ',
+      'postgres-unsafe-origin',
+    ],
     [handler, handler + '\n    ' + use + '.pgQueue(query);', 'postgres-queue'],
     [
       reserved,
@@ -571,6 +585,35 @@ function supervisorSource(source) {
   return source.slice(0, end) + '});\n' + source.slice(end);
 }
 
+function notificationsSource(source) {
+  const entry = 'let ending;';
+  const end = 'await Promise.all([client.end(), closed]);';
+  const listen = 'await client.query(`LISTEN ${escapeIdentifier(channel)}`);';
+  for (const [anchor, replacement, label] of [
+    [
+      entry,
+      'const observedPgListen = ' +
+        use +
+        '.pgListen(socket, client);\n' +
+        entry,
+      'start',
+    ],
+    [end, 'await Promise.all([observedPgListen.end(), closed]);', 'end'],
+    [
+      listen,
+      'await observedPgListen.query(() => client.query(`LISTEN ${escapeIdentifier(channel)}`));',
+      'query',
+    ],
+  ])
+    source = replaceObservation(
+      source,
+      anchor,
+      replacement,
+      'postgres-notification-' + label,
+    );
+  return source;
+}
+
 const sealStages = new Set(['seal-pre', 'seal-reader', 'seal-post']);
 const gatewayStages = new Set([
   ...sealStages,
@@ -623,10 +666,11 @@ function queryStack(query, checkout) {
 export function installWorkerTrace({ checkout, runId, root, probe }) {
   if (!/^[a-f0-9]{32}$/u.test(runId) || !['heavy', 'light'].includes(probe))
     throw Error('BENCH_TRACE_CONFIGURATION');
-  const writer = createTraceWriter({ root, runId });
+  const writer = createTraceWriter({ root, runId, wire: true });
   const clock = new AsyncLocalStorage();
   const requests = new WeakMap();
   const queries = new WeakMap();
+  const queryOrigins = new WeakMap();
   const factories = new WeakMap();
   const localRoot = checkout.endsWith('/') ? checkout : checkout + '/';
   let physicalId = 0;
@@ -703,6 +747,19 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   });
   record('worker.trace_started', { probe });
   globalThis[symbol] = {
+    wire(event) {
+      writer.record(
+        {
+          stage: 'worker.wire',
+          kind: event.stage,
+          requestKey: key(event.requestId),
+          nativeCallKey: event.nativeCallKey,
+          atMonoMs: event.atMonoMs,
+          workerPid: process.pid,
+        },
+        event,
+      );
+    },
     withinReference(request, callback) {
       let context = requests.get(request);
       if (!context) {
@@ -824,9 +881,15 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       const factory = factories.get(options);
       if (factory) factory.purpose = 'short-read-pool';
     },
+    pgQueryOrigin(query) {
+      // Preserve the caller while the cold query is built, before postgres.js
+      // reaches the dial in a later microtask. Only the dial writes this mark.
+      queryOrigins.set(query, sourceStack(localRoot));
+    },
     pgDial(options, query) {
       const factory = factories.get(options);
-      const callerStack = queryStack(query, localRoot);
+      const callerStack =
+        queryOrigins.get(query) ?? queryStack(query, localRoot);
       const connectStack = sourceStack(localRoot);
       const purpose =
         factory?.purpose ??
@@ -859,6 +922,45 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
             ? 'short-read-retire'
             : reason,
         });
+    },
+    pgListen(socket, client) {
+      const dial = {
+        factory: 'openPostgresNotifications',
+        purpose: 'postgres-notifications',
+        connectStack: sourceStack(localRoot),
+        startedMonoMs: now(),
+      };
+      let connection;
+      let ending = false;
+      client.connection.once('backendKeyData', ({ processID }) => {
+        if (Number.isSafeInteger(processID)) {
+          connection = globalThis[symbol].pgOpen(undefined, dial, processID);
+        }
+      });
+      socket.once('close', (hadError) => {
+        globalThis[symbol].pgClosed(
+          connection,
+          undefined,
+          ending ? 'client-end' : hadError ? 'socket-error' : 'peer-close',
+        );
+      });
+      return {
+        end() {
+          ending = true;
+          return client.end();
+        },
+        async query(work) {
+          const startedMonoMs = now();
+          const result = await work();
+          if (connection)
+            record('pg.sql_ready', {
+              ...connection,
+              startedMonoMs,
+              enqueuedMonoMs: startedMonoMs,
+            });
+          return result;
+        },
+      };
     },
     pgShortQueue(depth) {
       return { depth, start: now(), context: clock.getStore() ?? null };
@@ -982,6 +1084,9 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   const shortReads = pathToFileURL(
     join(checkout, 'packages/person-vm/dist/postgres-short-read.js'),
   ).href;
+  const notifications = pathToFileURL(
+    join(checkout, 'packages/database/dist/core/notification-client.js'),
+  ).href;
   const gateway = pathToFileURL(
     join(checkout, 'packages/model-gateway/dist/turn/execute.js'),
   ).href;
@@ -997,6 +1102,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         probe === 'heavy' &&
         (url === shortReads ||
           url === native ||
+          url === notifications ||
           (url.startsWith(modules) &&
             /\/node_modules\/postgres\/src\/(index|connection)\.js$/u.test(
               url,
@@ -1020,6 +1126,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       else if (url === host) source = streamAdmissionSource(source);
       else if (url === supervisor) source = supervisorSource(source);
       else if (url === shortReads) source = shortReadSource(source);
+      else if (url === notifications) source = notificationsSource(source);
       else if (url === native) {
         const proof = '(active) => assertExact(entry, active, true)';
         source = replaceObservation(
