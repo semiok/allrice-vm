@@ -296,7 +296,7 @@ suite('production account idle ownership', () => {
       } satisfies Pick<
         NonNullable<Entry['owner']>,
         'revoked' | 'readAccountControl' | 'readNativeActivity'
-      > as NonNullable<Entry['owner']>;
+      > as unknown as NonNullable<Entry['owner']>;
       const entry: Entry = {
         host,
         stop,
