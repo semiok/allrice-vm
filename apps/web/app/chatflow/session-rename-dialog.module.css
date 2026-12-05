@@ -1,3 +1,14 @@
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
+}
+
+.title {
+  font: var(--ar-font-title);
+}
+
 .form {
   display: grid;
   gap: 8px;
@@ -5,5 +16,5 @@
 }
 .form > [role='alert'] {
   margin: 0;
-  color: var(--dsw-alias-state-error-primary);
+  color: var(--ar-text);
 }

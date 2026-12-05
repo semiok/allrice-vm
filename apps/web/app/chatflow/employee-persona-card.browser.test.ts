@@ -333,12 +333,12 @@ suite('U1 employee persona card', () => {
           weight: '600',
         });
         expect(measured.label).toMatchObject({
-          size: '12px',
-          line: width < 700 ? '18px' : '22px',
+          size: '14px',
+          line: '22px',
         });
         expect(measured.body).toMatchObject({
-          size: '12px',
-          line: width < 700 ? '18px' : '22px',
+          size: '14px',
+          line: '22px',
         });
         expect(measured.body.color).toBe(measured.cardColor);
         if (width >= 700) {
@@ -347,8 +347,8 @@ suite('U1 employee persona card', () => {
         }
         expect(measured.avatar).toEqual(
           width < 700
-            ? { width: '40px', height: '40px', size: '18px' }
-            : { width: '44px', height: '44px', size: '20px' },
+            ? { width: '40px', height: '40px', size: '16px' }
+            : { width: '44px', height: '44px', size: '16px' },
         );
         expect(measured.cardRadius).toBe(width < 700 ? '12px' : '16px');
         expect(measured.personaSpacing).toEqual(
@@ -468,11 +468,10 @@ suite('U1 employee persona card', () => {
                 .querySelector('h2')!
                 .getBoundingClientRect();
               return {
-                fillsViewport:
-                  node.getBoundingClientRect().left === 0 &&
-                  node.getBoundingClientRect().top === 0 &&
-                  node.getBoundingClientRect().right === innerWidth &&
-                  node.getBoundingClientRect().bottom === innerHeight,
+                preset: (node as HTMLElement).dataset.size,
+                left: node.getBoundingClientRect().left,
+                width: node.getBoundingClientRect().width,
+                viewport: document.documentElement.clientWidth,
                 cornerInside: node.contains(document.elementFromPoint(1, 1)),
                 fits: node.scrollWidth <= node.clientWidth,
                 buttonBeforeTitle: buttonRect.right <= heading.left,
@@ -491,8 +490,15 @@ suite('U1 employee persona card', () => {
                 }),
               };
             });
-            expect(measured.fillsViewport).toBe(width <= 700);
-            expect(measured.cornerInside).toBe(width <= 700);
+            expect(measured.preset).toBe('default');
+            expect(measured.width).toBe(
+              Math.min(560, measured.viewport - (width < 600 ? 32 : 48)),
+            );
+            expect(measured.left).toBeCloseTo(
+              (measured.viewport - measured.width) / 2,
+              0,
+            );
+            expect(measured.cornerInside).toBe(false);
             expect(measured.fits).toBe(true);
             expect(measured.buttonBeforeTitle).toBe(true);
             expect(measured.centers).toBeLessThan(1);
@@ -539,7 +545,7 @@ suite('U1 employee persona card', () => {
           expect(state.writes).toEqual([]);
         }
         // The final exit has no next loop iteration to prove its draft was
-        // discarded. Reopen explicitly, including Escape on a full-screen phone.
+        // discarded. Reopen explicitly, including Escape on a narrow viewport.
         const reopened = await showEditor(page);
         expect(
           await reopened

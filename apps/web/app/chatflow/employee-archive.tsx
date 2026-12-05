@@ -1,12 +1,24 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@allrice/ui/workbench';
+import {
   IconArchiveOutlineRegular,
   IconCloseOutlineRegular,
-  Modal,
-  SegmentedControl,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   EmployeeDetailsProfile,
@@ -15,7 +27,7 @@ import type {
 import type { Session, SessionActivity, Workspace } from './chatflow-types';
 import { EmployeeSidebarView } from './employee-sidebar-view';
 import { EmployeeSidebar } from './employee-sidebar';
-import { employeeAccentStyle } from './employee-navigation';
+import { EmployeeAvatar } from './employee-persona-card';
 import {
   employeeChoiceId,
   employeeChoiceProfile,
@@ -24,9 +36,11 @@ import {
 } from './employee-instances';
 import type { useEmployeeArchive } from './use-employee-archive';
 import { useSessionArchive } from './use-session-archive';
+import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
 import css from './employee-archive.module.css';
 
 type Archive = ReturnType<typeof useEmployeeArchive>;
+const menuNavigationKeys = new Set(['ArrowUp', 'ArrowDown', 'Home', 'End']);
 
 function MutationFeedback({
   archive,
@@ -69,8 +83,8 @@ export function EmployeeArchiveConfirmation({
       ? archive.mutation
       : undefined;
   const currentTarget = mutation?.target ?? target;
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const busy = Boolean(mutation?.busy);
   const close = () => {
     if (!busy) onCancel();
@@ -79,44 +93,50 @@ export function EmployeeArchiveConfirmation({
     if (await archive.archive(currentTarget)) onArchived();
   };
   return (
-    <Modal
-      open={mounted}
-      headless
-      title={`归档“${currentTarget.name}”？`}
-      onClose={close}
-      className={`${css.panel} ${css.confirmation}`}
+    <Dialog
+      open
+      disablePointerDismissal={busy}
+      onOpenChange={(open, event) => {
+        if (open) return;
+        if (busy || ignoreEscape(event.reason, event.event)) event.cancel();
+        else close();
+      }}
     >
-      <header className={css.header}>
-        <h2>归档“{currentTarget.name}”？</h2>
-      </header>
-      <div className={css.body}>
-        <p className={css.description}>
-          它的对话还能看，但不能继续。随时可以恢复。
-        </p>
-        <MutationFeedback archive={archive} instanceId={target.instanceId} />
-      </div>
-      <footer className={css.footer}>
-        <Button
-          variant="outline"
-          disabled={busy}
-          onClick={close}
-          data-modal-autofocus
-        >
-          取消
-        </Button>
-        <Button
-          variant="primary"
-          disabled={busy || currentTarget.canArchive !== true}
-          onClick={() => void submit()}
-        >
-          {busy
-            ? '归档中'
-            : mutation?.error || mutation?.uncertain
-              ? '重试'
-              : '归档'}
-        </Button>
-      </footer>
-    </Modal>
+      <DialogContent aria-modal="true" size="confirm" initialFocus={cancel}>
+        <DialogHeader>
+          <DialogTitle className={css.title}>
+            归档“{currentTarget.name}”？
+          </DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <DialogDescription className={css.description}>
+            它的对话还能看，但不能继续。随时可以恢复。
+          </DialogDescription>
+          <MutationFeedback archive={archive} instanceId={target.instanceId} />
+        </DialogBody>
+        <DialogFooter>
+          <Button
+            ref={cancel}
+            variant="outline"
+            disabled={busy}
+            onClick={close}
+          >
+            取消
+          </Button>
+          <Button
+            loading={busy}
+            disabled={currentTarget.canArchive !== true}
+            onClick={() => void submit()}
+          >
+            {busy
+              ? '归档中'
+              : mutation?.error || mutation?.uncertain
+                ? '重试'
+                : '归档'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -148,6 +168,8 @@ export function EmployeeArchiveDialog({
   onAuthenticationRequired?: () => void;
 }) {
   const listRoot = useRef<HTMLDivElement>(null);
+  const layer = useRef<HTMLDivElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const sessionArchive = useSessionArchive({
     listRoot,
     workspace,
@@ -166,7 +188,6 @@ export function EmployeeArchiveDialog({
   const Sidebar = entry ? EmployeeSidebarView : EmployeeSidebar;
   const [tab, setTab] = useState<'employees' | 'conversations'>('employees');
   const [employeeId, setEmployeeId] = useState<string>();
-  const tabsId = useId();
   const archived = archive.restorableInstances;
   const busy = Boolean(archive.mutation?.busy);
   const close = () => {
@@ -205,154 +226,154 @@ export function EmployeeArchiveDialog({
     : undefined;
   return (
     <>
-      <Modal
+      <div ref={layer} className={css.layer} />
+      <Dialog
         open
-        headless
-        title="已归档"
-        onClose={close}
-        className={`${css.panel} ${css.rootPanel}`}
+        modal={!sessionArchive.dialogOpen}
+        disablePointerDismissal={busy || sessionArchive.dialogOpen}
+        onOpenChange={(open, event) => {
+          if (open) return;
+          // The native row menu portals to the document and may leave focus on
+          // its trigger. Let that menu consume Escape before closing the list.
+          if (ignoreEscape(event.reason, event.event)) {
+            event.cancel();
+            event.allowPropagation();
+            return;
+          }
+          if (busy || sessionArchive.dialogOpen) event.cancel();
+          else close();
+        }}
       >
-        <header className={css.header}>
-          <h2>已归档</h2>
-          <Button
-            variant="ghost"
-            size="sm"
-            className={css.close}
-            type="button"
-            aria-label="关闭归档"
-            disabled={busy}
-            onClick={close}
-          >
-            <IconCloseOutlineRegular size={14} />
-          </Button>
-        </header>
-        <div className={css.body} ref={listRoot}>
-          <SegmentedControl
-            id={tabsId}
-            value={tab}
-            options={[
-              { value: 'conversations', label: '对话' },
-              { value: 'employees', label: '员工' },
-            ]}
-            onChange={showTab}
-            label="归档内容"
-            className={css.tabs}
-          />
-          <div
-            role="tabpanel"
-            id={`${tabsId}-${tab === 'employees' ? 'conversations' : 'employees'}-panel`}
-            hidden
-          />
-          <div
-            role="tabpanel"
-            id={`${tabsId}-${tab}-panel`}
-            aria-labelledby={`${tabsId}-${tab}`}
-          >
-            {tab === 'employees' ? (
-              archive.loading ? (
-                <p className={css.loading} role="status" aria-busy="true">
-                  正在读取…
-                </p>
-              ) : archive.error ? (
-                <>
-                  <p className={css.error} role="alert">
-                    {archive.error}
+        <DialogContent
+          aria-modal={sessionArchive.dialogOpen ? undefined : true}
+          container={layer}
+          inert={sessionArchive.dialogOpen || undefined}
+          onKeyDown={(event) => {
+            const target = event.target;
+            if (
+              menuNavigationKeys.has(event.key) &&
+              target instanceof Element &&
+              (target.closest('[role="menu"]') ||
+                (target.closest('[data-row-key^="session:"]') &&
+                  target.ownerDocument.querySelector('[role="menu"]')))
+            ) {
+              // DSH handles these keys at document level for its portaled row menu.
+              event.preventBaseUIHandler();
+            }
+          }}
+        >
+          <DialogHeader className={css.header}>
+            <DialogTitle className={css.title}>已归档</DialogTitle>
+            <IconButton aria-label="关闭归档" disabled={busy} onClick={close}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
+          </DialogHeader>
+          <DialogBody className={css.body} ref={listRoot}>
+            <Tabs value={tab} onValueChange={showTab}>
+              <TabsList
+                activateOnFocus
+                aria-label="归档内容"
+                className={css.tabs}
+              >
+                <TabsTrigger value="conversations">对话</TabsTrigger>
+                <TabsTrigger value="employees">员工</TabsTrigger>
+              </TabsList>
+              <TabsContent value="employees">
+                {archive.loading ? (
+                  <p className={css.loading} role="status" aria-busy="true">
+                    正在读取…
                   </p>
-                  <div className={css.actions}>
-                    <Button variant="primary" onClick={archive.reload}>
-                      重试
-                    </Button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  {archived.length ? (
-                    <div className={css.employees}>
-                      {archived.map((instance) => {
-                        // History contains raw overrides. Reuse the normal
-                        // assignment/profile projection with this real instance,
-                        // including the general/custom override rules.
-                        const profile = employeeChoiceProfile(
-                          {
-                            ...workspace,
-                            employees: workspace.employees.map((employee) =>
-                              employee.id === instance.assignmentId
-                                ? { ...employee, instances: [instance] }
-                                : employee,
-                            ),
-                          },
-                          instance.id,
-                        );
-                        const name =
-                          profile?.name ??
-                          (instance.kind === 'custom'
-                            ? instance.profile.name
-                            : undefined) ??
-                          workspace.sessions.find(
-                            (session) =>
-                              sessionEmployeeKey(session) === instance.id,
-                          )?.employeeName ??
-                          'AI 员工';
-                        const appearance =
-                          profile?.appearance ??
-                          (instance.kind === 'custom'
-                            ? instance.profile.appearance
-                            : undefined);
-                        return (
-                          <article className={css.employee} key={instance.id}>
-                            <span
-                              className={css.avatar}
-                              aria-hidden="true"
-                              style={employeeAccentStyle(
-                                name,
-                                appearance?.accentColor,
-                              )}
-                            >
-                              {Array.from(name)[0] || '员'}
-                            </span>
-                            <h3 className={css.identity}>{name}</h3>
-                            <div className={css.employeeActions}>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                disabled={busy}
-                                onClick={() => {
-                                  setEmployeeId(instance.id);
-                                  setTab('conversations');
-                                  sessionArchive.setFilter('show');
-                                }}
-                              >
-                                查看对话
-                              </Button>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                disabled={busy}
-                                onClick={() => void archive.restore(instance)}
-                              >
-                                恢复员工
-                              </Button>
-                            </div>
-                          </article>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className={css.empty}>
-                      <IconArchiveOutlineRegular size={28} />
-                      <p>当前没有可恢复的已归档员工</p>
-                    </div>
-                  )}
-                  {archived.length > 0 && (
-                    <p className={css.retention}>
-                      归档后保留记忆、技能和工作场景。
+                ) : archive.error ? (
+                  <>
+                    <p className={css.error} role="alert">
+                      {archive.error}
                     </p>
-                  )}
-                  <MutationFeedback archive={archive} />
-                </>
-              )
-            ) : (
-              <>
+                    <div className={css.actions}>
+                      <Button onClick={archive.reload}>重试</Button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {archived.length ? (
+                      <div className={css.employees}>
+                        {archived.map((instance) => {
+                          // History contains raw overrides. Reuse the normal
+                          // assignment/profile projection with this real instance,
+                          // including the general/custom override rules.
+                          const profile = employeeChoiceProfile(
+                            {
+                              ...workspace,
+                              employees: workspace.employees.map((employee) =>
+                                employee.id === instance.assignmentId
+                                  ? { ...employee, instances: [instance] }
+                                  : employee,
+                              ),
+                            },
+                            instance.id,
+                          );
+                          const name =
+                            profile?.name ??
+                            (instance.kind === 'custom'
+                              ? instance.profile.name
+                              : undefined) ??
+                            workspace.sessions.find(
+                              (session) =>
+                                sessionEmployeeKey(session) === instance.id,
+                            )?.employeeName ??
+                            'AI 员工';
+                          const appearance =
+                            profile?.appearance ??
+                            (instance.kind === 'custom'
+                              ? instance.profile.appearance
+                              : undefined);
+                          return (
+                            <article className={css.employee} key={instance.id}>
+                              <EmployeeAvatar
+                                name={name}
+                                accentColor={appearance?.accentColor}
+                                className={css.avatar}
+                              />
+                              <h3 className={css.identity}>{name}</h3>
+                              <div className={css.employeeActions}>
+                                <Button
+                                  variant="outline"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setEmployeeId(instance.id);
+                                    setTab('conversations');
+                                    sessionArchive.setFilter('show');
+                                  }}
+                                >
+                                  查看对话
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  disabled={busy}
+                                  onClick={() => void archive.restore(instance)}
+                                >
+                                  恢复员工
+                                </Button>
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className={css.empty}>
+                        <IconArchiveOutlineRegular size={28} />
+                        <p>当前没有可恢复的已归档员工</p>
+                      </div>
+                    )}
+                    {archived.length > 0 && (
+                      <p className={css.retention}>
+                        归档后保留记忆、技能和工作场景。
+                      </p>
+                    )}
+                    <MutationFeedback archive={archive} />
+                  </>
+                )}
+              </TabsContent>
+              <TabsContent value="conversations">
                 {sessionArchive.error || sessionArchive.loadError ? (
                   <div className={css.error} role="alert">
                     <p>{sessionArchive.error || sessionArchive.loadError}</p>
@@ -397,11 +418,11 @@ export function EmployeeArchiveDialog({
                     <p>暂无已归档会话</p>
                   </div>
                 )}
-              </>
-            )}
-          </div>
-        </div>
-      </Modal>
+              </TabsContent>
+            </Tabs>
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
       {sessionArchive.overlays}
     </>
   );

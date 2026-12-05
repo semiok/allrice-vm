@@ -1,13 +1,11 @@
 'use client';
 
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  Button,
-  IconArchiveOutlineRegular,
-  Tooltip,
-} from '@deepseek-ai/dsh-client-ui-primitives';
 import type { Workspace } from '../chatflow-types';
-import { OpenEmployeeArchive } from './employee-sidebar-management';
+import {
+  EmployeeFirstStartActions,
+  OpenEmployeeArchive,
+} from './employee-sidebar-management';
 import { EmployeeCreateDialog } from '../employee-create-dialog';
 import styles from './employee-native-page.module.css';
 import { EntryStatus } from './employee-entry-status';
@@ -64,25 +62,11 @@ export function EmployeeFirstStart({
         <section>
           <h1>还没有 AI 员工</h1>
           <p>创建员工后，就可以开始对话。</p>
-          <div className={styles.setupActions}>
-            <Button
-              ref={createButton}
-              variant="primary"
-              onClick={() => setOpen(true)}
-            >
-              创建员工
-            </Button>
-            <Tooltip label="查看归档">
-              <Button
-                variant="outline"
-                type="button"
-                aria-label="查看归档"
-                onClick={() => setShowArchive(true)}
-              >
-                <IconArchiveOutlineRegular size={18} />
-              </Button>
-            </Tooltip>
-          </div>
+          <EmployeeFirstStartActions
+            createButton={createButton}
+            onCreate={() => setOpen(true)}
+            onArchive={() => setShowArchive(true)}
+          />
         </section>
         {open && (
           <EmployeeCreateDialog

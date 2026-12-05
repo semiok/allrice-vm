@@ -1,66 +1,72 @@
 .section {
   min-width: 0;
-  color: var(--dsw-alias-label-primary);
+  border-block-start: 1px solid var(--ar-border-subtle);
+  padding-block-start: var(--ar-space-3);
+  color: var(--ar-text);
   font: var(--ar-font-body);
 }
 
 .section h3 {
   margin: 0 0 var(--ar-space-2);
-  font: var(--ar-font-body);
-  font-weight: var(--ar-font-weight-medium);
+  font: var(--ar-font-label);
 }
 
-.entries,
+.feedback,
 .teamContent {
   display: grid;
   justify-items: start;
   gap: var(--ar-space-2);
 }
 
-.entries {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--ar-space-3);
+.feedback:not(:empty) {
+  margin-block-start: var(--ar-space-2);
 }
 
-.entries p,
-.listAction {
-  grid-column: 1 / -1;
-}
-
-@media (max-width: 700px) {
-  .entries {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.entries p,
+.feedback p,
 .teamContent p {
   margin: 0;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--ar-text-secondary);
   font: var(--ar-font-body);
 }
 
-.entry.entry {
-  width: 100%;
-  min-width: 0;
-  min-block-size: var(--ar-space-10);
+.entry {
+  inline-size: 100%;
+  min-inline-size: 0;
   justify-content: flex-start;
-  gap: var(--ar-space-2);
   text-align: start;
 }
 
-.entry span {
+.entryName {
   flex: 1;
-  min-width: 0;
+  min-inline-size: 0;
   overflow-wrap: anywhere;
 }
 
-.teamDialog.teamDialog {
-  width: min(492px, 100%);
-  max-block-size: 100%;
-  overflow-y: auto;
+.teamHeader {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--ar-space-3);
 }
 
-.teamSwitch.teamSwitch[aria-checked='true'] {
-  background: var(--dsw-alias-label-primary);
+.teamTitle {
+  font: var(--ar-font-title);
+}
+
+/* Preserve the shortcut row's pointer target. The outline treatment remains 32px. */
+.shortcuts [data-slot='workbench-capability-grid'] {
+  grid-auto-rows: minmax(var(--ar-space-10), auto);
+}
+
+/* Base UI elides the visible backdrop for nested dialogs. */
+.teamLayer {
+  position: relative;
+  z-index: 1102;
+}
+
+.teamMask {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: var(--ar-scrim);
 }
