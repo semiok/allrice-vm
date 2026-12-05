@@ -74,19 +74,20 @@ export function readAccountToolDisclosure(
       }
       case 'assistant/message': {
         const { id, content } = event.data.message;
-        if (afterRestrictedCall) hide(id, event.seq);
+        const derived: boolean = afterRestrictedCall;
+        if (derived) hide(id, event.seq);
         calls.clear();
-        let restricted: boolean = afterRestrictedCall;
+        let restricted = false;
         for (const block of content) {
           if (block.type !== 'tool-call') continue;
-          const privateCall =
-            afterRestrictedCall || restricts(block.name, block.arguments);
+          const privateCall: boolean =
+            derived || restricts(block.name, block.arguments);
           restricted ||= privateCall;
           calls.set(block.id, Boolean(calls.get(block.id) || privateCall));
           repeated.set(block.name, privateCall);
         }
-        afterRestrictedCall = restricted;
-        if (restricted) restrictedSequences.add(event.seq);
+        afterRestrictedCall = derived || restricted;
+        if (afterRestrictedCall) restrictedSequences.add(event.seq);
         break;
       }
       case 'tool/result': {
