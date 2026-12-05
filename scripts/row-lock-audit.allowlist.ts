@@ -168,6 +168,16 @@ export const reviewedUnresolvedCalls: readonly {
       'MET-260 11528559 exact review: module-private Subscription has one current production registration in watchDEntryAuthority; lost is invalidate -> abort.abort(error), with no SQL. This unresolved-target review does not stop implementation traversal; callback/producer changes require review and the existing stale-entry check still applies.',
   },
   {
+    target: 'packages/database/src/d-entry-authority.ts fail',
+    reason:
+      'The private commit fence failure callback removes its local queue entry, cancels its timer and rejects its promises. The callback issues no SQL.',
+  },
+  {
+    target: 'packages/database/src/d-entry-authority.ts observed',
+    reason:
+      'The private commit witness resolves the promise for its matching notification. The driver LISTEN and marker SQL continue through the normal audit.',
+  },
+  {
     target: 'packages/database/src/d-entry-authority.ts close',
     reason:
       'The only production history subscription comes from watchDEntryHistoryAuthority. Its close fences abort, detaches and unregisters the exact listener and joins the existing current-read queue. Neither teardown nor those reads hold row locks.',
