@@ -287,7 +287,20 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
           await publish(await history(peer.nativeSessionId)),
         ).toMatchObject({ result: { ok: true } });
       expect(roster).not.toHaveBeenCalled();
-      await carrier.delegationTeam?.(context, root.threadId, stop.signal);
+      const priorPins = pin.mock.calls.length;
+      const deliverBoard = vi.fn();
+      await carrier.delegationTeam?.(
+        context,
+        root.threadId,
+        stop.signal,
+        deliverBoard,
+      );
+      expect(deliverBoard).toHaveBeenCalledOnce();
+      expect(pin).toHaveBeenCalledTimes(priorPins);
+      expect(roster.mock.lastCall?.[4]).toMatchObject({
+        source: root,
+        budget: expect.objectContaining({ start: expect.any(Function) }),
+      });
       const initialCatalog = await catalog();
       expect(accountResponseGuard.has(initialCatalog)).toBe(cross);
       expect(await publish(initialCatalog)).toMatchObject({
@@ -347,10 +360,12 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
             throw denied;
           },
         );
+        const inventoryReads = directoryRead.mock.calls.length;
         expect(await publish(withdrawn)).toMatchObject({
           result: { value: { items: [allowedRows[0], child] } },
         });
         expect(publishDirectory).toHaveBeenCalledTimes(calls + 1);
+        expect(directoryRead).toHaveBeenCalledTimes(inventoryReads + 1);
         expect(publishDirectory.mock.lastCall?.at(-1)).toBe(
           roster.mock.lastCall?.[4]?.budget,
         );

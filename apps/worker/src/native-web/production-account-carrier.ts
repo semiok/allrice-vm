@@ -1436,7 +1436,10 @@ export function createProductionAccountCarrier(
             const source = selection;
             const focus = goalSelection.signal;
             if (source.threadId !== threadId) throw denied();
-            const scoped = AbortSignal.any([caller, revoked, focus]);
+            const budget = createDEntryAccountReadBudget(
+              AbortSignal.any([caller, revoked, focus]),
+            );
+            const scoped = budget.signal;
             const publish = (team: Team, assertLive: () => void) => {
               scoped.throwIfAborted();
               const members = membersOf(team).filter(
@@ -1457,19 +1460,23 @@ export function createProductionAccountCarrier(
                 ),
               };
             };
-            await native.assertCurrent(context, scoped);
-            if (deliver) await pin(context, source, scoped);
+            await waitForDEntryAccountRead(
+              native.assertCurrent(context, scoped),
+              scoped,
+            );
             const board = await readDEntryDelegationTeam(
               context,
               native.host,
               threadId,
               scoped,
-              deliver
-                ? {
-                    write: (team, _roots, assertLive) =>
-                      publish(team, assertLive),
-                  }
-                : undefined,
+              {
+                budget,
+                source,
+                ...(deliver && {
+                  write: (team, _roots, assertLive) =>
+                    publish(team, assertLive),
+                }),
+              },
             );
             if (!deliver) publish(board, () => scoped.throwIfAborted());
             return board;
@@ -2270,12 +2277,12 @@ export function createProductionAccountCarrier(
                           published = true;
                           write(body);
                         };
+                        const ordinary = await waitForDEntryAccountRead(
+                          directory(context, active),
+                          active,
+                        );
                         if (!focused.aborted) {
                           try {
-                            const ordinary = await waitForDEntryAccountRead(
-                              directory(context, focused),
-                              focused,
-                            );
                             await readDEntryDelegationTeam(
                               context,
                               native.host,
@@ -2283,6 +2290,7 @@ export function createProductionAccountCarrier(
                               focused,
                               {
                                 budget,
+                                source: selectedRoot,
                                 directoryRoots: ordinary.roots,
                                 write(board, locked, assertLive) {
                                   focused.throwIfAborted();
@@ -2323,10 +2331,6 @@ export function createProductionAccountCarrier(
                         }
                         // Losing the independent team proof must not suppress
                         // the regular same-workspace catalog.
-                        const ordinary = await waitForDEntryAccountRead(
-                          directory(context, active),
-                          active,
-                        );
                         await publishDEntryAccountHistoryCatalog(
                           context,
                           native.host,

@@ -92,16 +92,28 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
-    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    fixture = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+      ownDatabase: true,
+    });
+    if (!fixture.databaseUrl) throw Error('Isolated database required');
+    vi.stubEnv('DATABASE_URL', fixture.databaseUrl);
     vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
   }, 120_000);
 
   afterAll(async () => {
     try {
-      await fixture?.close();
+      await closeDEntryAuthorityFeeds();
     } finally {
-      vi.restoreAllMocks();
-      vi.unstubAllEnvs();
+      try {
+        if (fixture)
+          expect(await fixture.close()).toMatchObject({
+            isolatedDatabaseRemoved: true,
+          });
+      } finally {
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+      }
     }
   }, 30_000);
 
@@ -2142,7 +2154,6 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       revoked: revoked.signal,
       native: { active: async () => catalog, delete: remove },
     };
-    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
     try {
       await owner.ready(accepted, signal);
       expect(remove).not.toHaveBeenCalled();

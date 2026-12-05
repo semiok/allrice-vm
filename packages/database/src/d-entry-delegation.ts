@@ -175,6 +175,10 @@ type CheckHistoryDelivery = () => void;
 
 type TeamRead = {
   budget?: DEntryAccountReadBudget;
+  source?: Pick<
+    DEntryAccountDirectory['roots'][number],
+    'workspaceId' | 'employeeInstanceId' | 'nativeSessionId'
+  >;
   targetThreadId?: string;
   directoryRoots?: DEntryAccountDirectory['roots'];
   write?(
@@ -325,7 +329,14 @@ export async function readDEntryDelegationTeam(
         and n.vm_id=${host.vmId} and n.parent_native_session_id is null`;
       const [selected] = await tx<Root[]>`${roots}
       and n.thread_id=${threadId} and n.workspace_id=${context.workspaceId}`;
-      if (!selected) throw deny();
+      if (
+        !selected ||
+        (read?.source &&
+          (selected.workspaceId !== read.source.workspaceId ||
+            selected.employeeInstanceId !== read.source.employeeInstanceId ||
+            selected.nativeSessionId !== read.source.nativeSessionId))
+      )
+        throw deny();
       const scopes = new Map<string, boolean>();
       const employees = new Map<
         string,

@@ -29,7 +29,6 @@ import {
   readCurrentPersonVmWakeEmployee,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
-  createDEntryAccountReadBudget,
   waitForDEntryAccountRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
@@ -128,20 +127,17 @@ export function createAccountHostCapabilityHandler(
       id,
       personId,
       organizationId,
-      pluginGrantRead,
+      grantBudget,
       readWithCurrentHost,
       logGuestReadFailure,
       guestReadFailure,
       verify,
     } = request;
-    if (pluginGrantRead) {
+    if (grantBudget) {
       if (!origin) throw denied();
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
       let projectionFailure: { error: unknown; elapsedMs: number } | undefined;
-      const budget = createDEntryAccountReadBudget(
-        AbortSignal.any([active, entry.stop.signal]),
-      );
-      const checking = budget.signal;
+      const checking = AbortSignal.any([active, grantBudget.signal]);
       const deliver = async () => {
         await waitForDEntryAccountRead(
           readWithCurrentHost(checking, (proof) =>
@@ -185,7 +181,7 @@ export function createAccountHostCapabilityHandler(
               response.end(payload);
             });
           },
-          { budget, waitForHost: verify },
+          { budget: grantBudget, waitForHost: verify },
         ).catch((error: unknown) => {
           const elapsedMs = Math.round(performance.now() - transactionStarted);
           if (response.headersSent) {

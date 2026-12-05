@@ -284,15 +284,13 @@ export async function withDEntryAccountReadPublication<T>(
     repeatableRead?: true;
     budget?: DEntryAccountReadBudget;
     waitForHost?: (signal: AbortSignal) => Promise<void>;
-    joinDriver?: true;
+    runTransaction?: <Result>(start: () => Promise<Result>) => Promise<Result>;
   },
 ): Promise<T> {
   const budget = options?.budget ?? createDEntryAccountReadBudget(signal);
   const active = AbortSignal.any([signal, budget.signal]);
   const wait = <Result>(operation: Promise<Result>) =>
-    options?.joinDriver
-      ? operation
-      : waitForDEntryAccountRead(operation, active);
+    waitForDEntryAccountRead(operation, active);
   const remaining = (current: AbortSignal) => {
     current.throwIfAborted();
     return budget.remaining();
@@ -333,10 +331,13 @@ export async function withDEntryAccountReadPublication<T>(
     // A queued BEGIN is still owned by the driver after cancellation.
     // If checkout happens later, run() fences it before reading any data.
     try {
-      const operation = options?.repeatableRead
-        ? sql.begin('isolation level repeatable read', run)
-        : sql.begin(run);
-      const result = await wait(operation);
+      const start = () =>
+        options?.repeatableRead
+          ? sql.begin('isolation level repeatable read', run)
+          : sql.begin(run);
+      const result = await (options?.runTransaction
+        ? options.runTransaction(start)
+        : wait(start()));
       if (!published) check();
       return result as T;
     } catch (error) {

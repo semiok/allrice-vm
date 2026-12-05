@@ -812,6 +812,48 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     });
 
+    it('ends a reverse grant while its root lookup still awaits the pool', async () => {
+      const f = await setup();
+      const readDb = database.createDedicatedDatabase(f.db, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 1_500,
+      });
+      const held = deferred<void>();
+      const release = deferred<void>();
+      const occupation = readDb.begin(async () => {
+        held.resolve();
+        await release.promise;
+      });
+      await held.promise;
+      useDatabase.mockReturnValue(readDb);
+      const active = AbortSignal.timeout(80);
+      const result = f.reverse('read-ant-collab-grant', active);
+      let rejected: unknown;
+      void result.catch((error: unknown) => {
+        rejected = error;
+      });
+      try {
+        await vi.waitFor(
+          () => {
+            expect(active.aborted).toBe(true);
+            expect(rejected).toBe(active.reason);
+          },
+          { timeout: 700 },
+        );
+        release.resolve();
+        await occupation;
+        await expect(readDb`select 1 as ready`).resolves.toEqual([
+          { ready: 1 },
+        ]);
+      } finally {
+        release.resolve();
+        await Promise.allSettled([occupation, result]);
+        useDatabase.mockReturnValue(f.db);
+        await readDb.end({ timeout: 2 });
+      }
+    });
+
     it('refuses exact-job grant bytes when the cutover gate closes', async () => {
       const f = await setup();
       const signal = new AbortController().signal;

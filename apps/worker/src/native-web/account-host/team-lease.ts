@@ -287,43 +287,40 @@ export async function streamAccountToolGrants(
         AbortSignal.timeout(accountToolLeaseMs),
       ]);
       const budget = createDEntryAccountReadBudget(current);
-      // End the caller's wait at the budget deadline, while retaining the root
-      // read slot until the fenced driver call actually leaves the pool.
-      await readAccountToolLease(entry, id, budget.signal, () =>
-        withDEntryAccountReadPublication(
-          getDatabase(),
-          current,
-          async (tx, { signal: locked, check, publish }) => {
-            await assertDEntryAccountHostReader(tx, entry.host, job.jobId);
-            // Pin the rows the A2 revokers lock before publishing a freeze:
-            // employee instance, deployment, and organization membership.
-            const employee = await readCurrentPersonVmWakeEmployee(
-              tx,
-              binding,
-              binding.employeeInstanceId,
-              'publication',
-            );
-            if (employee?.workspaceId !== binding.workspaceId) throw denied();
-            await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true });
-            const delegated = await readActiveDelegationTask(tx, binding);
-            const delegationActive = delegated !== undefined;
-            const team = await tx
-              .savepoint((read) => readTeamTaskPluginGrant(read, binding, true))
-              .catch(optionalProjection);
-            const subagent = delegationActive
-              ? null
-              : await tx
-                  .savepoint((read) =>
-                    readSubagentPluginGrant(read, binding, 'bounded'),
-                  )
-                  .catch(optionalProjection);
-            // Cold clients recover legacy report origins in this opening
-            // snapshot under the same Host pin used for their grants.
-            const returnNotices = initialized
-              ? undefined
-              : await tx
-                  .savepoint(
-                    (read) => read<TeamReturnNotice[]>`
+      await withDEntryAccountReadPublication(
+        getDatabase(),
+        current,
+        async (tx, { signal: locked, check, publish }) => {
+          await assertDEntryAccountHostReader(tx, entry.host, job.jobId);
+          // Pin the rows the A2 revokers lock before publishing a freeze:
+          // employee instance, deployment, and organization membership.
+          const employee = await readCurrentPersonVmWakeEmployee(
+            tx,
+            binding,
+            binding.employeeInstanceId,
+            'publication',
+          );
+          if (employee?.workspaceId !== binding.workspaceId) throw denied();
+          await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true });
+          const delegated = await readActiveDelegationTask(tx, binding);
+          const delegationActive = delegated !== undefined;
+          const team = await tx
+            .savepoint((read) => readTeamTaskPluginGrant(read, binding, true))
+            .catch(optionalProjection);
+          const subagent = delegationActive
+            ? null
+            : await tx
+                .savepoint((read) =>
+                  readSubagentPluginGrant(read, binding, 'bounded'),
+                )
+                .catch(optionalProjection);
+          // Cold clients recover legacy report origins in this opening
+          // snapshot under the same Host pin used for their grants.
+          const returnNotices = initialized
+            ? undefined
+            : await tx
+                .savepoint(
+                  (read) => read<TeamReturnNotice[]>`
                     select request_id as "requestId", native_message_id as "messageId"
                     from allrice_d_entry_task_queue
                     where person_id=${binding.personId} and organization_id=${binding.organizationId}
@@ -335,52 +332,55 @@ export async function streamAccountToolGrants(
                       and native_message_id is not null
                       and request_id ~ '^[a-f0-9]{64}$'
                     order by position desc limit ${accountTeamReturnNoticeLimit + 1}`,
-                  )
-                  .catch(optionalProjection);
-            // An observer that stops refreshing must not leave a usable
-            // positive proof beyond its last active window.
-            const expiresAt = Math.min(began + accountToolLeaseMs, activeUntil);
-            if (before !== revision || expiresAt <= performance.now()) return;
-            const history = excludedHistory.get(entry)?.get(id);
-            const frame = {
-              type: 'snapshot',
-              generation: entry.host.generation,
-              binding: {
-                nativeSessionId: binding.nativeSessionId,
-                parentNativeSessionId: null,
-                cwd: binding.cwd,
-                preset: binding.preset,
-              },
-              expiresAt,
-              team,
-              subagent,
-              ...(team &&
-                history?.epoch === team && { teamHistory: history.excluded }),
-              delegationActive,
-              ...(returnNotices &&
-                returnNotices.length <= accountTeamReturnNoticeLimit && {
-                  returnNotices,
-                }),
-            } satisfies AccountToolLeaseFrame;
-            const bytes = JSON.stringify(frame) + '\n';
-            await scoped!.throughCommit(locked);
-            check();
-            // The LISTEN connection orders notifications. The original
-            // transaction still has to own the Host and plugin locks.
-            await tx`select 1`;
-            if (entry.job !== job || entry.unpublished) throw denied();
-            if (before !== revision || expiresAt <= performance.now()) return;
-            publish(() => send(bytes));
-            delegationTaskId = delegated;
-            publishedUntil = expiresAt;
-            initialized = true;
-          },
-          {
-            budget,
-            joinDriver: true,
-            waitForHost: (checking) => verify(checking, true),
-          },
-        ),
+                )
+                .catch(optionalProjection);
+          // An observer that stops refreshing must not leave a usable
+          // positive proof beyond its last active window.
+          const expiresAt = Math.min(began + accountToolLeaseMs, activeUntil);
+          if (before !== revision || expiresAt <= performance.now()) return;
+          const history = excludedHistory.get(entry)?.get(id);
+          const frame = {
+            type: 'snapshot',
+            generation: entry.host.generation,
+            binding: {
+              nativeSessionId: binding.nativeSessionId,
+              parentNativeSessionId: null,
+              cwd: binding.cwd,
+              preset: binding.preset,
+            },
+            expiresAt,
+            team,
+            subagent,
+            ...(team &&
+              history?.epoch === team && { teamHistory: history.excluded }),
+            delegationActive,
+            ...(returnNotices &&
+              returnNotices.length <= accountTeamReturnNoticeLimit && {
+                returnNotices,
+              }),
+          } satisfies AccountToolLeaseFrame;
+          const bytes = JSON.stringify(frame) + '\n';
+          await scoped!.throughCommit(locked);
+          check();
+          // The LISTEN connection orders notifications. The original
+          // transaction still has to own the Host and plugin locks.
+          await tx`select 1`;
+          if (entry.job !== job || entry.unpublished) throw denied();
+          if (before !== revision || expiresAt <= performance.now()) return;
+          publish(() => send(bytes));
+          delegationTaskId = delegated;
+          publishedUntil = expiresAt;
+          initialized = true;
+        },
+        {
+          budget,
+          // Each transaction owns the root slot through driver settlement.
+          // A busy Host then rechecks through its usual per-root reader
+          // before spending the single restart.
+          runTransaction: (start) =>
+            readAccountToolLease(entry, id, budget.signal, start),
+          waitForHost: verify,
+        },
       );
       current.throwIfAborted();
       if (before !== revision) continue;
