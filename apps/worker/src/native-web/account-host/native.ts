@@ -118,13 +118,14 @@ export function createAccountHostNative(
     const lease = options?.toolLeaseId
       ? { entry, id: options.toolLeaseId }
       : undefined;
+    const dedicated = PostgresPersonVmStore.usesDedicatedReads();
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
       await assertPhysical(
         entry.host,
         signal,
         guestReadJobId !== undefined,
-        options?.shortRead || PostgresPersonVmStore.usesDedicatedReads()
+        options?.shortRead || dedicated
           ? signal
           : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId),
         lease,
@@ -141,6 +142,8 @@ export function createAccountHostNative(
       () => {
         if (options?.transaction)
           return input.store.read(personId, options.transaction);
+        if (dedicated && input.store.readDedicated)
+          return input.store.readDedicated(personId, signal);
         return options?.shortRead
           ? withShortProof(entry, signal, readHost)
           : readHost();

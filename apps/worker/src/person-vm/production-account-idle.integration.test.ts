@@ -275,10 +275,13 @@ suite('production account idle ownership', () => {
       const owner = {
         revoked: ownerRevoked.signal,
         async readAccountControl(_secret, body, assertCurrent, active) {
-          expect(JSON.parse(body)).toMatchObject({
-            command: 'read-title',
+          const envelope = JSON.parse(body);
+          expect(envelope).toMatchObject({
             generation: host.generation,
           });
+          expect(['read-title', 'recover-delegation-inbox']).toContain(
+            envelope.command,
+          );
           await assertCurrent(active);
           await assertCurrent(active);
           return { value: 'Current title' };
@@ -697,24 +700,51 @@ suite('production account idle ownership', () => {
         }
 
         await checkDefaultProof(signal);
-        await underReadLock(async (blocked) => {
-          const caller = new AbortController();
-          const reason = Error('Dedicated observation cancelled');
-          const beforeDedicatedProof = opened;
-          const pending = PostgresPersonVmStore.withDedicatedReads(() =>
-            checkDefaultProof(caller.signal),
-          ).catch((error: unknown) => error);
-          try {
-            const backend = await blockedBackend(blocked);
-            expect(opened - beforeDedicatedProof).toBe(1);
-            caller.abort(reason);
-            await expect(pending).resolves.toBe(reason);
-            await expectJoined(backend);
-          } finally {
-            caller.abort();
-            await pending;
-          }
-        });
+        for (const [table, check, connections] of [
+          [
+            'person_virtual_machines',
+            (active: AbortSignal) =>
+              PostgresPersonVmStore.withDedicatedReads(() =>
+                checkDefaultProof(active),
+              ),
+            1,
+          ],
+          [
+            'allrice_d_entry_account_hosts',
+            (active: AbortSignal) =>
+              native.call(
+                entry,
+                'recover-delegation-inbox',
+                { id: root.nativeSessionId },
+                active,
+                owner,
+              ),
+            2,
+          ],
+        ] as const) {
+          await underReadLock(async (blocked) => {
+            const caller = new AbortController();
+            const reason = Error('Dedicated observation cancelled');
+            const beforeDedicatedProof = opened;
+            const pending = check(caller.signal).catch(
+              (error: unknown) => error,
+            );
+            try {
+              const backend = await blockedBackend(blocked);
+              expect(opened - beforeDedicatedProof).toBe(connections);
+              caller.abort(reason);
+              await expect(pending).resolves.toBe(reason);
+              await expectJoined(backend);
+              console.info('Dedicated Guest proof cancelled before unlock:', {
+                table,
+                newTcp: connections,
+              });
+            } finally {
+              caller.abort();
+              await pending;
+            }
+          }, table);
+        }
 
         await underReadLock(async (_blocked, release) => {
           const read = readers.vm.read;

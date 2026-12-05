@@ -66,7 +66,12 @@ export type Entry = {
 export type AccountHostInput = {
   native: Pick<MicrosandboxPersonVm, 'openAccountWebGuest'>;
   vmStore: Pick<PersonVmStore, 'read'>;
-  store: DEntryAccountHostStore;
+  store: DEntryAccountHostStore & {
+    readDedicated?(
+      personId: string,
+      signal: AbortSignal,
+    ): ReturnType<DEntryAccountHostStore['read']>;
+  };
   lifetime: AbortSignal;
   readEgress(
     binding: PersonVmBinding,

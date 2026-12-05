@@ -619,6 +619,39 @@ export class PostgresPersonVmStore implements PersonVmStore {
       ? scope.signal
       : undefined;
   }
+
+  /** Owns a fresh connection for a projection that cannot borrow the pool. */
+  static async readDedicatedSql<T>(
+    sql: postgres.Sql,
+    active: AbortSignal | undefined,
+    read: (sql: postgres.Sql) => Promise<T>,
+  ) {
+    const session = new VmSqlSession(sql);
+    // PostgreSQL must release a blocked read even if its client disconnects.
+    if (active)
+      sql.options.connection = {
+        ...sql.options.connection,
+        client_connection_check_interval: 100,
+      };
+    const abort =
+      active &&
+      addAbortListener(active, () => {
+        void session.end({ abortPending: true }).catch(() => {});
+      });
+    try {
+      active?.throwIfAborted();
+      const result = await session.query(() => read(sql));
+      active?.throwIfAborted();
+      return result;
+    } catch (error) {
+      active?.throwIfAborted();
+      throw error;
+    } finally {
+      abort?.[Symbol.dispose]();
+      await session.end();
+    }
+  }
+
   constructor(
     private readonly openSql: PersonVmSqlFactory,
     private readonly fence?: PersonVmLeaseFencePort,
@@ -792,11 +825,10 @@ export class PostgresPersonVmStore implements PersonVmStore {
     if (shortRead && this.shortRead) return this.shortRead(shortRead, find);
 
     const sql = this.openSql();
-    const session = new VmSqlSession(sql);
     if (shortRead && sql.shortRead) {
       // The lease factory returned an unopened client. Remember only its
       // reader port and dispose of the unused exclusive handle.
-      await session.end();
+      await new VmSqlSession(sql).end();
       this.shortRead = sql.shortRead;
       return this.shortRead(shortRead, find);
     }
@@ -808,33 +840,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
         sql.options,
         { max: 1, retain: false },
       ));
-      await session.end();
+      await new VmSqlSession(sql).end();
       return readers.read(shortRead, findLegacy, sql.options);
     }
 
-    // This connection owns just the auxiliary read. Have the server release
-    // a blocked statement when cancellation disconnects its client.
-    if (active)
-      sql.options.connection = {
-        ...sql.options.connection,
-        client_connection_check_interval: 100,
-      };
-    const abort =
-      active &&
-      addAbortListener(active, () => {
-        void session.end({ abortPending: true }).catch(() => {});
-      });
-    try {
-      const row = await session.query(() => find(session.client));
-      active?.throwIfAborted();
-      return row;
-    } catch (error) {
-      active?.throwIfAborted();
-      throw error;
-    } finally {
-      abort?.[Symbol.dispose]();
-      await session.end();
-    }
+    return PostgresPersonVmStore.readDedicatedSql(sql, active, find);
   }
 
   listUpgradeCandidates(signal: AbortSignal) {

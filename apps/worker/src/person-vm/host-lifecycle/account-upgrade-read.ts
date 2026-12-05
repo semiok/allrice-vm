@@ -97,6 +97,19 @@ export function createAccountUpgradeReaders(
           (sql) => createDEntryAccountHostStore(sql).read(personId),
         );
       },
+      readDedicated(personId: string, signal: AbortSignal) {
+        const find = (sql: Sql) =>
+          createDEntryAccountHostStore(sql).read(personId);
+        return read(
+          () =>
+            PostgresPersonVmStore.readDedicatedSql(
+              createDedicatedDatabase(database),
+              signal,
+              find,
+            ),
+          find,
+        );
+      },
     },
   };
 }
