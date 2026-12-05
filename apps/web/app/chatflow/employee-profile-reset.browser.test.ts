@@ -8,6 +8,7 @@ import type {
   Browser,
   Locator,
 } from '../../../worker/node_modules/playwright-core/index.js';
+import { measureFixedDialog } from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -181,8 +182,8 @@ suite('U1 Rice reset controlled presentation', () => {
           '人设重置后，记忆、技能和工作场景依然保留。',
         ]);
         expect(await dialog.getByRole('list').count()).toBe(0);
-        const geometry = await dialog.evaluate((node) => {
-          const bounds = node.getBoundingClientRect();
+        const geometry = await measureFixedDialog(dialog);
+        const appearance = await dialog.evaluate((node) => {
           const title = getComputedStyle(node.querySelector('h2')!);
           const text = getComputedStyle(node.querySelector('p')!);
           const paint = getComputedStyle(node);
@@ -192,10 +193,6 @@ suite('U1 Rice reset controlled presentation', () => {
           const token = getComputedStyle(probe).color;
           probe.remove();
           return {
-            left: bounds.left,
-            right: document.documentElement.clientWidth - bounds.right,
-            width: bounds.width,
-            viewport: document.documentElement.clientWidth,
             title: [title.fontSize, title.lineHeight, title.fontWeight],
             text: [text.fontSize, text.lineHeight],
             color: paint.color,
@@ -204,16 +201,16 @@ suite('U1 Rice reset controlled presentation', () => {
             radius: paint.borderRadius,
           };
         });
-        expect(geometry.title).toEqual(['20px', '28px', '600']);
-        expect(geometry.text).toEqual(['15px', '26px']);
-        expect(geometry.color).toBe(geometry.token);
-        expect(geometry.background).not.toMatch(/rgba\([^)]*, 0\)/);
+        expect(appearance.title).toEqual(['20px', '28px', '600']);
+        expect(appearance.text).toEqual(['15px', '26px']);
+        expect(appearance.color).toBe(appearance.token);
+        expect(appearance.background).not.toMatch(/rgba\([^)]*, 0\)/);
         expect(await dialog.getAttribute('data-size')).toBe('confirm');
         expect(geometry.width).toBe(
-          width === 390 ? geometry.viewport - 32 : 528,
+          width === 390 ? geometry.viewportWidth - 32 : 528,
         );
         expect(geometry.left).toBeCloseTo(geometry.right, 0);
-        expect(geometry.radius).toBe('28px');
+        expect(appearance.radius).toBe('28px');
         const actions = await dialog.locator('footer button').all();
         expect(
           await actions[0]?.evaluate(
@@ -252,12 +249,11 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(back).not.toBeNull();
         expect(back!.width).toBe(width === 390 ? 44 : 32);
         expect(back!.height).toBe(width === 390 ? 44 : 32);
-        const box = await success.boundingBox();
-        expect(box).not.toBeNull();
+        const box = await measureFixedDialog(success);
         expect(await success.getAttribute('data-size')).toBe('default');
-        expect(box!.width).toBe(width === 390 ? geometry.viewport - 32 : 560);
-        expect(box!.x).toBeCloseTo((geometry.viewport - box!.width) / 2, 0);
-        expect(box!.y).toBeGreaterThanOrEqual(16);
+        expect(box.width).toBe(width === 390 ? box.viewportWidth - 32 : 560);
+        expect(box.left).toBeCloseTo((box.viewportWidth - box.width) / 2, 0);
+        expect(box.top).toBeGreaterThanOrEqual(16);
         await expect
           .poll(() =>
             success

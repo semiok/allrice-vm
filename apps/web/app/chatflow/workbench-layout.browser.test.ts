@@ -81,6 +81,7 @@ import type {
   Session,
 } from './chatflow-types';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
+import { measureFixedDialog } from '../../test/fixed-dialog-geometry';
 import { employeeHubErrorResponse } from '../../lib/employeehub/responses';
 import { EmployeeInstanceError } from '../../../../packages/database/src/employees/employee-instances.ts';
 import { layoutPreferenceKey } from './use-workbench-layout';
@@ -8905,15 +8906,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         ).toBe(true);
         expect(await picker.getByRole('radio').count()).toBe(10);
         const nameInput = picker.getByRole('textbox', { name: '员工名字' });
+        const createGeometry = await measureFixedDialog(picker);
         const createLayout = await picker.evaluate((node) => {
           const header = node.querySelector('h2')!,
             name = node.querySelector('input[data-employee-name]')!,
-            identity = name.closest('section')!,
-            rect = node.getBoundingClientRect();
+            identity = name.closest('section')!;
           return {
-            width: rect.width,
-            x: rect.x,
-            viewportWidth: document.documentElement.clientWidth,
             titleSize: getComputedStyle(header).fontSize,
             titleLineHeight: getComputedStyle(header).lineHeight,
             titleWeight: getComputedStyle(header).fontWeight,
@@ -8931,11 +8929,13 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         expect(createLayout.identityBackground).toBe('rgba(0, 0, 0, 0)');
         expect(createLayout.personaPadding).toBe('0px');
         expect(createLayout.personaBorder).toBe('0px');
-        expect(createLayout.width).toEqual(
-          pixelGeometry(width < 600 ? createLayout.viewportWidth - 32 : 560),
+        expect(createGeometry.width).toEqual(
+          pixelGeometry(width < 600 ? createGeometry.viewportWidth - 32 : 560),
         );
-        expect(createLayout.x).toEqual(
-          pixelGeometry((createLayout.viewportWidth - createLayout.width) / 2),
+        expect(createGeometry.left).toEqual(
+          pixelGeometry(
+            (createGeometry.viewportWidth - createGeometry.width) / 2,
+          ),
         );
         for (const field of ['员工名字', '使命', '工作方式'])
           expect(
