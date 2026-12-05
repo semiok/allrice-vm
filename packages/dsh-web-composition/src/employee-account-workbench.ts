@@ -42,6 +42,7 @@ import type {
   BrandMediaCalendar,
   BrandMediaOpeningSeed,
 } from './employee-brand-media-reads';
+import { bindEmployeeSessionKeepalive } from './employee-session-keepalive';
 import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
@@ -87,6 +88,7 @@ export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
   readonly initial: DEntrySelectionInput;
+  readonly sessionKeepaliveCapacity?: number;
   readonly loginSessionId?: string;
   /** Retire this document on a successful logout of its exact login session. */
   confirmLogout?(expectedSessionId: string): boolean;
@@ -223,6 +225,10 @@ export function bindEmployeeAccountWorkbench(
       const lifetime = new AbortController();
       const active = AbortSignal.any([lifetime.signal, port.signal]);
       if (active.aborted) return;
+      const keepalive = bindEmployeeSessionKeepalive(native, port, active);
+      native.provide('allriceEmployeeSessionKeepalive', {
+        setCapacity: keepalive.setCapacity,
+      });
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
       let selected: EmployeeAccountActiveRoot | null = null;
@@ -422,6 +428,7 @@ export function bindEmployeeAccountWorkbench(
       );
       function withdrawCurrent(preservePanel = false) {
         const withdraw = () => {
+          keepalive.clear();
           clearSelected?.();
           selected = null;
           withdrawn = true;
@@ -582,18 +589,26 @@ export function bindEmployeeAccountWorkbench(
         try {
           try {
             if (source === 'initial') native.layout.beginNavigation();
-            // Release the previous team's retain before rc.2 reuses this
-            // Session for the primary workspace.
-            if (previous.selected)
-              teamSidebar?.releaseForMain(previous.selected, nativeSessionId);
-            // Native panel subscribers can open a different plugin during
-            // reveal. The admitted browser root is already current then.
-            if (continuation) confirmSelection(signal);
-            reveal(() => native.uiWorkspace.openSession(id));
+            keepalive.open(previous.selected?.root, id, () => {
+              // Release the previous team's retain before rc.2 reuses this
+              // Session for the primary workspace.
+              if (previous.selected)
+                teamSidebar?.releaseForMain(previous.selected, nativeSessionId);
+              // Native panel subscribers can open a different plugin during
+              // reveal. The admitted browser root is already current then.
+              if (continuation) confirmSelection(signal);
+              reveal(() => {
+                continuation?.navigation.throwIfAborted();
+                if (!current() || activeRoot() !== root)
+                  throw new DOMException('Session unavailable', 'AbortError');
+                native.uiWorkspace.openSession(id);
+              });
+            });
           } catch (reason) {
             clearNext();
             if (selected?.signal === signal)
               ({ selected, clearSelected, withdrawn } = previous);
+            else if (selected !== previous.selected) previous.clearSelected?.();
             throw reason;
           }
           try {
