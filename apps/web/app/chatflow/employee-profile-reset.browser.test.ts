@@ -8,7 +8,10 @@ import type {
   Browser,
   Locator,
 } from '../../../worker/node_modules/playwright-core/index.js';
-import { measureFixedDialog } from '../../test/fixed-dialog-geometry';
+import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -60,6 +63,7 @@ suite('U1 Rice reset controlled presentation', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -182,7 +186,9 @@ suite('U1 Rice reset controlled presentation', () => {
           '人设重置后，记忆、技能和工作场景依然保留。',
         ]);
         expect(await dialog.getByRole('list').count()).toBe(0);
-        const geometry = await measureFixedDialog(dialog);
+        const geometry = await measureFixedDialog(dialog, {
+          simulateClassicScrollbar: width >= 600,
+        });
         const appearance = await dialog.evaluate((node) => {
           const title = getComputedStyle(node.querySelector('h2')!);
           const text = getComputedStyle(node.querySelector('p')!);
@@ -249,7 +255,9 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(back).not.toBeNull();
         expect(back!.width).toBe(width === 390 ? 44 : 32);
         expect(back!.height).toBe(width === 390 ? 44 : 32);
-        const box = await measureFixedDialog(success);
+        const box = await measureFixedDialog(success, {
+          simulateClassicScrollbar: width >= 600,
+        });
         expect(await success.getAttribute('data-size')).toBe('default');
         expect(box.width).toBe(width === 390 ? box.viewportWidth - 32 : 560);
         expect(box.left).toBeCloseTo((box.viewportWidth - box.width) / 2, 0);

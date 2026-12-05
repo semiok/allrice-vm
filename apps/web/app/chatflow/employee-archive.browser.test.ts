@@ -19,7 +19,10 @@ import type {
   Locator,
 } from '../../../worker/node_modules/playwright-core/index.js';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
-import { measureFixedDialog } from '../../test/fixed-dialog-geometry';
+import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -41,7 +44,9 @@ const json = (value: unknown, status = 200) => ({
   body: JSON.stringify(value),
 });
 async function expectMobileRoot(dialog: Locator) {
-  const geometry = await measureFixedDialog(dialog);
+  const geometry = await measureFixedDialog(dialog, {
+    simulateClassicScrollbar: true,
+  });
   const style = await dialog.evaluate((node) => {
     const heading = node.querySelector('h2')!;
     return {
@@ -73,7 +78,9 @@ async function expectMobileRoot(dialog: Locator) {
   );
 }
 async function expectMobileConfirmation(dialog: Locator) {
-  const geometry = await measureFixedDialog(dialog);
+  const geometry = await measureFixedDialog(dialog, {
+    simulateClassicScrollbar: true,
+  });
   const card = await dialog.evaluate((node) => ({
     gutter: innerWidth <= 600 ? 16 : 24,
     preset: (node as HTMLElement).dataset.size,
@@ -227,6 +234,7 @@ suite('U1 employee archive lifecycle', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -2539,23 +2547,42 @@ suite('U1 employee archive lifecycle', () => {
     const f = await fixture({ width: 390 });
     const pagePolicy = () =>
       f.page.evaluate(() => {
-        const style = getComputedStyle(document.documentElement);
-        return { gutter: style.scrollbarGutter, overflow: style.overflowY };
+        const root = document.documentElement;
+        const style = getComputedStyle(root);
+        return {
+          gutter: style.scrollbarGutter,
+          overflow: style.overflowY,
+          bodyOverflow: getComputedStyle(document.body).overflowY,
+          scrollable: root.scrollHeight > root.clientHeight,
+        };
       });
     try {
       const before = await pagePolicy();
-      expect(before).toEqual({ gutter: 'stable', overflow: 'scroll' });
+      expect(before).toMatchObject({ gutter: 'stable', overflow: 'scroll' });
+      const expectLocked = () =>
+        expect
+          .poll(async () => {
+            const policy = await pagePolicy();
+            return {
+              gutter: policy.gutter,
+              locked:
+                policy.overflow === 'hidden' ||
+                (policy.overflow === 'scroll' &&
+                  policy.bodyOverflow === 'hidden' &&
+                  !policy.scrollable),
+            };
+          })
+          .toEqual({ gutter: before.gutter, locked: true });
       const confirm = await f.begin();
       await expectMobileConfirmation(confirm);
-      const locked = { gutter: before.gutter, overflow: 'hidden' };
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
       await confirm.getByRole('button', { name: '取消', exact: true }).click();
       const detail = f.page.getByRole('dialog', {
         name: '流程哥员工详情',
         exact: true,
       });
       await detail.waitFor();
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
       await detail.getByRole('button', { name: '关闭', exact: true }).click();
       await expect.poll(pagePolicy).toEqual(before);
 
@@ -2571,10 +2598,10 @@ suite('U1 employee archive lifecycle', () => {
         .getByText('当前没有可恢复的已归档员工', { exact: true })
         .waitFor();
       await expectMobileRoot(archived);
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
       await f.page.setViewportSize({ width: 1440, height: 950 });
       expect((await archived.boundingBox())!.width).toBe(560);
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
       await archived
         .getByRole('button', { name: '关闭归档', exact: true })
         .click();

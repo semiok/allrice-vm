@@ -30,7 +30,10 @@ import type {
   Locator,
 } from '../../../worker/node_modules/playwright-core/index.js';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
-import { measureFixedDialog } from '../../test/fixed-dialog-geometry';
+import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -97,6 +100,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -1021,7 +1025,9 @@ suite('U1 Rice full persona from the real employee entry', () => {
         });
         expect(layout.dialog.bottom - layout.footer.bottom).toBe(1);
         expect(layout.preset).toBe('default');
-        const geometry = await measureFixedDialog(editor);
+        const geometry = await measureFixedDialog(editor, {
+          simulateClassicScrollbar: width >= 600,
+        });
         expect(geometry.width).toBe(
           width < 600 ? geometry.viewportWidth - 32 : 560,
         );

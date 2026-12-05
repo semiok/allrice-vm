@@ -52,7 +52,10 @@ import type {
 } from '../../../worker/node_modules/playwright-core/index.js';
 import type { Session, Workspace } from './chatflow-types';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
-import { measureFixedDialog } from '../../test/fixed-dialog-geometry';
+import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
 import {
   skillTestCatalog,
   skillTestCatalogAfter,
@@ -210,6 +213,7 @@ suite('U1 mounted employee Workflow host', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -3029,7 +3033,9 @@ suite('U1 mounted employee Workflow host', () => {
             .click();
           await root.waitFor({ state: 'detached' });
           const employee = await f.openEmployeeDetails();
-          const employeeGeometry = await measureFixedDialog(employee);
+          const employeeGeometry = await measureFixedDialog(employee, {
+            simulateClassicScrollbar: width >= 600,
+          });
           const employeeAppearance = await employee.evaluate((node) => {
             const style = getComputedStyle(node),
               title = getComputedStyle(node.querySelector('h2')!),
