@@ -53,6 +53,7 @@ import {
 } from './account-capabilities/registry.js';
 import type { ReadAccountToolLease } from './account-capabilities/team-lease.js';
 import {
+  accountDisclosurePolicy,
   projectedBrandCompactions,
   readAccountToolDisclosure,
   type AccountToolDisclosure,
@@ -125,7 +126,9 @@ function withoutHumanAccountTools(
         afterRestrictedCall = false;
       if (message.id && disclosure?.hidden.has(message.id)) return [];
       if (message.role === 'assistant') {
-        const derived = afterRestrictedCall;
+        const projected =
+          message.id && disclosure?.projectedReplies.has(message.id);
+        const derived = !projected && afterRestrictedCall;
         removedCalls.clear();
         const content = message.content.filter((block) => {
           if (block.type !== 'tool-call' || (!derived && keep(block)))
@@ -133,7 +136,7 @@ function withoutHumanAccountTools(
           removedCalls.add(block.id);
           return false;
         });
-        afterRestrictedCall ||= removedCalls.size > 0;
+        afterRestrictedCall = !projected && (derived || removedCalls.size > 0);
         if (derived) return [];
         if (!removedCalls.size) return [message];
         const { provider, model } = message.source;
@@ -1058,7 +1061,7 @@ export function installAccountEmployeeToolGuard(
     }
   >();
   const readTeamHistory =
-    readToolLease &&
+    (readToolLease || options.appendAccountHistory) &&
     observeAccountTeamHistory(
       ctx,
       options.appendAccountHistory,
@@ -1731,7 +1734,6 @@ export function installAccountEmployeeToolGuard(
               protectedHistory,
               requiresHumanAccountInput,
               protectGoalHistory ? 'goal' : 'human-tools',
-              turn === 'mixed' && !request.purpose,
             )
           : undefined,
       );
@@ -2179,14 +2181,15 @@ export function installAccountEmployeeToolGuard(
             if (!session || !history || request.purpose === 'session-title')
               return;
             const protectedKinds: DisclosureKind[] = [];
-            if (request.purpose === 'compaction') {
-              if (protectedHistory) {
-                protectedKinds.push('human-tools');
-                if (protectGoalHistory) protectedKinds.push('goal');
-              }
-              if (projectedBrandCompactions.has(final))
-                protectedKinds.push('brand-media');
+            if (protectedHistory && (special || turn === 'mixed')) {
+              protectedKinds.push('human-tools');
+              if (protectGoalHistory) protectedKinds.push('goal');
             }
+            if (
+              request.purpose === 'compaction' &&
+              projectedBrandCompactions.has(final)
+            )
+              protectedKinds.push('brand-media');
             const teamTools =
               active && finalTeam?.length
                 ? {
@@ -2219,8 +2222,12 @@ export function installAccountEmployeeToolGuard(
             if (record)
               options.appendAccountHistory?.(
                 session,
-                record.phase === 'compaction' && protectedKinds.length
-                  ? { ...record, protectedKinds }
+                record.phase !== 'relay' && protectedKinds.length
+                  ? {
+                      ...record,
+                      protectedKinds,
+                      disclosurePolicy: accountDisclosurePolicy,
+                    }
                   : record,
               );
           },

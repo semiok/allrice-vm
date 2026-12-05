@@ -12,6 +12,7 @@ import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-g
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { Context } from '@deepseek-ai/cordis';
+import { GoalId } from '@deepseek-ai/dsh-goal';
 import {
   createAssistantMessage,
   createSystemMessage,
@@ -21,7 +22,10 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { createScope } from '@deepseek-ai/dsh-scope';
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore, {
+  appendPluginRecord,
+  SessionId,
+} from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -42,7 +46,12 @@ import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { createAccountBrandMedia } from './account-brand-media.js';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
-import { readAccountToolDisclosure } from './account-capabilities/tool-disclosure.js';
+import {
+  accountDisclosurePolicy,
+  accountHistoryRecord,
+  readAccountToolDisclosure,
+  type DisclosureKind,
+} from './account-capabilities/tool-disclosure.js';
 
 async function createToolRuntime() {
   const ctx = new Context();
@@ -226,13 +235,27 @@ it.each(['schedule', 'human'] as const)(
           session.append('user/message', input, append);
         }
       }
+      function projectedStep(
+        turn: number,
+        step: number,
+        protectedKinds: readonly DisclosureKind[],
+      ) {
+        const start = session.append('step/start', { turn, step });
+        appendPluginRecord(session, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: start.seq,
+          claims: {},
+          disclosurePolicy: accountDisclosurePolicy,
+          protectedKinds,
+        });
+      }
       const reply = createAssistantMessage({
         source: { provider: 'openai', model: 'fixture' },
         content: [{ type: 'text', text: 'Report and its memory-derived note' }],
       });
       const publicReply = createAssistantMessage({
         source: { provider: 'openai', model: 'fixture' },
-        content: [{ type: 'text', text: 'Independent schedule result' }],
+        content: [{ type: 'text', text: 'Independent automatic result' }],
       });
       session.append('turn/start', { turn: 1 });
       acceptMixedInputs();
@@ -250,10 +273,18 @@ it.each(['schedule', 'human'] as const)(
         compactionId,
         turn: 1,
       });
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'compaction',
+        anchor: opened.seq,
+        claims: {},
+        protectedKinds: ['human-tools', 'goal'],
+      });
       const shadowedRange = { start: original.seq, end: original.seq };
       const summary = session.append('compaction/summary', {
         compactionId,
         summary: [...checkpoint.content],
+        rawOutput: [...checkpoint.content],
+        llmStreamCall: true,
         shadowedRange,
         shadowedSeqs: [original.seq],
         shadowedTokenCount: 1,
@@ -271,21 +302,76 @@ it.each(['schedule', 'human'] as const)(
       session.append('compaction/end', { compactionId, turn: 1 });
       session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
       session.append('turn/start', { turn: 2 });
-      session.append('user/message', reminder(), append);
+      const goal = createUserMessage({
+        content: [{ type: 'text', text: 'Continue the Goal' }],
+        source: {
+          kind: 'goal',
+          goalId: GoalId('legacy-goal'),
+          round: 1,
+          revision: 1,
+        },
+      });
+      session.append('user/message', goal, append);
+      const oldGoalReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          { type: 'text', text: 'Follows the earlier memory-derived note' },
+        ],
+      });
+      session.append('step/start', { turn: 2, step: 1 });
       session.append(
         'assistant/message',
-        { message: publicReply, turn: 2, step: 1, stream: [] },
+        { message: oldGoalReply, turn: 2, step: 1, stream: [] },
         append,
       );
+      session.append('step/end', { turn: 2, step: 1 });
+      projectedStep(2, 2, ['goal', 'human-tools']);
+      session.append(
+        'assistant/message',
+        { message: publicReply, turn: 2, step: 2, stream: [] },
+        append,
+      );
+      session.append('step/end', { turn: 2, step: 2 });
       session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
       const prior = session.snapshotEvents();
       for (const kind of ['goal', 'human-tools'] as const) {
         expect(
           readAccountToolDisclosure(prior, () => false, kind).hidden,
-        ).toEqual(new Set([reply.id, checkpoint.id]));
+        ).toEqual(new Set([reply.id, checkpoint.id, oldGoalReply.id]));
       }
       session.append('turn/start', { turn: 3 });
       acceptMixedInputs();
+      const deniedCallId = ToolCallId('denied-memory');
+      const deniedCall = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            name: 'mcp__allrice__memory_read',
+            id: deniedCallId,
+            arguments: '{}',
+          },
+        ],
+      });
+      const deniedResult = createToolResultMessage({
+        callId: deniedCallId,
+        isError: true,
+        content: [
+          { type: 'text', text: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+        ],
+      });
+      projectedStep(3, 1, ['human-tools']);
+      session.append(
+        'assistant/message',
+        { message: deniedCall, turn: 3, step: 1, stream: [] },
+        append,
+      );
+      session.append(
+        'tool/result',
+        { message: deniedResult, turn: 3, step: 1 },
+        append,
+      );
+      session.append('step/end', { turn: 3, step: 1 });
       const callId = ToolCallId('current-schedule-list');
       const call = createAssistantMessage({
         source: { provider: 'openai', model: 'fixture' },
@@ -303,14 +389,15 @@ it.each(['schedule', 'human'] as const)(
         isError: false,
         content: [{ type: 'text', text: 'Current schedule list' }],
       });
+      projectedStep(3, 2, ['human-tools']);
       session.append(
         'assistant/message',
-        { message: call, turn: 3, step: 1, stream: [] },
+        { message: call, turn: 3, step: 2, stream: [] },
         append,
       );
       session.append(
         'tool/result',
-        { message: result, turn: 3, step: 1 },
+        { message: result, turn: 3, step: 2 },
         append,
       );
       ctx.provide('sessionController', {
@@ -331,7 +418,15 @@ it.each(['schedule', 'human'] as const)(
         provider: 'openai',
         model: 'fixture',
         sessionId: session.id,
-        messages: [checkpoint, publicReply, call, result],
+        messages: [
+          checkpoint,
+          oldGoalReply,
+          publicReply,
+          deniedCall,
+          deniedResult,
+          call,
+          result,
+        ],
       } satisfies GenerateOptions;
       const compaction = { ...request, purpose: 'compaction' as const };
       expect((await prepare(compaction))?.request ?? compaction).toBe(

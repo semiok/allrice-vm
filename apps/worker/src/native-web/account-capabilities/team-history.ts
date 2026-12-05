@@ -17,6 +17,7 @@ import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import { isAccountAntCollabTool } from '../account-ant-collab.js';
 import { isSubagentTool } from './registry.js';
 import {
+  accountDisclosurePolicy,
   accountHistoryRecord,
   type DisclosureKind,
 } from './tool-disclosure.js';
@@ -87,6 +88,7 @@ export type AccountHistoryRecord =
       teamTools?: OfferedTools;
       subagentTools?: OfferedTools;
       protectedKinds?: readonly DisclosureKind[];
+      disclosurePolicy?: typeof accountDisclosurePolicy;
     }
   | {
       phase: 'relay';

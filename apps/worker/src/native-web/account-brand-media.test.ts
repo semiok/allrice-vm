@@ -28,6 +28,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import {
+  accountDisclosurePolicy,
   accountHistoryRecord,
   readAccountToolDisclosure,
 } from './account-capabilities/tool-disclosure.js';
@@ -474,6 +475,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
         phase: 'compaction',
         anchor: opened.seq,
         claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
         protectedKinds: ['brand-media'],
       });
       const data = {

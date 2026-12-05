@@ -6,10 +6,12 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 export type AccountToolDisclosure = Readonly<{
   boundaries: ReadonlySet<string>;
   hidden: ReadonlySet<string>;
+  projectedReplies: ReadonlySet<string>;
 }>;
 
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
+export const accountDisclosurePolicy = 1;
 export const projectedBrandCompactions = new WeakSet<GenerateOptions>();
 
 export function isNativeCompactionRecord(
@@ -34,10 +36,10 @@ export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
   restricts: (name: string, args: string) => boolean,
   kind: DisclosureKind = 'brand-media',
-  keepCurrentMixedReplies = false,
 ): AccountToolDisclosure {
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
+  const projectedReplies = new Set<string>();
   const restrictedSequences = new Set<number>();
   const calls = new Map<string, boolean>();
   const toolResults = new Map<number, boolean>();
@@ -46,20 +48,16 @@ export function readAccountToolDisclosure(
     number,
     { anchor: number; compactionId: string }
   >();
-  const currentTurn = keepCurrentMixedReplies
-    ? events.findLast(
-        ({ type }) => type === 'turn/start' || type === 'turn/end',
-      )
-    : undefined;
   let compacting:
     { anchor: number; compactionId: string; projected: boolean } | undefined;
+  let step:
+    | { anchor: number; turn: number; index: number; projected: boolean }
+    | undefined;
   let afterRestrictedCall: boolean = false;
   let firstInput = true;
   let humanInput = false;
-  let scheduledInput = false;
+  let automation: 'schedule' | 'goal' | undefined;
   let memoryOffered = false;
-  let inCurrentTurn = false;
-  let currentMixed = false;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
     restrictedSequences.add(sequence);
@@ -72,33 +70,48 @@ export function readAccountToolDisclosure(
       data: unknown;
     };
     if (
-      compacting &&
       pluginEvent.type === accountHistoryRecord &&
       pluginEvent.ignorable &&
       pluginEvent.data &&
       typeof pluginEvent.data === 'object'
     ) {
-      const { phase, anchor, protectedKinds } = pluginEvent.data as Record<
-        string,
-        unknown
-      >;
+      const { phase, anchor, protectedKinds, disclosurePolicy } =
+        pluginEvent.data as Record<string, unknown>;
       if (
-        phase === 'compaction' &&
-        anchor === compacting.anchor &&
+        disclosurePolicy === accountDisclosurePolicy &&
         Array.isArray(protectedKinds) &&
         protectedKinds.includes(kind)
-      )
-        compacting.projected = true;
+      ) {
+        if (
+          phase === 'compaction' &&
+          compacting &&
+          anchor === compacting.anchor
+        )
+          compacting.projected = true;
+        if (phase === 'assistant' && step && anchor === step.anchor)
+          step.projected = true;
+      }
     }
     switch (event.type) {
       case 'turn/start':
         firstInput = true;
         afterRestrictedCall = false;
         humanInput = false;
-        scheduledInput = false;
-        inCurrentTurn = event === currentTurn;
-        currentMixed = false;
+        automation = undefined;
+        step = undefined;
         calls.clear();
+        break;
+      case 'step/start':
+        step = {
+          anchor: event.seq,
+          turn: event.data.turn,
+          index: event.data.step,
+          projected: false,
+        };
+        break;
+      case 'step/end':
+      case 'turn/end':
+        step = undefined;
         break;
       case 'request/header':
         memoryOffered = Boolean(
@@ -139,7 +152,7 @@ export function readAccountToolDisclosure(
             afterRestrictedCall = true;
           firstInput = false;
         } else if (inputKind === 'schedule' || inputKind === 'goal') {
-          scheduledInput ||= inputKind === 'schedule';
+          automation = inputKind;
           if (firstInput) boundaries.add(id);
           firstInput = false;
         } else if (
@@ -176,22 +189,31 @@ export function readAccountToolDisclosure(
           )
             hide(id, event.seq);
         }
-        if (inCurrentTurn && !currentMixed && humanInput && scheduledInput) {
-          // The live co-adopted request projects the older private history,
-          // and Host no longer adds a memory index to this mixed turn.
-          currentMixed = true;
-          afterRestrictedCall = false;
-        }
         break;
       }
       case 'assistant/message': {
         const { id, content } = event.data.message;
+        const proof =
+          step?.projected &&
+          step.turn === event.data.turn &&
+          step.index === event.data.step
+            ? step
+            : undefined;
+        if (proof) {
+          projectedReplies.add(id);
+          proof.projected = false;
+        }
+        // Older automation had access to earlier input. A real projected
+        // dispatch establishes that this reply did not receive that history.
         const derived: boolean =
-          afterRestrictedCall ||
-          (kind === 'human-tools' &&
-            humanInput &&
-            !currentMixed &&
-            (memoryOffered || scheduledInput));
+          !proof &&
+          (afterRestrictedCall ||
+            (kind === 'human-tools' &&
+              humanInput &&
+              (memoryOffered || automation === 'schedule')) ||
+            (kind !== 'brand-media' &&
+              automation !== undefined &&
+              restrictedSequences.size > 0));
         if (derived) hide(id, event.seq);
         calls.clear();
         let restricted = false;
@@ -203,8 +225,8 @@ export function readAccountToolDisclosure(
           calls.set(block.id, Boolean(calls.get(block.id) || privateCall));
           repeated.set(block.name, privateCall);
         }
-        afterRestrictedCall = derived || restricted;
-        if (afterRestrictedCall) restrictedSequences.add(event.seq);
+        afterRestrictedCall = derived || (restricted && !proof);
+        if (derived || restricted) restrictedSequences.add(event.seq);
         break;
       }
       case 'tool/result': {
@@ -226,5 +248,5 @@ export function readAccountToolDisclosure(
       }
     }
   }
-  return { boundaries, hidden };
+  return { boundaries, hidden, projectedReplies };
 }
