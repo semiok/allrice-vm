@@ -29,6 +29,7 @@ function latch() {
 }
 
 const inForeground = (work: () => Promise<DiskPoolRefill>) => work();
+const assertRefillSettled = async () => {};
 
 it('asks the active anonymous refill to yield and joins it before confirming pause or close', async () => {
   const hold = latch();
@@ -39,10 +40,12 @@ it('asks the active anonymous refill to yield and joins it before confirming pau
     return 'settled' as const;
   });
   const yieldForMaintenance = vi.fn(inForeground);
+  const check = vi.fn(assertRefillSettled);
   const owner = startProductionAccountDiskPoolRefill({
     lifetime: new AbortController().signal,
     refill,
     inForeground: yieldForMaintenance,
+    assertRefillSettled: check,
     observe: vi.fn(),
   });
   try {
@@ -54,10 +57,12 @@ it('asks the active anonymous refill to yield and joins it before confirming pau
     const closing = owner.close().then(settled);
     expect(active?.aborted).toBe(true);
     await Promise.resolve();
+    expect(check).not.toHaveBeenCalled();
     expect(paused).not.toHaveBeenCalled();
     expect(settled).not.toHaveBeenCalled();
     hold.resolve();
     await Promise.all([pausing, closing]);
+    expect(check).toHaveBeenCalledOnce();
     expect(paused).toHaveBeenCalledOnce();
     expect(settled).toHaveBeenCalledOnce();
   } finally {
@@ -86,6 +91,7 @@ it('keeps the yield and pause in place after the maintenance wait expires', asyn
         yielding = false;
       }
     },
+    assertRefillSettled,
     observe: vi.fn(),
   });
   try {
@@ -120,6 +126,7 @@ it('does not restart refill after an unconfirmed account pool cleanup', async ()
     lifetime: new AbortController().signal,
     refill,
     inForeground,
+    assertRefillSettled,
     observe,
   });
   await expect(owner.close()).rejects.toBe(failure);
@@ -138,6 +145,7 @@ it('preserves an independent pool-lock error after host close cancels the refill
       throw failure;
     },
     inForeground,
+    assertRefillSettled,
     observe,
   });
   const closing = owner.close();
@@ -147,59 +155,35 @@ it('preserves an independent pool-lock error after host close cancels the refill
   expect(observe).toHaveBeenCalledExactlyOnceWith('cleanup-incomplete');
 });
 
-it('refuses maintenance after a fill-lock error until refill confirms settlement', async () => {
+it('returns the maintenance deadline while the ledger check is still unwinding', async () => {
   const hold = latch();
-  const error = Error('fill owner SQL connection lost');
-  const refill = vi
-    .fn(async (): Promise<DiskPoolRefill> => 'settled')
-    .mockImplementationOnce(async () => {
-      await hold.promise;
-      throw error;
-    })
-    .mockResolvedValueOnce('retry');
+  const checking = latch();
+  const exited = latch();
+  const wait = new AbortController();
+  const expired = Error('maintenance wait expired');
   const owner = startProductionAccountDiskPoolRefill({
     lifetime: new AbortController().signal,
-    refill,
+    refill: async () => 'settled',
     inForeground,
-    observe: vi.fn(),
-  });
-  const signal = new AbortController().signal;
-  try {
-    const pausing = owner.pause(signal);
-    hold.resolve();
-    await expect(pausing).rejects.toBe(error);
-    owner.resume();
-    await turn();
-    expect(refill).toHaveBeenCalledTimes(2);
-    await expect(owner.pause(signal)).rejects.toBe(error);
-    owner.resume();
-    await turn();
-    expect(refill).toHaveBeenCalledTimes(3);
-    await expect(owner.pause(signal)).resolves.toBeUndefined();
-  } finally {
-    hold.resolve();
-    await owner.close();
-  }
-});
-
-it('refuses maintenance when the pool observed a previously interrupted fill', async () => {
-  const hold = latch();
-  const owner = startProductionAccountDiskPoolRefill({
-    lifetime: new AbortController().signal,
-    async refill() {
-      await hold.promise;
-      owner.noteInterruptedFill();
-      return 'retry';
+    async assertRefillSettled(signal) {
+      checking.resolve();
+      try {
+        await hold.promise;
+        signal.throwIfAborted();
+      } finally {
+        exited.resolve();
+      }
     },
-    inForeground,
     observe: vi.fn(),
   });
   try {
-    const pausing = owner.pause(new AbortController().signal);
-    hold.resolve();
-    await expect(pausing).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    const pausing = owner.pause(wait.signal);
+    await checking.promise;
+    wait.abort(expired);
+    await expect(pausing).rejects.toBe(expired);
   } finally {
     hold.resolve();
+    await exited.promise;
     await owner.close();
   }
 });
@@ -211,6 +195,7 @@ it('parks a full anonymous pool until a claim requests refill', async () => {
     lifetime: new AbortController().signal,
     refill,
     inForeground,
+    assertRefillSettled,
     observe: vi.fn(),
   });
   try {

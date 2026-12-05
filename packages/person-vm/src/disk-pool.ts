@@ -683,6 +683,20 @@ export class PersonVmDiskPool {
     return 'continue' as const;
   }
 
+  /** Confirm the durable stock state after the local refill loop is paused. */
+  async assertRefillSettled(signal: AbortSignal) {
+    const settled = await this.locks.withLock('fill', signal, async (fill) => {
+      const { slots } = await this.ledger.read(fill.signal);
+      await fill.assertOwned();
+      // A failed seed can leave an anonymous disk in quarantine even when
+      // the refill loop can retry other slots.
+      return !slots.some(
+        ({ entry }) => entry?.state === 'quarantined' || unsettledFill(entry),
+      );
+    });
+    if (settled !== true) incomplete();
+  }
+
   async refill(signal: AbortSignal): Promise<DiskPoolRefill> {
     const options = this.options;
     if (!options) return 'settled';

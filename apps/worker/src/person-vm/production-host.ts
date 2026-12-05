@@ -908,8 +908,6 @@ export function createProductionPersonVmHost(input: {
         store.diskPoolLocks(diskRoot),
         (event) => {
           console.warn('[person-vm.disk-pool]', event);
-          if (event.event === 'interrupted-fill')
-            accountDiskPool?.noteInterruptedFill();
           if (
             event.event === 'claim-started' ||
             event.event === 'claim-bound' ||
@@ -1909,6 +1907,7 @@ export function createProductionPersonVmHost(input: {
           lifetime,
           refill: (signal) => diskPool.refill(signal),
           inForeground: (work) => diskPool.inForeground(work),
+          assertRefillSettled: (signal) => diskPool.assertRefillSettled(signal),
           observe: (event) =>
             console.warn('[person-vm.account-disk-pool]', event),
         });

@@ -80,6 +80,7 @@ export function startProductionAccountDiskPoolRefill(input: {
   lifetime: AbortSignal;
   refill(signal: AbortSignal): Promise<DiskPoolRefill>;
   inForeground(work: () => Promise<DiskPoolRefill>): Promise<DiskPoolRefill>;
+  assertRefillSettled(signal: AbortSignal): Promise<void>;
   observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
 }) {
   const stop = new AbortController();
@@ -88,14 +89,10 @@ export function startProductionAccountDiskPoolRefill(input: {
   let requested = true;
   let wake: (() => void) | undefined;
   let current: Promise<DiskPoolRefill> | undefined;
-  let unconfirmedRefill: { error: unknown } | undefined;
   let failedClose: { error: unknown } | undefined;
   async function refill() {
     try {
-      const result = await input.refill(signal);
-      // A retry can mean the previous fill still has an unresolved slot.
-      if (result !== 'retry') unconfirmedRefill = undefined;
-      return result;
+      return await input.refill(signal);
     } catch (error) {
       if (
         signal.aborted &&
@@ -109,7 +106,6 @@ export function startProductionAccountDiskPoolRefill(input: {
         failedClose = { error };
         throw error;
       }
-      unconfirmedRefill = { error };
       input.observe('prepare-failed');
       return 'retry' as const;
     }
@@ -160,32 +156,30 @@ export function startProductionAccountDiskPoolRefill(input: {
       wake?.();
       if (failedClose) throw failedClose.error;
       const refill = current;
-      if (refill) {
+      const settling = (async () => {
         // Yield at the same checkpoints as a first account open. Keep this
         // request alive through detach and ledger settlement, even if the
         // maintenance caller times out. Aborting APFS create after the key
         // write could leave a disk without the receipt needed to retire it.
-        const settling = input.inForeground(() => refill);
-        await new Promise<void>((resolve, reject) => {
-          const abort = addAbortListener(wait, () => reject(wait.reason));
-          const finish = () => abort[Symbol.dispose]();
-          void settling.then(
-            () => {
-              finish();
-              resolve();
-            },
-            (error: unknown) => {
-              finish();
-              reject(error);
-            },
-          );
-        });
-      }
+        if (refill) await input.inForeground(() => refill);
+        wait.throwIfAborted();
+        await input.assertRefillSettled(wait);
+      })();
+      await new Promise<void>((resolve, reject) => {
+        const abort = addAbortListener(wait, () => reject(wait.reason));
+        const finish = () => abort[Symbol.dispose]();
+        void settling.then(
+          () => {
+            finish();
+            resolve();
+          },
+          (error: unknown) => {
+            finish();
+            reject(error);
+          },
+        );
+      });
       wait.throwIfAborted();
-      if (unconfirmedRefill) throw unconfirmedRefill.error;
-    },
-    noteInterruptedFill() {
-      unconfirmedRefill ??= { error: new PersonVmError('CLEANUP_INCOMPLETE') };
     },
     requestRefill,
     resume() {
