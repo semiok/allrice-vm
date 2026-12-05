@@ -4459,6 +4459,7 @@ suite(
                   readImmutableBundleFor: unexpectedOwnerOperation,
                   readNativeRootWakeFor: unexpectedOwnerOperation,
                   readNativeAttemptFor: unexpectedOwnerOperation,
+                  withNativeModelFirstWrite: unexpectedOwnerOperation,
                   observeNativeSearchCallFor: unexpectedOwnerOperation,
                   readVocationalFilesFor: unexpectedOwnerOperation,
 
@@ -4472,6 +4473,7 @@ suite(
                   readScheduleCatalog: unexpectedOwnerOperation,
                   readScheduleSnapshot: unexpectedOwnerOperation,
                   readScheduleDelivery: unexpectedOwnerOperation,
+                  scheduleWriteGuard: unexpectedOwnerOperation,
                   watchScheduleChanges: unexpectedOwnerOperation,
                   runSchedule: unexpectedOwnerOperation,
                   retireAfterJobExit: unexpectedOwnerOperation,

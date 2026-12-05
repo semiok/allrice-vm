@@ -1,4 +1,8 @@
-import { awaitAccountAuthorityRead } from '../../d-entry/account-stream-authority.js';
+import {
+  AccountAuthorityLeaseBusy,
+  awaitAccountAuthorityRead,
+} from '../../d-entry/account-stream-authority.js';
+import { lockAccountSchedule } from '../../native-web/production-account-schedules.js';
 import {
   boundBusinessFirstWrite,
   type BusinessTransaction,
@@ -56,6 +60,7 @@ import type {
 import {
   assertOwnerSchedule,
   scheduledRunId,
+  withPreparedOwnerSchedule,
 } from '../production-scheduled-model.js';
 import {
   deferredPromptFact,
@@ -124,6 +129,9 @@ type Installed = Awaited<
   >;
   withScheduledDispatch: NonNullable<
     ModelGatewayAuthority['withScheduledDispatch']
+  >;
+  withFirstWritePreparation: NonNullable<
+    ModelGatewayAuthority['withFirstWritePreparation']
   >;
   withGoalDispatch: NonNullable<ModelGatewayAuthority['withGoalDispatch']>;
   deliverySignal(call: ModelCallBinding): AbortSignal;
@@ -194,6 +202,10 @@ export function createProductionNativeModelExecution(
       async assertCall(call, signal) {
         if (!installed) return reject();
         await installed.assertCall(call, signal);
+      },
+      async withFirstWritePreparation(call, signal, send) {
+        if (!installed) return reject();
+        return installed.withFirstWritePreparation(call, signal, send);
       },
       async withScheduledDispatch(call, signal, dispatch, transaction) {
         if (!installed) return reject();
@@ -1417,10 +1429,14 @@ export function createProductionNativeModelExecution(
             return reject();
         }
       }
-      const assertCallRoute = (call: ModelCallBinding, signal: AbortSignal) =>
+      const assertCallRoute = (
+        call: ModelCallBinding,
+        signal: AbortSignal,
+        transaction?: BusinessTransaction,
+      ) =>
         input.scoped
-          ? input.scoped.assertCurrent(call, signal)
-          : input.assertRouteCurrent(signal);
+          ? input.scoped.assertCurrent(call, signal, transaction)
+          : input.assertRouteCurrent(signal, transaction);
       async function readAuthorizedCall(
         call: ModelCallBinding,
         signal: AbortSignal,
@@ -1435,7 +1451,7 @@ export function createProductionNativeModelExecution(
             JSON.stringify(call) !== JSON.stringify(owned.call)
           )
             return reject();
-          await assertCallRoute(call, active);
+          await assertCallRoute(call, active, transaction);
           if (owned.persisted)
             await assertPersistedExecution(
               call,
@@ -1512,7 +1528,7 @@ export function createProductionNativeModelExecution(
             profile.owner.modelAdapterId !== call.native.profile
           )
             return reject();
-          const route = await assertCallRoute(call, active);
+          const route = await assertCallRoute(call, active, transaction);
           if (owned.scheduled && checkpoint !== 'before-wire') {
             const final = AbortSignal.any([active, route, profile.revoked]);
             await assertOwnerSchedule(
@@ -1545,6 +1561,48 @@ export function createProductionNativeModelExecution(
           await awaitAccountAuthorityRead(signal, read);
         else await read();
       }
+
+      const withFirstWritePreparation: Installed['withFirstWritePreparation'] =
+        (call, signal, send) =>
+          run(signal, async (active) => {
+            const owned = calls.get(call.native.callId);
+            const account = owned?.account;
+            if (
+              !owned ||
+              !account ||
+              (!owned.scheduled && !account.withTeamFirstWrite)
+            )
+              return send();
+            if (
+              !owned.delivery ||
+              !owned.persisted ||
+              JSON.stringify(call) !== JSON.stringify(owned.call)
+            )
+              return reject();
+            const current = AbortSignal.any([
+              active,
+              owned.delivery,
+              account.guest.revoked,
+              ...(account.taskRuntimeRevoked
+                ? [account.taskRuntimeRevoked]
+                : []),
+            ]);
+            await account.assertAdmission(current);
+            const write = () => {
+              current.throwIfAborted();
+              if (calls.get(call.native.callId) !== owned) return reject();
+              return account.withTeamFirstWrite?.(current, send) ?? send();
+            };
+            if (!owned.scheduled) return write();
+            await withPreparedOwnerSchedule(
+              account.guest,
+              (checking) => account.assertHostCurrent(checking),
+              call.native.sessionId,
+              owned.scheduled,
+              current,
+              write,
+            );
+          });
 
       const withGoalDispatch: Installed['withGoalDispatch'] = (
         call,
@@ -1636,20 +1694,54 @@ export function createProductionNativeModelExecution(
             current: AbortSignal,
             tx?: BusinessTransaction,
           ) => {
-            const observe = (checking: AbortSignal) => verify(checking, tx);
-            await assertOwnerSchedule(
-              profile.owner,
-              observe,
-              call.native.sessionId,
-              owned.scheduled!,
-              current,
-            );
-            await observe(current);
-            const lockTeam = owned.account?.lockPluginModelDispatch;
-            if (!lockTeam) return dispatch(current);
-            if (!tx) return reject();
-            const assertCurrent = await lockTeam(current, tx);
-            await dispatch(current, assertCurrent ?? undefined);
+            const scheduleReading = new AbortController();
+            try {
+              let scheduleWriteCurrent: (() => boolean) | undefined;
+              if (owned.account) {
+                if (!tx) return reject();
+                const ids = new Set(
+                  owned.scheduled!.flatMap(({ scheduleIds }) => scheduleIds),
+                );
+                for (const id of [...ids].sort())
+                  if (
+                    !(await lockAccountSchedule(
+                      tx,
+                      call.vm,
+                      call.native.sessionId,
+                      id,
+                    ))
+                  )
+                    throw new AccountAuthorityLeaseBusy();
+                scheduleWriteCurrent = owned.account.guest.scheduleWriteGuard?.(
+                  call.native.sessionId,
+                  ids,
+                  scheduleReading.signal,
+                );
+                if (scheduleWriteCurrent?.() === false)
+                  throw new AccountAuthorityLeaseBusy();
+              }
+              const observe = (checking: AbortSignal) => verify(checking, tx);
+              await assertOwnerSchedule(
+                profile.owner,
+                observe,
+                call.native.sessionId,
+                owned.scheduled!,
+                current,
+              );
+              await observe(current);
+              const lockTeam = owned.account?.lockPluginModelDispatch;
+              if (lockTeam && !tx) return reject();
+              const assertPluginCurrent = await (tx && lockTeam?.(current, tx));
+              const assertCurrent = () => {
+                if (scheduleWriteCurrent?.() === false)
+                  throw new AccountAuthorityLeaseBusy();
+                assertPluginCurrent?.();
+              };
+              assertCurrent();
+              await dispatch(current, assertCurrent);
+            } finally {
+              scheduleReading.abort();
+            }
           };
           if (owned.business) {
             if (transaction && !tx) return reject();
@@ -2545,6 +2637,7 @@ export function createProductionNativeModelExecution(
           );
         },
         assertCall,
+        withFirstWritePreparation,
         withScheduledDispatch,
         withGoalDispatch,
         confirmStopped: input.confirmTransportStopped,

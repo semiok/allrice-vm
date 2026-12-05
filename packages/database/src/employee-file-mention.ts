@@ -6,7 +6,10 @@ import {
   type EmployeeFileMentionPin,
   type RequestContext,
 } from '@allrice/contracts';
-import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
+import {
+  withDedicatedCallerTransaction,
+  withDedicatedCallerWriter,
+} from './business-runtime/caller-transaction.ts';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
@@ -139,14 +142,15 @@ export async function withEmployeeFileMentions<T>(
   body: (
     files: (Awaited<ReturnType<typeof requireOriginal>> | null)[],
     tx: Sql,
+    active: AbortSignal,
   ) => Promise<T>,
   dispatch?: {
     transaction?: Sql;
     codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
   },
 ) {
-  async function run(tx: Sql) {
-    signal.throwIfAborted();
+  async function run(tx: Sql, active: AbortSignal) {
+    active.throwIfAborted();
     if (!dispatch?.transaction) {
       await tx`set local lock_timeout = '2000ms'`;
       await tx`set local statement_timeout = '3000ms'`;
@@ -160,7 +164,7 @@ export async function withEmployeeFileMentions<T>(
     await qualify(identity);
     const files = [];
     for (const target of targets) {
-      signal.throwIfAborted();
+      active.throwIfAborted();
       try {
         files.push(await requireOriginal(tx, context, target));
       } catch (error) {
@@ -179,10 +183,14 @@ export async function withEmployeeFileMentions<T>(
     }
     if (dispatch?.codex && !dispatch.transaction)
       await lockNativeMemoryCodexDispatch(tx, dispatch.codex);
-    signal.throwIfAborted();
-    return body(files, tx);
+    active.throwIfAborted();
+    return body(files, tx, active);
   }
-  return dispatch?.transaction
-    ? run(dispatch.transaction)
-    : withDedicatedCallerTransaction(getDatabase(), run, signal);
+  if (dispatch?.transaction) return run(dispatch.transaction, signal);
+  const db = getDatabase();
+  if (dispatch)
+    return withDedicatedCallerWriter(db, signal, (tx, active) =>
+      run(tx as unknown as Sql, active),
+    );
+  return withDedicatedCallerTransaction(db, (tx) => run(tx, signal), signal);
 }

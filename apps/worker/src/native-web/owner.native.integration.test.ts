@@ -33,6 +33,7 @@ import {
   parseNativeWebAuth,
 } from '../../../../packages/person-vm/src/native-web-auth.ts';
 import * as PrincipalControl from '../d-entry/principal-control.js';
+import { DEntryScheduleJoinUnknown } from '../d-entry/native-owner.js';
 import { holdReleasedProfile } from '../d-entry/released-profile.js';
 import {
   PersonVmError,
@@ -40,7 +41,10 @@ import {
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import * as NativeTransport from './transport.js';
-import { openNativeWebOwner } from './owner.js';
+import {
+  NativeAccountWriteCarrierRetired,
+  openNativeWebOwner,
+} from './owner.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
@@ -841,10 +845,19 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli)(
-  'rechecks an adopted account model attempt on its original native carrier',
+it
+  .skipIf(!cli)
+  .each([
+    'completion',
+    'cancellation',
+    'lost finish',
+    'lost schedule receipt',
+    'unjoined previous writer',
+    'legacy carrier without a receipt',
+  ] as const)(
+  'rechecks an adopted account model attempt on its original native carrier (%s)',
   { tags: [tag], timeout: 30_000 },
-  async () => {
+  async (outcome) => {
     const signal = AbortSignal.timeout(25_000);
     const capability = randomBytes(32).toString('base64url');
     const started = deferred<string>();
@@ -852,12 +865,46 @@ it.skipIf(!cli)(
     const wire = { follows: 0, proofs: 0 };
     const fallbackEvents: ('follow' | 'empty-proof')[] = [];
     let replaceProof: ((proof: string) => string) | undefined;
+    let dropFinish = 0;
+    let dropScheduleReceipt = false;
+    let cancelScheduleBeforeOffer: AbortController | undefined;
+    let holdScheduleUpdate = false;
+    let scheduleUpdates = 0;
+    let hideWriteCarrierReceipt = false;
+    let createSchedule = outcome === 'lost schedule receipt';
+    const assistantReferences = new Set<string>();
+    const lostScheduleReceipt = Error('Schedule receipt was lost');
+    const updateReturned = latch();
+    const releaseUpdate = latch();
+    const scheduleReturned = latch();
+    const releaseSchedule = latch();
     const createTransport = NativeTransport.nativeWebTransport;
     vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
       (...args) => {
         const transport = createTransport(...args);
         const open = transport.createWebSocket.bind(transport);
         const read = transport.readManagedModelProof.bind(transport);
+        const unary = transport.readUnaryReply.bind(transport);
+        vi.spyOn(transport, 'readUnaryReply').mockImplementation(
+          async (...args) => {
+            if (args[0] === 'schedule/update') scheduleUpdates++;
+            const reply = await unary(...args);
+            if (args[0] === 'schedule/update' && holdScheduleUpdate) {
+              updateReturned.resolve();
+              await releaseUpdate.promise;
+            }
+            if (dropScheduleReceipt && args[0] === 'schedule/delete') {
+              expect(
+                serverResponseSchema.parse(JSON.parse(reply)).result,
+              ).toMatchObject({ ok: true, value: { deleted: true } });
+              scheduleReturned.resolve();
+              await releaseSchedule.promise;
+              dropScheduleReceipt = false;
+              throw lostScheduleReceipt;
+            }
+            return reply;
+          },
+        );
         vi.spyOn(transport, 'createWebSocket').mockImplementation((url) => {
           const socket = open(url);
           const send = socket.send.bind(socket);
@@ -880,7 +927,21 @@ it.skipIf(!cli)(
               purpose?: string;
               action?: string;
             };
+            if (hideWriteCarrierReceipt && body.action === 'open-write-carrier')
+              return null;
+            if (body.action === 'finish-first-write' && dropFinish > 0) {
+              dropFinish -= 1;
+              throw Error('First write finish was lost');
+            }
             const proof = await read(...args);
+            if (
+              body.action === 'begin-schedule-write' &&
+              proof === 'true' &&
+              cancelScheduleBeforeOffer
+            ) {
+              cancelScheduleBeforeOffer.abort();
+              expect(args[1].aborted).toBe(false);
+            }
             if (body.purpose !== 'assistant' || body.action !== undefined)
               return proof;
             wire.proofs++;
@@ -899,26 +960,44 @@ it.skipIf(!cli)(
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(Buffer.from(chunk));
         if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
           if (request.url === '/v1/reference') {
             const submission = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             ) as { recipient: string };
             started.resolve(submission.recipient);
             await resume.promise;
+            assistantReferences.add(reference);
           }
           response.writeHead(200, { 'content-type': 'application/json' });
-          response.end(
-            JSON.stringify({
-              reference: randomBytes(32).toString('base64url'),
-            }),
-          );
+          response.end(JSON.stringify({ reference }));
           return;
         }
         expect(request.url).toBe('/v1/stream');
+        const assistant = assistantReferences.delete(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        const schedule = createSchedule && assistant;
+        if (schedule) createSchedule = false;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         for (const frame of [
-          { type: 'text-delta', index: 0, text: 'Fixture reply.' },
-          { type: 'finish', reason: { kind: 'stop' } },
+          schedule
+            ? {
+                type: 'tool-call-delta',
+                index: 0,
+                id: randomUUID(),
+                name: 'schedule_create',
+                argumentsDelta: JSON.stringify({
+                  title: 'Original schedule for a lost receipt',
+                  prompt: 'Synthetic reminder',
+                  after_seconds: 600,
+                }),
+              }
+            : { type: 'text-delta', index: 0, text: 'Fixture reply.' },
+          {
+            type: 'finish',
+            reason: { kind: schedule ? 'tool-calls' : 'stop' },
+          },
         ])
           response.write(JSON.stringify(frame) + '\n');
         response.end();
@@ -1003,6 +1082,47 @@ it.skipIf(!cli)(
           human: { kind: 'ordinary-human-message' },
         },
       });
+      if (!native) throw Error('Missing native opening frame');
+      const originalWire = { ...wire };
+      const pin = (
+        body: (lease?: AbortSignal) => Promise<void>,
+        proof = native,
+      ) => f.owner.withNativeModelFirstWrite(address, proof, signal, body);
+      const protectedWrite = vi.fn(async (lease?: AbortSignal) => {
+        expect(lease?.aborted).toBe(false);
+      });
+      await expect(pin(protectedWrite, { ...native })).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      dropFinish = 1;
+      await pin(protectedWrite);
+      expect(dropFinish).toBe(0);
+      expect(protectedWrite).toHaveBeenCalledOnce();
+      expect(wire).toEqual(originalWire);
+      replaceProof = (raw) => {
+        const retained = JSON.parse(raw) as { firstWriteFence?: true };
+        delete retained.firstWriteFence;
+        return JSON.stringify(retained);
+      };
+      const retained = await f.owner.readNativeAttemptFor(
+        f.context,
+        address,
+        signal,
+      );
+      if (!retained) throw Error('Retained Guest lost its attempt');
+      await pin(async (lease) => expect(lease).toBeUndefined(), retained);
+      const beforeFresh = wire.follows;
+      await expect(
+        f.owner.readNativeAttemptFor(
+          f.context,
+          address,
+          signal,
+          'assistant',
+          undefined,
+          true,
+        ),
+      ).resolves.toEqual(native);
+      expect(wire.follows).toBe(beforeFresh + 1);
       const before = { ...wire };
       const guard = vi.fn(async (active: AbortSignal) =>
         active.throwIfAborted(),
@@ -1058,6 +1178,220 @@ it.skipIf(!cli)(
         proofs: before.proofs + 7,
       });
 
+      if (
+        outcome === 'lost finish' ||
+        outcome === 'lost schedule receipt' ||
+        outcome === 'unjoined previous writer' ||
+        outcome === 'legacy carrier without a receipt'
+      ) {
+        if (outcome === 'lost finish') {
+          dropFinish = 2;
+          await expect(pin(protectedWrite)).rejects.toThrow(
+            'First write finish was lost',
+          );
+        } else if (outcome === 'lost schedule receipt') {
+          resume.resolve();
+          await expect(
+            waitForPromptFact(observer.settled, signal),
+          ).resolves.toBe('ended');
+          expect(createSchedule).toBe(false);
+          const previous = await vi.waitFor(
+            async () => {
+              const catalog = await f.owner.readScheduleCatalog(
+                async (active) => active.throwIfAborted(),
+                signal,
+              );
+              const row = catalog.find(
+                ({ sessionId: owner }) => owner === sessionId,
+              );
+              if (row?.kind !== 'after')
+                throw Error(
+                  `Missing original native reminder (${catalog.length} catalog rows)`,
+                );
+              return row;
+            },
+            { timeout: 5_000 },
+          );
+          const {
+            id: schedule,
+            kind,
+            title,
+            prompt,
+            afterSeconds,
+            scheduledAt,
+          } = previous;
+          const guard = () => f.owner.scheduleWriteGuard(sessionId, [schedule]);
+          const updateArgs = {
+            request: {
+              id: schedule,
+              sessionId,
+              expected: {
+                id: schedule,
+                kind,
+                title,
+                prompt,
+                afterSeconds,
+                scheduledAt,
+              },
+              title: 'Updated native reminder',
+            },
+          };
+          const assertCurrent = async (active: AbortSignal) =>
+            active.throwIfAborted();
+          const canceled = new AbortController();
+          cancelScheduleBeforeOffer = canceled;
+          await expect(
+            f.owner.runSchedule(
+              'schedule/update',
+              updateArgs,
+              assertCurrent,
+              canceled.signal,
+            ),
+          ).rejects.toMatchObject({ name: 'AbortError' });
+          cancelScheduleBeforeOffer = undefined;
+          expect(scheduleUpdates).toBe(0);
+          expect(f.owner.revoked.aborted).toBe(false);
+          const beforeUpdate = guard();
+          expect(beforeUpdate()).toBe(true);
+          holdScheduleUpdate = true;
+          const updated = f.owner.runSchedule(
+            'schedule/update',
+            updateArgs,
+            assertCurrent,
+            signal,
+          );
+          let pendingUpdate!: () => boolean;
+          try {
+            await waitForPromptFact(
+              Promise.race([updateReturned.promise, updated]),
+              signal,
+            );
+            pendingUpdate = guard();
+            expect(pendingUpdate()).toBe(false);
+          } finally {
+            releaseUpdate.resolve();
+          }
+          await expect(updated).resolves.toMatchObject({
+            ok: true,
+            value: { updated: true },
+          });
+          expect(beforeUpdate()).toBe(false);
+          expect(pendingUpdate()).toBe(false);
+          dropScheduleReceipt = true;
+          const beforeWrite = guard();
+          expect(beforeWrite()).toBe(true);
+          const edited = f.owner.runSchedule(
+            'schedule/delete',
+            { request: { id: schedule, sessionId } },
+            async (active) => active.throwIfAborted(),
+            signal,
+          );
+          try {
+            await waitForPromptFact(
+              Promise.race([scheduleReturned.promise, edited]),
+              signal,
+            );
+            expect(beforeWrite()).toBe(false);
+            expect(f.owner.scheduleWriteGuard(sessionId, [schedule])()).toBe(
+              false,
+            );
+            expect(
+              f.owner.scheduleWriteGuard(sessionId, [randomUUID()])(),
+            ).toBe(true);
+          } finally {
+            releaseSchedule.resolve();
+          }
+          await expect(edited).rejects.toThrow(DEntryScheduleJoinUnknown);
+          expect(dropScheduleReceipt).toBe(false);
+        } else {
+          hideWriteCarrierReceipt =
+            outcome === 'legacy carrier without a receipt';
+          const scope = {
+            ...f.scope,
+            async launch(
+              ...[, , own]: Parameters<PersonVmBootstrapScope['launch']>
+            ) {
+              own?.(f.job);
+              return f.job;
+            },
+            async readNativeWebAuth(request, active = signal) {
+              const receipt = await readFile(
+                nativeWebAuthArtifact(request).path,
+                {
+                  encoding: 'utf8',
+                  signal: active,
+                },
+              );
+              return parseNativeWebAuth(receipt, request);
+            },
+          } satisfies PersonVmBootstrapScope;
+          await expect(
+            pin(async () => {
+              await expect(
+                openNativeWebOwner({
+                  scope,
+                  launch: f.launch,
+                  account: true,
+                  retainedAccountJob: true,
+                  context: f.context,
+                  vm: { assertCurrentBinding: f.current },
+                  lifetime: f.lifetime.signal,
+                  cleanupTimeoutMs: 5_000,
+                }),
+              ).rejects.toBeInstanceOf(NativeAccountWriteCarrierRetired);
+              expect(
+                f.child.exitCode !== null || f.child.signalCode !== null,
+              ).toBe(true);
+            }),
+          ).rejects.toBeInstanceOf(PersonVmError);
+        }
+        expect(f.owner.revoked.aborted).toBe(true);
+        resume.resolve();
+        await waitForPromptFact(
+          new Promise<void>((resolve) => {
+            const exited = f.owner.jobExited;
+            if (exited.aborted) resolve();
+            else
+              exited.addEventListener('abort', () => resolve(), { once: true });
+          }),
+          signal,
+        );
+        const retired = f.owner.retireAfterJobExit(f.owner.binding);
+        expect(retired).toBeDefined();
+        await retired;
+        return;
+      }
+      if (outcome === 'cancellation') {
+        let settled = false;
+        void observer.settled.then(
+          () => {
+            settled = true;
+          },
+          () => {},
+        );
+        await pin(async (lease) => {
+          expect(lease?.aborted).toBe(false);
+          await expect(
+            principal.scope.invoke(
+              {
+                endpoint: 'session/cancel',
+                scopeId: principal.issue.scopeId,
+                args: NATIVE_REMOTE.methods['session/cancel']
+                  .input({ strict: true })
+                  .create()
+                  .parse({ request: { sessionId } }),
+              },
+              signal,
+            ),
+          ).resolves.toMatchObject({ value: { accepted: true } });
+          // The native cancellation is admitted, but the original attempt
+          // cannot publish settlement until the first writer has joined.
+          await expect(pin(protectedWrite)).rejects.toMatchObject({
+            code: 'AUTHORIZATION_DENIED',
+          });
+          expect(settled).toBe(false);
+        });
+      }
       resume.resolve();
       await expect(waitForPromptFact(observer.settled, signal)).resolves.toBe(
         'ended',
@@ -1077,10 +1411,26 @@ it.skipIf(!cli)(
         follows: before.follows + 5,
         proofs: before.proofs + 8,
       });
+      await expect(pin(protectedWrite)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      expect(protectedWrite).toHaveBeenCalledOnce();
+      expect(wire).toEqual({
+        follows: before.follows + 5,
+        proofs: before.proofs + 8,
+      });
     } finally {
       resume.resolve();
-      await observer.close();
-      await principal.activity.close();
+      releaseSchedule.resolve();
+      if (f.owner.jobExited.aborted) {
+        await Promise.allSettled([
+          observer.close(),
+          principal.activity.close(),
+        ]);
+      } else {
+        await observer.close();
+        await principal.activity.close();
+      }
     }
   },
 );

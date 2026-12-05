@@ -367,6 +367,7 @@ export function createProductionFileMentionContext(
         async function consume(
           current: typeof files,
           tx: NonNullable<typeof transaction>,
+          referenceSignal?: AbortSignal,
         ) {
           for (const [i, file] of current.entries()) {
             const earlier = readable[i]!;
@@ -381,15 +382,20 @@ export function createProductionFileMentionContext(
             )
               throw deny();
           }
-          await dispatch(tx);
+          if (referenceSignal) await dispatch(tx, referenceSignal);
+          else await dispatch(tx);
         }
         if (business) {
           if (transaction && !('savepoint' in transaction)) throw deny();
           await business.withReferences(
             pins,
             active,
-            (files, tx) =>
-              consume(files, tx as unknown as NonNullable<typeof transaction>),
+            (files, tx, referenceSignal) =>
+              consume(
+                files,
+                tx as unknown as NonNullable<typeof transaction>,
+                referenceSignal,
+              ),
             {
               transaction: transaction as BusinessTransaction | undefined,
               codex,

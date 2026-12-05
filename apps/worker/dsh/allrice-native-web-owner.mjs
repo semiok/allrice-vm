@@ -2638,6 +2638,70 @@ export function applyNativeWebOwner(
         async (scope) => {
           if (!current()) return;
           const modelCalls = new Map();
+          const scheduleWrites = new Map();
+          let writeCarrier;
+          // This listener runs in the same native owner as the call slot.
+          // A Worker-side stream notification cannot attest a live attempt.
+          const assistantOpenings = new WeakMap();
+          const compactionOpenings = new WeakMap();
+          scope.on(
+            'session/event',
+            (session, event) => {
+              const native = original(session);
+              if (event.type === 'compaction/start')
+                compactionOpenings.set(native, {
+                  id: event.data.compactionId,
+                  turn: event.data.turn,
+                  cursor: event.seq,
+                });
+              else if (
+                event.type === 'compaction/end' ||
+                event.type === 'session/end-seed'
+              )
+                compactionOpenings.delete(native);
+            },
+            { global: true },
+          );
+          scope.on(
+            'agent/assistant-stream',
+            ({ agent, frame }) => {
+              const session = original(agent.session);
+              const previous = assistantOpenings.get(session);
+              const revision =
+                frame.type === 'start' && frame.revision === 1
+                  ? 0
+                  : (previous?.revision ?? 0);
+              const live =
+                frame.revision === revision + 1 &&
+                (frame.type === 'start' ||
+                  (frame.type === 'chunk' &&
+                    previous?.active?.id === frame.attemptId &&
+                    previous.active.next === frame.index));
+              assistantOpenings.set(session, {
+                revision: frame.revision,
+                active:
+                  live &&
+                  (frame.type === 'start'
+                    ? {
+                        id: frame.attemptId,
+                        turn: frame.turn,
+                        cursor: session.seq - 1,
+                        next: 0,
+                      }
+                    : { ...previous.active, next: previous.active.next + 1 }),
+              });
+            },
+            { global: true },
+          );
+          scope.on(
+            'agent/disposed',
+            ({ agent }) => {
+              const session = original(agent.session);
+              assistantOpenings.delete(session);
+              compactionOpenings.delete(session);
+            },
+            { global: true },
+          );
           const account = ctx.get('allriceAccountGuestReady');
           const delivery = observeNativeDeliveries(scope, {
             root: account?.deliveryRoot ?? workdir,
@@ -2769,6 +2833,52 @@ export function applyNativeWebOwner(
               const value = await request.json();
               if (
                 value?.adapterId === id &&
+                value.action === 'open-write-carrier' &&
+                typeof value.carrier === 'string' &&
+                /^[0-9a-f-]{36}$/.test(value.carrier)
+              ) {
+                if (request.signal.aborted)
+                  return new globalThis.Response(null, { status: 404 });
+                if (
+                  writeCarrier !== value.carrier &&
+                  (scheduleWrites.size ||
+                    [...modelCalls.values()].some(
+                      ({ firstWrite }) => firstWrite,
+                    ))
+                )
+                  return globalThis.Response.json(false);
+                writeCarrier = value.carrier;
+                return globalThis.Response.json(true);
+              }
+              if (
+                value?.adapterId === id &&
+                (value.action === 'begin-schedule-write' ||
+                  value.action === 'finish-schedule-write') &&
+                writeCarrier &&
+                typeof value.sessionId === 'string' &&
+                value.sessionId.length > 0 &&
+                value.sessionId.length <= 256 &&
+                typeof value.scheduleId === 'string' &&
+                value.scheduleId.length > 0 &&
+                value.scheduleId.length <= 256 &&
+                typeof value.pin === 'string' &&
+                /^[0-9a-f-]{36}$/.test(value.pin)
+              ) {
+                if (value.carrier !== writeCarrier)
+                  return globalThis.Response.json(
+                    value.action === 'finish-schedule-write',
+                  );
+                const key = JSON.stringify([value.sessionId, value.scheduleId]);
+                const prior = scheduleWrites.get(key);
+                if (value.action === 'begin-schedule-write') {
+                  if (request.signal.aborted || (prior && prior !== value.pin))
+                    return globalThis.Response.json(false);
+                  scheduleWrites.set(key, value.pin);
+                } else if (prior === value.pin) scheduleWrites.delete(key);
+                return globalThis.Response.json(true);
+              }
+              if (
+                value?.adapterId === id &&
                 [
                   'delivery-pending',
                   'delivery-read',
@@ -2879,12 +2989,96 @@ export function applyNativeWebOwner(
                     })
                   : new globalThis.Response(null, { status: 404 });
               }
-              const found = modelCalls.get(
-                JSON.stringify([value.sessionId, value.purpose]),
-              );
+              const modelCallKey = JSON.stringify([
+                value.sessionId,
+                value.purpose,
+              ]);
+              const found = modelCalls.get(modelCallKey);
+              if (
+                (value.action === 'begin-first-write' ||
+                  value.action === 'finish-first-write') &&
+                (!writeCarrier ||
+                  typeof value.pin !== 'string' ||
+                  !/^[0-9a-f-]{36}$/.test(value.pin))
+              )
+                return new globalThis.Response(null, { status: 404 });
+              if (value.action === 'finish-first-write') {
+                if (value.carrier !== writeCarrier)
+                  return globalThis.Response.json(true);
+                if (
+                  found &&
+                  found.id === value.managedAttemptId &&
+                  found.recipient === value.recipient
+                ) {
+                  // A timed-out acquisition may arrive after its cleanup.
+                  found.finishedPins.add(value.pin);
+                  if (found.firstWrite?.id === value.pin) {
+                    const pin = found.firstWrite;
+                    found.firstWrite = undefined;
+                    if (found.retiring) modelCalls.delete(modelCallKey);
+                    pin.releasePreference?.();
+                    pin.done.resolve();
+                  }
+                }
+                return globalThis.Response.json(true);
+              }
               if (!found || found.signal.aborted)
                 return new globalThis.Response(null, { status: 404 });
               const headers = { 'cache-control': 'no-store' };
+              if (value.action === 'begin-first-write') {
+                const session = original(found.session);
+                const opening =
+                  value.purpose === 'compaction'
+                    ? compactionOpenings.get(session)
+                    : assistantOpenings.get(session)?.active;
+                if (
+                  request.signal.aborted ||
+                  value.carrier !== writeCarrier ||
+                  value.purpose === 'session-title' ||
+                  !opening ||
+                  opening.id !== value.nativeAttemptId ||
+                  opening.turn !== value.turn ||
+                  opening.cursor !== value.cursor ||
+                  currentSession(value.sessionId) !== session ||
+                  value.managedAttemptId !== found.id ||
+                  value.recipient !== found.recipient ||
+                  found.retiring ||
+                  found.firstWrite ||
+                  found.finishedPins.has(value.pin)
+                )
+                  return new globalThis.Response(null, { status: 404 });
+                // Native cancellation retires this slot only after this
+                // exact writer has joined its socket receipt.
+                let releasePreference;
+                if (value.teamPreference !== undefined) {
+                  const { rootSessionId, grantEpoch, revision, legacy } =
+                    value.teamPreference ?? {};
+                  if (
+                    typeof rootSessionId !== 'string' ||
+                    typeof grantEpoch !== 'string' ||
+                    typeof revision !== 'number' ||
+                    !Number.isSafeInteger(revision) ||
+                    typeof legacy !== 'boolean'
+                  )
+                    return new globalThis.Response(null, { status: 404 });
+                  releasePreference = account?.pinTeamWritePreference?.(
+                    rootSessionId,
+                    grantEpoch,
+                    revision,
+                    legacy,
+                  );
+                  if (releasePreference === null)
+                    return globalThis.Response.json('busy', { headers });
+                  if (!releasePreference)
+                    return new globalThis.Response(null, { status: 404 });
+                }
+                found.firstWrite = {
+                  id: value.pin,
+                  done: Promise.withResolvers(),
+                  releasePreference,
+                };
+                return globalThis.Response.json(true, { headers });
+              }
               if (value.action === undefined) {
                 const origin = await observePromptOrigins(
                   scope,
@@ -2896,7 +3090,13 @@ export function applyNativeWebOwner(
                   globalThis.AbortSignal.any([found.signal, request.signal]),
                   promptFacts.canCompactBeforeStep,
                 );
-                if (!origin || !current())
+                if (
+                  !origin ||
+                  !current() ||
+                  found.signal.aborted ||
+                  modelCalls.get(modelCallKey) !== found ||
+                  currentSession(value.sessionId) !== original(found.session)
+                )
                   return new globalThis.Response(null, { status: 404 });
                 const inherited = new Set(
                   origin.inherited.map((prompt) => JSON.stringify(prompt)),
@@ -2905,6 +3105,9 @@ export function applyNativeWebOwner(
                   {
                     id: found.id,
                     recipient: found.recipient,
+                    ...(value.firstWriteFence === true && {
+                      firstWriteFence: true,
+                    }),
                     rootSessionId: origin.rootSessionId,
                     sourceTurn: origin.turn,
                     prompts: origin.prompts,
@@ -3099,10 +3302,13 @@ export function applyNativeWebOwner(
               recipient: randomBytes(32).toString('base64url'),
               session,
               signal: active,
+              finishedPins: new Set(),
             };
             modelCalls.set(key, owned);
             const release = () => {
               active.removeEventListener('abort', release);
+              owned.retiring = true;
+              if (owned.firstWrite) return owned.firstWrite.done.promise;
               if (modelCalls.get(key) === owned) modelCalls.delete(key);
             };
             active.addEventListener('abort', release, { once: true });
@@ -3140,7 +3346,7 @@ export function applyNativeWebOwner(
                 release,
               };
             } catch (error) {
-              release();
+              await release();
               throw error;
             }
           }

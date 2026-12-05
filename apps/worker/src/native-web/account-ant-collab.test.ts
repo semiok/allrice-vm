@@ -802,6 +802,43 @@ describe('scoped native Ant Collaboration composition', () => {
     }
   });
 
+  it('joins protected Team output before committing a Guest preference change', async () => {
+    const f = fixture();
+    try {
+      await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
+      const pin = f.service.pinWritePreference(f.a.id, f.epoch, 1, false);
+      if (!pin) throw Error('Missing current preference pin');
+      const joined = f.service.set(
+        f.a.id,
+        { enabled: false, revision: 1 },
+        f.epoch,
+      );
+      try {
+        await vi.waitFor(() =>
+          expect(
+            f.service.checkReadyReturnPreference(
+              f.a.id,
+              f.epoch,
+              f.generation.signal,
+            ),
+          ).toBeNull(),
+        );
+        expect(f.compareAndSet).toHaveBeenCalledOnce();
+        expect(
+          f.service.pinWritePreference(f.a.id, f.epoch, 1, false),
+        ).toBeNull();
+      } finally {
+        pin();
+      }
+      await expect(joined).resolves.toEqual({ enabled: false, revision: 2 });
+      expect(f.service.pinWritePreference(f.a.id, f.epoch, 1, false)).toBe(
+        false,
+      );
+    } finally {
+      await f.service.close();
+    }
+  });
+
   it('does not mount a second tool scope on concurrent enables, and joins a native write on disable', async () => {
     const f = fixture();
     try {
@@ -945,6 +982,13 @@ describe('scoped native Ant Collaboration composition', () => {
     try {
       await started.promise;
       caller.abort();
+      expect(
+        f.service.checkReadyReturnPreference(
+          f.a.id,
+          f.epoch,
+          f.generation.signal,
+        ),
+      ).toBeNull();
       await expect(receipt()).rejects.toThrow('ANT_COLLAB_UNAVAILABLE');
       expect(f.records.get(f.epoch)).toBeUndefined();
       release.resolve();
@@ -953,6 +997,13 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
       ).resolves.toEqual({ enabled: false, revision: 2 });
+      expect(
+        f.service.checkReadyReturnPreference(
+          f.a.id,
+          f.epoch,
+          f.generation.signal,
+        ),
+      ).toEqual({ enabled: false, revision: 2 });
     } finally {
       release.resolve();
       await write.catch(() => {});

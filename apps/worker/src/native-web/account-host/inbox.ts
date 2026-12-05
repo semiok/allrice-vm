@@ -42,11 +42,11 @@ export function createAccountHostInbox(
           .object({ sessionId: nativeId, agentPreset: nativeId.optional() })
           .parse(await invoke('create-session', args, owner.revoked));
       },
-      async inspect(id, workspaceId, signal, assertCurrent) {
+      async inspect(id, workspaceId, signal, assertCurrent, liveModel) {
         const raw = await call(
           entry,
           'inspect-session',
-          { id, workspaceId },
+          { id, workspaceId, ...(liveModel && { liveModel }) },
           signal,
           owner,
           assertCurrent,

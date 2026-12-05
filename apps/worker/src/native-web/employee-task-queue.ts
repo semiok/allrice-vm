@@ -145,6 +145,7 @@ export interface DEntryTaskNativeInbox {
     checkpointId: string,
     signal: AbortSignal,
     markOffered: () => void,
+    transaction?: EmployeeInboxTransaction,
   ): Promise<DEntryTaskInboxReceipt>;
   discardTeamReturn?(
     task: DEntryTaskClaim,
@@ -175,7 +176,10 @@ export interface DEntryTaskRecoveryAuthority {
     task: DEntryTaskClaim,
     checkpoint: DEntryTaskCheckpoint,
     signal: AbortSignal,
-    operation: (active: AbortSignal) => Promise<T>,
+    operation: (
+      active: AbortSignal,
+      tx?: EmployeeInboxTransaction,
+    ) => Promise<T>,
   ): Promise<T>;
 }
 
@@ -220,6 +224,10 @@ export function createEmployeeTaskDispatcher(input: {
   sessionNative: DEntryEmployeeSessionNativePort;
   scheduleAuthority: DEntryTaskScheduleAuthority;
   recoveryAuthority: DEntryTaskRecoveryAuthority;
+  assertRecoveryHostCurrent?(
+    active: AbortSignal,
+    tx: EmployeeInboxTransaction,
+  ): Promise<void>;
   nativeInbox: DEntryTaskNativeInbox;
   readOrigin?(
     task: DEntryTaskClaim,
@@ -272,6 +280,7 @@ export function createEmployeeTaskDispatcher(input: {
     send: (
       active: AbortSignal,
       authority?: PromptAuthority,
+      tx?: EmployeeInboxTransaction,
     ) => Promise<DEntryTaskInboxReceipt>,
     checkpoint?: DEntryTaskCheckpoint,
   ) {
@@ -359,7 +368,12 @@ export function createEmployeeTaskDispatcher(input: {
         },
       );
     }
-    const withCurrent = <T>(operation: (active: AbortSignal) => Promise<T>) =>
+    const withCurrent = <T>(
+      operation: (
+        active: AbortSignal,
+        tx?: EmployeeInboxTransaction,
+      ) => Promise<T>,
+    ) =>
       checkpoint
         ? recoveryAuthority.withCurrent(
             host,
@@ -380,10 +394,15 @@ export function createEmployeeTaskDispatcher(input: {
     await gate.beforeDispatch(binding, preset, signal, () =>
       withCurrent(async (active) => active.throwIfAborted()),
     );
-    return withCurrent(async (active) => {
-      await gate.assertPreset(binding, active);
+    return withCurrent(async (active, tx) => {
+      const assertCurrent = input.assertRecoveryHostCurrent;
+      if (tx && assertCurrent)
+        await gate.assertPreset(binding, active, (checking) =>
+          assertCurrent(checking, tx),
+        );
+      else await gate.assertPreset(binding, active);
       active.throwIfAborted();
-      return send(active);
+      return tx ? send(active, undefined, tx) : send(active);
     });
   }
 
@@ -506,7 +525,7 @@ export function createEmployeeTaskDispatcher(input: {
       const receipt = await guardedSend(
         armed,
         signal,
-        async (active, authority) => {
+        async (active, authority, tx) => {
           active.throwIfAborted();
           if (!checkpoint || armed.source !== 'delegation') markOffered();
           const result = await (checkpoint
@@ -515,6 +534,7 @@ export function createEmployeeTaskDispatcher(input: {
                 checkpoint.checkpointId,
                 active,
                 markOffered,
+                ...(tx ? ([tx] as const) : []),
               )
             : nativeInbox.send(armed, active, authority));
           assertWitness(armed, result);

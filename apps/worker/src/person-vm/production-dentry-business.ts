@@ -26,6 +26,7 @@ import {
   type DEntryBusinessSource,
   type DEntryBusinessTransaction,
   type DEntryLiveModelAttempt,
+  type withDEntryAccountFirstModelDispatch,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -45,6 +46,40 @@ export type BusinessTransaction = Parameters<
 export async function boundBusinessFirstWrite(tx: BusinessTransaction) {
   await tx`select set_config('lock_timeout', '500ms', true),
     set_config('statement_timeout', '1500ms', true)`;
+}
+
+type AccountDispatchTransaction = Parameters<
+  typeof withDEntryAccountFirstModelDispatch
+>[4];
+
+/** A bare scheduled call needs the same real transaction for route and
+ * business authorization. An existing memory/reference writer already owns it. */
+export async function withAccountModelDispatchTransaction(
+  scheduled: boolean,
+  signal: AbortSignal,
+  transaction: AccountDispatchTransaction,
+  dispatch: (
+    transaction: AccountDispatchTransaction,
+    active: AbortSignal,
+  ) => Promise<void>,
+) {
+  signal.throwIfAborted();
+  if (transaction || !scheduled) return dispatch(transaction, signal);
+  const disconnected = new AbortController();
+  const active = AbortSignal.any([signal, disconnected.signal]);
+  let writer: Promise<void> | undefined;
+  try {
+    await getDatabase().begin((tx) => {
+      active.throwIfAborted();
+      return (writer = dispatch(tx, active));
+    });
+  } catch (error) {
+    // postgres can report loss of the pinned connection while its callback
+    // is still joining the provider socket.
+    disconnected.abort(error);
+    await Promise.allSettled([writer]);
+    throw error;
+  }
 }
 
 export type NativeModelBusinessAdmission = Readonly<{
@@ -78,6 +113,7 @@ export type NativeModelBusinessAdmission = Readonly<{
     use: (
       files: readonly (DEntryBusinessReference | null)[],
       tx: BusinessTransaction,
+      active: AbortSignal,
     ) => Promise<T>,
     dispatch?: {
       transaction?: BusinessTransaction;
@@ -86,7 +122,11 @@ export type NativeModelBusinessAdmission = Readonly<{
   ): Promise<T>;
   withConfirmedMemory<T>(
     signal: AbortSignal,
-    use: (index: string, tx: BusinessTransaction) => Promise<T>,
+    use: (
+      index: string,
+      tx: BusinessTransaction,
+      active: AbortSignal,
+    ) => Promise<T>,
     codex?: ModelDispatchAuthority['codex'],
   ): Promise<T>;
 }>;
@@ -511,7 +551,7 @@ export function createProductionDEntryBusiness(input: {
               }
               if (dispatch?.codex && !dispatch.transaction)
                 await lockNativeMemoryCodexDispatch(tx, dispatch.codex);
-              return use(files, tx);
+              return use(files, tx, signal);
             },
             dispatch?.transaction,
           ),
@@ -556,7 +596,7 @@ export function createProductionDEntryBusiness(input: {
                 }
               }
               if (codex) await lockNativeMemoryCodexDispatch(tx, codex);
-              return use(index, tx);
+              return use(index, tx, signal);
             },
           ),
       };

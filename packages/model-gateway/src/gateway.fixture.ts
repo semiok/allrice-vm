@@ -1,5 +1,6 @@
 /** Synthetic fixture only. In-memory storage does NOT prove distributed admission. */
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -390,17 +391,28 @@ export class FixtureStore implements ModelGatewayStore {
 }
 
 export async function listen(server: Server): Promise<string> {
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const stop = new AbortController();
+  const listening = once(server, 'listening', { signal: stop.signal });
+  try {
+    server.listen(0, '127.0.0.1');
+    await listening;
+  } finally {
+    stop.abort();
+    await listening.catch(() => {});
+  }
   const address = server.address();
   if (!address || typeof address === 'string')
     throw Error('fixture_listener_missing');
   return `http://127.0.0.1:${address.port}`;
 }
 export async function closeServer(server: Server): Promise<void> {
-  server.closeAllConnections();
-  await new Promise<void>((resolve, reject) =>
-    server.close((error) => (error ? reject(error) : resolve())),
-  );
+  await new Promise<void>((resolve, reject) => {
+    server.close((error: NodeJS.ErrnoException | undefined) => {
+      if (error && error.code !== 'ERR_SERVER_NOT_RUNNING') reject(error);
+      else resolve();
+    });
+    server.closeAllConnections();
+  });
 }
 const frame = (data: unknown) => 'data: ' + JSON.stringify(data) + '\n\n';
 const delta = (value: object, finish_reason: string | null = null) =>
@@ -434,6 +446,7 @@ export async function upstreamFixture(
   const closed = deferred();
   let active = 0;
   let maxActive = 0;
+  let requestBodyBytes = 0;
   let redirectHits = 0;
   let redirect = false;
   const complete = (response: ServerResponse) => {
@@ -455,6 +468,9 @@ export async function upstreamFixture(
     response.end(options.missingTerminal ? '' : 'data: [DONE]\n\n');
   };
   const server = createServer((request, response) => {
+    request.on('data', (chunk: Buffer) => {
+      requestBodyBytes += chunk.length;
+    });
     void (async () => {
       const bytes = [];
       for await (const chunk of request) bytes.push(Buffer.from(chunk));
@@ -546,6 +562,9 @@ export async function upstreamFixture(
     },
     get maxActive() {
       return maxActive;
+    },
+    get requestBodyBytes() {
+      return requestBodyBytes;
     },
     get redirectHits() {
       return redirectHits;
@@ -737,8 +756,30 @@ export async function gatewayFixture(options: {
         response.destroy();
       });
   });
-  const url = await listen(server);
-  const adapter = new GatewayLlmAdapter(url + '/v1/stream');
+  async function close() {
+    try {
+      await gateway.close();
+    } finally {
+      await closeServer(server);
+    }
+  }
+  let url: string;
+  let adapter: GatewayLlmAdapter;
+  try {
+    url = await listen(server);
+    adapter = new GatewayLlmAdapter(url + '/v1/stream');
+  } catch (error) {
+    try {
+      await close();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        'Fixture listener initialization failed',
+        { cause: error },
+      );
+    }
+    throw error;
+  }
   const input = (signal?: AbortSignal): GenerateOptions => ({
     provider: 'host-gateway',
     model: 'fixture-model',
@@ -777,10 +818,7 @@ export async function gatewayFixture(options: {
       for await (const chunk of adapter.stream(options)) result.push(chunk);
       return result;
     },
-    async close() {
-      await gateway.close();
-      await closeServer(server);
-    },
+    close,
   };
 }
 export const nativeFailure = (code: string): StreamChunk => ({

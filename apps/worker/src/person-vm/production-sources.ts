@@ -27,6 +27,7 @@ import { selectAccountSearchProvider } from './production-account-search-provide
 import type { ProductionPersonVmHostSources } from './production-host.js';
 import type { ProductionAccountControlService } from './production-account-model.js';
 import { createProductionScheduledWakeSource } from './production-scheduled-wake.js';
+import { withAccountModelDispatchTransaction } from './production-dentry-business.js';
 import {
   DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
   assertCompleteNativeActivityCensus,
@@ -37,6 +38,104 @@ import {
 type HostInput = Parameters<ProductionPersonVmHostSources['bind']>[0];
 type ModelRuntime = ProductionModelRouting['fallback'];
 type CallReferences = ReturnType<typeof createNativeModelCallReferences>;
+
+/** Hold the selected account route and business grants through the owned write. */
+export function createProductionAccountModelDispatch(
+  execution: ProductionNativeModelExecution['authority'],
+  routing: Pick<ProductionModelRouting, 'matches' | 'accountModelSelection'>,
+): NonNullable<ModelGatewayAuthority['withAccountModelDispatch']> {
+  const accountModels = routing.accountModelSelection;
+  return async (
+    call,
+    signal,
+    transport,
+    requestedEffort,
+    send,
+    existingTransaction,
+  ) => {
+    const workspaceId = call.context.workspaceId;
+    const codex =
+      call.provider === 'openai-codex' ? transport?.codex : undefined;
+    if (!workspaceId || (call.provider === 'openai-codex' && !codex))
+      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+    const target = {
+      threadId: call.allriceThreadRef,
+      organizationId: call.vm.organizationId,
+      personId: call.vm.personId,
+      workspaceId,
+      employeeInstanceId: call.employeeInstanceId,
+      codex,
+    };
+
+    const withRoute = async (
+      transaction: Parameters<typeof withDEntryAccountFirstModelDispatch>[4],
+      active: AbortSignal,
+    ) => {
+      const write = (
+        tx: Parameters<
+          typeof withDEntryAccountFirstModelDispatch
+        >[4] = transaction,
+        current = active,
+      ) =>
+        withDEntryAccountFirstModelDispatch(
+          call.native.scheduledOnly ? undefined : call.context,
+          target,
+          current,
+          (assertLoginCurrent, writer = current) => {
+            const borrowed = transaction as Parameters<typeof send>[0];
+            if (writer === signal) return send(borrowed, assertLoginCurrent);
+            return send(borrowed, assertLoginCurrent, writer);
+          },
+          tx,
+          call.native.scheduledMessageIds
+            ? undefined
+            : transaction
+              ? execution.teamModelDispatchGuard?.(call, current)
+              : (locked, writer) => {
+                  if (!execution.lockAccountExecution)
+                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                  return execution.lockAccountExecution(call, writer, locked);
+                },
+        );
+      if (call.provider === 'openai' && call.accountModelSelection) {
+        if (!routing.matches(call))
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        return withDEntryAccountModelPoolDispatch(
+          target,
+          { ...call.accountModelSelection, model: call.model },
+          active,
+          write,
+          transaction,
+        );
+      }
+      if (call.provider !== 'openai-codex' || !accountModels) return write();
+      if (codex?.connectionId !== accountModels.connectionId)
+        throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      await withDEntryAccountModelPoolDispatch(
+        target,
+        {
+          connectionId: accountModels.connectionId,
+          model: call.model,
+          reasoningEffort:
+            call.accountModelSelection?.reasoningEffort ??
+            requestedEffort ??
+            accountModels.reasoningEffort,
+        },
+        active,
+        write,
+        transaction,
+      );
+    };
+    // A schedule without a memory or file context still needs a
+    // real transaction for both the route lock and the A3/A4 pin.
+    await withAccountModelDispatchTransaction(
+      !!call.native.scheduledMessageIds,
+      signal,
+      existingTransaction,
+      withRoute,
+    );
+  };
+}
 
 async function closeSources(
   owners: readonly (() => Promise<void> | undefined)[],
@@ -212,99 +311,14 @@ export function createProductionPersonVmSources(
       );
       const modelRuntime = routing.fallback;
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
-      const accountModels = routing.accountModelSelection;
       const authority: ProductionNativeModelExecution['authority'] =
         host.account
           ? {
               ...execution.authority,
-              async withAccountModelDispatch(
-                call,
-                signal,
-                transport,
-                requestedEffort,
-                send,
-                transaction,
-              ) {
-                const workspaceId = call.context.workspaceId;
-                const codex =
-                  call.provider === 'openai-codex'
-                    ? transport?.codex
-                    : undefined;
-                if (
-                  !workspaceId ||
-                  (call.provider === 'openai-codex' && !codex)
-                )
-                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                const target = {
-                  threadId: call.allriceThreadRef,
-                  organizationId: call.vm.organizationId,
-                  personId: call.vm.personId,
-                  workspaceId,
-                  employeeInstanceId: call.employeeInstanceId,
-                  codex,
-                };
-
-                const write = (
-                  tx: Parameters<
-                    typeof withDEntryAccountFirstModelDispatch
-                  >[4] = transaction,
-                ) =>
-                  withDEntryAccountFirstModelDispatch(
-                    call.native.scheduledOnly ? undefined : call.context,
-                    target,
-                    signal,
-                    (assertLoginCurrent) =>
-                      send(transaction, assertLoginCurrent),
-                    tx,
-                    call.native.scheduledMessageIds
-                      ? undefined
-                      : transaction
-                        ? execution.authority.teamModelDispatchGuard?.(
-                            call,
-                            signal,
-                          )
-                        : (locked) => {
-                            if (!execution.authority.lockAccountExecution)
-                              throw new ModelGatewayError(
-                                'AUTHORIZATION_DENIED',
-                              );
-                            return execution.authority.lockAccountExecution(
-                              call,
-                              signal,
-                              locked,
-                            );
-                          },
-                  );
-                if (call.provider === 'openai' && call.accountModelSelection) {
-                  if (!routing.matches(call))
-                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                  return withDEntryAccountModelPoolDispatch(
-                    target,
-                    { ...call.accountModelSelection, model: call.model },
-                    signal,
-                    write,
-                    transaction,
-                  );
-                }
-                if (call.provider !== 'openai-codex' || !accountModels)
-                  return write();
-                if (codex?.connectionId !== accountModels.connectionId)
-                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                await withDEntryAccountModelPoolDispatch(
-                  target,
-                  {
-                    connectionId: accountModels.connectionId,
-                    model: call.model,
-                    reasoningEffort:
-                      call.accountModelSelection?.reasoningEffort ??
-                      requestedEffort ??
-                      accountModels.reasoningEffort,
-                  },
-                  signal,
-                  write,
-                  transaction,
-                );
-              },
+              withAccountModelDispatch: createProductionAccountModelDispatch(
+                execution.authority,
+                routing,
+              ),
             }
           : execution.authority;
       const calls = createNativeModelCallReferences(authority, modelLifetime);

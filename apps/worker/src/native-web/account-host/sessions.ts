@@ -19,16 +19,16 @@ import type { z } from 'zod';
 import type { NativeWebModelAdapter } from '../launch.js';
 import { denied, type Entry } from './state.js';
 import type { AccountGuestReadSessionRequestSchema } from './wire.js';
+type Transaction = Parameters<typeof readCurrentPersonVmWakeEmployee>[0];
 
 export async function readCurrentAccountGuestSessionOrigin(
   host: DEntryAccountHostKey,
   nativeSessionId: string,
   signal?: AbortSignal,
-  options?: { businessPool: true },
+  options?: { businessPool: true } | { transaction: Transaction },
 ) {
   signal?.throwIfAborted();
   const db = getDatabase();
-  type Transaction = Parameters<typeof readCurrentPersonVmWakeEmployee>[0];
   const read = async (tx?: Transaction) => {
     signal?.throwIfAborted();
     const sql = tx ?? db;
@@ -68,6 +68,7 @@ export async function readCurrentAccountGuestSessionOrigin(
     const employee = await (tx ? readEmployee(tx) : db.begin(readEmployee));
     return employee?.workspaceId === row.workspaceId ? origin : null;
   };
+  if (options && 'transaction' in options) return read(options.transaction);
   return signal && !options?.businessPool
     ? withDatabaseShortRead(signal, read, db)
     : read();
@@ -213,7 +214,7 @@ export function currentOrigin(
   entry: Entry,
   nativeSessionId: string,
   signal?: AbortSignal,
-  options?: { businessPool: true },
+  options?: { businessPool: true } | { transaction: Transaction },
 ) {
   return readCurrentAccountGuestSessionOrigin(
     entry.host,

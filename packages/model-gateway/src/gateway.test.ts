@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
-import { request, ServerResponse } from 'node:http';
+import { createServer, request, ServerResponse } from 'node:http';
 import { zstdCompressSync } from 'node:zlib';
 import { Agent, buildConnector } from 'undici';
 import {
@@ -40,6 +40,7 @@ import {
   FixtureAdmission,
   freshCall,
   gatewayFixture,
+  listen,
   modelBinding,
   nativeProviderFixture,
   nativeFailure,
@@ -53,6 +54,37 @@ afterEach(async () => {
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('releases fixture listener subscriptions after an asynchronous bind error', async () => {
+  const server = createServer();
+  const errorListeners = server.listeners('error');
+  const listeningListeners = server.listeners('listening');
+  const failure = Error('Fixture bind failed');
+  vi.spyOn(server, 'listen').mockImplementation(() => {
+    queueMicrotask(() => server.emit('error', failure));
+    return server;
+  });
+  cleanup.push(() => closeServer(server));
+  await expect(listen(server)).rejects.toBe(failure);
+  expect(server.listeners('error')).toEqual(errorListeners);
+  expect(server.listeners('listening')).toEqual(listeningListeners);
+});
+
+it('closes the fixture HTTP server when the gateway owner cannot join', async () => {
+  const fixture = await gatewayFixture({
+    provider: {
+      classify: () => null,
+      async *stream() {
+        yield nativeFailure('fixture_should_not_dispatch');
+      },
+    },
+  });
+  cleanup.push(fixture.close);
+  const failure = Error('Fixture owner join failed');
+  vi.spyOn(fixture.gateway, 'close').mockRejectedValueOnce(failure);
+  await expect(fixture.close()).rejects.toBe(failure);
+  expect(fixture.server.listening).toBe(false);
 });
 
 it('joins a completed model operation without returning success after external permit withdrawal', async () => {
@@ -279,6 +311,7 @@ it.each([
   'login expires',
   'schedule current',
   'schedule expires',
+  'schedule changes on socket',
   'follow expires',
   'follow renews',
   'goal follow renews',
@@ -312,7 +345,10 @@ it.each([
     >(async (_binding, signal, dispatch) =>
       dispatch(signal, () => {
         scheduleChecks++;
-        if (loginChecks >= 2 && state === 'schedule expires')
+        if (
+          (state === 'schedule expires' && loginChecks >= 2) ||
+          (state === 'schedule changes on socket' && loginChecks >= 3)
+        )
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
       }),
     );
@@ -390,6 +426,10 @@ it.each([
     expect(withGoalDispatch).toHaveBeenCalledTimes(goal ? 2 : 0);
     expect(withScheduledDispatch).toHaveBeenCalledTimes(scheduled ? 1 : 0);
     if (scheduled) expect(scheduleChecks).toBeGreaterThanOrEqual(2);
+    if (state === 'schedule changes on socket') {
+      expect(loginChecks).toBe(3);
+      expect(upstream.requestBodyBytes).toBe(0);
+    }
     expect(upstream.requests).toHaveLength(shouldSend ? 1 : 0);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: shouldSend },

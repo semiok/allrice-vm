@@ -247,8 +247,13 @@ export function createModelTurnHandler(
     };
     const sendObserved = (chunk: StreamChunk, active: AbortSignal) =>
       ownedDelivery?.deliver
-        ? ownedDelivery.deliver(active, (guard) =>
-            send(response, chunk, active, guard),
+        ? ownedDelivery.deliver(active, (guard, authority) =>
+            send(
+              response,
+              chunk,
+              authority ? AbortSignal.any([active, authority]) : active,
+              guard,
+            ),
           )
         : send(response, chunk, active);
     const key = vmKey(binding.vm);
@@ -413,6 +418,15 @@ export function createModelTurnHandler(
               waitForModelDelivery: Boolean(ownedDelivery?.deliver),
               retryModelDelivery:
                 ownedDelivery?.retryBeforeDispatch?.bind(ownedDelivery),
+              withFirstWritePreparation: options.authority
+                .withFirstWritePreparation
+                ? (active, send) =>
+                    options.authority.withFirstWritePreparation!(
+                      binding,
+                      active,
+                      send,
+                    )
+                : undefined,
               withScheduledDispatch: options.authority.withScheduledDispatch
                 ? (active, dispatch, transaction) =>
                     options.authority.withScheduledDispatch!(
@@ -438,26 +452,57 @@ export function createModelTurnHandler(
                 !accountDispatch
                   ? undefined
                   : async (active, authority, dispatch, locked) => {
-                      const wire = (transaction?: Sql) =>
-                        accountDispatch
+                      const wire = (
+                        transaction?: Sql,
+                        referenceSignal?: AbortSignal,
+                      ) => {
+                        const authorized = referenceSignal
+                          ? AbortSignal.any([referenceSignal, active])
+                          : active;
+                        const sendWire: typeof dispatch = referenceSignal
+                          ? (tx, guard, routeSignal) =>
+                              dispatch(
+                                tx,
+                                guard,
+                                routeSignal
+                                  ? AbortSignal.any([authorized, routeSignal])
+                                  : authorized,
+                              )
+                          : dispatch;
+                        return accountDispatch
                           ? accountDispatch(
                               binding,
-                              active,
+                              authorized,
                               authority,
                               input.reasoningEffort,
-                              dispatch,
+                              sendWire,
                               transaction,
                             )
-                          : dispatch(transaction);
-                      const send = (transaction?: Sql) =>
+                          : sendWire(transaction);
+                      };
+                      const send = (
+                        transaction?: Sql,
+                        memorySignal?: AbortSignal,
+                      ) =>
                         references
                           ? references.withCurrent(
-                              active,
+                              memorySignal
+                                ? AbortSignal.any([active, memorySignal])
+                                : active,
                               authority,
-                              (joined) => wire(joined ?? transaction),
+                              (joined, referenceSignal) =>
+                                wire(
+                                  joined ?? transaction,
+                                  referenceSignal && memorySignal
+                                    ? AbortSignal.any([
+                                        referenceSignal,
+                                        memorySignal,
+                                      ])
+                                    : (referenceSignal ?? memorySignal),
+                                ),
                               transaction,
                             )
-                          : wire(transaction);
+                          : wire(transaction, memorySignal);
                       if (trustedContext === undefined) return send(locked);
                       if (locked || !options.withTrustedContext)
                         throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -465,13 +510,13 @@ export function createModelTurnHandler(
                         binding,
                         active,
                         authority,
-                        (document, transaction) => {
+                        (document, transaction, memorySignal) => {
                           if (
                             document !== trustedContext ||
                             (references && !transaction)
                           )
                             throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                          return send(transaction);
+                          return send(transaction, memorySignal);
                         },
                       );
                     },

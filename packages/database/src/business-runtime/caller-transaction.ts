@@ -198,8 +198,7 @@ export async function closeCallerSourceQueries(
   }
 }
 
-/** @internal Historical comparison fixture; production writers use the
- * dedicated lifecycle below. Join an already-started db.begin and callback.
+/** @internal Join an already-started db.begin and its callback.
  * postgres3.4.9 may reject begin on connection close before its callback ends.
  * This starts no transaction and never reports that an unknown commit rolled
  * back. On normal commit, a later abort cannot replace the committed result. */
@@ -228,11 +227,53 @@ export async function joinCallerSave<T>(
   return result as T;
 }
 
+type DedicatedCallerDatabase = Pick<
+  ReturnType<typeof getDatabase>,
+  'options' | 'PostgresError'
+>;
+
+/** @internal Keep external writers tied to the dedicated PostgreSQL socket. */
+export async function withDedicatedCallerWriter<T>(
+  db: DedicatedCallerDatabase,
+  signal: AbortSignal,
+  work: (tx: TransactionSql, active: AbortSignal) => Promise<T>,
+) {
+  signal.throwIfAborted();
+  const owned = createDedicatedDatabase(db);
+  const disconnected = new AbortController();
+  const active = AbortSignal.any([signal, disconnected.signal]);
+  let writing: Promise<T> | undefined;
+  const pending = owned
+    .begin(async (tx) => {
+      active.throwIfAborted();
+      writing = work(tx, active);
+      return { value: await writing };
+    })
+    .catch((error: unknown) => {
+      disconnected.abort(error);
+      throw error;
+    });
+  const outcome = await joinCallerSave(pending, () => writing).then(
+    ({ value }) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+  try {
+    await owned.end({ timeout: 5 });
+  } catch (error) {
+    if (outcome.ok) throw error;
+    throw new AggregateError([outcome.error, error], 'caller_end_failed', {
+      cause: outcome.error,
+    });
+  }
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
+
 /** @internal Pin a session in this dedicated client's transaction until end.
  * No shared-pool reservation or native begin/scope is used.
  * The existing callers use ordinary queries/fragments, not cursors/streams. */
 export async function withDedicatedCallerTransaction<T>(
-  db: Pick<ReturnType<typeof getDatabase>, 'options' | 'PostgresError'>,
+  db: DedicatedCallerDatabase,
   work: (tx: Sql) => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {

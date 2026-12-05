@@ -8,7 +8,10 @@ import {
   UpdatePlatformModelSettingsSchema,
   type PlatformModelConfiguration,
 } from '@allrice/contracts';
-import { readPlatformModelSettings } from '@allrice/database';
+import {
+  lockNativeMemoryCodexDispatch,
+  readPlatformModelSettings,
+} from '@allrice/database';
 import {
   ModelGatewayError,
   withGatewayAuthTransaction,
@@ -23,6 +26,7 @@ import {
 } from './production-model-images.js';
 import { codexSubscriptionHome } from '../codex-subscription-home.js';
 import { createCodexUpstreamTransport } from './native-model-turn/codex-transport.js';
+import type { BusinessTransaction } from './production-dentry-business.js';
 
 const provider = 'openai-codex';
 const credential = PiAi.recordKeyFor(provider);
@@ -127,7 +131,10 @@ async function openCodexGeneration(
         throw new AggregateError(failures, 'CODEX_GENERATION_CLOSE_UNKNOWN');
     }));
   }
-  async function assertCurrent(signal: AbortSignal) {
+  async function assertCurrent(
+    signal: AbortSignal,
+    transaction?: BusinessTransaction,
+  ) {
     const active = AbortSignal.any([signal, revoked]);
     active.throwIfAborted();
     const record = await host.credentials.describeRecord(credential);
@@ -136,6 +143,14 @@ async function openCodexGeneration(
     // subscription lookup would have encountered a transient failure.
     if (!record.configured || record.kind !== 'grant')
       throw new ModelGatewayError('AUTHORIZATION_DENIED');
+    if (transaction) {
+      await lockNativeMemoryCodexDispatch(transaction, {
+        connectionId,
+        ...selection,
+      });
+      active.throwIfAborted();
+      return;
+    }
     const current = await readSelectedSubscription(connectionId, active);
     active.throwIfAborted();
     if (
@@ -412,7 +427,18 @@ export async function createProductionCodexRuntime(
     },
     scopeStream: images?.stream,
     revoked,
-    async assertCurrent(signal?: AbortSignal) {
+    async assertCurrent(
+      signal?: AbortSignal,
+      transaction?: BusinessTransaction,
+    ) {
+      if (transaction) {
+        const selected = generation;
+        if (!selected) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        await selected.assertCurrent(signal ?? revoked, transaction);
+        if (generation !== selected)
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        return selected.revoked;
+      }
       const selected = await current(signal);
       signal?.throwIfAborted();
       selected.revoked.throwIfAborted();

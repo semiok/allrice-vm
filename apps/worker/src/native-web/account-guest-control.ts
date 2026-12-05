@@ -744,6 +744,15 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!preferences.available()) throw Error('ANT_COLLAB_UNAVAILABLE');
       return ant.read(id, grantEpoch);
     },
+    'read-ant-collab-return-ready': (
+      args: { id: string; grantEpoch: string },
+      signal: AbortSignal,
+    ) => {
+      const { id, grantEpoch } = z
+        .strictObject({ id: z.string().min(1).max(256), grantEpoch: z.uuid() })
+        .parse(args);
+      return ant.checkReadyReturnPreference(id, grantEpoch, signal);
+    },
     'set-ant-collab': (
       args: { id: string; state: AntCollabPreference; grantEpoch: string },
       signal: AbortSignal,
@@ -771,9 +780,16 @@ export async function apply(ctx: Context, config: Configuration) {
       return created;
     },
     'inspect-session': (
-      args: { id: string; workspaceId: string },
+      args: { id: string; workspaceId: string; liveModel?: true },
       signal: AbortSignal,
-    ) => guest.sessions.inspect(args.id, args.workspaceId, signal),
+    ) =>
+      guest.sessions.inspect(
+        args.id,
+        args.workspaceId,
+        signal,
+        undefined,
+        args.liveModel,
+      ),
     'select-blank-preset': async (
       args: { id: string; preset: string },
       signal: AbortSignal,
@@ -1407,6 +1423,7 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
     prepareTeamModelRequest,
+    pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
     ...(brandMedia && {

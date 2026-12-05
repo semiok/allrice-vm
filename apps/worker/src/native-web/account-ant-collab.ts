@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { addAbortListener } from 'node:events';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
@@ -648,6 +649,10 @@ export function createAccountAntCollab(
   const pending = new Map<string, Promise<unknown>>();
   const unknown = new Set<string>();
   const saving = new Set<string>();
+  const writers = new Map<
+    string,
+    { count: number; done: Promise<void>; finish(): void }
+  >();
   function isUnknown(epoch: string) {
     return unknown.has(epoch) || store?.isUnconfirmed(epoch);
   }
@@ -676,6 +681,49 @@ export function createAccountAntCollab(
     return {
       ...current,
       ...(legacyRevision !== undefined && { legacyRevision }),
+    };
+  }
+
+  function checkReadyReturnPreference(
+    rootId: string,
+    epoch: string,
+    signal: AbortSignal,
+  ) {
+    AbortSignal.any([active.signal, signal]).throwIfAborted();
+    if (!store?.available() || isUnknown(epoch) || saving.has(epoch))
+      return null;
+    return returnPreference(rootId, epoch);
+  }
+
+  function pinWritePreference(
+    rootId: string,
+    epoch: string,
+    revision: number,
+    legacy: boolean,
+  ) {
+    const preference = checkReadyReturnPreference(rootId, epoch, active.signal);
+    if (preference === null) return null;
+    if (
+      legacy
+        ? !matchesTeamReturnPreference(preference, revision)
+        : !preference.enabled || preference.revision !== revision
+    )
+      return false;
+    let entry = writers.get(epoch);
+    if (!entry) {
+      let finish!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      entry = { count: 0, done, finish };
+      writers.set(epoch, entry);
+    }
+    const held = entry;
+    held.count++;
+    return () => {
+      if (--held.count !== 0) return;
+      writers.delete(epoch);
+      held.finish();
     };
   }
 
@@ -877,7 +925,25 @@ export function createAccountAntCollab(
         if (current.revision !== wanted.revision) throw unavailable();
         if (current.enabled !== wanted.enabled) {
           saving.add(grant);
+          let offered = false;
           try {
+            const writer = writers.get(grant);
+            if (writer) {
+              let stop!: (reason: unknown) => void;
+              const canceled = new Promise<never>((_, reject) => {
+                stop = reject;
+              });
+              const listening = addAbortListener(signal, () =>
+                stop(signal.reason),
+              );
+              try {
+                await Promise.race([writer.done, canceled]);
+              } finally {
+                listening[Symbol.dispose]();
+              }
+            }
+            signal.throwIfAborted();
+            offered = true;
             await store.compareAndSet(rootId, grant, current.revision, {
               enabled: wanted.enabled,
               revision: current.revision + 1,
@@ -885,8 +951,10 @@ export function createAccountAntCollab(
           } catch (error) {
             // A lost acknowledgement fences all the employee's roots until
             // a fresh native-domain read confirms the durable value.
-            unknown.add(grant);
-            await retireGrant(grant);
+            if (offered) {
+              unknown.add(grant);
+              await retireGrant(grant);
+            }
             throw error;
           } finally {
             saving.delete(grant);
@@ -943,6 +1011,8 @@ export function createAccountAntCollab(
   return {
     read,
     readReturnPreference,
+    checkReadyReturnPreference,
+    pinWritePreference,
     allowsReturnHistory(agent: Agent, epoch: string, revision: number) {
       const root = rootOf(agent);
       return (

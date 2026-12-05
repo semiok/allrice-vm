@@ -83,6 +83,13 @@ export interface ModelGatewayAuthority {
   /** Current membership, managed VM epoch, employee release, root/child tree,
    * Run/call and exact route. Never authorize by parsing this shape alone. */
   assertCall(binding: ModelCallBinding, signal: AbortSignal): Promise<void>;
+  /** Prepare this exact send before opening context or first-write locks.
+   * The send still owns its final authorization and socket receipt. */
+  withFirstWritePreparation?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    send: () => Promise<void>,
+  ): Promise<void>;
   /** Holds scheduled authority only until the verified first upstream write. */
   withScheduledDispatch?(
     binding: ModelCallBinding,
@@ -114,6 +121,7 @@ export interface ModelGatewayAuthority {
     dispatch: (
       transaction?: Sql,
       assertLoginCurrent?: () => void,
+      transactionSignal?: AbortSignal,
     ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
@@ -137,7 +145,10 @@ export interface ModelGatewayAuthority {
         /** Guard the synchronous response write after pending proof settles. */
         deliver?(
           signal: AbortSignal,
-          write: (assertObserved: () => void) => Promise<void>,
+          write: (
+            assertObserved: () => void,
+            authority?: AbortSignal,
+          ) => Promise<void>,
         ): Promise<void>;
         /** A separate proof after the observation and request permit joined. */
         deliverTerminal?(

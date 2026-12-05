@@ -75,7 +75,8 @@ type ManagedGuestModelCall = {
     signal: AbortSignal,
     purpose?: GenerateOptions['purpose'],
   ): Promise<
-    string | { reference: string; recipient?: string; release(): void }
+    | string
+    | { reference: string; recipient?: string; release(): void | Promise<void> }
   >;
 };
 import type {
@@ -248,7 +249,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
       options.signal && this.managed?.lifetime
         ? AbortSignal.any([options.signal, this.managed.lifetime])
         : options.signal;
-    let release: (() => void) | undefined;
+    let release: (() => void | Promise<void>) | undefined;
     let validateToolCallIds: true | undefined;
     try {
       if (this.managed) {
@@ -316,7 +317,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         validateToolCallIds,
       );
     } finally {
-      release?.();
+      await release?.();
     }
   }
   private async *streamRequest(

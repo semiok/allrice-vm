@@ -13,9 +13,36 @@ import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { z } from 'zod';
 import type { NativeScheduleAction } from '../d-entry/schedules.js';
 import type { NativeWebOwner } from './owner.js';
+import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 
 type Directory = Omit<DEntryAccountDirectory, 'revision'>;
 const denied = () => new DataAccessError('authorization_denied');
+
+/** Order native edits with the provider's first write. A tool can edit only
+ * its own Agent's schedules and executes after that Agent's first write. */
+export async function lockAccountSchedule(
+  tx: BusinessTransaction,
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sessionId: string,
+  id: string,
+  mutate = false,
+) {
+  const key = JSON.stringify([
+    'account-schedule-dispatch',
+    host.organizationId,
+    host.personId,
+    host.vmId,
+    sessionId,
+    id,
+  ]);
+  if (mutate) {
+    await tx`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+    return true;
+  }
+  const [result] = await tx<{ held: boolean }[]>`
+    select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as held`;
+  return result?.held === true;
+}
 
 export async function readProductionAccountSchedule(
   input: {
@@ -109,6 +136,8 @@ export async function readProductionAccountSchedule(
     signal,
     async (tx, _revision, active) => {
       await assertDEntryAccountHostWriter(tx, host, true);
+      if (endpoint === 'schedule/delete' || endpoint === 'schedule/update')
+        await lockAccountSchedule(tx, host, sessionId, id, true);
       const current = async (caller: AbortSignal) => {
         caller.throwIfAborted();
         await tx`select 1`;
