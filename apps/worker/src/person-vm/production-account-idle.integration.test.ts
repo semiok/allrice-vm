@@ -334,7 +334,8 @@ suite('production account idle ownership', () => {
       });
       try {
         const boot = await workbench.bootstrap(context, selection, signal);
-        const document = workbench.lookup(boot.accountId)!;
+        const document = await workbench.lookup(boot.accountId);
+        if (!document) throw Error('Missing workbench document');
         const nativeDocument = await openDocument({
           host,
           jobId,
