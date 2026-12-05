@@ -29,6 +29,7 @@ import { EgressError } from '@allrice/egress-gateway';
 import {
   PersonVmError,
   PersonVmHostCapacityUnavailable,
+  PostgresPersonVmStore,
 } from '@allrice/person-vm';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
@@ -567,7 +568,11 @@ export function createStageAAccountWorkbenchOwner(input: {
         };
         for (let retried = false; ; retried = true) {
           try {
-            await runtime.service.assertCurrentBinding(next, binding, active);
+            await PostgresPersonVmStore.withProofReadSignal(
+              binding.personId,
+              active,
+              () => runtime.service.assertCurrentBinding(next, binding, active),
+            );
             break;
           } catch (error) {
             active.throwIfAborted();
