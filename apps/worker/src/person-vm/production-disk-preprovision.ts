@@ -91,7 +91,22 @@ export function startProductionAccountDiskPoolRefill(input: {
   let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
   let pauseCleanupFailure: { error: unknown } | undefined;
-  const pendingPauses = new Set<Promise<void>>();
+  let pendingPause: { task: Promise<void>; finished: AbortSignal } | undefined;
+  async function waitForPause(finished: AbortSignal, wait: AbortSignal) {
+    wait.throwIfAborted();
+    if (!finished.aborted) {
+      await new Promise<void>((resolve) => {
+        const done = addAbortListener(finished, finish);
+        const abort = addAbortListener(wait, finish);
+        function finish() {
+          done[Symbol.dispose]();
+          abort[Symbol.dispose]();
+          resolve();
+        }
+      });
+    }
+    wait.throwIfAborted();
+  }
   function assertCleanupConfirmed() {
     if (failedClose) throw failedClose.error;
     if (pauseCleanupFailure) throw pauseCleanupFailure.error;
@@ -160,19 +175,19 @@ export function startProductionAccountDiskPoolRefill(input: {
       wait.throwIfAborted();
       paused = true;
       wake?.();
+      // Only the pending probe owns work. An expired retry stops listening
+      // without appending another operation behind that probe.
+      while (pendingPause) await waitForPause(pendingPause.finished, wait);
       assertCleanupConfirmed();
       signal.throwIfAborted();
       const refill = current;
-      const priorPauses = [...pendingPauses];
+      const finished = new AbortController();
       const settling = (async () => {
         // Yield at the same checkpoints as a first account open. Keep this
         // request alive through detach and ledger settlement, even if the
         // maintenance caller times out. Aborting APFS create after the key
         // write could leave a disk without the receipt needed to retire it.
         if (refill) await input.inForeground(() => refill);
-        // A previous caller could have timed out before its SQL release
-        // completed. Join it before confirming another maintenance pause.
-        await Promise.allSettled(priorPauses);
         wait.throwIfAborted();
         assertCleanupConfirmed();
         const settled = await input
@@ -183,25 +198,14 @@ export function startProductionAccountDiskPoolRefill(input: {
             throw error;
           });
         if (!settled) throw new PersonVmError('CLEANUP_INCOMPLETE');
-      })();
-      pendingPauses.add(settling);
-      await new Promise<void>((resolve, reject) => {
-        const abort = addAbortListener(wait, () => reject(wait.reason));
-        const finish = () => {
-          pendingPauses.delete(settling);
-          abort[Symbol.dispose]();
-        };
-        void settling.then(
-          () => {
-            finish();
-            resolve();
-          },
-          (error: unknown) => {
-            finish();
-            reject(error);
-          },
-        );
+      })().finally(() => {
+        pendingPause = undefined;
+        finished.abort();
       });
+      pendingPause = { task: settling, finished: finished.signal };
+      void settling.catch(() => {});
+      await waitForPause(finished.signal, wait);
+      await settling;
       wait.throwIfAborted();
     },
     requestRefill,
@@ -211,7 +215,7 @@ export function startProductionAccountDiskPoolRefill(input: {
     },
     async close() {
       stop.abort();
-      const [refill] = await Promise.allSettled([work, ...pendingPauses]);
+      const [refill] = await Promise.allSettled([work, pendingPause?.task]);
       if (refill.status === 'rejected' && pauseCleanupFailure)
         throw new AggregateError(
           [refill.reason, pauseCleanupFailure.error],

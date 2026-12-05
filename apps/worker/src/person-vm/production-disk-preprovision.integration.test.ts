@@ -446,28 +446,35 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
   });
 
   it('checks the same ledger again after its permissions are repaired', async () => {
-    const { root, signal, locks, createPool, ledger } =
-      await stockPoolFixture();
+    const { root, signal, createPool, ledger } = await stockPoolFixture();
+    const pool = createPool();
     try {
-      await expect(createPool().refill(signal)).resolves.toBe('continue');
-      const ready = (await ledger.read(signal)).slots[0];
-      const disabled = new PersonVmDiskPool(root, locks, () => {});
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      const { slots } = await ledger.read(signal);
+      const observe = vi.fn();
       const owner = startProductionAccountDiskPoolRefill({
         lifetime: signal,
-        refill: (signal) => disabled.refill(signal),
-        inForeground: (work) => disabled.inForeground(work),
-        checkRefillSettled: (signal) => disabled.checkRefillSettled(signal),
-        observe: vi.fn(),
+        refill: (signal) => pool.refill(signal),
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
+        observe,
       });
       const directory = join(root, '.preprovision-ledger');
       try {
+        await owner.pause(signal);
         await chmod(directory, 0o755);
         await expect(owner.pause(signal)).rejects.toMatchObject({
           cause: { code: 'CLEANUP_INCOMPLETE' },
         });
+        owner.resume();
+        await vi.waitFor(
+          () => expect(observe).toHaveBeenCalledWith('prepare-failed'),
+          poll,
+        );
         await chmod(directory, 0o700);
         await expect(owner.pause(signal)).resolves.toBeUndefined();
-        expect((await ledger.read(signal)).slots[0]).toEqual(ready);
+        expect((await ledger.read(signal)).slots).toEqual(slots);
       } finally {
         await chmod(directory, 0o700);
         await owner.close();

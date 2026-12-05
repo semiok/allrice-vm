@@ -353,8 +353,9 @@ export class PersonVmDiskPool {
   private async capacity(
     signal: AbortSignal,
     options: PersonVmDiskPoolOptions,
+    readLedger = (current: AbortSignal) => this.ledger.read(current),
   ) {
-    let { slots } = await this.ledger.read(signal);
+    let { slots } = await readLedger(signal);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const inventory = slots.flatMap(({ entry }) =>
         !entry || vacant(entry)
@@ -377,7 +378,7 @@ export class PersonVmDiskPool {
         if (!(error instanceof DiskPoolInventoryMismatch)) throw error;
         mismatch = error;
       }
-      const latest = (await this.ledger.read(signal)).slots;
+      const latest = (await readLedger(signal)).slots;
       if (
         latest.every((slot, index) => slot.revision === slots[index]?.revision)
       ) {
@@ -683,16 +684,27 @@ export class PersonVmDiskPool {
     return 'continue' as const;
   }
 
+  private async readStockLedger(signal: AbortSignal) {
+    try {
+      return await this.ledger.read(signal);
+    } catch (cause) {
+      if (
+        !signal.aborted &&
+        cause instanceof PersonVmError &&
+        cause.code === 'CLEANUP_INCOMPLETE'
+      ) {
+        // Stock inspection can be retried. SQL release and physical cleanup
+        // are separately reported by the operations that own those resources.
+        throw new Error('Disk pool ledger could not be verified', { cause });
+      }
+      throw cause;
+    }
+  }
+
   /** Confirm the durable stock state after the local refill loop is paused. */
   async checkRefillSettled(signal: AbortSignal) {
     const settled = await this.locks.withLock('fill', signal, async (fill) => {
-      const { slots } = await this.ledger
-        .read(fill.signal)
-        .catch((cause: unknown) => {
-          // A failed read can be retried. The lock wrapper reports a failure
-          // to release its SQL resources separately as CLEANUP_INCOMPLETE.
-          throw new Error('Disk pool ledger could not be verified', { cause });
-        });
+      const { slots } = await this.readStockLedger(fill.signal);
       await fill.assertOwned();
       // A failed seed can leave an anonymous disk in quarantine even when
       // the refill loop can retry other slots.
@@ -719,7 +731,9 @@ export class PersonVmDiskPool {
         const active = fill.signal;
         const foregroundStarting = async () =>
           this.foreground > 0 || (await fill.foregroundStarting());
-        const snapshot = await this.ledger.read(active);
+        const readLedger = (current: AbortSignal) =>
+          this.readStockLedger(current);
+        const snapshot = await readLedger(active);
         if (snapshot.slots.some(({ entry }) => unsettledFill(entry))) {
           this.observe({ event: 'interrupted-fill' });
           return 'retry';
@@ -732,7 +746,7 @@ export class PersonVmDiskPool {
         );
         const capacity =
           options.targetReadyDisks !== undefined && ready.length
-            ? await this.capacity(active, options)
+            ? await this.capacity(active, options, readLedger)
             : undefined;
         if (
           capacity &&
@@ -781,7 +795,8 @@ export class PersonVmDiskPool {
             if (excess || ready.length - 1 >= target) return 'continue';
           }
           const initial =
-            (!retire && capacity) || (await this.capacity(active, options));
+            (!retire && capacity) ||
+            (await this.capacity(active, options, readLedger));
           if (
             initial.availableBytes <
             options.minimumFreeBytes + options.reserveBytes
@@ -799,7 +814,7 @@ export class PersonVmDiskPool {
           active,
           async (lock) => {
             if (this.foreground) return null;
-            const { slots } = await this.ledger.read(lock.signal);
+            const { slots } = await readLedger(lock.signal);
             if (this.foreground) return null;
             if (slots.some(({ entry }) => unsettledFill(entry))) {
               this.observe({ event: 'interrupted-fill' });

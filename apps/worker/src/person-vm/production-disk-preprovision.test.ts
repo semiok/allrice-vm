@@ -216,6 +216,10 @@ it('joins the previous probe before a retry can confirm another maintenance paus
     await checking.promise;
     wait.abort(expired);
     await expect(first).rejects.toBe(expired);
+    const expiredRetry = new AbortController();
+    const waiting = owner.pause(expiredRetry.signal);
+    expiredRetry.abort(expired);
+    await expect(waiting).rejects.toBe(expired);
     const retry = expect(
       owner.pause(new AbortController().signal),
     ).rejects.toBe(unlockError);
