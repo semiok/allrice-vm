@@ -54,8 +54,8 @@ export async function withAccountUpgradeDatabase<T>(
   }
 }
 
-/** Native frozen-state rechecks use these same readers. Ordinary Account
- * operations keep their existing SQL path and pools. */
+/** Frozen-state samples own dedicated connections until the sample joins.
+ * Ordinary VM reads can opt into the short-read pool with their signal. */
 export function createAccountUpgradeReaders(
   database: Sql,
   vm: Pick<PersonVmStore, 'read'>,
@@ -73,9 +73,9 @@ export function createAccountUpgradeReaders(
   }
   return {
     vm: {
-      read(personId: string) {
+      read(personId: string, signal?: AbortSignal) {
         return read(
-          () => vm.read(personId),
+          () => vm.read(personId, signal),
           (sql) => new PostgresPersonVmStore(() => sql).read(personId),
         );
       },

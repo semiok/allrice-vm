@@ -1,9 +1,10 @@
 'use client';
 
 import { useLayoutEffect, useRef } from 'react';
-import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
+import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import { accountEntryWaitingCss } from '../../../lib/d-entry/account-entry-waiting-style';
-import styles from './employee-native-page.module.css';
+import styles from './employee-entry-status.module.css';
 
 export type EmployeeEntryStatus =
   | 'warming'
@@ -153,12 +154,7 @@ export function EntryStatus({
           </Button>
         )}
         {resumable && (
-          <Button
-            variant="primary"
-            className={styles.action}
-            disabled={!settled}
-            onClick={retry}
-          >
+          <Button className={styles.action} disabled={!settled} onClick={retry}>
             {status === 'restart-confirmation'
               ? '打开员工'
               : status === 'cancelled'

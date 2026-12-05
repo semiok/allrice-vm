@@ -81,6 +81,7 @@ import type {
   Session,
 } from './chatflow-types';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
+import { measureFixedDialog } from '../../test/fixed-dialog-geometry';
 import { employeeHubErrorResponse } from '../../lib/employeehub/responses';
 import { EmployeeInstanceError } from '../../../../packages/database/src/employees/employee-instances.ts';
 import { layoutPreferenceKey } from './use-workbench-layout';
@@ -8905,17 +8906,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         ).toBe(true);
         expect(await picker.getByRole('radio').count()).toBe(10);
         const nameInput = picker.getByRole('textbox', { name: '员工名字' });
+        const createGeometry = await measureFixedDialog(picker);
         const createLayout = await picker.evaluate((node) => {
           const header = node.querySelector('h2')!,
             name = node.querySelector('input[data-employee-name]')!,
-            identity = name.closest('section')!,
-            rect = node.getBoundingClientRect(),
-            root = node.parentElement!.getBoundingClientRect();
+            identity = name.closest('section')!;
           return {
-            width: rect.width,
-            x: rect.x,
-            rootX: root.x,
-            rootWidth: root.width,
             titleSize: getComputedStyle(header).fontSize,
             titleLineHeight: getComputedStyle(header).lineHeight,
             titleWeight: getComputedStyle(header).fontWeight,
@@ -8926,20 +8922,20 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               .borderTopWidth,
           };
         });
-        expect(createLayout.titleSize).toBe('16px');
-        expect(createLayout.titleLineHeight).toBe('24px');
-        expect(createLayout.titleWeight).toBe('500');
+        expect(createLayout.titleSize).toBe('20px');
+        expect(createLayout.titleLineHeight).toBe('28px');
+        expect(createLayout.titleWeight).toBe('600');
         expect(createLayout.identityPadding).toBe('0px');
         expect(createLayout.identityBackground).toBe('rgba(0, 0, 0, 0)');
-        // The approved create form groups all five fields in one bordered
-        // persona section. The existing edit form retains its own layout.
-        expect(createLayout.personaPadding).toBe(width < 600 ? '14px' : '16px');
-        expect(createLayout.personaBorder).toBe('1px');
-        expect(createLayout.width).toEqual(
-          pixelGeometry(width < 600 ? createLayout.rootWidth : 688),
+        expect(createLayout.personaPadding).toBe('0px');
+        expect(createLayout.personaBorder).toBe('0px');
+        expect(createGeometry.width).toEqual(
+          pixelGeometry(width < 600 ? createGeometry.viewportWidth - 32 : 560),
         );
-        expect(createLayout.x - createLayout.rootX).toEqual(
-          pixelGeometry((createLayout.rootWidth - createLayout.width) / 2),
+        expect(createGeometry.left).toEqual(
+          pixelGeometry(
+            (createGeometry.viewportWidth - createGeometry.width) / 2,
+          ),
         );
         for (const field of ['员工名字', '使命', '工作方式'])
           expect(
@@ -9388,17 +9384,21 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           expect(box.y + box.height).toBeLessThanOrEqual(height);
           expect(box.y).toBeGreaterThanOrEqual(dimensions!.bottom - 1);
           const dialogBox = (await dialog.boundingBox())!;
-          const modalInset = await dialog.evaluate((node) =>
-            parseFloat(getComputedStyle(node).paddingBottom),
-          );
-          expect(modalInset).toBe(24);
+          const modalInset = await dialog.evaluate((node) => {
+            const style = getComputedStyle(node);
+            return (
+              parseFloat(style.paddingBottom) +
+              parseFloat(style.borderBottomWidth)
+            );
+          });
+          expect(modalInset).toBe(1);
           expect(
             Math.abs(
               box.y +
                 box.height -
                 (dialogBox.y + dialogBox.height - modalInset),
             ),
-            'the creation footer reaches the native Modal content edge without a form margin',
+            'the creation footer reaches the dialog content edge without a form margin',
           ).toBeLessThanOrEqual(1);
           return dimensions;
         };
@@ -9664,27 +9664,18 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             '插件 Plugins',
             '记忆 Memory',
           ];
-          const numberPaints: unknown[] = [];
           for (const [index, title] of parts.entries()) {
             const heading = dialog.getByRole('heading', {
               name: title,
               exact: true,
             });
-            const number = heading
-              .locator('..')
-              .getByText(String(index + 1), { exact: true });
-            numberPaints.push(
-              await number.evaluate((node) => {
-                const css = getComputedStyle(node);
-                return {
-                  background: css.backgroundColor,
-                  color: css.color,
-                  width: css.width,
-                  height: css.height,
-                  radius: css.borderRadius,
-                };
-              }),
-            );
+            expect(await heading.isVisible()).toBe(true);
+            expect(
+              await heading
+                .locator('..')
+                .getByText(String(index + 1), { exact: true })
+                .count(),
+            ).toBe(0);
             if (index > 0) {
               const section = heading.locator('..').locator('..');
               expect(
@@ -9694,13 +9685,6 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               ).toBe(0);
             }
           }
-          expect(
-            new Set(numberPaints.map((paint) => JSON.stringify(paint))).size,
-          ).toBe(1);
-          if (appearance === 'dark')
-            expect(numberPaints[0]).toMatchObject({
-              background: 'rgb(255, 255, 255)',
-            });
           expect(
             await dialog.getByText('员', { exact: true }).evaluate((node) => {
               const css = getComputedStyle(node);
@@ -9712,13 +9696,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 css.height,
               ];
             }),
-          ).toEqual([
-            'rgb(9, 13, 22)',
-            '600',
-            device === 'mobile' ? '18px' : '20px',
-            device === 'mobile' ? '40px' : '44px',
-            device === 'mobile' ? '40px' : '44px',
-          ]);
+          ).toEqual(['rgb(255, 255, 255)', '600', '16px', '40px', '40px']);
           await capture('create-empty');
           const emptyScroll = await scrollForm(dialog, true);
           await capture('create-empty', '-bottom', {
@@ -10301,16 +10279,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         await loading
           .getByRole('status', { name: '正在加载员工详情', exact: true })
           .waitFor();
-        await loading.evaluate((node) => {
-          const sheet = document.createElement('style');
-          sheet.textContent =
-            '.' +
-            CSS.escape(node.classList.item(0)!) +
-            ' {width:min(560px,100%);max-height:min(680px,calc(100dvh - 48px));}';
-          document.head.append(sheet);
-        });
+        const modalWidth = width < 700 ? width - 32 : 640;
         expect((await loading.boundingBox())!.width).toEqual(
-          pixelGeometry(width === 1440 ? 848 : width),
+          pixelGeometry(modalWidth),
         );
         release();
         const details = f.page.getByRole('dialog', {
@@ -10323,9 +10294,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           })
           .waitFor();
         const rect = (await details.boundingBox())!;
-        expect(rect.width).toEqual(pixelGeometry(width === 1440 ? 848 : width));
+        expect(rect.width).toEqual(pixelGeometry(modalWidth));
         expect(rect.height).toBeLessThanOrEqual(
-          f.page.viewportSize()!.height - (width < 700 ? 0 : 48),
+          f.page.viewportSize()!.height - (width < 700 ? 32 : 48),
         );
         const heading = await details
           .getByRole('heading', { name: 'AI 员工详情', exact: true })
@@ -10345,7 +10316,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           exact: true,
         });
         const initial = await close.boundingBox();
-        const body = details.locator(':scope > div').first();
+        const body = details.locator(':scope > div').filter({
+          hasText: f.state.employeeDetails.profile.identity.workStyle,
+        });
         expect(
           await body.evaluate((node) => {
             node.scrollTop = node.scrollHeight;
@@ -10378,7 +10351,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               color: s.color,
             };
           });
-        expect(original.font).toBe(heading.font);
+        expect(heading.font.split(',')[0]).toBe('-apple-system');
+        expect(original.font.split(',')[0]).toBe('Inter');
         expect(original.color).toBe(heading.color);
         expect(original.size).toBe('17px');
         expect(original.line).toBe('24px');
@@ -10712,9 +10686,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         ).toBe('');
         await form.getByRole('button', { name: '取消', exact: true }).click();
         await dialog.waitFor();
-        expect(await composer.inputValue()).toBe(
-          '保留这份已有草稿，不要自动发送。',
-        );
+        expect(
+          await f.page
+            .getByRole('textbox', {
+              name: '给 Rice 的消息',
+              exact: true,
+              includeHidden: true,
+            })
+            .inputValue(),
+        ).toBe('保留这份已有草稿，不要自动发送。');
         expect(f.state.messageInputs).toEqual([]);
         expect(f.writes).toEqual([]);
         await dialog.getByRole('button', { name: '关闭', exact: true }).click();
@@ -23050,7 +23030,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       await archiveEntry.click();
       const archives = await archiveConversations(f.page);
       await archives.locator(`[data-row-key="session:${A}"]`).waitFor();
-      expect(await archiveEntry.getAttribute('aria-pressed')).toBe('true');
+      expect(
+        await f.page
+          .getByRole('button', {
+            name: '查看归档',
+            exact: true,
+            includeHidden: true,
+          })
+          .getAttribute('aria-pressed'),
+      ).toBe('true');
       await archives
         .getByRole('button', { name: '关闭归档', exact: true })
         .click();

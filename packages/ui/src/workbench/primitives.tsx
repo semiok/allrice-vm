@@ -3,7 +3,7 @@
 import { Button as BaseButton } from '@base-ui/react/button';
 import { Switch as BaseSwitch } from '@base-ui/react/switch';
 import { Tabs as BaseTabs } from '@base-ui/react/tabs';
-import type { ComponentPropsWithRef, ReactNode } from 'react';
+import { forwardRef, type ComponentPropsWithRef, type ReactNode } from 'react';
 import { classes } from './class-name';
 import styles from './workbench.module.css';
 
@@ -15,57 +15,64 @@ export interface ButtonProps extends ComponentPropsWithRef<typeof BaseButton> {
   endIcon?: ReactNode;
 }
 
-export function Button({
-  variant = 'default',
-  tone = 'neutral',
-  loading = false,
-  disabled,
-  type = 'button',
-  startIcon,
-  endIcon,
-  className,
-  children,
-  ...props
-}: ButtonProps) {
-  return (
-    <BaseButton
-      {...props}
-      type={type}
-      disabled={disabled || loading}
-      focusableWhenDisabled={loading || props.focusableWhenDisabled}
-      aria-busy={loading || props['aria-busy']}
-      data-slot="workbench-button"
-      data-variant={variant}
-      data-tone={tone}
-      className={classes(styles.button, className)}
-    >
-      {startIcon && (
-        <span className={styles.icon} aria-hidden="true">
-          {startIcon}
-        </span>
-      )}
-      {children}
-      {endIcon && (
-        <span className={styles.icon} aria-hidden="true">
-          {endIcon}
-        </span>
-      )}
-    </BaseButton>
-  );
-}
+export const Button = forwardRef<HTMLElement, Omit<ButtonProps, 'ref'>>(
+  function Button(
+    {
+      variant = 'default',
+      tone = 'neutral',
+      loading = false,
+      disabled,
+      type = 'button',
+      startIcon,
+      endIcon,
+      className,
+      children,
+      ...props
+    },
+    ref,
+  ) {
+    return (
+      <BaseButton
+        {...props}
+        ref={ref}
+        type={type}
+        disabled={disabled || loading}
+        focusableWhenDisabled={loading || props.focusableWhenDisabled}
+        aria-busy={loading || props['aria-busy']}
+        data-slot="workbench-button"
+        data-variant={variant}
+        data-tone={tone}
+        className={classes(styles.button, className)}
+      >
+        {startIcon && (
+          <span className={styles.icon} aria-hidden="true">
+            {startIcon}
+          </span>
+        )}
+        {children}
+        {endIcon && (
+          <span className={styles.icon} aria-hidden="true">
+            {endIcon}
+          </span>
+        )}
+      </BaseButton>
+    );
+  },
+);
 
-export function IconButton({
-  className,
-  ...props
-}: Omit<ButtonProps, 'variant' | 'aria-label'> & { 'aria-label': string }) {
+export const IconButton = forwardRef<
+  HTMLElement,
+  Omit<ButtonProps, 'variant' | 'aria-label' | 'ref'> & { 'aria-label': string }
+>(function IconButton({ className, ...props }, ref) {
   return (
     <Button
       {...props}
+      ref={ref}
       variant="outline"
       className={classes(styles.iconButton, className)}
     />
   );
-}
+});
 
 export function Switch({
   className,

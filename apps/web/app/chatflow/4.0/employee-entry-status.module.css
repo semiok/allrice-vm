@@ -1,0 +1,54 @@
+.status {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: var(--ar-space-6, 24px);
+  color: var(--dsw-alias-label-primary, var(--ar-text));
+  background: var(--dsw-alias-bg-base, var(--ar-surface));
+}
+
+.status section {
+  max-width: 360px;
+  text-align: center;
+}
+
+.status h1 {
+  margin: 0 0 8px;
+  font: var(--dsw-font-l-20, var(--ar-font-title));
+  font-weight: 600;
+}
+
+.status p {
+  margin: 0;
+  color: var(--ar-text-secondary);
+}
+
+.setupStatus p {
+  color: var(--dsw-alias-label-secondary, var(--ar-text-secondary));
+  font: var(--ar-font-body);
+}
+
+.status .action {
+  margin-top: 16px;
+}
+
+.status a {
+  margin-top: 16px;
+  padding: 6px 12px;
+  border: 1px solid var(--ar-border);
+  border-radius: var(--ar-radius-md);
+  color: var(--ar-text);
+  background: var(--ar-surface);
+  font: inherit;
+  cursor: pointer;
+}
+
+.status a {
+  display: inline-block;
+  margin-inline-start: var(--ar-space-2);
+  text-decoration: none;
+}
+
+.status a:hover {
+  background: var(--ar-surface-hover);
+}

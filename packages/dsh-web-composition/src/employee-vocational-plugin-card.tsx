@@ -1,8 +1,9 @@
-import { Button, Tag } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Badge, Button } from '@allrice/ui/workbench';
 import type { ReactNode } from 'react';
-import css from './employee-vocational-skills.module.css';
+import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 
 type CardAction = {
+  kind: 'open' | 'install' | 'configure' | 'enable';
   label: string;
   onClick(): void;
   disabled?: boolean;
@@ -11,6 +12,7 @@ type CardAction = {
 export function EmployeeVocationalPluginCard({
   title,
   description,
+  icon,
   status,
   actions,
   onDetails,
@@ -18,44 +20,55 @@ export function EmployeeVocationalPluginCard({
 }: {
   title: string;
   description: string;
+  icon: ReactNode;
   status?: string;
   actions: readonly CardAction[];
   onDetails(): void;
   children?: ReactNode;
 }) {
+  const open = actions.find(({ kind }) => kind === 'open');
+  const install = actions.find(({ kind }) => kind === 'install');
+  const configure = actions.find(({ kind }) => kind === 'configure');
+  const primary = open ?? install ?? configure;
+  const action = primary
+    ? {
+        status: open
+          ? ('enabled' as const)
+          : install
+            ? ('available' as const)
+            : ('installed' as const),
+        run: primary.onClick,
+        busy: primary.disabled,
+      }
+    : undefined;
   return (
-    <article className={`${css.card} ${css.pluginCard} ${css.pluginTheme}`}>
-      <div className={css.cardHeader}>
-        <Button
-          type="button"
-          size="sm"
-          className={css.cardTitle}
-          onClick={onDetails}
-        >
-          {title}
-        </Button>
-        {status && <Tag tone="outline">{status}</Tag>}
-      </div>
-      <p className={css.pluginDescription}>{description}</p>
-      <div className={css.meta}>AllRice 官方</div>
-      <div>
-        <div className={css.catalogActions}>
-          {actions.map(({ label, onClick, disabled }) => (
-            <Button
-              key={label}
-              type="button"
-              size="sm"
-              variant="outline"
-              className={css.pluginAction}
-              disabled={disabled}
-              onClick={onClick}
-            >
-              {label}
-            </Button>
-          ))}
-        </div>
-        {children}
-      </div>
-    </article>
+    <EmployeeVocationalCatalogCard
+      title={title}
+      description={description}
+      source={
+        <>
+          <span>AllRice 官方</span>
+          {configure && !open && status && <Badge>{status}</Badge>}
+          {actions
+            .filter((item) => item !== primary)
+            .map(({ kind, label, disabled, onClick }) => (
+              <Button
+                key={kind}
+                variant="outline"
+                disabled={disabled}
+                onClick={onClick}
+              >
+                {label}
+              </Button>
+            ))}
+        </>
+      }
+      statusLabel={status}
+      icon={icon}
+      action={action}
+      onDetails={onDetails}
+    >
+      {children}
+    </EmployeeVocationalCatalogCard>
   );
 }

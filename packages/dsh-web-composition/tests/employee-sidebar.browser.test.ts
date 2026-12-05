@@ -755,9 +755,21 @@ suite('real AllRice sidebar in installed native profiles', () => {
       .getByRole('button', { name: '收起侧边栏', exact: true })
       .click();
     await create.click();
+    await dialog.waitFor();
+    // The modal leaves the expanded sidebar visible behind its backdrop
+    // while keeping it out of the accessibility tree.
     await sidebar
-      .getByRole('button', { name: '收起侧边栏', exact: true })
+      .getByRole('button', {
+        name: '收起侧边栏',
+        exact: true,
+        includeHidden: true,
+      })
       .waitFor();
+    expect(
+      await sidebar
+        .getByRole('button', { name: '收起侧边栏', exact: true })
+        .count(),
+    ).toBe(0);
     await dialog.locator('[data-employee-name]').fill('资料助手');
     await submit.click();
     await dialog.waitFor({ state: 'detached' });
@@ -865,6 +877,20 @@ suite('real AllRice sidebar in installed native profiles', () => {
     expect(await sidebar.locator('[data-row-key^="session:"]').count()).toBe(
       10,
     );
+    const writerHeader = sidebar.locator('[data-row-key="workspace:writer"]');
+    const writerThread = sidebar.locator('[data-row-key="session:thread-32"]');
+    const currentThread = sidebar.locator('[data-row-key="session:thread-0"]');
+    const commandCount = () =>
+      page.evaluate(() => window.__allriceSidebarTest!.commands.length);
+    const beforeToggle = await commandCount();
+    const address = page.url();
+    for (const state of ['hidden', 'visible'] as const) {
+      await writerHeader.click();
+      await writerThread.waitFor({ state });
+      expect(await currentThread.isVisible()).toBe(true);
+      expect(await commandCount()).toBe(beforeToggle);
+      expect(page.url()).toBe(address);
+    }
     await sidebar
       .getByRole('button', { name: /^展开其余/ })
       .first()

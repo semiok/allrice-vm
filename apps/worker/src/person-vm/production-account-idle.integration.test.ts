@@ -1,20 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import {
+  createConnection,
+  createServer as createTcpServer,
+  type AddressInfo,
+  type Socket,
+} from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   accountBrowserPresenceMs,
   accountBrowserPresencePing,
+  dEntryEmployeeAgentPresetId,
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
   assertDEntryAccountBrowserRelease,
   assertDEntryCutoverOpen,
   authenticateSession,
+  createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
+  createEmployeeInstance,
   finishDEntryA2Write,
   createSession,
   dEntryReleasePolicyKey,
@@ -45,19 +53,33 @@ import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
+import { createStageAAccountWorkbenchOwner } from '../d-entry/account-workbench-owner.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
+import { createAccountHostDocument } from '../native-web/account-host/document.js';
+import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
+import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
+import { createAccountHostNative } from '../native-web/account-host/native.js';
+import type {
+  AccountHostInput,
+  AccountHostUploads,
+  Entry,
+} from '../native-web/account-host/state.js';
 import {
   AccountWorkbenchHostLost,
   createStageAAccountRuntime,
   type StageAAccountGuestControl,
 } from '../native-web/account-runtime.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
+import { createProductionPersonVmAuthority } from './production-authority.js';
 import {
   createAccountUpgradeActivity,
   stopAccountForUpgrade,
   withAccountUpgradeAuthority,
 } from './host-lifecycle/account-upgrade-drain.js';
-import { createAccountUpgradeReaders } from './host-lifecycle/account-upgrade-read.js';
+import {
+  createAccountUpgradeReaders,
+  sampleAccountUpgrade,
+} from './host-lifecycle/account-upgrade-read.js';
 import {
   AccountUpgradeVmStore,
   createAccountUpgradeLeaseFence,
@@ -71,6 +93,504 @@ const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
 suite('production account idle ownership', () => {
+  it('reuses warmed workbench VM reads without reusing their authority', async () => {
+    const fixture = await createRuntimeFixtureDatabase({
+      ownDatabase: true,
+      ownSchemaOnly: true,
+    });
+    const { db } = fixture;
+    const endpoint = new URL(fixture.databaseUrl!);
+    let opened = 0;
+    let closed = 0;
+    const clients = new Set<Socket>();
+    const proxy = createTcpServer((client) => {
+      clients.add(client);
+      opened++;
+      const upstream = createConnection(
+        Number(endpoint.port || 5432),
+        endpoint.hostname,
+      );
+      const disconnect = () => {
+        client.destroy();
+        upstream.destroy();
+      };
+      client.on('error', disconnect);
+      upstream.on('error', disconnect);
+      client.once('close', () => {
+        clients.delete(client);
+        closed++;
+        upstream.destroy();
+      });
+      upstream.once('close', () => client.destroy());
+      client.pipe(upstream).pipe(client);
+    });
+    try {
+      proxy.listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
+      const url = new URL(endpoint);
+      url.hostname = '127.0.0.1';
+      url.port = String((proxy.address() as AddressInfo).port);
+      vi.stubEnv('DATABASE_URL', url.href);
+      vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
+      const trusted = database.getDatabase();
+      const { context: principal, task } = await runFixture(db);
+      const workspaceId = task.scope.workspaceId;
+      const login = await createSession(principal.actor.id);
+      const context = await authenticateSession(login.token, {
+        organizationId: principal.organizationId,
+        workspaceId,
+      });
+      if (!context) throw Error('Missing fixture login');
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [
+            {
+              organizationId: context.organizationId,
+              personId: context.actor.id,
+            },
+          ],
+        })})`;
+      const employee = await createEmployeeInstance(context, {
+        workspaceId,
+        expectedOwnerId: context.actor.id,
+        requestId: randomUUID(),
+        profile: { name: 'Workbench read fixture' },
+      });
+      const employeeInstanceId = employee.id;
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId,
+          employeeInstanceId,
+          title: 'Workbench read fixture',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const vmStore = new AccountUpgradeVmStore(() =>
+        openAccountPhysicalSql(trusted),
+      );
+      const h = harness(vmStore);
+      h.advance(Date.now() - h.now().getTime());
+      const { binding } = await running(
+        h,
+        vmContext(context.organizationId, context.actor.id),
+      );
+      const cutover = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      const activation = 'b'.repeat(64);
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, activation, async () => activation);
+      const accounts = createDEntryAccountHostStore(trusted, undefined, {
+        requireCutover: true,
+      });
+      const { record } = await accounts.reserve(binding);
+      const host = record.key;
+      const jobId = randomUUID();
+      await accounts.registerJob(host, jobId);
+      await accounts.publishReady(host);
+      const selection = {
+        workspaceId,
+        employeeInstanceId,
+        threadId: thread.id,
+      };
+      const root = {
+        ...selection,
+        organizationId: host.organizationId,
+        personId: host.personId,
+        vmId: host.vmId,
+        nativeWorkspaceId: randomUUID(),
+        nativeSessionId: randomUUID(),
+      };
+      const version = employee.source.employeeVersionId;
+      const preset = dEntryEmployeeAgentPresetId(
+        employeeInstanceId,
+        employee.revision,
+        version,
+      );
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_d_entry_employee_presets
+          (id,organization_id,workspace_id,person_id,employee_instance_id,
+            employee_revision,employee_version_id,instructions)
+          values (${preset},${host.organizationId},${workspaceId},${host.personId},
+            ${employeeInstanceId},${employee.revision},${version},'fixture')`;
+        await tx`insert into allrice_d_entry_employee_root_claims
+          (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+          values (${thread.id},${randomUUID()},${host.vmId},${root.nativeWorkspaceId},${preset})`;
+        await tx`insert into allrice_d_entry_employee_sessions
+          (vm_id,native_session_id,organization_id,workspace_id,person_id,
+            employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+          values (${host.vmId},${root.nativeSessionId},${host.organizationId},
+            ${workspaceId},${host.personId},${employeeInstanceId},${thread.id},
+            ${root.nativeWorkspaceId},${'/work/employees/' + employeeInstanceId},${preset})`;
+      });
+
+      const readers = createAccountUpgradeReaders(trusted, vmStore, accounts);
+      const stop = new AbortController();
+      const ownerRevoked = new AbortController();
+      const signal = stop.signal;
+      const unexpected = async () => {
+        throw Error('Unexpected Guest operation');
+      };
+      const job = {
+        binding: host,
+        jobId,
+        wait: unexpected,
+        cancelAndWait: unexpected,
+      };
+      const owner = { revoked: ownerRevoked.signal } as NonNullable<
+        Entry['owner']
+      >;
+      const entry: Entry = {
+        host,
+        stop,
+        secret: 'a'.repeat(64),
+        launch: {} as Entry['launch'],
+        web: {} as Entry['web'],
+        profiles: new Map(),
+        job,
+        owner,
+      };
+      const entries = new Map([[host.personId, entry]]);
+      const uploads: AccountHostUploads = new Map();
+      const input: AccountHostInput = {
+        native: { openAccountWebGuest: unexpected },
+        vmStore: readers.vm,
+        store: readers.account,
+        lifetime: signal,
+        readEgress: unexpected,
+        configuration: {
+          publicOrigin: 'http://localhost',
+          cliPath: '/test/dsh',
+          startupTimeoutMs: 1_000,
+          cleanupTimeoutMs: 1_000,
+          terminalEnabled: false,
+          nativeMemoryEnabled: false,
+        },
+        prepareGuestModelAdapter: unexpected,
+      };
+      const native = createAccountHostNative(input, entries);
+      const inbox = createAccountHostInbox(input, entries, native);
+      const guest = inbox.guestControl(entry, job, owner);
+      entry.guest = guest;
+      const { control } = createAccountHostLifecycle(
+        input,
+        entries,
+        uploads,
+        native,
+        inbox,
+      );
+      const openDocument = createAccountHostDocument(
+        input,
+        { entries, uploads },
+        native,
+        // This read fixture does not dispatch tasks or start a PG LISTEN feed.
+        {
+          taskRuntime: () =>
+            ({ prompt: unexpected }) as unknown as ReturnType<
+              typeof inbox.taskRuntime
+            >,
+        },
+        control,
+      );
+      const assembly = createStageAAccountRuntime({
+        native: {
+          attestAccountGuest: unexpected,
+          launchPreparedAccountGuest: unexpected,
+          inspectAccountGuestJob: unexpected,
+        },
+        vmStore,
+        disk: { inspect: unexpected },
+        resolveLaunchProfile: () => {
+          throw Error('Unexpected launch profile');
+        },
+        memoryGuestPlan: unexpected,
+        control,
+        lifetime: signal,
+        accountStore: readers.account,
+        requireCutover: true,
+      });
+
+      const current = createProductionPersonVmAuthority(signal);
+      const workbench = createStageAAccountWorkbenchOwner({
+        lifetime: signal,
+        runtime: {
+          ...assembly,
+          service: new PersonVmService({
+            ...h.options,
+            authority: current.authority,
+          }),
+          openWorkbenchRoot: async () => root,
+        },
+        async openCarrier(args) {
+          const document = await openDocument(args);
+          return {
+            host,
+            jobId,
+            revoked: ownerRevoked.signal,
+            profile: {
+              manifestSha256: 'a'.repeat(64),
+              graph: {
+                rev: 'fixture',
+                release: { version: '0.2.1-rc.2' },
+                entries: [],
+                batches: [],
+              },
+              injections: [],
+            },
+            assertCurrent: document.assertCurrent,
+            task: document.task,
+            bundle: unexpected,
+            mux: unexpected,
+            rpc: unexpected,
+            async close() {},
+          };
+        },
+      });
+      try {
+        const boot = await workbench.bootstrap(context, selection, signal);
+        const document = await workbench.lookup(boot.accountId);
+        if (!document) throw Error('Missing workbench document');
+        const nativeDocument = await openDocument({
+          host,
+          jobId,
+          context,
+          workspaceId,
+          signal,
+        });
+        const checkDocument = (active: AbortSignal) =>
+          document.assertCurrent(context, active);
+        const checkControl = (active: AbortSignal) =>
+          assembly.runningControl(host, active, { host, jobId });
+        await checkDocument(signal);
+        expect(await checkControl(signal)).toBe(guest);
+
+        const samples = 20;
+        const warmed = opened;
+        for (let i = 0; i < samples; i++) await checkDocument(signal);
+        const documentNewTcp = opened - warmed;
+        const beforeControl = opened;
+        for (let i = 0; i < samples; i++)
+          expect(await checkControl(signal)).toBe(guest);
+        const controlNewTcp = opened - beforeControl;
+        expect({ documentNewTcp, controlNewTcp }).toEqual({
+          documentNewTcp: 0,
+          controlNewTcp: 0,
+        });
+
+        // Startup takeover uses runtime.activity while holding a physical lease.
+        // Its reads and the frozen sample still own their sockets.
+        const beforeDedicated = opened;
+        const beforeClose = closed;
+        const activity = vi.spyOn(guest, 'activity').mockResolvedValueOnce({
+          binding,
+          observedAt: new Date().toISOString(),
+          state: 'known',
+          activeTurns: 0,
+          activeJobs: 0,
+          activeSubtasks: 1,
+          pendingApprovals: 0,
+        });
+        try {
+          await expect(
+            assembly.runtime.activity!(host, signal),
+          ).resolves.toMatchObject({
+            binding,
+            activeSubtasks: 1,
+          });
+        } finally {
+          activity.mockRestore();
+        }
+        const activityNewTcp = opened - beforeDedicated;
+        expect(activityNewTcp).toBe(2);
+        await sampleAccountUpgrade(signal, async () => {
+          await expect(
+            readers.vm.read(host.personId, AbortSignal.abort()),
+          ).resolves.toMatchObject(binding);
+        });
+        const frozenNewTcp = opened - beforeDedicated - activityNewTcp;
+        expect(frozenNewTcp).toBe(1);
+        await vi.waitFor(() => expect(closed - beforeClose).toBe(3));
+        console.info('Account workbench PostgreSQL TCP', {
+          samples,
+          documentNewTcp,
+          controlNewTcp,
+          activityNewTcp,
+          frozenNewTcp,
+        });
+
+        await db`update allrice_d_entry_account_hosts
+          set job_id=${randomUUID()} where person_id=${host.personId}`;
+        await expect(
+          nativeDocument.assertCurrent(context, signal),
+        ).rejects.toMatchObject({
+          code: 'RUNTIME_NOT_READY',
+        });
+        await expect(checkControl(signal)).rejects.toBeInstanceOf(
+          AccountWorkbenchHostLost,
+        );
+        await db`update allrice_d_entry_account_hosts
+          set job_id=${jobId} where person_id=${host.personId}`;
+        await db`update person_virtual_machines
+          set lease_epoch=lease_epoch+1 where person_id=${host.personId}`;
+        await expect(
+          nativeDocument.assertCurrent(context, signal),
+        ).rejects.toMatchObject({
+          code: 'LEASE_LOST',
+        });
+        await expect(checkControl(signal)).rejects.toBeInstanceOf(
+          AccountWorkbenchHostLost,
+        );
+        await db`update person_virtual_machines
+          set lease_epoch=${host.leaseEpoch} where person_id=${host.personId}`;
+
+        const locked = deferred<number>();
+        const release = deferred();
+        const blocker = db.begin(async (tx) => {
+          await tx`lock table person_virtual_machines in access exclusive mode`;
+          const [backend] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          locked.resolve(backend!.pid);
+          await release.promise;
+        });
+        void blocker.catch(locked.reject);
+        const checks: Promise<unknown>[] = [];
+        try {
+          const blockerPid = await locked.promise;
+          const waiting = () => db`select pid from pg_stat_activity
+            where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
+          for (const check of [checkDocument, checkControl]) {
+            const caller = new AbortController();
+            const cancelled = Error('workbench read cancelled');
+            const closedBefore = closed;
+            let settled = false;
+            const result = check(caller.signal)
+              .catch((error: unknown) => error)
+              .finally(() => {
+                settled = true;
+              });
+            checks.push(result);
+            try {
+              await vi.waitFor(
+                async () => {
+                  expect(await waiting()).toHaveLength(1);
+                },
+                { interval: 10 },
+              );
+              caller.abort(cancelled);
+              await vi.waitFor(() => expect(settled).toBe(true));
+              await expect(result).resolves.toBe(cancelled);
+              await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
+              await vi.waitFor(async () =>
+                expect(await waiting()).toHaveLength(0),
+              );
+            } finally {
+              caller.abort(cancelled);
+            }
+          }
+        } finally {
+          release.resolve();
+          await Promise.all([blocker, ...checks]);
+        }
+        expect(await checkControl(signal)).toBe(guest);
+        await revokeSession(login.token);
+        await expect(checkDocument(vmSignal())).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+
+        // Hold get()'s physical read. runningControl uses the raw VM store.
+        const getChecked = deferred();
+        const returnRow = deferred();
+        const read = readers.vm.read;
+        const reads = vi
+          .spyOn(readers.vm, 'read')
+          .mockImplementationOnce(async (personId, active) => {
+            const row = await read(personId, active);
+            getChecked.resolve();
+            await returnRow.promise;
+            return row;
+          });
+        const revoked = Error('account owner revoked');
+        const checked = checkControl(vmSignal()).catch(
+          (error: unknown) => error,
+        );
+        try {
+          await Promise.race([
+            getChecked.promise,
+            checked.then(() => {
+              throw Error('Guest check ended before revocation');
+            }),
+          ]);
+          ownerRevoked.abort(revoked);
+          returnRow.resolve();
+          await expect(checked).resolves.toMatchObject({
+            code: 'RUNTIME_NOT_READY',
+          });
+          await expect(
+            nativeDocument.assertCurrent(context, vmSignal()),
+          ).rejects.toBe(revoked);
+        } finally {
+          returnRow.resolve();
+          await checked;
+          reads.mockRestore();
+        }
+
+        const nextOwner = new AbortController();
+        entry.guest = { ...guest, revoked: nextOwner.signal };
+        const get = control.get;
+        const calls = vi
+          .spyOn(control, 'get')
+          .mockImplementationOnce(async (...args) => {
+            const port = await get(...args);
+            expect(port).toBe(entry.guest);
+            // Let exactControl accept the Guest before runningControl resumes.
+            queueMicrotask(() =>
+              queueMicrotask(() => nextOwner.abort(revoked)),
+            );
+            return port;
+          });
+        try {
+          await expect(checkControl(vmSignal())).rejects.toMatchObject({
+            code: 'RUNTIME_NOT_READY',
+          });
+          expect(nextOwner.signal.aborted).toBe(true);
+        } finally {
+          calls.mockRestore();
+        }
+      } finally {
+        ownerRevoked.abort();
+        stop.abort();
+        await Promise.all([
+          workbench.close(),
+          current.close(),
+          assembly.close(),
+        ]);
+      }
+    } finally {
+      try {
+        await database.closeDatabase();
+      } finally {
+        vi.unstubAllEnvs();
+        const joined = once(proxy, 'close');
+        proxy.close();
+        for (const client of clients) client.destroy();
+        await joined;
+        expect(await fixture.close()).toMatchObject({
+          isolatedDatabaseRemoved: true,
+          databaseClosed: true,
+          adminClosed: true,
+        });
+      }
+    }
+  }, 30_000);
+
   it.each([undefined, 300_000, 600_000])(
     'fences idle stop (%s ms)',
     checkIdle,

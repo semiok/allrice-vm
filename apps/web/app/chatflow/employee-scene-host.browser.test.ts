@@ -53,6 +53,10 @@ import type {
 import type { Session, Workspace } from './chatflow-types';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
 import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
+import {
   skillTestCatalog,
   skillTestCatalogAfter,
   skillTestConfirmed,
@@ -209,6 +213,7 @@ suite('U1 mounted employee Workflow host', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -2058,10 +2063,19 @@ suite('U1 mounted employee Workflow host', () => {
         });
         await archive.waitFor();
         await f.page.mouse.move(1, 1);
-        expect(await capabilityAppearance(archive)).toEqual(
-          referenceAppearance,
-        );
-        expect(await dangerSpacing(archive)).toEqual(referenceSpacing);
+        expect(await archive.getAttribute('data-variant')).toBe('outline');
+        expect(
+          await archive.evaluate((node) => {
+            const paint = getComputedStyle(node, '::before');
+            return {
+              paintHeight: paint.height,
+              borderWidth: paint.borderTopWidth,
+              endInset:
+                node.parentElement!.getBoundingClientRect().right -
+                node.getBoundingClientRect().right,
+            };
+          }),
+        ).toEqual({ paintHeight: '32px', borderWidth: '1px', endInset: 0 });
         expect(referenceSpacing).toMatchObject({
           marginTop: '24px',
           paddingTop: '20px',
@@ -2365,13 +2379,18 @@ suite('U1 mounted employee Workflow host', () => {
         const navigation = f.page.getByRole('dialog', {
           name: '任务与历史',
           exact: true,
+          includeHidden: true,
+        });
+        const dialogs = f.page.getByRole('dialog');
+        const visibleNavigation = f.page.getByRole('dialog', {
+          name: '任务与历史',
+          exact: true,
         });
         const navigationCount = width < 760 ? 1 : 0;
         expect(await navigation.count()).toBe(navigationCount);
         expect(await employee.count()).toBe(1);
-        expect(await f.page.getByRole('dialog').count()).toBe(
-          navigationCount + 1,
-        );
+        expect(await visibleNavigation.count()).toBe(0);
+        expect(await dialogs.count()).toBe(1);
         const employeeSkill = employee.getByRole('button', {
           name: '翻译校对',
           exact: true,
@@ -2430,8 +2449,8 @@ suite('U1 mounted employee Workflow host', () => {
         expect(await navigation.count()).toBe(navigationCount);
         expect(await employee.count()).toBe(0);
         expect(await employeeDetail.count()).toBe(1);
-        expect(await f.page.getByRole('dialog').count()).toBe(
-          navigationCount + 1,
+        expect(await dialogs.count()).toBe(
+          (await visibleNavigation.count()) + 1,
         );
         expect(
           await f.page.evaluate(
@@ -2445,9 +2464,8 @@ suite('U1 mounted employee Workflow host', () => {
         expect(await employee.count()).toBe(1);
         expect(await employeeDetail.count()).toBe(0);
         expect(await navigation.count()).toBe(navigationCount);
-        expect(await f.page.getByRole('dialog').count()).toBe(
-          navigationCount + 1,
-        );
+        expect(await visibleNavigation.count()).toBe(0);
+        expect(await dialogs.count()).toBe(1);
       });
     });
   }
@@ -3015,19 +3033,21 @@ suite('U1 mounted employee Workflow host', () => {
             .click();
           await root.waitFor({ state: 'detached' });
           const employee = await f.openEmployeeDetails();
-          const employeeGeometry = await employee.evaluate((node) => {
-            const rect = node.getBoundingClientRect(),
-              style = getComputedStyle(node),
-              title = getComputedStyle(node.querySelector('h2')!);
+          const employeeGeometry = await measureFixedDialog(employee, {
+            simulateClassicScrollbar: width >= 600,
+          });
+          const employeeAppearance = await employee.evaluate((node) => {
+            const style = getComputedStyle(node),
+              title = getComputedStyle(node.querySelector('h2')!),
+              surface = document.createElement('span');
+            surface.style.backgroundColor = 'var(--dsw-alias-bg-layer-2)';
+            node.append(surface);
+            const surfaceColor = getComputedStyle(surface).backgroundColor;
+            surface.remove();
             return {
-              width: rect.width,
-              height: rect.height,
-              x: rect.x,
-              y: rect.y,
-              clientWidth: document.documentElement.clientWidth,
-              clientHeight: document.documentElement.clientHeight,
               radius: style.borderRadius,
               background: style.backgroundColor,
+              surfaceColor,
               titleSize: title.fontSize,
               titleLine: title.lineHeight,
               fits:
@@ -3036,17 +3056,24 @@ suite('U1 mounted employee Workflow host', () => {
                   document.documentElement.clientWidth,
             };
           });
-          expect(employeeGeometry.titleSize).toBe('20px');
-          expect(employeeGeometry.titleLine).toBe('28px');
-          expect(employeeGeometry.fits).toBe(true);
-          if (width < 700) {
-            expect(employeeGeometry.x).toBe(0);
-            expect(employeeGeometry.y).toBe(0);
-            expect(employeeGeometry.width).toBe(employeeGeometry.clientWidth);
-            expect(employeeGeometry.height).toBe(employeeGeometry.clientHeight);
-            expect(employeeGeometry.radius).toBe('0px');
-          } else expect(employeeGeometry.width).toBe(848);
-          expect(employeeGeometry.background).toBe(geometry.background);
+          expect(employeeAppearance.titleSize).toBe('20px');
+          expect(employeeAppearance.titleLine).toBe('28px');
+          expect(employeeAppearance.fits).toBe(true);
+          const gutter = width < 700 ? 16 : 24;
+          expect(employeeGeometry.width).toBe(
+            Math.min(640, employeeGeometry.viewportWidth - gutter * 2),
+          );
+          expect(employeeGeometry.left).toBe(
+            (employeeGeometry.viewportWidth - employeeGeometry.width) / 2,
+          );
+          expect(employeeGeometry.top).toBeGreaterThanOrEqual(gutter);
+          expect(employeeGeometry.height).toBeLessThanOrEqual(
+            employeeGeometry.viewportHeight - gutter * 2,
+          );
+          expect(parseFloat(employeeAppearance.radius)).toBeGreaterThan(0);
+          expect(employeeAppearance.background).toBe(
+            employeeAppearance.surfaceColor,
+          );
           const memoryAppearance = await employee
             .getByRole('region', { name: '记忆', exact: true })
             .getByRole('button', { name: '查看', exact: true })

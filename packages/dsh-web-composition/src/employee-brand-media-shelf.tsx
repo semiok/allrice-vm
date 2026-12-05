@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, StatusNotice, Switch } from '@allrice/ui/workbench';
+import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaModule,
   brandMediaRelease,
@@ -15,11 +16,12 @@ import {
   employeePluginGrantChanged,
 } from './employee-plugin-carrier-http';
 import { EmployeeVocationalPluginCard } from './employee-vocational-plugin-card';
+import { EmployeeVocationalDialog } from './employee-vocational-dialog';
 import {
   vocationalSkillHeaders,
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
-import css from './employee-vocational-skills.module.css';
+import css from './employee-vocational-catalog.module.css';
 
 type Entry = Awaited<
   ReturnType<ReturnType<typeof createBrandMediaModuleClient>['catalog']>
@@ -94,6 +96,7 @@ export function EmployeeBrandMediaShelf({
   const [error, setError] = useState('');
   const [uncertain, setUncertain] = useState<Change>();
   const operating = useRef(false);
+  const detailsOpener = useRef<HTMLElement | null>(null);
   const active = useRef<AbortSignal>(undefined);
   useEffect(() => {
     const owner = new AbortController();
@@ -253,15 +256,10 @@ export function EmployeeBrandMediaShelf({
             : '未安装';
   const feedback = (
     <>
-      {error && (
-        <p role="alert" className={css.muted}>
-          {error}
-        </p>
-      )}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
       {uncertain ? (
         <Button
           type="button"
-          size="sm"
           variant="outline"
           disabled={busy || !canManage}
           onClick={() => void change(uncertain)}
@@ -269,7 +267,7 @@ export function EmployeeBrandMediaShelf({
           核对上次操作
         </Button>
       ) : entry === null ? (
-        <Button type="button" size="sm" variant="outline" onClick={reload}>
+        <Button type="button" variant="outline" onClick={reload}>
           重试
         </Button>
       ) : enabled && !employee && !scope.threadId ? (
@@ -282,10 +280,9 @@ export function EmployeeBrandMediaShelf({
       label={
         employee ? `${employee.name} · ${title}` : `为当前员工启用 ${title}`
       }
-      className={css.pluginTheme}
       checked={enabled}
       disabled={disabled}
-      onChange={setEnabled}
+      onCheckedChange={setEnabled}
     />
   );
   if (employee)
@@ -295,7 +292,20 @@ export function EmployeeBrandMediaShelf({
         <>
           <div className={css.bindingLine}>
             <span>{title}</span>
-            {toggle}
+            {binding ? (
+              toggle
+            ) : entry?.available && canManage ? (
+              <Button
+                variant="outline"
+                disabled={disabled}
+                aria-label={`为${employee.name}安装并启用${title}`}
+                onClick={() => setEnabled(true)}
+              >
+                安装并启用
+              </Button>
+            ) : (
+              <span className={css.muted}>{status}</span>
+            )}
           </div>
           {feedback}
         </>
@@ -305,12 +315,14 @@ export function EmployeeBrandMediaShelf({
   const canOpen = enabled && !!open && !!scope.threadId;
   const action = canOpen
     ? {
+        kind: 'open' as const,
         label: '打开',
         disabled: busy || !!uncertain,
         onClick: () => void openWorkspace(),
       }
     : !enabled && writable
       ? {
+          kind: binding ? ('enable' as const) : ('install' as const),
           label: binding ? '为当前员工启用' : '安装',
           disabled,
           onClick: () => setEnabled(true),
@@ -321,28 +333,33 @@ export function EmployeeBrandMediaShelf({
       <EmployeeVocationalPluginCard
         title={title}
         description={description}
+        icon={<IconEditOutlineRegular size={16} />}
         status={status}
         actions={action ? [action] : []}
-        onDetails={() => setDetails(true)}
+        onDetails={() => {
+          detailsOpener.current =
+            document.activeElement instanceof HTMLElement
+              ? document.activeElement
+              : null;
+          setDetails(true);
+        }}
       >
         {!details && feedback}
       </EmployeeVocationalPluginCard>
       {details && (
-        <Modal
-          open
-          closeLabel="关闭"
+        <EmployeeVocationalDialog
           title={title}
           description={`应用插件 · AllRice 官方 · ${brandMediaRelease.contentVersion}`}
-          className={`${css.workflowDialog} ${css.pluginTheme}`}
-          contentClassName={css.workflowDialogContent}
-          onClose={() => {
-            if (!busy) setDetails(false);
-          }}
+          blocked={busy}
+          returnFocus={() =>
+            detailsOpener.current?.isConnected ? detailsOpener.current : null
+          }
+          onClose={() => setDetails(false)}
           footer={
             action && (
               <Button
                 type="button"
-                variant={canOpen ? 'primary' : 'outline'}
+                variant={canOpen ? 'default' : 'outline'}
                 disabled={action.disabled}
                 onClick={action.onClick}
               >
@@ -352,10 +369,16 @@ export function EmployeeBrandMediaShelf({
           }
         >
           <p>{description}</p>
-          <p>{status}</p>
-          {enabled && toggle}
+          {enabled ? (
+            <div className={css.bindingLine}>
+              <span>为当前员工启用</span>
+              {toggle}
+            </div>
+          ) : (
+            <p role="status">{status}</p>
+          )}
           {feedback}
-        </Modal>
+        </EmployeeVocationalDialog>
       )}
     </>
   );

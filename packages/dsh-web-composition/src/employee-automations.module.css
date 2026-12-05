@@ -49,7 +49,57 @@
 }
 
 .choices {
+  display: grid;
+  gap: var(--ar-space-2);
+}
+
+.pickerHeader {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--dsw-radius-sm);
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
+}
+
+.choice {
+  justify-content: flex-start;
+  min-inline-size: 0;
+}
+
+.choice > span:nth-child(2) {
+  flex: 1;
+  min-inline-size: 0;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.panel :global([data-testid='task-manager-page']) :global(h1) {
+  font: var(--dsw-font-xl-24);
+}
+
+.panel
+  :global([data-testid='task-manager-page'])
+  :global(ul:has(> li > button[aria-describedby])) {
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--ar-border);
+  border-radius: var(--ar-radius-lg);
+}
+
+.panel
+  :global([data-testid='task-manager-page'])
+  :global(li:has(> button[aria-describedby]) + li) {
+  border-block-start: 1px solid var(--ar-border-subtle);
+}
+
+.panel
+  :global([data-testid='task-manager-page'])
+  :global(li > button[aria-describedby]) {
+  border-radius: 0;
+}
+
+.panel
+  :global([data-testid='task-manager-page'])
+  :global(li > button[aria-describedby]:focus-visible) {
+  outline-offset: calc(-1 * var(--ar-focus-ring-width));
 }

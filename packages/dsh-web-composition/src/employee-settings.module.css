@@ -38,9 +38,134 @@
 }
 
 .logoutRow {
-  padding: 16px 0;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-3) 0 0;
+  border-block-start: 1px solid var(--ar-border-subtle);
   color: var(--dsw-alias-label-primary);
-  font-size: var(--dsw-font-s-14-font-size);
-  line-height: var(--dsw-font-s-14-line-height);
+  font: var(--ar-font-body);
+}
+
+.logoutRow p {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+/* SettingsRoot owns its modal and section navigation. Use its shortcut
+ * surface and native nav landmarks instead of private CSS module names. */
+.workbenchAppearance :global([data-shortcut-modal='settings']) {
+  --settings-gutter: var(--ar-space-6);
+  box-sizing: border-box;
+  flex-direction: column;
+  inline-size: min(640px, calc(100% - 2 * var(--settings-gutter)));
+  max-inline-size: none;
+  block-size: auto;
+  max-block-size: calc(100dvh - 2 * var(--settings-gutter));
+  border: 1px solid var(--ar-border);
+}
+
+.workbenchAppearance
+  :global(
+    [role='presentation']:has(> [data-shortcut-modal='settings'])
+      > [aria-hidden='true']
+  ) {
+  backdrop-filter: none;
+}
+
+.workbenchAppearance :global([data-shortcut-modal='settings'] > nav) {
+  gap: var(--ar-space-4);
+  inline-size: auto;
+  padding: var(--ar-space-5) var(--ar-space-6) var(--ar-space-4);
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'] > nav > :first-child) {
+  min-block-size: var(--ar-space-8);
+  margin-inline-end: var(--ar-space-10);
+  padding: 0;
+  font: var(--ar-font-title);
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'] > nav > :last-child) {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  gap: var(--ar-space-1);
+  padding: var(--ar-space-1);
+  border-radius: var(--ar-radius-lg);
+  background: var(--ar-surface-subtle);
+}
+
+.workbenchAppearance :global([data-shortcut-modal='settings'] > nav button) {
+  border-radius: var(--ar-radius-md);
+  font: var(--ar-font-label);
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'] > nav button > svg) {
+  display: none;
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'] > nav button:hover) {
+  background: var(--ar-surface-hover);
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'] > nav button[aria-current='true']) {
+  background: var(--dsw-alias-button-elevated-fill);
+  box-shadow: inset 0 0 0 1px var(--ar-border);
+}
+
+.workbenchAppearance :global([data-shortcut-modal='settings'] > nav + div) {
+  min-block-size: 0;
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'] > nav + div > :first-child) {
+  position: absolute;
+  inset-block-start: var(--ar-space-5);
+  inset-inline-end: var(--ar-space-6);
+  block-size: auto;
+  padding: 0;
+}
+
+.workbenchAppearance
+  :global(
+    [data-shortcut-modal='settings']
+      > nav
+      + div
+      > :first-child
+      > button:last-child
+  ) {
+  border: 1px solid var(--ar-border);
+  border-radius: var(--ar-radius-md);
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'] > nav + div > :last-child) {
+  padding: 0 var(--ar-space-6) var(--ar-space-6);
+}
+
+@media (max-width: 600px) {
+  .workbenchAppearance :global([data-shortcut-modal='settings']) {
+    --settings-gutter: var(--ar-space-4);
+  }
+
+  .workbenchAppearance :global([data-shortcut-modal='settings'] > nav) {
+    padding-inline: var(--ar-space-4);
+  }
+
+  .workbenchAppearance
+    :global([data-shortcut-modal='settings'] > nav + div > :first-child) {
+    inset-inline-end: var(--ar-space-4);
+  }
+
+  .workbenchAppearance
+    :global([data-shortcut-modal='settings'] > nav + div > :last-child) {
+    padding-inline: var(--ar-space-4);
+  }
 }

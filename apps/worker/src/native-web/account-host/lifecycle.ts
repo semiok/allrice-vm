@@ -626,7 +626,7 @@ export function createAccountHostLifecycle(
           previousOwners.delete(host.personId);
       }
     },
-    async get(host, jobId, signal) {
+    async get(host, jobId, signal, options) {
       const entry = entries.get(host.personId);
       if (
         !entry ||
@@ -635,13 +635,14 @@ export function createAccountHostLifecycle(
       )
         return null;
       if (entry.failure) throw entry.failure;
-      if (!entry.guest || entry.guest.revoked?.aborted) {
+      const guest = entry.guest;
+      if (!guest || guest.revoked?.aborted) {
         if (!entry.stop.signal.aborted && !entry.opening)
           requestAttachment(entry, entry.job);
         return null;
       }
-      await assertExact(entry, signal, true);
-      return entry.guest;
+      await assertExact(entry, signal, true, undefined, options);
+      return entry.guest === guest && !guest.revoked?.aborted ? guest : null;
     },
     async readIdleSample(host, signal, frozen) {
       const entry = entries.get(host.personId);
