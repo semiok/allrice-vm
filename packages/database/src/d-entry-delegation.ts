@@ -15,7 +15,11 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
-import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryAccountHostWriter,
+  withDEntryAccountReadPublication,
+  type DEntryAccountReadBudget,
+} from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import {
@@ -170,6 +174,11 @@ type HistoryRoot = Pick<
 type CheckHistoryDelivery = () => void;
 
 type TeamRead = {
+  budget?: DEntryAccountReadBudget;
+  source?: Pick<
+    DEntryAccountDirectory['roots'][number],
+    'workspaceId' | 'employeeInstanceId' | 'nativeSessionId'
+  >;
   targetThreadId?: string;
   directoryRoots?: DEntryAccountDirectory['roots'];
   write?(
@@ -178,6 +187,12 @@ type TeamRead = {
     assertLive: CheckHistoryDelivery,
   ): void;
 };
+
+export class DEntryDelegationHistoryUnavailable extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
 
 function assertAccountHistoryContext(
   context: RequestContext,
@@ -229,7 +244,7 @@ async function historyDeliveryCheck(
   tx: TransactionSql,
   context: RequestContext,
   host: DEntryAccountHostKey,
-  signal: AbortSignal,
+  check: () => void,
 ) {
   // The login row is held by readContentPrincipal. The monotonic deadline
   // conservatively includes transit from the database and serialization work.
@@ -239,7 +254,7 @@ async function historyDeliveryCheck(
     from allrice_sessions where id=${context.sessionId} and user_id=${host.personId}
       and revoked_at is null`;
   return () => {
-    signal.throwIfAborted();
+    check();
     if (!login || performance.now() - checkedAt >= login.remaining)
       throw new DataAccessError('authorization_denied');
   };
@@ -251,28 +266,34 @@ export async function publishDEntryAccountHistoryCatalog(
   directory: DEntryAccountDirectory['roots'],
   signal: AbortSignal,
   write: (roots: ReadonlySet<string>, assertLive: CheckHistoryDelivery) => void,
+  budget?: DEntryAccountReadBudget,
 ) {
   assertAccountHistoryContext(context, host);
-  return getDatabase().begin('isolation level repeatable read', async (tx) => {
-    signal.throwIfAborted();
-    await tx`set local lock_timeout = '500ms'`;
-    await tx`set local statement_timeout = '1500ms'`;
-    if (
-      !(await readContentPrincipal(context, tx, true))?.writable ||
-      !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
-    )
-      throw new DataAccessError('authorization_denied');
-    await assertDEntryAccountHostWriter(tx, host, true, true);
-    const inScope = directory.filter(
-      (root) => root.workspaceId === context.workspaceId,
-    );
-    const isLocked = await lockAccountHistoryRoots(tx, host, inScope);
-    const assertLive = await historyDeliveryCheck(tx, context, host, signal);
-    write(
-      new Set(inScope.filter(isLocked).map(({ threadId }) => threadId)),
-      assertLive,
-    );
-  });
+  return withDEntryAccountReadPublication(
+    getDatabase(),
+    signal,
+    async (tx, { check, publish }) => {
+      await assertDEntryAccountHostWriter(tx, host, true);
+      if (
+        !(await readContentPrincipal(context, tx, true))?.writable ||
+        !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
+      )
+        throw new DataAccessError('authorization_denied');
+      const inScope = directory.filter(
+        (root) => root.workspaceId === context.workspaceId,
+      );
+      const isLocked = await lockAccountHistoryRoots(tx, host, inScope);
+      const assertLive = await historyDeliveryCheck(tx, context, host, check);
+      const roots = new Set(
+        inScope.filter(isLocked).map(({ threadId }) => threadId),
+      );
+      publish(() => {
+        assertLive();
+        write(roots, assertLive);
+      });
+    },
+    { repeatableRead: true, budget },
+  );
 }
 
 /** Read account delegation roots without opening a native scope. A delivery
@@ -284,19 +305,20 @@ export async function readDEntryDelegationTeam(
   signal: AbortSignal,
   read?: TeamRead,
 ) {
-  const deny = () => new DataAccessError('authorization_denied');
+  const deny = () => new DEntryDelegationHistoryUnavailable();
   assertAccountHistoryContext(context, host);
-  return getDatabase().begin('isolation level repeatable read', async (tx) => {
-    signal.throwIfAborted();
-    await tx`set local lock_timeout = '500ms'`;
-    await tx`set local statement_timeout = '1500ms'`;
-    type Root = {
-      workspaceId: string;
-      employeeInstanceId: string;
-      threadId: string;
-      nativeSessionId: string;
-    };
-    const roots = tx`select n.workspace_id as "workspaceId", n.employee_instance_id as "employeeInstanceId",
+  return withDEntryAccountReadPublication(
+    getDatabase(),
+    signal,
+    async (tx, { check, publish }) => {
+      await assertDEntryAccountHostWriter(tx, host, true);
+      type Root = {
+        workspaceId: string;
+        employeeInstanceId: string;
+        threadId: string;
+        nativeSessionId: string;
+      };
+      const roots = tx`select n.workspace_id as "workspaceId", n.employee_instance_id as "employeeInstanceId",
       n.thread_id as "threadId", n.native_session_id as "nativeSessionId"
       from allrice_d_entry_employee_sessions n
       join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
@@ -305,98 +327,105 @@ export async function readDEntryDelegationTeam(
         and s.visibility='private' and s.execution_generation='4.0'
       where n.person_id=${host.personId} and n.organization_id=${host.organizationId}
         and n.vm_id=${host.vmId} and n.parent_native_session_id is null`;
-    const [selected] = await tx<Root[]>`${roots}
+      const [selected] = await tx<Root[]>`${roots}
       and n.thread_id=${threadId} and n.workspace_id=${context.workspaceId}`;
-    if (!selected) throw deny();
-    const scopes = new Map<string, boolean>();
-    const employees = new Map<
-      string,
-      Awaited<ReturnType<typeof readDEntryDelegationEmployee>>
-    >();
-    async function participant(root: Root) {
-      const scope = { ...context, workspaceId: root.workspaceId };
-      if (!scopes.has(root.workspaceId))
-        scopes.set(
-          root.workspaceId,
-          !!(await readContentPrincipal(scope, tx, true))?.writable,
-        );
-      if (!scopes.get(root.workspaceId)) return null;
-      let employee = employees.get(root.employeeInstanceId);
-      if (!employee) {
-        try {
-          employee = await readDEntryDelegationEmployee(
-            scope,
-            root.employeeInstanceId,
-            tx,
+      if (
+        !selected ||
+        (read?.source &&
+          (selected.workspaceId !== read.source.workspaceId ||
+            selected.employeeInstanceId !== read.source.employeeInstanceId ||
+            selected.nativeSessionId !== read.source.nativeSessionId))
+      )
+        throw deny();
+      const scopes = new Map<string, boolean>();
+      const employees = new Map<
+        string,
+        Awaited<ReturnType<typeof readDEntryDelegationEmployee>>
+      >();
+      async function participant(root: Root) {
+        const scope = { ...context, workspaceId: root.workspaceId };
+        if (!scopes.has(root.workspaceId))
+          scopes.set(
+            root.workspaceId,
+            !!(await readContentPrincipal(scope, tx, true))?.writable,
           );
-        } catch (error) {
-          if (
-            (error instanceof DataAccessError &&
-              (error.code === 'authorization_denied' ||
-                error.code === 'not_found')) ||
-            (error instanceof EmployeeInstanceError &&
-              error.code === 'instance_archived')
-          )
-            return null;
-          throw error;
+        if (!scopes.get(root.workspaceId)) return null;
+        let employee = employees.get(root.employeeInstanceId);
+        if (!employee) {
+          try {
+            employee = await readDEntryDelegationEmployee(
+              scope,
+              root.employeeInstanceId,
+              tx,
+            );
+          } catch (error) {
+            if (
+              (error instanceof DataAccessError &&
+                (error.code === 'authorization_denied' ||
+                  error.code === 'not_found')) ||
+              (error instanceof EmployeeInstanceError &&
+                error.code === 'instance_archived')
+            )
+              return null;
+            throw error;
+          }
+          employees.set(root.employeeInstanceId, employee);
         }
-        employees.set(root.employeeInstanceId, employee);
+        return {
+          workspaceId: root.workspaceId,
+          employeeInstanceId: root.employeeInstanceId,
+          threadId: root.threadId,
+          nativeSessionId: root.nativeSessionId,
+          ...employee,
+        };
       }
-      return {
-        workspaceId: root.workspaceId,
-        employeeInstanceId: root.employeeInstanceId,
-        threadId: root.threadId,
-        nativeSessionId: root.nativeSessionId,
-        ...employee,
-      };
-    }
-    if (!(await participant(selected))) throw deny();
-    const [delegated] = await tx<{ issuer: unknown }[]>`
+      if (!(await participant(selected))) throw deny();
+      const [delegated] = await tx<{ issuer: unknown }[]>`
       select input->'delegation' as issuer from allrice_d_entry_task_queue
       where source='delegation' and thread_id=${selected.threadId}
         and native_session_id=${selected.nativeSessionId}
         and vm_id=${host.vmId} and person_id=${host.personId} and organization_id=${host.organizationId}
         and input->>'teamReturnToLead' is distinct from 'true'
       order by position limit 1`;
-    // Published delegation roots retain a history link. The ordinary source
-    // root requires the employee's current application plugin grant.
-    if (
-      !delegated &&
-      !(await readTeamTaskPluginGrant(
-        tx,
-        {
-          ...selected,
-          organizationId: host.organizationId,
-          personId: host.personId,
-        },
-        read?.write !== undefined,
-      ))
-    )
-      throw deny();
-    const [upstream] = delegated
-      ? await tx<
-          Root[]
-        >`${roots} and n.native_session_id=${DEntryDelegationOriginSchema.parse(delegated.issuer).nativeSessionId}`
-      : [];
-    const leadRoot = delegated ? upstream : selected;
-    const lead = leadRoot && (await participant(leadRoot));
-    if (!lead || !leadRoot) throw deny();
-    const [activity] = read?.targetThreadId
-      ? []
-      : await tx<{ running: boolean }[]>`
+      // Published delegation roots retain a history link. The ordinary source
+      // root requires the employee's current application plugin grant.
+      if (
+        !delegated &&
+        !(await readTeamTaskPluginGrant(
+          tx,
+          {
+            ...selected,
+            organizationId: host.organizationId,
+            personId: host.personId,
+          },
+          read?.write !== undefined,
+        ))
+      )
+        throw deny();
+      const [upstream] = delegated
+        ? await tx<
+            Root[]
+          >`${roots} and n.native_session_id=${DEntryDelegationOriginSchema.parse(delegated.issuer).nativeSessionId}`
+        : [];
+      const leadRoot = delegated ? upstream : selected;
+      const lead = leadRoot && (await participant(leadRoot));
+      if (!lead || !leadRoot) throw deny();
+      const [activity] = read?.targetThreadId
+        ? []
+        : await tx<{ running: boolean }[]>`
       select exists (
         select 1 from allrice_d_entry_task_queue
         where person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and native_session_id=${leadRoot.nativeSessionId}
           and state in ('dispatching','running','recovering')
       ) as running`;
-    const members = await tx<
-      (Root & {
-        id: string;
-        state: DEntryTaskQueueState;
-        description: string;
-      })[]
-    >`select q.id,q.state,q.workspace_id as "workspaceId",
+      const members = await tx<
+        (Root & {
+          id: string;
+          state: DEntryTaskQueueState;
+          description: string;
+        })[]
+      >`select q.id,q.state,q.workspace_id as "workspaceId",
       q.employee_instance_id as "employeeInstanceId",q.thread_id as "threadId",
       q.native_session_id as "nativeSessionId",q.input->'request'->'content'->0->>'text' as description
       from allrice_d_entry_task_queue q
@@ -416,48 +445,51 @@ export async function readDEntryDelegationTeam(
         and q.input->'delegation'->>'nativeSessionId'=${leadRoot.nativeSessionId}
         ${read?.targetThreadId ? tx`and q.thread_id=${read.targetThreadId}` : tx``}
       order by q.position desc`;
-    const tasks = [];
-    for (const member of members) {
-      signal.throwIfAborted();
-      const person = await participant(member);
-      if (person)
-        tasks.push({
-          ...person,
-          id: member.id,
-          state: member.state,
-          description: (member.description ?? '').slice(0, 1000),
-        });
-    }
-    await assertDEntryAccountHostWriter(tx, host, true, true);
-    const board = DEntryDelegationTeamSchema.parse({
-      lead,
-      leadRunning: activity?.running === true,
-      tasks,
-    });
-    if (read?.write) {
-      if (
-        !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
-      )
-        throw deny();
+      const tasks = [];
+      for (const member of members) {
+        check();
+        const person = await participant(member);
+        if (person)
+          tasks.push({
+            ...person,
+            id: member.id,
+            state: member.state,
+            description: (member.description ?? '').slice(0, 1000),
+          });
+      }
+      const board = DEntryDelegationTeamSchema.parse({
+        lead,
+        leadRunning: activity?.running === true,
+        tasks,
+      });
+      const write = read?.write;
+      if (write) {
+        if (
+          !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
+        )
+          throw new DataAccessError('authorization_denied');
 
-      // Both team roots and ordinary roots must still exist at write time.
-      const required = [selected, lead, ...tasks];
-      const ordinary = (read.directoryRoots ?? []).filter(
-        (root) => root.workspaceId === context.workspaceId,
-      );
-      const isLocked = await lockAccountHistoryRoots(tx, host, [
-        ...required,
-        ...ordinary,
-      ]);
-      if (!required.every(isLocked)) throw deny();
-      const assertLive = await historyDeliveryCheck(tx, context, host, signal);
-      read.write(
-        board,
-        new Set(ordinary.filter(isLocked).map(({ threadId }) => threadId)),
-        assertLive,
-      );
-    }
-    signal.throwIfAborted();
-    return board;
-  });
+        // Both team roots and ordinary roots must still exist at write time.
+        const required = [selected, lead, ...tasks];
+        const ordinary = (read.directoryRoots ?? []).filter(
+          (root) => root.workspaceId === context.workspaceId,
+        );
+        const isLocked = await lockAccountHistoryRoots(tx, host, [
+          ...required,
+          ...ordinary,
+        ]);
+        if (!required.every(isLocked)) throw deny();
+        const assertLive = await historyDeliveryCheck(tx, context, host, check);
+        const roots = new Set(
+          ordinary.filter(isLocked).map(({ threadId }) => threadId),
+        );
+        publish(() => {
+          assertLive();
+          write(board, roots, assertLive);
+        });
+      } else (await historyDeliveryCheck(tx, context, host, check))();
+      return board;
+    },
+    { repeatableRead: true, budget: read?.budget },
+  );
 }

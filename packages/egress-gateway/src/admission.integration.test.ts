@@ -2,6 +2,7 @@
  * explicit fixtures; a separate connection can witness conflicting locks. */
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import type { ServerResponse } from 'node:http';
 import { createServer } from 'node:net';
 import postgres from 'postgres';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -76,7 +77,7 @@ suite('egress frozen admission through real PG owner and HTTP', () => {
     clients.add(db);
     return db;
   }
-  async function setup() {
+  async function setup(managedDeadline?: AbortSignal) {
     const openSql: PersonVmSqlFactory = open;
     const store = new PostgresPersonVmStore(openSql);
     const ports = harness(store);
@@ -177,6 +178,10 @@ suite('egress frozen admission through real PG owner and HTTP', () => {
       contentType: 'text/plain',
       body: Buffer.from('fixture'),
     }));
+    async function deliverManaged(response: ServerResponse) {
+      managedCalls++;
+      response.end('managed');
+    }
     const gateway = createEgressGateway({
       vm,
       admission: boundary,
@@ -210,10 +215,15 @@ suite('egress frozen admission through real PG owner and HTTP', () => {
           method: 'POST',
           admissionOwner: 'service',
           // This fixture models the service boundary, not real assertCall/native model proof.
-          handle: async (_request, response) => {
-            managedCalls++;
-            response.end('managed');
-          },
+          ...(managedDeadline
+            ? {
+                resolve: async () => ({
+                  context: rc,
+                  deadline: managedDeadline,
+                  dispatch: deliverManaged,
+                }),
+              }
+            : { handle: (_request, response) => deliverManaged(response) }),
         },
       ],
       provisioner: {
@@ -567,6 +577,59 @@ suite('egress frozen admission through real PG owner and HTTP', () => {
       release.resolve();
       await writer;
       await pending?.catch(() => {});
+    }
+  });
+  it('honors the managed read deadline while real VM admission is locked', async () => {
+    const deadline = new AbortController();
+    const f = await setup(deadline.signal);
+    const locked = latch<number>();
+    const release = latch();
+    const writer = open().begin(async (tx) => {
+      await tx`select person_id from person_virtual_machines
+        where person_id=${f.binding.personId} for no key update`;
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      locked.resolve(row!.pid);
+      await release.promise;
+    });
+    try {
+      const pid = await Promise.race([locked.promise, writer]);
+      if (pid === undefined) throw Error('Missing VM lock owner');
+      const pending = f.request('/managed');
+      const observer = open();
+      await vi.waitFor(
+        async () => {
+          const [blocked] = await observer<
+            { waiting: boolean }[]
+          >`select exists(
+          select 1 from pg_stat_activity where ${pid}::int=any(pg_blocking_pids(pid))
+        ) as waiting`;
+          expect(blocked?.waiting).toBe(true);
+        },
+        { timeout: 1_000, interval: 10 },
+      );
+      deadline.abort(new DOMException('Read deadline', 'TimeoutError'));
+      let response: Awaited<typeof pending> | undefined;
+      void pending.then(
+        (value) => {
+          response = value;
+        },
+        () => {},
+      );
+      await vi.waitFor(
+        () => {
+          expect(response).toMatchObject({
+            status: 502,
+            body: '{"code":"UNAVAILABLE"}',
+          });
+        },
+        { timeout: 1_000 },
+      );
+      expect(f.managedCalls).toBe(0);
+      expect(f.permits).toEqual([]);
+    } finally {
+      deadline.abort();
+      release.resolve();
+      await writer;
     }
   });
 });

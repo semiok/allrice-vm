@@ -118,17 +118,20 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
     const ordinaryRoots =
       peer.workspaceId === root.workspaceId ? [root, peer] : [root];
-    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
-      roots: ordinaryRoots,
-    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    const directoryRead = vi
+      .spyOn(database, 'readDEntryAccountDirectory')
+      .mockResolvedValue({
+        roots: ordinaryRoots,
+      } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
     const lockDirectory = vi.fn(
       (roots: { threadId: string }[]) =>
         new Set(roots.map(({ threadId }) => threadId)),
     );
-    vi.spyOn(database, 'publishDEntryAccountHistoryCatalog').mockImplementation(
-      async (_context, _host, roots, signal, write) =>
+    const publishDirectory = vi
+      .spyOn(database, 'publishDEntryAccountHistoryCatalog')
+      .mockImplementation(async (_context, _host, roots, signal, write) =>
         write(lockDirectory(roots), () => signal.throwIfAborted()),
-    );
+      );
     const liveBoard: typeof database.readDEntryDelegationTeam = async (
       _context,
       _host,
@@ -262,13 +265,13 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       response('session/page', historyArgs(sessionId), source);
     const teamHistory = () => history(peer.nativeSessionId, root.threadId);
     const catalog = () => response('session/list', { _request: {} });
-    async function publish(reply: Response) {
+    async function publish(reply: Response, final = stop.signal) {
       let body = await reply.clone().text();
       const guard = accountResponseGuard.get(reply);
       if (guard && 'publish' in guard)
         await guard.publish((value) => {
           body = value ?? body;
-        }, stop.signal);
+        }, final);
       return JSON.parse(body);
     }
     const socketEnd = deferred<void>();
@@ -284,12 +287,89 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
           await publish(await history(peer.nativeSessionId)),
         ).toMatchObject({ result: { ok: true } });
       expect(roster).not.toHaveBeenCalled();
-      await carrier.delegationTeam?.(context, root.threadId, stop.signal);
+      const priorPins = pin.mock.calls.length;
+      const deliverBoard = vi.fn();
+      await carrier.delegationTeam?.(
+        context,
+        root.threadId,
+        stop.signal,
+        deliverBoard,
+      );
+      expect(deliverBoard).toHaveBeenCalledOnce();
+      expect(pin).toHaveBeenCalledTimes(priorPins);
+      expect(roster.mock.lastCall?.[4]).toMatchObject({
+        source: root,
+        budget: expect.objectContaining({ start: expect.any(Function) }),
+      });
       const initialCatalog = await catalog();
       expect(accountResponseGuard.has(initialCatalog)).toBe(cross);
       expect(await publish(initialCatalog)).toMatchObject({
         result: { value: { items: [...allowedRows.slice(0, 2), child] } },
       });
+      if (cross) {
+        const calls = publishDirectory.mock.calls.length;
+        const lateRead = await catalog();
+        const enteringDirectory = deferred<void>();
+        const directoryResult =
+          deferred<
+            Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>
+          >();
+        const closed = new AbortController();
+        directoryRead.mockImplementationOnce(() => {
+          enteringDirectory.resolve();
+          return directoryResult.promise;
+        });
+        const late = publish(lateRead, closed.signal);
+        void late.catch(() => {});
+        try {
+          await enteringDirectory.promise;
+          const timeout = new DOMException('Caller deadline', 'TimeoutError');
+          closed.abort(timeout);
+          await expect(late).rejects.toBe(timeout);
+          expect(publishDirectory).toHaveBeenCalledTimes(calls);
+        } finally {
+          directoryResult.resolve({
+            roots: ordinaryRoots,
+          } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+        }
+
+        const conflict = Object.assign(Error('fixture lock conflict'), {
+          code: '55P03',
+        });
+        const busy = await catalog();
+        roster.mockRejectedValueOnce(conflict);
+        await expect(publish(busy)).rejects.toBe(conflict);
+        expect(publishDirectory).toHaveBeenCalledTimes(calls);
+
+        const denied = new database.DEntryDelegationHistoryUnavailable();
+        const exhausted = await catalog();
+        roster.mockImplementationOnce(
+          async (_context, _host, _thread, _signal, read) => {
+            read!.budget!.start();
+            read!.budget!.start();
+            throw denied;
+          },
+        );
+        await expect(publish(exhausted)).rejects.toBe(denied);
+        expect(publishDirectory).toHaveBeenCalledTimes(calls);
+
+        const withdrawn = await catalog();
+        roster.mockImplementationOnce(
+          async (_context, _host, _thread, _signal, read) => {
+            read!.budget!.start();
+            throw denied;
+          },
+        );
+        const inventoryReads = directoryRead.mock.calls.length;
+        expect(await publish(withdrawn)).toMatchObject({
+          result: { value: { items: [allowedRows[0], child] } },
+        });
+        expect(publishDirectory).toHaveBeenCalledTimes(calls + 1);
+        expect(directoryRead).toHaveBeenCalledTimes(inventoryReads + 1);
+        expect(publishDirectory.mock.lastCall?.at(-1)).toBe(
+          roster.mock.lastCall?.[4]?.budget,
+        );
+      }
       const pendingHistory = await teamHistory();
       const pendingCatalog = await catalog();
       expect(accountResponseGuard.get(pendingHistory)).toBeDefined();
@@ -330,7 +410,7 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       const withdraw = (notify = true) => {
         if (changedScope !== 'target') {
           roster.mockRejectedValue(
-            new database.DataAccessError('authorization_denied'),
+            new database.DEntryDelegationHistoryUnavailable(),
           );
         } else {
           roster.mockImplementation(

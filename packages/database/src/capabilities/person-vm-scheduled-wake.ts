@@ -121,11 +121,15 @@ async function readWakeRosterEntries(
   tx: TransactionSql,
   binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   ids: readonly string[],
-  lock: boolean | 'dispatch',
+  lock: boolean | 'dispatch' | 'publication',
   allowEmpty = false,
+  signal?: AbortSignal,
 ): Promise<PersonVmWebRoster | null> {
+  signal?.throwIfAborted();
   const { personId, organizationId } = binding;
   if (!ids.length && !allowEmpty) return null;
+  const shareEmployee = lock === 'dispatch' || lock === 'publication';
+  const lockWait = lock === 'publication' ? tx`` : tx`nowait`;
   const rows = await tx<
     {
       workspace_id: string;
@@ -147,35 +151,39 @@ async function readWakeRosterEntries(
       select m.id from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
         and m.active and m.role in ('admin','member')
         and (m.workspace_id is null or m.workspace_id=ws.id)
-      order by m.id limit 1 ${lock ? tx`for share of m nowait` : tx``}
+      order by m.id limit 1 ${lock ? tx`for share of m ${lockWait}` : tx``}
     ) membership on true
     where i.id=any(${ids}::uuid[])
       and i.organization_id=${organizationId} and i.owner_id=${personId} and i.archived_at is null
       and not exists(select 1 from allrice_platform_employee_tenant_assignments d
         where d.organization_id=o.id and d.workspace_id=ws.id and d.tenant_employee_id=e.id and not d.active)
     ${
-      lock === 'dispatch'
-        ? tx`for share of i,a,u,o,ws,e nowait`
+      shareEmployee
+        ? tx`for share of i,a,u,o,ws,e ${lockWait}`
         : lock
           ? tx`for share of i,a,u,o,ws nowait for update of e nowait`
           : tx``
     }`;
+  signal?.throwIfAborted();
   if (rows.length !== ids.length) return null;
   if (lock) {
     // The dispatch share lock allows other current deliveries. The production
     // deployment writer upserts the same employee before inserting a deployment.
     // Wake/stop also fence new rows through the foreign key with FOR UPDATE.
-    // Withdrawal locks existing deployments first, so use NOWAIT here.
+    // Withdrawal locks existing deployments first. Publication already
+    // bounds lock waits and can restart its read-only transaction.
     const deployments = await tx<{ active: boolean }[]>`
       select d.active from allrice_platform_employee_tenant_assignments d
       join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
         and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
       join allrice_employee_instances i on i.assignment_id=a.id
       where i.id=any(${ids}::uuid[])
-      order by d.id for share of d nowait`;
+      order by d.id for share of d ${lockWait}`;
+    signal?.throwIfAborted();
     if (deployments.some(({ active }) => !active)) return null;
   }
-  const policy = await readDEntryReleasePolicy(tx, Boolean(lock));
+  const policy = await readDEntryReleasePolicy(tx, Boolean(lock), signal);
+  signal?.throwIfAborted();
   if (!ids.length && !hasDEntryPersonRelease(policy, binding)) return null;
   const entries = rows
     .map((row) => ({
@@ -264,13 +272,16 @@ export async function readCurrentPersonVmWakeEmployee(
   tx: TransactionSql,
   binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   employeeInstanceId: string,
-  lock: false | 'dispatch' = false,
+  lock: false | 'dispatch' | 'publication' = false,
+  signal?: AbortSignal,
 ) {
   const roster = await readWakeRosterEntries(
     tx,
     binding,
     [employeeInstanceId],
     lock,
+    false,
+    signal,
   );
   return roster?.entries[0] ?? null;
 }

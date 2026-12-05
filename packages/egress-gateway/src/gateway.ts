@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { finished } from 'node:stream/promises';
 import type {
@@ -122,6 +123,22 @@ async function sendError(
 }
 function denied() {
   return new EgressError('DENIED');
+}
+
+async function waitForManagedAdmission(
+  admission: Promise<void>,
+  signal: AbortSignal,
+) {
+  let reject!: (reason: unknown) => void;
+  const cancelled = new Promise<never>((_, fail) => {
+    reject = fail;
+  });
+  const listener = addAbortListener(signal, () => reject(signal.reason));
+  try {
+    await Promise.race([admission, cancelled]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
 }
 
 /** Host factory. No default authority, fixture implementation or platform credentials. */
@@ -542,12 +559,14 @@ export function createEgressGateway(
               : undefined,
           );
         }
-        function ownRequest(work: () => Promise<void>) {
-          const operation = runHostRequest(work);
+        function trackRequest(operation: Promise<void>) {
           state.inflight.add(operation);
           void operation
             .finally(() => state.inflight.delete(operation))
             .catch(() => {});
+        }
+        function ownRequest(work: () => Promise<void>) {
+          trackRequest(runHostRequest(work));
         }
         // Epoch tombstone retained even on preparation failure; delayed prepare cannot revive it.
         states.set(binding.vmId, state);
@@ -604,26 +623,41 @@ export function createEgressGateway(
                     if (value.includes(state.capability)) throw denied();
                   },
                 );
+                const active = resolved?.deadline
+                  ? AbortSignal.any([serviceSignal, resolved.deadline])
+                  : serviceSignal;
                 let dispatching = false;
                 try {
+                  active.throwIfAborted();
                   const context = resolved
                     ? resolved.context
                     : await options.authority.context(binding, serviceSignal);
-                  await options.vm.assertAdmissionBinding(
-                    context,
-                    binding,
-                    serviceSignal,
-                  );
-                  await options.authority.allow(
-                    context,
-                    binding,
-                    service.id,
-                    serviceSignal,
-                  );
+                  const admission = (async () => {
+                    await options.vm.assertAdmissionBinding(
+                      context,
+                      binding,
+                      active,
+                    );
+                    active.throwIfAborted();
+                    await options.authority.allow(
+                      context,
+                      binding,
+                      service.id,
+                      // Resolution registered this exact signal as the
+                      // request's authority. The deadline fences dispatch.
+                      serviceSignal,
+                    );
+                  })();
+                  if (resolved?.deadline) {
+                    // Join the underlying read on gateway retirement even
+                    // when the caller's shorter deadline has already expired.
+                    trackRequest(admission);
+                    await waitForManagedAdmission(admission, active);
+                  } else await admission;
                   stateFor(receipt);
-                  serviceSignal.throwIfAborted();
+                  active.throwIfAborted();
                   dispatching = true;
-                  if (resolved) await resolved.dispatch(res, serviceSignal);
+                  if (resolved) await resolved.dispatch(res, active);
                   else if (service.handle)
                     await service.handle(
                       req,
@@ -637,10 +671,8 @@ export function createEgressGateway(
                   if (!dispatching) {
                     try {
                       if (
-                        resolved?.onAuthorizationFailure?.(
-                          error,
-                          serviceSignal,
-                        ) === 'DENIED'
+                        resolved?.onAuthorizationFailure?.(error, active) ===
+                        'DENIED'
                       )
                         failure = denied();
                     } catch {

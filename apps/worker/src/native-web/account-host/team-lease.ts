@@ -4,9 +4,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostReader,
+  createDEntryAccountReadBudget,
   getDatabase,
+  isDEntryAccountReadConflict,
   readCurrentPersonVmWakeEmployee,
   subscribeDEntryScopedChanges,
+  withDEntryAccountReadPublication,
 } from '@allrice/database';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
@@ -172,14 +175,7 @@ export function notifyAccountToolGrantTaskWake(entry: Entry, taskId?: string) {
 }
 
 export async function streamAccountToolGrants(
-  {
-    entry,
-    job,
-    origin,
-    id,
-    receivedAt,
-    readWithCurrentHost,
-  }: AccountHostReverseCall,
+  { entry, job, origin, id, receivedAt, verify }: AccountHostReverseCall,
   response: ServerResponse,
   active: AbortSignal,
 ) {
@@ -226,9 +222,9 @@ export async function streamAccountToolGrants(
   };
   peers.get(id)?.stop.abort();
   peers.set(id, observer);
-  const send = (frame: AccountToolLeaseFrame) => {
+  const send = (frame: string) => {
     signal.throwIfAborted();
-    if (!response.write(JSON.stringify(frame) + '\n'))
+    if (!response.write(frame))
       stop.abort(Error('D_ENTRY_ACCOUNT_TOOL_LEASE_BACKPRESSURE'));
     signal.throwIfAborted();
   };
@@ -240,6 +236,10 @@ export async function streamAccountToolGrants(
   };
   let scoped:
     Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
+  const optionalProjection = (error: unknown): undefined => {
+    if (isDEntryAccountReadConflict(error)) throw error;
+    return undefined;
+  };
   try {
     await readAccountToolLease(entry, id, signal, async () => {
       const subscription = await subscribeDEntryScopedChanges(
@@ -278,7 +278,7 @@ export async function streamAccountToolGrants(
       const before = revision;
       const began = performance.now();
       if (began >= activeUntil) {
-        send({ type: 'heartbeat' });
+        send('{"type":"heartbeat"}\n');
         await sleep(accountToolLeaseHeartbeatMs);
         continue;
       }
@@ -286,49 +286,57 @@ export async function streamAccountToolGrants(
         signal,
         AbortSignal.timeout(accountToolLeaseMs),
       ]);
-      await readAccountToolLease(entry, id, current, () =>
-        readWithCurrentHost(current, async (checking) => {
-          const transactionStarted = performance.now();
-          const settlement = new AbortController();
-          const locked = AbortSignal.any([checking, settlement.signal]);
-          await getDatabase()
-            .begin(async (tx) => {
-              locked.throwIfAborted();
-              await tx`select set_config('lock_timeout', '500ms', true),
-                         set_config('statement_timeout', '1500ms', true),
-                         set_config('transaction_timeout', '1500ms', true)`;
-              await assertDEntryAccountHostReader(tx, entry.host, job.jobId);
-              // Pin the rows the A2 revokers lock before publishing a freeze:
-              // employee instance, deployment, and organization membership.
-              const employee = await readCurrentPersonVmWakeEmployee(
-                tx,
-                binding,
-                binding.employeeInstanceId,
-                'dispatch',
+      const budget = createDEntryAccountReadBudget(current);
+      await withDEntryAccountReadPublication(
+        getDatabase(),
+        current,
+        async (tx, { signal: locked, check, publish }) => {
+          await assertDEntryAccountHostReader(
+            tx,
+            entry.host,
+            job.jobId,
+            locked,
+          );
+          // Pin the rows the A2 revokers lock before publishing a freeze:
+          // employee instance, deployment, and organization membership.
+          const employee = await readCurrentPersonVmWakeEmployee(
+            tx,
+            binding,
+            binding.employeeInstanceId,
+            'publication',
+            locked,
+          );
+          if (employee?.workspaceId !== binding.workspaceId) throw denied();
+          await assertDEntryA2WriteOpen(tx, binding, {
+            pinRoot: true,
+            signal: locked,
+          });
+          const delegated = await readActiveDelegationTask(tx, binding);
+          check();
+          const delegationActive = delegated !== undefined;
+          const project = <T>(read: (source: typeof tx) => Promise<T>) =>
+            tx
+              .savepoint((source) => {
+                check();
+                return read(source);
+              })
+              .catch(optionalProjection);
+          const team = await project((read) =>
+            readTeamTaskPluginGrant(read, binding, true),
+          );
+          check();
+          const subagent = delegationActive
+            ? null
+            : await project((read) =>
+                readSubagentPluginGrant(read, binding, 'bounded', locked),
               );
-              if (employee?.workspaceId !== binding.workspaceId) throw denied();
-              await assertDEntryA2WriteOpen(tx, binding);
-              const delegated = await readActiveDelegationTask(tx, binding);
-              const delegationActive = delegated !== undefined;
-              const team = await tx
-                .savepoint((read) =>
-                  readTeamTaskPluginGrant(read, binding, true),
-                )
-                .catch(() => undefined);
-              const subagent = delegationActive
-                ? null
-                : await tx
-                    .savepoint((read) =>
-                      readSubagentPluginGrant(read, binding, true),
-                    )
-                    .catch(() => undefined);
-              // Cold clients recover legacy report origins in this opening
-              // snapshot under the same Host pin used for their grants.
-              const returnNotices = initialized
-                ? undefined
-                : await tx
-                    .savepoint(
-                      (read) => read<TeamReturnNotice[]>`
+          check();
+          // Cold clients recover legacy report origins in this opening
+          // snapshot under the same Host pin used for their grants.
+          const returnNotices = initialized
+            ? undefined
+            : await project(
+                (read) => read<TeamReturnNotice[]>`
                     select request_id as "requestId", native_message_id as "messageId"
                     from allrice_d_entry_task_queue
                     where person_id=${binding.personId} and organization_id=${binding.organizationId}
@@ -340,57 +348,55 @@ export async function streamAccountToolGrants(
                       and native_message_id is not null
                       and request_id ~ '^[a-f0-9]{64}$'
                     order by position desc limit ${accountTeamReturnNoticeLimit + 1}`,
-                    )
-                    .catch(() => undefined);
-              // The Host read pin excludes A4 writers and the Subagent advisory
-              // lock excludes setting changes even without a corresponding NOTIFY.
-              await scoped!.throughCommit(locked);
-              locked.throwIfAborted();
-              if (entry.job !== job || entry.unpublished) throw denied();
-              if (performance.now() >= transactionStarted + 1_500)
-                throw new DOMException(
-                  'Tool lease read deadline',
-                  'TimeoutError',
-                );
-              // An observer that stops refreshing must not leave a usable
-              // positive proof beyond its last active window.
-              const expiresAt = Math.min(
-                transactionStarted + accountToolLeaseMs,
-                activeUntil,
               );
-              if (before !== revision || expiresAt <= performance.now()) return;
-              delegationTaskId = delegated;
-              const history = excludedHistory.get(entry)?.get(id);
-              send({
-                type: 'snapshot',
-                generation: entry.host.generation,
-                binding: {
-                  nativeSessionId: binding.nativeSessionId,
-                  parentNativeSessionId: null,
-                  cwd: binding.cwd,
-                  preset: binding.preset,
-                },
-                expiresAt,
-                team,
-                subagent,
-                ...(team &&
-                  history?.epoch === team && { teamHistory: history.excluded }),
-                delegationActive,
-                ...(returnNotices &&
-                  returnNotices.length <= accountTeamReturnNoticeLimit && {
-                    returnNotices,
-                  }),
-              });
-              publishedUntil = expiresAt;
-              initialized = true;
-            })
-            .catch((error: unknown) => {
-              // A broken connection rejects begin() without joining the old
-              // callback's LISTEN wait. Fence that attempt before any retry.
-              settlement.abort(error);
-              throw error;
-            });
-        }),
+          check();
+          // An observer that stops refreshing must not leave a usable
+          // positive proof beyond its last active window.
+          const expiresAt = Math.min(began + accountToolLeaseMs, activeUntil);
+          if (before !== revision || expiresAt <= performance.now()) return;
+          const history = excludedHistory.get(entry)?.get(id);
+          const frame = {
+            type: 'snapshot',
+            generation: entry.host.generation,
+            binding: {
+              nativeSessionId: binding.nativeSessionId,
+              parentNativeSessionId: null,
+              cwd: binding.cwd,
+              preset: binding.preset,
+            },
+            expiresAt,
+            team,
+            subagent,
+            ...(team &&
+              history?.epoch === team && { teamHistory: history.excluded }),
+            delegationActive,
+            ...(returnNotices &&
+              returnNotices.length <= accountTeamReturnNoticeLimit && {
+                returnNotices,
+              }),
+          } satisfies AccountToolLeaseFrame;
+          const bytes = JSON.stringify(frame) + '\n';
+          await scoped!.throughCommit(locked);
+          check();
+          // The LISTEN connection orders notifications. The original
+          // transaction still has to own the Host and plugin locks.
+          await tx`select 1`;
+          if (entry.job !== job || entry.unpublished) throw denied();
+          if (before !== revision || expiresAt <= performance.now()) return;
+          publish(() => send(bytes));
+          delegationTaskId = delegated;
+          publishedUntil = expiresAt;
+          initialized = true;
+        },
+        {
+          budget,
+          // Each transaction owns the root slot through driver settlement.
+          // A busy Host then rechecks through its usual per-root reader
+          // before spending the single restart.
+          runTransaction: (start) =>
+            readAccountToolLease(entry, id, budget.signal, start),
+          waitForHost: verify,
+        },
       );
       current.throwIfAborted();
       if (before !== revision) continue;

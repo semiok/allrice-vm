@@ -115,6 +115,8 @@ export type ManagedHostService = Readonly<{
           assertNoCapability?: (value: string) => void,
         ): Promise<{
           context: RequestContext;
+          /** Optional earlier deadline for the resolved read through dispatch. */
+          deadline?: AbortSignal;
           close?(): Promise<void>;
           onAuthorizationFailure?(
             error: unknown,

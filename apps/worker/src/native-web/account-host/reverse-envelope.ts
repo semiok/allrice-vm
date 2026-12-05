@@ -7,6 +7,9 @@ import {
   EmployeeInstanceError,
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
+  createDEntryAccountReadBudget,
+  waitForDEntryAccountRead,
+  type DEntryAccountReadBudget,
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
 import { PersonVmError, type PersonVmManagedJob } from '@allrice/person-vm';
@@ -97,7 +100,7 @@ export type AccountHostReverseCall = {
   personId: string;
   organizationId: string;
   receivedAt: number;
-  pluginGrantRead: boolean;
+  grantBudget?: DEntryAccountReadBudget;
   readWithCurrentHost<T>(
     active: AbortSignal,
     read: (checking: AbortSignal) => Promise<T>,
@@ -189,6 +192,11 @@ export function createAccountHostReverseService(
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
+      const grantBudget = pluginGrantRead
+        ? createDEntryAccountReadBudget(
+            AbortSignal.any([signal, entry.stop.signal]),
+          )
+        : undefined;
       const waitsForReadAuthority =
         pluginGrantRead || sessionRead || body.command === 'watch-tool-grants';
       function logGuestReadFailure(
@@ -267,8 +275,11 @@ export function createAccountHostReverseService(
         return awaitAccountAuthorityRead(checking, () => read(checking));
       };
       const verify = async (active: AbortSignal) => {
-        if (waitsForReadAuthority)
-          return readWithCurrentHost(active, (checking) =>
+        if (waitsForReadAuthority) {
+          const reading = grantBudget
+            ? AbortSignal.any([active, grantBudget.signal])
+            : active;
+          const proof = readWithCurrentHost(reading, (checking) =>
             assertExact(
               entry,
               checking,
@@ -278,10 +289,14 @@ export function createAccountHostReverseService(
                 ? { toolLeaseId: body.args.id }
                 : undefined,
             ),
+          );
+          return (
+            grantBudget ? waitForDEntryAccountRead(proof, reading) : proof
           ).catch((error: unknown) => {
             logGuestReadFailure('exact-host', error, active);
             throw guestReadFailure(error);
           });
+        }
         if (!finishing) return assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
         // while the original Guest can still reach its authenticated egress.
@@ -306,15 +321,21 @@ export function createAccountHostReverseService(
         currentOrigin(
           entry,
           id,
-          body.command === 'watch-tool-grants' ? checking : undefined,
+          grantBudget || body.command === 'watch-tool-grants'
+            ? checking
+            : undefined,
+          grantBudget && { businessPool: true },
         );
+      const lookup = () => {
+        const reading = grantBudget?.signal ?? signal;
+        const found = waitsForReadAuthority
+          ? readWithCurrentHost(reading, lookupOrigin)
+          : lookupOrigin();
+        return grantBudget ? waitForDEntryAccountRead(found, reading) : found;
+      };
       const origin = finishing
         ? null
-        : await (
-            waitsForReadAuthority
-              ? readWithCurrentHost(signal, lookupOrigin)
-              : lookupOrigin()
-          ).catch((error: unknown) => {
+        : await lookup().catch((error: unknown) => {
             logGuestReadFailure('root-origin', error, signal);
             throw waitsForReadAuthority ? guestReadFailure(error) : error;
           });
@@ -334,6 +355,7 @@ export function createAccountHostReverseService(
       };
       return {
         context,
+        ...(grantBudget && { deadline: grantBudget.signal }),
         assertCurrent: verify,
         ...((brandRead || waitsForReadAuthority) && {
           onAuthorizationFailure(
@@ -362,7 +384,7 @@ export function createAccountHostReverseService(
               personId,
               organizationId,
               receivedAt: received,
-              pluginGrantRead,
+              grantBudget,
               readWithCurrentHost,
               logGuestReadFailure,
               guestReadFailure,

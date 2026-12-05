@@ -24,11 +24,13 @@ export async function readCurrentAccountGuestSessionOrigin(
   host: DEntryAccountHostKey,
   nativeSessionId: string,
   signal?: AbortSignal,
+  options?: { businessPool: true },
 ) {
   signal?.throwIfAborted();
   const db = getDatabase();
   type Transaction = Parameters<typeof readCurrentPersonVmWakeEmployee>[0];
   const read = async (tx?: Transaction) => {
+    signal?.throwIfAborted();
     const sql = tx ?? db;
     const origin = await readDEntryEmployeeSessionOrigin(
       {
@@ -39,6 +41,7 @@ export async function readCurrentAccountGuestSessionOrigin(
       },
       sql,
     );
+    signal?.throwIfAborted();
     if (!origin) return null;
     const row = origin.binding;
     // The immutable A1 preset may be older than the employee's current
@@ -50,17 +53,24 @@ export async function readCurrentAccountGuestSessionOrigin(
         and s.employee_instance_id=${row.employeeInstanceId}
         and s.archived_at is null and s.visibility='private'
         and s.execution_generation='4.0'`;
+    signal?.throwIfAborted();
     if (!current) return null;
-    const readEmployee = (transaction: Transaction) =>
-      readCurrentPersonVmWakeEmployee(
+    const readEmployee = (transaction: Transaction) => {
+      signal?.throwIfAborted();
+      return readCurrentPersonVmWakeEmployee(
         transaction,
         host,
         row.employeeInstanceId,
+        false,
+        signal,
       );
+    };
     const employee = await (tx ? readEmployee(tx) : db.begin(readEmployee));
     return employee?.workspaceId === row.workspaceId ? origin : null;
   };
-  return signal ? withDatabaseShortRead(signal, read, db) : read();
+  return signal && !options?.businessPool
+    ? withDatabaseShortRead(signal, read, db)
+    : read();
 }
 
 export async function readActiveDelegationTask(
@@ -88,13 +98,19 @@ export function readAccountGuestTeamGrant(
   session: DEntryEmployeeSessionBinding,
   forExecution?: true,
   transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
+  signal?: AbortSignal,
 ) {
   if (session.parentNativeSessionId !== null) throw denied();
   const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
-    await assertDEntryA2WriteOpen(tx, session);
+    await assertDEntryA2WriteOpen(
+      tx,
+      session,
+      transaction && { pinRoot: true, signal },
+    );
     // Keep the user's opt-in while the receiver is running a delegated turn.
     const blocked = forExecution && (await hasActiveDelegation(tx, session));
-    const epoch = await readTeamTaskPluginGrant(tx, session);
+    signal?.throwIfAborted();
+    const epoch = await readTeamTaskPluginGrant(tx, session, !!transaction);
     return {
       epoch,
       ...(epoch && blocked && { delegationActive: true as const }),
@@ -106,13 +122,25 @@ export function readAccountGuestTeamGrant(
 export function readAccountGuestSubagentGrant(
   session: DEntryEmployeeSessionBinding,
   transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
+  signal?: AbortSignal,
 ) {
   const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
-    await assertDEntryA2WriteOpen(tx, session);
+    await assertDEntryA2WriteOpen(
+      tx,
+      session,
+      transaction && { pinRoot: true, signal },
+    );
     // An A4 Team delivery or return reserves a delegation Run. A native
     // subagent can wake the root after that Run's turn has ended.
     if (await hasActiveDelegation(tx, session)) return { epoch: null };
-    return { epoch: await readSubagentPluginGrant(tx, session) };
+    return {
+      epoch: await readSubagentPluginGrant(
+        tx,
+        session,
+        transaction ? 'bounded' : false,
+        signal,
+      ),
+    };
   };
   return transaction ? read(transaction) : getDatabase().begin(read);
 }
@@ -185,10 +213,12 @@ export function currentOrigin(
   entry: Entry,
   nativeSessionId: string,
   signal?: AbortSignal,
+  options?: { businessPool: true },
 ) {
   return readCurrentAccountGuestSessionOrigin(
     entry.host,
     nativeSessionId,
     signal,
+    options,
   );
 }

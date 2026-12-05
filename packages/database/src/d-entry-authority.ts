@@ -26,6 +26,7 @@ import { getSessionExecutionGeneration } from './workspace/service.ts';
 export { dEntryAuthorityChannel } from './d-entry-authority-channel.ts';
 const personVmAdmissionChannel = 'allrice_person_vm_admission';
 const ticketFenceChannel = 'allrice_d_entry_ticket_fence';
+const fenceTimeoutMs = 3_000;
 const changeSchema = z.object({
   schema: z.string(),
   table: z.string(),
@@ -40,6 +41,10 @@ type Subscription = {
   sessionTitleChanged?(change: Change): void;
   lost(error: unknown): void;
 };
+type CommitFence = {
+  send(): Promise<void>;
+  fail(error: unknown): void;
+};
 
 /** One process-owned notification connection, not a permission cache. The
  * public pg error/end events fence subscribers at disconnect, before reconnect
@@ -49,7 +54,9 @@ export function createDEntryAuthorityFeed(
   onClosed?: () => void,
 ) {
   const listeners = new Set<Subscription>();
-  const fences = new Map<string, () => void>();
+  const waiting = new Set<CommitFence>();
+  let inFlight: CommitFence | undefined;
+  let witness: { marker: string; observed(): void } | undefined;
   const client = new Client({
     connectionString: databaseUrl,
     application_name: 'allrice-d-entry-authority',
@@ -64,6 +71,8 @@ export function createDEntryAuthorityFeed(
     if (failed) return;
     failed = true;
     unavailable = error;
+    inFlight?.fail(error);
+    for (const fence of waiting) fence.fail(error);
     for (const listener of listeners) listener.lost(error);
     listeners.clear();
     void closeConnection().catch(() => {}); // The process close hook joins this promise.
@@ -72,7 +81,7 @@ export function createDEntryAuthorityFeed(
   client.on('end', () => lost(Error('D_ENTRY_AUTHORITY_DISCONNECTED')));
   client.on('notification', (message) => {
     if (message.channel === ticketFenceChannel) {
-      fences.get(message.payload ?? '')?.();
+      if (witness && witness.marker === message.payload) witness.observed();
       return;
     }
     const titleChanged = message.channel === dEntrySessionTitleChannel;
@@ -111,42 +120,106 @@ export function createDEntryAuthorityFeed(
     if (failed) throw unavailable;
   })();
   void ready.catch(lost);
+
+  let draining = false;
+  async function drainFences() {
+    if (draining) return;
+    draining = true;
+    try {
+      await ready;
+      while (!failed) {
+        const fence = waiting.values().next().value;
+        if (!fence) break;
+        waiting.delete(fence);
+        inFlight = fence;
+        await fence.send();
+        inFlight = undefined;
+      }
+    } catch (error) {
+      lost(error);
+    } finally {
+      inFlight = undefined;
+      draining = false;
+    }
+  }
+
   return {
     async observeThroughCommit(signal: AbortSignal) {
       signal.throwIfAborted();
       if (failed) throw unavailable;
       const marker = randomUUID();
-      let cancel!: () => void;
-      let timedOut!: () => void;
-      const seen = new Promise<void>((resolve, reject) => {
-        cancel = () => reject(signal.reason);
-        timedOut = () => {
-          const failure = new Error('D_ENTRY_AUTHORITY_FENCE_TIMEOUT');
-          reject(failure);
-          // A stuck marker means the shared connection cannot prove it has
-          // observed commits. Retire this connection and release queued work.
-          lost(failure);
+      const expiresAt = performance.now() + fenceTimeoutMs;
+      return new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', cancel);
         };
+        const cancel = () => {
+          if (waiting.delete(fence)) {
+            cleanup();
+            reject(signal.reason);
+          }
+        };
+        const timeout = () => {
+          const error = Error('D_ENTRY_AUTHORITY_FENCE_TIMEOUT');
+          if (inFlight === fence) lost(error);
+          else fence.fail(error);
+        };
+        let rejectWitness: ((error: unknown) => void) | undefined;
+        const fence: CommitFence = {
+          fail(error) {
+            if (waiting.delete(fence)) {
+              cleanup();
+              reject(error);
+            }
+            rejectWitness?.(error);
+          },
+          async send() {
+            try {
+              signal.throwIfAborted();
+              if (performance.now() >= expiresAt) {
+                reject(Error('D_ENTRY_AUTHORITY_FENCE_TIMEOUT'));
+                return;
+              }
+              const seen = new Promise<void>((observed, fail) => {
+                witness = { marker, observed };
+                rejectWitness = fail;
+              });
+              void seen.catch(() => {});
+              try {
+                // A distinct marker observes commits preceding this call. Keep
+                // ownership until both the query and the notification settle,
+                // even if its caller cancels after dispatch.
+                await client.query('select pg_notify($1,$2)', [
+                  ticketFenceChannel,
+                  marker,
+                ]);
+                await seen;
+              } catch (error) {
+                lost(error);
+                throw unavailable;
+              }
+              if (failed) throw unavailable;
+              if (performance.now() >= expiresAt) {
+                const error = Error('D_ENTRY_AUTHORITY_FENCE_TIMEOUT');
+                lost(error);
+                throw error;
+              }
+              signal.throwIfAborted();
+              resolve();
+            } catch (error) {
+              reject(error);
+            } finally {
+              witness = undefined;
+              cleanup();
+            }
+          },
+        };
+        const timer = setTimeout(timeout, fenceTimeoutMs).unref();
         signal.addEventListener('abort', cancel, { once: true });
-        fences.set(marker, resolve);
+        waiting.add(fence);
+        void drainFences();
       });
-      void seen.catch(() => {});
-      const timer = setTimeout(timedOut, 3000);
-      timer.unref();
-      try {
-        // The same listener receives its own committed marker after all
-        // earlier committed authority changes, even across channels.
-        await client.query('select pg_notify($1,$2)', [
-          ticketFenceChannel,
-          marker,
-        ]);
-        await seen;
-        signal.throwIfAborted();
-      } finally {
-        clearTimeout(timer);
-        fences.delete(marker);
-        signal.removeEventListener('abort', cancel);
-      }
     },
     async subscribe(listener: Subscription, signal: AbortSignal) {
       const cancel = () => listener.lost(signal.reason);

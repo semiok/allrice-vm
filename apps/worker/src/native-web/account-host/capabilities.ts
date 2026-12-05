@@ -26,8 +26,11 @@ import {
   pinDEntryEmployeeSession,
   readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
+  readCurrentPersonVmWakeEmployee,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
+  waitForDEntryAccountRead,
+  withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
@@ -124,75 +127,88 @@ export function createAccountHostCapabilityHandler(
       id,
       personId,
       organizationId,
-      pluginGrantRead,
+      grantBudget,
       readWithCurrentHost,
       logGuestReadFailure,
       guestReadFailure,
       verify,
     } = request;
-    if (pluginGrantRead) {
+    if (grantBudget) {
       if (!origin) throw denied();
-      const transactionMs = 1_500;
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
       let projectionFailure: { error: unknown; elapsedMs: number } | undefined;
-      await readWithCurrentHost(active, async (checking) => {
-        stage = 'exact-host';
-        await assertExact(entry, checking, true, job.jobId);
+      const checking = AbortSignal.any([active, grantBudget.signal]);
+      const deliver = async () => {
+        await waitForDEntryAccountRead(
+          readWithCurrentHost(checking, (proof) =>
+            assertExact(entry, proof, true, job.jobId),
+          ),
+          checking,
+        );
         stage = 'projection';
         const transactionStarted = performance.now();
-        const expiresAt = transactionStarted + transactionMs;
-        const settlement = new AbortController();
-        await getDatabase()
-          .begin(async (tx) => {
-            const timeout = String(transactionMs);
-            await tx`select set_config('lock_timeout', '500ms', true),
-                    set_config('statement_timeout', ${timeout}, true),
-                    set_config('transaction_timeout', ${timeout}, true)`;
-            await assertDEntryAccountHostReader(tx, entry.host, job.jobId);
-            checking.throwIfAborted();
+        await withDEntryAccountReadPublication(
+          getDatabase(),
+          checking,
+          async (tx, { signal: locked, publish }) => {
+            await assertDEntryAccountHostReader(
+              tx,
+              entry.host,
+              job.jobId,
+              locked,
+            );
+            const employee = await readCurrentPersonVmWakeEmployee(
+              tx,
+              origin.binding,
+              origin.binding.employeeInstanceId,
+              'publication',
+              locked,
+            );
+            if (employee?.workspaceId !== origin.binding.workspaceId)
+              throw denied();
             const grant =
               body.command === 'read-ant-collab-grant'
                 ? await readAccountGuestTeamGrant(
                     origin.binding,
                     body.args.forExecution,
                     tx,
+                    locked,
                   )
-                : await readAccountGuestSubagentGrant(origin.binding, tx);
+                : await readAccountGuestSubagentGrant(
+                    origin.binding,
+                    tx,
+                    locked,
+                  );
             const payload = JSON.stringify(grant);
-            checking.throwIfAborted();
-            settlement.signal.throwIfAborted();
             if (entries.get(personId) !== entry || entry.job !== job)
               throw denied();
-            // PG can release the fence on its own deadline while the
-            // Worker still has the last query result queued locally.
-            if (performance.now() >= expiresAt)
-              throw new DOMException('Grant read deadline', 'TimeoutError');
             // Queue the reply under the shared physical and Host fence.
-            stage = 'delivery';
-            response.writeHead(200, {
-              'content-type': 'application/json',
-              'cache-control': 'no-store',
+            publish(() => {
+              stage = 'delivery';
+              response.writeHead(200, {
+                'content-type': 'application/json',
+                'cache-control': 'no-store',
+              });
+              response.end(payload);
             });
-            response.end(payload);
-          })
-          .catch((error: unknown) => {
-            settlement.abort(error);
-            const elapsedMs = Math.round(
-              performance.now() - transactionStarted,
-            );
-            if (response.headersSent) {
-              if (error !== checking.reason)
-                logGuestReadFailure('delivery', error, checking, {
-                  elapsedMs,
-                  deadlineMs: transactionMs,
-                });
-              return;
-            }
+          },
+          { budget: grantBudget, waitForHost: verify },
+        ).catch((error: unknown) => {
+          const elapsedMs = Math.round(performance.now() - transactionStarted);
+          if (response.headersSent) {
             if (error !== checking.reason)
-              projectionFailure = { error, elapsedMs };
-            throw error;
-          });
-      }).catch((error: unknown) => {
+              logGuestReadFailure('delivery', error, checking, {
+                elapsedMs,
+                deadlineMs: 1_500,
+              });
+            return;
+          }
+          if (error !== checking.reason)
+            projectionFailure = { error, elapsedMs };
+          throw error;
+        });
+      };
+      await deliver().catch((error: unknown) => {
         // Egress closes its per-request signal after a delivered reply.
         if (
           response.writableFinished &&
@@ -212,7 +228,7 @@ export function createAccountHostCapabilityHandler(
             active,
             {
               elapsedMs: projectionFailure.elapsedMs,
-              deadlineMs: transactionMs,
+              deadlineMs: 1_500,
             },
           );
         if (projectionFailure?.error !== error)

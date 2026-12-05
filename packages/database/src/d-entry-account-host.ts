@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { stageDEntryTaskWake } from './d-entry-task-queue/wakeups.ts';
 import {
   PlatformPersonVmPolicySchema,
@@ -192,13 +193,170 @@ export async function assertDEntryAccountHostWriter(
   return lockAccountHostAuthority(tx, key, noWait);
 }
 
-/** Pins the exact live Guest through a read-only admission and reply. */
-export function assertDEntryAccountHostReader(
+/** Pins the exact live Guest inside the bounded read publication below. */
+export async function assertDEntryAccountHostReader(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
   jobId: string,
+  signal?: AbortSignal,
 ) {
-  return lockAccountHostAuthority(tx, key, true, jobId);
+  signal?.throwIfAborted();
+  await assertDEntryCutoverAdmission(tx, 'account', signal);
+  signal?.throwIfAborted();
+  await lockAccountHostAuthority(tx, key, false, jobId, signal);
+}
+
+const readPublicationMs = 1_500;
+
+export function isDEntryAccountReadConflict(error: unknown) {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === '55P03' || error.code === '40001')
+  );
+}
+
+/** A Team publication and its ordinary fallback share one caller deadline
+ * and at most two transactions. */
+export function createDEntryAccountReadBudget(signal: AbortSignal) {
+  const deadline = performance.now() + readPublicationMs;
+  const active = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(readPublicationMs),
+  ]);
+  let transactions = 0;
+  const remaining = () => {
+    active.throwIfAborted();
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0)
+      throw new DOMException('Account read deadline', 'TimeoutError');
+    return ms;
+  };
+  return {
+    signal: active,
+    remaining,
+    canStart() {
+      return (
+        transactions < 2 && !active.aborted && deadline > performance.now()
+      );
+    },
+    start() {
+      const ms = remaining();
+      if (transactions >= 2) throw Error('D_ENTRY_ACCOUNT_READ_BUDGET_USED');
+      transactions++;
+      return ms;
+    },
+  };
+}
+
+export type DEntryAccountReadBudget = ReturnType<
+  typeof createDEntryAccountReadBudget
+>;
+
+/** Bound a response wait while the driver keeps custody of its queued work. */
+export async function waitForDEntryAccountRead<T>(
+  operation: Promise<T>,
+  signal: AbortSignal,
+) {
+  let reject!: (error: unknown) => void;
+  const cancelled = new Promise<never>((_, fail) => {
+    reject = fail;
+  });
+  const listener = addAbortListener(signal, () => reject(signal.reason));
+  try {
+    return await Promise.race([operation, cancelled]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
+}
+
+/** Rebuild one read publication on a fresh snapshot after contention. The
+ * callback must put its first externally visible write behind publish(). */
+export async function withDEntryAccountReadPublication<T>(
+  sql: ReturnType<typeof getDatabase>,
+  signal: AbortSignal,
+  read: (
+    tx: TransactionSql,
+    publication: {
+      signal: AbortSignal;
+      check(): void;
+      publish(write: () => void): void;
+    },
+  ) => Promise<T>,
+  options?: {
+    repeatableRead?: true;
+    budget?: DEntryAccountReadBudget;
+    waitForHost?: (signal: AbortSignal) => Promise<void>;
+    runTransaction?: <Result>(start: () => Promise<Result>) => Promise<Result>;
+  },
+): Promise<T> {
+  const budget = options?.budget ?? createDEntryAccountReadBudget(signal);
+  const active = AbortSignal.any([signal, budget.signal]);
+  const wait = <Result>(operation: Promise<Result>) =>
+    waitForDEntryAccountRead(operation, active);
+  const remaining = (current: AbortSignal) => {
+    current.throwIfAborted();
+    return budget.remaining();
+  };
+  for (;;) {
+    active.throwIfAborted();
+    // PG measures transaction_timeout from BEGIN. Anchor the server duration
+    // before checkout so our publication deadline cannot outlive its locks.
+    const transactionMs = budget.start();
+    const settled = new AbortController();
+    const current = AbortSignal.any([active, settled.signal]);
+    let published = false;
+    const check = () => {
+      remaining(current);
+    };
+    const run = async (tx: TransactionSql) => {
+      check();
+      // Exact job reads must see settings committed before their row or
+      // advisory lock was acquired, including the first Subagent uninstall.
+      if (!options?.repeatableRead)
+        await tx`set transaction isolation level read committed`;
+      const ms = remaining(current);
+      await tx`select set_config('lock_timeout', ${String(Math.min(ms, 500))}, true),
+                      set_config('statement_timeout', ${String(ms)}, true),
+                      set_config('transaction_timeout', ${String(transactionMs)}, true)`;
+      check();
+      return read(tx, {
+        signal: current,
+        check,
+        publish(write) {
+          check();
+          if (published) throw Error('D_ENTRY_ACCOUNT_READ_ALREADY_PUBLISHED');
+          published = true;
+          write();
+        },
+      });
+    };
+    // A queued BEGIN is still owned by the driver after cancellation.
+    // If checkout happens later, run() fences it before reading any data.
+    try {
+      const start = () =>
+        options?.repeatableRead
+          ? sql.begin('isolation level repeatable read', run)
+          : sql.begin(run);
+      const result = await (options?.runTransaction
+        ? options.runTransaction(start)
+        : wait(start()));
+      if (!published) check();
+      return result as T;
+    } catch (error) {
+      // A disconnect can reject begin before an asynchronous callback ends.
+      // Its old authority must not publish after the transaction has failed.
+      settled.abort(error);
+      if (published) throw error;
+      remaining(active);
+      if (!budget.canStart()) throw error;
+      if (error instanceof DEntryAccountHostLeaseBusy && options?.waitForHost)
+        await wait(options.waitForHost(active));
+      else if (!isDEntryAccountReadConflict(error)) throw error;
+    } finally {
+      settled.abort();
+    }
+  }
 }
 
 async function lockAccountHostAuthority(
@@ -206,6 +364,7 @@ async function lockAccountHostAuthority(
   key: DEntryAccountHostKey,
   noWait: boolean,
   readJobId?: string,
+  signal?: AbortSignal,
 ) {
   let busy: DEntryAccountHostLeaseBusy | undefined;
   try {
@@ -214,6 +373,7 @@ async function lockAccountHostAuthority(
     if (!(error instanceof DEntryAccountHostLeaseBusy)) throw error;
     busy = error;
   }
+  signal?.throwIfAborted();
   const [row] = await tx<
     { phase: HostPhase }[]
   >`select phase from allrice_d_entry_account_hosts

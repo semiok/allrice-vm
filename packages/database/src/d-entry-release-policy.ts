@@ -40,10 +40,13 @@ const disabledPolicy = {
 async function readStoredReleasePolicy(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql,
   lock = false,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   // A missing settings row cannot serialize with the first publication.
   if (lock)
     await sql`select pg_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0))`;
+  signal?.throwIfAborted();
   const [row] = await sql<
     { value: string }[]
   >`select value::text as value from allrice_settings
@@ -68,8 +71,11 @@ function recoveryRevision(value: string) {
 export async function readDEntryReleasePolicy(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
   lock = false,
+  signal?: AbortSignal,
 ) {
-  const policy = parsePublishedPolicy(await readStoredReleasePolicy(sql, lock));
+  const policy = parsePublishedPolicy(
+    await readStoredReleasePolicy(sql, lock, signal),
+  );
   if (!policy) throw new Error('D entry published policy is unavailable');
   return policy;
 }
