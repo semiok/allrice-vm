@@ -4583,9 +4583,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '打开品牌自媒体' })
             .click();
           const firstBrandReply = await firstBrandBootstrap;
-          expect(firstBrandReply.status(), await firstBrandReply.text()).toBe(
-            200,
-          );
+          expect(firstBrandReply.status()).toBe(200);
           const brandWorkspace = page.locator('[data-employee-brand-media]');
           const brandOpening = page.locator(
             '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
