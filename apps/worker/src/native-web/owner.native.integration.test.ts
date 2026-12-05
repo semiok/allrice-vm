@@ -33,6 +33,7 @@ import {
   parseNativeWebAuth,
 } from '../../../../packages/person-vm/src/native-web-auth.ts';
 import * as PrincipalControl from '../d-entry/principal-control.js';
+import { DEntryScheduleJoinUnknown } from '../d-entry/native-owner.js';
 import { holdReleasedProfile } from '../d-entry/released-profile.js';
 import {
   PersonVmError,
@@ -841,7 +842,14 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli).each(['completion', 'cancellation', 'lost finish'] as const)(
+it
+  .skipIf(!cli)
+  .each([
+    'completion',
+    'cancellation',
+    'lost finish',
+    'lost schedule receipt',
+  ] as const)(
   'rechecks an adopted account model attempt on its original native carrier (%s)',
   { tags: [tag], timeout: 30_000 },
   async (outcome) => {
@@ -853,12 +861,22 @@ it.skipIf(!cli).each(['completion', 'cancellation', 'lost finish'] as const)(
     const fallbackEvents: ('follow' | 'empty-proof')[] = [];
     let replaceProof: ((proof: string) => string) | undefined;
     let dropFinish = 0;
+    let dropScheduleReceipt = false;
     const createTransport = NativeTransport.nativeWebTransport;
     vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
       (...args) => {
         const transport = createTransport(...args);
         const open = transport.createWebSocket.bind(transport);
         const read = transport.readManagedModelProof.bind(transport);
+        const unary = transport.readUnaryReply.bind(transport);
+        vi.spyOn(transport, 'readUnaryReply').mockImplementation(
+          async (...args) => {
+            const reply = await unary(...args);
+            if (dropScheduleReceipt && args[0] === 'schedule/delete')
+              throw Error('Schedule receipt was lost');
+            return reply;
+          },
+        );
         vi.spyOn(transport, 'createWebSocket').mockImplementation((url) => {
           const socket = open(url);
           const send = socket.send.bind(socket);
@@ -1104,11 +1122,23 @@ it.skipIf(!cli).each(['completion', 'cancellation', 'lost finish'] as const)(
         proofs: before.proofs + 7,
       });
 
-      if (outcome === 'lost finish') {
-        dropFinish = 2;
-        await expect(pin(protectedWrite)).rejects.toThrow(
-          'First write finish was lost',
-        );
+      if (outcome === 'lost finish' || outcome === 'lost schedule receipt') {
+        if (outcome === 'lost finish') {
+          dropFinish = 2;
+          await expect(pin(protectedWrite)).rejects.toThrow(
+            'First write finish was lost',
+          );
+        } else {
+          dropScheduleReceipt = true;
+          await expect(
+            f.owner.runSchedule(
+              'schedule/delete',
+              { request: { id: randomUUID(), sessionId } },
+              async (active) => active.throwIfAborted(),
+              signal,
+            ),
+          ).rejects.toBeInstanceOf(DEntryScheduleJoinUnknown);
+        }
         expect(f.owner.revoked.aborted).toBe(true);
         resume.resolve();
         await waitForPromptFact(
@@ -1120,6 +1150,9 @@ it.skipIf(!cli).each(['completion', 'cancellation', 'lost finish'] as const)(
           }),
           signal,
         );
+        const retired = f.owner.retireAfterJobExit(f.owner.binding);
+        expect(retired).toBeDefined();
+        await retired;
         return;
       }
       if (outcome === 'cancellation') {
@@ -1182,7 +1215,7 @@ it.skipIf(!cli).each(['completion', 'cancellation', 'lost finish'] as const)(
       });
     } finally {
       resume.resolve();
-      if (outcome === 'lost finish' && f.owner.revoked.aborted) {
+      if (f.owner.jobExited.aborted) {
         await Promise.allSettled([
           observer.close(),
           principal.activity.close(),
