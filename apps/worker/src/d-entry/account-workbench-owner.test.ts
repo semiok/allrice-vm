@@ -4,6 +4,7 @@ import type {
   DEntryAccountHostKey,
   DEntryAccountWorkbenchRoot,
   DEntryIdentity,
+  DEntrySelectionInput,
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
@@ -26,8 +27,12 @@ import { deferred } from './native-entry.fixture.js';
 
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
+  assertDEntryAccountHostReader: vi.fn(),
+  assertDEntryBrandMediaCutoverAdmission: vi.fn(),
+  findExistingDEntryAccountThread: vi.fn(),
   openDEntryAccountThread: vi.fn(),
   isDEntryFirstEmployee: vi.fn(),
+  publishDEntryBrandMediaBootstrap: vi.fn(),
   requireDEntryNativeIdentity: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
 }));
@@ -100,6 +105,10 @@ async function fixture(
   >(async () => {});
   const resolve = vi.fn(async () => host);
   const runningControl = vi.fn(async () => ({ host, jobId }));
+  const openWorkbenchRoot = vi.fn<Runtime['openWorkbenchRoot']>(
+    async () => root,
+  );
+  const setSelection = vi.fn<(root: DEntryAccountWorkbenchRoot) => void>();
   const runtime = {
     service: {
       start,
@@ -107,9 +116,7 @@ async function fixture(
       async assertCurrentBinding() {},
     },
     runningControl,
-    async openWorkbenchRoot() {
-      return root;
-    },
+    openWorkbenchRoot,
   } as unknown as Runtime;
   const reply = deferred<Response>();
   const rpc = vi.fn(() => reply.promise);
@@ -140,6 +147,7 @@ async function fixture(
       },
       revoked: lifetime,
       assertCurrent: async () => {},
+      setSelection,
       rpc,
       close,
       bundle: unexpected,
@@ -166,6 +174,8 @@ async function fixture(
     host,
     jobId,
     runningControl,
+    openWorkbenchRoot,
+    setSelection,
     ownerLifetime,
   };
 }
@@ -659,5 +669,368 @@ it('does not give a delayed selection snapshot a newer revision than a later dir
     release.resolve();
     await Promise.allSettled([selecting]);
     await owner.close();
+  }
+});
+
+async function brandMediaFixture() {
+  const f = await fixture();
+  const connection = new AbortController();
+  const identities = new Map([[f.root.threadId, f.identity]]);
+  const held = vi.mocked(database.assertDEntryAccountHostReader).mockReset();
+  const cutover = vi
+    .mocked(database.assertDEntryBrandMediaCutoverAdmission)
+    .mockReset();
+  const snapshot = vi
+    .mocked(database.publishDEntryBrandMediaBootstrap)
+    .mockReset()
+    .mockImplementation(
+      async (_context, root, _calendar, signal, pinHost, deliver) => {
+        await pinHost({} as Parameters<typeof pinHost>[0]);
+        const identity = identities.get(root.threadId)!;
+        await deliver(
+          {
+            identity: { ...identity, threadId: root.threadId },
+            bindingRevision: 3,
+            context: {
+              brands: [],
+              truncated: false,
+              publicationPlatforms: ['wechat', 'xiaohongshu'],
+            },
+            calendar: { view: 'calendar', items: [], complete: true },
+            root,
+          },
+          () => signal.throwIfAborted(),
+        );
+      },
+    );
+  const publish = vi.fn<
+    Parameters<NonNullable<typeof f.document.brandMediaBootstrap>>[3]
+  >((_, assertLive) => assertLive());
+  const { workspaceId, employeeInstanceId, threadId } = f.root;
+  const selection = { workspaceId, employeeInstanceId, threadId };
+  const bootstrap = (target: DEntrySelectionInput = selection) =>
+    f.document.brandMediaBootstrap!(
+      f.context,
+      { selection: target, calendar: { month: '2026-11', timezone: 'UTC' } },
+      connection.signal,
+      publish,
+    );
+  function anotherEmployee() {
+    const root = {
+      ...f.root,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+      nativeSessionId: 'second-native-root',
+    };
+    const { workspaceId, employeeInstanceId, threadId } = root;
+    const selection = { workspaceId, employeeInstanceId, threadId };
+    const identity = {
+      ...f.identity,
+      ...selection,
+      employeeVersionId: randomUUID(),
+    };
+    vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(
+      selection,
+    );
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce(
+      identity,
+    );
+    f.openWorkbenchRoot.mockResolvedValueOnce(root);
+    identities.set(threadId, identity);
+    return { root, identity, selection };
+  }
+  return {
+    ...f,
+    connection,
+    selection,
+    bootstrap,
+    publish,
+    held,
+    cutover,
+    snapshot,
+    anotherEmployee,
+  };
+}
+
+it('bootstraps an already focused BrandMedia employee once without opening a root or selecting again', async () => {
+  const f = await brandMediaFixture();
+  try {
+    const opens = vi.mocked(database.openDEntryAccountThread).mock.calls.length;
+    const directories = vi.mocked(database.readDEntryAccountDirectory).mock
+      .calls.length;
+    await f.bootstrap();
+    expect(database.openDEntryAccountThread).toHaveBeenCalledTimes(opens);
+    expect(database.readDEntryAccountDirectory).toHaveBeenCalledTimes(
+      directories,
+    );
+    expect(f.openWorkbenchRoot).toHaveBeenCalledOnce();
+    expect(f.setSelection).not.toHaveBeenCalled();
+    expect(f.snapshot).toHaveBeenCalledExactlyOnceWith(
+      f.context,
+      f.root,
+      { month: '2026-11', timezone: 'UTC' },
+      expect.any(AbortSignal),
+      expect.any(Function),
+      expect.any(Function),
+    );
+    expect(f.publish).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        root: f.root,
+        identity: f.identity,
+        bindingRevision: 3,
+      }),
+      expect.any(Function),
+    );
+    expect(f.held).toHaveBeenCalledExactlyOnceWith({}, f.host, f.jobId);
+    expect(f.cutover).toHaveBeenCalledExactlyOnceWith({});
+  } finally {
+    await f.owner.close();
+  }
+});
+
+it('prepares a second employee once and sets focus only while publishing its own BrandMedia receipt', async () => {
+  const f = await brandMediaFixture();
+  try {
+    const next = f.anotherEmployee();
+    f.publish.mockImplementationOnce((view, assertLive) => {
+      expect(view.identity).toEqual(next.identity);
+      expect(view.root).toEqual(next.root);
+      expect(f.setSelection).not.toHaveBeenCalled();
+      assertLive();
+      expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(next.root);
+    });
+    await f.bootstrap(next.selection);
+    expect(f.openWorkbenchRoot).toHaveBeenCalledTimes(2);
+    await f.bootstrap(next.selection);
+    expect(f.openWorkbenchRoot).toHaveBeenCalledTimes(2);
+    expect(f.publish.mock.lastCall?.[0].root).toEqual(next.root);
+    expect(f.setSelection).toHaveBeenCalledOnce();
+  } finally {
+    await f.owner.close();
+  }
+});
+
+it('resolves an existing thread before preparing a different BrandMedia employee without an explicit thread', async () => {
+  const f = await brandMediaFixture();
+  try {
+    const next = f.anotherEmployee();
+    const { workspaceId, employeeInstanceId, threadId } = next.selection;
+    const selection = { workspaceId, employeeInstanceId };
+    const lookup = vi
+      .mocked(database.findExistingDEntryAccountThread)
+      .mockReset()
+      .mockResolvedValueOnce(threadId);
+    await f.bootstrap(selection);
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(
+      f.context,
+      selection,
+      expect.any(AbortSignal),
+    );
+    expect(database.openDEntryAccountThread).toHaveBeenLastCalledWith(
+      f.context,
+      next.selection,
+      undefined,
+      expect.any(AbortSignal),
+    );
+    expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(next.root);
+  } finally {
+    await f.owner.close();
+  }
+});
+
+it('checks the physical navigation guard before committing a prepared ordinary selection', async () => {
+  const f = await brandMediaFixture();
+  try {
+    const next = f.anotherEmployee();
+    const displaced = new database.DataAccessError('authorization_denied');
+    await expect(
+      f.document.select(
+        f.context,
+        { accountId: f.accountId, selection: next.selection },
+        f.lifetime,
+        async () => {
+          throw displaced;
+        },
+      ),
+    ).rejects.toBe(displaced);
+    expect(f.setSelection).not.toHaveBeenCalled();
+    await f.bootstrap();
+    expect(f.publish.mock.lastCall?.[0].root).toEqual(f.root);
+  } finally {
+    await f.owner.close();
+  }
+});
+
+it('does not commit a prepared select that lost navigation while authorizing its response', async () => {
+  const f = await brandMediaFixture();
+  const started = deferred<void>();
+  const resume = deferred<void>();
+  const next = f.anotherEmployee();
+  const selecting = f.document.select(
+    f.context,
+    { accountId: f.accountId, selection: next.selection },
+    f.lifetime,
+    async (_, commit) => {
+      started.resolve();
+      await resume.promise;
+      commit();
+    },
+  );
+  try {
+    await started.promise;
+    expect(f.setSelection).not.toHaveBeenCalled();
+    const revokedTarget = f.anotherEmployee();
+    const withdrawn = new database.EmployeeModuleError('module_unavailable');
+    f.snapshot.mockRejectedValueOnce(withdrawn);
+    await expect(f.bootstrap(revokedTarget.selection)).rejects.toBe(withdrawn);
+    resume.resolve();
+    await expect(selecting).rejects.toBeInstanceOf(database.DataAccessError);
+    expect(f.setSelection).not.toHaveBeenCalled();
+    await f.bootstrap();
+    expect(f.publish.mock.lastCall?.[0].root).toEqual(f.root);
+  } finally {
+    resume.resolve();
+    await Promise.allSettled([selecting]);
+    await f.owner.close();
+  }
+});
+
+it('withholds BrandMedia rows and leaves the old employee focused if the new binding is revoked before delivery', async () => {
+  const f = await brandMediaFixture();
+  try {
+    const next = f.anotherEmployee();
+    const withdrawn = new database.EmployeeModuleError('module_unavailable');
+    f.snapshot.mockRejectedValueOnce(withdrawn);
+    await expect(f.bootstrap(next.selection)).rejects.toBe(withdrawn);
+    expect(f.snapshot).toHaveBeenCalledOnce();
+    expect(f.publish).not.toHaveBeenCalled();
+    expect(f.setSelection).not.toHaveBeenCalled();
+    await f.bootstrap();
+    expect(f.publish.mock.lastCall?.[0].identity).toEqual(f.identity);
+    expect(f.publish.mock.lastCall?.[0].root).toEqual(f.root);
+  } finally {
+    await f.owner.close();
+  }
+});
+
+it.for(['same Host', 'replacement'] as const)(
+  'rechecks the exact Host outside a failed BrandMedia SQL snapshot (%s)',
+  async (phase) => {
+    const f = await brandMediaFixture();
+    try {
+      f.held.mockImplementationOnce(async () => {
+        if (phase === 'replacement')
+          f.runningControl.mockResolvedValue({
+            host: { ...f.host, generation: randomUUID() },
+            jobId: f.jobId,
+          });
+        throw Object.assign(new Error('fixture serialization failure'), {
+          code: '40001',
+        });
+      });
+      await expect(f.bootstrap()).rejects.toBeInstanceOf(
+        phase === 'replacement'
+          ? DEntryNativeUnavailable
+          : database.DEntryAccountHostLeaseBusy,
+      );
+      expect(f.publish).not.toHaveBeenCalled();
+      expect(f.setSelection).not.toHaveBeenCalled();
+      expect(f.document.revoked.aborted).toBe(phase === 'replacement');
+    } finally {
+      await f.owner.close();
+    }
+  },
+);
+
+it('fences the old document when the Host changes while the other BrandMedia root is prepared', async () => {
+  const f = await brandMediaFixture();
+  try {
+    const next = f.anotherEmployee();
+    f.openWorkbenchRoot.mockReset().mockImplementationOnce(async () => {
+      f.runningControl.mockResolvedValue({
+        host: { ...f.host, generation: randomUUID() },
+        jobId: f.jobId,
+      });
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    });
+    await expect(f.bootstrap(next.selection)).rejects.toBeInstanceOf(
+      DEntryNativeUnavailable,
+    );
+    expect(f.document.revoked.aborted).toBe(true);
+    expect(f.publish).not.toHaveBeenCalled();
+    expect(f.setSelection).not.toHaveBeenCalled();
+  } finally {
+    await f.owner.close();
+  }
+});
+
+it.each(['selection', 'connection'] as const)(
+  'fences a late BrandMedia snapshot across a %s change',
+  async (change) => {
+    const f = await brandMediaFixture();
+    const began = deferred<void>();
+    const release = deferred<void>();
+    f.held.mockImplementationOnce(async () => {
+      began.resolve();
+      await release.promise;
+    });
+    const opening = f.bootstrap();
+    try {
+      await began.promise;
+      if (change === 'selection') {
+        const next = f.anotherEmployee();
+        vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce({
+          ...f.directory,
+          roots: [f.root, next.root],
+        });
+        await f.document.select(
+          f.context,
+          {
+            accountId: f.accountId,
+            selection: next.selection,
+          },
+          f.lifetime,
+        );
+        expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(next.root);
+      } else {
+        f.connection.abort(new DEntryNativeUnavailable());
+      }
+      release.resolve();
+      await expect(opening).rejects.toBeInstanceOf(
+        change === 'selection'
+          ? database.DataAccessError
+          : DEntryNativeUnavailable,
+      );
+      expect(f.publish).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await Promise.allSettled([opening]);
+      await f.owner.close();
+    }
+  },
+);
+
+it('a new open on the focused employee fences a previous pending switch', async () => {
+  const f = await brandMediaFixture();
+  const next = f.anotherEmployee();
+  const began = deferred<void>();
+  const release = deferred<void>();
+  f.openWorkbenchRoot.mockReset().mockImplementationOnce(async () => {
+    began.resolve();
+    await release.promise;
+    return next.root;
+  });
+  const switching = f.bootstrap(next.selection);
+  try {
+    await began.promise;
+    await f.bootstrap();
+    expect(f.publish.mock.lastCall?.[0].root).toEqual(f.root);
+    release.resolve();
+    await expect(switching).rejects.toBeInstanceOf(database.DataAccessError);
+    expect(f.setSelection).not.toHaveBeenCalled();
+  } finally {
+    release.resolve();
+    await Promise.allSettled([switching]);
+    await f.owner.close();
   }
 });

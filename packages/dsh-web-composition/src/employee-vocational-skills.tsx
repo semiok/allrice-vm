@@ -221,10 +221,10 @@ export function bindEmployeeVocationalSkills(
         writes={writes}
         pendingPluginChanges={pendingPluginChanges}
         back={back}
-        openPlugin={async (moduleId, signal) => {
+        openPlugin={async (moduleId, signal, launcher) => {
           const carrier = ctx.get('allriceEmployeePluginCarrier');
           if (!carrier) throw new Error('Employee plugin carrier unavailable');
-          await carrier.open(moduleId, undefined, signal);
+          await carrier.open(moduleId, undefined, signal, { launcher });
         }}
         createSkillDraft={
           owned
@@ -295,6 +295,7 @@ function VocationalPage({
     <section
       className={css.page}
       aria-label="职业技能"
+      data-allrice-vocational-catalog
       onKeyDown={(event) => {
         if (
           event.key !== 'Escape' ||
@@ -404,7 +405,11 @@ function VocationalView({
   writes: EmployeeSkillWriteStore;
   pendingPluginChanges: Map<string, EmployeeApplicationPluginChange>;
   back(): void;
-  openPlugin(moduleId: string, signal: AbortSignal): Promise<void>;
+  openPlugin(
+    moduleId: string,
+    signal: AbortSignal,
+    launcher: HTMLElement,
+  ): Promise<void>;
   createSkillDraft?: () => boolean;
   stageDraft?: (text: string) => boolean;
   useNativeSkill?: (
@@ -839,7 +844,9 @@ function VocationalView({
         scope={scope}
         signal={scopeSignal}
         canManage={catalog?.canManageModules === true}
-        open={(signal) => openPlugin(brandMediaRelease.moduleId, signal)}
+        open={(signal, launcher) =>
+          openPlugin(brandMediaRelease.moduleId, signal, launcher)
+        }
       />
       <EmployeeManagedApplicationPlugins
         scope={scope}

@@ -12,6 +12,8 @@ window.__ModuleLoader__.load({
       'sidebarRight',
       'connection',
       'conversation',
+      'remote',
+      'remote.session',
     ],
     apply(ctx) {
       const React = require('react');
@@ -34,6 +36,10 @@ window.__ModuleLoader__.load({
       );
       ctx.effect(() => {
         const selections = [];
+        let replacementNavigation;
+        let stopPanelWitness;
+        let stopRetainWitness;
+        let earlyRetainObserved = false;
         const visibleInput = () => {
           const mounted = ctx.sidebarRight.mounted.getSnapshot();
           const binding = mounted && ctx.sessions.binding(mounted);
@@ -93,7 +99,47 @@ window.__ModuleLoader__.load({
           cancelNavigation: () => {
             ctx.layout.beginNavigation();
           },
-          nextSelectionRpc(probeRpc = true) {
+          async readModelCatalog() {
+            const reply = await ctx.remote.session.modelCatalog();
+            return reply.ok;
+          },
+          get replacementNavigationAborted() {
+            return replacementNavigation?.aborted;
+          },
+          get earlyRetainObserved() {
+            return earlyRetainObserved;
+          },
+          replaceNavigationOnPanelReveal(earlySession, openBrand) {
+            stopRetainWitness?.();
+            earlyRetainObserved = false;
+            if (earlySession) {
+              const retention = ctx.sessions.retainInfo(earlySession);
+              stopRetainWitness = retention.subscribe(() => {
+                if (!retention.getSnapshot().retainedBy.mainView) return;
+                earlyRetainObserved = true;
+                stopRetainWitness?.();
+                stopRetainWitness = undefined;
+                ctx.layout.beginNavigation();
+              });
+            }
+            stopPanelWitness?.();
+            stopPanelWitness = ctx.layout.panelInfo.subscribe(() => {
+              if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
+                return;
+              stopPanelWitness?.();
+              stopPanelWitness = undefined;
+              if (openBrand)
+                window.__a6ReplacementBrand = ctx
+                  .get('allriceEmployeePluginCarrier')
+                  .open('allrice.brand-media')
+                  .then(
+                    () => true,
+                    () => false,
+                  );
+              else replacementNavigation = ctx.layout.beginNavigation();
+            });
+          },
+          nextSelectionRpc(probeRpc = true, replaceNativeNavigation = false) {
             const selection = ctx.get('allriceEmployeeAccountSelection');
             const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
             if (!selection || !port?.antCollab)
@@ -105,6 +151,8 @@ window.__ModuleLoader__.load({
                 if (!current || current.root.target.threadId === previous)
                   return;
                 off();
+                if (replaceNativeNavigation)
+                  replacementNavigation = ctx.layout.beginNavigation();
                 const { target } = current.root;
                 const result = {
                   threadId: target.threadId,
@@ -128,6 +176,8 @@ window.__ModuleLoader__.load({
         };
         return () => {
           off();
+          stopPanelWitness?.();
+          stopRetainWitness?.();
           delete window.__a6Observed;
         };
       });

@@ -7,7 +7,11 @@ import {
   createDEntryTaskQueue,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
-import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  PostgresPersonVmStore,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../../d-entry/session-change.js';
@@ -34,6 +38,7 @@ export function createAccountHostNative(
     read: () => Promise<T>,
     lease?: { entry: Entry; id: string },
   ) {
+    signal.throwIfAborted();
     return lease
       ? readAccountToolLease(lease.entry, lease.id, signal, read)
       : waitForPromptFact(read(), signal);
@@ -101,9 +106,18 @@ export function createAccountHostNative(
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
     }
+    const personId = entry.host.personId;
+    const readHost = () => input.store.read(personId);
     const row = await readCurrent(
       signal,
-      () => input.store.read(entry.host.personId),
+      () =>
+        options?.shortRead
+          ? PostgresPersonVmStore.withProofReadSignal(
+              personId,
+              signal,
+              readHost,
+            )
+          : readHost(),
       lease,
     );
     const stopping =

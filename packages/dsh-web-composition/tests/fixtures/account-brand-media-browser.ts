@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { Locator, Page } from 'playwright-core';
+import type { Locator, Page, Request, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import {
   GET as readModules,
@@ -12,6 +12,8 @@ import {
 import { GET as readBrandMedia } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
 import { GET as readMaterials } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/route';
 import { GET as selectMaterial } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/revisions/[revisionId]/selection/route';
+import { GET as previewMaterial } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/revisions/[revisionId]/preview/route';
+import { GET as downloadMaterial } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/revisions/[revisionId]/download/route';
 import {
   GET as readInstance,
   PATCH as updateInstance,
@@ -53,7 +55,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|materials(?:\/revisions\/([^/]+)\/selection)?|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|materials(?:\/revisions\/([^/]+)\/(selection|preview|download))?|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
       url.pathname,
     );
   const employee =
@@ -87,13 +89,20 @@ export async function serveAccountBrandMedia(
       const route = {
         params: Promise.resolve({ panelEmployeeInstanceId: panel[1]! }),
       };
-      if (panel[3])
-        return selectMaterial(request, {
+      if (panel[3]) {
+        const read =
+          panel[4] === 'preview'
+            ? previewMaterial
+            : panel[4] === 'download'
+              ? downloadMaterial
+              : selectMaterial;
+        return read(request, {
           params: Promise.resolve({
             panelEmployeeInstanceId: panel[1]!,
             revisionId: panel[3],
           }),
         });
+      }
       switch (panel[2]) {
         case 'materials':
           return readMaterials(request, route);
@@ -319,10 +328,119 @@ const pluginCardVariants = {
 } as const;
 type PluginCardAction = keyof typeof pluginCardVariants;
 
+/** Start at the native click, then sample frames that Chromium can paint. */
+export async function measureAccountBrandMediaOpen(
+  page: Page,
+  trigger: Locator,
+  roots: {
+    from: { threadId: string; nativeSessionId: string };
+    to: { threadId: string; nativeSessionId: string };
+  },
+) {
+  type Sample = {
+    shellMs: number;
+    usableMs: number;
+    painted: { threadId: string; nativeSessionId: string };
+  };
+  await trigger.evaluate((button, { from, to }) => {
+    const host = window as typeof window & {
+      brandMediaOpenSample?: Promise<Sample>;
+    };
+    host.brandMediaOpenSample = new Promise<Sample>((resolve, reject) => {
+      button.addEventListener(
+        'click',
+        () => {
+          const start = performance.now();
+          let shellMs: number | undefined;
+          const visible = (selector: string) =>
+            [...document.querySelectorAll<HTMLElement>(selector)].find(
+              (node) => {
+                const rect = node.getBoundingClientRect();
+                return (
+                  rect.width > 0 &&
+                  rect.height > 0 &&
+                  getComputedStyle(node).visibility === 'visible'
+                );
+              },
+            );
+          const ready = '[data-employee-brand-media-ready] [role="tabpanel"]';
+          const current = ({ threadId, nativeSessionId }: typeof to) => {
+            const selection = window.__a6Observed?.inspect() as
+              { account?: string } | undefined;
+            const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+            const root = port
+              ?.getDirectory()
+              ?.roots.find(({ target }) => target.threadId === threadId);
+            return selection?.account === threadId &&
+              root?.target.nativeSessionId === nativeSessionId &&
+              !root.signal.aborted &&
+              port?.isHostSelectionCurrent?.(root.target) === true
+              ? root.target
+              : undefined;
+          };
+          if (!current(from) || visible(ready))
+            return reject(
+              Error('BrandMedia timing started from the wrong view'),
+            );
+          const frame = () => {
+            const elapsed = performance.now() - start;
+            if (
+              visible(
+                '[data-employee-brand-media-opening], [data-employee-brand-media]',
+              )
+            )
+              shellMs ??= elapsed;
+            const readyPanel = visible(ready);
+            const paintedThread = readyPanel?.closest<HTMLElement>(
+              '[data-employee-brand-media-ready]',
+            )?.dataset.employeeBrandMediaThread;
+            if (readyPanel && paintedThread !== to.threadId)
+              return reject(Error('BrandMedia painted the wrong conversation'));
+            const root = current(to);
+            if (readyPanel && !root)
+              return reject(
+                Error('BrandMedia became usable before the Host confirmed it'),
+              );
+            if (
+              shellMs !== undefined &&
+              paintedThread &&
+              root?.threadId === paintedThread
+            )
+              return resolve({
+                shellMs,
+                usableMs: elapsed,
+                painted: {
+                  threadId: paintedThread,
+                  nativeSessionId: root.nativeSessionId,
+                },
+              });
+            if (elapsed > 5_000)
+              return reject(Error('BrandMedia did not become usable'));
+            requestAnimationFrame(frame);
+          };
+          requestAnimationFrame(frame);
+        },
+        { capture: true, once: true },
+      );
+    });
+    void host.brandMediaOpenSample.catch(() => {});
+  }, roots);
+  await trigger.click();
+  return page.evaluate(
+    () =>
+      (
+        window as typeof window & {
+          brandMediaOpenSample: Promise<Sample>;
+        }
+      ).brandMediaOpenSample,
+  );
+}
+
 export async function exerciseAccountBrandMedia({
   page,
   editor,
   instanceId,
+  loginSessionId,
   title,
   enterprise,
   capture,
@@ -335,9 +453,11 @@ export async function exerciseAccountBrandMedia({
   page: Page;
   editor: Locator;
   instanceId: string;
+  loginSessionId: string;
   title: string;
   enterprise: {
     fileName: string;
+    text: string;
     pin: { origin: 'reference'; sourceId: string; revisionId: string };
   };
   capture: CaptureAccountBrandMedia;
@@ -366,7 +486,7 @@ export async function exerciseAccountBrandMedia({
   });
   const launch = card.getByRole('button', { name: '打开', exact: true });
   const back = shelf.getByRole('button', { name: '返回聊天', exact: true });
-  const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
+  const workspace = page.locator('[data-employee-brand-media]');
   const openShelf = async () => {
     await navigation.click();
     await applications.click();
@@ -380,6 +500,8 @@ export async function exerciseAccountBrandMedia({
   await openShelf();
   await card.getByText('未安装', { exact: true }).waitFor();
   await teamCard.getByText('未安装', { exact: true }).waitFor();
+  await card.getByRole('button', { name: '安装', exact: true }).waitFor();
+  await teamCard.getByRole('button', { name: '安装', exact: true }).waitFor();
   expect(await card.getByRole('button').allTextContents()).toEqual([
     '详情',
     '安装',
@@ -454,6 +576,156 @@ export async function exerciseAccountBrandMedia({
   await shelf.waitFor({ state: 'hidden' });
   const enabledDraft = await editor.innerHTML();
   expect(enabledDraft).toBe(before);
+  // The bounded first page cannot replace the full month. Until the
+  // latter arrives, the shelf remains mounted and can receive restored focus.
+  const resume = Promise.withResolvers<void>();
+  const workspaceUrl = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
+  const bootstrap = (url: URL) =>
+    url.pathname === workspaceUrl &&
+    url.searchParams.get('operation') === 'bootstrap';
+  const calendar = (url: URL) =>
+    url.pathname === workspaceUrl &&
+    url.searchParams.get('view') === 'calendar';
+  const partial = async (route: Route) => {
+    const response = await route.fetch();
+    const result = await response.json();
+    await route.fulfill({
+      response,
+      json: {
+        ...result,
+        calendar: { ...result.calendar, complete: false },
+      },
+    });
+  };
+  const hold = async (route: Route) => {
+    await resume.promise;
+    await route.fallback().catch(() => {});
+  };
+  await openShelf();
+  await page.route(bootstrap, partial, { times: 1 });
+  await page.route(calendar, hold);
+  const requested = page.waitForRequest(
+    (request) => request.method() === 'GET' && calendar(new URL(request.url())),
+  );
+  let modelRequests = 0;
+  const recordModelRequest = (request: Request) => {
+    if (
+      request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/v1/d-entry/account/rpc' &&
+      request.postDataJSON().endpoint === 'session/modelCatalog'
+    )
+      modelRequests++;
+  };
+  void requested.catch(() => {});
+  try {
+    await card
+      .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
+      .focus();
+    await launch.evaluate((button: HTMLButtonElement) => button.click());
+    await requested;
+    const shell = page.locator(
+      '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
+    );
+    await shell.waitFor();
+    const originalPanel = page.locator('[data-allrice-vocational-catalog]');
+    await originalPanel.waitFor();
+    const layer = shell.locator('xpath=..');
+    const originalViewport = page.viewportSize()!;
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ ...originalViewport, width });
+      await expect
+        .poll(async () => {
+          const bounds = await originalPanel.boundingBox();
+          const frame = await layer.boundingBox();
+          const visible = await shell.boundingBox();
+          if (!bounds || !frame || !visible) return Infinity;
+          const margin = width === 1440 ? 12 : 0;
+          return Math.max(
+            Math.abs(bounds.x - frame.x),
+            Math.abs(bounds.y - frame.y),
+            Math.abs(bounds.width - frame.width),
+            Math.abs(bounds.height - frame.height),
+            Math.abs(bounds.x + margin - visible.x),
+            Math.abs(bounds.y + margin - visible.y),
+            Math.abs(bounds.width - 2 * margin - visible.width),
+            Math.abs(bounds.height - 2 * margin - visible.height),
+          );
+        })
+        .toBeLessThanOrEqual(1);
+    }
+    await page.setViewportSize(originalViewport);
+    expect(
+      await originalPanel.evaluate((element: HTMLElement) => element.inert),
+    ).toBe(true);
+    await capture('h3-waiting-shell');
+    page.on('request', recordModelRequest);
+    const readModels = page.evaluate(() =>
+      window.__a6Observed!.readModelCatalog(),
+    );
+    void readModels.catch(() => {});
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    expect(modelRequests).toBe(0);
+    await shell.getByRole('button', { name: '返回聊天' }).click();
+    await shell.waitFor({ state: 'hidden' });
+    expect(await readModels).toBe(true);
+    // The native composer can resume its own queued catalog reads too.
+    expect(modelRequests).toBeGreaterThan(0);
+    await expect
+      .poll(() => launch.evaluate((node) => node === document.activeElement))
+      .toBe(true);
+    expect(
+      await shelf
+        .getByText('暂时无法打开品牌自媒体，请核对当前员工的权限。', {
+          exact: true,
+        })
+        .count(),
+    ).toBe(0);
+    expect(await workspace.count()).toBe(0);
+  } finally {
+    page.off('request', recordModelRequest);
+    resume.resolve();
+    await page.unroute(calendar, hold);
+    await page.unroute(bootstrap, partial);
+  }
+  await card
+    .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
+    .click();
+  const pluginDetails = page.getByRole('dialog', {
+    name: '品牌自媒体',
+    exact: true,
+  });
+  const launchRequested = Promise.withResolvers<void>();
+  const releaseLaunch = Promise.withResolvers<void>();
+  const holdLaunch = async (route: Route) => {
+    launchRequested.resolve();
+    await releaseLaunch.promise;
+    await route.fallback().catch(() => {});
+  };
+  await page.route(bootstrap, holdLaunch);
+  try {
+    await pluginDetails
+      .getByRole('button', { name: '打开', exact: true })
+      .click();
+    await launchRequested.promise;
+    await pluginDetails
+      .locator('[data-employee-brand-media-opening]')
+      .waitFor();
+    await pluginDetails
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+    await pluginDetails.waitFor({ state: 'hidden' });
+    expect(await workspace.count()).toBe(0);
+  } finally {
+    releaseLaunch.resolve();
+    await page.unroute(bootstrap, holdLaunch);
+  }
+  await back.click();
+  expect(await editor.innerHTML()).toBe(before);
   await openFromCatalog(capture);
   const topicsTab = workspace.getByRole('tab', { name: '选题库' });
   const ai = workspace.getByRole('button', {
@@ -589,12 +861,67 @@ export async function exerciseAccountBrandMedia({
     .getByRole('button', { name: '创建稿件', exact: true })
     .click();
   await workspace.getByRole('heading', { name: title, exact: true }).waitFor();
+  const materialQuery = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname === `/api/v1/d-entry/panels/${instanceId}/materials`;
+  });
+  void materialQuery.catch(() => {});
   await workspace.getByRole('button', { name: '添加参考资料' }).click();
   const materials = page.getByRole('dialog', { name: '添加参考资料' });
   await materials.getByRole('checkbox', { name: enterprise.fileName }).check();
+  expect((await materialQuery).headers()['x-allrice-expected-session-id']).toBe(
+    loginSessionId,
+  );
   await materials.getByRole('button', { name: '添加', exact: true }).click();
   await materials.waitFor({ state: 'hidden' });
   await workspace.getByText(enterprise.fileName, { exact: true }).waitFor();
+  for (const action of ['preview', 'download'] as const) {
+    const path = `/api/v1/d-entry/panels/${instanceId}/materials/revisions/${enterprise.pin.revisionId}/`;
+    const receipt = page.waitForResponse(
+      (reply) => new URL(reply.url()).pathname === path + action,
+    );
+    const selection = page.waitForResponse(
+      (reply) => new URL(reply.url()).pathname === path + 'selection',
+    );
+    void receipt.catch(() => {});
+    void selection.catch(() => {});
+    const download =
+      action === 'download' ? page.waitForEvent('download') : undefined;
+    void download?.catch(() => {});
+    await workspace
+      .getByRole('button', {
+        name: (action === 'preview' ? '预览 ' : '下载 ') + enterprise.fileName,
+        exact: true,
+      })
+      .click();
+    const response = await receipt;
+    const named = await selection;
+    expect(named.status()).toBe(200);
+    expect(named.request().headers()['x-allrice-expected-session-id']).toBe(
+      loginSessionId,
+    );
+    expect(response.status()).toBe(200);
+    expect(response.request().headers()['x-allrice-expected-session-id']).toBe(
+      loginSessionId,
+    );
+    if (download) {
+      const artifact = await download;
+      expect(artifact.suggestedFilename()).toBe(enterprise.fileName);
+      const downloaded = await artifact.path();
+      if (!downloaded) throw Error('Missing enterprise download');
+      expect(await readFile(downloaded, 'utf8')).toBe(enterprise.text);
+    } else {
+      const preview = page.getByRole('dialog', {
+        name: '稿件预览',
+        exact: true,
+      });
+      await preview.getByText(enterprise.text, { exact: true }).waitFor();
+      await preview
+        .getByRole('button', { name: '关闭稿件预览', exact: true })
+        .click();
+      await preview.waitFor({ state: 'hidden' });
+    }
+  }
   const name = '品牌账号工作台验收.txt';
   const bytes = Buffer.from('账号主区通过授权接口下载这份原件。');
   await workspace.getByRole('button', { name: '添加参考资料' }).click();

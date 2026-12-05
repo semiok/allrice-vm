@@ -3,6 +3,7 @@
  * model, Worker loop, Dev account or external publication is involved. */
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import {
@@ -40,6 +41,7 @@ import {
   type BrandMediaMutationResult,
   type BrandMediaReadResult,
   type BrandMediaTopic,
+  type BrandMediaWorkspaceBootstrapResult,
 } from '@allrice/contracts';
 import * as client from '../../../packages/database/src/core/client.ts';
 import * as buildIdentity from '../../../packages/database/src/service-build-identity.ts';
@@ -109,10 +111,14 @@ import {
   commandBrandMediaUser,
   readBrandMedia,
   readBrandMediaRuns,
+  publishDEntryBrandMediaBootstrap,
+  publishDEntryBrandMediaLoginReceipt,
+  assertDEntryBrandMediaCutoverAdmission,
   freezeBrandMediaModule,
   assertFrozenBrandMediaModule,
   readAccountBrandMediaGrant,
 } from '../../../packages/database/src/brand-media/server-wiring.ts';
+import { assertDEntryCutoverOpen } from '../../../packages/database/src/d-entry-account-cutover.ts';
 import { employeeChatUuid } from '../../../packages/database/src/employees/employee-chat-authority.ts';
 import {
   startClaimedJob,
@@ -2171,6 +2177,304 @@ suite(
         items: [],
         nextCursor: null,
       });
+    });
+
+    it('publishes the BrandMedia first view from one snapshot and pins its sources through delivery', async () => {
+      const a = await actor();
+      const { binding } = await install(a);
+      const source = await reference(a);
+      const article = await draft(a, [source]);
+      await command(a, {
+        operation: 'article.publication',
+        requestId: randomUUID(),
+        articleId: article.id,
+        expectedRevision: article.revision,
+        change: { action: 'schedule', schedule },
+      });
+      const brand = await mutateBrandContent(a.context, {
+        ...a.scope,
+        operation: 'context.save',
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        name: 'H3 合成品牌',
+        content: {
+          audience: '测试读者',
+          tone: '清楚',
+          requirements: '只用当前员工的品牌资料',
+          facts: [{ id: 'h3', text: '合成品牌事实' }],
+        },
+      });
+      const policy = {
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [
+          {
+            organizationId: a.context.organizationId,
+            personId: a.context.actor.id,
+          },
+        ],
+      };
+      await f.db`insert into allrice_settings(scope_type,key,value) values('system','d_entry_rollout_policy',${f.db.json(policy)})
+        on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+      try {
+        const selection = {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+        };
+        const thread = await createChatSession(a.context, selection, {
+          executionGeneration: '4.0',
+        });
+        const identity = await requireDEntryNativeIdentity(a.context, {
+          ...selection,
+          threadId: thread.id,
+        });
+        const calendar = {
+          month: schedule.plannedAt.slice(0, 7),
+          timezone: schedule.timezone,
+        };
+        const active = new AbortController().signal;
+        const probe = createReadPathProbe(f.db);
+        const root = {
+          ...selection,
+          threadId: thread.id,
+          organizationId: identity.organizationId,
+          personId: identity.personId,
+          vmId: randomUUID(),
+          nativeWorkspaceId: 'brand-media-fixture',
+          nativeSessionId: 'brand-media-fixture-thread',
+        };
+        async function open(
+          target = root,
+          db = f.db,
+          beforeWrite?: (check: () => void) => void,
+        ) {
+          let result: BrandMediaWorkspaceBootstrapResult | undefined;
+          await publishDEntryBrandMediaBootstrap(
+            a.context,
+            target,
+            calendar,
+            active,
+            async () => {},
+            (snapshot, check) => {
+              beforeWrite?.(check);
+              check();
+              result = snapshot;
+            },
+            db,
+          );
+          return result;
+        }
+        const first = performance.now();
+        const snapshot = await open(root, probe.db);
+        const firstMs = performance.now() - first;
+        expect(snapshot).toMatchObject({
+          identity,
+          bindingRevision: binding.revision,
+          context: {
+            brands: [{ id: brand.result.brandId, name: 'H3 合成品牌' }],
+          },
+          calendar: {
+            view: 'calendar',
+            complete: true,
+            items: [{ id: article.id, revision: article.revision + 1 }],
+          },
+        });
+        expect(probe.transactions).toEqual([
+          { index: 0, xid: expect.any(String) },
+        ]);
+        const pinned = createReadPathProbe(f.db, {
+          beforeCommit: async () => {
+            // The archived reference cannot race across the output boundary.
+            await expect(f.db`select id from allrice_knowledge_sources
+            where id=${source.sourceId} for update nowait`).rejects.toMatchObject(
+              { code: '55P03' },
+            );
+          },
+        });
+        let confirmDuringPublication: (() => void) | undefined;
+        await open(root, pinned.db, (check) => {
+          confirmDuringPublication = check;
+        });
+        expect(confirmDuringPublication).toThrow(DataAccessError);
+        await expect(
+          open(root, f.db, (check) => {
+            const pastTransactionDeadline = performance.now() + 3000;
+            const clock = vi
+              .spyOn(performance, 'now')
+              .mockReturnValue(pastTransactionDeadline);
+            try {
+              check();
+            } finally {
+              clock.mockRestore();
+            }
+          }),
+        ).rejects.toMatchObject({ name: 'TimeoutError' });
+        const samples: number[] = [];
+        for (let i = 0; i < 20; i++) {
+          const started = performance.now();
+          expect(await open()).toEqual(snapshot);
+          samples.push(performance.now() - started);
+        }
+        const ordered = samples.toSorted((a, b) => a - b);
+        console.info(
+          '[brand-media-bootstrap] isolated PostgreSQL',
+          JSON.stringify({
+            firstMs,
+            warmCount: samples.length,
+            p50Ms: ordered[9],
+            p95Ms: ordered[18],
+            samples,
+          }),
+        );
+        async function scheduleManual(
+          count: number,
+          microseconds: number,
+          references: BrandMediaTopic['references'],
+        ) {
+          const created = await f.db<{ id: string }[]>`with new_topics as (
+            insert into allrice_brand_media_topics
+              (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id,publication_platform)
+            select gen_random_uuid(),${identity.organizationId},${identity.workspaceId},${identity.personId},${identity.employeeInstanceId},
+              jsonb_build_object('title','H3 首屏 '||n,'summary','合成月历'),'合成月历',null,'wechat'
+            from generate_series(1,${count}::int) n returning id,candidate
+          ) insert into allrice_brand_media_articles
+            (id,organization_id,workspace_id,owner_id,instance_id,topic_id,title,reference_pins)
+            select gen_random_uuid(),${identity.organizationId},${identity.workspaceId},${identity.personId},${identity.employeeInstanceId},id,candidate->>'title',${f.db.json(references)}
+            from new_topics returning id`;
+          await f.db`update allrice_brand_media_articles set revision=revision+1,
+            state='scheduled',planned_at=${schedule.plannedAt}::timestamptz-${microseconds}::int*interval '1 microsecond',timezone=${schedule.timezone}
+            where id=any(${created.map(({ id }) => id)}::uuid[])`;
+        }
+        await scheduleManual(12, 3, []);
+        const partial = await open();
+        expect(partial?.calendar.complete).toBe(false);
+        expect(partial?.calendar.items).toHaveLength(12);
+        expect(partial?.calendar.items.map((item) => item.id)).not.toContain(
+          article.id,
+        );
+        const [publication] = await f.db<{ revision: number }[]>`select revision
+          from allrice_workbench_file_policies where reference_source_id=${source.sourceId}`;
+        await changeReferencePublication(a.context, source.sourceId, {
+          workspaceId: a.scope.workspaceId,
+          requestId: randomUUID(),
+          action: 'delete',
+          expectedRevision: publication!.revision,
+        });
+        await f.db.begin(async (tx) => {
+          await tx`select id from allrice_brand_media_articles where id=${article.id} for update`;
+          expect((await open())?.calendar).toEqual(partial?.calendar);
+        });
+        await scheduleManual(6, 4, [source]);
+        // Exit the first SQL page within tied microseconds and skip every
+        // unavailable source. These records must not change the visible page.
+        await f.db.begin(async (tx) => {
+          await tx`select id from allrice_brand_media_articles where instance_id=${identity.employeeInstanceId}
+            and planned_at=${schedule.plannedAt}::timestamptz-interval '4 microseconds' for update`;
+          const filtered = await open();
+          expect(filtered?.calendar).toEqual(partial?.calendar);
+        });
+        await expect(
+          open({ ...root, personId: randomUUID() }),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        await f.db`update allrice_employee_module_bindings set revoked_at=now(),revision=revision+1
+          where organization_id=${identity.organizationId} and workspace_id=${identity.workspaceId}
+            and owner_id=${identity.personId} and instance_id=${identity.employeeInstanceId}
+            and module_id=${brandMediaRelease.moduleId}`;
+        await expect(open()).rejects.toMatchObject({
+          code: 'module_unavailable',
+        });
+        const receipt = vi.fn();
+        const withLoginHeld = createReadPathProbe(f.db, {
+          beforeCommit: async () => {
+            await expect(f.db`select id from allrice_sessions where id=${a.context.sessionId!}
+            for update nowait`).rejects.toMatchObject({ code: '55P03' });
+          },
+        });
+        await publishDEntryBrandMediaLoginReceipt(
+          a.context,
+          active,
+          (assertLive) => {
+            assertLive();
+            receipt();
+          },
+          withLoginHeld.db,
+        );
+        expect(receipt).toHaveBeenCalledOnce();
+        await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${a.context.sessionId}`;
+        await expect(
+          publishDEntryBrandMediaLoginReceipt(
+            a.context,
+            active,
+            () => {
+              receipt();
+            },
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authentication_required' });
+        expect(receipt).toHaveBeenCalledOnce();
+      } finally {
+        await f.db`delete from allrice_settings where scope_type='system'
+          and key='d_entry_rollout_policy' and value->>'revision'=${policy.revision}`;
+      }
+    }, 30_000);
+
+    it('bounds the BrandMedia cutover read while another connection holds an exclusive settings lock', async () => {
+      const blocker = await f.db.reserve();
+      const watchdog = new AbortController();
+      let checking: Promise<void> | undefined;
+      try {
+        await blocker`begin`;
+        await blocker`lock table allrice_settings in access exclusive mode`;
+        checking = assertDEntryCutoverOpen(
+          'account',
+          new AbortController().signal,
+        );
+        const outcome = await Promise.race([
+          checking.catch((error: unknown) => error),
+          delay(3500, 'cutover read is still waiting', {
+            signal: watchdog.signal,
+          }),
+        ]);
+        expect(outcome).toMatchObject({ code: '55P03' });
+      } finally {
+        watchdog.abort();
+        try {
+          await blocker`rollback`;
+        } finally {
+          blocker.release();
+          if (checking) await Promise.allSettled([checking]);
+        }
+      }
+    }, 10_000);
+
+    it('rejects a BrandMedia snapshot taken before the account cutover froze', async () => {
+      const cutover = {
+        cutoverId: randomUUID(),
+        fence: 'isolated-brand-media-cutover',
+        plan: 'a'.repeat(64),
+        generation: '1',
+      };
+      const [marker] = await f.db<
+        { id: string }[]
+      >`insert into allrice_settings(scope_type,key,value)
+        values('system','d_entry_account_cutover',${f.db.json({ ...cutover, state: 'new-open', activation: 'b'.repeat(64) })}) returning id`;
+      try {
+        const signal = new AbortController().signal;
+        await assertDEntryCutoverOpen('account', signal);
+        await expect(
+          f.db.begin('isolation level repeatable read', async (tx) => {
+            await tx`select value from allrice_settings where id=${marker!.id}`;
+            await f.db`update allrice_settings set value=${f.db.json({ ...cutover, state: 'frozen' })}
+            where id=${marker!.id}`;
+            await assertDEntryBrandMediaCutoverAdmission(tx);
+          }),
+        ).rejects.toMatchObject({ code: '40001' });
+        await expect(
+          assertDEntryCutoverOpen('account', signal),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+      } finally {
+        await f.db`delete from allrice_settings where id=${marker!.id}`;
+      }
     });
 
     it('reads populated module/topic/article/reference/file paths without row locks while human writes still hold the binding gate', async () => {

@@ -312,6 +312,12 @@ export function transitionBrandMediaPublication(
 }
 
 const cursor = z.object({ createdAt: TimestampSchema, id }).strict();
+export const BrandMediaCalendarInputSchema = z.strictObject({
+  ...BrandMediaScopeSchema.shape,
+  view: z.literal('calendar'),
+  month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
+  timezone,
+});
 export const BrandMediaReadInputSchema = z.discriminatedUnion('view', [
   z
     .object({
@@ -335,14 +341,7 @@ export const BrandMediaReadInputSchema = z.discriminatedUnion('view', [
       articleId: id,
     })
     .strict(),
-  z
-    .object({
-      ...BrandMediaScopeSchema.shape,
-      view: z.literal('calendar'),
-      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
-      timezone,
-    })
-    .strict(),
+  BrandMediaCalendarInputSchema,
 ]);
 const topicReadResult = z
   .object({
@@ -351,6 +350,15 @@ const topicReadResult = z
     nextCursor: cursor.nullable(),
   })
   .strict();
+// A complete local calendar month, never the first page of the articles list.
+export const BrandMediaCalendarReadSchema = z.strictObject({
+  view: z.literal('calendar'),
+  items: z
+    .array(BrandMediaArticleSchema)
+    .refine((items) =>
+      items.every((item) => item.publication.state !== 'draft'),
+    ),
+});
 const articleReadResults = [
   z
     .object({
@@ -362,17 +370,7 @@ const articleReadResults = [
   z
     .object({ view: z.literal('article'), article: BrandMediaArticleSchema })
     .strict(),
-  // A complete local calendar month, never the first page of the articles list.
-  z
-    .object({
-      view: z.literal('calendar'),
-      items: z
-        .array(BrandMediaArticleSchema)
-        .refine((items) =>
-          items.every((item) => item.publication.state !== 'draft'),
-        ),
-    })
-    .strict(),
+  BrandMediaCalendarReadSchema,
 ] as const;
 export const BrandMediaReadResultSchema = z.discriminatedUnion('view', [
   topicReadResult,
@@ -396,6 +394,7 @@ export const BrandMediaWorkspaceReadResultSchema = z.discriminatedUnion(
     articleReadResults[2],
   ],
 );
+
 const topicMutationResult = z
   .object({ kind: z.literal('topic'), topic: BrandMediaTopicSchema })
   .strict();

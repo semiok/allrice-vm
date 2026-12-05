@@ -1,6 +1,7 @@
 import {
   brandMediaAiDraftLimit,
   type BrandMediaAiTicket,
+  type KnowledgeRetrievalResult,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -126,6 +127,26 @@ export async function startAccountBrandMedia(
     ...(previousText !== undefined && { previousText }),
     ...(references.length > 0 && { references }),
   });
+  return admitBrandMediaPrompt(
+    runtime,
+    context,
+    frozen,
+    prompt,
+    excerpts,
+    signal,
+  );
+}
+
+/** Use the hidden root only for durable A4 admission. Opening the workspace
+ * can reuse its visible selection without provisioning this execution root. */
+async function admitBrandMediaPrompt(
+  runtime: BrandMediaHost,
+  context: RequestContext,
+  ticket: BrandMediaAiTicket,
+  prompt: string,
+  excerpts: KnowledgeRetrievalResult[],
+  signal: AbortSignal,
+) {
   signal.throwIfAborted();
   const { organizationId, personId, workspaceId, employeeInstanceId } =
     ticket.identity;
@@ -170,7 +191,7 @@ export async function startAccountBrandMedia(
       {
         requestId: ticket.input.requestId,
         input: brandMediaAiQueueInput(
-          frozen,
+          ticket,
           root.nativeSessionId,
           prompt,
           excerpts,
@@ -178,7 +199,7 @@ export async function startAccountBrandMedia(
       },
       active,
       async (tx, source) => {
-        await guardBrandMediaAiEnqueue(tx, context, frozen, source, active);
+        await guardBrandMediaAiEnqueue(tx, context, ticket, source, active);
         await assertDEntryAccountHostWriter(tx, host, true);
       },
     );

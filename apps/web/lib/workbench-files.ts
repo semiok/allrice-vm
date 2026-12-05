@@ -17,6 +17,9 @@ export async function workbenchFileContext(request: Request, write = false) {
     throw new DataAccessError('authorization_denied');
   const login = await getRequestContext(request);
   if (!login) throw new DataAccessError('authentication_required');
+  const expectedLogin = request.headers.get('x-allrice-expected-session-id');
+  if (expectedLogin !== null && expectedLogin !== login.sessionId)
+    throw new DataAccessError('authorization_denied');
   const workspaceId = UuidSchema.parse(
     new URL(request.url).searchParams.get('workspaceId') ?? login.workspaceId,
   );

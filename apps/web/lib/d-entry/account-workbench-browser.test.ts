@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { createAccountWorkbenchBrowser } from './account-workbench-browser';
-import type { AccountBootstrap } from './account-workbench-wire';
+import type { BrandMediaWorkspaceBootstrapResult } from '@allrice/contracts';
+import {
+  accountFramePrefix,
+  type AccountBootstrap,
+} from './account-workbench-wire';
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
-function fixture(hasInitialRoot = true, hasNextRoot = true) {
+function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
   const organizationId = crypto.randomUUID();
   const viewerId = crypto.randomUUID();
   const workspaceId = crypto.randomUUID();
@@ -90,6 +94,12 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
       ],
     },
   };
+  const requests: {
+    path: string;
+    body: Record<string, unknown>;
+    headers: Headers;
+  }[] = [];
+  const openings: ((reply: Response) => void)[] = [];
   const pending: {
     threadId: string;
     operationId?: string;
@@ -158,7 +168,16 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
   vi.stubGlobal(
     'WebSocket',
     class extends EventTarget {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = 1;
+
+      constructor(readonly url: URL) {
+        super();
+      }
+
       close(code?: number) {
+        this.readyState = 3;
         this.dispatchEvent(Object.assign(new Event('close'), { code }));
       }
       send(data: string) {
@@ -175,6 +194,10 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
   );
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
+    if (!path.endsWith('/rpc'))
+      requests.push({ path, body, headers: new Headers(init.headers) });
+    if (path.includes('/brand-media/workspace?'))
+      return new Promise<Response>((resolve) => openings.push(resolve));
     if (path.endsWith('/status')) return Response.json(latestDirectory);
     if (path.endsWith('/select')) {
       const threadId = (body.selection.threadId ?? body.operationId) as string;
@@ -252,6 +275,56 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
     crypto.randomUUID(),
     { root: '', bundles: [] },
   );
+  const brandCalendar = { month: '2026-12', timezone: 'UTC' };
+  const connectionId = crypto.randomUUID();
+  function mux() {
+    const socket = profileTransport.transport.createWebSocket(
+      'wss://example.test/api/remote.mux',
+    );
+    if (!(socket instanceof WebSocket)) throw Error('Missing browser socket');
+    return socket;
+  }
+  function publishMux(
+    socket: WebSocket,
+    id = connectionId,
+    snapshot = latestDirectory,
+  ) {
+    socket.dispatchEvent(
+      new MessageEvent('message', {
+        data:
+          accountFramePrefix +
+          JSON.stringify({
+            type: 'directory',
+            directory: snapshot,
+            brandMediaConnectionId: id,
+          }),
+      }),
+    );
+  }
+  const initialSocket = admit ? mux() : undefined;
+  if (initialSocket) publishMux(initialSocket);
+  function result(root = next): BrandMediaWorkspaceBootstrapResult {
+    return {
+      root,
+      identity: {
+        organizationId,
+        workspaceId,
+        personId: viewerId,
+        employeeInstanceId,
+        threadId: root.threadId,
+        employeeVersionId,
+        employeeRevision: 1,
+      },
+      bindingRevision: 1,
+      context: {
+        brands: [],
+        truncated: false,
+        publicationPlatforms: ['wechat'],
+      },
+      calendar: { view: 'calendar', complete: true, items: [] },
+    };
+  }
+
   return {
     workbench,
     cancel: profileTransport.cancel,
@@ -264,10 +337,28 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
     historyScopes,
     frames,
     transport: profileTransport.transport,
-    socket: () =>
-      profileTransport.transport.createWebSocket(
-        'wss://example.test/api/remote.mux',
-      ),
+    socket: () => initialSocket ?? mux(),
+    mux,
+    publishMux,
+    requests,
+    openings,
+    connectionId,
+    result,
+    initialProjection: bootstrap.directory,
+    projectOnStatus(roots: AccountBootstrap['directory']['roots']) {
+      latestDirectory = directoryAt(latestDirectory.revision + 1, roots);
+    },
+    brandCalendar,
+    brand: (
+      target = next,
+      signal = new AbortController().signal,
+      focused?: true,
+    ) =>
+      workbench.openBrandMedia!(selection(target), {
+        calendar: brandCalendar,
+        signal,
+        focused,
+      }),
     retainTeamHistory: workbench.retainTeamHistory!,
     writes,
     state,
@@ -368,18 +459,22 @@ it('retries an unavailable settings refresh after the first read and returns aut
 
 describe('account workbench browser focus', () => {
   it('labels only the retained peer history on the account HTTP and native mux', async () => {
-    const { first, next, transport, retainTeamHistory, historyScopes, frames } =
-      fixture();
-    const socket = transport.createWebSocket(
-      'wss://example.test/api/remote.mux',
-    );
+    const {
+      first,
+      next,
+      transport,
+      socket,
+      retainTeamHistory,
+      historyScopes,
+      frames,
+    } = fixture();
     const history = (nativeSessionId: string) => {
       const payload = {
         args: {
           request: { address: { kind: 'session', sessionId: nativeSessionId } },
         },
       };
-      socket.send(
+      socket().send(
         JSON.stringify({
           type: 'open',
           streamId: 'history',
@@ -754,8 +849,16 @@ describe('account workbench browser focus', () => {
   it.each(['accepted', 'denied'] as const)(
     'rechecks focus after an account reconnect and handles a %s receipt',
     async (outcome) => {
-      const { next, pending, commit, socket, modelCatalog, workbench } =
-        fixture();
+      const {
+        next,
+        pending,
+        commit,
+        socket,
+        mux,
+        publishMux,
+        modelCatalog,
+        workbench,
+      } = fixture();
       const connection = socket();
       const first = expect(commit(next)).rejects.toMatchObject({
         name: 'AbortError',
@@ -764,9 +867,10 @@ describe('account workbench browser focus', () => {
       pending[0]!.acknowledge();
       await first;
       expect(history.pushState).not.toHaveBeenCalled();
-      await vi.waitFor(() =>
-        expect(workbench.queryReadAuthority?.().aborted).toBe(false),
-      );
+      expect(workbench.queryReadAuthority?.().aborted).toBe(true);
+      const replacement = mux();
+      publishMux(replacement, crypto.randomUUID());
+      expect(workbench.queryReadAuthority?.().aborted).toBe(false);
       const models = modelCatalog();
       await vi.waitFor(() => expect(pending).toHaveLength(2));
       const denied = vi.fn();
@@ -999,5 +1103,361 @@ describe('account workbench browser focus', () => {
     pending[1]!.acknowledge();
     await result;
     expect(reads).toEqual([]);
+  });
+});
+
+describe('BrandMedia account navigation', () => {
+  it.each(['management', 'reconnect'] as const)(
+    'ignores a late %s denial once its physical connection is retired',
+    async (source) => {
+      const f = fixture();
+      const original = globalThis.fetch;
+      let deny!: (response: Response) => void;
+      const denial = new Promise<Response>((resolve) => {
+        deny = resolve;
+      });
+      let previous: AbortSignal | null | undefined;
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!previous && String(input).endsWith('/status')) {
+          previous = init?.signal;
+          return denial;
+        }
+        return original(input, init);
+      });
+      if (source === 'management') {
+        f.workbench.sidebar.management!.onSessionChanged(
+          f.initialProjection.workspace.sessions[0]!,
+        );
+        expect(previous?.aborted).toBe(false);
+      }
+      f.socket().close();
+      expect(previous?.aborted).toBe(source === 'management');
+      const replacement = f.mux();
+      expect(previous?.aborted).toBe(true);
+      deny(new Response(null, { status: 403 }));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(f.workbench.signal.aborted).toBe(false);
+      expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+      f.publishMux(replacement, crypto.randomUUID());
+      expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
+    },
+  );
+
+  it('waits for the authenticated mux and shares one increasing sequence with exact ordinary selects', async () => {
+    const f = fixture(true, true, false);
+    const active = new AbortController();
+    const pending = f.open(f.next, active.signal, false);
+    const socket = f.mux();
+    expect(new URL(socket.url).searchParams.get('brandMedia')).toBe('1');
+    expect(f.requests).toEqual([]);
+    await f.publishDirectory([f.first, f.next]);
+    expect(f.pending).toEqual([]);
+    // The newer status projection is retained. The older private directory
+    // still authenticates the physical socket's first ticket.
+    f.publishMux(socket, f.connectionId, f.initialProjection);
+    await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+    expect(f.workbench.getDirectory()?.roots[1]?.target).toEqual(f.next);
+    f.pending[0]!.acknowledge(f.next.threadId, 2);
+    await expect(pending).resolves.toBe(f.next.threadId);
+    f.focus(f.next);
+    active.abort();
+    f.publishMux(socket);
+    const plugin = f.brand();
+    const navigation = f.requests.filter(({ body }) => body.navigation);
+    expect(navigation.map(({ body }) => body.navigation)).toEqual([
+      { connectionId: f.connectionId, sequence: 1 },
+      { connectionId: f.connectionId, sequence: 2 },
+    ]);
+    expect(navigation[1]?.headers.get('x-allrice-expected-session-id')).toBe(
+      f.workbench.loginSessionId,
+    );
+    f.openings[0]!(Response.json(f.result()));
+    const source = await plugin;
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(
+      await source.read(f.brandCalendar, new AbortController().signal),
+    ).toEqual(f.result());
+  });
+
+  it('keeps ordinary focus and its URL commit when the user cancels opening from a new selected view', async () => {
+    const f = fixture();
+    const selecting = f.commit(f.next);
+    const stop = new AbortController();
+    const cancelled = f.brand(f.next, stop.signal, true);
+    expect(f.openings).toHaveLength(0);
+    stop.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    const restoring = f.workbench.onSelectionRestored!(f.next, location.href);
+    expect(f.pending[0]?.signal.aborted).toBe(false);
+    const opened = f.brand(f.next, undefined, true);
+    f.pending[0]!.acknowledge();
+    await selecting;
+    await restoring;
+    await vi.waitFor(() => expect(f.openings).toHaveLength(1));
+    f.openings[0]!(Response.json(f.result()));
+    await opened;
+    expect(f.pending).toHaveLength(1);
+    expect(history.pushState).toHaveBeenCalledOnce();
+    expect(history.replaceState).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'restores an interrupted plugin address only while it owns the observed address (%s changed)',
+    async (changed) => {
+      const f = fixture();
+      const opening = f.brand();
+      f.openings[0]!(Response.json(f.result()));
+      await opening;
+      location.search = '?threadId=' + f.next.threadId;
+      const restored = f.workbench.onSelectionRestored!(f.first, location.href);
+      expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+        f.first.threadId,
+      ]);
+      if (changed) location.hash = 'newer-address';
+      f.pending[0]!.acknowledge();
+      await restored;
+      expect(history.pushState).not.toHaveBeenCalled();
+      if (changed) expect(history.replaceState).not.toHaveBeenCalled();
+      else
+        expect(history.replaceState).toHaveBeenCalledWith(
+          undefined,
+          '',
+          expect.objectContaining({
+            searchParams: expect.any(URLSearchParams),
+            search: expect.stringContaining(f.first.threadId),
+          }),
+        );
+    },
+  );
+
+  it('replaces the interrupted address instead of replaying a superseded ordinary push', async () => {
+    const f = fixture();
+    const ordinary = f.commit(f.next);
+    const ordinaryAborted = expect(ordinary).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    location.search = '?threadId=' + f.first.threadId;
+    const back = f.open(f.first, new AbortController().signal, false);
+    const backAborted = expect(back).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(f.pending[0]!.signal.aborted).toBe(true);
+    const restored = f.workbench.onSelectionRestored!(f.next, location.href);
+    expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+      f.next.threadId,
+      f.first.threadId,
+      f.next.threadId,
+    ]);
+    f.pending[0]!.acknowledge();
+    f.pending[1]!.acknowledge();
+    await Promise.all([ordinaryAborted, backAborted]);
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(history.replaceState).not.toHaveBeenCalled();
+    f.pending[2]!.acknowledge();
+    await restored;
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      '',
+      expect.objectContaining({
+        search: expect.stringContaining(f.next.threadId),
+      }),
+    );
+  });
+
+  it.each([false, true])(
+    'reconciles a retained BrandMedia conversation under a replacement mux (%s restoration in flight)',
+    async (restoring) => {
+      const f = fixture();
+      const opening = f.brand();
+      f.openings[0]!(Response.json(f.result()));
+      await opening;
+      f.focus(f.next);
+      const authority = f.workbench.brandMediaReadAuthority!();
+      const abandoned = restoring
+        ? expect(f.open(f.first, authority, false)).rejects.toMatchObject({
+            name: 'AbortError',
+          })
+        : undefined;
+      const initialRequests = restoring ? [f.first.threadId] : [];
+      f.socket().close(1006);
+      f.workbench.onSelectionRetained!(f.next, location.href, authority);
+      expect(f.pending.map(({ threadId }) => threadId)).toEqual(
+        initialRequests,
+      );
+      expect(history.replaceState).not.toHaveBeenCalled();
+
+      const replacement = f.mux();
+      f.publishMux(replacement, crypto.randomUUID());
+      await vi.waitFor(() =>
+        expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+          ...initialRequests,
+          f.next.threadId,
+        ]),
+      );
+      expect(history.replaceState).not.toHaveBeenCalled();
+      f.pending.at(-1)!.acknowledge();
+      await vi.waitFor(() =>
+        expect(history.replaceState).toHaveBeenCalledOnce(),
+      );
+      if (abandoned) {
+        f.pending[0]!.acknowledge();
+        await abandoned;
+      }
+      expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+      expect(history.pushState).not.toHaveBeenCalled();
+      expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(
+        undefined,
+        '',
+        expect.objectContaining({
+          search: expect.stringContaining(f.next.threadId),
+        }),
+      );
+    },
+  );
+
+  it('reconfirms the displayed root when a new layout interrupts the return on the same mux', async () => {
+    const f = fixture();
+    const opening = f.brand();
+    f.openings[0]!(Response.json(f.result()));
+    await opening;
+    f.focus(f.next);
+    const stop = new AbortController();
+    const restoring = expect(
+      f.open(f.first, stop.signal, false),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    stop.abort();
+    f.workbench.onSelectionRetained!(f.next, location.href);
+    await vi.waitFor(() =>
+      expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+        f.first.threadId,
+        f.next.threadId,
+      ]),
+    );
+    await restoring;
+    expect(history.replaceState).not.toHaveBeenCalled();
+    f.pending[1]!.acknowledge();
+    f.pending[0]!.acknowledge();
+    await vi.waitFor(() => expect(history.replaceState).toHaveBeenCalledOnce());
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'preserves the ordinary push on BrandMedia reconnect unless the address moves (%s changed)',
+    async (changed) => {
+      const f = fixture();
+      const previous = f.workbench.brandMediaReadAuthority!();
+      const expectedHref = location.href;
+      const original = expect(f.commit(f.next)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      f.socket().close(1006);
+      f.workbench.onSelectionRetained!(f.next, expectedHref, previous);
+      f.pending[0]!.acknowledge();
+      await original;
+      expect(f.pending).toHaveLength(1);
+      const replacement = f.mux();
+      f.publishMux(replacement, crypto.randomUUID());
+      await vi.waitFor(() => expect(f.pending).toHaveLength(2));
+      const acknowledgement = f.focus(f.next);
+      if (changed) location.hash = 'newer-address';
+      f.pending[1]!.acknowledge();
+      await acknowledgement;
+      expect(history.replaceState).not.toHaveBeenCalled();
+      if (changed) expect(history.pushState).not.toHaveBeenCalled();
+      else expect(history.pushState).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('uses one status read for an undisclosed exact root and never retries via select', async () => {
+    const f = fixture(true, false);
+    const plugin = f.brand();
+    // The status route initially has no live root despite the H3 receipt.
+    f.openings[0]!(Response.json(f.result()));
+    await expect(plugin).rejects.toThrow('BrandMedia unavailable');
+    expect(
+      f.requests.map(({ path }) => path.split('?')[0]?.split('/').at(-1)),
+    ).toEqual(['workspace', 'status']);
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(false);
+  });
+
+  it('recognizes a newly projected exact root solely from status, without selecting it again', async () => {
+    const f = fixture(true, false);
+    const plugin = f.brand();
+    f.projectOnStatus([f.first, f.next]);
+    f.openings[0]!(Response.json(f.result()));
+    const seed = await plugin;
+    expect(seed.root).toBe(f.workbench.getDirectory()?.roots[1]?.target);
+    expect(
+      f.requests.map(({ path }) => path.split('?')[0]?.split('/').at(-1)),
+    ).toEqual(['workspace', 'status']);
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+
+  it('discards an old peer receipt and starts numbering again on the new peer', async () => {
+    const f = fixture();
+    const result = f.brand();
+    const stale = expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    f.socket().close();
+    await vi.waitFor(() => {
+      expect(f.requests.some(({ path }) => path.endsWith('/status'))).toBe(
+        true,
+      );
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+    const replacement = f.mux();
+    f.publishMux(f.socket());
+    expect(f.openings).toHaveLength(1);
+    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+    const connectionId = crypto.randomUUID();
+    f.publishMux(replacement, connectionId);
+    const next = f.brand();
+    await vi.waitFor(() => expect(f.openings).toHaveLength(2));
+    expect(f.requests.at(-1)?.body.navigation).toEqual({
+      connectionId,
+      sequence: 1,
+    });
+    f.openings[1]!(Response.json(f.result()));
+    await next;
+    f.openings[0]!(new Response(null, { status: 410 }));
+    await stale;
+    expect(f.workbench.signal.aborted).toBe(false);
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+  });
+
+  it('fences a late successful bootstrap after exact logout and on late replies behind a newer selection', async () => {
+    const f = fixture();
+    const old = f.brand();
+    const stale = expect(old).rejects.toMatchObject({ name: 'AbortError' });
+    const selected = f.open(f.first, new AbortController().signal, false);
+    f.pending[0]!.acknowledge();
+    await selected;
+    f.openings[0]!(Response.json(f.result()));
+    await stale;
+    expect(f.workbench.isHostSelectionCurrent?.(f.first)).toBe(true);
+
+    const attempted = f.brand();
+    expect(f.workbench.confirmLogout!(crypto.randomUUID())).toBe(false);
+    expect(f.workbench.confirmLogout!(f.workbench.loginSessionId!)).toBe(true);
+    f.openings[1]!(Response.json(f.result()));
+    await expect(attempted).rejects.toBeDefined();
+    expect(f.workbench.getDirectory()).toBeNull();
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+
+  it('honors a renewal response for the current BrandMedia request', async () => {
+    const f = fixture();
+    const opened = f.brand();
+    f.openings[0]!(
+      new Response(null, {
+        status: 409,
+        headers: { 'x-allrice-account-renew': '1' },
+      }),
+    );
+    await expect(opened).rejects.toBeDefined();
+    expect(f.workbench.signal.reason).toBe('renew');
   });
 });

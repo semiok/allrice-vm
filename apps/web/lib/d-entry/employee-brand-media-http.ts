@@ -5,10 +5,10 @@ import {
   BrandMediaAiActionSchema,
   BrandMediaAiRunSchema,
   BrandMediaAiTicketSchema,
-  BrandMediaPublicationPlatformSchema,
   BrandMediaReadInputSchema,
+  BrandMediaWorkspaceBootstrapInputSchema,
   BrandMediaWorkspaceCommandSchema,
-  BrandMediaWorkspaceContextSchema,
+  DEntrySelectionInputSchema,
   brandMediaRelease,
   sameDEntryIdentity,
   SetEmployeeModuleEnabledInputSchema,
@@ -27,6 +27,8 @@ import {
   isPlatformAdmin,
   listBrandContentBrands,
   listEmployeeInstanceModules,
+  observeAccountRead,
+  projectBrandMediaWorkspaceContext,
   readBrandMedia,
   readBrandMediaAiRuns,
   ReferenceLibraryError,
@@ -42,12 +44,17 @@ import { brandMediaErrorResponse } from '../brand-media/responses';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
-import { sessionCookieName } from '../identity/session';
+import { getRequestContext, sessionCookieName } from '../identity/session';
+import { brandMediaPortalDeadline } from './brand-media-portal';
+import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
   DEntryWorkerProblem,
+  accountRenewal,
   readDEntryWorkerJson,
   requestAccountWorkbench,
 } from './native-worker';
+import { DEntryDependencyUnavailable } from './release-policy';
+import { dEntryErrorResponse } from './responses';
 import type { PanelRoute } from './employee-panels-http';
 
 const bindingRevisionHeader = 'x-allrice-module-binding-revision';
@@ -135,6 +142,13 @@ function errorResponse(error: unknown) {
   return response;
 }
 
+function workerProblem(error: DEntryWorkerProblem) {
+  return Response.json(error.problem, {
+    headers: workbenchFileHeaders,
+    status: error.status === 404 ? 403 : error.status,
+  });
+}
+
 export async function employeeBrandMediaAi(
   request: Request,
   route: PanelRoute,
@@ -195,11 +209,7 @@ export async function employeeBrandMediaAi(
     request.signal.throwIfAborted();
     return Response.json(run, { headers: workbenchFileHeaders });
   } catch (error) {
-    if (error instanceof DEntryWorkerProblem)
-      return Response.json(error.problem, {
-        headers: workbenchFileHeaders,
-        status: error.status === 404 ? 403 : error.status,
-      });
+    if (error instanceof DEntryWorkerProblem) return workerProblem(error);
     return errorResponse(error);
   }
 }
@@ -304,23 +314,88 @@ export async function readEmployeeBrandMediaContext(
   try {
     const { target, current } = await brandMediaRequest(request, route, false);
     const { context, access } = await current();
-    const { brands, truncated } = await listBrandContentBrands(
-      context,
-      target,
-      {
-        requireSnapshotAccess: (tx) =>
-          requireDEntryBrandMediaReadAccess(context, target, access, tx),
-      },
-    );
-    request.signal.throwIfAborted();
-    const data = BrandMediaWorkspaceContextSchema.parse({
-      brands: brands.map(({ id, name }) => ({ id, name })),
-      truncated,
-      publicationPlatforms: BrandMediaPublicationPlatformSchema.options,
+    const brands = await listBrandContentBrands(context, target, {
+      requireSnapshotAccess: (tx) =>
+        requireDEntryBrandMediaReadAccess(context, target, access, tx),
     });
-    return Response.json(data, { headers: workbenchFileHeaders });
+    request.signal.throwIfAborted();
+    return Response.json(projectBrandMediaWorkspaceContext(brands), {
+      headers: workbenchFileHeaders,
+    });
   } catch (error) {
     return errorResponse(error);
+  }
+}
+
+async function bootstrapEmployeeBrandMedia(
+  request: Request,
+  route: PanelRoute,
+  query: URLSearchParams,
+) {
+  try {
+    if (!sameOriginBrowserWrite(request))
+      throw new DataAccessError('authorization_denied');
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(4500)]);
+    const context = await observeAccountRead(signal, () =>
+      getRequestContext(request),
+    );
+    const token = new NextRequest(request.url, {
+      headers: request.headers,
+    }).cookies.get(sessionCookieName)?.value;
+    if (!context || !context.sessionId || !token)
+      throw new DataAccessError('authentication_required');
+    const { panelEmployeeInstanceId } = await route.params;
+    const selection = DEntrySelectionInputSchema.parse({
+      workspaceId: query.get('workspaceId') ?? context.workspaceId,
+      employeeInstanceId: panelEmployeeInstanceId,
+      ...(query.has('threadId') ? { threadId: query.get('threadId') } : {}),
+    });
+    if (
+      context.actor.type !== 'user' ||
+      request.headers.get('x-allrice-expected-session-id') !==
+        context.sessionId ||
+      request.headers.get('x-allrice-expected-viewer-id') !==
+        context.actor.id ||
+      (context.workspaceId && context.workspaceId !== selection.workspaceId)
+    )
+      throw new DataAccessError('authorization_denied');
+    const portalExpiresAt = brandMediaPortalDeadline(
+      request,
+      context,
+      selection.workspaceId,
+    );
+    const fields = BrandMediaWorkspaceBootstrapInputSchema.parse(
+      await observeAccountRead(signal, () => request.json()),
+    );
+    const upstream = await requestAccountWorkbench(
+      { context, token, signal },
+      'brand-media-bootstrap',
+      { ...fields, selection, portalExpiresAt },
+    );
+    signal.throwIfAborted();
+    // The Worker owns the focus commit and the final disclosure fence. Relay
+    // its frame without buffering a second authorized payload in Web.
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: {
+        ...workbenchFileHeaders,
+        'content-type': 'application/json',
+        ...(accountRenewal(upstream) && { 'x-allrice-account-renew': '1' }),
+      },
+    });
+  } catch (error) {
+    if (error instanceof DEntryWorkerProblem) return workerProblem(error);
+    const failure =
+      error instanceof DOMException && error.name === 'TimeoutError'
+        ? new DEntryDependencyUnavailable('native-route', { cause: error })
+        : error;
+    if (failure instanceof DEntryDependencyUnavailable) {
+      const response = dEntryErrorResponse(failure);
+      for (const [header, value] of Object.entries(workbenchFileHeaders))
+        response.headers.set(header, value);
+      return response;
+    }
+    return errorResponse(failure);
   }
 }
 
@@ -328,6 +403,9 @@ export async function commandEmployeeBrandMedia(
   request: Request,
   route: PanelRoute,
 ) {
+  const query = new URL(request.url).searchParams;
+  if (query.get('operation') === 'bootstrap')
+    return bootstrapEmployeeBrandMedia(request, route, query);
   try {
     const { target, current, assertBinding, expectedLogin } =
       await brandMediaRequest(request, route, true);

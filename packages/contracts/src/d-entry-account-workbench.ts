@@ -100,16 +100,27 @@ export const accountBootstrapSchema = z.strictObject({
   directory: accountDirectorySchema,
 });
 
+/** An opt-in UI orders navigation across both the selection and plugin routes.
+ * The Worker authenticates the login and owns the physical connection ID. */
+export const accountNavigationSchema = z.strictObject({
+  connectionId: UuidSchema,
+  sequence: z.int().positive(),
+});
+
 export const accountSelectSchema = z.strictObject({
   accountId: UuidSchema,
   selection: DEntrySelectionInputSchema,
   operationId: UuidSchema.optional(),
+  navigation: accountNavigationSchema.optional(),
 });
 
 export const accountSelectReceiptSchema = z.strictObject({
   threadId: UuidSchema,
   directory: accountDirectorySchema,
 });
+
+export const accountPortalDeadlineHeader =
+  'x-allrice-account-portal-expires-at';
 
 export const accountSocketQuerySchema = z.strictObject({
   accountId: UuidSchema,
@@ -246,6 +257,7 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('directory'),
     directory: accountDirectorySchema,
+    brandMediaConnectionId: UuidSchema.optional(),
   }),
   z.strictObject({ type: z.literal('revoked') }),
 ]);

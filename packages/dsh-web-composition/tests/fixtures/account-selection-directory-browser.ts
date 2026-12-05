@@ -28,20 +28,34 @@ export async function buildF0BrowserFixture() {
               this.dispatchEvent(new CloseEvent('close', { code }));
             }
           };
-          let account;
-          try {
-            const nativeUrl = new URL('api/remote.mux', document.baseURI);
-            nativeUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-            account = profileTransport.transport.createWebSocket(nativeUrl.href);
-          } finally {
-            window.WebSocket = NativeSocket;
-          }
+          const FixtureSocket = window.WebSocket;
+          const nativeUrl = new URL('api/remote.mux', document.baseURI);
+          nativeUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+          const connect = () => {
+            window.WebSocket = FixtureSocket;
+            try {
+              return profileTransport.transport.createWebSocket(nativeUrl.href);
+            } finally {
+              window.WebSocket = NativeSocket;
+            }
+          };
+          let account = connect();
+          let brandMediaConnectionId = crypto.randomUUID();
           const frame = (value) => account.dispatchEvent(
             new MessageEvent('message', { data: prefix + JSON.stringify(value) })
           );
+          const publish = (directory) => frame({
+            type: 'directory', directory, brandMediaConnectionId
+          });
+          publish(bootstrap.directory);
           window.__f0Document = {
-            publish: (directory) => frame({type: 'directory', directory}),
+            publish,
             reconnect: () => account.close(1006),
+            admitReplacement: (directory) => {
+              account = connect();
+              brandMediaConnectionId = crypto.randomUUID();
+              publish(directory);
+            },
             startFocusCheck: () => {
               void workbench.openThread(bootstrap.initial, {
                 create: false,

@@ -20,6 +20,7 @@ import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal
 import {
   PersonVmError,
   PersonVmService,
+  PostgresPersonVmStore,
   type MicrosandboxPersonVm,
   type PersonVmActivity,
   type PersonVmBinding,
@@ -685,10 +686,13 @@ export function createStageAAccountRuntime(input: {
     binding: PersonVmBinding,
     signal: AbortSignal,
     expected?: { host: DEntryAccountHostKey; jobId: string },
+    observe?: true,
   ) {
-    if (requireCutover) await assertDEntryCutoverOpen('account');
-    // Only a document rechecking its known Host and job borrows a reader.
-    const readOptions = expected ? { shortRead: true as const } : undefined;
+    if (requireCutover)
+      await assertDEntryCutoverOpen('account', observe ? signal : undefined);
+    // A known document or an observed selection can use the read-only path.
+    const readOptions =
+      expected || observe ? { shortRead: true as const } : undefined;
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
       await assertPhysical(binding, signal, readOptions);
@@ -703,7 +707,14 @@ export function createStageAAccountRuntime(input: {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
     }
-    const row = await store.read(binding.personId);
+    const readHost = () => store.read(binding.personId);
+    const row = await (readOptions?.shortRead
+      ? PostgresPersonVmStore.withProofReadSignal(
+          binding.personId,
+          signal,
+          readHost,
+        )
+      : readHost());
     signal.throwIfAborted();
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
@@ -857,6 +868,7 @@ export function createStageAAccountRuntime(input: {
       binding: PersonVmBinding,
       identity: DEntryIdentity,
       signal: AbortSignal,
+      observe?: true,
     ) {
       const {
         organizationId,
@@ -874,7 +886,7 @@ export function createStageAAccountRuntime(input: {
         binding.organizationId !== organizationId
       )
         return unavailable();
-      const port = await runningControl(binding, signal);
+      const port = await runningControl(binding, signal, undefined, observe);
       const nativeWorkspaceId = port.enrollEmployee
         ? await port.enrollEmployee(context, identity, signal)
         : await port.employeeWorkspace(employeeInstanceId, signal);
@@ -899,7 +911,7 @@ export function createStageAAccountRuntime(input: {
         },
         signal,
       );
-      const current = await runningControl(binding, signal);
+      const current = await runningControl(binding, signal, undefined, observe);
       if (
         !sameDEntryAccountHost(port.host, current.host) ||
         current.jobId !== port.jobId

@@ -264,6 +264,7 @@ export async function openBrandMediaControlFixture(
   const controlSecret = secret;
   if (!controlSecret) throw Error('Missing staged account control secret');
   return {
+    vm,
     capability: installedAccess().capability,
     secret: controlSecret,
     async handle(request: IncomingMessage, response: ServerResponse) {

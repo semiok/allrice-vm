@@ -1,10 +1,12 @@
 import {
+  BrandMediaWorkspaceBootstrapResultSchema,
   DEntryDelegationStatusSchema,
   DEntryDelegationTeamSchema,
   accountAntCollabViewStateSchema,
   DEntryPageUnarySchema,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
+  type BrandMediaWorkspaceBootstrapInput,
   type DEntryAccountWorkbenchRoot,
   type EmployeeInstance,
   type DEntrySelectionInput,
@@ -54,6 +56,20 @@ import './account-workbench-status.css';
 import { saveAccountSelection } from './account-selection';
 
 const controls = '/api/v1/d-entry/account/';
+
+function createNavigationPeer() {
+  let admit!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    admit = resolve;
+  });
+  return {
+    controller: new AbortController(),
+    ready,
+    admit,
+    connectionId: undefined as string | undefined,
+    sequence: 0,
+  };
+}
 type ReleasedAssets = {
   root: string;
   bundles: z.infer<typeof publicProfileBundles>;
@@ -91,12 +107,19 @@ export function createAccountWorkbenchBrowser(
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
   let businessReads = new AbortController();
-  let selectOrder = 0;
+  let navigationPeer = createNavigationPeer();
+  let currentNavigation = new AbortController();
   let directoryRevision = bootstrap.directory.revision;
   let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let pendingAddress:
-    { root: AccountWorkbenchRoot; replace: boolean } | undefined;
+    | {
+        root: AccountWorkbenchRoot;
+        replace: boolean;
+        expectedHref?: string;
+        requiresConfirmation?: true;
+      }
+    | undefined;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
   const focusFailures = new Set<(root: AccountWorkbenchRoot) => void>();
@@ -133,9 +156,8 @@ export function createAccountWorkbenchBrowser(
   }
 
   function publishDirectory(snapshot: AccountDirectory) {
-    if (snapshot.revision < directoryRevision) return false;
     const previous = directoryRevision;
-    directoryRevision = snapshot.revision;
+    directoryRevision = Math.max(previous, snapshot.revision);
     try {
       return directory.publish(snapshot);
     } catch (error) {
@@ -146,11 +168,12 @@ export function createAccountWorkbenchBrowser(
 
   function publishSelectedAddress() {
     if (signal.aborted || !pendingAddress) return;
-    const { root, replace } = pendingAddress;
+    const { root, replace, expectedHref } = pendingAddress;
     if (!sameSelection(root.target, catalogSelection) || hostRoot !== root)
       return;
     if (knownRoot(root.target) !== root) return;
     pendingAddress = undefined;
+    if (expectedHref !== undefined && location.href !== expectedHref) return;
     const { workspaceId, employeeInstanceId, threadId } = root.target;
     const selection = { workspaceId, employeeInstanceId, threadId };
     saveAccountSelection(organizationId, viewerId, selection);
@@ -186,6 +209,11 @@ export function createAccountWorkbenchBrowser(
       body: JSON.stringify({ accountId, ...fields }),
     });
     active.throwIfAborted();
+    return acceptAccountReply(reply, active);
+  }
+
+  function acceptAccountReply(reply: Response, active: AbortSignal) {
+    active.throwIfAborted();
     // A forbidden operation is distinct from a withdrawn account. The Host
     // sends the withdrawn account receipt on the account socket.
     if (reply.status === 401) cancel('sign-in');
@@ -201,6 +229,8 @@ export function createAccountWorkbenchBrowser(
 
   async function readDirectory(caller?: AbortSignal) {
     const reply = await request('status', { workspaceId }, caller);
+    signal.throwIfAborted();
+    caller?.throwIfAborted();
     if (reply.status === 403) return cancel('denied');
     if (reply.status === 404) return cancel('renew');
     if (!reply.ok) return;
@@ -270,37 +300,69 @@ export function createAccountWorkbenchBrowser(
             hostRoot = undefined;
           }
           businessReads = new AbortController();
+          recheckRetainedAddress();
         }
         restoreVisibility = undefined;
       };
     }
     try {
-      if (await readDirectory(check.signal)) {
-        check.signal.throwIfAborted();
-        signal.throwIfAborted();
-        restoreVisibility?.();
-      }
+      // Status can expose account loss, but only the replacement mux can
+      // restore an interactive document with a current navigation ticket.
+      await readDirectory(check.signal);
     } catch {
       // A new admitted mux projection can restore visibility after a network loss.
     }
   }
 
-  const selectThread: EmployeeAccountWorkbenchPort['openThread'] = async (
-    selection,
-    options,
-  ) => {
-    if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
-    const operationId = options.create ? crypto.randomUUID() : undefined;
-    const threadId = selection.threadId ?? operationId;
-    const order = ++selectOrder;
+  function beginSelection(
+    selection: DEntrySelectionInput,
+    caller: AbortSignal,
+  ) {
     const admitted = businessReads.signal;
-    const assertCurrent = () => {
-      signal.throwIfAborted();
-      options.signal.throwIfAborted();
-      admitted.throwIfAborted();
-      if (order !== selectOrder)
-        throw new DOMException('Selection superseded', 'AbortError');
+    const peer = navigationPeer;
+    const authority = AbortSignal.any([
+      signal,
+      admitted,
+      peer.controller.signal,
+    ]);
+    const previous = currentNavigation;
+    const current = new AbortController();
+    const active = AbortSignal.any([authority, caller, current.signal]);
+    active.throwIfAborted();
+    // A new target supersedes the previous intent. A reconnect can confirm
+    // the same target again with its original history action.
+    if (pendingAddress && !sameSelection(pendingAddress.root.target, selection))
+      pendingAddress = undefined;
+    currentNavigation = current;
+    previous.abort(new DOMException('Selection superseded', 'AbortError'));
+    return {
+      authority,
+      active,
+      withTicket<T>(
+        dispatch: (
+          navigation: BrandMediaWorkspaceBootstrapInput['navigation'],
+        ) => Promise<T>,
+      ) {
+        const send = () => {
+          active.throwIfAborted();
+          if (!peer.connectionId || socket?.readyState !== WebSocket.OPEN)
+            throw Error('Account connection unavailable');
+          return dispatch({
+            connectionId: peer.connectionId,
+            sequence: ++peer.sequence,
+          });
+        };
+        return peer.connectionId
+          ? send()
+          : waitForAcknowledgement(peer.ready, active).then(send);
+      },
     };
+  }
+
+  function observeSelection(
+    selection: DEntrySelectionInput,
+    threadId?: string,
+  ) {
     const firstGrant = new Map<string, AccountWorkbenchRoot>();
     const seenThreads = new Set<string>();
     const withdrawn = new Set<string>();
@@ -336,19 +398,62 @@ export function createAccountWorkbenchBrowser(
       // been disclosed yet. A later restore cannot validate the old receipt.
       for (const id of seenThreads) if (!visible.has(id)) withdrawn.add(id);
     }
-    const active = AbortSignal.any([options.signal, admitted]);
+    remember();
+    const stop = directory.subscribeDirectory(remember);
+    function accepts(root: DEntryAccountWorkbenchRoot) {
+      const prior = firstGrant.get(root.threadId);
+      return (
+        !employeeWithdrawn &&
+        !withdrawn.has(root.threadId) &&
+        (!prior || sameAccountWorkbenchRoot(prior.target, root))
+      );
+    }
+    return {
+      stop,
+      accepts,
+      confirms(root: DEntryAccountWorkbenchRoot) {
+        const current = knownRoot(root);
+        return accepts(root) &&
+          current &&
+          firstGrant.get(root.threadId) === current &&
+          sameAccountWorkbenchRoot(current.target, root)
+          ? current
+          : undefined;
+      },
+    };
+  }
+
+  const selectThread: EmployeeAccountWorkbenchPort['openThread'] = async (
+    selection,
+    options,
+  ) => {
+    if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
+    const operationId = options.create ? crypto.randomUUID() : undefined;
+    const threadId = selection.threadId ?? operationId;
+    const { active, withTicket } = beginSelection(selection, options.signal);
+    const observed = observeSelection(selection, threadId);
     async function readSelection(
       target: DEntrySelectionInput,
       createId?: string,
     ) {
-      const reply = await request(
-        'select',
-        { selection: target, ...(createId && { operationId: createId }) },
-        active,
+      const reply = await withTicket((navigation) =>
+        request(
+          'select',
+          {
+            selection: {
+              workspaceId: target.workspaceId,
+              employeeInstanceId: target.employeeInstanceId,
+              threadId: target.threadId,
+            },
+            navigation,
+            ...(createId && { operationId: createId }),
+          },
+          active,
+        ),
       );
       if (!reply.ok) throw Error('Session unavailable');
       const receipt = accountSelectReceiptSchema.parse(await reply.json());
-      assertCurrent();
+      active.throwIfAborted();
       const roots = receipt.directory.roots.filter(
         (root) => root.threadId === receipt.threadId,
       );
@@ -369,21 +474,12 @@ export function createAccountWorkbenchBrowser(
         !sameSelection(confirmed, { ...target, threadId: receipt.threadId })
       )
         throw Error('Session unavailable');
-      const prior = firstGrant.get(receipt.threadId);
-      if (
-        employeeWithdrawn ||
-        withdrawn.has(receipt.threadId) ||
-        (prior && !sameAccountWorkbenchRoot(prior.target, confirmed))
-      )
-        throw Error('Session unavailable');
+      if (!observed.accepts(confirmed)) throw Error('Session unavailable');
       return { receipt, confirmed };
     }
-    assertCurrent();
-    remember();
-    const off = directory.subscribeDirectory(remember);
     try {
       let { receipt, confirmed } = await readSelection(selection, operationId);
-      assertCurrent();
+      active.throwIfAborted();
       if (receipt.directory.revision < directoryRevision) {
         // A newer catalog might omit an intervening withdrawal. Ask the Host
         // to confirm this exact root again without repeating session creation.
@@ -392,7 +488,7 @@ export function createAccountWorkbenchBrowser(
           throw Error('Session unavailable');
         const exact = { ...selection, threadId: receipt.threadId };
         ({ receipt, confirmed } = await readSelection(exact));
-        assertCurrent();
+        active.throwIfAborted();
         if (
           current !== knownRoot(exact) ||
           !sameAccountWorkbenchRoot(current.target, confirmed)
@@ -402,24 +498,123 @@ export function createAccountWorkbenchBrowser(
       if (receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       publishDirectory(receipt.directory);
-      assertCurrent();
-      const current = knownRoot(confirmed);
-      if (
-        !current ||
-        employeeWithdrawn ||
-        receipt.directory.revision < directoryRevision ||
-        withdrawn.has(receipt.threadId) ||
-        firstGrant.get(receipt.threadId) !== current ||
-        !sameAccountWorkbenchRoot(current.target, confirmed)
-      )
+      active.throwIfAborted();
+      const current = observed.confirms(confirmed);
+      if (!current || receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       hostRoot = current;
       publishSelectedAddress();
       return receipt.threadId;
     } finally {
-      off();
+      observed.stop();
     }
   };
+
+  const openBrandMedia: NonNullable<
+    EmployeeAccountWorkbenchPort['openBrandMedia']
+  > = async (selection, { calendar, signal: caller, focused }) => {
+    if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
+    if (focused) {
+      caller.throwIfAborted();
+      if (!sameSelection(catalogSelection, selection))
+        throw Error('Session unavailable');
+      if (
+        catalogFocus &&
+        !catalogFocus.failed &&
+        !catalogFocus.stop.signal.aborted &&
+        sameSelection(catalogFocus.selection, selection)
+      )
+        await waitForCatalogFocus(catalogFocus, caller);
+      caller.throwIfAborted();
+      if (!sameSelection(catalogSelection, selection))
+        throw Error('Session unavailable');
+    }
+    const { active, authority, withTicket } = beginSelection(selection, caller);
+    const observed = observeSelection(selection, selection.threadId);
+    try {
+      const { employeeInstanceId, threadId } = selection;
+      const query = new URLSearchParams({
+        workspaceId,
+        operation: 'bootstrap',
+        ...(threadId && { threadId }),
+      });
+      const response = await withTicket((navigation) => {
+        catalogFocus?.stop.abort();
+        catalogFocus = undefined;
+        // Once dispatched, an interrupted response no longer proves where the
+        // Host is focused. The existing retained-root recovery can reselect it.
+        if (!hostOwns(selection)) hostRoot = undefined;
+        active.throwIfAborted();
+        return fetch(
+          '/api/v1/d-entry/panels/' +
+            encodeURIComponent(employeeInstanceId) +
+            '/brand-media/workspace?' +
+            query,
+          {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+            headers: {
+              ...headers,
+              'x-allrice-expected-session-id': loginSessionId,
+            },
+            signal: active,
+            body: JSON.stringify({ accountId, navigation, calendar }),
+          },
+        );
+      });
+      const reply = acceptAccountReply(response, active);
+      if (!reply.ok) throw Error('BrandMedia unavailable');
+      const result = BrandMediaWorkspaceBootstrapResultSchema.parse(
+        await reply.json(),
+      );
+      active.throwIfAborted();
+      const { root, identity } = result;
+      if (
+        root.organizationId !== organizationId ||
+        root.personId !== viewerId ||
+        root.vmId !== bootstrap.vmId ||
+        !sameSelection(root, {
+          ...selection,
+          threadId: threadId ?? root.threadId,
+        }) ||
+        identity.organizationId !== root.organizationId ||
+        identity.personId !== root.personId ||
+        !sameSelection(identity, root) ||
+        !observed.accepts(root)
+      )
+        throw Error('BrandMedia unavailable');
+
+      // H3 publishes focus and the exact root. Only the authenticated
+      // directory can supply its lifetime, including when the mux is behind.
+      if (!knownRoot(root)) await readDirectory(active);
+      active.throwIfAborted();
+      const current = observed.confirms(root);
+      if (!current) throw Error('BrandMedia unavailable');
+      hostRoot = current;
+      const admitted = AbortSignal.any([authority, current.signal]);
+      return {
+        root: current.target,
+        calendar,
+        signal: admitted,
+        async read(requested, reader) {
+          admitted.throwIfAborted();
+          reader.throwIfAborted();
+          if (
+            !isHostSelectionCurrent(root) ||
+            requested.month !== calendar.month ||
+            requested.timezone !== calendar.timezone
+          )
+            throw Error('BrandMedia unavailable');
+          return result;
+        },
+      };
+    } finally {
+      observed.stop();
+    }
+  };
+
   function onSelectionStarted(caller: AbortSignal) {
     const navigation = AbortSignal.any([signal, caller]);
     if (navigation.aborted) return;
@@ -521,6 +716,46 @@ export function createAccountWorkbenchBrowser(
       return confirmation;
     }
     publishSelectedAddress();
+  }
+
+  function restoreSelectedAddress(
+    root: AccountWorkbenchRoot,
+    expectedHref: string,
+    requiresConfirmation = false,
+  ) {
+    const earlier = pendingAddress?.root === root ? pendingAddress : undefined;
+    if (!earlier && location.href !== expectedHref) return;
+    initialRestoration = false;
+    pendingAddress = {
+      root,
+      replace: earlier?.replace ?? true,
+      expectedHref: earlier?.expectedHref ?? expectedHref,
+      ...((requiresConfirmation || earlier?.requiresConfirmation) && {
+        requiresConfirmation: true as const,
+      }),
+    };
+  }
+
+  function recheckRetainedAddress() {
+    const address = pendingAddress;
+    if (!address?.requiresConfirmation) return;
+    const admitted = AbortSignal.any([
+      signal,
+      businessReads.signal,
+      navigationPeer.controller.signal,
+    ]);
+    void (async () => {
+      while (openingThread)
+        await waitForAcknowledgement(openingThread, admitted);
+      if (
+        admitted.aborted ||
+        pendingAddress !== address ||
+        location.href !== address.expectedHref ||
+        knownRoot(catalogSelection) !== address.root
+      )
+        return;
+      await focusSelection(address.root.target);
+    })().catch(() => {});
   }
 
   async function waitForAcknowledgement(
@@ -687,6 +922,12 @@ export function createAccountWorkbenchBrowser(
       return true;
     },
     queryReadAuthority: () => businessReads.signal,
+    brandMediaReadAuthority: () =>
+      AbortSignal.any([
+        signal,
+        businessReads.signal,
+        navigationPeer.controller.signal,
+      ]),
     sidebar: {
       createEmployee: {
         workspace: { organizationId, workspaceId, viewerId },
@@ -712,6 +953,7 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
+    openBrandMedia,
     retainTeamHistory(root, nativeSessionId, caller) {
       const scoped = AbortSignal.any([signal, caller]);
       scoped.throwIfAborted();
@@ -771,6 +1013,34 @@ export function createAccountWorkbenchBrowser(
     },
     onSelectionStarted,
     onSelectionFocused: focusSelection,
+    onSelectionRestored(selection, expectedHref) {
+      signal.throwIfAborted();
+      const root = knownRoot(selection);
+      if (!root) return Promise.reject(Error('Session unavailable'));
+      // An ordinary user selection may have mounted before its receipt. Keep
+      // its original push/replace decision while the plugin is cancelled.
+      restoreSelectedAddress(root, expectedHref);
+      return focusSelection(root.target);
+    },
+    onSelectionRetained(selection, expectedHref, previousAuthority) {
+      if (signal.aborted || !sameSelection(selection, catalogSelection)) return;
+      const root = knownRoot(selection);
+      if (!root) return;
+      restoreSelectedAddress(
+        root,
+        expectedHref,
+        previousAuthority?.aborted || hostRoot !== root,
+      );
+      if (previousAuthority?.aborted && pendingAddress?.root === root)
+        hostRoot = undefined;
+      if (
+        businessReads.signal.aborted ||
+        navigationPeer.controller.signal.aborted
+      )
+        return;
+      if (pendingAddress?.requiresConfirmation) recheckRetainedAddress();
+      else publishSelectedAddress();
+    },
     subscribeFocusFailure(listener) {
       focusFailures.add(listener);
       return () => focusFailures.delete(listener);
@@ -872,7 +1142,9 @@ export function createAccountWorkbenchBrowser(
 
   function refreshDirectory(caller?: AbortSignal) {
     // The normal mux projection or its reconnect restores current data.
-    return readDirectory(caller).catch(() => undefined);
+    const peer = navigationPeer.controller.signal;
+    const active = caller ? AbortSignal.any([peer, caller]) : peer;
+    return readDirectory(active).catch(() => undefined);
   }
 
   async function readScheduleCatalog(
@@ -1014,6 +1286,7 @@ export function createAccountWorkbenchBrowser(
           accountId,
           organizationId,
           workspaceId,
+          brandMedia: '1',
         }).toString();
         class AccountSocket extends WebSocket {
           override send(data: Parameters<WebSocket['send']>[0]) {
@@ -1039,6 +1312,12 @@ export function createAccountWorkbenchBrowser(
           }
         }
         const connecting = new AccountSocket(url);
+        if (socket) {
+          reconnectCheck?.abort();
+          navigationPeer.controller.abort();
+          navigationPeer = createNavigationPeer();
+        }
+        const peer = navigationPeer;
         socket = connecting;
         connecting.addEventListener('message', (event) => {
           if (
@@ -1047,16 +1326,33 @@ export function createAccountWorkbenchBrowser(
           )
             return;
           event.stopImmediatePropagation();
-          if (signal.aborted || socket !== connecting) return;
+          if (
+            signal.aborted ||
+            socket !== connecting ||
+            peer.controller.signal.aborted
+          )
+            return;
           try {
             const frame = accountFrameSchema.parse(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
-            if (frame.type === 'revoked') cancel('denied');
-            else if (publishDirectory(frame.directory)) {
-              reconnectCheck?.abort();
-              restoreVisibility?.();
-            }
+            if (frame.type === 'revoked') return cancel('denied');
+            const ticket = frame.brandMediaConnectionId;
+            if (!ticket || (peer.connectionId && peer.connectionId !== ticket))
+              throw Error('Account connection unavailable');
+            // The directory can trail a newer HTTP projection. Its validated
+            // scope still attests to the ticket for this exact physical mux.
+            publishDirectory(frame.directory);
+            if (
+              signal.aborted ||
+              peer.controller.signal.aborted ||
+              socket !== connecting
+            )
+              return;
+            peer.connectionId = ticket;
+            peer.admit();
+            reconnectCheck?.abort();
+            restoreVisibility?.();
           } catch {
             cancel('denied');
           }
@@ -1065,10 +1361,13 @@ export function createAccountWorkbenchBrowser(
           connecting.addEventListener(
             'close',
             (event) => {
-              if (event.code === 4401) cancel('sign-in');
-              else if (event.code === 4403) cancel('denied');
-              else if (event.code === 1012) cancel('renew');
-              else if (socket === connecting) void revalidate();
+              if (socket === connecting) {
+                peer.controller.abort();
+                if (event.code === 4401) cancel('sign-in');
+                else if (event.code === 4403) cancel('denied');
+                else if (event.code === 1012) cancel('renew');
+                else void revalidate();
+              }
               resolve();
             },
             { once: true },

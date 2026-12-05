@@ -38,6 +38,7 @@ declare global {
       publish(directory: AccountDirectory): void;
       withdraw(reason: 'revoked' | 'sign-in' | 'retired'): void;
       reconnect(): void;
+      admitReplacement(directory: AccountDirectory): void;
       startFocusCheck(): void;
       currentTitle(threadId: string): string | undefined;
       hasAuthority(): boolean;
@@ -281,6 +282,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)});`,
         });
         const calls: Selection[] = [];
+        const brandCalls: Selection[] = [];
         let select = (route: Route) =>
           route.fulfill({
             json: {
@@ -297,6 +299,56 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         );
         await page.route('**' + controls + 'status', (route) =>
           route.fulfill({ json: scenario.bootstrap.directory }),
+        );
+        await page.route(
+          '**/panels/*/brand-media/workspace?*',
+          async (route) => {
+            const url = new URL(route.request().url());
+            if (
+              route.request().method() !== 'POST' ||
+              url.searchParams.get('operation') !== 'bootstrap'
+            )
+              return route.fallback();
+            const instanceId = url.pathname.split('/').at(-3);
+            const member = [scenario.first, scenario.next].find(
+              ({ selection }) =>
+                selection.employeeInstanceId === instanceId &&
+                selection.threadId === url.searchParams.get('threadId'),
+            );
+            if (!member) return route.fulfill({ status: 403 });
+            brandCalls.push(member.selection);
+            const directory = {
+              ...scenario.bootstrap.directory,
+              revision: 2,
+              roots: [scenario.first.root, scenario.next.root],
+            };
+            await page.evaluate(
+              (value) => window.__f0Document.publish(value),
+              directory,
+            );
+            const { organizationId, personId } = member.root;
+            await route
+              .fulfill({
+                json: {
+                  identity: {
+                    ...member.selection,
+                    organizationId,
+                    personId,
+                    employeeRevision: 1,
+                    employeeVersionId: member.employee.currentVersion.id,
+                  },
+                  bindingRevision: 1,
+                  context: {
+                    brands: [],
+                    publicationPlatforms: [],
+                    truncated: false,
+                  },
+                  calendar: { view: 'calendar', items: [], complete: true },
+                  root: member.root,
+                },
+              })
+              .catch(() => {});
+          },
         );
         const modules = (route: Route) => {
           const instanceId = new URL(route.request().url()).pathname
@@ -389,6 +441,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           ...scenario,
           calls,
           loginSessionId,
+          brandCalls,
           interceptSelect(handler: typeof select) {
             select = handler;
           },
@@ -718,8 +771,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       'handles a %s intent in B while the recovered A focus is denied',
       { timeout: 30_000 },
       async (intent) => {
-        const { page, bootstrap, first, next, calls, interceptSelect } =
-          await open();
+        const {
+          page,
+          bootstrap,
+          first,
+          next,
+          calls,
+          brandCalls,
+          interceptSelect,
+        } = await open();
         const original = Promise.withResolvers<void>();
         const focus = Promise.withResolvers<void>();
         const beforeReconnect = Promise.withResolvers<void>();
@@ -762,6 +822,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           );
           await page.evaluate(() => window.__f0Document.reconnect());
           await status;
+          expect(
+            await page
+              .locator('[data-allrice-account-reconnect-status]')
+              .isVisible(),
+          ).toBe(true);
+          await page.evaluate(
+            (directory) => window.__f0Document.admitReplacement(directory),
+            bootstrap.directory,
+          );
           await page.waitForFunction(
             () =>
               !document.querySelector(
@@ -829,6 +898,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             expect(
               calls.filter((call) => call.employeeInstanceId === nextEmployee),
             ).toEqual([]);
+            expect(brandCalls).toEqual([]);
             return;
           }
           await held.release();
@@ -838,7 +908,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           );
           expect(
             calls.filter((call) => call.employeeInstanceId === nextEmployee),
-          ).toEqual([next.selection]);
+          ).toEqual([]);
+          expect(brandCalls).toEqual([next.selection]);
           await details
             .getByText('暂时无法打开品牌自媒体，请重试。', {
               exact: true,

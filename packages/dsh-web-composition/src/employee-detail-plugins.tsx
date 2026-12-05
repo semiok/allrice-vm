@@ -6,6 +6,12 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import type { BrandMediaOpening } from './employee-plugin-carrier';
+import {
+  readBrandMediaOpening,
+  type BrandMediaCalendar,
+  type BrandMediaOpeningSeed,
+} from './employee-brand-media-reads';
 import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
@@ -31,6 +37,7 @@ import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import {
   employeePluginDirectoryChanged,
+  readEmployeePluginGrant,
   employeePluginGrantChanged,
 } from './employee-plugin-carrier-http';
 import {
@@ -78,7 +85,7 @@ type PluginStatus = 'enabled' | 'absent' | 'failed';
 
 export interface EmployeePluginSelectionAdmission {
   current(): boolean;
-  refresh(signal: AbortSignal): Promise<boolean>;
+  refresh(signal: AbortSignal, seed?: BrandMediaOpeningSeed): Promise<boolean>;
 }
 
 const modifierKeys = new Set([
@@ -155,17 +162,23 @@ async function readPlugin(
 export function bindEmployeeDetailPlugins(
   ctx: Context,
   principal: AccountWorkbenchPrincipal,
+  loginSessionId: string,
   selection: EmployeeAccountSelection,
   selectEmployee: (
     target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
     authorize: (signal: AbortSignal) => Promise<void>,
     admission?: EmployeePluginSelectionAdmission,
+    brandMedia?: { calendar: BrandMediaCalendar },
   ) => Promise<
     | {
         root: EmployeeAccountActiveRoot;
-        restore?: () => void;
+        restore?: (
+          superseded?: boolean,
+        ) => Promise<EmployeeAccountActiveRoot | null> | void;
         confirm?: () => void;
+        brandMediaBootstrap?: BrandMediaOpeningSeed;
+        brandMediaNavigation?: AbortSignal;
       }
     | null
     | undefined
@@ -547,21 +560,40 @@ export function bindEmployeeDetailPlugins(
       setError(message);
     }
 
-    async function open(plugin: Plugin) {
+    async function open(plugin: Plugin, trigger: HTMLButtonElement) {
       if (working || opening.current || directory[plugin.id] !== 'enabled')
         return;
       const attempt = { plugin, controller: new AbortController() };
       opening.current = attempt;
-      const signal = AbortSignal.any([lifetime, attempt.controller.signal]);
+      const caller = AbortSignal.any([lifetime, attempt.controller.signal]);
+      let signal = caller;
+      let openingBrand: BrandMediaOpening | undefined;
+      let brandNavigation: AbortSignal | undefined;
       setWorking(true);
       setError('');
-      let restoreSelection: (() => void) | undefined;
+      let restoreSelection:
+        | ((
+            superseded?: boolean,
+          ) => Promise<EmployeeAccountActiveRoot | null> | void)
+        | undefined;
       try {
+        const carrier =
+          plugin.id === brand.id
+            ? ctx.get('allriceEmployeePluginCarrier')
+            : undefined;
+        if (plugin.id === brand.id) {
+          if (!carrier) throw Error('Employee plugin carrier unavailable');
+          openingBrand = carrier.beginBrandMediaOpening(caller, trigger);
+          signal = openingBrand.signal;
+        }
         let observedRevision = brandDirectoryRevision.current;
         const currentRevision = () =>
           plugin.id !== brand.id ||
           brandDirectoryRevision.current === observedRevision;
-        async function readCurrent(pending: AbortSignal) {
+        async function readCurrent(
+          pending: AbortSignal,
+          seed?: BrandMediaOpeningSeed,
+        ) {
           const lease = AbortSignal.any([
             pending,
             AbortSignal.timeout(directoryTimeoutMs),
@@ -569,7 +601,22 @@ export function bindEmployeeDetailPlugins(
           let enabled: boolean;
           do {
             observedRevision = brandDirectoryRevision.current;
-            enabled = await readPlugin(scope, plugin, lease);
+            if (seed) {
+              const target = seed.root;
+              const grant = await readEmployeePluginGrant(
+                target,
+                brand.id,
+                lease,
+                loginSessionId,
+              );
+              if (!grant) return false;
+              await readBrandMediaOpening(
+                seed,
+                { scope: target, grant, signal: lease },
+                lease,
+              );
+              enabled = true;
+            } else enabled = await readPlugin(scope, plugin, lease);
             lease.throwIfAborted();
           } while (!currentRevision());
           return enabled;
@@ -590,9 +637,12 @@ export function bindEmployeeDetailPlugins(
                 refresh: readCurrent,
               }
             : undefined,
+          openingBrand && { calendar: openingBrand.calendar },
         );
-        if (plugin.id === brand.id)
+        if (plugin.id === brand.id) {
           restoreSelection = selectedEmployee?.restore;
+          brandNavigation = selectedEmployee?.brandMediaNavigation;
+        }
         if (signal.aborted || selectedEmployee === undefined) return;
         const owns = selectedEmployee?.root;
         if (!owns || owns.signal.aborted || selection.getSnapshot() !== owns)
@@ -605,8 +655,8 @@ export function bindEmployeeDetailPlugins(
           guide.current = new AbortController();
           setTeamRoot(owns);
         } else {
-          const carrier = ctx.get('allriceEmployeePluginCarrier');
           if (!carrier) throw Error('Employee plugin carrier unavailable');
+          if (!brandNavigation || brandNavigation.aborted) return;
           await carrier.open(
             brand.id,
             () =>
@@ -614,6 +664,11 @@ export function bindEmployeeDetailPlugins(
                 owns.root.target.nativeSessionId as InputDock['sessionId'],
               )?.focus(),
             signal,
+            {
+              opening: openingBrand,
+              brandMediaBootstrap: selectedEmployee?.brandMediaBootstrap,
+              navigation: brandNavigation,
+            },
           );
           if (!signal.aborted && selection.getSnapshot() === owns) {
             selectedEmployee?.confirm?.();
@@ -624,7 +679,26 @@ export function bindEmployeeDetailPlugins(
       } catch {
         if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
       } finally {
-        restoreSelection?.();
+        openingBrand?.close();
+        const restored = restoreSelection?.(brandNavigation?.aborted ?? true);
+        if (restored && openingBrand) {
+          const input = new AbortController();
+          const stopWaitingForFocus = () => input.abort();
+          const options = {
+            signal: AbortSignal.any([lifetime, input.signal]),
+            capture: true,
+          };
+          window.addEventListener('pointerdown', stopWaitingForFocus, options);
+          window.addEventListener('keydown', stopWaitingForFocus, options);
+          void restored
+            .then((view) => {
+              if (view && !options.signal.aborted)
+                openingBrand?.restoreTriggerFocus();
+            })
+            .finally(() => {
+              input.abort();
+            });
+        }
         if (opening.current === attempt) {
           opening.current = undefined;
           setWorking(false);
@@ -741,7 +815,7 @@ export function bindEmployeeDetailPlugins(
               aria-disabled={working}
               startIcon={<plugin.Icon size={16} />}
               endIcon={<IconChevronRightOutlineRegular size={16} />}
-              onClick={() => void open(plugin)}
+              onClick={(event) => void open(plugin, event.currentTarget)}
             >
               <span className={css.entryName}>{plugin.name}</span>
             </Button>
