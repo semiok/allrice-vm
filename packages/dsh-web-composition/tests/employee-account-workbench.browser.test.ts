@@ -8205,6 +8205,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               // while rc.2 is revealing B from the employee detail entry.
               await clickSidebarSession(/产品策划.*个工作/, threadId);
               await waitForFocusedRoot(directory.roots[0]!);
+              const [sourceBinding] = await db<{ revision: number }[]>`
+                select revision from allrice_employee_module_bindings
+                where organization_id=${organizationId} and workspace_id=${workspaceId}
+                  and owner_id=${viewerId} and instance_id=${employeeInstanceId}
+                  and module_id=${brandMediaRelease.moduleId} and revoked_at is not null`;
+              if (!sourceBinding)
+                throw Error('Missing revoked BrandMedia source binding');
               const enabledBrandA = await page.request.post(
                 origin +
                   `/api/v1/d-entry/panels/${employeeInstanceId}/modules?workspaceId=${workspaceId}`,
@@ -8215,6 +8222,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     instanceId: employeeInstanceId,
                     release: brandMediaRelease,
                     requestId: randomUUID(),
+                    expectedRevision: sourceBinding.revision,
+                    enabled: true,
                   },
                 },
               );
