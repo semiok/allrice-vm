@@ -97,12 +97,13 @@ export function createAccountUpgradeReaders(
           (sql) => createDEntryAccountHostStore(sql).read(personId),
         );
       },
-      withDedicatedRead<T>(
+      async withDedicatedRead<T>(
         signal: AbortSignal,
         check: (tx: BusinessTransaction) => Promise<T>,
       ) {
-        const find = (sql: Sql) => sql.begin('read only', check);
-        return read(
+        const find = (sql: Sql) =>
+          sql.begin('read only', async (tx) => ({ value: await check(tx) }));
+        const { value } = await read(
           () =>
             PostgresPersonVmStore.readDedicatedSql(
               createDedicatedDatabase(database),
@@ -111,6 +112,7 @@ export function createAccountUpgradeReaders(
             ),
           find,
         );
+        return value;
       },
     },
   };

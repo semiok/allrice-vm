@@ -961,7 +961,7 @@ export function createAccountHostLifecycle(
       ensure,
     );
     if (teamBefore.busy) return null;
-    const native = await owner.readNativeActivity(
+    const activity = await owner.readNativeActivity(
       ensure,
       signal,
       prior.nativeSessionId,
@@ -974,8 +974,8 @@ export function createAccountHostLifecycle(
       ensure,
     );
     if (
-      !native.complete ||
-      native.work.size ||
+      !activity.complete ||
+      activity.work.size ||
       teamAfter.busy ||
       teamBefore.revision !== teamAfter.revision
     )
