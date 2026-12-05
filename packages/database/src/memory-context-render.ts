@@ -23,9 +23,15 @@ export function renderPinnedMemoryIndexV2(
   pairs: readonly PersonalMemoryPair[],
   pins: readonly MemoryIndexPin[],
   tool?: Parameters<typeof renderMemoryIndexV2>[1],
+  disclosureOrdinals?: ReadonlySet<number>,
 ) {
   return renderMemoryIndexV2(
-    pairs.map((pair, i) => ({ ...pair, detailRef: detailRef(pins[i]!) })),
+    pairs.map(({ summary, details }, i) => {
+      const pin = pins[i]!;
+      return !disclosureOrdinals || disclosureOrdinals.has(pin.number)
+        ? { summary, details, detailRef: detailRef(pin) }
+        : { summary, hasDetails: pin.hasDetails };
+    }),
     tool,
   );
 }

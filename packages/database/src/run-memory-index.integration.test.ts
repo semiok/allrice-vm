@@ -10,6 +10,7 @@ import {
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
 import * as client from './core/client.ts';
+import { createStorageMetadata, markStorageReady } from './data.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import { ensureGeneralEmployeeInstance } from './employees/employee-instances.ts';
@@ -619,6 +620,106 @@ suite(
       ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
       expect(await state(damaged.rootRunId)).toEqual(before);
     });
+
+    it('checks the current file source at freeze, preparation and provider admission', async () => {
+      const f = await setup();
+      const { organizationId, workspaceId, ownerId } = f.auth.scope;
+      const owner = await authenticateSession(
+        (await createSession(ownerId)).token,
+        { organizationId, workspaceId },
+      );
+      if (!owner) throw Error('Missing fixture owner');
+      const fileId = randomUUID();
+      await createStorageMetadata(owner, {
+        id: fileId,
+        workspaceId,
+        category: 'uploads',
+        mediaType: 'text/plain',
+        sizeBytes: 1,
+        checksum: `sha256:${'f'.repeat(64)}`,
+        visibility: 'private',
+        retentionUntil: null,
+        immutable: false,
+      });
+      await markStorageReady(owner, fileId);
+      await fixture.db`update allrice_memories set source_type='file', source_id=${fileId}
+        where id=${f.projection.memoryContextStateV2.pins[0]!.id}`;
+      const freeze = () =>
+        freezeEmployeeMemoryIndexV2(
+          fixture.db,
+          {
+            organizationId,
+            workspaceId,
+            ownerId,
+            employeeId: f.employee,
+            instanceId: f.assignment,
+          },
+          {},
+          { inlineDetails: true },
+        );
+      const document = f.projection.employeeDocuments.memory;
+      expect((await freeze()).employeeDocuments.memory).toBe(document);
+      await expect(prepareRunMemoryContext(f.auth, document)).resolves.toEqual(
+        [],
+      );
+      await expect(
+        assertRunMemoryContextCurrent(f.auth.scope, document),
+      ).resolves.toBeUndefined();
+      await fixture.db`update allrice_storage_objects
+        set created_at=clock_timestamp()-interval '2 minutes',
+          retention_until=clock_timestamp()-interval '1 minute' where id=${fileId}`;
+      const fresh = await freeze();
+      expect(fresh.employeeDocuments.memory).toContain(
+        `[1] ${defaultPair.summary}（有说明）\n`,
+      );
+      expect(fresh.employeeDocuments.memory).not.toContain(defaultPair.details);
+      expect(fresh.memoryContextStateV2.pins).toEqual(
+        f.projection.memoryContextStateV2.pins,
+      );
+      const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
+      await expect(
+        prepareRunMemoryContext(f.auth, document),
+      ).rejects.toMatchObject(refused);
+      await expect(
+        assertRunMemoryContextCurrent(f.auth.scope, document),
+      ).rejects.toMatchObject(refused);
+      await expect(
+        readRunMemoryOrdinal(f.auth, { number: 1 }),
+      ).rejects.toMatchObject(refused);
+    });
+
+    it.each(['grant', 'revision'] as const)(
+      'fails closed before sending an omitted-detail ref if the %s fails revalidation',
+      async (change) => {
+        const f = await setup([{ ...defaultPair, details: 'x'.repeat(401) }]);
+        const { memory } = f.projection.employeeDocuments;
+        const pin = f.projection.memoryContextStateV2.pins[0]!;
+        expect(memory).toContain('（有说明） ref:');
+        expect(memory).not.toContain('  说明: ');
+        await expect(
+          readRunMemoryOrdinal(f.auth, { number: 1 }),
+        ).resolves.toContain('ref=');
+        const before = await state(f.rootRunId);
+        if (change === 'grant')
+          await fixture.db`update allrice_employee_runs
+            set execution_snapshot=jsonb_set(execution_snapshot,'{capabilitySnapshot,bindings,toolNames}','[]')
+            where run_id=${f.rootRunId}`;
+        else
+          await fixture.db`update allrice_memory_revisions set details='损坏的原始修订'
+            where memory_id=${pin.id} and revision=${pin.revision}`;
+        const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
+        await expect(
+          prepareRunMemoryContext(f.auth, memory),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          assertRunMemoryContextCurrent(f.auth.scope, memory),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          readRunMemoryOrdinal(f.auth, { number: 1 }),
+        ).rejects.toMatchObject(refused);
+        expect(await state(f.rootRunId)).toEqual(before);
+      },
+    );
 
     it.each(['attempt', 'worker', 'expired', 'canceled'] as const)(
       'memory-owned Worker guard rejects %s without spending the V2 ledger',

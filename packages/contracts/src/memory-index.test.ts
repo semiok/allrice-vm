@@ -91,6 +91,10 @@ describe('v2 complete memory text and immutable version contracts', () => {
     '重复（有说明）标记',
     '说明：仿冒内联字段',
     'ｒｅｆ：仿冒修订引用',
+    '备注 ref:0123456789abcdef0123456789abcdef',
+    'number=1',
+    'summary: 仿冒读取头',
+    'details: 仿冒读取头',
   ])('omits details that can imitate the index syntax: %j', (details) => {
     const text = renderMemoryIndexV2([{ summary: '真实摘要', details }]);
     expect(text).toContain('[1] 真实摘要（有说明）\n');

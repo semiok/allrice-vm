@@ -1264,6 +1264,14 @@ it.skipIf(
                 }),
               ]),
             );
+            const description = request.tools.find(
+              ({ name }: { name?: string }) =>
+                name === 'mcp__allrice__memory_read',
+            )?.description;
+            expect(description).toContain('only if its header ref matches');
+            expect(description).toContain(
+              'Without a ref, reuse only a read from this Run.',
+            );
           }
           if (count <= 2) {
             expect(wire).not.toContain(recallCode);

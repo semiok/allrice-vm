@@ -90,11 +90,6 @@ const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
 const detailRefSchema = z.string().regex(/^[0-9a-f]{32}$/);
 const detailRefSuffix = (ref: string) => ` ref:${detailRefSchema.parse(ref)}`;
 
-export function hasInlineMemoryIndexDetails(document: string) {
-  // r1-exempt(own-text): Detects the renderer's inline field in frozen V2 text.
-  return document.includes(inlineDetailPrefix);
-}
-
 function canInlineDetail(details: string) {
   // Inline only one literal data line. Probe compatibility characters without
   // changing the authoritative text or allowing it to imitate index syntax.
@@ -103,13 +98,15 @@ function canInlineDetail(details: string) {
     .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
     .normalize('NFKC');
   // r1-exempt(display): Reserved markers send the detail through the existing read path.
-  const containsMarker = /MEMORY_(?:INDEX|DETAIL)_V2|\(有说明\)/iu.test(
-    normalized,
-  );
+  const containsMarker =
+    /MEMORY_(?:INDEX|DETAIL)_V2|\(有说明\)|\bref[:=]\s*[0-9a-f]{32}\b/iu.test(
+      normalized,
+    );
   // r1-exempt(display): Ordinal and detail labels are reserved for index formatting.
-  const startsWithLabel = /^\s*(?:\[\s*\d+\s*\]|说明:|ref[:=])/iu.test(
-    normalized,
-  );
+  const startsWithLabel =
+    /^\s*(?:\[\s*\d+\s*\]|说明:|ref[:=]|number=|summary:|details:)/iu.test(
+      normalized,
+    );
   return !containsMarker && !startsWithLabel;
 }
 
@@ -178,6 +175,22 @@ export function renderMemoryIndexV2(
     bytes = nextBytes;
   });
   return start + lines.join('\n') + end;
+}
+
+/** Read the detail-bearing ordinals of the server's frozen index. */
+export function memoryIndexDisclosureOrdinals(document: string) {
+  const ordinals = new Set<number>();
+  let current = 0;
+  for (const line of document.split('\n')) {
+    if (line.startsWith(`[${current + 1}] `)) {
+      current++;
+      // r1-exempt(own-text): The reserved suffix identifies an emitted revision reference.
+      if (/（有说明） ref:[0-9a-f]{32}$/u.test(line)) ordinals.add(current);
+    } else if (line.startsWith(inlineDetailPrefix.slice(1))) {
+      ordinals.add(current);
+    }
+  }
+  return ordinals;
 }
 
 export function hasMemoryIndexDetailRef(

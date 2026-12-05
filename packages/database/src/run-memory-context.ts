@@ -11,7 +11,7 @@ import {
   PersonalMemoryPairSchema,
   MemoryOrdinalInputSchema,
   hasMemoryIndexReadTool,
-  hasInlineMemoryIndexDetails,
+  memoryIndexDisclosureOrdinals,
   type MemoryIndexPin,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
@@ -30,6 +30,11 @@ import {
   renderPinnedMemoryDetailV2,
   renderPinnedMemoryIndexV2,
 } from './memory-context-render.ts';
+import {
+  canDiscloseLegacyRunMemory,
+  nativeMemoryMetadataKey,
+  type LegacyMemoryDisclosureOrigin,
+} from './memory-native-source.ts';
 
 export class MemoryContextError extends Error {
   constructor(
@@ -119,6 +124,7 @@ function assertFrozenDocument(
 }
 
 type StoredPair = { summary: string | null; details: string | null };
+type PinnedSource = StoredPair & LegacyMemoryDisclosureOrigin;
 
 function requirePinnedPair(row: StoredPair | undefined, pin: MemoryIndexPin) {
   const pair = PersonalMemoryPairSchema.safeParse(row);
@@ -159,17 +165,19 @@ async function assertMemoryIndexCurrent(
 ) {
   const current = await memoryScopeForRun(sql, scope);
   if (!current) return unavailable();
-  if (projection && hasInlineMemoryIndexDetails(projection.document)) {
-    // Initial disclosure needs the same current source and pinned pair checks
-    // as an ordinal read. An ordinary edit still keeps the issued revision.
+  const disclosure = memoryIndexDisclosureOrdinals(projection?.document ?? '');
+  if (projection && disclosure.size) {
+    // A revision reference permits reuse, so it needs the same authority
+    // proof as an inline detail. Ordinary edits keep the issued revision.
     if (
       !hasMemoryIndexReadTool({
         capabilitySnapshot: projection.capabilitySnapshot,
       })
     )
       return unavailable();
-    const pinned = await sql<(StoredPair & { id: string })[]>`
-      select m.id,r.summary,r.details from
+    const pinned = await sql<(PinnedSource & { id: string })[]>`
+      select m.id,r.summary,r.details,m.source_type,m.source_id,
+      m.metadata ? ${nativeMemoryMetadataKey} native_source from
       unnest(${state.pins.map((pin) => pin.id)}::uuid[],
         ${state.pins.map((pin) => pin.revision)}::integer[]) p(id,revision)
       join allrice_memories m on m.id=p.id
@@ -177,14 +185,25 @@ async function assertMemoryIndexCurrent(
         and r.organization_id=m.organization_id and r.workspace_id=m.workspace_id
         and r.revision=p.revision
       where ${personalMemoryIndexReadPredicate(sql, current)}`;
-    const byId = new Map(
-      pinned.map(({ id, summary, details }) => [id, { summary, details }]),
-    );
-    const pairs = state.pins.map((pin) =>
-      requirePinnedPair(byId.get(pin.id), pin),
-    );
-    if (renderPinnedMemoryIndexV2(pairs, state.pins) !== projection.document)
+    const byId = new Map(pinned.map((row) => [row.id, row]));
+    const pairs = state.pins.map((pin) => {
+      const row = byId.get(pin.id);
+      return requirePinnedPair(
+        row && { summary: row.summary, details: row.details },
+        pin,
+      );
+    });
+    if (
+      renderPinnedMemoryIndexV2(pairs, state.pins, undefined, disclosure) !==
+      projection.document
+    )
       return unavailable();
+    for (const number of disclosure) {
+      const pin = state.pins[number - 1];
+      const origin = pin && byId.get(pin.id);
+      if (!origin || !(await canDiscloseLegacyRunMemory(sql, current, origin)))
+        return unavailable();
+    }
     return current;
   }
   if (!state.pins.length) return current;
@@ -214,14 +233,17 @@ export async function readRunMemoryOrdinal(
     const pin = state.pins.find((entry) => entry.number === number);
     if (!pin) return unavailable();
     const current = await assertMemoryIndexCurrent(tx, auth.scope, state);
-    const [row] = await tx<StoredPair[]>`
-      select r.summary,r.details from allrice_memories m
+    const [row] = await tx<PinnedSource[]>`
+      select r.summary,r.details,m.source_type,m.source_id,
+        m.metadata ? ${nativeMemoryMetadataKey} native_source from allrice_memories m
       join allrice_memory_revisions r on r.memory_id=m.id and r.organization_id=m.organization_id
         and r.workspace_id=m.workspace_id and r.revision=${pin.revision}
       where m.id=${pin.id} and ${personalMemoryIndexReadPredicate(tx, current)}`;
+    if (!row || !(await canDiscloseLegacyRunMemory(tx, current, row)))
+      return unavailable();
     const text = renderPinnedMemoryDetailV2(
       pin,
-      requirePinnedPair(row, pin),
+      requirePinnedPair({ summary: row.summary, details: row.details }, pin),
       documents.data.memory,
     );
     const bytes = Buffer.byteLength(text, 'utf8');

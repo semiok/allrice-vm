@@ -14,7 +14,6 @@ import {
   EmployeeDocumentsV2Schema,
   RunMemoryContextV2StateSchema,
   memoryIndexPolicy,
-  renderMemoryIndexV2,
   type EmployeeUserFacts,
   type EmployeePersonaTask,
 } from '@allrice/contracts';
@@ -25,6 +24,11 @@ import {
 } from '../runtime-policy-digest.ts';
 import { personalMemoryIndexReadPredicate } from '../workspace/employee-memory-read.ts';
 import { renderPinnedMemoryIndexV2 } from '../memory-context-render.ts';
+import {
+  canDiscloseLegacyRunMemory,
+  nativeMemoryMetadataKey,
+  type LegacyMemoryDisclosureOrigin,
+} from '../memory-native-source.ts';
 import { memoryPairDigest } from '../workspace/employee-memory-primitives.ts';
 import {
   getEmployeeInstance,
@@ -393,13 +397,14 @@ export async function freezeEmployeeMemoryIndexV2(
       )
     : undefined;
   const rows = await sql<
-    {
+    (LegacyMemoryDisclosureOrigin & {
       id: string;
       revision: number;
       summary: string | null;
       details: string | null;
-    }[]
-  >`select m.id,m.revision,m.summary,m.details from allrice_memories m
+    })[]
+  >`select m.id,m.revision,m.summary,m.details,m.source_type,m.source_id,
+    m.metadata ? ${nativeMemoryMetadataKey} native_source from allrice_memories m
     where ${personalMemoryIndexReadPredicate(sql, scope)}
     order by m.updated_at desc,m.id desc`;
   const entries = rows.map((row, i) => {
@@ -421,17 +426,21 @@ export async function freezeEmployeeMemoryIndexV2(
     };
   });
   const pins = entries.map(({ pin }) => pin);
-  const memory = inlineDetails
-    ? renderPinnedMemoryIndexV2(
-        entries.map(({ pair }) => pair),
-        pins,
+  const disclosureOrdinals = new Set<number>();
+  if (inlineDetails) {
+    for (const [i, row] of rows.entries())
+      if (
+        row.details !== null &&
+        (await canDiscloseLegacyRunMemory(sql, scope, row))
       )
-    : renderMemoryIndexV2(
-        entries.map(({ pair, pin }) => ({
-          summary: pair.summary,
-          hasDetails: pin.hasDetails,
-        })),
-      );
+        disclosureOrdinals.add(i + 1);
+  }
+  const memory = renderPinnedMemoryIndexV2(
+    entries.map(({ pair }) => pair),
+    pins,
+    undefined,
+    disclosureOrdinals,
+  );
   const bytes = Buffer.byteLength(memory, 'utf8');
   const user = selectEmployeeUserFacts(facts);
   return {
