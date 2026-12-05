@@ -7989,6 +7989,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     'the BrandMedia event stream after selection',
                     openingPanel.requested,
                   );
+                  // The grant observer and H3 run concurrently. This branch
+                  // returns after H3 confirms B, while its panel is still held.
+                  await waitForFocusedRoot(pendingB);
                   expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                     threadId,
                   );
