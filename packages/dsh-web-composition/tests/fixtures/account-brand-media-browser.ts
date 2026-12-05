@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { Locator, Page, Route } from 'playwright-core';
+import type { Locator, Page, Request, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import {
   GET as readModules,
@@ -452,6 +452,8 @@ export async function exerciseAccountBrandMedia({
   await openShelf();
   await card.getByText('未安装', { exact: true }).waitFor();
   await teamCard.getByText('未安装', { exact: true }).waitFor();
+  await card.getByRole('button', { name: '安装', exact: true }).waitFor();
+  await teamCard.getByRole('button', { name: '安装', exact: true }).waitFor();
   expect(await card.getByRole('button').allTextContents()).toEqual([
     '详情',
     '安装',
@@ -557,6 +559,15 @@ export async function exerciseAccountBrandMedia({
   const requested = page.waitForRequest(
     (request) => request.method() === 'GET' && calendar(new URL(request.url())),
   );
+  const modelRequests: string[] = [];
+  const recordModelRequest = (request: Request) => {
+    if (
+      request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/v1/d-entry/account/rpc' &&
+      request.postDataJSON().endpoint === 'session/modelCatalog'
+    )
+      modelRequests.push(request.url());
+  };
   void requested.catch(() => {});
   try {
     await card
@@ -599,8 +610,22 @@ export async function exerciseAccountBrandMedia({
       await originalPanel.evaluate((element: HTMLElement) => element.inert),
     ).toBe(true);
     await capture('h3-waiting-shell');
+    page.on('request', recordModelRequest);
+    const readModels = page.evaluate(() =>
+      window.__a6Observed!.readModelCatalog(),
+    );
+    void readModels.catch(() => {});
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    expect(modelRequests).toHaveLength(0);
     await shell.getByRole('button', { name: '返回聊天' }).click();
     await shell.waitFor({ state: 'hidden' });
+    expect(await readModels).toBe(true);
+    expect(modelRequests).toHaveLength(1);
     await expect
       .poll(() => launch.evaluate((node) => node === document.activeElement))
       .toBe(true);
@@ -613,6 +638,7 @@ export async function exerciseAccountBrandMedia({
     ).toBe(0);
     expect(await workspace.count()).toBe(0);
   } finally {
+    page.off('request', recordModelRequest);
     resume.resolve();
     await page.unroute(calendar, hold);
     await page.unroute(bootstrap, partial);

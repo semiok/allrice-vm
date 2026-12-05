@@ -1188,16 +1188,48 @@ describe('BrandMedia account navigation', () => {
     expect(f.openings).toHaveLength(0);
     stop.abort();
     await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    const restoring = f.workbench.onSelectionRestored!(f.next, location.href);
     expect(f.pending[0]?.signal.aborted).toBe(false);
     const opened = f.brand(f.next, undefined, true);
     f.pending[0]!.acknowledge();
     await selecting;
+    await restoring;
     await vi.waitFor(() => expect(f.openings).toHaveLength(1));
     f.openings[0]!(Response.json(f.result()));
     await opened;
     expect(f.pending).toHaveLength(1);
     expect(history.pushState).toHaveBeenCalledOnce();
+    expect(history.replaceState).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    'restores an interrupted plugin address only while it owns the observed address (%s changed)',
+    async (changed) => {
+      const f = fixture();
+      const opening = f.brand();
+      f.openings[0]!(Response.json(f.result()));
+      await opening;
+      location.search = '?threadId=' + f.next.threadId;
+      const restored = f.workbench.onSelectionRestored!(f.first, location.href);
+      expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+        f.first.threadId,
+      ]);
+      if (changed) location.hash = 'newer-address';
+      f.pending[0]!.acknowledge();
+      await restored;
+      expect(history.pushState).not.toHaveBeenCalled();
+      if (changed) expect(history.replaceState).not.toHaveBeenCalled();
+      else
+        expect(history.replaceState).toHaveBeenCalledWith(
+          undefined,
+          '',
+          expect.objectContaining({
+            searchParams: expect.any(URLSearchParams),
+            search: expect.stringContaining(f.first.threadId),
+          }),
+        );
+    },
+  );
 
   it('uses one status read for an undisclosed exact root and never retries via select', async () => {
     const f = fixture(true, false);

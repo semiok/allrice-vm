@@ -150,6 +150,11 @@ export interface EmployeeAccountWorkbenchPort {
   onSelectionFocused?(
     selection: DEntrySelectionInput,
   ): Promise<void> | undefined;
+  /** Restore a retained focus and repair only the address seen at plugin entry. */
+  onSelectionRestored?(
+    selection: DEntrySelectionInput,
+    expectedHref: string,
+  ): Promise<void> | undefined;
   subscribeFocusFailure?(
     listener: (root: AccountWorkbenchRoot) => void,
   ): () => void;
@@ -449,11 +454,18 @@ export function bindEmployeeAccountWorkbench(
         });
       }
 
+      function restoreFocus(target: DEntrySelectionInput, address?: string) {
+        return address !== undefined && port.onSelectionRestored
+          ? port.onSelectionRestored(target, address)
+          : port.onSelectionFocused?.(target);
+      }
+
       function commit(
         root: AccountWorkbenchRoot,
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
         current: () => boolean,
         authorized?: () => boolean,
+        restoreAddress?: string,
       ) {
         if (
           (source === 'plugin' || source === 'restore') &&
@@ -480,9 +492,11 @@ export function bindEmployeeAccountWorkbench(
           const { workspaceId, employeeInstanceId, threadId } = root.target;
           const target = { workspaceId, employeeInstanceId, threadId };
           const acknowledgement =
-            source === 'plugin' || source === 'restore'
-              ? port.onSelectionFocused?.(target)
-              : port.onSelectionCommitted?.(target, source !== 'user');
+            source === 'restore'
+              ? restoreFocus(target, restoreAddress)
+              : source === 'plugin'
+                ? port.onSelectionFocused?.(target)
+                : port.onSelectionCommitted?.(target, source !== 'user');
           observeFocus(root, acknowledgement);
         };
         if (
@@ -552,6 +566,7 @@ export function bindEmployeeAccountWorkbench(
         options: {
           admission?: EmployeePluginSelectionAdmission;
           expectedRoot?: AccountWorkbenchRoot;
+          restoreAddress?: string;
           brandMedia?: {
             calendar: BrandMediaCalendar;
             accept(seed: BrandMediaOpeningSeed): void;
@@ -559,7 +574,7 @@ export function bindEmployeeAccountWorkbench(
         } = {},
       ) {
         if (active.aborted || caller?.aborted) return;
-        const { admission, expectedRoot, brandMedia } = options;
+        const { admission, expectedRoot, restoreAddress, brandMedia } = options;
         const initial = source === 'initial';
         // Repeating the same explicit New before native selection commits
         // must not send a second account create with a different operation ID.
@@ -644,10 +659,10 @@ export function bindEmployeeAccountWorkbench(
             activeRoot() === retained;
           queueMicrotask(() => {
             if (!stillRetained()) return;
-            const acknowledgement = brandMedia
-              ? port.onSelectionCommitted?.(retained.target, true)
-              : port.onSelectionFocused?.(retained.target);
-            observeFocus(retained, acknowledgement);
+            observeFocus(
+              retained,
+              restoreFocus(retained.target, restoreAddress),
+            );
           });
         };
         if (signal.aborted) cancel();
@@ -656,7 +671,13 @@ export function bindEmployeeAccountWorkbench(
           if (expectedRoot && root !== expectedRoot) return 'unavailable';
           committing = true;
           try {
-            const outcome = commit(root, source, currentIntent, authorized);
+            const outcome = commit(
+              root,
+              source,
+              currentIntent,
+              authorized,
+              restoreAddress,
+            );
             // Consume the grant even if the native catalog went back to pending.
             refreshed = false;
             if (outcome === 'recheck' && admission && !rechecking) {
@@ -834,10 +855,11 @@ export function bindEmployeeAccountWorkbench(
       ) {
         signal.throwIfAborted();
         const brandAuthority = brandMedia && port.brandMediaReadAuthority?.();
-        const retainedBeforePreflight =
-          brandMedia && request && !request.signal.aborted
-            ? getSelected()
-            : null;
+        const restoreAddress =
+          brandMedia && typeof location !== 'undefined'
+            ? location.href
+            : undefined;
+        const retainedBeforePreflight = brandMedia ? getSelected() : null;
         const panelBeforePreflight =
           native.layout.panelInfo.getSnapshot().activePanelId;
         const orderBeforePreflight = selectionOrder;
@@ -900,10 +922,7 @@ export function bindEmployeeAccountWorkbench(
           )
             observeFocus(
               retainedBeforePreflight.root,
-              port.onSelectionCommitted?.(
-                retainedBeforePreflight.root.target,
-                true,
-              ),
+              restoreFocus(retainedBeforePreflight.root.target, restoreAddress),
             );
         }
 
@@ -934,25 +953,28 @@ export function bindEmployeeAccountWorkbench(
             )
               return null;
             if (!stillFocused() || !admission.current()) return null;
-            const publishFocus = (replace: boolean) => {
-              if (ownsFocus())
-                observeFocus(
-                  focusedEmployee.root,
-                  port.onSelectionCommitted?.(
-                    focusedEmployee.root.target,
-                    replace,
-                  ),
-                );
-            };
             return {
               root: focusedEmployee,
               ...(brandMedia && {
                 confirm() {
                   // History may have moved while the previous native view
                   // stayed mounted. Commit its address only after the open.
-                  if (!signal.aborted) publishFocus(false);
+                  if (stillFocused())
+                    observeFocus(
+                      focusedEmployee.root,
+                      port.onSelectionCommitted?.(
+                        focusedEmployee.root.target,
+                        false,
+                      ),
+                    );
                 },
-                restore: () => publishFocus(true),
+                restore() {
+                  if (ownsFocus())
+                    observeFocus(
+                      focusedEmployee.root,
+                      restoreFocus(focusedEmployee.root.target, restoreAddress),
+                    );
+                },
               }),
             };
           }
@@ -976,6 +998,7 @@ export function bindEmployeeAccountWorkbench(
           AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
           {
             admission,
+            restoreAddress,
             ...(brandMedia && {
               brandMedia: {
                 calendar: brandMedia.calendar,
@@ -1011,7 +1034,12 @@ export function bindEmployeeAccountWorkbench(
             return;
           // The acknowledged target stays open if the earlier root is gone.
           if (!focused || focused.root.signal.aborted) {
-            rememberSelection(true);
+            if (brandMedia)
+              observeFocus(
+                next.root,
+                restoreFocus(next.root.target, restoreAddress),
+              );
+            else rememberSelection(true);
             return;
           }
           const { workspaceId, employeeInstanceId, threadId } =
@@ -1021,7 +1049,7 @@ export function bindEmployeeAccountWorkbench(
             false,
             'restore',
             undefined,
-            { expectedRoot: focused.root },
+            { expectedRoot: focused.root, restoreAddress },
           );
         };
         if (chosen === next)
@@ -1080,6 +1108,7 @@ export function bindEmployeeAccountWorkbench(
             const view = getSelected();
             if (!view || view.signal !== selection.signal)
               throw new DOMException('Session unavailable', 'AbortError');
+            port.onSelectionStarted?.(signal);
             const seed = await port.openBrandMedia!(view.root.target, {
               calendar,
               signal,

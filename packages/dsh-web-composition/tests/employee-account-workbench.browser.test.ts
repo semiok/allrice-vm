@@ -238,6 +238,7 @@ declare global {
       openFiles(): void;
       openTerminal(): void;
       cancelNavigation(): void;
+      readModelCatalog(): Promise<boolean>;
       nextSelectionRpc(probeRpc?: boolean): Promise<{
         threadId: string;
         nativeSessionId: string;
@@ -7829,6 +7830,54 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               expect(promptCount()).toBe(beforePrompts);
 
+              // B's native form can already be usable while its ordinary
+              // selection receipt and its history push are still pending.
+              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await waitForFocusedRoot(directory.roots[0]!);
+              const addressBeforeSelect = page.url();
+              const historyBeforeSelect = await page.evaluate(
+                () => history.length,
+              );
+              const pendingOrdinary = await delayHostSelection(
+                pendingB.threadId,
+              );
+              try {
+                await clickSidebarSession(
+                  /数据分析.*个工作/,
+                  pendingB.threadId,
+                );
+                await pendingOrdinary.requested;
+                await draft.waitFor();
+                await openDetails('数据分析');
+                await brandShortcut.click();
+                await brandOpening
+                  .getByRole('button', { name: '返回聊天' })
+                  .click();
+                await brandShortcut
+                  .and(page.locator('[aria-disabled="false"]'))
+                  .waitFor();
+                expect(page.url()).toBe(addressBeforeSelect);
+                await closeDetails('数据分析');
+                pendingOrdinary.resume();
+                await page.waitForURL(
+                  (url) =>
+                    url.searchParams.get('threadId') === pendingB.threadId,
+                );
+                await waitForFocusedRoot(pendingB);
+                expect(await page.evaluate(() => history.length)).toBe(
+                  historyBeforeSelect + 1,
+                );
+                await page.goBack();
+                await page.waitForURL(addressBeforeSelect);
+                await waitForFocusedRoot(directory.roots[0]!);
+                await clickSidebarSession(
+                  /数据分析.*个工作/,
+                  pendingB.threadId,
+                );
+              } finally {
+                await pendingOrdinary.close();
+              }
+
               // Back changes the address before A can open. B is still the
               // visible root when its employee details launch BrandMedia again.
               for (const outcome of [
@@ -7860,12 +7909,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   pendingB.employeeInstanceId,
                 );
                 const selectOnHost = vi.spyOn(modelCarrier!, 'setSelection');
+                const ordinary: string[] = [];
+                const recordOrdinary = (request: PlaywrightRequest) => {
+                  if (
+                    request.method() === 'POST' &&
+                    request.url() === selectUrl
+                  )
+                    ordinary.push(request.postDataJSON().selection.threadId);
+                };
+                page.on('request', recordOrdinary);
+                const onlyOriginalHistory = () => {
+                  expect(ordinary, outcome).toEqual([threadId]);
+                  expect(selectOnHost, outcome).not.toHaveBeenCalled();
+                };
                 try {
                   await page.goBack();
                   await waitForAccountFixture(
                     'the history selection before BrandMedia',
                     previousSelection.requested,
                   );
+                  onlyOriginalHistory();
                   await draft.waitFor();
                   await openDetails('数据分析');
                   if (outcome === 'preflight-back') {
@@ -7887,6 +7950,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       );
                       expect(await brandWorkspace.isVisible()).toBe(false);
                       await closeDetails('数据分析');
+                      await previousSelection.close();
+                      await waitForFocusedRoot(pendingB);
+                      onlyOriginalHistory();
                     } finally {
                       await held.release();
                       await checks.close();
@@ -7899,7 +7965,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     currentSelection.requested,
                   );
                   expect(await brandWorkspace.isVisible()).toBe(false);
-                  expect(selectOnHost, outcome).not.toHaveBeenCalled();
+                  onlyOriginalHistory();
                   currentSelection.resume();
                   await waitForAccountFixture(
                     'the BrandMedia event stream after selection',
@@ -7908,7 +7974,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                     threadId,
                   );
-                  expect(selectOnHost, outcome).not.toHaveBeenCalled();
+                  onlyOriginalHistory();
                   if (outcome === 'open') {
                     await openingPanel.release();
                     await brandWorkspace.waitFor();
@@ -7929,8 +7995,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await draft.waitFor();
                   await previousSelection.close();
                   await waitForFocusedRoot(pendingB);
-                  expect(selectOnHost, outcome).not.toHaveBeenCalled();
+                  onlyOriginalHistory();
                 } finally {
+                  page.off('request', recordOrdinary);
                   selectOnHost.mockRestore();
                   await openingPanel.release();
                   await currentSelection.close();
@@ -7941,56 +8008,72 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
               }
 
-              // Let a real cross-employee H3 response commit on the Host,
-              // then cancel before the browser consumes it. History already
-              // points at B, while the retained editor is A.
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
-              await waitForFocusedRoot(directory.roots[0]!);
-              await unloadBrandThread();
-              const historyB = await delayHostSelection(pendingB.threadId);
-              const dispatchedBrand = Promise.withResolvers<number>();
-              const lateBrand = Promise.withResolvers<void>();
-              const holdDispatchedBrand = async (route: Route) => {
-                const response = await route.fetch();
-                dispatchedBrand.resolve(response.status());
-                await lateBrand.promise;
-                await route.fulfill({ response }).catch(() => {});
-              };
-              await page.route(bootstrapBrand, holdDispatchedBrand);
-              try {
-                await page.goBack();
-                await waitForAccountFixture(
-                  'history has switched addresses to B',
-                  historyB.requested,
-                );
-                await openDetails('数据分析');
-                await brandShortcut.click();
-                expect(
-                  await waitForAccountFixture(
-                    'cross-employee H3 committed on the Host',
-                    dispatchedBrand.promise,
-                  ),
-                ).toBe(200);
-                expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+              // History already points at B when the BrandMedia intent
+              // captures A. Return both before and after B's native mount.
+              for (const afterReceipt of [false, true]) {
+                await clickSidebarSession(
+                  /数据分析.*个工作/,
                   pendingB.threadId,
                 );
-                expect(await editor(roots[0]!).isVisible()).toBe(true);
-                await brandOpening
-                  .getByRole('button', { name: '返回聊天' })
-                  .click();
-                await page.waitForURL(
-                  (url) => url.searchParams.get('threadId') === threadId,
-                );
+                await waitForFocusedRoot(pendingB);
+                await clickSidebarSession(/产品策划.*个工作/, threadId);
                 await waitForFocusedRoot(directory.roots[0]!);
-                expect(await brandWorkspace.isVisible()).toBe(false);
-                await closeDetails('数据分析');
-              } finally {
-                lateBrand.resolve();
-                await page.unroute(bootstrapBrand, holdDispatchedBrand);
-                await historyB.close();
-                unlistedThread = undefined;
-                directory.revision++;
-                await publishDirectory(browserDirectory());
+                await unloadBrandThread();
+                const historyB = await delayHostSelection(pendingB.threadId);
+                const dispatchedBrand = Promise.withResolvers<number>();
+                const lateBrand = Promise.withResolvers<void>();
+                const openingPanel = await holdBrandPanelOpening(
+                  pendingB.employeeInstanceId,
+                );
+                const holdDispatchedBrand = async (route: Route) => {
+                  const response = await route.fetch();
+                  dispatchedBrand.resolve(response.status());
+                  if (!afterReceipt) await lateBrand.promise;
+                  await route.fulfill({ response }).catch(() => {});
+                };
+                await page.route(bootstrapBrand, holdDispatchedBrand);
+                try {
+                  await page.goBack();
+                  await waitForAccountFixture(
+                    'history has switched addresses to B',
+                    historyB.requested,
+                  );
+                  await openDetails('数据分析');
+                  await brandShortcut.click();
+                  expect(
+                    await waitForAccountFixture(
+                      'cross-employee H3 committed on the Host',
+                      dispatchedBrand.promise,
+                    ),
+                  ).toBe(200);
+                  expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                    pendingB.threadId,
+                  );
+                  if (afterReceipt) {
+                    await waitForAccountFixture(
+                      'B mounted with a pending BrandMedia panel',
+                      openingPanel.requested,
+                    );
+                    await waitForFocusedRoot(pendingB);
+                  } else expect(await editor(roots[0]!).isVisible()).toBe(true);
+                  await brandOpening
+                    .getByRole('button', { name: '返回聊天' })
+                    .click();
+                  await page.waitForURL(
+                    (url) => url.searchParams.get('threadId') === threadId,
+                  );
+                  await waitForFocusedRoot(directory.roots[0]!);
+                  expect(await brandWorkspace.isVisible()).toBe(false);
+                  await closeDetails('数据分析');
+                } finally {
+                  lateBrand.resolve();
+                  await page.unroute(bootstrapBrand, holdDispatchedBrand);
+                  await openingPanel.release();
+                  await historyB.close();
+                  unlistedThread = undefined;
+                  directory.revision++;
+                  await publishDirectory(browserDirectory());
+                }
               }
               await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);

@@ -93,6 +93,10 @@ window.__ModuleLoader__.load({
           cancelNavigation: () => {
             ctx.layout.beginNavigation();
           },
+          async readModelCatalog() {
+            const reply = await ctx.remote.session.modelCatalog();
+            return reply.ok;
+          },
           nextSelectionRpc(probeRpc = true) {
             const selection = ctx.get('allriceEmployeeAccountSelection');
             const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;

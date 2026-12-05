@@ -378,9 +378,21 @@ export function bindEmployeePluginCarrier(
               // open settles. Detail entries remain focusable inside the dialog.
               if (trigger.matches(':disabled')) {
                 const focused = document.activeElement;
+                const input = new AbortController();
+                const stop = () => input.abort();
+                const options = {
+                  capture: true,
+                  signal: AbortSignal.any([ownerSignal, input.signal]),
+                };
+                window.addEventListener('pointerdown', stop, options);
+                window.addEventListener('keydown', stop, options);
                 requestAnimationFrame(() => {
-                  if (document.activeElement === focused)
+                  if (
+                    !options.signal.aborted &&
+                    document.activeElement === focused
+                  )
                     use.restoreTriggerFocus();
+                  stop();
                 });
               } else use.restoreTriggerFocus();
             },

@@ -113,7 +113,8 @@ export function createAccountWorkbenchBrowser(
   let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let pendingAddress:
-    { root: AccountWorkbenchRoot; replace: boolean } | undefined;
+    | { root: AccountWorkbenchRoot; replace: boolean; expectedHref?: string }
+    | undefined;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
   const focusFailures = new Set<(root: AccountWorkbenchRoot) => void>();
@@ -162,11 +163,12 @@ export function createAccountWorkbenchBrowser(
 
   function publishSelectedAddress() {
     if (signal.aborted || !pendingAddress) return;
-    const { root, replace } = pendingAddress;
+    const { root, replace, expectedHref } = pendingAddress;
     if (!sameSelection(root.target, catalogSelection) || hostRoot !== root)
       return;
     if (knownRoot(root.target) !== root) return;
     pendingAddress = undefined;
+    if (expectedHref !== undefined && location.href !== expectedHref) return;
     const { workspaceId, employeeInstanceId, threadId } = root.target;
     const selection = { workspaceId, employeeInstanceId, threadId };
     saveAccountSelection(organizationId, viewerId, selection);
@@ -958,6 +960,18 @@ export function createAccountWorkbenchBrowser(
     },
     onSelectionStarted,
     onSelectionFocused: focusSelection,
+    onSelectionRestored(selection, expectedHref) {
+      signal.throwIfAborted();
+      const root = knownRoot(selection);
+      if (!root) return Promise.reject(Error('Session unavailable'));
+      // An ordinary user selection may have mounted before its receipt. Keep
+      // its original push/replace decision while the plugin is cancelled.
+      if (pendingAddress?.root !== root && location.href === expectedHref) {
+        initialRestoration = false;
+        pendingAddress = { root, replace: true, expectedHref };
+      }
+      return focusSelection(root.target);
+    },
     subscribeFocusFailure(listener) {
       focusFailures.add(listener);
       return () => focusFailures.delete(listener);
