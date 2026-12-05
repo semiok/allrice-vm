@@ -1,3 +1,4 @@
+import { Badge } from '@allrice/ui/workbench';
 import {
   useCallback,
   useEffect,
@@ -5,17 +6,15 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import {
-  Button,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconInfoOutlineRegular,
   IconPlusOutlineRegular,
   Input,
-  Modal,
-  SegmentedTabs,
   Tag,
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -36,7 +35,10 @@ import {
   BrandMediaAiHistory,
   BrandMediaAiStatus,
   brandMediaAiActive,
+  brandMediaAiArticle,
   useBrandMediaAiRuns,
+  useBrandMediaArticleReceipts,
+  type BrandMediaAiChange,
 } from './employee-brand-media-ai';
 import { fileToBase64 } from '../../../apps/web/app/chatflow/chatflow-utils';
 import {
@@ -48,8 +50,10 @@ import {
 import {
   BrandMediaFiles,
   BrandMediaReadError,
+  brandMediaSourceDenied,
   saveBrandMediaFile,
   useBrandMediaAsset,
+  useBrandMediaFileAccess,
 } from './employee-brand-media-files';
 import {
   createEmployeeBrandMediaClient,
@@ -64,7 +68,19 @@ import {
   BrandMediaSavedReference,
   BrandMediaSelectedReferences,
 } from './employee-brand-media-references';
+import {
+  brandMediaReadGroups,
+  createBrandMediaReads,
+  type BrandMediaPanel,
+  type BrandMediaReadGroup,
+} from './employee-brand-media-reads';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
+import {
+  BrandMediaButton as Button,
+  BrandMediaDialog,
+  BrandMediaTabs,
+  useBrandMediaComposition,
+} from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
 const tabs = [
@@ -139,6 +155,7 @@ type Operation =
       kind: 'upload';
       article: BrandMediaArticle;
       media: UploadKind;
+      manualOnly?: boolean;
       referenceSource?: 'enterprise' | 'upload';
       materials?: ReferenceRevision[];
       file?: File;
@@ -171,7 +188,7 @@ function message(error: unknown) {
 }
 
 function useRead<T>(
-  load: () => Promise<T>,
+  load: (signal: AbortSignal) => Promise<T>,
   unavailable: () => void,
   signal: AbortSignal,
 ) {
@@ -181,20 +198,19 @@ function useRead<T>(
     error?: string;
   }>();
   useEffect(() => {
-    let current = true;
-    void load().then(
+    const lifetime = new AbortController();
+    const current = AbortSignal.any([signal, lifetime.signal]);
+    void load(current).then(
       (data) => {
-        if (current && !signal.aborted) setRecord({ load, data });
+        if (!current.aborted) setRecord({ load, data });
       },
       (error: unknown) => {
-        if (!current || signal.aborted) return;
+        if (current.aborted) return;
         if (error instanceof EmployeePluginUnavailableError) unavailable();
         else setRecord({ load, error: message(error) });
       },
     );
-    return () => {
-      current = false;
-    };
+    return () => lifetime.abort();
   }, [load, signal, unavailable]);
   return record?.load === load ? record : undefined;
 }
@@ -344,82 +360,76 @@ function ArticleDetail({
   article,
   panel,
   client,
+  fileAccess: access,
+  sourceDenied,
   onBack,
   schedule,
   upload,
   addImage,
+  instructions,
+  setInstructions,
   rewrite,
   aiRuns,
+  articleReceipts,
+  imageRun,
   aiEnabled,
   aiStatus,
 }: {
   article: BrandMediaArticle;
   panel: EmployeePluginPanel;
   client: ReturnType<typeof createEmployeeBrandMediaClient>;
+  fileAccess: ReturnType<typeof useBrandMediaFileAccess>;
+  sourceDenied: (cause: unknown) => void;
   onBack: () => void;
   schedule: () => void;
-  upload: (media: UploadKind) => void;
+  upload: (media: UploadKind, manualOnly?: boolean) => void;
   addImage: () => void;
-  rewrite: (instructions: string) => Promise<boolean>;
+  instructions: string;
+  setInstructions(instructions: string): void;
+  rewrite: (instructions: string) => Promise<void>;
   aiRuns: BrandMediaAiRun[];
+  articleReceipts: ReturnType<typeof useBrandMediaArticleReceipts>;
+  imageRun: BrandMediaAiRun | undefined;
   aiEnabled: boolean;
   aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
 }) {
-  const body = useBrandMediaAsset(client, article.body);
-  const [instructions, setInstructions] = useState('');
+  const body = useBrandMediaAsset(client, article.body, access);
   const [copied, setCopied] = useState(false);
   const [rewriting, setRewriting] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [fileError, setFileError] = useState('');
-  const [receipts, setReceipts] = useState<{
-    client: typeof client;
-    runs: BrandMediaAiRun[];
-  }>();
-  const [receiptError, setReceiptError] = useState(false);
-  const [receiptRetry, setReceiptRetry] = useState(0);
-  const articleReceipts = receipts?.client === client ? receipts.runs : [];
   const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     title.current?.focus({ preventScroll: true });
   }, [article.id]);
-  useEffect(() => {
-    if (!aiEnabled) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function readReceipts() {
-      try {
-        const runs = await client.aiArticleReceipts(article.id);
-        if (!active) return;
-        setReceipts({ client, runs });
-        setReceiptError(false);
-        if (
-          runs.some(
-            (run) => brandMediaAiActive(run) || run.state === 'uncertain',
-          )
-        )
-          timer = setTimeout(readReceipts, 5_000);
-      } catch {
-        if (active && !panel.signal.aborted) setReceiptError(true);
-      }
-    }
-    void readReceipts();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [aiEnabled, article.id, client, panel.signal, receiptRetry]);
   const writable = article.publication.state !== 'published';
   async function copyBody() {
-    if (!article.body) return;
+    const file = article.body;
+    if (!file) return;
+    const { epoch } = access.snapshot(file);
     setCopied(false);
     setFileError('');
+    let text: string;
     try {
-      await client.fileInfo(article.body);
-      const text = await (
-        await client.downloadFile(article.body.objectId)
-      ).text();
+      text = await access.read(
+        file,
+        epoch,
+        async () => {
+          await client.fileInfo(file);
+          return (await client.downloadFile(file.objectId)).text();
+        },
+        true,
+      );
       panel.signal.throwIfAborted();
+      access.verify(file, epoch);
+    } catch {
+      if (!panel.signal.aborted) {
+        setFileError('无法读取稿件正文，请核对资料权限。');
+      }
+      return;
+    }
+    try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
     } catch {
@@ -431,9 +441,18 @@ function ArticleDetail({
     setFileError('');
     try {
       for (const { file } of article.images) {
-        const { fileName } = await client.fileInfo(file);
-        const data = await client.downloadFile(file.objectId);
+        const { epoch } = access.snapshot(file);
+        const { fileName, data } = await access.read(
+          file,
+          epoch,
+          async () => {
+            const { fileName } = await client.fileInfo(file);
+            return { fileName, data: await client.downloadFile(file.objectId) };
+          },
+          true,
+        );
         panel.signal.throwIfAborted();
+        access.verify(file, epoch);
         saveBrandMediaFile(data, fileName);
       }
     } catch {
@@ -465,8 +484,8 @@ function ArticleDetail({
           {writable && (
             <Button
               size="sm"
-              className={css.accent}
               variant="primary"
+              data-brand-media-return="schedule"
               onClick={schedule}
             >
               排期
@@ -478,8 +497,8 @@ function ArticleDetail({
         <h2 ref={title} tabIndex={-1}>
           {article.title}
         </h2>
-        {body ? (
-          <p>{body}</p>
+        {body?.kind === 'text' ? (
+          <p>{body.text}</p>
         ) : (
           <p>{article.body ? '可在下方打开稿件正文。' : '还没有正文。'}</p>
         )}
@@ -492,11 +511,13 @@ function ArticleDetail({
               size="sm"
               variant="outline"
               icon={<IconPlusOutlineRegular size={16} />}
-              disabled={aiRuns.some(
-                (run) =>
-                  run.input.operation === 'image' && brandMediaAiActive(run),
-              )}
-              onClick={aiEnabled ? addImage : () => upload('image')}
+              data-brand-media-return="image"
+              disabled={imageRun && brandMediaAiActive(imageRun)}
+              onClick={
+                aiEnabled && imageRun?.state !== 'uncertain'
+                  ? addImage
+                  : () => upload('image', imageRun?.state === 'uncertain')
+              }
             >
               加配图
             </Button>
@@ -514,16 +535,19 @@ function ArticleDetail({
         </span>
       </div>
       {fileError && <BrandMediaReadError message={fileError} />}
-      {aiStatus(
-        aiRuns.find(({ input }) => input.operation === 'image') ??
-          articleReceipts.find(({ input }) => input.operation === 'image'),
-      )}
-      <BrandMediaFiles article={article} client={client} panel={panel} />
+      {aiStatus(imageRun)}
+      <BrandMediaFiles
+        article={article}
+        client={client}
+        panel={panel}
+        access={access}
+      />
       {writable && (
         <div className={css['reference-actions']}>
           <Button
             size="sm"
             variant="outline"
+            data-brand-media-return="reference"
             onClick={() => upload('reference')}
           >
             添加参考资料
@@ -538,7 +562,7 @@ function ArticleDetail({
             if (rewriting || !instructions.trim()) return;
             setRewriting(true);
             try {
-              if (await rewrite(instructions.trim())) setInstructions('');
+              await rewrite(instructions.trim());
             } finally {
               setRewriting(false);
             }
@@ -546,6 +570,7 @@ function ArticleDetail({
         >
           <Input
             aria-label="改稿要求"
+            data-brand-media-rewrite
             value={instructions}
             maxLength={8000}
             placeholder={
@@ -575,76 +600,362 @@ function ArticleDetail({
       {aiStatus(aiRuns.find(({ input }) => input.operation === 'rewrite'))}
       {aiStatus(
         loadedDraft ??
-          articleReceipts.find(({ input }) => input.operation === 'draft'),
+          articleReceipts.runs?.find(
+            ({ input }) => input.operation === 'draft',
+          ),
       )}
-      {receiptError && (
+      {articleReceipts.failed && (
         <BrandMediaReadError
           message="生成回执暂时无法读取。"
-          retry={() => {
-            setReceiptError(false);
-            setReceiptRetry((value) => value + 1);
-          }}
+          retry={articleReceipts.retry}
         />
       )}
       {aiEnabled && (
-        <BrandMediaAiHistory articleId={article.id} client={client} />
+        <BrandMediaAiHistory
+          articleId={article.id}
+          client={client}
+          unavailable={panel.returnToChat}
+          sourceDenied={sourceDenied}
+        />
       )}
     </article>
   );
 }
 
-export function EmployeeBrandMediaWorkspace({
+function BrandMediaHeader({
+  tab,
+  onTab,
+  onBack,
+  onHelp,
+}: {
+  tab: Tab;
+  onTab?(tab: Tab): void;
+  onBack(): void;
+  onHelp?(): void;
+}) {
+  const header = useRef<HTMLElement>(null);
+  useEffect(() => {
+    header.current
+      ?.querySelector<HTMLButtonElement>('[data-brand-media-back]')
+      ?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <header ref={header} className={css['surface-header']}>
+      <Button
+        data-brand-media-back
+        size="sm"
+        icon={<IconChevronLeftOutlineRegular size={16} />}
+        onClick={onBack}
+      >
+        返回聊天
+      </Button>
+      <h1>
+        <span className={css['brand-icon']} aria-hidden="true">
+          文
+        </span>
+        品牌自媒体
+      </h1>
+      <BrandMediaTabs
+        items={tabs}
+        value={tab}
+        onChange={(next) => onTab?.(next)}
+        disabled={!onTab}
+        label="品牌自媒体工作区"
+        navigation
+      />
+      {onHelp && (
+        <Button
+          size="sm"
+          variant="outline"
+          className={css.help}
+          icon={<IconInfoOutlineRegular size={16} />}
+          onClick={onHelp}
+        >
+          使用说明
+        </Button>
+      )}
+    </header>
+  );
+}
+
+/** Public main-area shell. The pending navigation owner supplies its cancel
+ * action before a business grant exists. */
+export function EmployeeBrandMediaOpening({ onBack }: { onBack(): void }) {
+  return (
+    <main
+      className={css.surface}
+      aria-label="品牌自媒体工作区"
+      data-employee-brand-media-opening
+    >
+      <BrandMediaHeader tab="calendar" onBack={onBack} />
+      <BrandMediaLoading />
+    </main>
+  );
+}
+
+function BrandMediaLoading() {
+  return (
+    <p className={css.empty} role="status">
+      <TextShimmer active>正在打开品牌自媒体…</TextShimmer>
+    </p>
+  );
+}
+
+type WorkspaceProps = {
+  panel: BrandMediaPanel;
+  uploadRetry: BrandMediaUploadRetry;
+  loginSessionId?: string;
+};
+const workspaceLifetimes = new WeakMap<AbortSignal, number>();
+let nextWorkspaceLifetime = 0;
+
+export function EmployeeBrandMediaWorkspace(props: WorkspaceProps) {
+  const { panel } = props;
+  const signal = useMemo(
+    () =>
+      panel.queries
+        ? AbortSignal.any([panel.signal, panel.queries.signal])
+        : panel.signal,
+    [panel.signal, panel.queries],
+  );
+  const scopedPanel = useMemo(
+    () => (signal === panel.signal ? panel : { ...panel, signal }),
+    [panel, signal],
+  );
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      signal.addEventListener('abort', listener, { once: true });
+      return () => signal.removeEventListener('abort', listener);
+    },
+    [signal],
+  );
+  const open = useCallback(() => !signal.aborted, [signal]);
+  const current = useSyncExternalStore(subscribe, open, open);
+  if (!current) return null;
+  if (!workspaceLifetimes.has(signal))
+    workspaceLifetimes.set(signal, ++nextWorkspaceLifetime);
+  return (
+    <BrandMediaWorkspaceContent
+      key={workspaceLifetimes.get(signal)}
+      {...props}
+      panel={scopedPanel}
+    />
+  );
+}
+
+function BrandMediaWorkspaceContent({
   panel,
   uploadRetry,
   loginSessionId,
-}: {
-  panel: EmployeePluginPanel;
-  uploadRetry: BrandMediaUploadRetry;
-  loginSessionId?: string;
-}) {
+}: WorkspaceProps) {
   const client = useMemo(
     () => createEmployeeBrandMediaClient({ ...panel, loginSessionId }),
     [panel, loginSessionId],
   );
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const now = localDate(new Date(), timezone).slice(0, 7);
+  const [initialMonth] = useState(now);
+  const reads = useMemo(
+    () =>
+      createBrandMediaReads(client, panel, { month: initialMonth, timezone }),
+    [client, panel, initialMonth, timezone],
+  );
+  const fileAccess = useBrandMediaFileAccess(panel.signal, panel.returnToChat);
   const [tab, setTab] = useState<Tab>('calendar');
   const [month, setMonth] = useState(now);
   const [filter, setFilter] = useState<(typeof filters)[number]>('all');
   const [cursor, setCursor] = useState<Cursor>();
-  const [selected, setSelected] = useState<string>();
-  const [revision, setRevision] = useState(0);
+  type ArticleView = { id: string; lifetime: AbortController };
+  const [visibleArticle, setVisibleArticle] = useState<ArticleView>();
+  const [deniedArticle, setDeniedArticle] = useState<{
+    view: ArticleView;
+    message: string;
+  }>();
+  const activeArticle = useRef<ArticleView | undefined>(undefined);
+  const selected = visibleArticle?.id;
+  function setSelected(id: string | undefined, retry = false) {
+    if (!retry && activeArticle.current?.id === id) return;
+    activeArticle.current?.lifetime.abort();
+    const view = id ? { id, lifetime: new AbortController() } : undefined;
+    activeArticle.current = view;
+    setVisibleArticle(view);
+    setDeniedArticle(undefined);
+  }
+  const articlePanel = useMemo(
+    () =>
+      visibleArticle
+        ? {
+            ...panel,
+            signal: AbortSignal.any([
+              panel.signal,
+              visibleArticle.lifetime.signal,
+            ]),
+          }
+        : panel,
+    [visibleArticle, panel],
+  );
+  const articleClient = useMemo(
+    () => createEmployeeBrandMediaClient({ ...articlePanel, loginSessionId }),
+    [articlePanel, loginSessionId],
+  );
+  const [rewriteDraft, setRewriteDraft] = useState<{
+    articleId: string;
+    instructions: string;
+  }>();
+  const [revision, setRevision] = useState<Record<BrandMediaReadGroup, number>>(
+    {
+      context: 0,
+      calendar: 0,
+      topics: 0,
+      articles: 0,
+      article: 0,
+    },
+  );
   const [operation, setOperation] = useState<Operation>();
   const [busy, setBusy] = useState(false);
   const [needsRevision, setNeedsRevision] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
+  const [entered, setEntered] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
-  const back = useRef<HTMLButtonElement>(null);
+  const surface = useRef<HTMLElement>(null);
+  const composition = useBrandMediaComposition();
   const focusArticle = useRef<HTMLElement | null>(null);
-  const activeFilter = useRef<HTMLButtonElement>(null);
-  const savedTopicAction = useRef<HTMLButtonElement>(null);
   const pendingTopicFocus = useRef<string | undefined>(undefined);
   const inFlight = useRef(false);
   const topicFormId = useId();
 
-  const reload = useCallback(() => setRevision((next) => next + 1), []);
+  const refresh = useCallback(
+    (
+      groups: readonly BrandMediaReadGroup[],
+      articleIds?: ReadonlySet<string>,
+    ) => {
+      void reads
+        .invalidate(groups, articleIds)
+        .then(() => {
+          if (panel.signal.aborted || panel.queries?.signal.aborted) return;
+          setRevision((current) => {
+            const next = { ...current };
+            for (const group of groups) {
+              if (
+                group !== 'article' ||
+                !articleIds ||
+                articleIds.has(activeArticle.current?.id ?? '')
+              )
+                next[group]++;
+            }
+            return next;
+          });
+        })
+        .catch(() => {
+          if (!panel.signal.aborted && !panel.queries?.signal.aborted)
+            panel.returnToChat();
+        });
+    },
+    [reads, panel],
+  );
+  const reload = useCallback(() => refresh(brandMediaReadGroups), [refresh]);
+  const refreshAi = useCallback(
+    (records: readonly BrandMediaAiChange[]) => {
+      setSavedTopic((topic) =>
+        topic &&
+        records.some(
+          ({ input }) =>
+            input.operation === 'draft' && input.topicId === topic.id,
+        )
+          ? undefined
+          : topic,
+      );
+      const groups = new Set<BrandMediaReadGroup>();
+      const articleIds = new Set<string>();
+      for (const { input, articleId } of records) {
+        const { operation } = input;
+        if (operation === 'topics' || operation === 'draft')
+          groups.add('topics');
+        if (operation !== 'topics')
+          for (const group of ['articles', 'calendar'] as const)
+            groups.add(group);
+        if ('articleId' in input) articleIds.add(input.articleId);
+        if (articleId) articleIds.add(articleId);
+      }
+      if (articleIds.size) groups.add('article');
+      if (groups.size) refresh([...groups], articleIds);
+    },
+    [refresh],
+  );
   const ai = useBrandMediaAiRuns(
     client,
     panel.signal,
     Boolean(loginSessionId),
     panel.returnToChat,
-    reload,
+    refreshAi,
     (run) =>
       panel.write((target) =>
         run(createEmployeeBrandMediaClient({ ...target, loginSessionId })),
       ),
   );
-  const loadContext = useMemo(() => () => client.context(), [client, revision]);
+  const denyArticle = useCallback(
+    (cause: unknown) => {
+      if (
+        !visibleArticle ||
+        activeArticle.current !== visibleArticle ||
+        articlePanel.signal.aborted
+      )
+        return;
+      visibleArticle.lifetime.abort();
+      // Retire this resource key before any retry can join an older request.
+      refresh(['article'], new Set([visibleArticle.id]));
+      setDeniedArticle({ view: visibleArticle, message: message(cause) });
+      setOperation((current) =>
+        current &&
+        'article' in current &&
+        current.article?.id === visibleArticle.id
+          ? undefined
+          : current,
+      );
+    },
+    [articlePanel.signal, refresh, visibleArticle],
+  );
+  const observedImage = ai.runs.find(
+    ({ input }) => input.operation === 'image' && input.articleId === selected,
+  );
+  const articleReceipts = useBrandMediaArticleReceipts(
+    articleClient,
+    articlePanel.signal,
+    loginSessionId ? selected : undefined,
+    panel.returnToChat,
+    denyArticle,
+    ai.reconcile,
+    observedImage && observedImage.id + ':' + observedImage.state,
+  );
+  const imageRun = articleReceipts.runs
+    ? articleReceipts.runs.find(({ input }) => input.operation === 'image')
+    : observedImage;
+  function canGenerateImage(articleId: string, requestId?: string) {
+    const unknown = ai.unknownImages.get(articleId)?.requestId;
+    return (
+      selected === articleId &&
+      (!unknown || unknown === requestId) &&
+      Boolean(articleReceipts.runs) &&
+      (!imageRun ||
+        (imageRun.state !== 'uncertain' && !brandMediaAiActive(imageRun)))
+    );
+  }
+  async function startAi(input: BrandMediaAiInput) {
+    const accepted = await ai.start(input);
+    if (!accepted && input.operation === 'image' && !panel.signal.aborted)
+      articleReceipts.retry();
+    return accepted;
+  }
+  const loadContext = useCallback(
+    (signal: AbortSignal) => reads.context(signal),
+    [reads, revision.context],
+  );
+  const collectionRevision = revision[tab];
   const loadCollection = useMemo(
-    () => () =>
-      client.read(
+    () => (signal: AbortSignal) =>
+      reads.read(
         tab === 'calendar'
           ? { view: tab, month, timezone }
           : tab === 'topics'
@@ -654,57 +965,97 @@ export function EmployeeBrandMediaWorkspace({
                 state: filter === 'all' ? undefined : filter,
                 cursor,
               },
+        signal,
       ),
-    [client, cursor, filter, month, tab, timezone, revision],
+    [reads, cursor, filter, month, tab, timezone, collectionRevision],
   );
   const loadArticle = useMemo(
-    () => async () =>
-      selected ? client.read({ view: 'article', articleId: selected }) : null,
-    [client, selected, revision],
+    () => async (signal: AbortSignal) => {
+      if (!selected) return null;
+      const active = AbortSignal.any([signal, articlePanel.signal]);
+      try {
+        return await reads.read(
+          { view: 'article', articleId: selected },
+          active,
+        );
+      } catch (cause) {
+        if (!active.aborted && brandMediaSourceDenied(cause))
+          denyArticle(cause);
+        throw cause;
+      }
+    },
+    [reads, selected, revision.article, articlePanel.signal, denyArticle],
   );
   const context = useRead(loadContext, panel.returnToChat, panel.signal);
   const collection = useRead(loadCollection, panel.returnToChat, panel.signal);
-  const detail = useRead(loadArticle, panel.returnToChat, panel.signal);
+  const detail = useRead(loadArticle, panel.returnToChat, articlePanel.signal);
   const article =
-    detail?.data?.view === 'article' ? detail.data.article : undefined;
+    !articlePanel.signal.aborted && detail?.data?.view === 'article'
+      ? detail.data.article
+      : undefined;
   const list = collection?.data;
+  useEffect(() => {
+    if (context?.data && list) setEntered(true);
+  }, [context, list]);
   const topicList = list?.view === 'topics' ? list : undefined;
   // A confirmed write receipt lets the user proceed when unrelated old
   // references make the refreshed collection unavailable.
   const topics =
-    topicList?.items ?? (savedTopic && !cursor ? [savedTopic] : undefined);
+    topicList?.items ??
+    (collection?.error && savedTopic && !cursor ? [savedTopic] : undefined);
 
-  useEffect(() => {
-    back.current?.focus({ preventScroll: true });
+  const resolveOperationFocus = useCallback((trigger: HTMLElement | null) => {
+    const root = surface.current;
+    const created = root?.querySelector<HTMLElement>(
+      '[data-brand-media-created-topic]',
+    );
+    if (pendingTopicFocus.current && created) {
+      pendingTopicFocus.current = undefined;
+      return created;
+    }
+    if (trigger?.isConnected) return trigger;
+    const control = trigger?.dataset.brandMediaReturn;
+    return (
+      (control
+        ? root?.querySelector<HTMLElement>(
+            `[data-brand-media-return="${CSS.escape(control)}"]`,
+          )
+        : undefined) ??
+      root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ??
+      null
+    );
   }, []);
 
   useEffect(() => {
-    const button = savedTopicAction.current;
+    const button = surface.current?.querySelector<HTMLButtonElement>(
+      '[data-brand-media-created-topic]',
+    );
     if (
       !savedTopic ||
       pendingTopicFocus.current !== savedTopic.id ||
       operation ||
       tab !== 'topics' ||
-      !button
+      !collection
     )
       return;
-    const previous = document.activeElement;
     const frame = requestAnimationFrame(() => {
+      if (pendingTopicFocus.current !== savedTopic.id) return;
       pendingTopicFocus.current = undefined;
       if (
         !panel.signal.aborted &&
-        button.isConnected &&
-        (document.activeElement === previous ||
-          document.activeElement === document.body)
+        button?.isConnected &&
+        (document.activeElement === document.body ||
+          document.activeElement?.hasAttribute('data-brand-media-new-topic'))
       )
         button.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
-  }, [operation, panel.signal, savedTopic, tab, topicList]);
+  }, [operation, panel.signal, savedTopic, tab, collection]);
 
   function changeTab(next: Tab) {
     setTab(next);
     setSelected(undefined);
+    setRewriteDraft(undefined);
     setCursor(undefined);
     setNotice('');
     setSavedTopic(undefined);
@@ -717,10 +1068,12 @@ export function EmployeeBrandMediaWorkspace({
       setCursor(undefined);
       setTab('articles');
     }
+    if (id !== selected) setRewriteDraft(undefined);
     setSelected(id);
   }
 
   function openOperation(next: Operation) {
+    if (!operation) pendingTopicFocus.current = undefined;
     setError('');
     setNeedsRevision(false);
     setOperation(next);
@@ -798,6 +1151,47 @@ export function EmployeeBrandMediaWorkspace({
     return { pin: { objectId, checksum }, upload };
   }
 
+  async function pinMaterials(
+    active: typeof client,
+    owner: Extract<Operation, { kind: 'ai' | 'upload' }>,
+    materials: ReferenceRevision[],
+  ) {
+    const settled = await Promise.allSettled(
+      materials.map(active.pinEnterpriseMaterial),
+    );
+    const denied = new Set<string>();
+    const pins: BrandMediaArticle['references'] = [];
+    let failed: PromiseRejectedResult | undefined;
+    settled.forEach((result, index) => {
+      if (result.status === 'fulfilled') pins.push(result.value);
+      else {
+        failed ??= result;
+        if (brandMediaSourceDenied(result.reason))
+          denied.add(materials[index]!.revisionId);
+      }
+    });
+    if (denied.size && !panel.signal.aborted) {
+      setOperation((current) => {
+        const sameRequest =
+          owner.kind === 'ai'
+            ? current?.kind === 'ai' &&
+              current.input.requestId === owner.input.requestId
+            : current?.kind === 'upload' &&
+              current.requestId === owner.requestId;
+        if (!sameRequest || !current || !('materials' in current))
+          return current;
+        return {
+          ...current,
+          materials: current.materials?.filter(
+            ({ revisionId }) => !denied.has(revisionId),
+          ),
+        };
+      });
+    }
+    if (failed) throw failed.reason as unknown;
+    return pins;
+  }
+
   async function submit() {
     if (
       !operation ||
@@ -807,6 +1201,14 @@ export function EmployeeBrandMediaWorkspace({
       invalid
     )
       return;
+    const submittedView =
+      'article' in operation && operation.article
+        ? activeArticle.current
+        : undefined;
+    const ownsView = () =>
+      !submittedView ||
+      (activeArticle.current === submittedView &&
+        !submittedView.lifetime.signal.aborted);
     inFlight.current = true;
     setBusy(true);
     setError('');
@@ -815,8 +1217,10 @@ export function EmployeeBrandMediaWorkspace({
         let input = operation.input;
         let submittedUpload: BrandMediaUploadRetry['pending'];
         if (input.operation !== 'image') {
-          const added: BrandMediaArticle['references'] = await Promise.all(
-            (operation.materials ?? []).map(client.pinEnterpriseMaterial),
+          const added: BrandMediaArticle['references'] = await pinMaterials(
+            client,
+            operation,
+            operation.materials ?? [],
           );
           if (operation.file) {
             const key = input.operation === 'draft' ? input.topicId : 'topics';
@@ -841,13 +1245,13 @@ export function EmployeeBrandMediaWorkspace({
               ),
             };
         }
-        if (await ai.start(input)) {
+        if (await startAi(input)) {
           if (submittedUpload && uploadRetry.pending === submittedUpload)
             delete uploadRetry.pending;
-          setOperation(undefined);
+          if (ownsView()) setOperation(undefined);
         }
       } catch (error) {
-        if (!panel.signal.aborted) setError(message(error));
+        if (!panel.signal.aborted && ownsView()) setError(message(error));
       } finally {
         inFlight.current = false;
         if (!panel.signal.aborted) setBusy(false);
@@ -914,8 +1318,10 @@ export function EmployeeBrandMediaWorkspace({
           operation.media === 'reference' &&
           operation.referenceSource !== 'upload'
         ) {
-          const references = await Promise.all(
-            (operation.materials ?? []).map(active.pinEnterpriseMaterial),
+          const references = await pinMaterials(
+            active,
+            operation,
+            operation.materials ?? [],
           );
           return active.command({
             ...identity,
@@ -961,13 +1367,24 @@ export function EmployeeBrandMediaWorkspace({
         delete uploadRetry.pending;
       panel.signal.throwIfAborted();
       if (result.kind === 'article') {
+        refresh(
+          operation.kind === 'topic'
+            ? ['topics', 'articles', 'article', 'calendar']
+            : ['articles', 'article', 'calendar'],
+          new Set([result.article.id]),
+        );
+        if (!ownsView()) return;
         setSavedTopic(undefined);
         openArticle(result.article.id);
       }
       if (result.kind === 'topic' && operation.kind === 'add-topic') {
+        await reads.invalidate(['topics']);
+        panel.signal.throwIfAborted();
+        panel.queries?.signal.throwIfAborted();
         pendingTopicFocus.current = result.topic.id;
         setSavedTopic(result.topic);
         setCursor(undefined);
+        setRevision((value) => ({ ...value, topics: value.topics + 1 }));
       }
       setNotice(
         operation.kind === 'add-topic'
@@ -979,16 +1396,21 @@ export function EmployeeBrandMediaWorkspace({
               : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
-      reload();
     } catch (error) {
       if (!panel.signal.aborted) {
-        setError(message(error));
+        if (ownsView()) setError(message(error));
         if (
           error instanceof EmployeeBrandMediaRequestError &&
           error.status === 409
         ) {
-          if (operation.kind !== 'add-topic') setNeedsRevision(true);
-          reload();
+          if (operation.kind !== 'add-topic' && ownsView())
+            setNeedsRevision(true);
+          refresh(
+            operation.kind === 'topic'
+              ? ['topics']
+              : ['article', 'articles', 'calendar'],
+            submittedView ? new Set([submittedView.id]) : undefined,
+          );
         }
       }
     } finally {
@@ -998,6 +1420,17 @@ export function EmployeeBrandMediaWorkspace({
   }
 
   const manualTopic = operation?.kind === 'add-topic' ? operation : undefined;
+  const retryingImage =
+    operation?.kind === 'ai' &&
+    operation.input.operation === 'image' &&
+    ai.unknownImages.get(operation.input.articleId)?.requestId ===
+      operation.input.requestId;
+  const imageNeedsRevision =
+    !retryingImage &&
+    operation?.kind === 'ai' &&
+    operation.input.operation === 'image' &&
+    article?.id === operation.input.articleId &&
+    article.revision !== operation.input.expectedRevision;
   const operationTitle = manualTopic
     ? '新建选题'
     : operation?.kind === 'topic'
@@ -1018,7 +1451,9 @@ export function EmployeeBrandMediaWorkspace({
     : operation?.kind === 'topic'
       ? '创建稿件'
       : operation?.kind === 'ai'
-        ? '开始生成'
+        ? retryingImage
+          ? '重试原请求'
+          : '开始生成'
         : operation?.kind === 'schedule'
           ? '保存排期'
           : '添加';
@@ -1034,27 +1469,38 @@ export function EmployeeBrandMediaWorkspace({
       (operation.input.operation === 'topics'
         ? !operation.input.direction.trim()
         : operation.input.operation === 'image' &&
-          !operation.input.description.trim()));
+          (imageNeedsRevision ||
+            !operation.input.description.trim() ||
+            !canGenerateImage(
+              operation.input.articleId,
+              operation.input.requestId,
+            ))));
   const latestArticle =
     operation &&
-    (operation.kind === 'schedule' || operation.kind === 'upload') &&
-    article?.id === operation.article.id &&
+    article &&
+    (operation.kind === 'schedule' ||
+      operation.kind === 'upload' ||
+      (operation.kind === 'ai' && operation.input.operation === 'image')) &&
+    article.id === operation.article?.id &&
     article.publication.state !== 'published'
       ? article
       : undefined;
 
   function adoptRevision() {
-    if (
-      !operation ||
-      (operation.kind !== 'schedule' && operation.kind !== 'upload') ||
-      !latestArticle
-    )
-      return;
-    setOperation({
-      ...operation,
-      article: latestArticle,
-      requestId: crypto.randomUUID(),
-    });
+    if (!operation || !latestArticle) return;
+    const requestId = crypto.randomUUID();
+    if (operation.kind === 'ai' && operation.input.operation === 'image')
+      setOperation({
+        ...operation,
+        article: latestArticle,
+        input: {
+          ...operation.input,
+          expectedRevision: latestArticle.revision,
+          requestId,
+        },
+      });
+    else if (operation.kind === 'schedule' || operation.kind === 'upload')
+      setOperation({ ...operation, article: latestArticle, requestId });
     setError('');
     setNeedsRevision(false);
   }
@@ -1074,6 +1520,7 @@ export function EmployeeBrandMediaWorkspace({
         <Button
           size="sm"
           variant="outline"
+          data-brand-media-new-topic
           disabled={busy}
           onClick={() =>
             openOperation({
@@ -1092,7 +1539,6 @@ export function EmployeeBrandMediaWorkspace({
         <Button
           size="sm"
           variant="primary"
-          className={css.accent}
           icon={<IconPlusOutlineRegular size={16} />}
           disabled={
             busy ||
@@ -1134,374 +1580,455 @@ export function EmployeeBrandMediaWorkspace({
   );
   function aiStatus(run: BrandMediaAiRun | undefined, inArticle = false) {
     if (!run) return null;
+    const writable = article && article.publication.state !== 'published';
+    const canRetry =
+      run.input.operation === 'image'
+        ? writable &&
+          canGenerateImage(run.input.articleId) &&
+          imageRun?.id === run.id
+        : run.input.operation !== 'rewrite' ||
+          (writable && article.id === run.input.articleId);
     return (
       <BrandMediaAiStatus
         key={run.id}
         run={run}
         cancel={() => void ai.cancel(run.id)}
-        retry={() =>
-          void ai.start({ ...run.input, requestId: crypto.randomUUID() })
+        retry={
+          canRetry
+            ? () => {
+                const { input } = run;
+                if (
+                  input.operation === 'image' &&
+                  article &&
+                  input.expectedRevision !== article.revision
+                ) {
+                  openOperation({
+                    kind: 'ai',
+                    article,
+                    input: {
+                      ...input,
+                      expectedRevision: article.revision,
+                      requestId: crypto.randomUUID(),
+                    },
+                  });
+                } else if (
+                  input.operation === 'rewrite' &&
+                  article &&
+                  input.expectedRevision !== article.revision
+                ) {
+                  setRewriteDraft((current) =>
+                    current?.articleId === article.id &&
+                    current.instructions.trim()
+                      ? current
+                      : {
+                          articleId: article.id,
+                          instructions: input.instructions,
+                        },
+                  );
+                  surface.current
+                    ?.querySelector<HTMLElement>('[data-brand-media-rewrite]')
+                    ?.focus();
+                } else {
+                  void startAi({ ...input, requestId: crypto.randomUUID() });
+                }
+              }
+            : undefined
         }
         open={
           !inArticle && run.articleId && run.input.operation === 'draft'
             ? () => openArticle(run.articleId!)
             : undefined
         }
-      />
+      >
+        {inArticle &&
+          article &&
+          run.state === 'conflict' &&
+          (run.input.operation === 'draft' ||
+            run.input.operation === 'rewrite') &&
+          brandMediaAiArticle(run) === article.id && (
+            <BrandMediaAiHistory
+              articleId={article.id}
+              client={articleClient}
+              runId={run.id}
+              unavailable={panel.returnToChat}
+              sourceDenied={denyArticle}
+            />
+          )}
+      </BrandMediaAiStatus>
     );
   }
 
-  return (
-    <main
-      className={css.surface}
-      aria-label="品牌自媒体工作区"
-      data-employee-brand-media
+  const opening =
+    !entered &&
+    !context?.error &&
+    !collection?.error &&
+    (!context?.data || !list);
+
+  const content = (
+    <div
+      className={css['scroll-area']}
+      id={'brand-' + tab}
+      role="tabpanel"
+      aria-labelledby={'brand-' + tab + '-tab'}
     >
-      <header className={css['surface-header']}>
-        <Button
-          ref={back}
-          size="sm"
-          icon={<IconChevronLeftOutlineRegular size={16} />}
-          onClick={() => panel.returnToChat()}
-        >
-          返回聊天
-        </Button>
-        <h1>
-          <span className={css['brand-icon']} aria-hidden="true">
-            文
-          </span>
-          品牌自媒体
-        </h1>
-        <SegmentedTabs
-          items={tabs}
-          value={tab}
-          onChange={changeTab}
-          label="品牌自媒体工作区"
-          className={css.navigation}
+      {tab === 'topics' && (
+        <div className={css['section-bar']}>
+          <small>{topics ? topics.length + ' 个选题' : '选题'}</small>
+          {topicActions}
+        </div>
+      )}
+      {ai.error && !operation && (
+        <BrandMediaReadError message={ai.error} retry={ai.refresh} />
+      )}
+      {latestAiRuns
+        .filter(
+          ({ input }) =>
+            (tab === 'topics' && input.operation === 'topics') ||
+            ((tab === 'topics' || (tab === 'articles' && !selected)) &&
+              input.operation === 'draft'),
+        )
+        .map((run) => aiStatus(run))}
+      {(context?.error || collection?.error) && (
+        <BrandMediaReadError
+          message={context?.error ?? collection?.error ?? ''}
+          retry={reload}
         />
-        <Button
-          size="sm"
-          variant="outline"
-          className={css.help}
-          icon={<IconInfoOutlineRegular size={16} />}
-          onClick={() => openOperation({ kind: 'help' })}
-        >
-          使用说明
-        </Button>
-      </header>
-      <div
-        className={css['scroll-area']}
-        id={'brand-' + tab}
-        role="tabpanel"
-        aria-labelledby={'brand-' + tab + '-tab'}
-      >
-        {tab === 'topics' && (
-          <div className={css['section-bar']}>
-            <small>{topics ? topics.length + ' 个选题' : '选题'}</small>
-            {topicActions}
-          </div>
-        )}
-        {ai.error && !operation && (
-          <BrandMediaReadError message={ai.error} retry={ai.refresh} />
-        )}
-        {latestAiRuns
-          .filter(
-            ({ input }) =>
-              (tab === 'topics' && input.operation === 'topics') ||
-              ((tab === 'topics' || (tab === 'articles' && !selected)) &&
-                input.operation === 'draft'),
-          )
-          .map((run) => aiStatus(run))}
-        {(context?.error || collection?.error) && (
-          <BrandMediaReadError
-            message={context?.error ?? collection?.error ?? ''}
-            retry={reload}
-          />
-        )}
-        {notice && (
-          <p className={css.notice} role="status">
-            {notice}
-          </p>
-        )}
-        {!operation && error && <BrandMediaReadError message={error} />}
-        {!collection && (
-          <p className={css.empty} role="status">
-            <TextShimmer active>正在加载品牌自媒体…</TextShimmer>
-          </p>
-        )}
-        {list?.view === 'calendar' && (
-          <BrandCalendar
-            records={list.items}
-            month={month}
-            now={now}
-            timezone={timezone}
-            setMonth={setMonth}
-            openArticle={openArticle}
-          />
-        )}
-        {tab === 'topics' && topics && (
-          <>
-            {topics.length ? (
-              topics.map((topic) => (
-                <article
-                  key={topic.id}
-                  aria-label={topic.candidate.title}
-                  className={`${css['topic-row']} ${css['section-bar']}`}
-                >
-                  <div>
-                    <strong>{topic.candidate.title}</strong>
-                    <p>{topic.candidate.summary}</p>
-                    {topic.sourceRunId === null && (
-                      <small>{platforms[topic.publicationPlatform]}</small>
-                    )}
-                  </div>
-                  <span className={css.actions}>
-                    {loginSessionId && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={ai.runs.some(
-                          (run) =>
-                            run.input.operation === 'draft' &&
-                            run.input.topicId === topic.id &&
-                            brandMediaAiActive(run),
-                        )}
-                        onClick={() =>
-                          openOperation({
-                            kind: 'ai',
-                            title: topic.candidate.title,
-                            savedReferences: topic.references,
-                            input: {
-                              operation: 'draft',
-                              topicId: topic.id,
-                              expectedRevision: topic.revision,
-                              instructions: '',
-                              requestId: crypto.randomUUID(),
-                            },
-                          })
-                        }
-                      >
-                        AI 撰稿
-                      </Button>
-                    )}
+      )}
+      {notice && (
+        <p className={css.notice} role="status">
+          {notice}
+        </p>
+      )}
+      {!operation && error && <BrandMediaReadError message={error} />}
+      {!collection && (
+        <p className={css.empty} role="status">
+          <TextShimmer active>正在加载品牌自媒体…</TextShimmer>
+        </p>
+      )}
+      {list?.view === 'calendar' && (
+        <BrandCalendar
+          records={list.items}
+          month={month}
+          now={now}
+          timezone={timezone}
+          setMonth={setMonth}
+          openArticle={openArticle}
+        />
+      )}
+      {tab === 'topics' && topics && (
+        <>
+          {topics.length ? (
+            topics.map((topic) => (
+              <article
+                key={topic.id}
+                aria-label={topic.candidate.title}
+                className={`${css['topic-row']} ${css['section-bar']}`}
+              >
+                <div>
+                  <strong>{topic.candidate.title}</strong>
+                  <p>{topic.candidate.summary}</p>
+                  {topic.sourceRunId === null && (
+                    <small>{platforms[topic.publicationPlatform]}</small>
+                  )}
+                </div>
+                <span className={css.actions}>
+                  {loginSessionId && (
                     <Button
                       size="sm"
-                      ref={
-                        savedTopic?.id === topic.id
-                          ? savedTopicAction
-                          : undefined
-                      }
                       variant="outline"
+                      disabled={ai.runs.some(
+                        (run) =>
+                          run.input.operation === 'draft' &&
+                          run.input.topicId === topic.id &&
+                          brandMediaAiActive(run),
+                      )}
                       onClick={() =>
                         openOperation({
-                          kind: 'topic',
-                          topic,
-                          requestId: crypto.randomUUID(),
+                          kind: 'ai',
+                          title: topic.candidate.title,
+                          savedReferences: topic.references,
+                          input: {
+                            operation: 'draft',
+                            topicId: topic.id,
+                            expectedRevision: topic.revision,
+                            instructions: '',
+                            requestId: crypto.randomUUID(),
+                          },
                         })
                       }
                     >
-                      创建稿件
-                    </Button>
-                  </span>
-                </article>
-              ))
-            ) : (
-              <div className={`${css.empty} ${css['topic-empty']}`}>
-                <strong>还没有选题</strong>
-                {loginSessionId && (
-                  <p>让 AI 起草一组选题，或保存你自己的想法。</p>
-                )}
-              </div>
-            )}
-            {topicList?.nextCursor && (
-              <Button
-                onClick={() => setCursor(topicList.nextCursor ?? undefined)}
-              >
-                下一页
-              </Button>
-            )}
-          </>
-        )}
-        {tab === 'topics' && cursor && (
-          <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
-        )}
-        {tab === 'articles' && (
-          <div
-            className={`${css['article-workspace']} ${selected ? css['has-detail'] : ''}`}
-          >
-            <div className={css['article-list']}>
-              <div className={`${css['section-bar']} ${css.channels}`}>
-                {filters.map((value) => {
-                  const counts = list?.view === 'articles' && list.counts;
-                  const count =
-                    counts &&
-                    (value === 'all'
-                      ? counts.draft + counts.scheduled + counts.published
-                      : counts[value]);
-                  return (
-                    <Button
-                      ref={filter === value ? activeFilter : undefined}
-                      size="sm"
-                      variant={filter === value ? 'outline' : 'ghost'}
-                      aria-pressed={filter === value}
-                      key={value}
-                      onClick={() => {
-                        setFilter(value);
-                        setCursor(undefined);
-                        setSelected(undefined);
-                      }}
-                    >
-                      {value === 'all' ? '全部' : names[value]}
-                      {typeof count === 'number' && ' ' + count}
-                    </Button>
-                  );
-                })}
-              </div>
-              {list?.view === 'articles' && (
-                <>
-                  {list.items.length ? (
-                    list.items.map((item) => (
-                      <div
-                        className={css['article-row']}
-                        key={item.id}
-                        data-selected={selected === item.id}
-                      >
-                        <Button
-                          className={css['record-button']}
-                          aria-pressed={selected === item.id}
-                          onClick={(event) =>
-                            openArticle(item.id, event.currentTarget)
-                          }
-                        >
-                          {item.title}
-                        </Button>
-                        <PublicationTag state={item.publication.state} />
-                        <small>
-                          {new Intl.DateTimeFormat('zh-CN', {
-                            month: 'numeric',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            timeZone: timezone,
-                          }).format(
-                            new Date(
-                              item.publication.schedule?.plannedAt ??
-                                item.updatedAt,
-                            ),
-                          )}
-                        </small>
-                      </div>
-                    ))
-                  ) : (
-                    <p className={css.empty}>还没有文章。</p>
-                  )}
-                  {cursor && (
-                    <Button onClick={() => setCursor(undefined)}>
-                      返回第一页
+                      AI 撰稿
                     </Button>
                   )}
-                  {list.nextCursor && (
-                    <Button
-                      onClick={() => setCursor(list.nextCursor ?? undefined)}
-                    >
-                      下一页
-                    </Button>
-                  )}
-                </>
+                  <Button
+                    size="sm"
+                    data-brand-media-created-topic={
+                      savedTopic?.id === topic.id ? '' : undefined
+                    }
+                    variant="outline"
+                    onClick={() =>
+                      openOperation({
+                        kind: 'topic',
+                        topic,
+                        requestId: crypto.randomUUID(),
+                      })
+                    }
+                  >
+                    创建稿件
+                  </Button>
+                </span>
+              </article>
+            ))
+          ) : (
+            <div className={`${css.empty} ${css['topic-empty']}`}>
+              <strong>还没有选题</strong>
+              {loginSessionId && (
+                <p>让 AI 起草一组选题，或保存你自己的想法。</p>
               )}
             </div>
-            {selected && !article && (
-              <div className={css.empty}>
-                <Button
-                  className={css['mobile-back']}
-                  onClick={() => setSelected(undefined)}
-                >
-                  文章库
-                </Button>
-                {detail?.error ? (
-                  <BrandMediaReadError message={detail.error} retry={reload} />
+          )}
+          {topicList?.nextCursor && (
+            <Button
+              onClick={() => setCursor(topicList.nextCursor ?? undefined)}
+            >
+              下一页
+            </Button>
+          )}
+        </>
+      )}
+      {tab === 'topics' && cursor && (
+        <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
+      )}
+      {tab === 'articles' && (
+        <div
+          className={`${css['article-workspace']} ${selected ? css['has-detail'] : ''}`}
+        >
+          <div className={css['article-list']}>
+            <div className={`${css['section-bar']} ${css.channels}`}>
+              {filters.map((value) => {
+                const counts = list?.view === 'articles' && list.counts;
+                const count =
+                  counts &&
+                  (value === 'all'
+                    ? counts.draft + counts.scheduled + counts.published
+                    : counts[value]);
+                return (
+                  <Button
+                    data-brand-media-filter={filter === value ? '' : undefined}
+                    size="sm"
+                    variant={filter === value ? 'installed' : 'outline'}
+                    aria-pressed={filter === value}
+                    key={value}
+                    onClick={() => {
+                      setFilter(value);
+                      setCursor(undefined);
+                      setSelected(undefined);
+                    }}
+                  >
+                    {value === 'all' ? '全部' : names[value]}
+                    {typeof count === 'number' && ' ' + count}
+                  </Button>
+                );
+              })}
+            </div>
+            {list?.view === 'articles' && (
+              <>
+                {list.items.length ? (
+                  list.items.map((item) => (
+                    <div
+                      className={css['article-row']}
+                      key={item.id}
+                      data-selected={selected === item.id}
+                    >
+                      <Button
+                        className={css['record-button']}
+                        aria-pressed={selected === item.id}
+                        onClick={(event) =>
+                          openArticle(item.id, event.currentTarget)
+                        }
+                      >
+                        {item.title}
+                      </Button>
+                      <PublicationTag state={item.publication.state} />
+                      <small>
+                        {new Intl.DateTimeFormat('zh-CN', {
+                          month: 'numeric',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          timeZone: timezone,
+                        }).format(
+                          new Date(
+                            item.publication.schedule?.plannedAt ??
+                              item.updatedAt,
+                          ),
+                        )}
+                      </small>
+                    </div>
+                  ))
                 ) : (
-                  <p role="status">
-                    <TextShimmer active>正在读取稿件…</TextShimmer>
-                  </p>
+                  <p className={css.empty}>还没有文章。</p>
                 )}
-              </div>
-            )}
-            {article && (
-              <ArticleDetail
-                key={article.id}
-                article={article}
-                client={client}
-                panel={panel}
-                aiEnabled={Boolean(loginSessionId)}
-                aiRuns={latestAiRuns.filter(
-                  (run) =>
-                    run.articleId === article.id ||
-                    ('articleId' in run.input &&
-                      run.input.articleId === article.id),
+                {cursor && (
+                  <Button onClick={() => setCursor(undefined)}>
+                    返回第一页
+                  </Button>
                 )}
-                aiStatus={(run) => aiStatus(run, true)}
-                rewrite={(instructions) =>
-                  ai.start({
-                    operation: 'rewrite',
-                    articleId: article.id,
-                    expectedRevision: article.revision,
-                    instructions,
-                    requestId: crypto.randomUUID(),
-                  })
-                }
-                addImage={() =>
-                  openOperation({
-                    kind: 'ai',
-                    article,
-                    input: {
-                      operation: 'image',
-                      articleId: article.id,
-                      expectedRevision: article.revision,
-                      description: '',
-                      requestId: crypto.randomUUID(),
-                    },
-                  })
-                }
-                onBack={() => {
-                  setSelected(undefined);
-                  requestAnimationFrame(() => {
-                    const previous = focusArticle.current;
-                    (previous?.isConnected
-                      ? previous
-                      : activeFilter.current
-                    )?.focus({ preventScroll: true });
-                  });
-                }}
-                schedule={() =>
-                  openOperation({
-                    kind: 'schedule',
-                    article,
-                    value: scheduledTime(article.publication, timezone),
-                    requestId: crypto.randomUUID(),
-                  })
-                }
-                upload={(media) =>
-                  openOperation({
-                    kind: 'upload',
-                    article,
-                    media,
-                    requestId: crypto.randomUUID(),
-                  })
-                }
-              />
+                {list.nextCursor && (
+                  <Button
+                    onClick={() => setCursor(list.nextCursor ?? undefined)}
+                  >
+                    下一页
+                  </Button>
+                )}
+              </>
             )}
           </div>
-        )}
-      </div>
+          {selected && !article && (
+            <div className={css.empty}>
+              <Button
+                className={css['mobile-back']}
+                onClick={() => setSelected(undefined)}
+              >
+                文章库
+              </Button>
+              {deniedArticle && deniedArticle.view === visibleArticle ? (
+                <BrandMediaReadError
+                  message={deniedArticle.message}
+                  retry={() => setSelected(selected, true)}
+                />
+              ) : detail?.error ? (
+                <BrandMediaReadError message={detail.error} retry={reload} />
+              ) : (
+                <p role="status">
+                  <TextShimmer active>正在读取稿件…</TextShimmer>
+                </p>
+              )}
+            </div>
+          )}
+          {article && (
+            <ArticleDetail
+              key={article.id}
+              article={article}
+              client={articleClient}
+              panel={articlePanel}
+              fileAccess={fileAccess}
+              sourceDenied={denyArticle}
+              aiEnabled={Boolean(loginSessionId)}
+              aiRuns={latestAiRuns.filter(
+                (run) => brandMediaAiArticle(run) === article.id,
+              )}
+              aiStatus={(run) => aiStatus(run, true)}
+              articleReceipts={articleReceipts}
+              imageRun={imageRun}
+              instructions={
+                rewriteDraft?.articleId === article.id
+                  ? rewriteDraft.instructions
+                  : ''
+              }
+              setInstructions={(instructions) =>
+                setRewriteDraft({ articleId: article.id, instructions })
+              }
+              rewrite={async (instructions) => {
+                const submitted = rewriteDraft;
+                const accepted = await ai.start({
+                  operation: 'rewrite',
+                  articleId: article.id,
+                  expectedRevision: article.revision,
+                  instructions,
+                  requestId: crypto.randomUUID(),
+                });
+                if (accepted)
+                  setRewriteDraft((current) =>
+                    current === submitted ? undefined : current,
+                  );
+              }}
+              addImage={() =>
+                openOperation({
+                  kind: 'ai',
+                  article,
+                  input: ai.unknownImages.get(article.id) ?? {
+                    operation: 'image',
+                    articleId: article.id,
+                    expectedRevision: article.revision,
+                    description: '',
+                    requestId: crypto.randomUUID(),
+                  },
+                })
+              }
+              onBack={() => {
+                setSelected(undefined);
+                setRewriteDraft(undefined);
+                requestAnimationFrame(() => {
+                  const previous = focusArticle.current;
+                  (previous?.isConnected
+                    ? previous
+                    : surface.current?.querySelector<HTMLButtonElement>(
+                        '[data-brand-media-filter]',
+                      )
+                  )?.focus({ preventScroll: true });
+                });
+              }}
+              schedule={() =>
+                openOperation({
+                  kind: 'schedule',
+                  article,
+                  value: scheduledTime(article.publication, timezone),
+                  requestId: crypto.randomUUID(),
+                })
+              }
+              upload={(media, manualOnly) =>
+                openOperation({
+                  kind: 'upload',
+                  article,
+                  media,
+                  manualOnly,
+                  requestId: crypto.randomUUID(),
+                })
+              }
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <main
+      ref={surface}
+      onKeyDownCapture={(event) => {
+        if (event.key !== 'Escape' && event.key !== 'Enter') return;
+        const composing = composition.current?.guards(event.nativeEvent);
+        if (composing) {
+          event.stopPropagation();
+          if (event.key === 'Enter') event.preventDefault();
+        } else if (event.key === 'Escape' && event.repeat) {
+          event.stopPropagation();
+          event.preventDefault();
+        }
+      }}
+      className={css.surface}
+      aria-label="品牌自媒体工作区"
+      data-employee-brand-media={opening ? undefined : ''}
+      data-employee-brand-media-opening={opening ? '' : undefined}
+      data-employee-brand-media-ready={context?.data && list ? '' : undefined}
+    >
+      <BrandMediaHeader
+        tab={tab}
+        onTab={opening ? undefined : changeTab}
+        onBack={() => panel.returnToChat()}
+        onHelp={opening ? undefined : () => openOperation({ kind: 'help' })}
+      />
+      {opening ? <BrandMediaLoading /> : content}
       {operation && (
-        <Modal
-          open
+        <BrandMediaDialog
+          busy={busy}
           title={operationTitle}
           closeLabel={
             operation.kind === 'help' ? '关闭使用说明' : '关闭' + operationTitle
           }
           onClose={closeOperation}
+          resolveReturnFocus={resolveOperationFocus}
           footer={
             operation.kind === 'help' ? (
               <Button data-modal-autofocus onClick={closeOperation}>
@@ -1563,6 +2090,7 @@ export function EmployeeBrandMediaWorkspace({
                 input={operation.input}
                 title={operation.title}
                 disabled={busy}
+                lockInput={retryingImage}
                 onChange={(input) => setOperation({ ...operation, input })}
                 upload={
                   operation.article &&
@@ -1630,7 +2158,7 @@ export function EmployeeBrandMediaWorkspace({
                   />
                   {operation.file && (
                     <span className={css['reference-chip']}>
-                      <Tag tone="info">{operation.file.name}</Tag>
+                      <Badge>{operation.file.name}</Badge>
                       <Button
                         size="sm"
                         disabled={busy}
@@ -1651,8 +2179,9 @@ export function EmployeeBrandMediaWorkspace({
                   )}
                   {operation.referenceSource && (
                     <>
-                      <SegmentedTabs
+                      <BrandMediaTabs
                         label="AI 参考资料来源"
+                        disabled={busy}
                         value={operation.referenceSource}
                         onChange={(referenceSource) =>
                           setOperation({ ...operation, referenceSource })
@@ -1804,8 +2333,9 @@ export function EmployeeBrandMediaWorkspace({
           {operation.kind === 'upload' && (
             <>
               {operation.media === 'reference' && (
-                <SegmentedTabs
+                <BrandMediaTabs
                   label="参考资料来源"
+                  disabled={busy}
                   value={operation.referenceSource ?? 'enterprise'}
                   onChange={(referenceSource) =>
                     setOperation({ ...operation, referenceSource })
@@ -1854,31 +2384,34 @@ export function EmployeeBrandMediaWorkspace({
                     'aria-labelledby': 'brand-reference-upload-tab',
                   })}
                 >
-                  {operation.media === 'image' && loginSessionId && (
-                    <div className={css['dialog-tabs']}>
-                      <Button
-                        size="sm"
-                        onClick={() =>
-                          openOperation({
-                            kind: 'ai',
-                            article: operation.article,
-                            input: {
-                              operation: 'image',
-                              articleId: operation.article.id,
-                              expectedRevision: operation.article.revision,
-                              description: '',
-                              requestId: crypto.randomUUID(),
-                            },
-                          })
-                        }
-                      >
-                        让 Rice 生成
-                      </Button>
-                      <Button size="sm" aria-pressed="true">
-                        自己上传
-                      </Button>
-                    </div>
-                  )}
+                  {operation.media === 'image' &&
+                    loginSessionId &&
+                    !operation.manualOnly &&
+                    canGenerateImage(operation.article.id) && (
+                      <div className={css['dialog-tabs']}>
+                        <Button
+                          size="sm"
+                          onClick={() =>
+                            openOperation({
+                              kind: 'ai',
+                              article: operation.article,
+                              input: {
+                                operation: 'image',
+                                articleId: operation.article.id,
+                                expectedRevision: operation.article.revision,
+                                description: '',
+                                requestId: crypto.randomUUID(),
+                              },
+                            })
+                          }
+                        >
+                          让 Rice 生成
+                        </Button>
+                        <Button size="sm" aria-pressed="true">
+                          自己上传
+                        </Button>
+                      </div>
+                    )}
                   <input
                     ref={picker}
                     hidden
@@ -1914,12 +2447,12 @@ export function EmployeeBrandMediaWorkspace({
           {(error || (operation.kind === 'ai' && ai.error)) && (
             <BrandMediaReadError message={error || ai.error} />
           )}
-          {needsRevision && latestArticle && (
+          {(needsRevision || imageNeedsRevision) && latestArticle && (
             <Button variant="outline" onClick={adoptRevision}>
               按最新版本继续
             </Button>
           )}
-        </Modal>
+        </BrandMediaDialog>
       )}
     </main>
   );
@@ -1929,12 +2462,14 @@ function AiFields({
   input,
   title,
   disabled,
+  lockInput,
   onChange,
   upload,
 }: {
   input: AiDialog;
   title?: string;
   disabled: boolean;
+  lockInput: boolean;
   onChange: (input: AiDialog) => void;
   upload?: () => void;
 }) {
@@ -1970,7 +2505,7 @@ function AiFields({
           rows={4}
           value={value}
           maxLength={input.operation === 'image' ? 4000 : 8000}
-          disabled={disabled}
+          disabled={disabled || lockInput}
           onChange={(event) => {
             const value = event.target.value;
             const requestId = crypto.randomUUID();

@@ -112,6 +112,39 @@ it('keeps record conflicts actionable while a rejected grant invalidates the cal
   );
 });
 
+it('treats a successful selection without text capability as withdrawn', async () => {
+  const { client, fetcher, scope } = setup();
+  const pin = {
+    origin: 'reference' as const,
+    sourceId: randomUUID(),
+    revisionId: randomUUID(),
+  };
+  const checksum = 'sha256:' + 'a'.repeat(64);
+  const response = (text: boolean) =>
+    Response.json({
+      viewerId: scope.personId,
+      workspaceId: scope.workspaceId,
+      selection: {
+        sourceId: pin.sourceId,
+        revisionId: pin.revisionId,
+        revision: 1,
+        ownership: { scope: 'company', organizationId: scope.organizationId },
+        fileName: '活动指南.txt',
+        purpose: '',
+        checksum,
+        digest: checksum,
+      },
+      readCapabilities: { text, image: false, archive: false },
+    });
+  fetcher
+    .mockResolvedValueOnce(response(false))
+    .mockResolvedValueOnce(response(true));
+  await expect(client.referenceName(pin)).rejects.toMatchObject({
+    referenceRevisionIds: [pin.revisionId],
+  });
+  await expect(client.referenceName(pin)).resolves.toBe('活动指南.txt · v1');
+});
+
 it.each(['server', 'carrier'] as const)(
   'settles a split ready event and cleans up on %s close',
   async (by) => {

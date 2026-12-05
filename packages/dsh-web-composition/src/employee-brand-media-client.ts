@@ -19,6 +19,7 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { ReferenceSelectionUnavailableError } from '../../../apps/web/lib/chatflow/reference-selection';
 import { createSseDataConsumer } from '../../../apps/web/app/chatflow/sse-data-consumer';
 import { parseArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
 import {
@@ -129,11 +130,13 @@ export function createEmployeeBrandMediaClient(
     path: string,
     body?: unknown,
     query = new URLSearchParams(selections),
+    reader?: AbortSignal,
   ) {
+    const active = reader ? AbortSignal.any([signal, reader]) : signal;
     const data: unknown = await (
-      await call(`${root}${path}?${query}`, signal, body)
+      await call(`${root}${path}?${query}`, active, body)
     ).json();
-    signal.throwIfAborted();
+    active.throwIfAborted();
     return data;
   }
 
@@ -159,25 +162,29 @@ export function createEmployeeBrandMediaClient(
       result.selection.revisionId !== revision.revisionId ||
       !result.readCapabilities?.text
     )
-      throw Error('企业资料的版本或读取权限已变化，请重新选择。');
+      throw new ReferenceSelectionUnavailableError([revision.revisionId]);
     return result.selection;
   }
 
-  async function fileInfo(file: { objectId: string; checksum: string }) {
+  async function fileInfo(
+    file: { objectId: string; checksum: string },
+    reader?: AbortSignal,
+  ) {
     const objectId = UuidSchema.parse(file.objectId);
+    const active = reader ? AbortSignal.any([signal, reader]) : signal;
     const query = new URLSearchParams({ workspaceId: scope.workspaceId });
     const result = fileMetadata.parse(
       await (
-        await call(`/api/v1/workbench/files/${objectId}?${query}`, signal)
+        await call(`/api/v1/workbench/files/${objectId}?${query}`, active)
       ).json(),
     );
-    signal.throwIfAborted();
+    active.throwIfAborted();
     if (
       result.viewerId !== scope.personId ||
       result.objectId !== objectId ||
       result.checksum !== file.checksum
     )
-      throw Error('当前版本的文件不可用。');
+      throw new EmployeeBrandMediaRequestError(409, '当前版本的文件不可用。');
     return result;
   }
 
@@ -211,7 +218,7 @@ export function createEmployeeBrandMediaClient(
     async aiRuns() {
       return z.array(BrandMediaAiRunSchema).parse(await json('/ai'));
     },
-    async aiArticleReceipts(articleId: string) {
+    async aiArticleReceipts(articleId: string, reader?: AbortSignal) {
       const query = new URLSearchParams({
         ...selections,
         articleId,
@@ -219,7 +226,7 @@ export function createEmployeeBrandMediaClient(
       });
       return z
         .array(BrandMediaAiRunSchema)
-        .parse(await json('/ai', undefined, query));
+        .parse(await json('/ai', undefined, query, reader));
     },
     async aiConflicts(articleId: string, before?: string) {
       const query = new URLSearchParams({ ...selections, articleId });
@@ -244,10 +251,12 @@ export function createEmployeeBrandMediaClient(
         ),
       );
     },
-    async context() {
-      return BrandMediaWorkspaceContextSchema.parse(await json('/context'));
+    async context(reader?: AbortSignal) {
+      return BrandMediaWorkspaceContextSchema.parse(
+        await json('/context', undefined, undefined, reader),
+      );
     },
-    async read(input: WithoutScope<BrandMediaReadInput>) {
+    async read(input: WithoutScope<BrandMediaReadInput>, reader?: AbortSignal) {
       const query = new URLSearchParams(selections);
       const fields = BrandMediaReadInputSchema.parse({
         ...input,
@@ -266,7 +275,7 @@ export function createEmployeeBrandMediaClient(
           );
       }
       const data = BrandMediaWorkspaceReadResultSchema.parse(
-        await json('', undefined, query),
+        await json('', undefined, query, reader),
       );
       if (data.view !== input.view) throw Error('品牌自媒体读取的视图已变化。');
       return data;
