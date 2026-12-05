@@ -363,10 +363,9 @@ export class PersonVmDiskPool {
   private async capacity(
     signal: AbortSignal,
     options: PersonVmDiskPoolOptions,
-    { preflight = false } = {},
+    { retryPreflightErrors = false } = {},
   ) {
-    const readLedger = () =>
-      preflight ? this.readStockLedger(signal) : this.ledger.read(signal);
+    const readLedger = () => this.readStockLedger(signal, retryPreflightErrors);
     let { slots } = await readLedger();
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const inventory = slots.flatMap(({ entry }) =>
@@ -388,7 +387,9 @@ export class PersonVmDiskPool {
         measured = await options.platform.readCapacity(inventory, signal);
       } catch (cause) {
         if (!(cause instanceof DiskPoolInventoryMismatch))
-          throw preflight ? stockInspectionError(cause, signal) : cause;
+          throw retryPreflightErrors
+            ? stockInspectionError(cause, signal)
+            : cause;
         mismatch = cause;
       }
       const latest = (await readLedger()).slots;
@@ -490,6 +491,7 @@ export class PersonVmDiskPool {
     fill: DiskPoolLock,
     options: PersonVmDiskPoolOptions,
     foregroundStarting: () => Promise<boolean>,
+    retryPreflightErrors: boolean,
   ) {
     const entry = reservation.entry!;
     const active = fill.signal;
@@ -516,7 +518,9 @@ export class PersonVmDiskPool {
       active.throwIfAborted();
     };
     try {
-      const check = await this.capacity(active, options, { preflight: true });
+      const check = await this.capacity(active, options, {
+        retryPreflightErrors,
+      });
       await checkpoint();
       if (check.availableBytes < minimumFreeBytes + reserveBytes)
         throw new DiskPoolBudgetExceeded(check);
@@ -697,29 +701,45 @@ export class PersonVmDiskPool {
     return 'continue' as const;
   }
 
-  private async readStockLedger(signal: AbortSignal) {
+  private async readStockLedger(
+    signal: AbortSignal,
+    retryPreflightErrors: boolean,
+  ) {
     try {
       return await this.ledger.read(signal);
     } catch (cause) {
-      throw stockInspectionError(cause, signal);
+      throw retryPreflightErrors ? stockInspectionError(cause, signal) : cause;
     }
   }
 
   /** Confirm the durable stock state after the local refill loop is paused. */
   async checkRefillSettled(signal: AbortSignal) {
     const settled = await this.locks.withLock('fill', signal, async (fill) => {
-      const { slots } = await this.readStockLedger(fill.signal);
-      await fill.assertOwned();
+      const { slots } = await this.readStockLedger(fill.signal, true);
       // A failed seed can leave an anonymous disk in quarantine even when
       // the refill loop can retry other slots.
-      return !slots.some(
-        ({ entry }) => entry?.state === 'quarantined' || unsettledFill(entry),
-      );
+      if (
+        slots.some(
+          ({ entry }) => entry?.state === 'quarantined' || unsettledFill(entry),
+        )
+      )
+        return false;
+      // A parked refill has no current capacity observation. Check the
+      // existing anonymous image inventory before confirming the receipt.
+      if (this.options)
+        await this.capacity(fill.signal, this.options, {
+          retryPreflightErrors: true,
+        });
+      await fill.assertOwned();
+      return true;
     });
     return settled === true;
   }
 
-  async refill(signal: AbortSignal): Promise<DiskPoolRefill> {
+  async refill(
+    signal: AbortSignal,
+    { retryPreflightErrors = false } = {},
+  ): Promise<DiskPoolRefill> {
     const options = this.options;
     if (!options) return 'settled';
     const delayed = () => {
@@ -735,7 +755,10 @@ export class PersonVmDiskPool {
         const active = fill.signal;
         const foregroundStarting = async () =>
           this.foreground > 0 || (await fill.foregroundStarting());
-        const snapshot = await this.readStockLedger(active);
+        const snapshot = await this.readStockLedger(
+          active,
+          retryPreflightErrors,
+        );
         if (snapshot.slots.some(({ entry }) => unsettledFill(entry))) {
           this.observe({ event: 'interrupted-fill' });
           return 'retry';
@@ -748,7 +771,7 @@ export class PersonVmDiskPool {
         );
         const capacity =
           options.targetReadyDisks !== undefined && ready.length
-            ? await this.capacity(active, options, { preflight: true })
+            ? await this.capacity(active, options, { retryPreflightErrors })
             : undefined;
         if (
           capacity &&
@@ -798,7 +821,7 @@ export class PersonVmDiskPool {
           }
           const initial =
             (!retire && capacity) ||
-            (await this.capacity(active, options, { preflight: true }));
+            (await this.capacity(active, options, { retryPreflightErrors }));
           if (
             initial.availableBytes <
             options.minimumFreeBytes + options.reserveBytes
@@ -816,7 +839,10 @@ export class PersonVmDiskPool {
           active,
           async (lock) => {
             if (this.foreground) return null;
-            const { slots } = await this.readStockLedger(lock.signal);
+            const { slots } = await this.readStockLedger(
+              lock.signal,
+              retryPreflightErrors,
+            );
             if (this.foreground) return null;
             if (slots.some(({ entry }) => unsettledFill(entry))) {
               this.observe({ event: 'interrupted-fill' });
@@ -867,6 +893,7 @@ export class PersonVmDiskPool {
             fill,
             options,
             foregroundStarting,
+            retryPreflightErrors,
           );
         return this.foreground ? delayed() : 'retry';
       },

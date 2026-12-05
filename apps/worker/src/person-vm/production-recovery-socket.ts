@@ -38,6 +38,7 @@ export async function openProductionRecoverySocket(input: {
     drain(
       context: RequestContext,
       signal: AbortSignal,
+      onAuthorized?: () => void,
     ): Promise<Readonly<{ stopped: number; expiresAt: string }>>;
     claimShutdown?(
       context: RequestContext,
@@ -100,23 +101,19 @@ export async function openProductionRecoverySocket(input: {
         })
         .end(value && JSON.stringify(value));
     }
+    // Both authentication reads stay owned until they settle. Bound their
+    // reply and prevent a late result from starting maintenance.
+    const waitingForAuth =
+      deadline &&
+      addAbortListener(deadline, () =>
+        writeStatus(409, { code: 'DRAIN_AUTH_TIMEOUT' }),
+      );
+    const onAuthorized = () => waitingForAuth?.[Symbol.dispose]();
     const work = (async () => {
-      // The authentication query owns its database read until it settles.
-      // Bound the reply and prevent a late result from starting maintenance.
-      const waitingForAuth =
-        deadline &&
-        addAbortListener(deadline, () =>
-          writeStatus(409, { code: 'DRAIN_AUTH_TIMEOUT' }),
-        );
-      let context: RequestContext | null;
-      try {
-        context = token
-          ? await ((shutdown ?? upgrade)?.authenticate(token) ??
-              input.authenticate(token))
-          : null;
-      } finally {
-        waitingForAuth?.[Symbol.dispose]();
-      }
+      const context = token
+        ? await ((shutdown ?? upgrade)?.authenticate(token) ??
+            input.authenticate(token))
+        : null;
       active.throwIfAborted();
       if (!context) {
         writeStatus(401);
@@ -145,7 +142,9 @@ export async function openProductionRecoverySocket(input: {
             setImmediate(shutdown);
             return;
           }
-          const drained = await upgrade.drain(context, active);
+          const drained = deadline
+            ? await upgrade.drain(context, active, onAuthorized)
+            : await upgrade.drain(context, active);
           deadline?.throwIfAborted();
           writeStatus(200, { ...drained, bootId: upgrade.bootId });
         } catch (error) {
@@ -168,7 +167,9 @@ export async function openProductionRecoverySocket(input: {
         const released = await input.recover(context, disconnected.signal);
         writeStatus(200, { released });
       }
-    })().catch(() => writeStatus(shutdown ? 403 : 409));
+    })()
+      .catch(() => writeStatus(shutdown ? 403 : 409))
+      .finally(onAuthorized);
     requests.add(work);
     function settled() {
       requests.delete(work);

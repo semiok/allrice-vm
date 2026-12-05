@@ -318,17 +318,29 @@ it('only drains through the private socket for the authenticated and exact Worke
   }
 });
 
-it.each(['authenticating', 'pausing stock'] as const)(
+it.each(['authenticating', 'authorizing', 'pausing stock'] as const)(
   'charges the same inbound drain budget while %s',
   async (phase) => {
     const context = modelBinding().context;
     const accepting = deferred();
     const authenticated = deferred<typeof context>();
+    const authorizing = deferred();
+    const authorized = deferred();
     const draining = deferred<AbortSignal>();
+    const didStartDrain = vi.fn();
     const deadline = new AbortController();
     const expired = new DOMException('Drain timed out', 'TimeoutError');
     const drain = vi.fn(
-      async (_context: typeof context, signal: AbortSignal) => {
+      async (
+        _context: typeof context,
+        signal: AbortSignal,
+        onAuthorized?: () => void,
+      ) => {
+        authorizing.resolve();
+        await authorized.promise;
+        signal.throwIfAborted();
+        onAuthorized?.();
+        didStartDrain();
         draining.resolve(signal);
         if (!signal.aborted) await once(signal, 'abort');
         throw new ProductionAccountDiskPoolPauseFailed(signal.reason);
@@ -380,8 +392,12 @@ it.each(['authenticating', 'pausing stock'] as const)(
       );
       await accepting.promise;
       expect(timeout).toHaveBeenCalledExactlyOnceWith(120_000);
-      if (phase === 'pausing stock') {
+      if (phase !== 'authenticating') {
         authenticated.resolve(context);
+        await authorizing.promise;
+      }
+      if (phase === 'pausing stock') {
+        authorized.resolve();
         const signal = await draining.promise;
         expect(signal.aborted).toBe(false);
       }
@@ -394,21 +410,26 @@ it.each(['authenticating', 'pausing stock'] as const)(
             : { code: 'DRAIN_AUTH_TIMEOUT' },
         ),
       });
-      if (phase === 'authenticating') {
+      if (phase !== 'pausing stock') {
         const closed = vi.fn();
         const closing = socket.close().then(closed);
         await turn();
         expect(closed).not.toHaveBeenCalled();
         authenticated.resolve(context);
+        authorized.resolve();
         await closing;
       }
     } finally {
       timeout.mockRestore();
       deadline.abort(expired);
       authenticated.resolve(context);
+      authorized.resolve();
       await socket.close();
     }
-    expect(drain).toHaveBeenCalledTimes(phase === 'pausing stock' ? 1 : 0);
+    expect(drain).toHaveBeenCalledTimes(phase === 'authenticating' ? 0 : 1);
+    expect(didStartDrain).toHaveBeenCalledTimes(
+      phase === 'pausing stock' ? 1 : 0,
+    );
   },
 );
 

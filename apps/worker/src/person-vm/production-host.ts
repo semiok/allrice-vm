@@ -268,6 +268,7 @@ export interface ProductionPersonVmHost {
   drainForUpgrade(
     context: RequestContext,
     signal: AbortSignal,
+    onAuthorized?: () => void,
   ): Promise<UpgradeDrainReceipt>;
   close(): Promise<void>;
   modelOwnerMaintenancePending(): boolean;
@@ -1906,7 +1907,8 @@ export function createProductionPersonVmHost(input: {
       if (accountWorkbench) {
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
-          refill: (signal) => diskPool.refill(signal),
+          refill: (signal) =>
+            diskPool.refill(signal, { retryPreflightErrors: true }),
           inForeground: (work) => diskPool.inForeground(work),
           checkRefillSettled: (signal) => diskPool.checkRefillSettled(signal),
           observe: (event) =>
@@ -1977,7 +1979,11 @@ export function createProductionPersonVmHost(input: {
             } as const;
           return scheduledWake.prepareStopWithWake(request, active);
         },
-        async drainForUpgrade(context: RequestContext, signal: AbortSignal) {
+        async drainForUpgrade(
+          context: RequestContext,
+          signal: AbortSignal,
+          onAuthorized?: () => void,
+        ) {
           const active = AbortSignal.any([
             signal,
             lifetime,
@@ -2001,6 +2007,8 @@ export function createProductionPersonVmHost(input: {
             current.throwIfAborted();
           };
           await authorize(active);
+          active.throwIfAborted();
+          onAuthorized?.();
           if (upgradeDraining || shutdownChecking || gracefulStop)
             throw new PersonVmError('LEASE_CONFLICT');
           if (upgradeDrained) {

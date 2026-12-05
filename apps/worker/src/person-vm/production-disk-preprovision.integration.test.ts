@@ -256,13 +256,18 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     ).diskPoolLocks(root);
     const files = new Set<string>();
     const platform = {
-      readCapacity: vi.fn(async () => {
-        return {
-          availableBytes: 100n,
-          allocatedBytes: BigInt(files.size),
-          allocatedBytesByRef: new Map([...files].map((ref) => [ref, 1n])),
-        };
-      }),
+      readCapacity: vi.fn<PersonVmDiskPoolOptions['platform']['readCapacity']>(
+        async (inventory) => {
+          const known = new Set(inventory.map(({ ref }) => ref));
+          if ([...files].some((ref) => !known.has(ref)))
+            throw new DiskPoolInventoryMismatch();
+          return {
+            availableBytes: 100n,
+            allocatedBytes: BigInt(files.size),
+            allocatedBytesByRef: new Map([...files].map((ref) => [ref, 1n])),
+          };
+        },
+      ),
       async createEncryptedDisk(ref, _signal, beforeKeyWrite) {
         await beforeKeyWrite?.();
         files.add(ref);
@@ -320,7 +325,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       );
       const owner = startProductionAccountDiskPoolRefill({
         lifetime: signal,
-        refill: (signal) => pool.refill(signal),
+        refill: (signal) => pool.refill(signal, { retryPreflightErrors: true }),
         inForeground: (work) => pool.inForeground(work),
         checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
         observe: vi.fn(),
@@ -368,7 +373,9 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         await tx`select pg_sleep(1)`;
       });
     });
-    const refill = vi.fn((signal: AbortSignal) => pool.refill(signal));
+    const refill = vi.fn((signal: AbortSignal) =>
+      pool.refill(signal, { retryPreflightErrors: true }),
+    );
     const owner = startProductionAccountDiskPoolRefill({
       lifetime: signal,
       refill,
@@ -417,7 +424,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       });
     const owner = startProductionAccountDiskPoolRefill({
       lifetime: signal,
-      refill: (signal) => pool.refill(signal),
+      refill: (signal) => pool.refill(signal, { retryPreflightErrors: true }),
       inForeground: (work) => pool.inForeground(work),
       checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
       observe: observeRefill,
@@ -457,7 +464,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       const observe = vi.fn();
       const owner = startProductionAccountDiskPoolRefill({
         lifetime: signal,
-        refill: (signal) => pool.refill(signal),
+        refill: (signal) => pool.refill(signal, { retryPreflightErrors: true }),
         inForeground: (work) => pool.inForeground(work),
         checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
         observe,
@@ -467,6 +474,9 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       try {
         await owner.pause(signal);
         await chmod(directory, 0o755);
+        await expect(pool.refill(signal)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
         const readRejected = deferred();
         const realRead = DiskPoolLedger.prototype.read;
         const read = vi
@@ -537,7 +547,8 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         const observe = vi.fn();
         owner = startProductionAccountDiskPoolRefill({
           lifetime: signal,
-          refill: (signal) => pool.refill(signal),
+          refill: (signal) =>
+            pool.refill(signal, { retryPreflightErrors: true }),
           inForeground: (work) => pool.inForeground(work),
           checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
           observe,
@@ -586,7 +597,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         .mockRejectedValueOnce(new PersonVmError('CLEANUP_INCOMPLETE'));
       const owner = startProductionAccountDiskPoolRefill({
         lifetime: signal,
-        refill: (signal) => pool.refill(signal),
+        refill: (signal) => pool.refill(signal, { retryPreflightErrors: true }),
         inForeground: (work) => pool.inForeground(work),
         checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
         observe: vi.fn(),
@@ -616,6 +627,47 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         expect((await ledger.read(signal)).slots[0]).toEqual(ready);
       } finally {
         await owner.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to confirm maintenance if an untracked stock image appears after the refill parks', async () => {
+    const { root, signal, platform, files, createPool, ledger } =
+      await stockPoolFixture();
+    const pool = createPool();
+    try {
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      const { slots } = await ledger.read(signal);
+      const ready = [...files];
+      const refill = vi.fn((signal: AbortSignal) =>
+        pool.refill(signal, { retryPreflightErrors: true }),
+      );
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill,
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
+        observe: vi.fn(),
+      });
+      try {
+        await expect(refill.mock.results[0]?.value).resolves.toBe('settled');
+        const untracked = randomUUID();
+        files.add(untracked);
+        await expect(owner.pause(signal)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+          cause: expect.any(DiskPoolInventoryMismatch),
+        });
+        expect(refill).toHaveBeenCalledOnce();
+        expect((await ledger.read(signal)).slots).toEqual(slots);
+        expect([...files]).toEqual([...ready, untracked]);
+        expect(platform.seedPublicCache).toHaveBeenCalledTimes(2);
+      } finally {
+        await expect(owner.close()).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
       }
     } finally {
       await rm(root, { recursive: true, force: true });

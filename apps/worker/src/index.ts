@@ -1176,10 +1176,10 @@ async function keepLocalShutdownMaintenance(host: ProductionPersonVmHost) {
       bootId: startup.bootId,
       authenticate: authenticatePlatformSession,
       drainTimeoutMs: host.upgradeDrainTimeoutMs,
-      drain: (context, signal) => {
+      drain: (context, signal, onAuthorized) => {
         if (shutdownProbe || stopping)
           throw new PersonVmError('LEASE_CONFLICT');
-        return host.drainForUpgrade(context, signal);
+        return host.drainForUpgrade(context, signal, onAuthorized);
       },
       async claimShutdown(context, expiresAt, signal) {
         if (shutdownProbe || stopping)
