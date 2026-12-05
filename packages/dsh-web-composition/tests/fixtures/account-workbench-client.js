@@ -12,6 +12,8 @@ window.__ModuleLoader__.load({
       'sidebarRight',
       'connection',
       'conversation',
+      'remote',
+      'remote.session',
     ],
     apply(ctx) {
       const React = require('react');
