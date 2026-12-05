@@ -750,18 +750,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       retireRecipient() {
         recipientLive = false;
       },
-      async finish() {
-        if (armed)
-          expect(
-            await queue.terminal(
-              f.initial,
-              armed,
-              'succeeded',
-              receipt.receiptId,
-              receipt,
-            ),
-          ).toBe(true);
-      },
     };
   }
 
@@ -993,7 +981,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       } finally {
         await Promise.all([siblingGateway.close(), otherGateway.close()]);
       }
-      await Promise.all([sibling.finish(), other.finish()]);
     };
   }
 

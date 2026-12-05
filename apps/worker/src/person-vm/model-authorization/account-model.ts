@@ -664,10 +664,7 @@ export function createProductionAccountModel(
           legacy: true,
         };
       }
-      if (wanted.teamGrantEpoch) {
-        // Guests without the quick preference check need the original live
-        // opening proof under the employee fence.
-        if (!readTeamReturnPreference?.checkReady) return write();
+      if (wanted.teamGrantEpoch && readTeamReturnPreference?.checkReady) {
         const preparing = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
         const read = warm
           ? readTeamReturnPreference
@@ -886,58 +883,72 @@ export function createProductionAccountModel(
     ) {
       let written: Promise<void> | undefined;
       let retrying = false;
-      await awaitAccountAuthorityRead(signal, async () => {
-        if (written) return denied();
-        if (retrying) await prepareTeamReturn(signal);
-        retrying = true;
-        await withTeamFirstWrite(
-          signal,
-          async () => {
-            const disconnected = new AbortController();
-            const active = AbortSignal.any([signal, disconnected.signal]);
-            let locked: Promise<void> | undefined;
-            try {
-              await getDatabase().begin((tx) => (locked = authorize(tx)));
-            } catch (error) {
-              disconnected.abort(error);
-              await Promise.allSettled([locked, written]);
-              throw error;
-            }
-            await written;
+      const canceled = new AbortController();
+      const responseSignal = AbortSignal.any([signal, canceled.signal]);
+      try {
+        await awaitAccountAuthorityRead(signal, async () => {
+          if (written) return denied();
+          if (retrying) await prepareTeamReturn(signal);
+          retrying = true;
+          await withTeamFirstWrite(
+            signal,
+            async () => {
+              const disconnected = new AbortController();
+              const pinned = firstWrite.getStore()?.signal;
+              const active = AbortSignal.any(
+                pinned
+                  ? [signal, disconnected.signal, pinned]
+                  : [signal, disconnected.signal],
+              );
+              let locked: Promise<void> | undefined;
+              try {
+                await getDatabase().begin((tx) => (locked = authorize(tx)));
+              } catch (error) {
+                disconnected.abort(error);
+                if (written) canceled.abort(error);
+                await Promise.allSettled([locked]);
+                throw error;
+              }
 
-            async function authorize(tx: BusinessTransaction) {
-              await boundBusinessFirstWrite(tx);
-              if (
-                !(await readPersonVmWakeRoster(
-                  tx,
-                  binding,
-                  [identity],
-                  'dispatch',
-                ))
-              )
-                return denied();
-              const assertCurrent = await lockAdmission(active, tx);
-              const [running] = await tx`select id from allrice_runs
+              async function authorize(tx: BusinessTransaction) {
+                await boundBusinessFirstWrite(tx);
+                if (
+                  !(await readPersonVmWakeRoster(
+                    tx,
+                    binding,
+                    [identity],
+                    'dispatch',
+                  ))
+                )
+                  return denied();
+                const assertCurrent = await lockAdmission(active, tx);
+                const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
               and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
               and state='running' for share`;
-              if (!running) return denied();
-              const deadline = await readDEntryLoginDispatchDeadline(
-                tx,
-                context,
-              );
-              active.throwIfAborted();
-              assertCurrent?.();
-              if (performance.now() >= deadline) return denied();
-              // The gateway calls response.write synchronously. Join any
-              // downstream drain after releasing the disclosure row locks.
-              written = write(active);
-              void written.catch(() => {});
-            }
-          },
-          false,
-        );
-      });
+                if (!running) return denied();
+                const deadline = await readDEntryLoginDispatchDeadline(
+                  tx,
+                  context,
+                );
+                active.throwIfAborted();
+                assertCurrent?.();
+                if (performance.now() >= deadline) return denied();
+                // The gateway calls response.write synchronously. Join any
+                // downstream drain after releasing the disclosure row locks.
+                written = write(responseSignal);
+                void written.catch(() => {});
+              }
+            },
+            false,
+          );
+        });
+      } catch (error) {
+        canceled.abort(error);
+        await Promise.allSettled([written]);
+        throw error;
+      }
+      await written;
     }
     async function assertTeamGrant(
       signal: AbortSignal,

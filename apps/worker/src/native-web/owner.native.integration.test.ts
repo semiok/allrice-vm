@@ -41,7 +41,10 @@ import {
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import * as NativeTransport from './transport.js';
-import { openNativeWebOwner } from './owner.js';
+import {
+  NativeAccountWriteCarrierRetired,
+  openNativeWebOwner,
+} from './owner.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
@@ -1331,7 +1334,7 @@ it
                   lifetime: f.lifetime.signal,
                   cleanupTimeoutMs: 5_000,
                 }),
-              ).rejects.toBeInstanceOf(PersonVmError);
+              ).rejects.toBeInstanceOf(NativeAccountWriteCarrierRetired);
               expect(
                 f.child.exitCode !== null || f.child.signalCode !== null,
               ).toBe(true);

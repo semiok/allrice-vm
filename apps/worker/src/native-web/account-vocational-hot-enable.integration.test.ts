@@ -2152,22 +2152,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             firstError.promise,
           ]),
         ).resolves.toBe('小蓝哥报了 14，小红妹报了 5，加总为 19。');
-        await vi.waitFor(
-          async () => {
-            expect(
-              await db`select state,native_session_id,login_session_id
+        await Promise.race([
+          firstError.promise,
+          vi.waitFor(
+            async () => {
+              expect(
+                await db`select state,native_session_id,login_session_id
             from allrice_d_entry_task_queue
             where person_id=${user} and request_id=${dEntryTeamReturnRequestId(issuedDelegation.runId)}`,
-            ).toEqual([
-              {
-                state: 'succeeded',
-                native_session_id: sessionId,
-                login_session_id: loginSessionId,
-              },
-            ]);
-          },
-          { timeout: 10_000, interval: 50 },
-        );
+              ).toEqual([
+                {
+                  state: 'succeeded',
+                  native_session_id: sessionId,
+                  login_session_id: loginSessionId,
+                },
+              ]);
+            },
+            { timeout: 10_000, interval: 50 },
+          ),
+        ]);
         const [returned] = await db`
           select q.id,q.native_message_id,q.request_id,r.state as run_state
           from allrice_d_entry_task_queue q join allrice_runs r on r.id=q.id
