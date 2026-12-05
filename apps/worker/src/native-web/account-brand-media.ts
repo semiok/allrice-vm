@@ -434,7 +434,7 @@ export function createAccountBrandMedia(
               source?.kind ?? '',
             ),
           )) &&
-        ctx.get('sessions')?.get(request.sessionId)?.snapshotEvents();
+        ctx.get('agents')?.get(request.sessionId)?.session.snapshotEvents();
       return {
         request: projectAccountBrandMediaRequest(
           request,

@@ -1706,9 +1706,7 @@ export function installAccountEmployeeToolGuard(
       (options.readToolTurn && (turn !== 'human' || request.purpose));
     const original = request;
     if (strip) {
-      const history =
-        request.sessionId &&
-        ctx.get('sessions')?.get(request.sessionId)?.snapshotEvents();
+      const history = agent?.session.snapshotEvents();
       request = withoutHumanAccountTools(
         request,
         history
