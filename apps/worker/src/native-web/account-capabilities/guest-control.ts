@@ -22,6 +22,10 @@ import {
   DEntryDelegationToolName,
 } from '../account-delegation-wire.js';
 import { nativeDelegationIssuer } from './native-proof.js';
+import {
+  accountTeamResultMeta,
+  accountTeamToolHistory,
+} from './team-history.js';
 
 type AccountGuestReverse = {
   host: DEntryAccountHostKey;
@@ -486,7 +490,21 @@ export function createAccountGuestDelegationTool(
     output: {
       schema: { type: 'object' },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
-      presentationMeta: (_args, value) => value,
+      presentationMeta: (args, value) => {
+        const roster = delegationRoster.safeParse(value);
+        const request = delegationInput.parse(args);
+        const subjects = roster.success
+          ? roster.data.colleagues.map(({ id }) => id)
+          : request.employeeInstanceId
+            ? [request.employeeInstanceId]
+            : [];
+        return accountTeamResultMeta(
+          value,
+          grantEpoch,
+          subjects,
+          roster.success,
+        );
+      },
     },
     async execute(args, { agent, callId, parent, signal }) {
       const refuse = (reason: string) => {
@@ -531,6 +549,21 @@ export function createAccountGuestDelegationTool(
         proof.rootSessionId !== agent.id
       )
         throw refuse('ORIGIN_DENIED');
+      const attested = accountTeamToolHistory.getStore();
+      const history =
+        request.operation === 'delegate' &&
+        attested?.agent === agent &&
+        attested.callId === callId
+          ? {
+              ...(attested.source.teamSubjects?.length && {
+                teamSubjects: attested.source.teamSubjects,
+              }),
+              ...(attested.source.teamReturns?.length && {
+                teamReturns: attested.source.teamReturns,
+              }),
+              subagentEpoch: attested.source.subagentEpoch,
+            }
+          : undefined;
       const result =
         request.operation === 'list' ? delegationRoster : delegationReceipt;
       for (let attempt = 0; attempt < 2 && !active.aborted; attempt++) {
@@ -549,6 +582,10 @@ export function createAccountGuestDelegationTool(
             grantEpoch,
             preferenceRevision,
             request,
+            ...(history &&
+              (history.teamSubjects?.length ||
+                history.teamReturns?.length ||
+                history.subagentEpoch) && { history }),
           },
           attemptSignal,
         ).catch(() => undefined);

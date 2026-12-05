@@ -6,6 +6,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { createScope } from '@deepseek-ai/dsh-scope';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
+import { matchesTeamReturnPreference } from './account-capabilities/native-proof.js';
 import type { z as Zod } from 'zod';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];
@@ -669,6 +670,15 @@ export function createAccountAntCollab(
     };
   }
 
+  function returnPreference(rootId: string, epoch: string) {
+    const current = read(rootId, epoch, true);
+    const legacyRevision = store?.legacyRevision?.(rootId, epoch);
+    return {
+      ...current,
+      ...(legacyRevision !== undefined && { legacyRevision }),
+    };
+  }
+
   async function readReturnPreference(
     rootId: string,
     epoch: string,
@@ -684,14 +694,9 @@ export function createAccountAntCollab(
     // The control socket can close while the durable put is still running.
     // Report an unavailable receipt until the previous value is settled.
     if (saving.has(epoch)) throw unavailable();
-    const current = read(rootId, epoch, true);
-    const legacyRevision = store.legacyRevision?.(rootId, epoch);
     // A conservative OFF import may still have a previously authorized
     // return on one old root. Writes and new tools read only the employee row.
-    return {
-      ...current,
-      ...(legacyRevision !== undefined && { legacyRevision }),
-    };
+    return returnPreference(rootId, epoch);
   }
 
   async function serialize<T>(key: string, apply: () => Promise<T>) {
@@ -743,11 +748,19 @@ export function createAccountAntCollab(
     );
   }
 
-  async function mount(rootId: string, epoch: string, signal: AbortSignal) {
+  async function mount(
+    rootId: string,
+    epoch: string,
+    signal: AbortSignal,
+    leasedEpoch?: () => string | null | undefined,
+  ) {
     await draining.get(rootId)?.joined;
     await active.waitForPreviousGrant?.(rootId, epoch);
     signal.throwIfAborted();
-    if ((await active.readGrant(rootId, signal)) !== epoch) throw unavailable();
+    const current = leasedEpoch
+      ? leasedEpoch()
+      : await active.readGrant(rootId, signal);
+    if (current !== epoch) throw unavailable();
     signal.throwIfAborted();
     const revision = preference(epoch).revision;
     const isEnabled = () => {
@@ -780,6 +793,7 @@ export function createAccountAntCollab(
     try {
       await scope.ready;
       signal.throwIfAborted();
+      if (leasedEpoch && leasedEpoch() !== epoch) throw unavailable();
       const owner = { scope, epoch };
       mounted.set(rootId, owner);
       return owner;
@@ -807,6 +821,7 @@ export function createAccountAntCollab(
     rootId: string,
     caller = active.signal,
     expectedEpoch?: string,
+    leasedEpoch?: () => string | null | undefined,
   ) {
     if (!store) return;
     const signal = AbortSignal.any([active.signal, caller]);
@@ -821,7 +836,9 @@ export function createAccountAntCollab(
     if (!mounted.has(rootId) && !mayBeEnabled) return;
     return serialize(`root:${rootId}`, async () => {
       signal.throwIfAborted();
-      const grant = await presentGrant(rootId, signal);
+      const grant = leasedEpoch
+        ? leasedEpoch()
+        : await presentGrant(rootId, signal);
       signal.throwIfAborted();
       const owner = mounted.get(rootId);
       if (grant === undefined) return;
@@ -830,7 +847,7 @@ export function createAccountAntCollab(
       await serialize(`grant:${grant}`, async () => {
         await reconcile(grant, signal);
         if (preference(grant).enabled && !mounted.has(rootId))
-          await mount(rootId, grant, signal);
+          await mount(rootId, grant, signal, leasedEpoch);
       });
     });
   }
@@ -926,8 +943,26 @@ export function createAccountAntCollab(
   return {
     read,
     readReturnPreference,
+    allowsReturnHistory(agent: Agent, epoch: string, revision: number) {
+      const root = rootOf(agent);
+      return (
+        !!root &&
+        !!store?.available() &&
+        !isUnknown(epoch) &&
+        !saving.has(epoch) &&
+        matchesTeamReturnPreference(returnPreference(root.id, epoch), revision)
+      );
+    },
     set,
     restore,
+    restoreFromLease(
+      agent: Agent,
+      leasedEpoch: () => string | null | undefined,
+      signal = active.signal,
+    ) {
+      const root = rootOf(agent);
+      if (root) return restore(root.id, signal, undefined, leasedEpoch);
+    },
     liveGrant,
     async restoreAfterReadFailure(agent: Agent, signal: AbortSignal) {
       if (!store) return false;

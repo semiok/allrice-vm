@@ -1,9 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { createConnection, createServer, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   authenticateSession,
+  createDedicatedDatabase,
   createDEntryAuthorityFeed,
   createEmployeeInstance,
   createSession,
@@ -12,6 +26,13 @@ import {
   readPersonVmDiskPreparationRoster,
   readPersonVmDiskPreparationTarget,
 } from '@allrice/database';
+import {
+  MacosPersonVmDiskPool,
+  PersonVmError,
+  PersonVmDiskPool,
+  PostgresPersonVmStore,
+  type PersonVmDiskPoolOptions,
+} from '@allrice/person-vm';
 import {
   afterAll,
   beforeAll,
@@ -25,7 +46,15 @@ import * as content from '../../../../packages/database/src/content-maintenance.
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.ts';
-import { startProductionDiskPreprovision } from './production-disk-preprovision.js';
+import {
+  DiskPoolLedger,
+  type DiskPoolSlot,
+} from '../../../../packages/person-vm/src/disk-pool-ledger.ts';
+import { DiskPoolInventoryMismatch } from '../../../../packages/person-vm/src/disk-pool-platform.ts';
+import {
+  startProductionAccountDiskPoolRefill,
+  startProductionDiskPreprovision,
+} from './production-disk-preprovision.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -44,7 +73,11 @@ type ScannerInput = Parameters<typeof startProductionDiskPreprovision>[0];
 // Both endpoints connect to real drivers. Observe only fixed query markers,
 // including across TCP reads. The relay never logs packets or destroys the
 // driver-facing socket to satisfy a test.
-async function relay(dbUrl: URL, hold: Hold = null) {
+async function relay(
+  dbUrl: URL,
+  hold: Hold = null,
+  firstClose?: Promise<void>,
+) {
   const sockets = new Set<Socket>();
   const peers: {
     upstream: Socket;
@@ -53,11 +86,13 @@ async function relay(dbUrl: URL, hold: Hold = null) {
     upstreamEnded: boolean;
     clientClosed: boolean;
     upstreamClosed: boolean;
+    holdReplies(): void;
   }[] = [];
   const server = createServer({ allowHalfOpen: true }, (clientSocket) => {
-    let holding = peers.length === 0 && hold === 'startup';
+    const first = peers.length === 0;
+    let holding = first && hold === 'startup';
     let markers =
-      peers.length === 0 && hold === 'listen'
+      first && hold === 'listen'
         ? [firstListen]
         : peers.length === 1 && hold === 'qualification'
           ? firstQualificationQuery
@@ -75,6 +110,9 @@ async function relay(dbUrl: URL, hold: Hold = null) {
       upstreamEnded: false,
       clientClosed: false,
       upstreamClosed: false,
+      holdReplies() {
+        holding = true;
+      },
     };
     peers.push(peer);
     sockets.add(clientSocket);
@@ -117,16 +155,21 @@ async function relay(dbUrl: URL, hold: Hold = null) {
       sockets.delete(clientSocket);
       upstream.end();
     });
+    const finishClient = () => {
+      if (first && firstClose) {
+        void firstClose.then(() => clientSocket.end());
+      } else clientSocket.end();
+    };
     upstream.once('close', () => {
       peer.upstreamClosed = true;
       sockets.delete(upstream);
-      clientSocket.end();
+      finishClient();
     });
     // TCP half-close is forwarded without destroying the opposite end.
     clientSocket.once('end', () => upstream.end());
     upstream.once('end', () => {
       peer.upstreamEnded = true;
-      clientSocket.end();
+      finishClient();
     });
   });
   server.listen(0, loopback);
@@ -230,6 +273,679 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     if (failures.length > 1)
       throw new AggregateError(failures, 'Disk scanner suite cleanup failed');
   }, 30_000);
+
+  async function stockPoolFixture() {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), 'ar-pool-pause-')),
+    );
+    const signal = AbortSignal.timeout(poll.timeout);
+    const locks = new PostgresPersonVmStore(() =>
+      createDedicatedDatabase(fixture.db),
+    ).diskPoolLocks(root);
+    const files = new Set<string>();
+    const platform = {
+      readCapacity: vi.fn<PersonVmDiskPoolOptions['platform']['readCapacity']>(
+        async (inventory) => {
+          const known = new Set(inventory.map(({ ref }) => ref));
+          if ([...files].some((ref) => !known.has(ref)))
+            throw new DiskPoolInventoryMismatch();
+          return {
+            availableBytes: 100n,
+            allocatedBytes: BigInt(files.size),
+            allocatedBytesByRef: new Map([...files].map((ref) => [ref, 1n])),
+          };
+        },
+      ),
+      async createEncryptedDisk(ref, _signal, beforeKeyWrite) {
+        await beforeKeyWrite?.();
+        files.add(ref);
+      },
+      mountDisk: async (ref) => ref,
+      seedPublicCache: vi.fn<
+        PersonVmDiskPoolOptions['platform']['seedPublicCache']
+      >(async () => {}),
+      unmountDisk: async () => {},
+      inspectStock: async ({ ref }) => ref,
+      destroyStock: async ({ ref }) => {
+        expect(files.delete(ref)).toBe(true);
+      },
+      inspectBinding: async () => 'unknown',
+      bindDisk: async () => {
+        throw Error('unexpected claim');
+      },
+    } satisfies PersonVmDiskPoolOptions['platform'];
+    const options = {
+      platform,
+      source: 'synthetic-source',
+      minimumFreeBytes: 0n,
+      reserveBytes: 10n,
+      targetReadyDisks: 2,
+      cleanupTimeoutMs: poll.timeout,
+    };
+    const createPool = (
+      observe = vi.fn(),
+      targetReadyDisks = options.targetReadyDisks,
+      poolLocks = locks,
+    ) =>
+      new PersonVmDiskPool(root, poolLocks, observe, {
+        ...options,
+        targetReadyDisks,
+      });
+    const readInventory = async (slots: readonly DiskPoolSlot[]) => {
+      const ready = new Set(
+        slots.flatMap(({ entry }) =>
+          entry?.state === 'ready' ? [entry.ref] : [],
+        ),
+      );
+      return (
+        ready.size === files.size && [...ready].every((ref) => files.has(ref))
+      );
+    };
+    return {
+      root,
+      signal,
+      locks,
+      files,
+      platform,
+      createPool,
+      readInventory,
+      ledger: new DiskPoolLedger(root),
+    };
+  }
+
+  it('joins the cancelled stock copy and its PostgreSQL locks before confirming maintenance pause', async () => {
+    const {
+      root,
+      signal,
+      locks,
+      files,
+      platform,
+      createPool,
+      readInventory,
+      ledger,
+    } = await stockPoolFixture();
+    const pool = createPool();
+    let filling: string | undefined;
+    const cancelCopy = deferred();
+    try {
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      const ready = (await ledger.read(signal)).slots[0]!;
+      platform.seedPublicCache.mockImplementationOnce(
+        async (ref, _mount, _source, _budget, _signal, checkpoint) => {
+          filling = ref;
+          await cancelCopy.promise;
+          await checkpoint?.();
+        },
+      );
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (signal) => pool.refill(signal, { lane: 'account' }),
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (signal) =>
+          pool.checkRefillSettled(signal, readInventory),
+        observe: vi.fn(),
+      });
+      try {
+        await vi.waitFor(() => expect(filling).toBeDefined(), poll);
+        const paused = owner.pause(signal);
+        cancelCopy.resolve();
+        await paused;
+        await expect(
+          locks.withLock('fill', signal, async () => {
+            await expect(
+              pool.checkRefillSettled(signal, readInventory),
+            ).resolves.toBe(false);
+            return 'released';
+          }),
+        ).resolves.toBe('released');
+        expect((await ledger.read(signal)).slots.slice(0, 2)).toEqual([
+          ready,
+          expect.objectContaining({
+            entry: expect.objectContaining({ ref: filling, state: 'retired' }),
+          }),
+        ]);
+        expect([...files]).toEqual([ready.entry!.ref]);
+      } finally {
+        cancelCopy.resolve();
+        await owner.close();
+      }
+      const restarted = createPool();
+      await expect(restarted.refill(signal)).resolves.toBe('continue');
+      expect((await ledger.read(signal)).slots[0]).toEqual(ready);
+      expect(files.size).toBe(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps ready stock when pause races election of a surplus disk for retirement', async () => {
+    const { root, signal, locks, files, createPool, readInventory, ledger } =
+      await stockPoolFixture();
+    const readyPool = createPool();
+    const election = deferred();
+    const resumeElection = deferred();
+    const gatedLocks: typeof locks = {
+      withLock(kind, wait, work) {
+        return locks.withLock(kind, wait, (lock) =>
+          work(
+            kind === 'fill'
+              ? {
+                  ...lock,
+                  async assertOwned() {
+                    await lock.assertOwned();
+                    election.resolve();
+                    await resumeElection.promise;
+                  },
+                }
+              : lock,
+          ),
+        );
+      },
+    };
+    try {
+      await expect(readyPool.refill(signal)).resolves.toBe('continue');
+      await expect(readyPool.refill(signal)).resolves.toBe('continue');
+      const before = (await ledger.read(signal)).slots;
+      const pool = createPool(vi.fn(), 1, gatedLocks);
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (wait) => pool.refill(wait, { lane: 'account' }),
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (wait) =>
+          pool.checkRefillSettled(wait, readInventory),
+        observe: vi.fn(),
+      });
+      try {
+        await election.promise;
+        const paused = owner.pause(signal);
+        resumeElection.resolve();
+        await paused;
+        expect((await ledger.read(signal)).slots).toEqual(before);
+        expect(files.size).toBe(2);
+      } finally {
+        resumeElection.resolve();
+        await owner.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { next: 'retry', stalled: true },
+    { next: 'close', stalled: true },
+    { next: 'close', stalled: false },
+  ] as const)(
+    'joins the cancelled PostgreSQL inventory probe before $next (stalled query: $stalled)',
+    async ({ next, stalled }) => {
+      const { root, signal, locks, createPool, readInventory } =
+        await stockPoolFixture();
+      const releaseClose = deferred();
+      const proxy = await relay(databaseUrl, null, releaseClose.promise);
+      const probeLocks = new PostgresPersonVmStore(() =>
+        createDedicatedDatabase({
+          options: { ...fixture.db.options, port: [Number(proxy.url.port)] },
+        }),
+      ).diskPoolLocks(root, { cancelReadOnAbort: true });
+      const pool = createPool();
+      let held = false;
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: async () => 'settled',
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (wait) =>
+          pool.checkRefillSettled(
+            wait,
+            (slots) => {
+              if (stalled && !held) {
+                held = true;
+                // The callback runs with the fill lock already acknowledged.
+                proxy.peers[0]!.holdReplies();
+              }
+              return readInventory(slots);
+            },
+            probeLocks,
+          ),
+        observe: vi.fn(),
+      });
+      try {
+        const wait = new AbortController();
+        const deadline = new DOMException(
+          'Maintenance expired',
+          'TimeoutError',
+        );
+        const pause = owner.pause(wait.signal);
+        void pause.catch(() => {});
+        await vi.waitFor(
+          () =>
+            expect(
+              stalled ? proxy.peers[0]?.held : proxy.peers[0]?.upstreamEnded,
+            ).toBe(true),
+          poll,
+        );
+        const peer = proxy.peers[0]!;
+        if (stalled)
+          expect((await backends(peer))[0]?.query.trim()).toBe('select 1');
+        await expect(
+          locks.withLock('fill', signal, async () => 'acquired'),
+        ).resolves.toBe(stalled ? undefined : 'acquired');
+        wait.abort(deadline);
+        await expect(pause).rejects.toBe(deadline);
+        const finished = vi.fn();
+        const completing = (
+          next === 'retry' ? owner.pause(signal) : owner.close()
+        ).then(finished);
+        void completing.catch(() => {});
+        await vi.waitFor(() => expect(peer.upstreamEnded).toBe(true), poll);
+        await delay(0);
+        expect(peer.clientClosed).toBe(false);
+        expect(finished).not.toHaveBeenCalled();
+        releaseClose.resolve();
+        await completing;
+        await closed(peer);
+        await expect(
+          locks.withLock('fill', signal, async () => 'acquired'),
+        ).resolves.toBe('acquired');
+        await expect(owner.close()).resolves.toBeUndefined();
+      } finally {
+        releaseClose.resolve();
+        try {
+          await proxy.close();
+          await owner.close();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
+
+  it('refuses to confirm a stock copy quarantined after a PostgreSQL statement timeout', async () => {
+    const {
+      root,
+      signal,
+      locks,
+      platform,
+      files,
+      createPool,
+      readInventory,
+      ledger,
+    } = await stockPoolFixture();
+    const pool = createPool();
+    const failCopy = deferred();
+    platform.seedPublicCache.mockImplementationOnce(async () => {
+      await failCopy.promise;
+      await fixture.db.begin(async (tx) => {
+        await tx`set local statement_timeout = '25ms'`;
+        await tx`select pg_sleep(1)`;
+      });
+    });
+    const refill = vi.fn((signal: AbortSignal) =>
+      pool.refill(signal, { lane: 'account' }),
+    );
+    const owner = startProductionAccountDiskPoolRefill({
+      lifetime: signal,
+      refill,
+      inForeground: (work) => pool.inForeground(work),
+      checkRefillSettled: (signal) =>
+        pool.checkRefillSettled(signal, readInventory),
+      observe: vi.fn(),
+    });
+    try {
+      await vi.waitFor(
+        () => expect(platform.seedPublicCache).toHaveBeenCalledOnce(),
+        poll,
+      );
+      const pausing = owner.pause(signal);
+      failCopy.resolve();
+      await expect(pausing).rejects.toMatchObject({
+        code: 'CLEANUP_INCOMPLETE',
+      });
+      await expect(refill.mock.results[0]?.value).resolves.toBe('retry');
+      expect((await ledger.read(signal)).slots[0]?.entry).toMatchObject({
+        state: 'quarantined',
+        reason: 'preparation-failed',
+      });
+      expect(files.size).toBe(1);
+      owner.resume();
+      await delay(0);
+      expect(refill).toHaveBeenCalledOnce();
+      await expect(pool.refill(signal, { lane: 'account' })).resolves.toBe(
+        'retry',
+      );
+      const disabled = new PersonVmDiskPool(root, locks, () => {});
+      await expect(disabled.refill(signal)).resolves.toBe('settled');
+      await expect(
+        disabled.checkRefillSettled(signal, readInventory),
+      ).resolves.toBe(false);
+    } finally {
+      failCopy.resolve();
+      await owner.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms a clean ledger after a transient refill error and capacity deferral', async () => {
+    const { root, signal, locks, platform, createPool, readInventory, ledger } =
+      await stockPoolFixture();
+    const observePool = vi.fn();
+    const pool = createPool(observePool);
+    const observeRefill = vi.fn();
+    platform.readCapacity
+      .mockRejectedValueOnce(Error('temporary capacity query failure'))
+      .mockResolvedValueOnce({
+        availableBytes: 0n,
+        allocatedBytes: 0n,
+        allocatedBytesByRef: new Map(),
+      });
+    const owner = startProductionAccountDiskPoolRefill({
+      lifetime: signal,
+      refill: (signal) => pool.refill(signal, { lane: 'account' }),
+      inForeground: (work) => pool.inForeground(work),
+      checkRefillSettled: (signal) =>
+        pool.checkRefillSettled(signal, readInventory),
+      observe: observeRefill,
+    });
+    try {
+      await vi.waitFor(
+        () => expect(observeRefill).toHaveBeenCalledWith('prepare-failed'),
+        poll,
+      );
+      owner.requestRefill();
+      await vi.waitFor(
+        () =>
+          expect(observePool).toHaveBeenCalledWith(
+            expect.objectContaining({ event: 'capacity-deferred' }),
+          ),
+        poll,
+      );
+      await expect(owner.pause(signal)).resolves.toBeUndefined();
+      expect(
+        (await ledger.read(signal)).slots.every(({ entry }) => entry === null),
+      ).toBe(true);
+      const disabled = new PersonVmDiskPool(root, locks, () => {});
+      await expect(
+        disabled.checkRefillSettled(signal, readInventory),
+      ).resolves.toBe(true);
+    } finally {
+      await owner.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('checks the same ledger again after its permissions are repaired', async () => {
+    const { root, signal, createPool, readInventory, ledger } =
+      await stockPoolFixture();
+    const pool = createPool();
+    try {
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      const { slots } = await ledger.read(signal);
+      const refill = vi.fn((signal: AbortSignal) =>
+        pool.refill(signal, { lane: 'account' }),
+      );
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill,
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (signal) =>
+          pool.checkRefillSettled(signal, readInventory),
+        observe: vi.fn(),
+      });
+      const directory = join(root, '.preprovision-ledger');
+      const finishRead = deferred();
+      try {
+        await owner.pause(signal);
+        await chmod(directory, 0o755);
+        await expect(pool.refill(signal)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
+        const readRejected = deferred();
+        const realRead = DiskPoolLedger.prototype.read;
+        const read = vi
+          .spyOn(DiskPoolLedger.prototype, 'read')
+          .mockImplementationOnce(async function (
+            this: DiskPoolLedger,
+            active,
+          ) {
+            try {
+              return await realRead.call(this, active);
+            } catch (error) {
+              // Return the actual filesystem error after the caller's deadline.
+              readRejected.resolve();
+              await finishRead.promise;
+              throw error;
+            }
+          });
+        try {
+          const wait = new AbortController();
+          const deadline = new DOMException(
+            'Maintenance expired',
+            'TimeoutError',
+          );
+          const pause = owner.pause(wait.signal);
+          await readRejected.promise;
+          wait.abort(deadline);
+          await expect(pause).rejects.toBe(deadline);
+        } finally {
+          finishRead.resolve();
+          read.mockRestore();
+        }
+        await expect(owner.pause(signal)).rejects.toMatchObject({
+          cause: { code: 'CLEANUP_INCOMPLETE' },
+        });
+        owner.resume();
+        await delay(0);
+        expect(refill).toHaveBeenCalledOnce();
+        await chmod(directory, 0o700);
+        await expect(owner.pause(signal)).resolves.toBeUndefined();
+        owner.resume();
+        await vi.waitFor(() => expect(refill).toHaveBeenCalledTimes(2), poll);
+        expect((await ledger.read(signal)).slots).toEqual(slots);
+      } finally {
+        await chmod(directory, 0o700);
+        await owner.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['repairable', 'untracked'] as const)(
+    'does not mutate ready stock when the pre-reservation capacity check finds %s inventory',
+    async (kind) => {
+      const {
+        root,
+        signal,
+        platform,
+        files,
+        createPool,
+        readInventory,
+        ledger,
+      } = await stockPoolFixture();
+      const pool = createPool();
+      let owner:
+        ReturnType<typeof startProductionAccountDiskPoolRefill> | undefined;
+      try {
+        await expect(pool.refill(signal)).resolves.toBe('continue');
+        const { slots } = await ledger.read(signal);
+        const untracked = kind === 'untracked' ? randomUUID() : undefined;
+        if (untracked) files.add(untracked);
+        else
+          platform.readCapacity.mockRejectedValueOnce(
+            new PersonVmError('CLEANUP_INCOMPLETE'),
+          );
+        const observe = vi.fn();
+        const refill = vi.fn((signal: AbortSignal) =>
+          pool.refill(signal, { lane: 'account' }),
+        );
+        owner = startProductionAccountDiskPoolRefill({
+          lifetime: signal,
+          refill,
+          inForeground: (work) => pool.inForeground(work),
+          checkRefillSettled: (signal) =>
+            pool.checkRefillSettled(signal, readInventory),
+          observe,
+        });
+        await vi.waitFor(
+          () =>
+            expect(observe).toHaveBeenCalledExactlyOnceWith('prepare-failed'),
+          poll,
+        );
+        if (untracked) {
+          await expect(owner.pause(signal)).rejects.toMatchObject({
+            code: 'CLEANUP_INCOMPLETE',
+          });
+          owner.resume();
+          await delay(0);
+          expect(refill).toHaveBeenCalledOnce();
+          files.delete(untracked);
+        }
+        await expect(owner.pause(signal)).resolves.toBeUndefined();
+        expect(await ledger.read(signal)).toMatchObject({ slots });
+        expect([...files]).toEqual([slots[0]?.entry?.ref]);
+      } finally {
+        try {
+          await owner?.close();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
+
+  it('releases its reservation and permits maintenance after a capacity read fails before writing a key', async () => {
+    const { root, signal, platform, files, createPool, readInventory, ledger } =
+      await stockPoolFixture();
+    const observe = vi.fn();
+    const pool = createPool(observe);
+    try {
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      const ready = (await ledger.read(signal)).slots[0]!;
+      platform.readCapacity
+        .mockImplementationOnce(platform.readCapacity.getMockImplementation()!)
+        .mockRejectedValueOnce(new PersonVmError('CLEANUP_INCOMPLETE'));
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (signal) => pool.refill(signal, { lane: 'account' }),
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (signal) =>
+          pool.checkRefillSettled(signal, readInventory),
+        observe: vi.fn(),
+      });
+      try {
+        await vi.waitFor(
+          () =>
+            expect(observe).toHaveBeenCalledWith({ event: 'fill-deferred' }),
+          poll,
+        );
+        await expect(owner.pause(signal)).resolves.toBeUndefined();
+        expect((await ledger.read(signal)).slots.slice(0, 2)).toEqual([
+          ready,
+          expect.objectContaining({
+            revision: 2,
+            entry: expect.objectContaining({ state: 'released-before-write' }),
+          }),
+        ]);
+        expect([...files]).toEqual([ready.entry!.ref]);
+        owner.resume();
+        await vi.waitFor(async () => {
+          expect((await ledger.read(signal)).slots[1]?.entry?.state).toBe(
+            'ready',
+          );
+        }, poll);
+        await owner.pause(signal);
+        expect((await ledger.read(signal)).slots[0]).toEqual(ready);
+      } finally {
+        await owner.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['untracked', 'missing'] as const)(
+    'refuses to confirm maintenance if a %s stock image is detected after the refill parks',
+    async (mismatch) => {
+      const {
+        root,
+        signal,
+        platform,
+        files,
+        createPool,
+        readInventory,
+        ledger,
+      } = await stockPoolFixture();
+      const pool = createPool();
+      try {
+        await expect(pool.refill(signal)).resolves.toBe('continue');
+        await expect(pool.refill(signal)).resolves.toBe('continue');
+        const { slots } = await ledger.read(signal);
+        const refill = vi.fn((signal: AbortSignal) =>
+          pool.refill(signal, { lane: 'account' }),
+        );
+        const owner = startProductionAccountDiskPoolRefill({
+          lifetime: signal,
+          refill,
+          inForeground: (work) => pool.inForeground(work),
+          checkRefillSettled: (signal) =>
+            pool.checkRefillSettled(signal, readInventory),
+          observe: vi.fn(),
+        });
+        try {
+          await expect(refill.mock.results[0]?.value).resolves.toBe('settled');
+          if (mismatch === 'untracked') files.add(randomUUID());
+          else files.delete(slots[0]!.entry!.ref);
+          const inventory = [...files];
+          await expect(owner.pause(signal)).rejects.toMatchObject({
+            code: 'CLEANUP_INCOMPLETE',
+          });
+          expect(refill).toHaveBeenCalledOnce();
+          expect((await ledger.read(signal)).slots).toEqual(slots);
+          expect([...files]).toEqual(inventory);
+          expect(platform.seedPublicCache).toHaveBeenCalledTimes(2);
+        } finally {
+          await owner.close();
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('inspects actual anonymous APFS image names with preprovision disabled without creating or deleting files', async () => {
+    const { root, signal, locks } = await stockPoolFixture();
+    const disabled = new PersonVmDiskPool(root, locks, () => {});
+    const readInventory = (
+      slots: readonly DiskPoolSlot[],
+      active: AbortSignal,
+    ) =>
+      MacosPersonVmDiskPool.verifyStockInventory(
+        { root, keyRoot: join(root, 'keys'), capacityGiB: 8 },
+        slots,
+        active,
+      );
+    try {
+      await expect(
+        disabled.checkRefillSettled(signal, readInventory),
+      ).resolves.toBe(true);
+      expect(await readdir(root)).toEqual([]);
+      const warm = join(root, '.preprovision-images', 'warm');
+      await mkdir(warm, { recursive: true, mode: 0o700 });
+      const image = join(warm, randomUUID() + '.sparseimage');
+      const content = 'synthetic untracked sparse image';
+      await writeFile(image, content, { flag: 'wx', mode: 0o600 });
+      await expect(
+        disabled.checkRefillSettled(signal, readInventory),
+      ).resolves.toBe(false);
+      expect(await readFile(image, 'utf8')).toBe(content);
+      await unlink(image);
+      await expect(
+        disabled.checkRefillSettled(signal, readInventory),
+      ).resolves.toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   async function backends(peer: Peer) {
     if (peer.backendPid === undefined) return [];

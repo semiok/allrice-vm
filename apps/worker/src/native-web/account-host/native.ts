@@ -27,21 +27,34 @@ import {
   type Entry,
 } from './state.js';
 import { inboxFacts } from './wire.js';
+import { readAccountToolLease } from './team-lease.js';
 
 export function createAccountHostNative(
   input: AccountHostInput,
   entries: ReadonlyMap<string, Entry>,
 ) {
+  function readCurrent<T>(
+    signal: AbortSignal,
+    read: () => Promise<T>,
+    lease?: { entry: Entry; id: string },
+  ) {
+    return lease
+      ? readAccountToolLease(lease.entry, lease.id, signal, read)
+      : waitForPromptFact(read(), signal);
+  }
+
   async function assertPhysical(
     binding: PersonVmBinding,
     signal: AbortSignal,
     guestRead: boolean,
     readSignal?: AbortSignal,
+    lease?: { entry: Entry; id: string },
   ) {
     signal.throwIfAborted();
-    const vm = await waitForPromptFact(
-      input.vmStore.read(binding.personId, readSignal),
+    const vm = await readCurrent(
       signal,
+      () => input.vmStore.read(binding.personId, readSignal),
+      lease,
     );
     const sameVm =
       vm?.instanceId &&
@@ -73,9 +86,12 @@ export function createAccountHostNative(
     signal: AbortSignal,
     allowStarting = false,
     guestReadJobId?: string,
-    options?: { shortRead: true },
+    options?: { shortRead?: true; toolLeaseId?: string },
   ) {
     entry.stop.signal.throwIfAborted();
+    const lease = options?.toolLeaseId
+      ? { entry, id: options.toolLeaseId }
+      : undefined;
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
       await assertPhysical(
@@ -83,6 +99,7 @@ export function createAccountHostNative(
         signal,
         guestReadJobId !== undefined,
         options?.shortRead ? signal : undefined,
+        lease,
       );
     } catch (error) {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
@@ -90,9 +107,14 @@ export function createAccountHostNative(
     }
     const personId = entry.host.personId;
     const readHost = () => input.store.read(personId);
-    const row = await (options?.shortRead
-      ? PostgresPersonVmStore.withProofReadSignal(personId, signal, readHost)
-      : waitForPromptFact(readHost(), signal));
+    const row = await readCurrent(
+      signal,
+      () =>
+        options?.shortRead
+          ? PostgresPersonVmStore.withProofReadSignal(personId, signal, readHost)
+          : readHost(),
+      lease,
+    );
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
     if (

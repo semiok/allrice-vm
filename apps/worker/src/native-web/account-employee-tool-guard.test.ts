@@ -11,6 +11,7 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
+import { createSystemMessage } from '@deepseek-ai/dsh-llm';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
@@ -424,7 +425,9 @@ it('rejects a late managed tool from a revoked subagent even after reinstall', a
               readGrant: async () => grant,
               childEpoch: () => oldEpoch,
               spawningEpoch: () => undefined,
-              execute: (_agent, _epoch, run) => run(),
+              relay: () => undefined,
+              initialPrompt: () => undefined,
+              execute: (_agent, _epoch, _tool, run) => run(),
             },
             definitions: new Map(),
           },
@@ -463,16 +466,20 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
   const readGrant = vi.fn<() => Promise<string | null>>(async () => epoch);
   const readCurrent = vi.fn();
   const execute = vi.fn(async () => 'listed');
-  ctx.tools.register(
-    defineTool({
-      name: 'list_agents',
-      description: 'List child sessions.',
-      parameters: {},
-      output: {
-        schema: { type: 'string' },
-        render: (_args, text) => [{ type: 'text', text }],
-      },
-      execute,
+  const definitions = new Map(
+    ['list_agents', 'subagent'].map((name) => {
+      const definition = defineTool({
+        name,
+        description: 'Manage child sessions.',
+        parameters: {},
+        output: {
+          schema: { type: 'string' },
+          render: (_args, text) => [{ type: 'text', text }],
+        },
+        execute,
+      });
+      ctx.tools.register(definition);
+      return [name, definition];
     }),
   );
   try {
@@ -486,9 +493,11 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
           readGrant,
           childEpoch: () => undefined,
           spawningEpoch: () => undefined,
-          execute: (_agent, _epoch, run) => run(),
+          relay: () => undefined,
+          initialPrompt: () => undefined,
+          execute: (_agent, _epoch, _tool, run) => run(),
         },
-        definitions: new Map([['list_agents', ctx.tools.get('list_agents')!]]),
+        definitions,
       },
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
@@ -500,23 +509,39 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
       signal,
     });
     expect(readGrant).toHaveBeenCalledOnce();
+    const policy =
+      'Start independent delegations with `subagent` together in one assistant message and continue useful work while they run.';
     const request = {
       provider: 'openai-codex',
       model: 'fixture',
       sessionId: agent.id,
-      messages: [],
+      system: 'Core instructions. ' + policy,
+      messages: [createSystemMessage(policy)],
       signal,
       tools,
     };
     const origin = { tools: true };
     const admitted = await prepare(request, undefined, origin);
-    expect(admitted?.subagentGrantEpoch).toBe(epoch);
+    const proof = admitted?.finalize(admitted.request);
+    expect(proof?.subagentGrantEpoch).toBe(epoch);
+    expect(proof?.request.system).toContain(policy);
+    const clipped = admitted?.finalize({
+      ...admitted.request,
+      tools: [],
+      toolHistory: undefined,
+    });
+    expect(clipped?.subagentGrantEpoch).toBeUndefined();
+    expect(clipped?.request.system).toBe('Core instructions. ');
+    expect(clipped?.request.messages).toEqual([]);
+    proof?.recordDispatch();
     expect(admitted?.request.tools?.map(({ name }) => name)).toContain(
       'list_agents',
     );
     readGrant.mockRejectedValueOnce(timeout);
     const reduced = await prepare(request, undefined, origin);
-    expect(reduced?.subagentGrantEpoch).toBeUndefined();
+    expect(
+      reduced?.finalize(reduced.request).subagentGrantEpoch,
+    ).toBeUndefined();
     expect(reduced?.request.tools).toEqual([]);
     await expect(
       ctx.tools.execute({
@@ -583,6 +608,7 @@ it.each([
   'account-employee-tool-prompt-v8',
   'account-employee-tool-prompt-v9',
   'account-employee-tool-prompt-v10',
+  'account-employee-tool-prompt-v11',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {
@@ -1020,6 +1046,8 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
     definition: vi.fn(() => undefined),
     definitions: vi.fn(() => undefined),
     mountGrant: vi.fn(() => undefined),
+    allowsReturnHistory: vi.fn(() => false),
+    isRelay: vi.fn(() => false),
     restoreAfterReadFailure: vi.fn(async () => false),
     executeTool: vi.fn(),
   };

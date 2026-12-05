@@ -40,6 +40,10 @@ import type { AccountHostInbox } from './inbox.js';
 import type { AccountHostNative } from './native.js';
 import { currentOrigin } from './sessions.js';
 import {
+  noteAccountTeamHistoryRevoked,
+  noteAccountTeamReturnVerified,
+} from './team-lease.js';
+import {
   address,
   denied,
   unavailable,
@@ -191,6 +195,20 @@ export function createAccountHostLifecycle(
       guest: owner,
       sessions: entry.guest.sessions,
       readTeamReturnPreference: readStoredTeamPreference(entry, owner),
+      excludeTeamHistory(nativeSessionId, epoch, kind, id) {
+        if (entry.job === job && entry.owner === owner)
+          noteAccountTeamHistoryRevoked(
+            entry,
+            nativeSessionId,
+            epoch,
+            kind,
+            id,
+          );
+      },
+      verifyTeamReturnHistory(nativeSessionId, epoch, runId) {
+        if (entry.job === job && entry.owner === owner)
+          noteAccountTeamReturnVerified(entry, nativeSessionId, epoch, runId);
+      },
       openAiSolHigh: entry.adapter?.accountModelSelection?.openAiSolHigh,
       ...(entry.goalAvailable &&
         input.configuration.nativeGoalEnabled && {

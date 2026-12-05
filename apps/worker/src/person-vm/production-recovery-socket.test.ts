@@ -1,13 +1,37 @@
+import { once } from 'node:events';
 import { stat } from 'node:fs/promises';
 import { request } from 'node:http';
 import { dirname } from 'node:path';
+import { setImmediate as turn } from 'node:timers/promises';
 import { PersonVmError } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import {
   deferred,
   modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { openProductionRecoverySocket } from './production-recovery-socket.js';
+import { ProductionAccountDiskPoolPauseFailed } from './production-disk-preprovision.js';
+import {
+  openProductionRecoverySocket,
+  productionMaintenanceFailureCode,
+} from './production-recovery-socket.js';
+
+it('keeps stock pause failures distinct from ordinary cleanup and unknown shutdown failures', () => {
+  const cause = Error('private disk path');
+  const fallback = 'PRECHECK_UNCONFIRMED';
+  expect(
+    productionMaintenanceFailureCode(
+      new ProductionAccountDiskPoolPauseFailed(cause),
+      fallback,
+    ),
+  ).toBe('PREPROVISION_PAUSE');
+  expect(
+    productionMaintenanceFailureCode(
+      new PersonVmError('CLEANUP_INCOMPLETE', { cause }),
+      fallback,
+    ),
+  ).toBe('CLEANUP_INCOMPLETE');
+  expect(productionMaintenanceFailureCode(cause, fallback)).toBe(fallback);
+});
 
 it('keeps the exact maintenance owner reachable over a private Unix socket until authorized completion', async () => {
   let pending = true;
@@ -259,6 +283,19 @@ it('only drains through the private socket for the authenticated and exact Worke
     );
     expect((await post('operator-session', 'previous-boot')).status).toBe(409);
     expect(drain).not.toHaveBeenCalled();
+    drain.mockRejectedValueOnce(
+      new ProductionAccountDiskPoolPauseFailed(Error('private disk path')),
+    );
+    expect(await post('operator-session', 'worker-upgrade-boot')).toEqual({
+      status: 409,
+      body: JSON.stringify({
+        requestId: context.requestId,
+        code: 'PREPROVISION_PAUSE',
+      }),
+    });
+    expect(
+      (await post('operator-session', 'worker-upgrade-boot', expiresAt)).status,
+    ).toBe(409);
     expect(await post('operator-session', 'worker-upgrade-boot')).toEqual({
       status: 200,
       body: JSON.stringify({
@@ -267,10 +304,8 @@ it('only drains through the private socket for the authenticated and exact Worke
         bootId: 'worker-upgrade-boot',
       }),
     });
-    expect(drain).toHaveBeenCalledExactlyOnceWith(
-      context,
-      expect.any(AbortSignal),
-    );
+    expect(drain).toHaveBeenCalledTimes(2);
+    expect(drain).toHaveBeenLastCalledWith(context, expect.any(AbortSignal));
     expect(
       (await post('operator-session', 'worker-upgrade-boot', 'invalid')).status,
     ).toBe(409);
@@ -282,6 +317,123 @@ it('only drains through the private socket for the authenticated and exact Worke
     await socket.close();
   }
 });
+
+it.each(['authenticating', 'authorizing', 'pausing stock'] as const)(
+  'charges the same inbound drain budget while %s',
+  async (phase) => {
+    const context = modelBinding().context;
+    const accepting = deferred<AbortSignal | undefined>();
+    const authenticated = deferred<typeof context>();
+    const authorizing = deferred();
+    const authorized = deferred();
+    const draining = deferred<AbortSignal>();
+    const didStartDrain = vi.fn();
+    const deadline = new AbortController();
+    const expired = new DOMException('Drain timed out', 'TimeoutError');
+    const drain = vi.fn(
+      async (
+        _context: typeof context,
+        signal: AbortSignal,
+        onAuthorized?: () => void,
+      ) => {
+        authorizing.resolve();
+        await authorized.promise;
+        signal.throwIfAborted();
+        onAuthorized?.();
+        didStartDrain();
+        draining.resolve(signal);
+        if (!signal.aborted) await once(signal, 'abort');
+        throw new ProductionAccountDiskPoolPauseFailed(signal.reason);
+      },
+    );
+    const socket = await openProductionRecoverySocket({
+      authenticate: async () => null,
+      recover: async () => 0,
+      pending: () => true,
+      upgrade: {
+        bootId: 'worker-boot',
+        drainTimeoutMs: 120_000,
+        async authenticate(_token, active) {
+          accepting.resolve(active);
+          return authenticated.promise;
+        },
+        drain,
+      },
+    });
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValueOnce(deadline.signal);
+    try {
+      const result = new Promise<{ status?: number; body: string }>(
+        (resolve, reject) => {
+          const req = request(
+            {
+              socketPath: socket.path,
+              path: '/drain-for-upgrade',
+              method: 'POST',
+              headers: {
+                authorization: 'Bearer synthetic-operator',
+                'x-allrice-worker-boot': 'worker-boot',
+              },
+            },
+            (response) => {
+              response.setEncoding('utf8');
+              let body = '';
+              response.on('data', (chunk: string) => (body += chunk));
+              response.once('end', () =>
+                resolve({ status: response.statusCode, body }),
+              );
+              response.once('error', reject);
+            },
+          );
+          req.once('error', reject);
+          req.end();
+        },
+      );
+      const authentication = await accepting.promise;
+      expect(authentication?.aborted).toBe(false);
+      expect(timeout).toHaveBeenCalledExactlyOnceWith(120_000);
+      if (phase !== 'authenticating') {
+        authenticated.resolve(context);
+        await authorizing.promise;
+      }
+      if (phase === 'pausing stock') {
+        authorized.resolve();
+        const signal = await draining.promise;
+        expect(signal.aborted).toBe(false);
+      }
+      deadline.abort(expired);
+      expect(authentication?.reason).toBe(expired);
+      await expect(result).resolves.toEqual({
+        status: 409,
+        body: JSON.stringify(
+          phase === 'pausing stock'
+            ? { requestId: context.requestId, code: 'PREPROVISION_PAUSE' }
+            : { code: 'DRAIN_AUTH_TIMEOUT' },
+        ),
+      });
+      if (phase !== 'pausing stock') {
+        const closed = vi.fn();
+        const closing = socket.close().then(closed);
+        await turn();
+        expect(closed).not.toHaveBeenCalled();
+        authenticated.resolve(context);
+        authorized.resolve();
+        await closing;
+      }
+    } finally {
+      timeout.mockRestore();
+      deadline.abort(expired);
+      authenticated.resolve(context);
+      authorized.resolve();
+      await socket.close();
+    }
+    expect(drain).toHaveBeenCalledTimes(phase === 'authenticating' ? 0 : 1);
+    expect(didStartDrain).toHaveBeenCalledTimes(
+      phase === 'pausing stock' ? 1 : 0,
+    );
+  },
+);
 
 it('keeps the consumed release handoff when the private client disconnects', async () => {
   const context = modelBinding().context;

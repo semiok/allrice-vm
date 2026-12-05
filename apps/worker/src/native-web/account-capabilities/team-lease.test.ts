@@ -1,0 +1,288 @@
+import { randomUUID } from 'node:crypto';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
+import {
+  createAccountDelegationToolFence,
+  createAccountToolLeases,
+} from './team-lease.js';
+import {
+  accountSubagentGrantRevoked,
+  accountToolLeaseClock,
+  accountToolLeaseContent,
+  type AccountToolLeaseFrame,
+} from './team-lease-wire.js';
+
+function fixture() {
+  const id = randomUUID();
+  const generation = randomUUID();
+  const agent = { id, session: { header: { id } } } as Agent;
+  const lifetime = new AbortController();
+  const clock = performance.now();
+  const binding = {
+    nativeSessionId: id,
+    parentNativeSessionId: null,
+    cwd: '/work/test',
+    preset: {
+      employeeVersionId: randomUUID(),
+      employeeRevision: 1,
+      agentPreset: 'version-1',
+    },
+  };
+  let wire!: ReadableStreamDefaultController;
+  const observed = vi.fn();
+  const open = vi.fn(async (_id: string, signal: AbortSignal) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        wire = controller;
+        signal.addEventListener(
+          'abort',
+          () => controller.error(signal.reason),
+          {
+            once: true,
+          },
+        );
+      },
+    });
+    return new Response(body, {
+      headers: {
+        'content-type': accountToolLeaseContent,
+        [accountToolLeaseClock]: String(clock),
+      },
+    });
+  });
+  const leases = createAccountToolLeases({
+    generation,
+    lifetime: lifetime.signal,
+    z,
+    open,
+    matches: (current, scope) =>
+      current === agent &&
+      scope.nativeSessionId === id &&
+      scope.cwd === binding.cwd &&
+      scope.preset.agentPreset === binding.preset.agentPreset,
+    teamChanged: observed,
+  });
+  const snapshot: Extract<AccountToolLeaseFrame, { type: 'snapshot' }> = {
+    type: 'snapshot',
+    generation,
+    binding,
+    team: randomUUID(),
+    subagent: randomUUID(),
+    delegationActive: false,
+    expiresAt: clock + 2_000,
+  };
+  const send = (frame: AccountToolLeaseFrame) =>
+    wire.enqueue(new TextEncoder().encode(JSON.stringify(frame) + '\n'));
+  leases.watch(agent);
+  return {
+    leases,
+    agent,
+    open,
+    send,
+    snapshot,
+    observed,
+    close: () => wire.close(),
+  };
+}
+
+it('keeps independent proofs through a renewal and clears them on revocation, epoch change or EOF', async () => {
+  const f = fixture();
+  try {
+    const returnNotices = Array.from({ length: 64 }, () => ({
+      requestId: randomUUID().replaceAll('-', '').repeat(2),
+      messageId: randomUUID(),
+    }));
+    f.send({ ...f.snapshot, returnNotices });
+    await vi.waitFor(() => expect(f.observed).toHaveBeenCalledTimes(1));
+    expect(f.leases.returnNotices(f.agent)).toEqual(returnNotices);
+    const team = f.leases.read(f.agent, 'team')!;
+    const subagent = f.leases.read(f.agent, 'subagent')!;
+    f.leases.watch(f.agent);
+    f.send({ ...f.snapshot, expiresAt: f.snapshot.expiresAt + 100 });
+    await vi.waitFor(() => expect(f.observed).toHaveBeenCalledTimes(2));
+    expect(f.open).toHaveBeenCalledOnce();
+    expect(f.leases.returnNotices(f.agent)).toEqual(returnNotices);
+    expect(f.leases.read(f.agent, 'team')).toBe(team);
+    const teamHistory = { subjects: [randomUUID()], returns: [] };
+    f.send({ ...f.snapshot, teamHistory });
+    await vi.waitFor(() => expect(team.signal.aborted).toBe(true));
+    const restricted = f.leases.read(f.agent, 'team')!;
+    expect(restricted.teamHistory).toEqual(teamHistory);
+    expect(f.leases.read(f.agent, 'subagent')).toBe(subagent);
+    f.send({ ...f.snapshot, team: undefined });
+    await vi.waitFor(() => expect(f.observed).toHaveBeenCalledTimes(4));
+    expect(f.leases.read(f.agent, 'team')).toBe(restricted);
+    f.send({ ...f.snapshot, team: null });
+    await vi.waitFor(() => expect(restricted.signal.aborted).toBe(true));
+    expect(f.leases.read(f.agent, 'team')?.epoch).toBeNull();
+    expect(f.leases.read(f.agent, 'subagent')).toBe(subagent);
+    const replacement = randomUUID();
+    f.send({ ...f.snapshot, team: replacement });
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')?.epoch).toBe(replacement),
+    );
+    expect(f.leases.read(f.agent, 'team')?.signal).not.toBe(team.signal);
+    expect(f.leases.read(f.agent, 'subagent')).toBe(subagent);
+    f.close();
+    await vi.waitFor(() => expect(subagent.signal.aborted).toBe(true));
+    expect(f.leases.read(f.agent, 'team')).toBeUndefined();
+    expect(f.leases.returnNotices(f.agent)).toBeUndefined();
+  } finally {
+    await f.leases.close();
+  }
+});
+
+it('retains a confirmed Subagent revocation across a later disconnect', async () => {
+  const f = fixture();
+  try {
+    f.send(f.snapshot);
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'subagent')).toBeDefined(),
+    );
+    const granted = f.leases.read(f.agent, 'subagent')!;
+    f.send({ ...f.snapshot, subagent: null });
+    await vi.waitFor(() => expect(granted.revocation?.aborted).toBe(true));
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'subagent')).toBeUndefined(),
+    );
+    expect(granted.revocation?.reason).toMatchObject({
+      message: accountSubagentGrantRevoked,
+    });
+  } finally {
+    await f.leases.close();
+  }
+});
+
+it('awaits the replacement Team mount before reporting its lease ready', async () => {
+  const f = fixture();
+  const stale = deferred<void>();
+  const current = deferred<void>();
+  f.observed
+    .mockReturnValueOnce(stale.promise)
+    .mockReturnValueOnce(current.promise);
+  try {
+    f.send(f.snapshot);
+    await vi.waitFor(() => expect(f.observed).toHaveBeenCalledOnce());
+    const ready = vi.fn();
+    const waiting = f.leases
+      .ready(f.agent, AbortSignal.timeout(2_000))
+      .then(ready);
+    const teamHistory = { subjects: [randomUUID()], returns: [] };
+    f.send({ ...f.snapshot, teamHistory });
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')?.teamHistory).toEqual(teamHistory),
+    );
+    expect(f.observed).toHaveBeenCalledOnce();
+    stale.resolve();
+    await vi.waitFor(() => expect(f.observed).toHaveBeenCalledTimes(2));
+    expect(ready).not.toHaveBeenCalled();
+    current.resolve();
+    await waiting;
+    expect(ready).toHaveBeenCalledOnce();
+  } finally {
+    stale.resolve();
+    current.resolve();
+    await f.leases.close();
+  }
+});
+
+it.each(['generation', 'root', 'age'] as const)(
+  'fences a stream proof with mismatched %s',
+  async (mismatch) => {
+    const f = fixture();
+    try {
+      f.send(f.snapshot);
+      await vi.waitFor(() => expect(f.observed).toHaveBeenCalledTimes(1));
+      const proof = f.leases.read(f.agent, 'team')!;
+      const forged: typeof f.snapshot = { ...f.snapshot };
+      if (mismatch === 'generation') forged.generation = randomUUID();
+      if (mismatch === 'root')
+        forged.binding = { ...forged.binding, nativeSessionId: randomUUID() };
+      if (mismatch === 'age') forged.expiresAt = 0;
+      f.send(forged);
+      await vi.waitFor(() => expect(proof.signal.aborted).toBe(true));
+      expect(f.observed).toHaveBeenCalledTimes(1);
+      expect(f.leases.read(f.agent, 'team')).toBeUndefined();
+    } finally {
+      await f.leases.close();
+    }
+  },
+);
+
+it('waits for a new snapshot and mount after an authenticated turn resumes a lost stream', async () => {
+  const f = fixture();
+  try {
+    f.send(f.snapshot);
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')).toBeDefined(),
+    );
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')).toBeUndefined(),
+    );
+    f.leases.watch(f.agent);
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledTimes(2));
+    const ready = vi.fn();
+    const warm = f.leases
+      .ready(f.agent, AbortSignal.timeout(2_000))
+      .then(ready);
+    await Promise.resolve();
+    expect(ready).not.toHaveBeenCalled();
+    f.send(f.snapshot);
+    await warm;
+    expect(f.leases.read(f.agent, 'team')?.epoch).toBe(f.snapshot.team);
+  } finally {
+    await f.leases.close();
+  }
+});
+
+it('blocks only the exact A4 delegated turn even when it claims more input', () => {
+  const fence = createAccountDelegationToolFence();
+  const agent = { id: randomUUID() } as Agent;
+  const otherRoot = { id: randomUUID() } as Agent;
+  const scopeId = randomUUID();
+  const requestId = randomUUID() as SessionRequestId;
+  const input = (scope: string, request = requestId) =>
+    createUserMessage({
+      content: [{ type: 'text', text: 'fixture' }],
+      source: {
+        kind: 'user',
+        principal: { kind: 'allrice-d-entry', scopeId: scope },
+        rpcId: request,
+      },
+    });
+  fence.prepare(agent.id, scopeId, requestId);
+  fence.claimed(otherRoot, input(scopeId), 1);
+  expect(fence.blocks(otherRoot)).toBe(false);
+  fence.claimed(agent, input(randomUUID()), 1);
+  fence.claimed(agent, input(scopeId, randomUUID() as SessionRequestId), 1);
+  expect(fence.blocks(agent)).toBe(false);
+
+  fence.claimed(agent, input(scopeId), 2);
+  fence.claimed(agent, input(randomUUID()), 2);
+  expect(fence.blocks(agent)).toBe(true);
+  fence.claimed(agent, input(scopeId), 3);
+  expect(fence.blocks(agent)).toBe(false);
+
+  fence.prepare(agent.id, scopeId, requestId);
+  fence.discarded(agent, input(scopeId));
+  fence.claimed(agent, input(scopeId), 4);
+  expect(fence.blocks(agent)).toBe(false);
+
+  const recovered = input(scopeId);
+  fence.recover(agent.id, recovered.id);
+  fence.discarded(agent, recovered);
+  fence.claimed(agent, input(scopeId), 5);
+  expect(fence.blocks(agent)).toBe(false);
+  fence.claimed(agent, recovered, 5);
+  expect(fence.blocks(agent)).toBe(true);
+  fence.finished(agent, 4);
+  expect(fence.blocks(agent)).toBe(true);
+  fence.finished(agent, 5);
+  expect(fence.blocks(agent)).toBe(false);
+});

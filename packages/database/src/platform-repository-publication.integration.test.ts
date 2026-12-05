@@ -7,6 +7,7 @@ import {
   ensureBootstrapPortalPrincipal,
   createSession,
   authenticatePlatformSession,
+  revokeSession,
 } from './identity.ts';
 import { resolvePlatformPreviewContext } from './platform-employees/preview-context.ts';
 import {
@@ -159,6 +160,28 @@ suite('private publication canonical queue and authority boundaries', () => {
     vi.unstubAllEnvs();
     if (f) await f.close();
   });
+
+  it('bounds the real platform-session read for local maintenance', async () => {
+    const login = await createSession(admin.actor.id);
+    const active = new AbortController();
+    await expect(
+      authenticatePlatformSession(login.token, active.signal),
+    ).resolves.toMatchObject({
+      actor: admin.actor,
+      organizationId: admin.organizationId,
+      workspaceId: admin.workspaceId,
+    });
+    const aborted = new Error('maintenance deadline elapsed');
+    active.abort(aborted);
+    await expect(
+      authenticatePlatformSession(login.token, active.signal),
+    ).rejects.toBe(aborted);
+    await revokeSession(login.token);
+    await expect(
+      authenticatePlatformSession(login.token, new AbortController().signal),
+    ).resolves.toBeNull();
+  });
+
   const publish = (requestId = randomUUID()) =>
     createPlatformRepositoryAction(admin, {
       action: 'publish',

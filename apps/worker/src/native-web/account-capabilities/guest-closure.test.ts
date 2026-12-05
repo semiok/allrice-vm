@@ -71,9 +71,14 @@ it(
       'account-host',
       'account-capabilities',
     );
-    const paths = ['guest-control', 'native-proof', 'registry'].map((module) =>
-      join(moduleDirectory, module + '.js'),
-    );
+    const paths = [
+      'guest-control',
+      'native-proof',
+      'registry',
+      'team-history',
+      'team-lease',
+      'team-lease-wire',
+    ].map((module) => join(moduleDirectory, module + '.js'));
     const staged = await Promise.all(
       paths.map((path) => readFile(path, 'utf8')),
     );

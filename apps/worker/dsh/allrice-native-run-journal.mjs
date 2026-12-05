@@ -67,6 +67,72 @@ function turnEnd(sessionId, event, turn) {
   };
 }
 
+function hasPreStepPrompt(events, ownFrom, startSequence, cursor, requestId) {
+  // rc.2 persists the inbox splice that claims a prompt before pre-step. A
+  // cancellation during compaction can end the turn before user/message.
+  const inbox = { 'next-turn': [], 'next-step': [] };
+  const firstInsertion = new Map();
+  let claimant;
+  let newInputFrom = ownFrom;
+  // The rc.2 projection keeps inherited and restored pending rows. Replay
+  // their positions without using them as current dispatch evidence.
+  for (let sequence = 0; sequence < cursor; sequence++) {
+    const event = events[sequence];
+    if (event?.seq !== sequence) return false;
+    if (event.type === 'session/end-seed') {
+      newInputFrom = Math.max(newInputFrom, sequence + 1);
+      continue;
+    }
+    const inTurn = sequence > startSequence;
+    if (inTurn && ['step/start', 'user/message'].includes(event.type))
+      return false;
+    if (event.type !== 'agent/inbox/spliced') continue;
+    const {
+      target,
+      start,
+      removedCount = 0,
+      inserted,
+      outcome,
+    } = record(event.data);
+    if (target !== 'next-turn' && target !== 'next-step') return false;
+    const pending = inbox[target];
+    if (
+      !Number.isSafeInteger(start) ||
+      start < 0 ||
+      !Number.isSafeInteger(removedCount) ||
+      removedCount < 0 ||
+      start + removedCount > pending.length ||
+      !Array.isArray(inserted) ||
+      (outcome !== undefined && outcome !== 'canceled')
+    )
+      return false;
+    const removed = pending.splice(start, removedCount, ...inserted);
+    for (const message of inserted) {
+      const { id } = record(message);
+      // A replacement, steer or recovery move preserves the native id.
+      if (typeof id === 'string' && !firstInsertion.has(id))
+        firstInsertion.set(id, sequence);
+    }
+    if (!inTurn || !removed.length || outcome === 'canceled') continue;
+    if (claimant || start !== 0 || inserted.length || removed.length !== 1)
+      return false;
+    [claimant] = removed;
+    if (!claimant) return false;
+  }
+  const message = record(claimant);
+  const source = record(message.source);
+  const principal = record(source.principal);
+  return (
+    typeof message.id === 'string' &&
+    firstInsertion.get(message.id) >= newInputFrom &&
+    source.kind === 'user' &&
+    source.rpcId === requestId &&
+    principal.kind === 'allrice-d-entry' &&
+    typeof principal.scopeId === 'string' &&
+    principal.scopeId.length === 36
+  );
+}
+
 /** Project only a contiguous physical journal returned by native
  * sessionPersistence. session-query can synthesize a cold interrupted tail. */
 export function isNativeForkHeader(header) {
@@ -221,7 +287,6 @@ export function findDEntryNativeRunTerminal(
   }
   const turn = record(start?.data).turn;
   if (
-    (scheduled ? scheduled.size !== 0 : !hasInput) ||
     typeof turn !== 'number' ||
     !Number.isSafeInteger(turn) ||
     turn < 1 ||
@@ -229,6 +294,25 @@ export function findDEntryNativeRunTerminal(
     (goal && start.seq !== goal.nativeTurnStartSequence) ||
     (witnessedStartSequence !== undefined &&
       start.seq !== witnessedStartSequence)
+  )
+    return null;
+  if (scheduled) {
+    if (scheduled.size !== 0) return null;
+  } else if (
+    !hasInput &&
+    !(
+      purpose === 'compaction' &&
+      !child &&
+      !delegated &&
+      !goal &&
+      hasPreStepPrompt(
+        events,
+        inheritedEventCount,
+        start.seq,
+        anchor,
+        nativeRequestId,
+      )
+    )
   )
     return null;
 

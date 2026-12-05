@@ -165,6 +165,8 @@ import type { NativeInboxLookup } from './account-guest-control.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 import {
   assertAccountTeamReturn,
+  assertHistoricalAccountTeamReturn,
+  lockAccountTeamHistory,
   prepareAccountTeamReturn,
   readAccountTeamReturnModelText,
   teamReturnInstruction,
@@ -4292,6 +4294,95 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const offered = acceptance(dispatched);
     const received = { ...offered, receiptId: offered.messageId };
     expect(await queue.accepted(host, dispatched, received)).toBe(true);
+    if (revocation === 'switch-changed') {
+      const history = {
+        runId: lead.id,
+        preferenceRevision: 1,
+        memberIds: [b.id],
+      };
+      const replay = (memberIds = history.memberIds) =>
+        db.begin((tx) =>
+          assertHistoricalAccountTeamReturn(
+            tx,
+            host,
+            f.a,
+            grant,
+            { ...history, memberIds },
+            signal,
+          ),
+        );
+      expect((await replay()).deadline).toBeGreaterThan(performance.now());
+      await expect(replay([])).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      const [login] = await db<{ expiresAt: Date }[]>`
+        select expires_at as "expiresAt" from allrice_sessions where id=${f.context.sessionId!}`;
+      await db`update allrice_sessions set expires_at=clock_timestamp()+interval '1 second'
+        where id=${f.context.sessionId!}`;
+      const stagedWrite = vi.fn();
+      try {
+        await expect(
+          db.begin(async (tx) => {
+            await tx`set local transaction_timeout = '5s'`;
+            const assertCurrent = await lockAccountTeamHistory(
+              tx,
+              host,
+              f.a,
+              grant,
+              { returns: [history] },
+              signal,
+              { transactionLoginId: f.context.sessionId! },
+            );
+            assertCurrent();
+            const [timeout] = await tx<{ milliseconds: number }[]>`
+              select setting::int as milliseconds from pg_settings
+              where name='transaction_timeout'`;
+            expect(timeout?.milliseconds).toBeGreaterThan(0);
+            expect(timeout?.milliseconds).toBeLessThanOrEqual(1_000);
+            await tx`update allrice_d_entry_task_queue
+              set input=input || '{"fixtureDeadlineWrite":true}'::jsonb where id=${first.id}`;
+            stagedWrite();
+            await tx`select pg_sleep(1.2)`;
+          }),
+        ).rejects.toSatisfy(
+          (error: unknown) =>
+            error instanceof Error &&
+            'code' in error &&
+            (error.code === '25P04' || error.code === 'CONNECTION_CLOSED'),
+        );
+        expect(stagedWrite).toHaveBeenCalledOnce();
+        expect(
+          await db`select input ? 'fixtureDeadlineWrite' as written
+            from allrice_d_entry_task_queue where id=${first.id}`,
+        ).toEqual([{ written: false }]);
+      } finally {
+        await db`update allrice_sessions set expires_at=${login!.expiresAt}
+          where id=${f.context.sessionId!}`;
+      }
+      await db`update allrice_sessions set revoked_at=clock_timestamp()
+        where id=${f.context.sessionId!}`;
+      try {
+        await expect(replay()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+      } finally {
+        await db`update allrice_sessions set revoked_at=null
+          where id=${f.context.sessionId!}`;
+      }
+      await expect(replay([b.id, c.id])).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await db`update allrice_chat_sessions set archived_at=clock_timestamp()
+        where id=${b.root.threadId}`;
+      try {
+        await expect(replay()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+      } finally {
+        await db`update allrice_chat_sessions set archived_at=null
+          where id=${b.root.threadId}`;
+      }
+    }
     if (revocation === 'login-revoked') await revokeSession(f.login.token);
     if (revocation === 'lead-archived')
       await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
@@ -4491,7 +4582,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       recovery === 'abort-before-offer' ||
       recovery === 'abort-before-offer-write-retry' ||
       recovery === 'arm-commit-retry';
-    const f = await setup();
+    const f = await setup(
+      recovery === 'terminal' ? { thirdEmployee: 'Queue C' } : {},
+    );
     await openModelGate();
     const { db } = isolated;
     const queue = createDEntryTaskQueue(db, f.hostStore);
@@ -4708,6 +4801,66 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
     preference = { enabled: true, revision: 3 };
+    if (f.c) {
+      const historySubject = f.c.employeeInstanceId;
+      await expect(
+        withAccountTeamDelegationAuthority(
+          { ...authority(), history: { teamSubjects: [historySubject] } },
+          signal,
+          readPreference,
+          async (_issuer, requireGrant) => {
+            await db`update allrice_employee_instances set archived_at=now()
+              where id=${historySubject}`;
+            try {
+              return await queue.enqueueDelegation(
+                f.initial,
+                b,
+                submit,
+                signal,
+                requireGrant,
+              );
+            } finally {
+              await db`update allrice_employee_instances set archived_at=null
+                where id=${historySubject}`;
+            }
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+
+      const sessionId = f.context.sessionId!;
+      const [login] = await db<{ expiresAt: Date }[]>`
+        select expires_at as "expiresAt" from allrice_sessions where id=${sessionId}`;
+      await db`update allrice_sessions set expires_at=clock_timestamp()+interval '1500 milliseconds'
+        where id=${sessionId}`;
+      try {
+        await expect(
+          withAccountTeamDelegationAuthority(
+            authority(),
+            signal,
+            readPreference,
+            async (_issuer, requireGrant) =>
+              queue.enqueueDelegation(
+                f.initial,
+                b,
+                submit,
+                signal,
+                async (tx, binding) => {
+                  await requireGrant(tx, binding);
+                  await tx`select pg_sleep(1.6)`;
+                },
+              ),
+          ),
+        ).rejects.toMatchObject({
+          code: expect.stringMatching(/^(25P04|CONNECTION_CLOSED)$/),
+        });
+        expect(
+          await db`select id from allrice_d_entry_task_queue
+            where person_id=${f.initial.personId} and request_id=${ids.requestId}`,
+        ).toEqual([]);
+      } finally {
+        await db`update allrice_sessions set expires_at=${login!.expiresAt} where id=${sessionId}`;
+      }
+    }
     const target = await deliver();
     preference = { enabled: false, revision: 4 };
     await expect(deliver(3)).rejects.toMatchObject({
@@ -6521,10 +6674,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         register: vi.fn(),
       })),
     };
+    const excludeTeamHistory = vi.fn();
     const currentModel = vi.fn(async () => ({
       key: f.initial,
       guest,
       sessions: f.sessionNative,
+      excludeTeamHistory,
       readAcceptedMessage: async () => null,
     }));
     const authorize = createProductionAccountModel({
@@ -6647,6 +6802,66 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const ownerReadsBeforeWire = currentModel.mock.calls.length;
     await isolated.db.begin(dispatchTeamFrame);
     expect(currentModel).toHaveBeenCalledTimes(ownerReadsBeforeWire);
+
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [occurrence],
+    });
+    const history = await authorize(
+      f.initial,
+      { ...teamSelector, teamHistorySubjects: [f.b.employeeInstanceId] },
+      'assistant',
+      signal,
+    );
+    const writeHistoryFrame = vi.fn(async () => {});
+    const dispatchHistory = (tx: TransactionSql) =>
+      withDEntryAccountFirstModelDispatch(
+        history.context,
+        f.a,
+        signal,
+        writeHistoryFrame,
+        tx,
+        () => history.lockAdmission(signal, tx),
+      );
+    await isolated.db.begin(dispatchHistory);
+    await isolated.db`insert into allrice_d_entry_a2_revocation_freezes
+      (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+      values (${f.initial.organizationId},'instance',${f.b.workspaceId},${f.b.employeeInstanceId},1,
+        clock_timestamp()+interval '1 minute')`;
+    try {
+      await expect(isolated.db.begin(dispatchHistory)).rejects.toMatchObject({
+        code: 'LEASE_CONFLICT',
+      });
+      expect(writeHistoryFrame).toHaveBeenCalledOnce();
+      expect(excludeTeamHistory).not.toHaveBeenCalled();
+    } finally {
+      await isolated.db`delete from allrice_d_entry_a2_revocation_freezes
+      where organization_id=${f.initial.organizationId} and scope_kind='instance'
+        and workspace_id=${f.b.workspaceId} and subject_id=${f.b.employeeInstanceId}`;
+    }
+    await isolated.db`update allrice_employee_instances set archived_at=now()
+      where id=${f.b.employeeInstanceId}`;
+    try {
+      // The root grant and recipient are still current. Only the already
+      // disclosed colleague changed after the model reference was prepared.
+      expect(
+        await isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)),
+      ).toBe(teamGrantEpoch);
+      await expect(isolated.db.begin(dispatchHistory)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      expect(writeHistoryFrame).toHaveBeenCalledOnce();
+      expect(excludeTeamHistory).toHaveBeenCalledExactlyOnceWith(
+        f.a.nativeSessionId,
+        teamGrantEpoch,
+        'subjects',
+        f.b.employeeInstanceId,
+      );
+    } finally {
+      await isolated.db`update allrice_employee_instances set archived_at=null
+        where id=${f.b.employeeInstanceId}`;
+      guest.readNativeAttemptFor.mockResolvedValue(activeRelay);
+    }
 
     const toggleLocked = deferred();
     const allowToggleClose = deferred();

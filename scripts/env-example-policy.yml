@@ -94,7 +94,7 @@ auditSources:
   apps/web/server/portal-hosts.mjs: 968f35fbeda9e72108d0a1b55d77b6259f6d2ee952cb3d70c933ba4eaf311491
   apps/worker/src/harness/dsh-egress-environment.ts: 315fc969e7e880f139ea06e3be3c8208e0f411fb6fa760e583bbccb6aefa5594
   apps/worker/src/harness/dsh-native-artifact.ts: ffe6bdf780cf13b1cc40666a5233d2a3e8b18df657195e9492a0bba56f5f71fe
-  apps/worker/src/index.ts: 9f8ce00187bf2825e09883f1a39cde34554a2b579a96e5311282bb66df50c84d
+  apps/worker/src/index.ts: f534d32f69b69c47ace14c2431a4765a506a51ed73dccfa1177ffa2367c28330
   packages/dsh-web-composition/build.mjs: 2bbf3f0ba915c2b8e55329c662bb1b035aca6bce7cee9bfb4ade91b3d7478a98
   packages/dsh-web-composition/build-web-entry.mjs: 5b15eb85eca4c9d44c866ad5981ed85909c9744d5dcaf4764c79141964bb71aa
   packages/contracts/src/project-resolution-script.ts: d4261249ef18115e6293d804a0d14a770e2c0df5b14a5a6db133444dd76ff9ee

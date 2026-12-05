@@ -8,8 +8,15 @@ import {
   assertDEntryA2WriteOpen,
   assertDEntryTeamReturnDisclosures,
   DataAccessError,
+  DEntryA2WriteFrozenError,
+  EmployeeInstanceError,
+  dEntryTeamReturnContext,
+  dEntryTeamReturnRequestId,
+  readCurrentPersonVmWakeEmployee,
+  readDEntryLoginDispatchDeadline,
   readDEntryTeamReturns,
   type DEntryTaskClaim,
+  type DEntryTeamReturn,
 } from '@allrice/database';
 import {
   lockTeamTaskEmployee,
@@ -17,6 +24,11 @@ import {
 } from '@allrice/database/team-task-plugin';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
+import {
+  matchesTeamReturnPreference,
+  teamReturnInstruction,
+} from './account-capabilities/native-proof.js';
+import type { TeamHistoryReturn } from './account-capabilities/team-history.js';
 import {
   NativePromptReprepare,
   type EmployeeInboxTransaction,
@@ -35,7 +47,7 @@ export class AccountTeamReturnRevoked extends DataAccessError {
   }
 }
 
-export const teamReturnInstruction = '团队任务的结果已返回。';
+export { teamReturnInstruction };
 
 const teamReturnState = {
   succeeded: '已完成',
@@ -62,10 +74,7 @@ export function teamReturnPreferenceMatches(raw: unknown, revision: number) {
       legacyRevision: z.int().nonnegative().optional(),
     })
     .parse(raw);
-  return (
-    (state.enabled && state.revision === revision) ||
-    state.legacyRevision === revision
-  );
+  return matchesTeamReturnPreference(state, revision);
 }
 
 /** Check the original preference under the caller's existing Host fence.
@@ -118,11 +127,30 @@ export async function assertAccountTeamReturn(
     : (task.input.teamReturnDisclosedMemberIds ??
       task.input.teamReturnMemberIds);
   const memberIds = z.array(z.uuid()).parse(reported);
+  const eligible: string[] = [];
+  for (const id of memberIds) {
+    signal.throwIfAborted();
+    const member = delivery.members.find((candidate) => candidate.id === id);
+    if (
+      !member ||
+      !isDeepStrictEqual(member.authorization, delivery.authorization)
+    )
+      throw denied();
+    // Freeze writers can lock each member's own deployment independently
+    // from the lead, task and thread. Keep that authority pinned to first write.
+    const current = await readCurrentPersonVmWakeEmployee(
+      tx,
+      host,
+      member.employeeInstanceId,
+      'dispatch',
+    );
+    if (current?.workspaceId === member.workspaceId) eligible.push(id);
+  }
   const authorized = await assertDEntryTeamReturnDisclosures(
     tx,
     host,
     delivery,
-    memberIds,
+    eligible,
     signal,
     true,
   );
@@ -130,6 +158,276 @@ export async function assertAccountTeamReturn(
     throw new AccountTeamReturnRevoked();
   signal.throwIfAborted();
   return authorized;
+}
+
+export function accountTeamReturnHistoryProof(
+  task: DEntryTaskClaim,
+  memberIds = z.array(z.uuid()).parse(task.input.teamReturnDisclosedMemberIds),
+) {
+  const proof = DEntryTeamReturnAuthorizationSchema.parse(
+    task.input.teamReturnAuthorization,
+  );
+  const { runId } = DEntryDelegationOriginSchema.parse(task.input.delegation);
+  return {
+    teamEpoch: proof.grantEpoch,
+    runId,
+    preferenceRevision: proof.preferenceRevision,
+    memberIds,
+  };
+}
+
+/** Revalidate the members actually sealed on one accepted historical report
+ * under the caller's first-write transaction, without reading other results. */
+export async function assertHistoricalAccountTeamReturn(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  root: DEntryEmployeeSessionBinding,
+  epoch: string,
+  { runId, preferenceRevision, memberIds }: TeamHistoryReturn,
+  signal: AbortSignal,
+) {
+  const denied = () => new DataAccessError('authorization_denied');
+  const [receipt] = await tx<
+    {
+      loginSessionId: string;
+      authorization: unknown;
+      disclosed: unknown;
+    }[]
+  >`
+    select report.login_session_id as "loginSessionId",
+      report.input->'teamReturnAuthorization' as authorization,
+      report.input->'teamReturnDisclosedMemberIds' as disclosed
+    from allrice_d_entry_task_queue report
+    join allrice_d_entry_task_queue lead on lead.id=${runId}
+      and lead.person_id=report.person_id and lead.organization_id=report.organization_id
+      and lead.vm_id=report.vm_id and lead.login_session_id=report.login_session_id
+      and lead.workspace_id=report.workspace_id and lead.employee_instance_id=report.employee_instance_id
+      and lead.thread_id=report.thread_id and lead.native_session_id=report.native_session_id
+    where report.person_id=${host.personId} and report.organization_id=${host.organizationId}
+      and report.vm_id=${host.vmId} and report.workspace_id=${root.workspaceId}
+      and report.employee_instance_id=${root.employeeInstanceId}
+      and report.thread_id=${root.threadId} and report.native_session_id=${root.nativeSessionId}
+      and report.request_id=${dEntryTeamReturnRequestId(runId)}
+      and report.source='delegation' and report.input->>'teamReturnToLead'='true'
+      and report.native_message_id is not null
+      and lead.source='prompt' and lead.native_message_id is not null
+      and lead.state in ('succeeded','failed') and lead.input->>'teamReturnDismissed' is distinct from 'true'
+    for share of report,lead nowait`;
+  const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
+    receipt?.authorization,
+  );
+  const disclosed = z.array(z.uuid()).safeParse(receipt?.disclosed);
+  const supplied = new Set(memberIds);
+  if (
+    !receipt ||
+    !authorization.success ||
+    !disclosed.success ||
+    authorization.data.grantEpoch !== epoch ||
+    authorization.data.preferenceRevision !== preferenceRevision ||
+    supplied.size !== disclosed.data.length ||
+    disclosed.data.some((id) => !supplied.has(id))
+  )
+    throw denied();
+  signal.throwIfAborted();
+  const members = memberIds.length
+    ? await tx<Omit<DEntryTeamReturn['members'][number], 'description'>[]>`
+    select id, workspace_id as "workspaceId", employee_instance_id as "employeeInstanceId",
+      thread_id as "threadId", native_session_id as "nativeSessionId", state,
+      input->'teamReturnAuthorization' as authorization
+    from allrice_d_entry_task_queue
+    where id=any(${memberIds}::uuid[]) and person_id=${host.personId}
+      and organization_id=${host.organizationId} and vm_id=${host.vmId}
+      and login_session_id=${receipt.loginSessionId}
+      and source='delegation' and state in ('succeeded','failed','cancelled')
+      and input->'delegation'->>'runId'=${runId}
+      and input->'delegation'->>'nativeSessionId'=${root.nativeSessionId}
+    order by employee_instance_id, id`
+    : [];
+  // Pin the roster, deployments and membership before checking A2 freezes.
+  // Their revocation writers acquire those rows before publishing a freeze.
+  if (members.length !== memberIds.length) throw denied();
+  for (const member of members) {
+    signal.throwIfAborted();
+    const current = await readCurrentPersonVmWakeEmployee(
+      tx,
+      host,
+      member.employeeInstanceId,
+      'dispatch',
+    );
+    if (current?.workspaceId !== member.workspaceId) throw denied();
+  }
+  const delivery: DEntryTeamReturn = {
+    runId,
+    workspaceId: root.workspaceId,
+    employeeInstanceId: root.employeeInstanceId,
+    threadId: root.threadId,
+    nativeSessionId: root.nativeSessionId,
+    loginSessionId: receipt.loginSessionId,
+    authorization: authorization.data,
+    members: members.map((member) => ({ ...member, description: null })),
+  };
+  const deadline = await readDEntryLoginDispatchDeadline(
+    tx,
+    dEntryTeamReturnContext(host, delivery),
+  );
+  await assertDEntryTeamReturnDisclosures(
+    tx,
+    host,
+    delivery,
+    memberIds,
+    signal,
+  );
+  return { deadline, loginSessionId: receipt.loginSessionId };
+}
+
+async function assertRosterSubjectWriteOpen(
+  tx: EmployeeInboxTransaction,
+  root: DEntryEmployeeSessionBinding,
+  id: string,
+  workspaceId: string,
+) {
+  // The dispatch roster read already pins all three revocation writers.
+  // A roster member need not have opened a native conversation.
+  const [frozen] = await tx`
+    select 1
+    from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+    join allrice_d_entry_a2_revocation_freezes f on f.organization_id=i.organization_id
+    where i.id=${id} and i.workspace_id=${workspaceId}
+      and i.organization_id=${root.organizationId} and i.owner_id=${root.personId}
+      and (
+        (f.scope_kind='instance' and f.workspace_id=i.workspace_id and f.subject_id=i.id)
+        or (f.scope_kind='assignment' and f.workspace_id=i.workspace_id and f.subject_id=a.employee_id)
+        or (f.scope_kind='member' and f.subject_id=i.owner_id
+          and (f.workspace_id is null or f.workspace_id=i.workspace_id))
+      )
+      and (
+        f.retry_until>clock_timestamp() or exists (
+          select 1 from allrice_d_entry_a2_write_operations w
+          where w.organization_id=f.organization_id and w.finished_at is null
+            and w.registration_seq<=f.cutoff
+            and (
+              (f.scope_kind='instance' and w.workspace_id=f.workspace_id and w.employee_instance_id=f.subject_id)
+              or (f.scope_kind='assignment' and w.workspace_id=f.workspace_id and w.employee_id=f.subject_id)
+              or (f.scope_kind='member' and w.person_id=f.subject_id
+                and (f.workspace_id is null or w.workspace_id=f.workspace_id))
+            )
+        )
+      )
+    limit 1`;
+  if (frozen) throw new DEntryA2WriteFrozenError();
+}
+
+async function boundHistoryTransaction(
+  tx: EmployeeInboxTransaction,
+  loginIds: readonly string[],
+  personId: string,
+  deny: () => never,
+) {
+  // A4 still needs the recipient and quota locks after authorization. Keep
+  // the remaining transaction inside the original logins' database time.
+  // PostgreSQL 17 arms a replacement timer only after the old one is off.
+  const [pinned] = await tx`
+    with previous as materialized (
+      select nullif(setting::int, 0) as ms from pg_settings where name='transaction_timeout'
+    ), reset as materialized (
+      select ms, set_config('transaction_timeout', '0', true) as cleared from previous
+    ), expiry as materialized (
+      select min(expires_at) as until_at
+      from allrice_sessions
+      where id=any(${loginIds}::uuid[]) and user_id=${personId} and revoked_at is null
+      having count(*)=${loginIds.length}
+    ), remaining as (
+      select least(
+        floor(extract(epoch from (expiry.until_at - clock_timestamp())) * 1000),
+        coalesce(reset.ms - ceil(extract(epoch from (clock_timestamp() - transaction_timestamp())) * 1000),
+          2147483647)
+      ) as ms
+      from expiry cross join reset where reset.cleared='0'
+    )
+    select set_config('transaction_timeout', remaining.ms::int::text, true)
+    from remaining where remaining.ms>=1`;
+  if (!pinned) return deny();
+}
+
+export async function lockAccountTeamHistory(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  root: DEntryEmployeeSessionBinding,
+  epoch: string,
+  history: {
+    subjects?: readonly string[];
+    returns?: readonly TeamHistoryReturn[];
+  },
+  signal: AbortSignal,
+  {
+    exclude,
+    transactionLoginId,
+    deny = (): never => {
+      throw new DataAccessError('authorization_denied');
+    },
+  }: {
+    exclude?: (kind: 'subjects' | 'returns', id: string) => void;
+    transactionLoginId?: string;
+    deny?: () => never;
+  } = {},
+) {
+  let rejected = false;
+  function recordRevocation(kind: 'subjects' | 'returns', id: string) {
+    if (!exclude) return deny();
+    exclude(kind, id);
+    rejected = true;
+  }
+  for (const id of [...new Set(history.subjects)].sort()) {
+    signal.throwIfAborted();
+    const employee =
+      id !== root.employeeInstanceId &&
+      (await readCurrentPersonVmWakeEmployee(tx, host, id, 'dispatch'));
+    if (employee)
+      await assertRosterSubjectWriteOpen(tx, root, id, employee.workspaceId);
+    else recordRevocation('subjects', id);
+  }
+  const deadlines: { runId: string; deadline: number }[] = [];
+  const historyLogins = new Set<string>();
+  for (const report of history.returns ?? []) {
+    signal.throwIfAborted();
+    try {
+      const { deadline, loginSessionId } =
+        await assertHistoricalAccountTeamReturn(
+          tx,
+          host,
+          root,
+          epoch,
+          report,
+          signal,
+        );
+      deadlines.push({ runId: report.runId, deadline });
+      historyLogins.add(loginSessionId);
+    } catch (error) {
+      if (
+        (error instanceof DataAccessError &&
+          !(error instanceof DEntryA2WriteFrozenError) &&
+          (error.code === 'authorization_denied' ||
+            error.code === 'not_found')) ||
+        (error instanceof EmployeeInstanceError &&
+          error.code === 'instance_archived')
+      )
+        recordRevocation('returns', report.runId);
+      else throw error;
+    }
+  }
+  signal.throwIfAborted();
+  if (rejected) return deny();
+  if (transactionLoginId) {
+    historyLogins.add(transactionLoginId);
+    await boundHistoryTransaction(tx, [...historyLogins], host.personId, deny);
+  }
+  return () => {
+    const now = performance.now();
+    for (const { runId, deadline } of deadlines)
+      if (now >= deadline) recordRevocation('returns', runId);
+    if (rejected) return deny();
+  };
 }
 
 /** Commit this preparation before offering the native message. Resume and
@@ -150,6 +448,7 @@ export async function prepareAccountTeamReturn(
   if (!report) return;
   return {
     text: teamReturnInstruction,
+    history: accountTeamReturnHistoryProof(task, report.memberIds),
     async assertBeforeOffer(tx: EmployeeInboxTransaction, signal: AbortSignal) {
       const authorized = await assertAccountTeamReturn(
         tx,

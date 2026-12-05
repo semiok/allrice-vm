@@ -37,6 +37,7 @@ import {
   DataAccessError,
   claimDEntryEmployeeSessionRoot,
   createChatSession,
+  createDEntryAuthorityFeed,
   createEmployeeInstance,
   ensureDEntryNativeRoot,
   pinDEntryEmployeeSession,
@@ -54,6 +55,7 @@ import {
   POST as addCapabilityModule,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readCapabilityBrandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
+import { POST as changeSubagentPlugin } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
 import {
   GET as readAuthoredSkill,
   POST as confirmAuthoredSkill,
@@ -575,6 +577,74 @@ suite(
         init,
       );
     }
+    it('publishes the account subagent invalidation only for a committed setting change', async () => {
+      const owner = await person();
+      await release(owner);
+      const databaseUrl = process.env.ALLRICE_TEST_DATABASE_URL;
+      if (!databaseUrl) throw Error('Missing isolated fixture database URL');
+      const [scope] = await f.db`select current_schema() as schema`;
+      const feed = createDEntryAuthorityFeed(databaseUrl);
+      const changed = vi.fn();
+      const active = AbortSignal.timeout(10_000);
+      try {
+        await feed.subscribe(
+          {
+            changed(change) {
+              if (
+                change.schema === scope!.schema &&
+                change.personId === owner.context.actor.id
+              )
+                changed(change);
+            },
+            lost(error) {
+              if (!active.aborted) changed(error);
+            },
+          },
+          active,
+        );
+        const { employeeInstanceId, workspaceId } = owner.selection;
+        const url = `${base}/api/v1/d-entry/panels/${employeeInstanceId}/subagent-plugin?workspaceId=${workspaceId}`;
+        const uninstall = () =>
+          cookieScope.run('allrice_session=' + owner.login.token, () =>
+            changeSubagentPlugin(
+              new Request(url, {
+                method: 'POST',
+                headers: {
+                  origin: base,
+                  'content-type': 'application/json',
+                  'x-allrice-expected-viewer-id': owner.context.actor.id,
+                },
+                body: JSON.stringify({ operation: 'uninstall', revision: 0 }),
+                signal: active,
+              }),
+              {
+                params: Promise.resolve({
+                  panelEmployeeInstanceId: employeeInstanceId,
+                }),
+              },
+            ),
+          );
+        const committed = await uninstall();
+        expect(committed.status).toBe(200);
+        expect(await committed.json()).toMatchObject({
+          installed: false,
+          revision: 1,
+        });
+        expect((await uninstall()).status).toBe(409);
+        await feed.observeThroughCommit(active);
+        expect(changed).toHaveBeenCalledExactlyOnceWith({
+          schema: scope!.schema,
+          table: 'allrice_subagent_plugin',
+          id: null,
+          organizationId: owner.context.organizationId,
+          workspaceId: null,
+          personId: owner.context.actor.id,
+        });
+      } finally {
+        await feed.close();
+      }
+    });
+
     it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       'reopens installed and upgraded authored Skill cards after logout with the new Cookie and keeps pending drafts private',
       { timeout: 90_000 },

@@ -30,7 +30,10 @@ import { z } from 'zod';
 import { isCertainNativePromptRejection } from '../../d-entry/principal-control.js';
 import type { StageAAccountGuestControl } from '../account-runtime.js';
 import { createAccountTaskRuntime } from '../account-task-runtime.js';
-import { prepareAccountTeamReturn } from '../account-team-return-authority.js';
+import {
+  accountTeamReturnHistoryProof,
+  prepareAccountTeamReturn,
+} from '../account-team-return-authority.js';
 import type { NativeDelegationInboxLookup } from '../account-guest-control.js';
 import { createAccountTaskObserver } from '../account-task-observer.js';
 import {
@@ -64,6 +67,10 @@ import {
   type Entry,
 } from './state.js';
 import { inboxFacts, nativeId } from './wire.js';
+import {
+  notifyAccountToolGrantTaskWake,
+  touchAccountToolGrants,
+} from './team-lease.js';
 
 export async function modelForRoot(
   entry: Entry,
@@ -379,6 +386,11 @@ export function createAccountHostTaskRuntime(
             taskOrigin(entry, task),
             preparing,
           );
+          touchAccountToolGrants(
+            entry,
+            binding.nativeSessionId,
+            source === 'delegation' ? task.id : undefined,
+          );
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
             .create()
@@ -464,6 +476,8 @@ export function createAccountHostTaskRuntime(
             {
               memory: input.configuration.nativeMemoryEnabled,
               vocational: Boolean(entry.adapter?.vocationalTools?.length),
+              allowPreStepCompaction:
+                source === 'prompt' && task.input.brandMediaAi === undefined,
             },
             signal,
             async (scope, observer, markInboxAccepted) => {
@@ -484,6 +498,18 @@ export function createAccountHostTaskRuntime(
               await withInboxAuthority(async (active, tx) => {
                 const job = entry.job;
                 if (!job || entry.owner !== owner) throw unavailable();
+                const assertPinnedHost = async (current: AbortSignal) => {
+                  // The inbox transaction pins the physical VM and Host.
+                  // A nested connection can deadlock behind a DDL wait.
+                  current.throwIfAborted();
+                  entry.stop.signal.throwIfAborted();
+                  owner.revoked.throwIfAborted();
+                  if (
+                    entries.get(entry.host.personId) !== entry ||
+                    entry.owner !== owner
+                  )
+                    throw unavailable();
+                };
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
                     tx,
@@ -514,18 +540,7 @@ export function createAccountHostTaskRuntime(
                     { id: binding.nativeSessionId, selected },
                     active,
                     owner,
-                    async (current) => {
-                      // PG pins the current physical VM and Host for this
-                      // write. Reentering the pool here can deadlock behind DDL.
-                      current.throwIfAborted();
-                      entry.stop.signal.throwIfAborted();
-                      owner.revoked.throwIfAborted();
-                      if (
-                        entries.get(entry.host.personId) !== entry ||
-                        entry.owner !== owner
-                      )
-                        throw unavailable();
-                    },
+                    assertPinnedHost,
                   );
                 }
                 stage = 'inbox-authority';
@@ -535,6 +550,32 @@ export function createAccountHostTaskRuntime(
                   tx,
                 );
                 active.throwIfAborted();
+                if (
+                  source === 'delegation' &&
+                  binding.parentNativeSessionId === null
+                ) {
+                  // A4 delegation is a native user prompt too. Mark this exact
+                  // offer before the Guest can use a pre-delegation lease.
+                  stage = 'delegated-tool-prompt';
+                  await call(
+                    entry,
+                    'prepare-delegated-tool-prompt',
+                    {
+                      binding: {
+                        nativeSessionId: binding.nativeSessionId,
+                        parentNativeSessionId: null,
+                        cwd: binding.cwd,
+                        preset: binding.preset,
+                      },
+                      scopeId,
+                      requestId: task.requestId,
+                      ...(report && { teamReturn: report.history }),
+                    },
+                    active,
+                    owner,
+                    assertPinnedHost,
+                  );
+                }
                 stage = 'inbox-offer';
                 offered = true;
                 await scope
@@ -736,6 +777,10 @@ export function createAccountHostTaskRuntime(
                 requestId: task.requestId,
                 messageId: source.messageId,
                 cursor: source.cursor,
+                ...(task.source === 'delegation' && { delegated: true }),
+                ...(task.input.teamReturnToLead === true && {
+                  teamReturn: accountTeamReturnHistoryProof(task),
+                }),
               },
               signal,
               owner,
@@ -765,6 +810,7 @@ export function createAccountHostTaskRuntime(
       host: entry.host,
       store: input.store,
       lifetime: owner.revoked,
+      onTaskWake: (taskId) => notifyAccountToolGrantTaskWake(entry, taskId),
       resolveTeamReturn: (delivery, signal) =>
         resolveAccountTeamReturn(
           entry.host,

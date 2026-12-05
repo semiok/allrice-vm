@@ -63,16 +63,25 @@ export async function readCurrentAccountGuestSessionOrigin(
   return signal ? withDatabaseShortRead(signal, read, db) : read();
 }
 
-export async function hasActiveDelegation(
+export async function readActiveDelegationTask(
   tx: Parameters<typeof assertDEntryA2WriteOpen>[0],
   session: DEntryEmployeeSessionBinding,
 ) {
-  const [delegated] = await tx`select id from allrice_d_entry_task_queue
+  const [delegated] = await tx<
+    { id: string }[]
+  >`select id from allrice_d_entry_task_queue
       where person_id=${session.personId} and organization_id=${session.organizationId}
         and vm_id=${session.vmId} and native_session_id=${session.nativeSessionId}
         and source='delegation' and state in ('dispatching','running','recovering','uncertain')
       limit 1`;
-  return delegated !== undefined;
+  return delegated?.id;
+}
+
+export async function hasActiveDelegation(
+  tx: Parameters<typeof readActiveDelegationTask>[0],
+  session: DEntryEmployeeSessionBinding,
+) {
+  return (await readActiveDelegationTask(tx, session)) !== undefined;
 }
 
 export function readAccountGuestTeamGrant(

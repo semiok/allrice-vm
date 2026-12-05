@@ -14,13 +14,15 @@ import {
   statfs,
   unlink,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import {
   DiskPoolLedger,
   missing,
+  privatePersonVmDirectory,
   publishDiskPoolRecord,
   syncDiskPoolDirectory,
+  type DiskPoolSlot,
 } from './disk-pool-ledger.ts';
 import {
   DiskPoolBudgetExceeded,
@@ -66,6 +68,25 @@ function invalid(): never {
   throw new PersonVmError('CLEANUP_INCOMPLETE');
 }
 const warm = (vmId: string): PersonDisk => ({ vmId, tier: 'warm' });
+type StockStorageOptions = Readonly<{
+  root: string;
+  keyRoot: string;
+  capacityGiB: number;
+  runner?: CommandRunner;
+}>;
+function stockStorage(options: StockStorageOptions) {
+  const root = join(options.root, '.preprovision-images');
+  const keyRoot = join(options.keyRoot, '.preprovision-keys');
+  const keys = new FilePersonVmKeyStore(keyRoot);
+  const disk = new ApfsPersonVmDisk({
+    root,
+    keys,
+    capacityGiB: options.capacityGiB,
+    ...(options.runner && { runner: options.runner }),
+  });
+  return { root, keyRoot, keys, disk };
+}
+
 const sameInode = (file: Inode, expected: Inode) =>
   file.device === expected.device && file.inode === expected.inode;
 function checkedInode(value: Inode) {
@@ -156,7 +177,7 @@ async function syncFile(path: string) {
   }
   await syncDiskPoolDirectory(dirname(path));
 }
-async function manifest(path: string) {
+async function manifest(path: string, requireSingleLink = false) {
   const file = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -171,10 +192,14 @@ async function manifest(path: string) {
       !stat.isFile() ||
       stat.uid !== process.getuid?.() ||
       (stat.mode & 0o7777) !== 0o600 ||
+      (requireSingleLink && stat.nlink !== 1) ||
       stat.size > 1024
     )
       invalid();
-    return JSON.parse(await file.readFile('utf8')) as Inode & {
+    const bytes = Buffer.alloc(1025);
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    if (bytesRead !== stat.size) invalid();
+    return JSON.parse(bytes.toString('utf8', 0, bytesRead)) as Inode & {
       version: 1;
       vmId: string;
       poolClaimId?: string;
@@ -229,16 +254,12 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       runner?: CommandRunner;
     }>,
   ) {
-    this.stockRoot = join(options.root, '.preprovision-images');
+    const stock = stockStorage(options);
+    this.stockRoot = stock.root;
     this.ledger = new DiskPoolLedger(options.root);
-    this.stockKeyRoot = join(options.keyRoot, '.preprovision-keys');
-    this.stockKeys = new FilePersonVmKeyStore(this.stockKeyRoot);
-    this.stockDisk = new ApfsPersonVmDisk({
-      root: this.stockRoot,
-      keys: this.stockKeys,
-      capacityGiB: options.capacityGiB,
-      ...(options.runner && { runner: options.runner }),
-    });
+    this.stockKeyRoot = stock.keyRoot;
+    this.stockKeys = stock.keys;
+    this.stockDisk = stock.disk;
     this.imageCache = checkedPublicImageCache(
       options.imageCache,
       options.image,
@@ -253,6 +274,84 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     this.source =
       `${options.image} ${this.imageCache.manifestSha256}` +
       (template ? ` work:${template.sha256}` : '');
+  }
+
+  /** Observe only anonymous files, including after preprovision is disabled. */
+  static async verifyStockInventory(
+    options: StockStorageOptions,
+    slots: readonly DiskPoolSlot[],
+    signal: AbortSignal,
+  ) {
+    const { root, keyRoot, disk, keys } = stockStorage(options);
+    await privatePersonVmDirectory(root);
+    const images = new Set<string>();
+    const manifests = new Set<string>();
+    const keyNames = new Set<string>();
+    for (const { entry } of slots) {
+      if (
+        entry?.state !== 'ready' &&
+        entry?.state !== 'claiming' &&
+        entry?.state !== 'claim-quarantined'
+      )
+        continue;
+      const { image, manifest } = disk.poolFiles(warm(entry.ref));
+      images.add(basename(image));
+      manifests.add(basename(manifest));
+      keyNames.add(basename(keys.filePath(entry.ref)));
+    }
+    for (const [path, expected] of [
+      [join(root, 'warm'), images],
+      [join(root, 'cold'), new Set<string>()],
+      [join(root, 'manifests'), manifests],
+      [keyRoot, keyNames],
+    ] as const) {
+      signal.throwIfAborted();
+      const directory = await privatePersonVmDirectory(path);
+      if (
+        directory &&
+        (await readdir(directory, { withFileTypes: true })).some(
+          (entry) => !entry.isFile() || !expected.has(entry.name),
+        )
+      )
+        return false;
+    }
+    for (const { entry } of slots) {
+      if (entry?.state !== 'ready') continue;
+      signal.throwIfAborted();
+      const stock = warm(entry.ref);
+      const paths = disk.poolFiles(stock);
+      const proof = checkedStockProof(entry.proof);
+      const present = await identity(paths.image);
+      const key = await identity(keys.filePath(entry.ref));
+      if (
+        !present ||
+        present.links !== 1n ||
+        !sameInode(present, proof.image) ||
+        !key ||
+        key.links !== 1n ||
+        !sameInode(key, proof.key)
+      )
+        return false;
+      try {
+        const receipt = await manifest(paths.manifest, true);
+        if (
+          !receipt ||
+          receipt.version !== 1 ||
+          receipt.vmId !== entry.ref ||
+          receipt.poolClaimId !== undefined ||
+          receipt.poolSource !== undefined ||
+          !sameInode(receipt, proof.image)
+        )
+          return false;
+        await disk.verifyOffline(stock, signal);
+        await disk.verifyImageKey(stock, signal);
+      } catch {
+        signal.throwIfAborted();
+        return false;
+      }
+    }
+    signal.throwIfAborted();
+    return true;
   }
 
   private async layout(signal: AbortSignal) {

@@ -1,3 +1,4 @@
+import { accountTeamHistoryReferenceLimit } from '../account-capabilities/team-lease-wire.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { sameDEntryAccountVm, type RequestContext } from '@allrice/contracts';
@@ -95,6 +96,7 @@ export type AccountHostReverseCall = {
   id: string;
   personId: string;
   organizationId: string;
+  receivedAt: number;
   pluginGrantRead: boolean;
   readWithCurrentHost<T>(
     active: AbortSignal,
@@ -132,6 +134,7 @@ export function createAccountHostReverseService(
     method: 'POST',
     admissionOwner: 'service',
     async resolve(request, binding, signal) {
+      const received = performance.now();
       const entry = entries.get(binding.personId);
       const secret = request.headers['x-allrice-account-control'];
       if (
@@ -165,10 +168,17 @@ export function createAccountHostReverseService(
         throw parsed.error;
       }
       const body = parsed.data;
+      const historyBytes =
+        body.command === 'delegate' && body.args.history
+          ? Buffer.byteLength(JSON.stringify(body.args.history))
+          : 0;
       if (
         bytes > 4096 &&
         !(
           body.command === 'brand-media-ai' ||
+          (historyBytes > 0 &&
+            historyBytes <= accountTeamHistoryReferenceLimit &&
+            bytes - historyBytes <= 4096) ||
           (body.command === 'authorize-goal' && bytes <= 16384)
         )
       )
@@ -179,8 +189,8 @@ export function createAccountHostReverseService(
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
-      const waitsForReadAuthority = pluginGrantRead || sessionRead;
-      const received = performance.now();
+      const waitsForReadAuthority =
+        pluginGrantRead || sessionRead || body.command === 'watch-tool-grants';
       function logGuestReadFailure(
         stage:
           | 'exact-host'
@@ -259,7 +269,15 @@ export function createAccountHostReverseService(
       const verify = async (active: AbortSignal) => {
         if (waitsForReadAuthority)
           return readWithCurrentHost(active, (checking) =>
-            assertExact(entry, checking, true, job.jobId),
+            assertExact(
+              entry,
+              checking,
+              true,
+              job.jobId,
+              body.command === 'watch-tool-grants'
+                ? { toolLeaseId: body.args.id }
+                : undefined,
+            ),
           ).catch((error: unknown) => {
             logGuestReadFailure('exact-host', error, active);
             throw guestReadFailure(error);
@@ -284,7 +302,12 @@ export function createAccountHostReverseService(
             ? body.args.parent
             : body.args.id;
       const { personId, organizationId } = entry.host;
-      const lookupOrigin = () => currentOrigin(entry, id);
+      const lookupOrigin = (checking?: AbortSignal) =>
+        currentOrigin(
+          entry,
+          id,
+          body.command === 'watch-tool-grants' ? checking : undefined,
+        );
       const origin = finishing
         ? null
         : await (
@@ -338,6 +361,7 @@ export function createAccountHostReverseService(
               id,
               personId,
               organizationId,
+              receivedAt: received,
               pluginGrantRead,
               readWithCurrentHost,
               logGuestReadFailure,

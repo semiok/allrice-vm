@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type postgres from 'postgres';
 import {
@@ -283,15 +284,24 @@ export class VmSqlSession {
   private failure: unknown;
   private disposing = false;
   private ending?: Promise<void>;
+  private dispatched = false;
   private readonly pending = new Set<Promise<unknown>>();
   private readonly closed: Promise<void>;
-  constructor(readonly client: postgres.Sql) {
+  private readonly transportClosed: Promise<void>;
+  constructor(
+    readonly client: postgres.Sql,
+    private readonly confirmTransportClose = false,
+  ) {
     if (usedClients.has(client) || client.options.max !== 1)
       throw new Error('VM_STORE_REQUIRES_NEW_SINGLE_CONNECTION_CLIENT');
     usedClients.add(client);
     let notifyClosed!: () => void;
     this.closed = new Promise((resolve) => {
       notifyClosed = resolve;
+    });
+    let notifyTransportClosed!: () => void;
+    this.transportClosed = new Promise((resolve) => {
+      notifyTransportClosed = resolve;
     });
     this.invalidate = (error) => {
       this.failure ??= error;
@@ -300,6 +310,7 @@ export class VmSqlSession {
     };
     const previous = client.options.onclose;
     client.options.onclose = (id) => {
+      notifyTransportClosed();
       if (!this.disposing) this.invalidate(lostConnection());
       previous?.(id);
     };
@@ -314,6 +325,7 @@ export class VmSqlSession {
     const pending = Promise.resolve().then(() => {
       if (this.failure) throw this.failure;
       if (this.disposing) throw lostConnection();
+      this.dispatched = true;
       return operation();
     });
     this.pending.add(pending);
@@ -332,14 +344,39 @@ export class VmSqlSession {
       throw error;
     }
   }
-  async end() {
+  async end({ abortPending = false }: { abortPending?: boolean } = {}) {
     if (this.ending) return this.ending;
     this.disposing = true;
     // Close stops new steps, then joins the ACTUAL queries, not just their
     // connection-loss race. No transaction-library scope may outlive this owner.
+    const settled = Promise.allSettled([...this.pending]);
     return (this.ending = (async () => {
-      await Promise.allSettled([...this.pending]);
-      await this.client.end({ timeout: 0 });
+      if (!abortPending) await settled;
+      try {
+        await this.client.end({ timeout: 0 });
+        if (this.confirmTransportClose && this.dispatched) {
+          // For a pending query, postgres.js may resolve end() after
+          // sending Terminate, before the actual close notification.
+          const waiting = new AbortController();
+          try {
+            await Promise.race([
+              this.transportClosed,
+              sleep(2000, undefined, {
+                signal: waiting.signal,
+                ref: false,
+              }).then(() => {
+                throw Error(
+                  'Disk pool observation transport close was not confirmed',
+                );
+              }),
+            ]);
+          } finally {
+            waiting.abort();
+          }
+        }
+      } finally {
+        await settled;
+      }
     })());
   }
 }
@@ -594,20 +631,31 @@ export class PostgresPersonVmStore implements PersonVmStore {
       await end();
     }
   }
-  diskPoolLocks(namespace: string): DiskPoolLocks {
+  diskPoolLocks(
+    namespace: string,
+    { cancelReadOnAbort = false }: { cancelReadOnAbort?: boolean } = {},
+  ): DiskPoolLocks {
     return {
       withLock: async (kind, signal, work) => {
         signal.throwIfAborted();
-        const session = new VmSqlSession(this.openSql());
+        const session = new VmSqlSession(this.openSql(), cancelReadOnAbort);
         const sql = session.client;
         const active = AbortSignal.any([signal, session.signal]);
         const key = `person-vm:disk-pool:${kind}:${namespace}`;
+        const interrupted = () => cancelReadOnAbort && signal.aborted;
+        // Only the inventory observation may end its connection to cancel
+        // a query. Mutating leases must retain their session through cleanup.
+        const abort = cancelReadOnAbort
+          ? addAbortListener(signal, () => {
+              void session.end({ abortPending: true }).catch(() => {});
+            })
+          : undefined;
         let locked = false;
         let primary: { error: unknown } | undefined;
         async function release() {
           const errors: unknown[] = [];
           try {
-            if (locked && !session.connectionFailure) {
+            if (locked && !session.connectionFailure && !interrupted()) {
               const [released] = await session.query(
                 () =>
                   sql`select pg_advisory_unlock(hashtextextended(${key},0)) as unlocked`,
@@ -618,10 +666,10 @@ export class PostgresPersonVmStore implements PersonVmStore {
                 );
             }
           } catch (error) {
-            errors.push(error);
+            if (!interrupted()) errors.push(error);
           }
           try {
-            await session.end();
+            await session.end({ abortPending: interrupted() });
           } catch (error) {
             errors.push(error);
           }
@@ -668,10 +716,14 @@ export class PostgresPersonVmStore implements PersonVmStore {
           active.throwIfAborted();
           return result;
         } catch (error) {
-          primary = { error };
-          throw error;
+          primary = { error: interrupted() ? signal.reason : error };
+          throw primary.error;
         } finally {
-          await release();
+          try {
+            await release();
+          } finally {
+            abort?.[Symbol.dispose]();
+          }
         }
       },
     };

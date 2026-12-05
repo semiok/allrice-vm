@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-compaction/types';
 import type {
   GenerateOptions,
   ToolSchema,
@@ -10,6 +11,18 @@ import { readAccountRecoveryCut } from '../account-pending-recovery.js';
 
 export const accountEmployeeToolUnavailable =
   'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
+
+export const teamReturnInstruction = '团队任务的结果已返回。';
+
+export function matchesTeamReturnPreference(
+  current: { enabled: boolean; revision: number; legacyRevision?: number },
+  revision: number,
+) {
+  return (
+    (current.enabled && current.revision === revision) ||
+    current.legacyRevision === revision
+  );
+}
 
 type Facts = Readonly<{
   messageId: string;
@@ -57,7 +70,7 @@ function nativeRequestScope(source: UserMessage['source']) {
     : undefined;
 }
 
-function matchesNativeRequest(
+export function matchesNativeRequest(
   source: UserMessage['source'],
   wanted: Pick<NativeInboxLookup, 'requestId' | 'scopeId'>,
 ) {
@@ -76,29 +89,64 @@ type NativeInboxInspection = Pick<
   'events' | 'inheritedEventCount'
 >;
 
-function failedClaimedReturn(
+function failedClaimedInput(
   events: NativeInboxInspection['events'],
   messageId: string,
+  compactionAfter?: number,
 ) {
-  const pending: string[] = [];
+  const inbox = {
+    'next-turn': [] as string[],
+    'next-step': [] as string[],
+  };
   let turn: number | undefined;
   let claimed: number | undefined;
+  let claims = 0;
+  let stepped = false;
+  let compactedBeforeStep = false;
   for (const event of events) {
-    if (event.type === 'turn/start') turn = event.data.turn;
+    if (compactionAfter !== undefined && event.type === 'session/end-seed') {
+      // Restoring the owner closes any old turn and keeps the pending inbox.
+      // A recovered dispatch keeps its original message and acceptance cursor.
+      turn = undefined;
+      claimed = undefined;
+    }
+    if (event.type === 'turn/start') {
+      turn = event.data.turn;
+      claimed = undefined;
+      claims = 0;
+      stepped = false;
+      compactedBeforeStep = false;
+    }
+    if (event.type === 'step/start' && event.data.turn === turn) stepped = true;
+    if (
+      compactionAfter !== undefined &&
+      event.type === 'compaction/start' &&
+      event.data.compactionId &&
+      event.data.turn === turn &&
+      claimed === turn &&
+      claims === 1 &&
+      !stepped
+    )
+      compactedBeforeStep = true;
     if (event.type === 'turn/end' && event.data.turn === turn) {
-      if (claimed === turn)
-        return (
-          event.data.reason.kind !== 'completed' &&
-          event.data.reason.kind !== 'interrupted'
-        );
+      if (claimed === turn) {
+        const reason = event.data.reason.kind;
+        return compactionAfter === undefined
+          ? reason !== 'completed' && reason !== 'interrupted'
+          : compactedBeforeStep &&
+              (reason === 'aborted' ||
+                reason === 'error' ||
+                reason === 'blocked');
+      }
       turn = undefined;
     }
     if (
       event.type !== 'agent/inbox/spliced' ||
-      event.data.target !== 'next-turn'
+      (compactionAfter === undefined && event.data.target !== 'next-turn')
     )
       continue;
-    const { start, removedCount = 0, inserted, outcome } = event.data;
+    const { target, start, removedCount = 0, inserted, outcome } = event.data;
+    const pending = inbox[target];
     if (start < 0 || start + removedCount > pending.length) return false;
     const removed = pending.splice(
       start,
@@ -110,12 +158,18 @@ function failedClaimedReturn(
     if (
       turn !== undefined &&
       start === 0 &&
-      removed.length === 1 &&
-      removed[0] === messageId &&
+      removed.length > 0 &&
       inserted.length === 0 &&
       outcome === undefined
-    )
-      claimed = turn;
+    ) {
+      claims += removed.length;
+      if (
+        removed.length === 1 &&
+        removed[0] === messageId &&
+        (compactionAfter === undefined || event.seq > compactionAfter)
+      )
+        claimed = turn;
+    }
   }
   return false;
 }
@@ -156,6 +210,17 @@ export function nativeInboxFacts(
     [messageId] = matches;
     if (!messageId) return null;
   }
+  if (
+    wanted.source === 'prompt' &&
+    inspection.events
+      .slice(0, inspection.inheritedEventCount)
+      .some(
+        (event) =>
+          event.type === 'agent/inbox/spliced' &&
+          event.data.inserted.some(({ id }) => id === messageId),
+      )
+  )
+    return null;
   const insertion = events.find(
     (event) =>
       event.type === 'agent/inbox/spliced' &&
@@ -187,13 +252,19 @@ export function nativeInboxFacts(
     )
       terminal =
         ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
-  } else if (
-    wanted.source === 'delegation' &&
-    wanted.teamReturn === true &&
-    messageId &&
-    failedClaimedReturn(events, messageId)
-  ) {
-    terminal = 'failed';
+  } else if (messageId) {
+    if (
+      (wanted.source === 'delegation' &&
+        wanted.teamReturn === true &&
+        failedClaimedInput(events, messageId)) ||
+      (wanted.source === 'prompt' &&
+        insertion?.type === 'agent/inbox/spliced' &&
+        insertion.data.inserted.some(
+          (entry) => matchesInput(entry) && nativeRequestScope(entry.source),
+        ) &&
+        failedClaimedInput(inspection.events, messageId, accepted.seq))
+    )
+      terminal = 'failed';
   }
   return {
     messageId,

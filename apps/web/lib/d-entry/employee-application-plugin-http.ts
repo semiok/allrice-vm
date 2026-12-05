@@ -4,7 +4,11 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import { DataAccessError } from '@allrice/database';
+import {
+  DataAccessError,
+  dEntryAuthorityChannel,
+  getDatabase,
+} from '@allrice/database';
 import {
   changeSubagentPlugin,
   readSubagentPlugin,
@@ -19,6 +23,35 @@ import { apiProblem } from '../api-error-response';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
+
+function notifySubagentChange(
+  organizationId: string,
+  personId: string,
+  signal: AbortSignal,
+) {
+  const db = getDatabase();
+  type Transaction = Parameters<Parameters<typeof db.begin>[1]>[0];
+  // changeSubagentPlugin owns the write and calls begin once. PostgreSQL
+  // publishes this hint only if that same transaction commits.
+  return new Proxy(db, {
+    get(target, property, receiver) {
+      if (property !== 'begin') return Reflect.get(target, property, receiver);
+      return (
+        change: (tx: Transaction) => Promise<EmployeeApplicationPluginView>,
+      ) =>
+        db.begin(async (tx) => {
+          const result = await change(tx);
+          signal.throwIfAborted();
+          await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
+            'schema',current_schema(),'table','allrice_subagent_plugin','id',null,
+            'organizationId',${organizationId}::text,'workspaceId',null,
+            'personId',${personId}::text)::text)`;
+          signal.throwIfAborted();
+          return result;
+        });
+    },
+  });
+}
 
 export async function employeeApplicationPluginResponse(
   request: Request,
@@ -52,15 +85,24 @@ export async function employeeApplicationPluginResponse(
           code: 'VALIDATION_FAILED',
           message: name + '的安装请求无效。',
         });
-      const changePlugin = subagent
-        ? changeSubagentPlugin
-        : changeTeamTaskPlugin;
-      result = await changePlugin(
-        context,
-        employee,
-        change.data,
-        request.signal,
-      );
+      result = subagent
+        ? await changeSubagentPlugin(
+            context,
+            employee,
+            change.data,
+            request.signal,
+            notifySubagentChange(
+              identity.organizationId,
+              identity.personId,
+              request.signal,
+            ),
+          )
+        : await changeTeamTaskPlugin(
+            context,
+            employee,
+            change.data,
+            request.signal,
+          );
     } else {
       result = subagent
         ? await readSubagentPlugin(context, employee)

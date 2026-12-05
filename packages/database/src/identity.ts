@@ -22,7 +22,7 @@ import {
   type Role,
 } from '@allrice/contracts';
 
-import { getDatabase } from './core/client.ts';
+import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { synchronizeTenantMembershipAccess } from './tenant-employee-access.ts';
 
 const passwordParameters = { N: 16_384, r: 8, p: 1 } as const;
@@ -384,9 +384,18 @@ export async function getLegacyPortalAccount(input: {
   return row ?? null;
 }
 
+type PlatformSessionSql =
+  ReturnType<typeof getDatabase> | postgres.TransactionSql;
+
 /** Server-owned control-plane scope, without granting any company membership. */
 export async function getPlatformPortalAccount(input: { email: string }) {
-  const sql = getDatabase();
+  return readPlatformPortalAccount(input, getDatabase());
+}
+
+async function readPlatformPortalAccount(
+  input: { email: string },
+  sql: PlatformSessionSql,
+) {
   const [row] = await sql<
     {
       id: string;
@@ -412,15 +421,28 @@ export async function getPlatformPortalAccount(input: { email: string }) {
 /** Admin sessions always use the hidden control plane, never a company selector. */
 export async function authenticatePlatformSession(
   token: string,
+  signal?: AbortSignal,
 ): Promise<RequestContext | null> {
   const sql = getDatabase();
+  return signal
+    ? withDatabaseShortRead(signal, (tx) => readPlatformSession(token, tx), sql)
+    : readPlatformSession(token, sql);
+}
+
+async function readPlatformSession(
+  token: string,
+  sql: PlatformSessionSql,
+): Promise<RequestContext | null> {
   const [session] = await sql<(SessionRow & { email: string })[]>`
     select s.id,s.user_id,s.created_at,s.expires_at,s.revoked_at,u.status,u.email
     from allrice_sessions s join allrice_users u on u.id=s.user_id
     where s.token_hash=${hashOpaqueToken(token)} and s.revoked_at is null
       and s.expires_at>now() and u.status='active'`;
   if (!session) return null;
-  const account = await getPlatformPortalAccount({ email: session.email });
+  const account = await readPlatformPortalAccount(
+    { email: session.email },
+    sql,
+  );
   if (!account) return null;
   return {
     requestId: randomUUID(),

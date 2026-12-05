@@ -7,6 +7,7 @@ import {
   DEntryGoalScopeSchema,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { accountTeamToolHistorySchema } from '../account-capabilities/team-lease-wire.js';
 
 export const nativeId = z.string().min(1).max(256);
 export const inboxFacts = z.strictObject({
@@ -55,6 +56,7 @@ export const reverseRequest = z.discriminatedUnion('command', [
       grantEpoch: z.uuid(),
       preferenceRevision: z.int().nonnegative(),
       request: DEntryDelegationToolInputSchema,
+      history: accountTeamToolHistorySchema(z).optional(),
     }),
   }),
   z.strictObject({
@@ -79,6 +81,11 @@ export const reverseRequest = z.discriminatedUnion('command', [
     }),
   }),
   AccountGuestReadSessionRequestSchema,
+  z.strictObject({
+    command: z.literal('watch-tool-grants'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId }),
+  }),
   z.strictObject({
     command: z.literal('read-model'),
     generation: z.uuid(),
