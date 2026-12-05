@@ -11,6 +11,7 @@ import {
   vi,
 } from 'vitest';
 import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture.ts';
+import { createDedicatedDatabase } from '../../database/src/core/client.ts';
 import {
   createDEntryAuthorityFeed,
   watchPersonVmEntryAdmission,
@@ -30,7 +31,10 @@ import {
   advanceIdleCandidate,
   type PersonVmAdmissionHost,
 } from './admission-host.ts';
-import type { AdmissionState } from './admission-store.ts';
+import {
+  PostgresPersonVmAdmissionStore,
+  type AdmissionState,
+} from './admission-store.ts';
 import type {
   PersonVmAdmissionLease,
   PersonVmIdleCoverage,
@@ -587,6 +591,287 @@ suite(
         }
       },
     );
+
+    it.each([false, true])(
+      'PG releases a stalled admission writer before its callback resumes (bounded=%s)',
+      async (bounded) => {
+        const f = await setup();
+        const writer = factory('stalled');
+        const waiter = factory('waiter');
+        const held = latch();
+        const paused = latch();
+        const resume = latch();
+        await f.host.participant('entry').observe(f.binding, signal());
+        const personId = f.binding.personId;
+        const [before] = await db`select admission_revision, admission_state
+          from person_virtual_machines where person_id=${personId}`;
+        let pid!: number;
+        let pause = false;
+        let finished = false;
+        const blocked = own(
+          new PostgresPersonVmAdmissionStore(writer.open)
+            .transaction(
+              personId,
+              signal(),
+              async (tx) => {
+                const [backend] = await tx.sql<
+                  { pid: number }[]
+                >`select pg_backend_pid() as pid`;
+                pid = backend!.pid;
+                held.resolve();
+                // Arm the idle gap only after PG reports the real waiter.
+                while (!pause) await tx.sql`select pg_sleep(0.05)`;
+                paused.resolve();
+                await resume.promise;
+                tx.touch('entry', true);
+              },
+              false,
+              bounded,
+            )
+            .catch((error: unknown) => error)
+            .finally(() => {
+              finished = true;
+            }),
+        );
+        try {
+          await Promise.race([
+            held.promise,
+            blocked.then((error) => {
+              throw error;
+            }),
+          ]);
+          let acquired = false;
+          const waiting = own(
+            new PostgresPersonVmAdmissionStore(waiter.open).transaction(
+              personId,
+              signal(),
+              async (tx) => {
+                tx.touch('gateway', true);
+                acquired = true;
+                return tx.row.admission_revision;
+              },
+            ),
+          );
+          await vi.waitFor(
+            async () => {
+              const [row] =
+                await admin`select ${pid}::int=any(pg_blocking_pids(pid)) as blocked, query
+              from pg_stat_activity where application_name=${waiter.names[0]!}`;
+              expect(row?.blocked).toBe(true);
+              expect(row?.query).toMatch(
+                /select .* from person_virtual_machines .* for update/i,
+              );
+              expect(acquired).toBe(false);
+            },
+            { timeout: 1500, interval: 10 },
+          );
+          pause = true;
+          await Promise.race([
+            paused.promise,
+            blocked.then((error) => {
+              throw error;
+            }),
+          ]);
+          const waitingSince = performance.now();
+          await vi.waitFor(() => expect(acquired).toBe(true), {
+            timeout: 3000,
+          });
+          expect(await waiting).toBe(before!.admission_revision);
+          expect(finished).toBe(false);
+          expect(
+            await admin`select pid from pg_stat_activity where pid=${pid}`,
+          ).toEqual([]);
+          console.info('[vm-admission-lock] waiter completed', {
+            bounded,
+            ms: Math.round(performance.now() - waitingSince),
+          });
+        } finally {
+          pause = true;
+          resume.resolve();
+          await blocked;
+        }
+        expect(await blocked).toMatchObject({
+          code: expect.stringMatching(/^(25P03|CONNECTION_CLOSED)$/),
+        });
+        const name = writer.names[0]!;
+        expect(
+          writer.events.slice(writer.events.indexOf(name + ':close')),
+        ).toEqual([name + ':close', name + ':end']);
+        const [after] = await db`select admission_revision, admission_state
+          from person_virtual_machines where person_id=${personId}`;
+        expect(BigInt(after!.admission_revision)).toBe(
+          BigInt(before!.admission_revision) + 1n,
+        );
+        expect(after!.admission_state.entry).toEqual(
+          before!.admission_state.entry,
+        );
+        expect(BigInt(after!.admission_state.gateway.idleRevision)).toBe(
+          BigInt(before!.admission_state.gateway.idleRevision) + 1n,
+        );
+      },
+    );
+
+    it('PG ends an admission transaction during an active statement', async () => {
+      const f = await setup();
+      const writer = factory('lifetime');
+      const store = new PostgresPersonVmAdmissionStore(writer.open);
+      const personId = f.binding.personId;
+      const outcome = own(
+        store
+          .transaction(personId, signal(), async (tx) => {
+            await tx.sql`update person_virtual_machines
+          set admission_revision=admission_revision+100 where person_id=${personId}`;
+            // Isolate the total transaction timer from the statement timer.
+            await tx.sql`set local statement_timeout=0`;
+            await tx.sql`select pg_sleep(7)`;
+          })
+          .catch((error: unknown) => error),
+      );
+      const name = writer.names[0]!;
+      await vi.waitFor(
+        async () => {
+          const [backend] = await admin`select state, wait_event
+          from pg_stat_activity where application_name=${name}`;
+          expect(backend).toEqual({ state: 'active', wait_event: 'PgSleep' });
+        },
+        { timeout: 2000 },
+      );
+      expect(await outcome).toMatchObject({
+        code: expect.stringMatching(/^(25P04|CONNECTION_CLOSED)$/),
+      });
+      expect(writer.events).not.toContain(name + ':commit');
+      expect(writer.events).not.toContain(name + ':rollback');
+      expect(
+        await admin`select pid from pg_stat_activity where application_name=${name}`,
+      ).toEqual([]);
+      const [row] =
+        await db`select admission_revision from person_virtual_machines where person_id=${personId}`;
+      expect(BigInt(row!.admission_revision)).toBe(0n);
+    }, 15000);
+
+    it('PG closes an aborted admission transaction even if the caller delays rollback', async () => {
+      const f = await setup();
+      const writer = factory('aborted');
+      const failed = latch();
+      const resume = latch();
+      const store = new PostgresPersonVmAdmissionStore(() => {
+        const client = writer.open();
+        client.options.connection.transaction_timeout = '900ms';
+        return client;
+      });
+      const blocked = own(
+        store
+          .transaction(f.binding.personId, signal(), async (tx) => {
+            const [setting] = await tx.sql`select
+              current_setting('idle_in_transaction_session_timeout') as idle`;
+            expect(setting?.idle).toBe('899ms');
+            await expect(tx.sql`select 1/0`).rejects.toMatchObject({
+              code: '22012',
+            });
+            failed.resolve();
+            await resume.promise;
+          })
+          .catch((error: unknown) => error),
+      );
+      try {
+        await Promise.race([
+          failed.promise,
+          blocked.then((error) => {
+            throw error;
+          }),
+        ]);
+        const name = writer.names[0]!;
+        const activity = () =>
+          admin`select state from pg_stat_activity where application_name=${name}`;
+        expect(await activity()).toEqual([
+          { state: 'idle in transaction (aborted)' },
+        ]);
+        await vi.waitFor(
+          async () => {
+            expect(await activity()).toEqual([]);
+          },
+          { timeout: 3000 },
+        );
+      } finally {
+        resume.resolve();
+        await blocked;
+      }
+      expect(await blocked).toMatchObject({
+        code: expect.stringMatching(/^(25P03|CONNECTION_CLOSED)$/),
+      });
+    });
+
+    it('does not return the admission result if COMMIT reports ROLLBACK', async () => {
+      const f = await setup();
+      await f.host.participant('entry').observe(f.binding, signal());
+      const writer = factory('rolledback');
+      const store = new PostgresPersonVmAdmissionStore(writer.open);
+      await expect(
+        store.transaction(f.binding.personId, signal(), async (tx) => {
+          await expect(tx.sql`select 1/0`).rejects.toMatchObject({
+            code: '22012',
+          });
+          return 'uncommitted result';
+        }),
+      ).rejects.toThrow('VM_ADMISSION_COMMIT_NOT_CONFIRMED');
+    });
+
+    it('bounds only the dedicated admission connection and preserves tighter factory limits', async () => {
+      const f = await setup();
+      const parent = factory('budget').open();
+      Object.assign(parent.options.connection, {
+        transaction_timeout: '4s',
+        idle_in_transaction_session_timeout: '600ms',
+        lock_timeout: '500ms',
+        statement_timeout: '1.5s',
+      });
+      const before = { ...parent.options.connection };
+      const limits = (source: postgres.Sql, bounded: boolean) =>
+        new PostgresPersonVmAdmissionStore(() =>
+          createDedicatedDatabase(source),
+        ).transaction(
+          f.binding.personId,
+          signal(),
+          async (tx) => {
+            const [settings] = await tx.sql`select
+              current_setting('transaction_timeout') as lifetime,
+              current_setting('idle_in_transaction_session_timeout') as idle,
+              current_setting('lock_timeout') as lock_wait,
+              current_setting('statement_timeout') as statement`;
+            return settings;
+          },
+          false,
+          bounded,
+        );
+      const parentLimits = {
+        lifetime: '4s',
+        idle: '600ms',
+        lock_wait: '500ms',
+        statement: '1500ms',
+      };
+      expect(await limits(parent, true)).toEqual({
+        ...parentLimits,
+        lock_wait: '250ms',
+      });
+      expect(await limits(parent, false)).toEqual(parentLimits);
+      expect(parent.options.connection).toEqual(before);
+      expect(
+        await parent`select current_setting('lock_timeout') as lock_wait`,
+      ).toEqual([{ lock_wait: parentLimits.lock_wait }]);
+      const defaults = factory('default-budget').open();
+      expect(await limits(defaults, true)).toEqual({
+        lifetime: '5s',
+        idle: '1s',
+        lock_wait: '250ms',
+        statement: '2s',
+      });
+      expect(await limits(defaults, false)).toEqual({
+        lifetime: '5s',
+        idle: '1s',
+        lock_wait: '2s',
+        statement: '3s',
+      });
+    });
 
     it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
       const f = await setup();
@@ -2653,6 +2938,13 @@ suite(
       const lease = await frozen(h),
         entered = latch(),
         release = latch();
+      const revision = async () => {
+        const [row] = await db`select admission_revision,
+          admission_state #>> '{gateway,idleRevision}' as idle_revision
+          from person_virtual_machines where person_id=${h.binding.personId}`;
+        return row!;
+      };
+      const queued = await revision();
       const transport = own(
         h.host.activate(
           item,
@@ -2668,6 +2960,13 @@ suite(
       expect(
         await h.peer.participant('gateway').observe(h.binding, signal()),
       ).toMatchObject({ active: 1, queued: 0 });
+      const active = await revision();
+      expect(BigInt(active.admission_revision)).toBe(
+        BigInt(queued.admission_revision) + 1n,
+      );
+      expect(BigInt(active.idle_revision)).toBe(
+        BigInt(queued.idle_revision) + 1n,
+      );
       const finish = own(h.host.finish(item));
       expect(await counts(h.rc.actor.id)).toEqual([
         { disposition: 'active', count: 1 },

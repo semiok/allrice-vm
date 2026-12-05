@@ -142,7 +142,7 @@ export class PostgresPersonVmAdmissionStore {
   ): Promise<T> {
     signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql());
-    let began = false;
+    let rollbackNeeded = false;
     // One NEW max1 client owns this transaction. Every step goes through the
     // same fail-stop guard; postgres.begin's hidden post-close rollback is not used.
     const sql: AdmissionSql = Object.assign(
@@ -153,12 +153,30 @@ export class PostgresPersonVmAdmissionStore {
       { json: session.client.json },
     );
     try {
+      // Set session GUCs before BEGIN so they survive a statement error.
+      // pg_settings provides the actual limits in ms, including role and URL
+      // defaults. PG 17 disables the idle timer if it is >= the lifetime.
+      const limits = await sql`with limits(name, cap_ms) as (
+        values ('transaction_timeout', 5000),
+          ('idle_in_transaction_session_timeout', 1000),
+          ('lock_timeout', ${bounded ? 250 : 2_000}::int),
+          ('statement_timeout', ${bounded ? 2_000 : 3_000}::int)
+      ), capped as materialized (
+        select name, least(nullif(setting::int, 0), cap_ms) as ms
+        from pg_catalog.pg_settings join limits using (name)
+      ), lifetime as (
+        select ms from capped where name='transaction_timeout' and ms > 1
+      )
+      select pg_catalog.set_config(capped.name, (case
+        when capped.name='idle_in_transaction_session_timeout'
+          then least(capped.ms, lifetime.ms - 1)
+        else capped.ms end)::text, false)
+      from capped cross join lifetime`;
+      if (limits.length !== 4)
+        throw new Error('VM_ADMISSION_TIMEOUTS_UNAVAILABLE');
+      signal.throwIfAborted();
       await session.query(() => session.client.unsafe('begin'));
-      began = true;
-      if (bounded) {
-        await sql`set local lock_timeout = '250ms'`;
-        await sql`set local statement_timeout = '2s'`;
-      }
+      rollbackNeeded = true;
       signal.throwIfAborted();
       const [row] =
         await sql`select * from person_virtual_machines where person_id=${personId} for update`;
@@ -214,11 +232,24 @@ export class PostgresPersonVmAdmissionStore {
         await sql`update person_virtual_machines set admission_version=${tx.version},
             admission_state=${sql.json(state as unknown as postgres.JSONValue)},admission_revision=admission_revision+1
             where person_id=${personId}`;
-      await session.query(() => session.client.unsafe('commit'));
-      began = false;
+      const committed = await session.query(() => {
+        signal.throwIfAborted();
+        // Once COMMIT is sent, the same operation must never be replayed here.
+        // If its outcome is unknown, close the dedicated connection.
+        rollbackNeeded = false;
+        return session.client.unsafe('commit');
+      });
+      if (committed.command !== 'COMMIT')
+        throw new Error('VM_ADMISSION_COMMIT_NOT_CONFIRMED');
       return value;
     } catch (error) {
-      if (began && !session.connectionFailure) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (
+        rollbackNeeded &&
+        !session.connectionFailure &&
+        code !== '25P03' && // idle-in-transaction termination
+        code !== '25P04' // transaction timeout termination
+      ) {
         try {
           await session.query(() => session.client.unsafe('rollback'));
         } catch (rollback) {
@@ -229,7 +260,7 @@ export class PostgresPersonVmAdmissionStore {
           );
         }
       }
-      if (bounded && (error as { code?: unknown } | null)?.code === '55P03')
+      if (bounded && code === '55P03')
         throw new PersonVmError('LEASE_CONFLICT', { cause: error });
       throw error;
     } finally {
