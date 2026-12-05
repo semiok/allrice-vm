@@ -321,6 +321,7 @@ function NewSessionGuide({
   const scroll = useRef<HTMLDivElement>(null);
   const alive = useRef(false);
   const detailRequest = useRef<AbortController>(undefined);
+  const brandLauncher = useRef<HTMLButtonElement>(undefined);
 
   useLayoutEffect(() => {
     alive.current = true;
@@ -595,6 +596,8 @@ function NewSessionGuide({
   }
 
   async function openBrandMedia() {
+    const launcher = brandLauncher.current;
+    brandLauncher.current = undefined;
     if (!current() || !brandMedia || opening) return;
     const operation = new AbortController();
     detailRequest.current = operation;
@@ -605,6 +608,7 @@ function NewSessionGuide({
         brandMediaRelease.moduleId,
         undefined,
         AbortSignal.any([root.signal, operation.signal]),
+        { launcher },
       );
     } catch {
       if (!operation.signal.aborted && current()) {
@@ -643,6 +647,19 @@ function NewSessionGuide({
     <section
       className={css.shell}
       aria-label="新建对话引导"
+      onClickCapture={(event) => {
+        if (shownDetail?.kind !== 'brand' || !(event.target instanceof Element))
+          return;
+        const button = event.target.closest('button');
+        if (!button?.closest('[role="dialog"]')?.classList.contains(css.dialog))
+          return;
+        // The portal click reaches this guide before the action runs, even
+        // when the browser does not focus a button on pointer activation.
+        brandLauncher.current = button;
+      }}
+      onClick={() => {
+        brandLauncher.current = undefined;
+      }}
       onKeyDown={(event) => {
         if (
           event.key !== 'Escape' ||

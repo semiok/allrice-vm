@@ -4651,6 +4651,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           await page.route(guideBootstrap, holdGuideBootstrap, { times: 1 });
           try {
+            await brandExample
+              .getByRole('button', { name: '关闭示例', exact: true })
+              .focus();
+            await brandExampleAction.evaluate((button) => {
+              button.addEventListener(
+                'mousedown',
+                (event) => {
+                  event.preventDefault();
+                },
+                { once: true },
+              );
+            });
             await brandExampleAction.click();
             await waitForAccountFixture(
               'BrandMedia bootstrap from the new session guide',
