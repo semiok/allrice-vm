@@ -191,6 +191,11 @@ export function createEmployeeBrandMediaClient(
   }
 
   return {
+    materials: {
+      selectMaterial: materials.selectMaterial,
+      previewMaterial: materials.previewMaterial,
+      downloadMaterial: materials.downloadMaterial,
+    },
     async enterpriseMaterials(
       query: Partial<ReferencePublicationQuery>,
       active: AbortSignal,

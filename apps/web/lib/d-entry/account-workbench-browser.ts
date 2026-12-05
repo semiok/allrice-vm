@@ -1230,6 +1230,7 @@ export function createAccountWorkbenchBrowser(
         }
         const connecting = new AccountSocket(url);
         if (socket) {
+          reconnectCheck?.abort();
           navigationPeer.controller.abort();
           navigationPeer = createNavigationPeer();
         }

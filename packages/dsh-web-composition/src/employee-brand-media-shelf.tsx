@@ -104,6 +104,7 @@ export function EmployeeBrandMediaShelf({
   const [uncertain, setUncertain] = useState<Change>();
   const operating = useRef(false);
   const detailsOpener = useRef<HTMLElement | null>(null);
+  const openingRequest = useRef<AbortController>(undefined);
   const active = useRef<AbortSignal>(undefined);
   useEffect(() => {
     const owner = new AbortController();
@@ -233,17 +234,21 @@ export function EmployeeBrandMediaShelf({
       lifetime.aborted
     )
       return;
+    const attempt = new AbortController();
+    openingRequest.current = attempt;
     operating.current = true;
     setBusy(true);
     setError('');
     try {
-      await open(lifetime, launcher);
+      await open(AbortSignal.any([lifetime, attempt.signal]), launcher);
     } catch {
-      if (!lifetime.aborted) {
+      if (!lifetime.aborted && !attempt.signal.aborted) {
         reload();
         setError('暂时无法打开品牌自媒体，请核对当前员工的权限。');
       }
     } finally {
+      if (openingRequest.current === attempt)
+        openingRequest.current = undefined;
       if (!lifetime.aborted) {
         operating.current = false;
         setBusy(false);
@@ -358,11 +363,14 @@ export function EmployeeBrandMediaShelf({
         <EmployeeVocationalDialog
           title={title}
           description={`应用插件 · AllRice 官方 · ${brandMediaRelease.contentVersion}`}
-          blocked={busy}
+          blocked={busy && !openingRequest.current}
           returnFocus={() =>
             detailsOpener.current?.isConnected ? detailsOpener.current : null
           }
-          onClose={() => setDetails(false)}
+          onClose={() => {
+            openingRequest.current?.abort();
+            setDetails(false);
+          }}
           footer={
             action && (
               <Button

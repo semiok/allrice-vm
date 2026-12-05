@@ -12,6 +12,8 @@ import {
 import { GET as readBrandMedia } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
 import { GET as readMaterials } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/route';
 import { GET as selectMaterial } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/revisions/[revisionId]/selection/route';
+import { GET as previewMaterial } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/revisions/[revisionId]/preview/route';
+import { GET as downloadMaterial } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/materials/revisions/[revisionId]/download/route';
 import {
   GET as readInstance,
   PATCH as updateInstance,
@@ -53,7 +55,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|materials(?:\/revisions\/([^/]+)\/selection)?|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|materials(?:\/revisions\/([^/]+)\/(selection|preview|download))?|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
       url.pathname,
     );
   const employee =
@@ -87,13 +89,20 @@ export async function serveAccountBrandMedia(
       const route = {
         params: Promise.resolve({ panelEmployeeInstanceId: panel[1]! }),
       };
-      if (panel[3])
-        return selectMaterial(request, {
+      if (panel[3]) {
+        const read =
+          panel[4] === 'preview'
+            ? previewMaterial
+            : panel[4] === 'download'
+              ? downloadMaterial
+              : selectMaterial;
+        return read(request, {
           params: Promise.resolve({
             panelEmployeeInstanceId: panel[1]!,
             revisionId: panel[3],
           }),
         });
+      }
       switch (panel[2]) {
         case 'materials':
           return readMaterials(request, route);
@@ -560,10 +569,25 @@ export async function exerciseAccountBrandMedia({
     await shell.waitFor();
     const originalPanel = page.locator('[data-allrice-vocational-catalog]');
     await originalPanel.waitFor();
-    const bounds = (await originalPanel.boundingBox())!;
-    const frame = (await shell.boundingBox())!;
-    expect(frame.x).toBeGreaterThanOrEqual(bounds.x);
-    expect(frame.x + frame.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+    const layer = shell.locator('xpath=..');
+    const originalViewport = page.viewportSize()!;
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ ...originalViewport, width });
+      await expect
+        .poll(async () => {
+          const bounds = await originalPanel.boundingBox();
+          const frame = await layer.boundingBox();
+          if (!bounds || !frame) return Infinity;
+          return Math.max(
+            Math.abs(bounds.x - frame.x),
+            Math.abs(bounds.y - frame.y),
+            Math.abs(bounds.width - frame.width),
+            Math.abs(bounds.height - frame.height),
+          );
+        })
+        .toBeLessThanOrEqual(1);
+    }
+    await page.setViewportSize(originalViewport);
     expect(
       await originalPanel.evaluate((element: HTMLElement) => element.inert),
     ).toBe(true);
@@ -585,6 +609,38 @@ export async function exerciseAccountBrandMedia({
     resume.resolve();
     await page.unroute(calendar, hold);
     await page.unroute(bootstrap, partial);
+  }
+  await card
+    .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
+    .click();
+  const pluginDetails = page.getByRole('dialog', {
+    name: '品牌自媒体',
+    exact: true,
+  });
+  const launchRequested = Promise.withResolvers<void>();
+  const releaseLaunch = Promise.withResolvers<void>();
+  const holdLaunch = async (route: Route) => {
+    launchRequested.resolve();
+    await releaseLaunch.promise;
+    await route.fallback().catch(() => {});
+  };
+  await page.route(bootstrap, holdLaunch);
+  try {
+    await pluginDetails
+      .getByRole('button', { name: '打开', exact: true })
+      .click();
+    await launchRequested.promise;
+    await pluginDetails
+      .locator('[data-employee-brand-media-opening]')
+      .waitFor();
+    await pluginDetails
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+    await pluginDetails.waitFor({ state: 'hidden' });
+    expect(await workspace.count()).toBe(0);
+  } finally {
+    releaseLaunch.resolve();
+    await page.unroute(bootstrap, holdLaunch);
   }
   await back.click();
   expect(await editor.innerHTML()).toBe(before);
@@ -737,6 +793,40 @@ export async function exerciseAccountBrandMedia({
   await materials.getByRole('button', { name: '添加', exact: true }).click();
   await materials.waitFor({ state: 'hidden' });
   await workspace.getByText(enterprise.fileName, { exact: true }).waitFor();
+  for (const action of ['preview', 'download'] as const) {
+    const path = `/api/v1/d-entry/panels/${instanceId}/materials/revisions/${enterprise.pin.revisionId}/${action}`;
+    const receipt = page.waitForResponse(
+      (reply) => new URL(reply.url()).pathname === path,
+    );
+    void receipt.catch(() => {});
+    const download =
+      action === 'download' ? page.waitForEvent('download') : undefined;
+    void download?.catch(() => {});
+    await workspace
+      .getByRole('button', {
+        name: (action === 'preview' ? '预览 ' : '下载 ') + enterprise.fileName,
+        exact: true,
+      })
+      .click();
+    const response = await receipt;
+    expect(response.status()).toBe(200);
+    expect(response.request().headers()['x-allrice-expected-session-id']).toBe(
+      loginSessionId,
+    );
+    if (download) {
+      expect((await download).suggestedFilename()).toBe(enterprise.fileName);
+    } else {
+      const preview = page.getByRole('dialog', {
+        name: '稿件预览',
+        exact: true,
+      });
+      await preview.waitFor();
+      await preview
+        .getByRole('button', { name: '关闭稿件预览', exact: true })
+        .click();
+      await preview.waitFor({ state: 'hidden' });
+    }
+  }
   const name = '品牌账号工作台验收.txt';
   const bytes = Buffer.from('账号主区通过授权接口下载这份原件。');
   await workspace.getByRole('button', { name: '添加参考资料' }).click();

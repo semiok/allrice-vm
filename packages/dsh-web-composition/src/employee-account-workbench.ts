@@ -837,6 +837,10 @@ export function bindEmployeeAccountWorkbench(
       ) {
         signal.throwIfAborted();
         const brandAuthority = brandMedia && port.brandMediaReadAuthority?.();
+        const retainedBeforePreflight = brandMedia ? getSelected() : null;
+        const panelBeforePreflight =
+          native.layout.panelInfo.getSnapshot().activePanelId;
+        const orderBeforePreflight = selectionOrder;
         const preflight = new AbortController();
         const preflightSignal = AbortSignal.any([
           active,
@@ -870,15 +874,34 @@ export function bindEmployeeAccountWorkbench(
         };
         pluginPreflight = intent;
         navigation.addEventListener('abort', abandon, { once: true });
+        let authorized = false;
         try {
           await authorize(preflightSignal);
-          if (preflightSignal.aborted) return;
+          authorized = !preflightSignal.aborted;
+          if (!authorized) return;
         } catch (error) {
           if (preflightSignal.aborted) return;
           throw error;
         } finally {
           navigation.removeEventListener('abort', abandon);
           if (pluginPreflight === intent) pluginPreflight = undefined;
+          if (
+            !authorized &&
+            retainedBeforePreflight &&
+            !brandAuthority?.aborted &&
+            (!preflight.signal.aborted || signal.aborted) &&
+            orderBeforePreflight === selectionOrder &&
+            getSelected() === retainedBeforePreflight &&
+            native.layout.panelInfo.getSnapshot().activePanelId ===
+              panelBeforePreflight
+          )
+            observeFocus(
+              retainedBeforePreflight.root,
+              port.onSelectionCommitted?.(
+                retainedBeforePreflight.root.target,
+                true,
+              ),
+            );
         }
 
         const matches = (entry: EmployeeAccountActiveRoot | null | undefined) =>

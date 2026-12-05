@@ -670,10 +670,24 @@ export function bindEmployeeDetailPlugins(
       } finally {
         openingBrand?.close();
         const restored = restoreSelection?.();
-        if (restored && openingBrand)
-          void restored.then((view) => {
-            if (view) openingBrand?.restoreTriggerFocus();
-          });
+        if (restored && openingBrand) {
+          const input = new AbortController();
+          const stopWaitingForFocus = () => input.abort();
+          const options = {
+            signal: AbortSignal.any([lifetime, input.signal]),
+            capture: true,
+          };
+          window.addEventListener('pointerdown', stopWaitingForFocus, options);
+          window.addEventListener('keydown', stopWaitingForFocus, options);
+          void restored
+            .then((view) => {
+              if (view && !options.signal.aborted)
+                openingBrand?.restoreTriggerFocus();
+            })
+            .finally(() => {
+              input.abort();
+            });
+        }
         if (opening.current === attempt) {
           opening.current = undefined;
           setWorking(false);

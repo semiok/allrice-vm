@@ -1,14 +1,11 @@
 import { StatusNotice } from '@allrice/ui/workbench';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   IconDownloadOutlineRegular,
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaArticle } from '@allrice/contracts';
-import {
-  createEmployeePanelsHttpClient,
-  EmployeePanelsHttpError,
-} from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { EmployeePanelsHttpError } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { ReferenceSelectionUnavailableError } from '../../../apps/web/lib/chatflow/reference-selection';
 import type { ArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
 import { NativeDocumentPreview } from '../../../apps/web/app/chatflow/native-document-preview';
@@ -210,27 +207,6 @@ export function BrandMediaFiles({
   access: ReturnType<typeof useBrandMediaFileAccess>;
 }) {
   const { scope, signal } = panel;
-  const source = useMemo(
-    () =>
-      createEmployeePanelsHttpClient(
-        {
-          workspaceId: scope.workspaceId,
-          employeeInstanceId: scope.employeeInstanceId,
-          threadId: scope.threadId,
-        },
-        {
-          expectedViewerId: scope.personId,
-          lifetimeSignal: signal,
-          fetch(input, init) {
-            const headers = new Headers(init?.headers);
-            headers.set('x-allrice-organization-id', scope.organizationId);
-            headers.set('x-allrice-workspace-id', scope.workspaceId);
-            return fetch(input, { ...init, headers });
-          },
-        },
-      ),
-    [scope, signal],
-  );
   const files: Asset[] = [
     ...(article.body ? [{ ...article.body, label: '稿件正文' }] : []),
     ...article.references.map((ref) =>
@@ -254,7 +230,6 @@ export function BrandMediaFiles({
       file={file}
       scope={scope}
       client={client}
-      source={source}
       signal={signal}
       access={access}
     />
@@ -317,18 +292,17 @@ function BrandMediaThumbnail({
 function BrandMediaFileRow({
   file,
   client,
-  source,
   scope,
   signal,
   access,
 }: {
   file: Asset;
   client: BrandMediaClient;
-  source: ReturnType<typeof createEmployeePanelsHttpClient>;
   scope: EmployeePluginPanel['scope'];
   signal: AbortSignal;
   access: ReturnType<typeof useBrandMediaFileAccess>;
 }) {
+  const source = client.materials;
   const objectId = 'objectId' in file ? file.objectId : undefined;
   const checksum = 'checksum' in file ? file.checksum : undefined;
   const revisionId = 'revisionId' in file ? file.revisionId : undefined;

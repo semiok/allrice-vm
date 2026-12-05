@@ -7211,6 +7211,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       otherwiseAuthorized: number;
                       materialsStatus: number;
                       materialsOtherwiseAuthorized: number;
+                      referenceStatus: number[];
                     }>();
                     void checked.promise.catch(() => {});
                     await page.route(
@@ -7237,16 +7238,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             /modules$/,
                             'materials',
                           );
+                          const revokedReference = ['preview', 'download'].map(
+                            (action) => {
+                              const resource = new URL(materials);
+                              resource.pathname += `/revisions/${enterprise.pin.revisionId}/${action}`;
+                              return fetch(resource, { headers });
+                            },
+                          );
                           const [
                             reply,
                             authorized,
                             deniedMaterials,
                             allowedMaterials,
+                            reference,
                           ] = await Promise.all([
                             fetch(request.url(), { headers }),
                             fetch(request.url(), { headers: control }),
                             fetch(materials, { headers }),
                             fetch(materials, { headers: control }),
+                            Promise.all(revokedReference),
                           ]);
                           const receipt = {
                             status: reply.status,
@@ -7255,11 +7265,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             materialsStatus: deniedMaterials.status,
                             materialsOtherwiseAuthorized:
                               allowedMaterials.status,
+                            referenceStatus: reference.map(
+                              ({ status }) => status,
+                            ),
                           };
                           await Promise.all([
                             authorized.body?.cancel(),
                             deniedMaterials.body?.cancel(),
                             allowedMaterials.body?.cancel(),
+                            ...reference.map(({ body }) => body?.cancel()),
                           ]);
                           await route.fulfill({
                             status: reply.status,
@@ -7285,6 +7299,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       otherwiseAuthorized: 200,
                       materialsStatus: 403,
                       materialsOtherwiseAuthorized: 200,
+                      referenceStatus: [403, 403],
                     });
                     await detail
                       .getByText('暂时无法打开品牌自媒体，请重试。')
@@ -7778,7 +7793,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               // Back changes the address before A can open. B is still the
               // visible root when its employee details launch BrandMedia again.
-              for (const outcome of ['open', 'back'] as const) {
+              for (const outcome of [
+                'open',
+                'back',
+                'preflight-back',
+              ] as const) {
+                if (outcome === 'preflight-back') {
+                  await clickSidebarSession(/产品策划.*个工作/, threadId);
+                  await waitForFocusedRoot(directory.roots[0]!);
+                  await clickSidebarSession(
+                    /数据分析.*个工作/,
+                    pendingB.threadId,
+                  );
+                }
                 await waitForFocusedRoot(pendingB);
                 unlistedThread = threadId;
                 directory.revision++;
@@ -7803,6 +7830,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                   await draft.waitFor();
                   await openDetails('数据分析');
+                  if (outcome === 'preflight-back') {
+                    const checks = await inventory();
+                    const held = await checks.hold('opening');
+                    try {
+                      await brandShortcut.click();
+                      await waitForAccountFixture(
+                        'BrandMedia preflight read before return',
+                        held.requested,
+                      );
+                      await brandOpening
+                        .getByRole('button', { name: '返回聊天' })
+                        .click();
+                      await page.waitForURL(
+                        (url) =>
+                          url.searchParams.get('threadId') ===
+                          pendingB.threadId,
+                      );
+                      expect(await brandWorkspace.isVisible()).toBe(false);
+                      await closeDetails('数据分析');
+                    } finally {
+                      await held.release();
+                      await checks.close();
+                    }
+                    continue;
+                  }
                   await brandShortcut.click();
                   await waitForAccountFixture(
                     'the current employee selection',

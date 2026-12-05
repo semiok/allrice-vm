@@ -1107,33 +1107,41 @@ describe('account workbench browser focus', () => {
 });
 
 describe('BrandMedia account navigation', () => {
-  it('ignores a late management denial from the retired physical connection', async () => {
-    const f = fixture();
-    const original = globalThis.fetch;
-    let deny!: (response: Response) => void;
-    const denial = new Promise<Response>((resolve) => {
-      deny = resolve;
-    });
-    let previous: AbortSignal | null | undefined;
-    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
-      if (!previous && String(input).endsWith('/status')) {
-        previous = init?.signal;
-        return denial;
+  it.each(['management', 'reconnect'] as const)(
+    'ignores a late %s denial once its physical connection is retired',
+    async (source) => {
+      const f = fixture();
+      const original = globalThis.fetch;
+      let deny!: (response: Response) => void;
+      const denial = new Promise<Response>((resolve) => {
+        deny = resolve;
+      });
+      let previous: AbortSignal | null | undefined;
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!previous && String(input).endsWith('/status')) {
+          previous = init?.signal;
+          return denial;
+        }
+        return original(input, init);
+      });
+      if (source === 'management') {
+        f.workbench.sidebar.management!.onSessionChanged(
+          f.initialProjection.workspace.sessions[0]!,
+        );
+        expect(previous?.aborted).toBe(false);
       }
-      return original(input, init);
-    });
-    f.workbench.sidebar.management!.onSessionChanged(
-      f.initialProjection.workspace.sessions[0]!,
-    );
-    expect(previous?.aborted).toBe(false);
-    f.socket().close();
-    expect(previous?.aborted).toBe(true);
-    f.publishMux(f.mux(), crypto.randomUUID());
-    deny(new Response(null, { status: 403 }));
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(f.workbench.signal.aborted).toBe(false);
-    expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
-  });
+      f.socket().close();
+      expect(previous?.aborted).toBe(source === 'management');
+      const replacement = f.mux();
+      expect(previous?.aborted).toBe(true);
+      deny(new Response(null, { status: 403 }));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(f.workbench.signal.aborted).toBe(false);
+      expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+      f.publishMux(replacement, crypto.randomUUID());
+      expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
+    },
+  );
 
   it('waits for the authenticated mux and shares one increasing sequence with exact ordinary selects', async () => {
     const f = fixture(true, true, false);
