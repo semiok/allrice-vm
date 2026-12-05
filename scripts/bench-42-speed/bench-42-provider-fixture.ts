@@ -13,10 +13,13 @@ import {
   engines,
   failureCode,
   route,
+  schedule,
+  scheduleReply,
   tracePattern,
 } from './contracts.ts';
 import type { Case, Engine } from './contracts.ts';
 import { cleanEnv, exec } from './sandbox.ts';
+import { scheduleProviderInput, type ScheduleReceipt } from './schedule.ts';
 
 export const monoMs = () => Number(process.hrtime.bigint()) / 1_000_000;
 
@@ -45,8 +48,13 @@ const script = {
   },
 };
 
-export const outputFor = (scenario: Case) =>
-  script.cases[scenario].chunks.join('');
+export const outputFor = (
+  scenario: Case,
+  delaySeconds: number = schedule.delaySeconds,
+) =>
+  scenario === 'schedule-create'
+    ? scheduleReply(delaySeconds)
+    : script.cases[scenario].chunks.join('');
 
 export type ProviderAttempt = {
   wire: string;
@@ -73,7 +81,10 @@ export type ProviderAttempt = {
   firstBodyWriteMonoMs?: number;
   firstResponseBodyMonoMs?: number;
   firstDeltaMonoMs?: number;
+  deltaKind?: 'tool';
   eofMonoMs?: number;
+  scheduleReceipt?: ScheduleReceipt;
+  scheduleCall?: { callId: string; itemId: string };
 };
 
 export type ProviderReceipt = { engine: Engine; wire: string; trace?: string };
@@ -138,7 +149,11 @@ const runtimeInputs = new Set([
   'allrice-context',
 ]);
 
-export function requestShape(bytes: Buffer, witness: unknown) {
+export function requestShape(
+  bytes: Buffer,
+  witness: unknown,
+  scheduled = false,
+) {
   const body = JSON.parse(bytes.toString('utf8')) as {
     model?: string;
     stream?: boolean;
@@ -156,8 +171,8 @@ export function requestShape(bytes: Buffer, witness: unknown) {
     !body.input.some(
       ({ role, type }) =>
         role === 'assistant' ||
-        type === 'function_call' ||
-        type === 'function_call_output',
+        (!scheduled &&
+          (type === 'function_call' || type === 'function_call_output')),
     ),
     'provider-dialog-has-prior-turn',
   );
@@ -218,10 +233,15 @@ async function reply(
   attempt: ProviderAttempt,
   scenario: Case,
   signal: AbortSignal,
+  createSchedule = false,
+  delaySeconds: number = schedule.delaySeconds,
 ) {
   const responseId = 'resp_' + randomUUID();
   const itemId = 'msg_' + randomUUID();
-  const outcome = script.cases[scenario];
+  const outcome =
+    scenario === 'schedule-create'
+      ? { outputTokens: 16, chunks: [scheduleReply(delaySeconds)] }
+      : script.cases[scenario];
   const part = { type: 'output_text', text: '', annotations: [] };
   const item = { id: itemId, type: 'message', role: 'assistant', content: [] };
   const emit = (type: string, data: object) => {
@@ -242,6 +262,55 @@ async function reply(
   emit('response.created', {
     response: { id: responseId, status: 'in_progress' },
   });
+  if (createSchedule) {
+    const tool = {
+      type: 'function_call',
+      id: 'fc_' + randomUUID(),
+      call_id: 'call_' + randomUUID(),
+      name: schedule.tool,
+    };
+    const args = JSON.stringify({
+      title: schedule.title,
+      prompt: schedule.prompt,
+      after_seconds: delaySeconds,
+    });
+    attempt.scheduleCall = { callId: tool.call_id, itemId: tool.id };
+    emit('response.output_item.added', {
+      output_index: 0,
+      item: { ...tool, arguments: '' },
+    });
+    await delay(script.firstDeltaDelayMs, undefined, { signal });
+    attempt.firstDeltaMonoMs = monoMs();
+    attempt.deltaKind = 'tool';
+    emit('response.function_call_arguments.delta', {
+      item_id: tool.id,
+      output_index: 0,
+      delta: args,
+    });
+    emit('response.function_call_arguments.done', {
+      item_id: tool.id,
+      output_index: 0,
+      arguments: args,
+    });
+    const item = { ...tool, status: 'completed', arguments: args };
+    emit('response.output_item.done', { output_index: 0, item });
+    emit('response.done', {
+      response: {
+        id: responseId,
+        status: 'completed',
+        output: [item],
+        usage: {
+          input_tokens: 128,
+          output_tokens: 32,
+          total_tokens: 160,
+          input_tokens_details: { cached_tokens: 0 },
+          output_tokens_details: { reasoning_tokens: 0 },
+        },
+      },
+    });
+    attempt.outputBytes = Buffer.byteLength(args);
+    return finish();
+  }
   emit('response.output_item.added', { output_index: 0, item });
   emit('response.content_part.added', {
     output_index: 0,
@@ -281,15 +350,23 @@ async function reply(
     },
   });
   attempt.outputBytes = Buffer.byteLength(finalText);
-  attempt.eofMonoMs = monoMs();
-  await new Promise<void>((resolve, reject) => {
-    response.once('error', reject);
-    response.end(resolve);
-  });
-  attempt.status = 'completed';
+  await finish();
+
+  async function finish() {
+    attempt.eofMonoMs = monoMs();
+    await new Promise<void>((resolve, reject) => {
+      response.once('error', reject);
+      response.end(resolve);
+    });
+    attempt.status = 'completed';
+  }
 }
 
-export async function startProvider(root: string, scenario: Case) {
+export async function startProvider(
+  root: string,
+  scenario: Case,
+  delaySeconds: number = schedule.delaySeconds,
+) {
   const folder = join(root, 'provider');
   await mkdir(folder, { mode: 0o700 });
   const key = join(folder, 'tls.key');
@@ -401,6 +478,7 @@ export async function startProvider(root: string, scenario: Case) {
         shape = requestShape(
           bytes,
           JSON.parse(Buffer.from(provenance, 'base64url').toString('utf8')),
+          scenario === 'schedule-create',
         );
       } catch (error) {
         shapeFailure = error;
@@ -458,7 +536,24 @@ export async function startProvider(root: string, scenario: Case) {
         shape.historyMessages === 1 && expected.get(match) === shape.latest,
         'provider-input-mismatch',
       );
-      await reply(response, attempt, scenario, cancel.signal);
+      if (scenario === 'schedule-create') {
+        const { input, tools } = JSON.parse(bytes.toString('utf8'));
+        attempt.scheduleReceipt = scheduleProviderInput(
+          input,
+          tools,
+          list.length,
+          list[0]?.scheduleCall,
+          delaySeconds,
+        );
+      }
+      await reply(
+        response,
+        attempt,
+        scenario,
+        cancel.signal,
+        scenario === 'schedule-create' && list.length === 1,
+        delaySeconds,
+      );
     } catch (error) {
       if (attempt) {
         attempt.status = cancel.signal.aborted ? 'interrupted' : 'rejected';
@@ -526,7 +621,17 @@ export async function startProvider(root: string, scenario: Case) {
     origin,
     ca,
     token,
-    script,
+    script:
+      scenario === 'schedule-create'
+        ? {
+            ...script,
+            schedule: {
+              attempts: 2,
+              delaySeconds,
+              reply: scheduleReply(delaySeconds),
+            },
+          }
+        : script,
     disconnect,
     connections: () => connections.map((connection) => ({ ...connection })),
     receipts: () => receipts.slice(),

@@ -3,7 +3,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page } from '../../apps/web/node_modules/playwright-core';
 import { check, loopbackOrigin } from './contracts.ts';
-import type { Engine } from './contracts.ts';
+import type { Engine, Probe } from './contracts.ts';
 import type { ProviderFixture } from './bench-42-provider-fixture.ts';
 import type { RuntimeIdentity } from './runtime-identity.ts';
 
@@ -41,13 +41,30 @@ export type Owner = {
     guest: Record<string, string>;
   };
   target(engine: Engine): Promise<Target>;
+  collectGuestTrace(signal: AbortSignal): Promise<string>;
+  restart(signal: AbortSignal): Promise<ConfirmRestart>;
   close(signal: AbortSignal): Promise<{ runId: string; released: true }>;
+};
+
+export type ConfirmRestart = (
+  signal: AbortSignal,
+  readyAtMs: number,
+) => Promise<Restart>;
+export type Restart = {
+  target: 'guest-dsh' | 'native-dsh';
+  stoppedPid: number;
+  startedPid: number;
+  elapsedMs: number;
+  stoppedJobId?: string;
+  startedJobId?: string;
+  exitCode?: number;
 };
 
 export async function wireEnvironment(
   root: string,
   engine: Engine,
   provider: ProviderFixture,
+  probe: Probe,
   { checkout, adapterModule, serviceOrigins }: WireRuntime,
 ) {
   const source = await realpath(repository);
@@ -65,16 +82,14 @@ export async function wireEnvironment(
   );
   const ackModule =
     engine === 'allrice'
-      ? join(
-          checkout,
-          'apps/worker/dist/native-web/production-account-control.js',
-        )
+      ? join(checkout, 'apps/worker/dist/native-web/account-host/tasks.js')
       : undefined;
   const file = join(root, engine + '-wire.json');
   await writeFile(
     file,
     JSON.stringify({
       engine,
+      probe,
       ackModule,
       adapterModule,
       origin: provider.origin,

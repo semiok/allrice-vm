@@ -66,7 +66,7 @@ try {
     process.stdout.write(
       JSON.stringify({ ...choice, workspaceId: account.workspaceId, login }),
     );
-  } else if (action === 'release-identities') {
+  } else if (action === 'release-identities' || action === 'owned-identities') {
     const rows = await db`select v.vm_id id, u.email, u.username
       from person_virtual_machines v join allrice_users u on u.id=v.person_id`;
     if (
@@ -77,9 +77,39 @@ try {
       )
     )
       throw Error('BENCH_M1_FOREIGN_VM');
-    if (process.env.ALLRICE_BENCH_LOGIN)
+    if (action === 'release-identities' && process.env.ALLRICE_BENCH_LOGIN)
       await revokeSession(process.env.ALLRICE_BENCH_LOGIN);
     process.stdout.write(JSON.stringify(rows.map(({ id }) => id)));
+  } else if (action === 'owned-job') {
+    const rows =
+      await db`select h.vm_id as "vmId", h.generation, h.job_id as "jobId",
+      h.phase, u.email, u.username
+      from allrice_d_entry_account_hosts h
+      join person_virtual_machines v on v.person_id = h.person_id
+        and v.organization_id = h.organization_id and v.vm_id = h.vm_id
+        and v.instance_id = h.instance_id and v.lease_epoch = h.lease_epoch
+      join allrice_users u on u.id = v.person_id`;
+    if (
+      rows.length > 1 ||
+      rows.some(
+        (row) =>
+          row.email !== email ||
+          (row.username && row.username !== 'qa-bench-' + runId),
+      )
+    )
+      throw Error('BENCH_M1_FOREIGN_HOST');
+    const row = rows[0];
+    process.stdout.write(
+      JSON.stringify(
+        row?.phase === 'running'
+          ? {
+              vmId: row.vmId,
+              generation: row.generation,
+              jobId: row.jobId,
+            }
+          : null,
+      ),
+    );
   } else throw Error('BENCH_M1_UNKNOWN_DB_ACTION');
 } finally {
   await closeDatabase();

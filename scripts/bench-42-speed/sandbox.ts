@@ -90,6 +90,7 @@ export async function launch(
   };
   let stopping: typeof exited.promise | undefined;
   return {
+    pid: child.pid,
     alive: () => alive,
     output: () => readFile(options.logPath, 'utf8'),
     async wait(signal: AbortSignal) {
