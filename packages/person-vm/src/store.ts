@@ -25,9 +25,8 @@ import {
   type PlatformVmErasingDisk,
 } from './platform-deletion.ts';
 import {
-  createDedicatedPostgresClient,
   createPostgresShortReadPool,
-  readDedicatedPostgresTarget,
+  readDedicatedPostgresProjection,
   type PostgresShortReadOptions,
 } from './postgres-short-read.ts';
 
@@ -623,43 +622,12 @@ export class PostgresPersonVmStore implements PersonVmStore {
   }
 
   /** Owns a fresh connection for a projection that cannot borrow the pool. */
-  static async readDedicatedSql<T>(
+  static readDedicatedSql<T>(
     options: postgres.Sql['options'],
     active: AbortSignal,
     read: (tx: postgres.TransactionSql) => Promise<T>,
   ) {
-    active.throwIfAborted();
-    if (options.target_session_attrs)
-      return readDedicatedPostgresTarget(options, active, read);
-    const sql = createDedicatedPostgresClient({
-      ...options,
-      // postgres.js can reject its internal type discovery outside the caller
-      // when a cold connection is closed. These projections use scalar/JSON.
-      fetch_types: false,
-      connection: {
-        ...options.connection,
-        client_connection_check_interval: 100,
-      },
-    });
-    const session = new VmSqlSession(sql);
-    // PostgreSQL must release a blocked read even if its client disconnects.
-    const abort = addAbortListener(active, () => {
-      void session.end({ abortPending: true }).catch(() => {});
-    });
-    try {
-      active.throwIfAborted();
-      const { value } = await session.query(() =>
-        sql.begin('read only', async (tx) => ({ value: await read(tx) })),
-      );
-      active.throwIfAborted();
-      return value;
-    } catch (error) {
-      active.throwIfAborted();
-      throw error;
-    } finally {
-      abort[Symbol.dispose]();
-      await session.end();
-    }
+    return readDedicatedPostgresProjection(options, active, read);
   }
 
   constructor(
