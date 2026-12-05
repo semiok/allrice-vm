@@ -111,6 +111,26 @@ export type DEntryTaskRecoveryObservation =
       }>)
   | Readonly<{ kind: 'unknown' }>;
 
+/** Dispatch input for one armed task and Guest job. withInboxAuthority still
+ * obtains live authority before the inbox offer. */
+type PreparedPrompt = Readonly<{
+  binding: DEntryEmployeeSessionBinding;
+  host: DEntryTaskHost;
+  jobId: string;
+  task: DEntryTaskClaim;
+}>;
+
+type PromptAuthority = Pick<
+  DEntryIdentity,
+  'employeeRevision' | 'employeeVersionId'
+> & {
+  context: RequestContext;
+  prepared?: PreparedPrompt;
+  withInboxAuthority?<T>(
+    send: (active: AbortSignal, tx: EmployeeInboxTransaction) => Promise<T>,
+  ): Promise<T>;
+};
+
 /** A8 binds this to the actual native inbox and A3 supervisor. Use task.id as
  * execution identity and task.attempt.attemptId for the exact attempted write.
  * A failed transport, timeout or lost caller is never a not-accepted receipt.
@@ -118,19 +138,11 @@ export type DEntryTaskRecoveryObservation =
  * recovery accepted means hosted by the current generation. A
  * checkpoint must prove the durable native position and resolved side effects.
  * resume continues that checkpoint without replaying the original input. */
-type PromptAuthority = Pick<
-  DEntryIdentity,
-  'employeeRevision' | 'employeeVersionId'
-> & {
-  context: RequestContext;
-  withInboxAuthority?<T>(
-    send: (active: AbortSignal, tx: EmployeeInboxTransaction) => Promise<T>,
-  ): Promise<T>;
-};
-
 export interface DEntryTaskNativeInbox {
   /** This inbox prepares its native scope before taking the final write fence. */
   prepareOutsideDispatchFence?: true;
+  /** Job that will consume prepared dispatch input. */
+  dispatchJobId?: string;
   send(
     task: DEntryTaskClaim,
     signal: AbortSignal,
@@ -303,6 +315,10 @@ export function createEmployeeTaskDispatcher(input: {
     if (
       !origin ||
       origin.binding.parentNativeSessionId !== null ||
+      origin.binding.organizationId !== task.organizationId ||
+      origin.binding.personId !== task.personId ||
+      origin.binding.vmId !== task.vmId ||
+      origin.binding.nativeSessionId !== task.nativeSessionId ||
       origin.binding.threadId !== task.threadId ||
       origin.binding.employeeInstanceId !== task.employeeInstanceId ||
       origin.binding.workspaceId !== task.workspaceId
@@ -326,6 +342,19 @@ export function createEmployeeTaskDispatcher(input: {
       if (nativeInbox.prepareOutsideDispatchFence) {
         if (!sessionAuthority.prepareDispatch)
           throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+        const attempt = task.attempt;
+        if (
+          task.organizationId !== host.organizationId ||
+          task.personId !== host.personId ||
+          task.vmId !== host.vmId ||
+          task.generation !== host.generation ||
+          attempt?.operation !== 'dispatch' ||
+          attempt.attemptId !== task.claimId ||
+          attempt.instanceId !== host.instanceId ||
+          attempt.leaseEpoch !== host.leaseEpoch ||
+          attempt.generation !== host.generation
+        )
+          throw new DataAccessError('authorization_denied');
         const started = performance.now();
         const authority = await sessionAuthority
           .prepareDispatch(context, host, binding, task.nativeSessionId, signal)
@@ -341,7 +370,13 @@ export function createEmployeeTaskDispatcher(input: {
             throw error;
           });
         if (!authority) return retryUnsent(task);
-        return send(signal, authority);
+        const jobId = nativeInbox.dispatchJobId;
+        return send(
+          signal,
+          jobId
+            ? { ...authority, prepared: { binding, host, jobId, task } }
+            : authority,
+        );
       }
       return sessionAuthority.dispatch(
         context,
@@ -632,9 +667,17 @@ export function createEmployeeTaskDispatcher(input: {
           // The frozen VM may reject the A3 writer until idle stop unwinds.
           // Persist the local no-call proof first, without releasing quota.
           unoffered.set(armed.id, { ticket: armed, proof });
-          if (await queue.noteNoAcceptance(host, armed, proof))
-            unoffered.delete(armed.id);
-          await settleUnacceptedDispatch(armed, proof);
+          const recorded = await queue.noteNoAcceptance(host, armed, proof);
+          if (recorded) unoffered.delete(armed.id);
+          const settled = await settleUnacceptedDispatch(armed, proof);
+          if (
+            nativeInbox.dispatchJobId !== undefined &&
+            armed.source !== 'schedule' &&
+            (recorded || settled) &&
+            !proof.retryable &&
+            !signal.aborted
+          )
+            return true;
         }
       } catch (settlementError) {
         const invalidResumeReceipt =

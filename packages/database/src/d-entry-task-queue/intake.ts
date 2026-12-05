@@ -130,15 +130,27 @@ export function createIntakeMethods(
       requestId: string,
     ) => Promise<string | null>,
     signal: AbortSignal,
-    hostFence?: DEntryTaskHost,
+    teamReturnHost?: DEntryTaskHost,
+    accountPromptHost?: DEntryAccountHostKey,
   ) {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
     return transaction(async (tx) => {
+      if (accountPromptHost) {
+        await tx`select set_config('lock_timeout','500ms',true),
+          set_config('statement_timeout','1500ms',true)`;
+      }
       if (options.requireCutover) {
         const { assertDEntryCutoverAdmission } =
           await import('../d-entry-account-cutover.ts');
         await assertDEntryCutoverAdmission(tx, 'account');
+      }
+      if (accountPromptHost) {
+        // Match the A4 writer's physical VM → Host → quota order.
+        const { assertDEntryAccountHostWriter } =
+          await import('../d-entry-account-host.ts');
+        await assertDEntryAccountHostWriter(tx, accountPromptHost);
+        signal.throwIfAborted();
       }
       const { readDEntryEmployeeSessionOrigin } =
         await import('../d-entry-employee-session.ts');
@@ -150,21 +162,33 @@ export function createIntakeMethods(
       // Ordered against publication of the physical idle-stop owner. A task
       // that commits first is seen by the stop guard. A later submit retries
       // the same request after the lifecycle owner leaves.
-      const [vm] = await tx<{ lease_owner: string | null }[]>`select lease_owner
-        from person_virtual_machines where person_id=${binding.personId}
-          and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
-          and disk_retained and phase<>'deleted' for share`;
-      if (!vm) return deny();
-      if (vm.lease_owner !== null) throw Error('D_ENTRY_TASK_VM_TRANSITION');
+      if (!accountPromptHost) {
+        const [vm] = await tx<
+          { lease_owner: string | null }[]
+        >`select lease_owner
+          from person_virtual_machines where person_id=${binding.personId}
+            and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
+            and disk_retained and phase<>'deleted' for share`;
+        if (!vm) return deny();
+        if (vm.lease_owner !== null) throw Error('D_ENTRY_TASK_VM_TRANSITION');
+      }
       const [available] = await tx`select s.id from allrice_chat_sessions s
         join allrice_employee_instances e on e.id=s.employee_instance_id
+        ${
+          accountPromptHost
+            ? tx`join allrice_d_entry_employee_sessions r on r.thread_id=s.id
+          and r.vm_id=${binding.vmId} and r.native_session_id=${binding.nativeSessionId}
+          and r.native_workspace_id=${binding.nativeWorkspaceId} and r.cwd=${binding.cwd}
+          and r.preset_id=${binding.preset.agentPreset} and r.parent_native_session_id is null`
+            : tx``
+        }
         where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
           and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
           and s.employee_instance_id=${binding.employeeInstanceId} and s.archived_at is null
           and s.visibility='private' and s.execution_generation='4.0' and e.archived_at is null
           and ${source === 'prompt' && input.input.brandMediaAi !== undefined}
             = ${accountBrandMediaRoot(tx)}
-        for share of s,e`;
+        for share of s,e ${accountPromptHost ? tx`for share of r` : tx``}`;
       if (!available) return deny();
       await tx`insert into allrice_d_entry_task_quotas(person_id)
         values (${binding.personId}) on conflict (person_id) do nothing`;
@@ -188,10 +212,17 @@ export function createIntakeMethods(
 
       // Member, Session and quota contention precede the Host fence.
       // Do not wait on a Host writer already holding the usual lock order.
-      if (hostFence) {
+      if (teamReturnHost) {
         const { assertDEntryAccountHostWriter } =
           await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, hostFence, false, true);
+        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
+      }
+      if (accountPromptHost) {
+        // A valid login can expire while waiting for the quota row.
+        const [live] = await tx`select id from allrice_sessions
+          where id=${login} and user_id=${binding.personId}
+            and revoked_at is null and expires_at>clock_timestamp()`;
+        if (!live) return deny();
       }
       signal.throwIfAborted();
       const [inserted] = await tx<
@@ -211,6 +242,7 @@ export function createIntakeMethods(
           kind: 'ready',
           taskId: inserted.id,
         });
+        if (accountPromptHost) signal.throwIfAborted();
         return inserted;
       }
       const [prior] = await tx<{ id: string; state: DEntryTaskQueueState }[]>`
@@ -312,33 +344,31 @@ export function createIntakeMethods(
             )?.writable
           )
             return deny();
-          const { getEmployeeInstance } =
-            await import('../employees/employee-instances.ts');
-          const roster = accountHost
-            ? await readCurrentPersonVmWakeEmployee(
-                tx,
-                accountHost,
-                binding.employeeInstanceId,
-                'dispatch',
-              )
-            : undefined;
-          const employee = await getEmployeeInstance(
-            { ...context, workspaceId: binding.workspaceId },
-            binding.employeeInstanceId,
-            tx,
-          );
-          if (
-            accountHost &&
-            (!roster ||
-              roster.workspaceId !== binding.workspaceId ||
-              roster.employeeRevision !== employee.revision ||
-              roster.employeeVersionId !== employee.source.employeeVersionId)
-          )
-            return deny();
+          if (accountHost) {
+            // The dispatch roster pins the active assignment, its current
+            // revision and release policy. No employee display projection is
+            // needed to authorize this enqueue.
+            const roster = await readCurrentPersonVmWakeEmployee(
+              tx,
+              accountHost,
+              binding.employeeInstanceId,
+              'dispatch',
+            );
+            if (roster?.workspaceId !== binding.workspaceId) return deny();
+          } else {
+            const { getEmployeeInstance } =
+              await import('../employees/employee-instances.ts');
+            await getEmployeeInstance(
+              { ...context, workspaceId: binding.workspaceId },
+              binding.employeeInstanceId,
+              tx,
+            );
+          }
           await authorizeBrandMedia?.(tx, binding);
           return context.sessionId;
         },
         signal,
+        undefined,
         accountHost,
       );
     },

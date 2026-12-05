@@ -14,18 +14,13 @@ import {
   databaseErrorCode,
   DEntryAccountHostFenceError,
   getDatabase,
-  readDEntryEmployeeSessionOrigin,
   readDEntryTeamReturns,
-  requireCurrentWorkspaceWriteAuthority,
   subscribeDEntryTaskWakeups,
-  withDatabaseShortRead,
   type createDEntryAccountHostStore,
   type DEntryTeamReturn,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
-import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
 import { PersonVmError } from '@allrice/person-vm';
-import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
@@ -37,7 +32,6 @@ import {
   accountTaskDatabaseUnavailable,
   createEmployeeTaskDispatcher,
 } from './employee-task-queue.js';
-import { nativePromptPreparationMs } from './employee-session-authority.js';
 import { waitForPromptFact } from './prompt-observation.js';
 
 const idleReconciliationMs = 5_000;
@@ -151,7 +145,7 @@ export function createAccountTaskRuntime(input: {
     disclosedMemberIds: string[];
     confirmPreference: (signal: AbortSignal) => Promise<boolean>;
   } | null>;
-  /** Recover the old preparation path when the exact Guest preset is absent. */
+  /** Validate the exact enqueue target. The dispatcher obtains fresh authority after arm. */
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -160,9 +154,6 @@ export function createAccountTaskRuntime(input: {
 }) {
   const closing = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
-  const sessionGate = createDEntryEmployeeSessionGate(
-    input.ports.sessionNative,
-  );
   const queue = createDEntryTaskQueue(undefined, input.store, {
     requireCutover: true,
   });
@@ -542,49 +533,6 @@ export function createAccountTaskRuntime(input: {
     return { organizationId, personId, vmId, nativeSessionId: sessionId };
   }
 
-  async function authorizePromptEnqueue(
-    context: RequestContext,
-    target: ReturnType<typeof address>,
-    signal: AbortSignal,
-  ) {
-    const preparing = AbortSignal.any([
-      signal,
-      AbortSignal.timeout(nativePromptPreparationMs),
-    ]);
-    const origin = await withDatabaseShortRead(
-      preparing,
-      async (tx) => {
-        const found = await readDEntryEmployeeSessionOrigin(target, tx);
-        if (!found) return null;
-        if (found.binding.parentNativeSessionId !== null) throw denied();
-        await requireCurrentWorkspaceWriteAuthority(
-          context,
-          found.binding.workspaceId,
-          tx,
-        );
-        return found;
-      },
-      getDatabase(),
-    );
-    if (origin) {
-      try {
-        await sessionGate.assertPreset(origin.binding, preparing);
-        return origin.binding;
-      } catch (error) {
-        preparing.throwIfAborted();
-        if (
-          !(error instanceof ApiSessionNotFound) &&
-          !(
-            error instanceof Error &&
-            error.message === 'PRINCIPAL_EMPLOYEE_SESSION_DENIED'
-          )
-        )
-          throw error;
-      }
-    }
-    return input.authorizePrompt(context, target.nativeSessionId, preparing);
-  }
-
   return {
     done,
     revoked: lifetime,
@@ -681,7 +629,11 @@ export function createAccountTaskRuntime(input: {
         context.organizationId !== target.organizationId
       )
         throw denied();
-      const binding = await authorizePromptEnqueue(context, target, active);
+      const binding = await input.authorizePrompt(
+        context,
+        request.sessionId,
+        active,
+      );
       if (
         binding.organizationId !== target.organizationId ||
         binding.personId !== target.personId ||
@@ -702,7 +654,9 @@ export function createAccountTaskRuntime(input: {
         submitted,
         active,
         undefined,
-        { host: input.host, binding },
+        input.ports.nativeInbox.dispatchJobId === undefined
+          ? undefined
+          : { host: input.host, binding },
       );
       // A detached HTTP wait leaves the durable ticket for the owner. An
       // early commit is covered by the first read, later commits by the feed.

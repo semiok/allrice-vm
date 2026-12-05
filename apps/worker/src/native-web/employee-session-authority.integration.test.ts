@@ -11,6 +11,8 @@ import {
   revokeSession,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { PersonVmError } from '@allrice/person-vm';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   afterAll,
@@ -599,6 +601,8 @@ suite('account prompt preparation with real PostgreSQL', () => {
     const cwd = '/work/employees/' + employee.id;
     const nativeWorkspaceId = randomUUID();
     const nativeSessionId = randomUUID();
+    const allowedRoots = new Set<string>([nativeSessionId]);
+    const closedJob = new AbortController();
     let guestPreset: string | undefined;
     const sessions = {
       ensurePreset: vi.fn<DEntryEmployeeSessionNativePort['ensurePreset']>(
@@ -647,6 +651,7 @@ suite('account prompt preparation with real PostgreSQL', () => {
     );
     sessions.ensurePreset.mockClear();
     sessions.inspect.mockClear();
+    const enqueuePresets = new Map<string, readonly string[]>();
 
     const store = accountDb.createDEntryAccountHostStore(db, undefined, {
       requireCutover: true,
@@ -654,14 +659,27 @@ suite('account prompt preparation with real PostgreSQL', () => {
     const queue = makeQueue(db, store, { requireCutover: true });
     const timings = new Map<
       string,
-      { start: number; enqueue?: number; arm?: number; ack?: number }
+      {
+        start: number;
+        enqueue?: number;
+        arm?: number;
+        ack?: number;
+        response?: number;
+      }
     >();
+    let deferSettlementFor: string | undefined;
     vi.spyOn(accountDb, 'createDEntryTaskQueue').mockImplementation(
       (...args) => {
         const actual = makeQueue(...args);
         return {
           ...actual,
           async enqueuePrompt(...args) {
+            enqueuePresets.set(
+              args[2].requestId,
+              sessions.ensurePreset.mock.calls.map(
+                ([preset]) => preset.agentPreset,
+              ),
+            );
             const result = await actual.enqueuePrompt(...args);
             const sample = timings.get(args[2].requestId);
             if (sample) sample.enqueue ??= performance.now();
@@ -672,6 +690,13 @@ suite('account prompt preparation with real PostgreSQL', () => {
             const sample = armed && timings.get(armed.requestId);
             if (sample) sample.arm = performance.now();
             return armed;
+          },
+          async unsent(...args) {
+            if (deferSettlementFor === args[1].requestId) {
+              deferSettlementFor = undefined;
+              return false;
+            }
+            return actual.unsent(...args);
           },
         };
       },
@@ -698,8 +723,6 @@ suite('account prompt preparation with real PostgreSQL', () => {
     type Owner = Parameters<ReturnType<CreateHostTask>>[2];
     type Native = Parameters<CreateHostTask>[2];
     const invoke = vi.fn(async (requestId: string, scopeId: string) => {
-      const sample = timings.get(requestId);
-      if (sample) sample.ack = performance.now();
       facts.set(requestId, {
         messageId: randomUUID(),
         cursor: ++cursor,
@@ -711,7 +734,7 @@ suite('account prompt preparation with real PostgreSQL', () => {
     const owner = {
       modelAdapterId: 'fixture-account',
       revoked: active,
-      jobExited: active,
+      jobExited: closedJob.signal,
       acquirePrincipal: vi.fn<Owner['acquirePrincipal']>(
         (issue) =>
           ({
@@ -720,7 +743,11 @@ suite('account prompt preparation with real PostgreSQL', () => {
                 async invoke(call: {
                   args: { request: { requestId: string } };
                 }) {
-                  return invoke(call.args.request.requestId, issue.scopeId);
+                  const requestId = call.args.request.requestId;
+                  const result = await invoke(requestId, issue.scopeId);
+                  const sample = timings.get(requestId);
+                  if (sample) sample.ack = performance.now();
+                  return result;
                 },
                 async close() {},
               };
@@ -766,18 +793,21 @@ suite('account prompt preparation with real PostgreSQL', () => {
       | 'observeAccountPrompt'
       | 'readNativeActivity'
     > as unknown as Owner;
+    const cancelJob = vi.fn<(signal: AbortSignal) => Promise<void>>(
+      async () => {},
+    );
     const entry = {
       host,
       owner,
-      job: { jobId },
+      job: { jobId, cancelAndWait: cancelJob },
       stop,
-    } as Parameters<ReturnType<CreateHostTask>>[0];
+    } as unknown as Parameters<ReturnType<CreateHostTask>>[0];
     const native = {
       async assertCarrier(_entry, _owner, signal) {
         signal.throwIfAborted();
       },
       async readInbox(_entry, id, wanted) {
-        if (id !== nativeSessionId) return null;
+        if (!allowedRoots.has(id)) return null;
         const fact = wanted.requestId
           ? facts.get(wanted.requestId)
           : [...facts.values()].find(
@@ -787,6 +817,32 @@ suite('account prompt preparation with real PostgreSQL', () => {
           return null;
         return { ...fact, observedCursor: fact.cursor };
       },
+      async call(
+        _entry,
+        command,
+        args,
+        signal,
+        _owner,
+        assertCurrent,
+        beforeSend,
+      ) {
+        await assertCurrent?.(signal);
+        beforeSend?.();
+        if (command === 'ensure-preset') {
+          await sessions.ensurePreset(
+            (args as { preset: Parameters<typeof sessions.ensurePreset>[0] })
+              .preset,
+            signal,
+          );
+          return null;
+        }
+        if (command !== 'select-blank-preset')
+          throw Error('unexpected account control: ' + command);
+        const { id, preset } = args as { id: string; preset: string };
+        expect(id).toBe(nativeSessionId);
+        await sessions.selectBlankPreset(id, preset, signal);
+        return null;
+      },
       async antActivity() {
         return { busy: false, revision: 1 };
       },
@@ -795,12 +851,16 @@ suite('account prompt preparation with real PostgreSQL', () => {
       },
     } satisfies Pick<
       Native,
-      'assertCarrier' | 'readInbox' | 'antActivity' | 'readStoredTeamPreference'
+      | 'assertCarrier'
+      | 'readInbox'
+      | 'call'
+      | 'antActivity'
+      | 'readStoredTeamPreference'
     >;
     const runtime = createAccountHostTaskRuntime(
       {
         store,
-        configuration: { nativeMemoryEnabled: false },
+        configuration: { nativeMemoryEnabled: false, cleanupTimeoutMs: 500 },
       } as Parameters<CreateHostTask>[0],
       new Map([[host.personId, entry]]),
       native as unknown as Native,
@@ -810,10 +870,11 @@ suite('account prompt preparation with real PostgreSQL', () => {
       await runtime.close();
     });
 
-    function send(
+    async function send(
       requestId: string,
       current = context,
-      sessionId = nativeSessionId,
+      sessionId: string = nativeSessionId,
+      caller = AbortSignal.timeout(15_000),
     ) {
       if (!timings.has(requestId))
         timings.set(requestId, { start: performance.now() });
@@ -823,7 +884,7 @@ suite('account prompt preparation with real PostgreSQL', () => {
         content: [{ type: 'text', text: '请提醒我核对今天的研发样品。' }],
         mode: 'queue',
       };
-      return runtime.prompt(
+      const response = await runtime.prompt(
         current,
         JSON.stringify({
           type: 'client-request',
@@ -831,8 +892,11 @@ suite('account prompt preparation with real PostgreSQL', () => {
           method: 'session/prompt',
           payload: { args: { request } },
         }),
-        AbortSignal.timeout(15_000),
+        caller,
       );
+      const sample = timings.get(requestId);
+      if (sample) sample.response = performance.now();
+      return response;
     }
 
     return {
@@ -843,6 +907,13 @@ suite('account prompt preparation with real PostgreSQL', () => {
       host,
       queue,
       sessions,
+      scopes: vi.mocked(owner.acquirePrincipal),
+      cancelJob,
+      deferSettlementOnce(requestId: string) {
+        deferSettlementFor = requestId;
+      },
+      runtimeSignal: runtime.revoked,
+      enqueuePresets,
       timings,
       invoke,
       timing(requestId: string) {
@@ -851,13 +922,15 @@ suite('account prompt preparation with real PostgreSQL', () => {
           !sample ||
           sample.enqueue === undefined ||
           sample.arm === undefined ||
-          sample.ack === undefined
+          sample.ack === undefined ||
+          sample.response === undefined
         )
           throw Error('incomplete prompt timing');
         return {
           enqueueMs: sample.enqueue - sample.start,
           armToAckMs: sample.ack - sample.arm,
           rpcToAckMs: sample.ack - sample.start,
+          rpcToReceiptMs: sample.response - sample.start,
         };
       },
       async waitState(requestId: string, state: string) {
@@ -870,8 +943,62 @@ suite('account prompt preparation with real PostgreSQL', () => {
           { timeout: 8_000 },
         );
       },
+      async waitNoOffer(requestId: string) {
+        await vi.waitFor(
+          async () => {
+            const [row] =
+              await db`select state,native_message_id,no_acceptance_retryable
+            from allrice_d_entry_task_queue
+            where person_id=${host.personId} and request_id=${requestId}`;
+            expect(row?.native_message_id).toBeNull();
+            expect(
+              row?.state === 'failed' || row?.no_acceptance_retryable === false,
+            ).toBe(true);
+          },
+          { timeout: 8_000 },
+        );
+      },
       async withdraw(current: RequestContext = context) {
         await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${current.sessionId}`;
+      },
+      async openAnotherRoot() {
+        const secondThread = await accountDb.createChatSession(
+          context,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: employee.id,
+            title: '独立根',
+          },
+          { executionGeneration: '4.0' },
+        );
+        const secondId = randomUUID();
+        const port: DEntryEmployeeSessionNativePort = {
+          ...sessions,
+          async create({ agentPreset }) {
+            return { sessionId: secondId, agentPreset };
+          },
+        };
+        const opened = await createEmployeeSessionAuthority(
+          port,
+          host,
+          true,
+        ).open(
+          context,
+          host,
+          {
+            organizationId: host.organizationId,
+            personId: host.personId,
+            vmId: host.vmId,
+            workspaceId: f.workspace,
+            employeeInstanceId: employee.id,
+            nativeWorkspaceId,
+            cwd,
+            threadId: secondThread.id,
+          },
+          active,
+        );
+        allowedRoots.add(opened.nativeSessionId);
+        return opened.nativeSessionId;
       },
       hidePreset() {
         guestPreset = undefined;
@@ -891,14 +1018,18 @@ suite('account prompt preparation with real PostgreSQL', () => {
     const samples = [];
     for (let run = 0; run < 13; run++) {
       const id = randomUUID();
+      const preparationsBeforeSend = f.sessions.ensurePreset.mock.calls.length;
       const response = await f.send(id);
       expect(await response.json()).toMatchObject({
         result: { ok: true, value: { accepted: true } },
       });
       await f.waitState(id, 'succeeded');
+      expect(f.enqueuePresets.get(id)).toHaveLength(preparationsBeforeSend);
       if (run > 2) samples.push(f.timing(id));
     }
     expect(f.invoke).toHaveBeenCalledTimes(13);
+    expect(f.sessions.ensurePreset).not.toHaveBeenCalled();
+    expect(f.sessions.inspect).toHaveBeenCalledTimes(39);
     console.log(
       'WAVE2_ACK_TIMINGS ' +
         JSON.stringify({
@@ -942,10 +1073,11 @@ suite('account prompt preparation with real PostgreSQL', () => {
     const id = randomUUID();
     const request = f.send(id).catch((error: unknown) => error);
     const queuedId = randomUUID();
-    const queued = f.send(queuedId, second).catch((error: unknown) => error);
+    let queued: Promise<unknown> | undefined;
     try {
       await hold.reached;
       await f.waitState(id, 'dispatching');
+      queued = f.send(queuedId, second).catch((error: unknown) => error);
       await f.waitState(queuedId, 'queued');
       await f.withdraw();
       await f.withdraw(second);
@@ -958,8 +1090,8 @@ suite('account prompt preparation with real PostgreSQL', () => {
     expect(await queued).toMatchObject({
       code: 'authorization_denied',
     });
-    await f.waitState(id, 'failed');
-    await f.waitState(queuedId, 'failed');
+    await f.waitNoOffer(id);
+    await f.waitNoOffer(queuedId);
     expect(f.invoke).not.toHaveBeenCalled();
   }, 30_000);
 
@@ -969,7 +1101,10 @@ suite('account prompt preparation with real PostgreSQL', () => {
       const f = await setup();
       const hold = f.holdBeforeOffer();
       const id = randomUUID();
-      const request = f.send(id);
+      const caller = new AbortController();
+      const request = f
+        .send(id, f.context, f.binding.nativeSessionId, caller.signal)
+        .catch((error: unknown) => error);
       try {
         await hold.reached;
         if (retired === 'root')
@@ -981,24 +1116,39 @@ suite('account prompt preparation with real PostgreSQL', () => {
       } finally {
         hold.release();
       }
-      expect(await (await request).json()).toMatchObject({
-        result: { ok: false },
-      });
+      try {
+        await f.waitNoOffer(id);
+      } finally {
+        caller.abort();
+      }
+      const outcome = await request;
+      if (outcome instanceof Response)
+        expect(await outcome.json()).toMatchObject({ result: { ok: false } });
+      else if (outcome !== caller.signal.reason)
+        expect(outcome).toMatchObject({ code: 'authorization_denied' });
       expect(f.invoke).not.toHaveBeenCalled();
     },
     30_000,
   );
 
-  it('prevents a stale Host generation from committing a prompt', async () => {
-    const f = await setup();
-    await f.db`update allrice_d_entry_account_hosts set generation=${randomUUID()}
-      where person_id=${f.host.personId} and generation=${f.host.generation}`;
-    await expect(f.send(randomUUID())).rejects.toThrow();
-    expect(
-      await f.db`select id from allrice_d_entry_task_queue where person_id=${f.host.personId}`,
-    ).toEqual([]);
-    expect(f.invoke).not.toHaveBeenCalled();
-  }, 30_000);
+  it.each(['Host generation', 'VM epoch'])(
+    'prevents a stale %s from committing a prompt',
+    async (changed) => {
+      const f = await setup();
+      if (changed === 'Host generation')
+        await f.db`update allrice_d_entry_account_hosts set generation=${randomUUID()}
+          where person_id=${f.host.personId} and generation=${f.host.generation}`;
+      else
+        await f.db`update person_virtual_machines set lease_epoch=lease_epoch+1
+          where vm_id=${f.host.vmId}`;
+      await expect(f.send(randomUUID())).rejects.toThrow();
+      expect(
+        await f.db`select id from allrice_d_entry_task_queue where person_id=${f.host.personId}`,
+      ).toEqual([]);
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+    30_000,
+  );
 
   it('repairs a blank preset and accepts an identical concurrent replay once', async () => {
     const f = await setup();
@@ -1012,8 +1162,329 @@ suite('account prompt preparation with real PostgreSQL', () => {
     await f.waitState(id, 'succeeded');
     expect(f.invoke).toHaveBeenCalledOnce();
     expect(f.sessions.selectBlankPreset).toHaveBeenCalled();
+    expect(f.enqueuePresets.get(id)).toContain(f.binding.preset.agentPreset);
     expect(
       await f.db`select id from allrice_d_entry_task_queue where person_id=${f.host.personId}`,
     ).toHaveLength(1);
+  }, 30_000);
+
+  it('does not repair a blank preset after the login is withdrawn', async () => {
+    const f = await setup();
+    f.hidePreset();
+    const inspect = f.sessions.inspect.getMockImplementation()!;
+    let reads = 0;
+    f.sessions.inspect.mockImplementation(async (...args) => {
+      const observed = await inspect(...args);
+      if (++reads === 2) await f.withdraw();
+      return observed;
+    });
+    await expect(f.send(randomUUID())).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(f.sessions.selectBlankPreset).not.toHaveBeenCalled();
+    expect(f.sessions.ensurePreset).not.toHaveBeenCalled();
+    expect(f.invoke).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it.each([
+    'caller cancellation',
+    'first PG connection loss',
+    'second PG connection loss',
+  ])(
+    'keeps the cold write fence through exact Job join after %s',
+    async (failure) => {
+      const f = await setup();
+      f.hidePreset();
+      const offered = gate();
+      const joining = gate();
+      const release = gate();
+      f.sessions.selectBlankPreset.mockImplementationOnce(
+        async (_id, _preset, signal) => {
+          offered.resolve();
+          await new Promise<never>((_resolve, reject) => {
+            signal!.addEventListener('abort', () => reject(signal!.reason), {
+              once: true,
+            });
+          });
+        },
+      );
+      f.cancelJob.mockImplementationOnce(async () => {
+        joining.resolve();
+        await release.promise;
+      });
+      const caller = new AbortController();
+      const request = f
+        .send(randomUUID(), f.context, f.binding.nativeSessionId, caller.signal)
+        .catch((error: unknown) => error);
+      let revoked: Promise<void> | undefined;
+      try {
+        await offered.promise;
+        if (failure === 'caller cancellation') {
+          caller.abort(new Error('cancelled cold repair'));
+        } else {
+          const pins = await f.db<
+            { pid: number }[]
+          >`select pid from pg_stat_activity
+          where datname=current_database() and state='idle in transaction'
+            and query like 'select m.id, m.user_id, m.organization_id%'
+          order by xact_start`;
+          expect(pins).toHaveLength(2);
+          const pid = pins[failure === 'first PG connection loss' ? 0 : 1]!.pid;
+          const [closed] =
+            await f.db`select pg_terminate_backend(${pid}) as terminated`;
+          expect(closed?.terminated).toBe(true);
+        }
+        await joining.promise;
+        revoked = f.withdraw();
+        await vi.waitFor(
+          async () => {
+            const [blocked] = await f.db`select exists(
+          select 1 from pg_stat_activity where datname=current_database()
+            and query like 'update allrice_sessions set revoked_at%'
+            and wait_event_type='Lock'
+        ) as waiting`;
+            expect(blocked?.waiting).toBe(true);
+          },
+          { interval: 10, timeout: 1_000 },
+        );
+      } finally {
+        release.resolve();
+      }
+      await revoked;
+      const error = await request;
+      if (failure === 'caller cancellation')
+        expect(error).toBe(caller.signal.reason);
+      else expect(error).toBeInstanceOf(Error);
+      expect(f.cancelJob).toHaveBeenCalledOnce();
+      expect(f.invoke).not.toHaveBeenCalled();
+      expect(f.enqueuePresets.size).toBe(0);
+    },
+    30_000,
+  );
+
+  it('requires a restored preset when only the journal retained its ID', async () => {
+    const f = await setup();
+    const inspect = f.sessions.inspect.getMockImplementation()!;
+    f.sessions.inspect.mockImplementation(async (...args) => ({
+      ...(await inspect(...args)),
+      liveAgentPreset: undefined,
+    }));
+    f.sessions.ensurePreset.mockRejectedValueOnce(
+      new Error('registration unavailable'),
+    );
+    await expect(f.send(randomUUID())).rejects.toThrow(
+      'registration unavailable',
+    );
+    expect(f.sessions.ensurePreset).toHaveBeenCalledOnce();
+    expect(f.sessions.selectBlankPreset).not.toHaveBeenCalled();
+    expect(f.enqueuePresets.size).toBe(0);
+    expect(f.invoke).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('rejects a retired employee before inspecting its Guest root', async () => {
+    const f = await setup();
+    await f.db`update allrice_employee_instances set archived_at=clock_timestamp()
+      where id=${f.binding.employeeInstanceId}`;
+    await expect(f.send(randomUUID())).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(f.sessions.inspect).not.toHaveBeenCalled();
+    expect(f.invoke).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it.each([true, false])(
+    'checks the exact preset again after a definite control failure (restored: %s)',
+    async (restored) => {
+      const f = await setup();
+      f.hidePreset();
+      const select = f.sessions.selectBlankPreset.getMockImplementation()!;
+      f.sessions.selectBlankPreset.mockImplementationOnce(async (...args) => {
+        if (restored) await select(...args);
+        throw new PersonVmError('PROVIDER_FAILED', {
+          cause: Object.assign(new Error('native control returned a failure'), {
+            name: 'NativeAccountControlHttpError',
+            status: 503,
+          }),
+        });
+      });
+      const request = f.send(randomUUID());
+      if (restored) {
+        expect(await (await request).json()).toMatchObject({
+          result: { ok: true },
+        });
+        expect(f.invoke).toHaveBeenCalledOnce();
+      } else {
+        await expect(request).rejects.toMatchObject({
+          code: 'PROVIDER_FAILED',
+        });
+        expect(f.invoke).not.toHaveBeenCalled();
+      }
+      expect(f.cancelJob).not.toHaveBeenCalled();
+      expect(f.runtimeSignal.aborted).toBe(false);
+    },
+    30_000,
+  );
+
+  it('retries an armed blank root after a definite transient preset failure', async () => {
+    const f = await setup();
+    const inspect = f.sessions.inspect.getMockImplementation()!;
+    let reads = 0;
+    f.sessions.inspect.mockImplementation(async (...args) => {
+      if (++reads === 2) f.hidePreset();
+      return inspect(...args);
+    });
+    f.sessions.selectBlankPreset.mockRejectedValueOnce(
+      new PersonVmError('PROVIDER_FAILED', {
+        cause: Object.assign(new Error('native control returned a failure'), {
+          name: 'NativeAccountControlHttpError',
+          status: 503,
+        }),
+      }),
+    );
+    const id = randomUUID();
+    expect(await (await f.send(id)).json()).toMatchObject({
+      result: { ok: true },
+    });
+    await f.waitState(id, 'succeeded');
+    expect(f.sessions.selectBlankPreset).toHaveBeenCalledTimes(2);
+    expect(f.cancelJob).not.toHaveBeenCalled();
+    expect(f.invoke).toHaveBeenCalledOnce();
+  }, 30_000);
+
+  it('joins the sibling short read before reporting a revoked login', async () => {
+    const f = await setup();
+    await f.withdraw();
+    const locked = gate();
+    const release = gate();
+    const writer = f.db.begin(async (tx) => {
+      await tx`lock table allrice_d_entry_employee_sessions in access exclusive mode`;
+      locked.resolve();
+      await release.promise;
+    });
+    try {
+      await locked.promise;
+      await expect(f.send(randomUUID())).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      const [blockers] = await f.db`select count(*)::integer as waiting
+        from pg_stat_activity where datname=current_database()
+          and query like '%join allrice_d_entry_employee_presets p on p.id=s.preset_id%'
+          and wait_event_type='Lock'`;
+      expect(blockers?.waiting).toBe(0);
+      expect(f.sessions.inspect).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await writer;
+    }
+  }, 30_000);
+
+  it('rejects a mismatched Guest workspace before repairing a preset', async () => {
+    const f = await setup();
+    f.sessions.inspect.mockImplementationOnce(async (id) => ({
+      nativeSessionId: id,
+      parentNativeSessionId: null,
+      nativeWorkspaceId: randomUUID(),
+      cwd: f.binding.cwd,
+      agentPreset: undefined,
+      liveAgentPreset: undefined,
+      started: false,
+      subagent: false,
+    }));
+    await expect(f.send(randomUUID())).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(f.sessions.ensurePreset).not.toHaveBeenCalled();
+    expect(f.invoke).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('reprepares when the employee revision changes after arm', async () => {
+    const f = await setup();
+    const hold = f.holdBeforeOffer();
+    const id = randomUUID();
+    const request = f.send(id);
+    try {
+      await hold.reached;
+      await f.db`update allrice_employee_instances set revision=revision+1
+        where id=${f.binding.employeeInstanceId}`;
+    } finally {
+      hold.release();
+    }
+    expect(await (await request).json()).toMatchObject({
+      result: { ok: true, value: { accepted: true } },
+    });
+    expect(
+      f.scopes.mock.calls.map(([issue]) => issue.identity.employeeRevision),
+    ).toEqual([
+      f.binding.preset.employeeRevision,
+      f.binding.preset.employeeRevision + 1,
+    ]);
+    expect(f.invoke).toHaveBeenCalledOnce();
+  }, 30_000);
+
+  it.each([false, true])(
+    'settles one missing native root and continues accepting another root (deferred settlement: %s)',
+    async (deferred) => {
+      const f = await setup();
+      const second = await f.openAnotherRoot();
+      const inspect = f.sessions.inspect.getMockImplementation()!;
+      let reads = 0;
+      f.sessions.inspect.mockImplementation(async (id, workspaceId, signal) => {
+        if (id === f.binding.nativeSessionId && ++reads === 2)
+          throw new ApiSessionNotFound();
+        return inspect(id, workspaceId, signal);
+      });
+      const request = randomUUID();
+      if (deferred) f.deferSettlementOnce(request);
+      const rejected = await f.send(request);
+      expect(await rejected.json()).toMatchObject({ result: { ok: false } });
+      await f.waitState(request, 'failed');
+      expect(f.runtimeSignal.aborted).toBe(false);
+      const accepted = await f.send(randomUUID(), f.context, second);
+      expect(await accepted.json()).toMatchObject({ result: { ok: true } });
+      expect(f.invoke).toHaveBeenCalledOnce();
+    },
+    30_000,
+  );
+
+  it('lets an A4 writer holding the Host take quota ahead of concurrent intake', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.host.personId, 1);
+    const held = gate();
+    const release = gate();
+    const writer = f.db.begin(async (tx) => {
+      await tx`select person_id from allrice_d_entry_account_hosts
+        where person_id=${f.host.personId} for update`;
+      held.resolve();
+      await release.promise;
+      await tx`select person_id from allrice_d_entry_task_quotas
+        where person_id=${f.host.personId} for update nowait`;
+    });
+    const id = randomUUID();
+    let sent: Promise<unknown> | undefined;
+    try {
+      await held.promise;
+      sent = f.send(id).catch((error: unknown) => error);
+      await vi.waitFor(
+        async () => {
+          expect(f.enqueuePresets.has(id)).toBe(true);
+          const [blocked] = await f.db`select exists(
+          select 1 from pg_stat_activity where datname=current_database()
+            and query like 'select phase from allrice_d_entry_account_hosts%'
+            and wait_event_type='Lock'
+        ) as intake_waits`;
+          expect(blocked?.intake_waits).toBe(true);
+        },
+        { interval: 10, timeout: 400 },
+      );
+    } finally {
+      release.resolve();
+      await writer;
+    }
+    const response = await sent;
+    expect(response).toBeInstanceOf(Response);
+    expect(await (response as Response).json()).toMatchObject({
+      result: { ok: true, value: { accepted: true } },
+    });
+    expect(f.invoke).toHaveBeenCalledOnce();
   }, 30_000);
 });

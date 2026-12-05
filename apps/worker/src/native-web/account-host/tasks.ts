@@ -7,12 +7,17 @@ import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-me
 import {
   DEntryDelegationOriginSchema,
   BrandMediaAiTicketSchema,
+  sameDEntryAccountHost,
+  sameDEntryEmployeeSessionTarget,
   type DEntryEmployeeSessionBinding,
+  type DEntryEmployeeSessionTarget,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
   createDEntryTaskQueue,
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
+  assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
   brandMediaAiScope,
   readBrandMediaAiReceipt,
@@ -22,9 +27,13 @@ import {
   lockDEntryAccountModelSelection,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
+  requireCurrentWorkspaceWriteAuthority,
+  withDatabaseShortRead,
+  withDEntryEmployeeSessionAuthority,
   type DEntryTaskClaim,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 import { isCertainNativePromptRejection } from '../../d-entry/principal-control.js';
@@ -52,7 +61,6 @@ import {
   type DEntryTaskNativeInbox,
 } from '../employee-task-queue.js';
 import type { NativeWebOwner } from '../owner.js';
-import { waitForPromptFact } from '../prompt-observation.js';
 import type { AccountHostNative } from './native.js';
 import { delegationStatus, resolveAccountTeamReturn } from './delegation.js';
 import { currentOrigin } from './sessions.js';
@@ -92,6 +100,38 @@ export async function modelForRoot(
     tx,
   );
   return route?.selected ?? null;
+}
+
+async function lockPromptOrigin(
+  tx: EmployeeInboxTransaction,
+  binding: DEntryEmployeeSessionBinding,
+) {
+  const [current] = await tx`
+    select 1 from allrice_d_entry_employee_sessions r
+    join allrice_d_entry_employee_presets p on p.id=r.preset_id
+    where r.vm_id=${binding.vmId} and r.native_session_id=${binding.nativeSessionId}
+      and r.organization_id=${binding.organizationId} and r.person_id=${binding.personId}
+      and r.workspace_id=${binding.workspaceId} and r.thread_id=${binding.threadId}
+      and r.employee_instance_id=${binding.employeeInstanceId}
+      and r.cwd=${binding.cwd} and r.native_workspace_id=${binding.nativeWorkspaceId}
+      and r.parent_native_session_id is null and p.id=${binding.preset.agentPreset}
+      and p.employee_revision=${binding.preset.employeeRevision}
+      and p.employee_version_id=${binding.preset.employeeVersionId}
+    for share of r,p`;
+  if (!current) throw denied();
+}
+
+function presetControlFailedReply(error: unknown): error is PersonVmError {
+  // This control port is the exact Guest over a local TCP forward. Its
+  // empty 503 is sent after the command handler has returned an error.
+  return (
+    error instanceof PersonVmError &&
+    error.code === 'PROVIDER_FAILED' &&
+    error.cause instanceof Error &&
+    error.cause.name === 'NativeAccountControlHttpError' &&
+    'status' in error.cause &&
+    error.cause.status === 503
+  );
 }
 
 export function createAccountHostTaskRuntime(
@@ -143,6 +183,261 @@ export function createAccountHostTaskRuntime(
       true,
     );
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
+
+    async function inspectPromptRoot(
+      target: DEntryEmployeeSessionTarget,
+      id: string,
+      signal: AbortSignal,
+    ) {
+      const observed = await guest.sessions.inspect(
+        id,
+        target.nativeWorkspaceId,
+        signal,
+      );
+      signal.throwIfAborted();
+      if (
+        observed.nativeSessionId !== id ||
+        observed.parentNativeSessionId !== null ||
+        observed.subagent ||
+        observed.nativeWorkspaceId !== target.nativeWorkspaceId ||
+        observed.cwd !== target.cwd
+      )
+        throw denied();
+      return observed;
+    }
+
+    const prepareDispatch: typeof authority.prepareDispatch = (
+      context,
+      host,
+      target,
+      id,
+      signal,
+    ) => {
+      async function writePreset(
+        command: 'ensure-preset' | 'select-blank-preset',
+        preset: string,
+        args: object,
+        active: AbortSignal,
+      ) {
+        let selectionFailure: PersonVmError | undefined;
+        const pin = (
+          active: AbortSignal,
+          next: (checking: AbortSignal) => Promise<void>,
+        ) =>
+          withDEntryEmployeeSessionAuthority(
+            context,
+            host,
+            target,
+            active,
+            async (tx, _current, checking) => {
+              await assertDEntryAccountHostWriter(tx, entry.host, true);
+              const origin = await readDEntryEmployeeSessionOrigin(
+                { ...target, nativeSessionId: id },
+                tx,
+              );
+              if (
+                !origin ||
+                !sameDEntryEmployeeSessionTarget(target, origin.binding) ||
+                origin.binding.parentNativeSessionId !== null ||
+                origin.binding.preset.agentPreset !== preset
+              )
+                throw denied();
+              await lockPromptOrigin(tx, origin.binding);
+              await requireCurrentWorkspaceWriteAuthority(
+                context,
+                target.workspaceId,
+                tx,
+              );
+              checking.throwIfAborted();
+              await next(checking);
+            },
+            undefined,
+            true,
+          );
+        // These cold control calls can outlive a transport failure. Either
+        // connection can fail while the other keeps the authority locked
+        // until the Guest replies or the exact Job joins.
+        await pin(active, (checking) =>
+          pin(checking, async (checking) => {
+            const job = entry.job;
+            if (!job || job.jobId !== guest.jobId) throw unavailable();
+            let offered = false;
+            try {
+              z.null().parse(
+                await call(
+                  entry,
+                  command,
+                  args,
+                  checking,
+                  owner,
+                  async (current) => {
+                    current.throwIfAborted();
+                    entry.stop.signal.throwIfAborted();
+                    owner.revoked.throwIfAborted();
+                    if (
+                      entry.job !== job ||
+                      entry.owner !== owner ||
+                      entries.get(entry.host.personId) !== entry
+                    )
+                      throw unavailable();
+                  },
+                  () => {
+                    offered = true;
+                  },
+                ),
+              );
+            } catch (cause) {
+              if (cause instanceof ApiSessionNotFound) throw cause;
+              if (offered && presetControlFailedReply(cause)) {
+                checking.throwIfAborted();
+                if (command === 'select-blank-preset') {
+                  selectionFailure = cause;
+                  return;
+                }
+                throw cause;
+              }
+              if (offered)
+                await joinFailedAccountPrompt({
+                  async closeScope() {
+                    throw cause;
+                  },
+                  async joinJob(active) {
+                    await job.cancelAndWait(active);
+                  },
+                  quarantine(cause) {
+                    const failure = new PersonVmError('CLEANUP_INCOMPLETE', {
+                      cause,
+                    });
+                    entry.failure = failure;
+                    entry.stop.abort(failure);
+                  },
+                  cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
+                  exactStop: AbortSignal.any([
+                    (entry.exactStop ??= new AbortController()).signal,
+                    owner.jobExited,
+                  ]),
+                });
+              throw cause;
+            }
+          }),
+        );
+        if (selectionFailure) {
+          const observed = await inspectPromptRoot(target, id, active);
+          if (
+            observed.agentPreset === preset &&
+            (observed.liveAgentPreset === undefined ||
+              observed.liveAgentPreset === preset)
+          )
+            return;
+          if (observed.started) throw denied();
+          // A retained blank root can retry this known failed write.
+          throw selectionFailure;
+        }
+      }
+
+      let ready: Awaited<ReturnType<typeof inspectPromptRoot>> | undefined;
+      return createEmployeeSessionAuthority(
+        {
+          ...guest.sessions,
+          async ensurePreset(snapshot, active = signal) {
+            const observed = await inspectPromptRoot(target, id, active);
+            if (
+              observed.agentPreset === snapshot.agentPreset &&
+              observed.liveAgentPreset === snapshot.agentPreset
+            ) {
+              ready = observed;
+              return;
+            }
+            if (
+              observed.started &&
+              observed.agentPreset !== snapshot.agentPreset
+            )
+              throw denied();
+            await writePreset(
+              'ensure-preset',
+              snapshot.agentPreset,
+              { preset: snapshot },
+              active,
+            );
+          },
+          async inspect(nativeSessionId, workspaceId, active) {
+            // Consume the live observation within this prepare only.
+            // The inbox authority callback always inspects again.
+            if (
+              ready &&
+              nativeSessionId === id &&
+              workspaceId === target.nativeWorkspaceId
+            ) {
+              active.throwIfAborted();
+              const observed = ready;
+              ready = undefined;
+              return observed;
+            }
+            return guest.sessions.inspect(nativeSessionId, workspaceId, active);
+          },
+          async selectBlankPreset(nativeSessionId, preset, active = signal) {
+            if (nativeSessionId !== id) throw denied();
+            await writePreset(
+              'select-blank-preset',
+              preset,
+              { id, preset },
+              active,
+            );
+          },
+        },
+        entry.host,
+        true,
+      ).prepareDispatch(context, host, target, id, signal);
+    };
+
+    async function authorizePromptEnqueue(
+      context: RequestContext,
+      id: string,
+      signal: AbortSignal,
+    ) {
+      const preparing = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(nativePromptPreparationMs),
+      ]);
+      const stopReads = new AbortController();
+      const reading = AbortSignal.any([preparing, stopReads.signal]);
+      const checkWorkspace = (workspaceId: string) =>
+        withDatabaseShortRead(reading, (tx) =>
+          requireCurrentWorkspaceWriteAuthority(context, workspaceId, tx),
+        );
+      const reads = [
+        currentOrigin(entry, id, reading),
+        context.workspaceId === null
+          ? undefined
+          : checkWorkspace(context.workspaceId),
+      ] as const;
+      const [origin] = await Promise.all(reads).catch(
+        async (error: unknown) => {
+          stopReads.abort(error);
+          await Promise.allSettled(reads);
+          throw error;
+        },
+      );
+      if (!origin || origin.binding.parentNativeSessionId !== null)
+        throw denied();
+      const { binding } = origin;
+      if (context.workspaceId === null)
+        await checkWorkspace(binding.workspaceId);
+      else if (context.workspaceId !== binding.workspaceId) throw denied();
+      const guestRoot = await inspectPromptRoot(binding, id, preparing);
+      if (
+        guestRoot.agentPreset === binding.preset.agentPreset &&
+        guestRoot.liveAgentPreset === binding.preset.agentPreset
+      )
+        return binding;
+      if (
+        guestRoot.started &&
+        guestRoot.agentPreset !== binding.preset.agentPreset
+      )
+        throw denied();
+      await prepareDispatch(context, entry.host, binding, id, preparing);
+      return binding;
+    }
     async function readCheckpoint(
       binding: DEntryEmployeeSessionBinding,
       requestId: string,
@@ -344,8 +639,34 @@ export function createAccountHostTaskRuntime(
       }
       return observeCurrentTask(task, signal);
     }
+    function requirePreparedPrompt(
+      task: DEntryTaskClaim,
+      authority: NonNullable<Parameters<DEntryTaskNativeInbox['send']>[2]>,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      const { prepared } = authority;
+      if (
+        !prepared ||
+        prepared.task !== task ||
+        !sameDEntryAccountHost(prepared.host, entry.host) ||
+        prepared.jobId !== guest.jobId
+      )
+        throw denied();
+      const dispatchJob = entry.job;
+      if (
+        !dispatchJob ||
+        dispatchJob.jobId !== prepared.jobId ||
+        entries.get(entry.host.personId) !== entry ||
+        entry.owner !== owner
+      )
+        throw unavailable();
+      return { binding: prepared.binding, dispatchJob };
+    }
+
     const nativeInbox: DEntryTaskNativeInbox = {
       prepareOutsideDispatchFence: true,
+      dispatchJobId: guest.jobId,
       async send(task, signal, authority) {
         const { attempt, source } = task;
         if ((source !== 'prompt' && source !== 'delegation') || !attempt)
@@ -375,8 +696,9 @@ export function createAccountHostTaskRuntime(
             throw denied();
           const withInboxAuthority = authority.withInboxAuthority;
           stage = 'session-origin';
-          const { binding } = await waitForPromptFact(
-            taskOrigin(entry, task),
+          const { binding, dispatchJob } = requirePreparedPrompt(
+            task,
+            authority,
             preparing,
           );
           const prompt = TYPERT_REMOTE.methods['session/prompt']
@@ -482,6 +804,12 @@ export function createAccountHostTaskRuntime(
               } as const;
               stage = 'inbox-authority';
               await withInboxAuthority(async (active, tx) => {
+                if (
+                  entry.job !== dispatchJob ||
+                  entries.get(entry.host.personId) !== entry
+                )
+                  throw unavailable();
+                await lockPromptOrigin(tx, binding);
                 const job = entry.job;
                 if (!job || entry.owner !== owner) throw unavailable();
                 if (task.input.brandMediaAi)
@@ -801,7 +1129,7 @@ export function createAccountHostTaskRuntime(
         }
       },
       ports: {
-        sessionAuthority: authority,
+        sessionAuthority: { ...authority, prepareDispatch },
         sessionNative: guest.sessions,
         nativeInbox,
         recoveryAuthority: createAccountRecoveryAuthority(
@@ -820,18 +1148,7 @@ export function createAccountHostTaskRuntime(
           throw denied();
         },
       },
-      async authorizePrompt(context, id, signal) {
-        const origin = await currentOrigin(entry, id);
-        if (!origin) throw denied();
-        await authority.prepareDispatch(
-          context,
-          entry.host,
-          origin.binding,
-          id,
-          signal,
-        );
-        return origin.binding;
-      },
+      authorizePrompt: authorizePromptEnqueue,
     });
     return entry.tasks;
   };
