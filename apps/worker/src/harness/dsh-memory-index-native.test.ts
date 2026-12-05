@@ -57,6 +57,12 @@ it('keeps a complete escaped memory text through real JSON-RPC, native render an
       expect(JSON.stringify(requests[0]!.messages)).toContain(
         'MEMORY_INDEX_V2',
       );
+      expect(JSON.stringify(requests[0]!.messages)).toContain(
+        'marked summary directly relates to this request and its current detail is unread',
+      );
+      expect(JSON.stringify(requests[0]!.messages)).toContain(
+        "reuse a prior tool result only if its header ref matches the current item's ref",
+      );
       expect(JSON.stringify(requests[0]!.messages)).not.toContain(
         JSON.stringify('\u0001'.repeat(1995)).slice(1, -1),
       );

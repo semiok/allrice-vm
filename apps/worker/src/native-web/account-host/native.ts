@@ -12,6 +12,7 @@ import {
   PostgresPersonVmStore,
   type PersonVmBinding,
 } from '@allrice/person-vm';
+import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../../d-entry/session-change.js';
@@ -50,11 +51,15 @@ export function createAccountHostNative(
     guestRead: boolean,
     readSignal?: AbortSignal,
     lease?: { entry: Entry; id: string },
+    transaction?: BusinessTransaction,
   ) {
     signal.throwIfAborted();
     const vm = await readCurrent(
       signal,
-      () => input.vmStore.read(binding.personId, readSignal),
+      () =>
+        transaction
+          ? input.vmStore.read(binding.personId, signal, transaction)
+          : input.vmStore.read(binding.personId, readSignal),
       lease,
     );
     const sameVm =
@@ -87,7 +92,11 @@ export function createAccountHostNative(
     signal: AbortSignal,
     allowStarting = false,
     guestReadJobId?: string,
-    options?: { shortRead?: true; toolLeaseId?: string },
+    options?: {
+      shortRead?: true;
+      toolLeaseId?: string;
+      transaction?: BusinessTransaction;
+    },
   ) {
     entry.stop.signal.throwIfAborted();
     const lease = options?.toolLeaseId
@@ -101,6 +110,7 @@ export function createAccountHostNative(
         guestReadJobId !== undefined,
         options?.shortRead ? signal : undefined,
         lease,
+        options?.transaction,
       );
     } catch (error) {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
@@ -110,14 +120,17 @@ export function createAccountHostNative(
     const readHost = () => input.store.read(personId);
     const row = await readCurrent(
       signal,
-      () =>
-        options?.shortRead
+      () => {
+        if (options?.transaction)
+          return input.store.read(personId, options.transaction);
+        return options?.shortRead
           ? PostgresPersonVmStore.withProofReadSignal(
               personId,
               signal,
               readHost,
             )
-          : readHost(),
+          : readHost();
+      },
       lease,
     );
     const stopping =

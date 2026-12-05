@@ -11,13 +11,13 @@ import {
   PersonalMemoryPairSchema,
   RunMemoryContextV2StateSchema,
   UuidSchema,
-  renderMemoryDetailV2,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import {
   matchesStoredNativeMemoryIndexV2,
   renderNativeMemoryIndexV2,
+  renderPinnedMemoryDetailV2,
 } from './memory-context-render.ts';
 import { MemoryContextError } from './run-memory-context.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
@@ -207,13 +207,9 @@ async function currentPairs(
       return unavailable();
     return parsed.data;
   });
-  const items = pairs.map((pair) => ({
-    summary: pair.summary,
-    hasDetails: pair.details !== null,
-  }));
   const matches = issuing
-    ? renderNativeMemoryIndexV2(items) === document
-    : matchesStoredNativeMemoryIndexV2(items, document);
+    ? renderNativeMemoryIndexV2(pairs, state.pins) === document
+    : matchesStoredNativeMemoryIndexV2(pairs, document, state.pins);
   if (!matches) return unavailable();
   return pairs;
 }
@@ -359,8 +355,9 @@ export async function readMemoryContextStorageOrdinal(
   )
     return unavailable();
   const pair = pairs[number - 1];
-  if (!pair) return unavailable();
-  const text = renderMemoryDetailV2(number, pair);
+  const pin = state.pins[number - 1];
+  if (!pair || !pin) return unavailable();
+  const text = renderPinnedMemoryDetailV2(pin, pair, row.document);
   const bytes = Buffer.byteLength(text, 'utf8');
   if (
     state.toolReads >= state.limits.maximumToolReads ||

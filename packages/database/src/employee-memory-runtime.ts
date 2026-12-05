@@ -481,12 +481,7 @@ async function draft(
     pairDigest: memoryPairDigest(pairs[i]!),
     hasDetails: row.details !== null,
   }));
-  const document = renderNativeMemoryIndexV2(
-    pairs.map((pair) => ({
-      summary: pair.summary,
-      hasDetails: pair.details !== null,
-    })),
-  );
+  const document = renderNativeMemoryIndexV2(pairs, pins);
   const bytes = Buffer.byteLength(document, 'utf8');
   if (bound.current.module.kind !== 'builtin') return denied();
   return {
@@ -540,7 +535,7 @@ export async function issueNativeEmployeeMemoryContext(
         storageKey(bound, execution),
         () => draft(bound, execution, signal),
         signal,
-        qualifier(bound, signal),
+        qualifier(bound, signal, context),
       );
       requireOriginalContextOrigin(saved.origin, execution);
       return saved.document;

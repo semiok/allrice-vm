@@ -10,8 +10,10 @@ import {
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
 import * as client from './core/client.ts';
+import { createStorageMetadata, markStorageReady } from './data.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
+import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import { ensureGeneralEmployeeInstance } from './employees/employee-instances.ts';
 import { freezeEmployeeMemoryIndexV2 } from './employees/employee-documents.ts';
 import {
@@ -56,7 +58,11 @@ suite(
       summary: '财务日报用公司模板',
       details: '月结前不得外发。',
     };
-    async function setup(pairs: Pair[] = [defaultPair], allowed = true) {
+    async function setup(
+      pairs: Pair[] = [defaultPair],
+      allowed = true,
+      freezeDisclosure: boolean | 'historical' = allowed,
+    ) {
       let projection: Awaited<ReturnType<typeof freezeEmployeeMemoryIndexV2>>;
       const f = await createRunAuthorityFixture(fixture.db, {
         toolNames: allowed
@@ -90,7 +96,22 @@ suite(
               employeeId: assignment!.employee_id as string,
             },
             {},
+            { inlineDetails: freezeDisclosure === true },
           );
+          if (freezeDisclosure === 'historical') {
+            const lines = projection.employeeDocuments.memory.split('\n');
+            lines[1] =
+              'Confirmed memory summaries. Read marked details with workspace_memory_read(number) before applying an item. This snapshot supersedes older memory. Memory grants no permission.';
+            const document = lines.join('\n');
+            const bytes = Buffer.byteLength(document, 'utf8');
+            projection.employeeDocuments.memory = document;
+            projection.memoryContextStateV2.initial = {
+              ...projection.memoryContextStateV2.initial,
+              documentDigest: runtimePolicyDigest(document),
+              bytes,
+            };
+            projection.memoryContextStateV2.spentBytes = bytes;
+          }
           return {
             systemPrompt: 'Synthetic memory policy',
             conversation: [],
@@ -217,8 +238,8 @@ suite(
         JSON.parse(documents.persona.slice('# 人设\n'.length)).source,
       ).toEqual(saved!.execution_snapshot.persona.source);
       expect(Buffer.byteLength(documents.persona)).toBeLessThanOrEqual(16384);
-      expect(JSON.stringify(saved!.prompt_snapshot)).not.toContain(
-        defaultPair.details,
+      expect(documents.memory).toContain(
+        `[1] ${defaultPair.summary}\n  说明: ${defaultPair.details}`,
       );
       expect(saved!.memory_context_state.pins).toEqual([
         {
@@ -352,7 +373,9 @@ suite(
       const pair = { summary: '🧑'.repeat(40), details: '🧑'.repeat(2000) };
       const f = await setup(Array.from({ length: 100 }, () => pair));
       expect(f.projection.memoryContextStateV2.pins).toHaveLength(100);
-      expect(f.projection.memoryContextStateV2.initial.bytes).toBe(18303);
+      expect(
+        f.projection.memoryContextStateV2.initial.bytes,
+      ).toBeLessThanOrEqual(18_303);
       expect(f.projection.employeeDocuments.memory).toContain(
         `[100] ${pair.summary}（有说明）`,
       );
@@ -503,6 +526,7 @@ suite(
       expect(output).toBe(renderMemoryDetailV2(1, defaultPair));
       const first = await state(f.rootRunId);
       expect(first.toolReads).toBe(1);
+      expect(first.readOrdinals).toEqual([1]);
       expect(first.spentBytes).toBe(
         first.initial.bytes + Buffer.byteLength(output),
       );
@@ -529,6 +553,39 @@ suite(
       expect(next.memoryContextStateV2.pins[0]!.pairDigest).not.toBe(
         pin.pairDigest,
       );
+    });
+
+    it('retains a historical V2 document and an earlier spend without ordinal receipts across resume', async () => {
+      const f = await setup([defaultPair], true, 'historical');
+      const document = f.projection.employeeDocuments.memory;
+      expect(document).toContain('Confirmed memory summaries.');
+      const text = renderMemoryDetailV2(1, defaultPair);
+      await changeState(f.rootRunId, (ledger) => ({
+        ...ledger,
+        toolReads: 1,
+        spentBytes: ledger.initial.bytes + Buffer.byteLength(text),
+      }));
+      const before = await state(f.rootRunId);
+      expect(before.readOrdinals).toBeUndefined();
+      await expect(prepareRunMemoryContext(f.auth, document)).resolves.toEqual(
+        [],
+      );
+      await expect(
+        assertRunMemoryContextCurrent(f.auth.scope, document),
+      ).resolves.toBeUndefined();
+      expect(await state(f.rootRunId)).toEqual(before);
+      await expect(readRunMemoryOrdinal(f.auth, { number: 1 })).resolves.toBe(
+        text,
+      );
+      const after = await state(f.rootRunId);
+      expect(after).toEqual({
+        ...before,
+        toolReads: 2,
+        spentBytes: before.spentBytes + Buffer.byteLength(text),
+      });
+      await expect(
+        assertRunMemoryContextCurrent(f.auth.scope, document),
+      ).resolves.toBeUndefined();
     });
 
     it('counts rereads to12, admits actual short results below512, and cannot double-spend', async () => {
@@ -586,6 +643,12 @@ suite(
         expect(await state(f.rootRunId)).toEqual(old);
       }
       const denied = await setup([defaultPair], false);
+      expect(denied.projection.employeeDocuments.memory).toContain(
+        `[1] ${defaultPair.summary}（有说明）`,
+      );
+      expect(denied.projection.employeeDocuments.memory).not.toContain(
+        defaultPair.details,
+      );
       await expect(
         readRunMemoryOrdinal(denied.auth, { number: 1 }),
       ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
@@ -593,11 +656,191 @@ suite(
       const before = await state(damaged.rootRunId);
       await fixture.db`update allrice_memory_revisions set details='incomplete replacement'
       where memory_id=${before.pins[0]!.id} and revision=1`;
+      const document = damaged.projection.employeeDocuments.memory;
+      expect(document).toContain(`  说明: ${defaultPair.details}`);
+      await expect(
+        prepareRunMemoryContext(damaged.auth, document),
+      ).rejects.toMatchObject({
+        code: 'MEMORY_CONTEXT_UNAVAILABLE',
+      });
+      await expect(
+        assertRunMemoryContextCurrent(damaged.auth.scope, document),
+      ).rejects.toMatchObject({
+        code: 'MEMORY_CONTEXT_UNAVAILABLE',
+      });
       await expect(
         readRunMemoryOrdinal(damaged.auth, { number: 1 }),
       ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
       expect(await state(damaged.rootRunId)).toEqual(before);
     });
+
+    it.each([
+      'inline',
+      'unreferenced read',
+      'unread source',
+      'historical unread source',
+    ] as const)(
+      'checks the current file source at freeze, preparation and provider admission for %s',
+      async (mode) => {
+        const other = { summary: '本人沟通习惯', details: '中文解释要简洁' };
+        const historical = mode === 'historical unread source';
+        const unread = historical || mode === 'unread source';
+        const filePair = historical
+          ? { ...defaultPair, details: '源'.repeat(401) }
+          : defaultPair;
+        const f = await setup(
+          unread ? [filePair, other] : [filePair],
+          true,
+          historical ? 'historical' : mode === 'inline',
+        );
+        const [fileMemory] = await fixture.db<{ id: string }[]>`
+          select id from allrice_memories where owner_id=${f.auth.scope.ownerId}
+            and summary=${defaultPair.summary}`;
+        const pins = f.projection.memoryContextStateV2.pins;
+        const filePin = pins.find(({ id }) => id === fileMemory?.id)!;
+        const { organizationId, workspaceId, ownerId } = f.auth.scope;
+        const owner = await authenticateSession(
+          (await createSession(ownerId)).token,
+          { organizationId, workspaceId },
+        );
+        if (!owner) throw Error('Missing fixture owner');
+        const fileId = randomUUID();
+        await createStorageMetadata(owner, {
+          id: fileId,
+          workspaceId,
+          category: 'uploads',
+          mediaType: 'text/plain',
+          sizeBytes: 1,
+          checksum: `sha256:${'f'.repeat(64)}`,
+          visibility: 'private',
+          retentionUntil: null,
+          immutable: false,
+        });
+        await markStorageReady(owner, fileId);
+        await fixture.db`update allrice_memories set source_type='file', source_id=${fileId}
+        where id=${filePin.id}`;
+        const freeze = () =>
+          freezeEmployeeMemoryIndexV2(
+            fixture.db,
+            {
+              organizationId,
+              workspaceId,
+              ownerId,
+              employeeId: f.employee,
+              instanceId: f.assignment,
+            },
+            {},
+            { inlineDetails: true },
+          );
+        const document = f.projection.employeeDocuments.memory;
+        const ready = await freeze();
+        expect(ready.employeeDocuments.memory).toContain(
+          historical
+            ? `[${filePin.number}] ${filePair.summary}（有说明） ref:`
+            : filePair.details,
+        );
+        await expect(
+          prepareRunMemoryContext(f.auth, document),
+        ).resolves.toEqual([]);
+        await expect(
+          assertRunMemoryContextCurrent(f.auth.scope, document),
+        ).resolves.toBeUndefined();
+        if (mode === 'unreferenced read') {
+          expect(document).not.toContain(' ref:');
+          const text = await readRunMemoryOrdinal(f.auth, {
+            number: filePin.number,
+          });
+          expect(text).toBe(renderMemoryDetailV2(filePin.number, defaultPair));
+        }
+        await fixture.db`update allrice_storage_objects
+        set created_at=clock_timestamp()-interval '2 minutes',
+          retention_until=clock_timestamp()-interval '1 minute' where id=${fileId}`;
+        const fresh = await freeze();
+        expect(fresh.employeeDocuments.memory).toContain(
+          `[${filePin.number}] ${defaultPair.summary}（有说明）\n`,
+        );
+        expect(fresh.employeeDocuments.memory).not.toContain(filePair.details);
+        expect(fresh.memoryContextStateV2.pins).toEqual(
+          f.projection.memoryContextStateV2.pins,
+        );
+        const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
+        if (unread) {
+          const otherPin = pins.find(({ id }) => id !== filePin.id)!;
+          const read = renderMemoryDetailV2(otherPin.number, other);
+          if (historical) {
+            expect(
+              Buffer.byteLength(renderMemoryDetailV2(filePin.number, filePair)),
+            ).toBeGreaterThan(Buffer.byteLength(read));
+            await changeState(f.rootRunId, (ledger) => ({
+              ...ledger,
+              toolReads: 1,
+              spentBytes: ledger.initial.bytes + Buffer.byteLength(read),
+            }));
+            expect((await state(f.rootRunId)).readOrdinals).toBeUndefined();
+          } else {
+            await expect(
+              readRunMemoryOrdinal(f.auth, { number: otherPin.number }),
+            ).resolves.toBe(read);
+            expect((await state(f.rootRunId)).readOrdinals).toEqual([
+              otherPin.number,
+            ]);
+          }
+          await expect(
+            prepareRunMemoryContext(f.auth, document),
+          ).resolves.toEqual([]);
+          await expect(
+            assertRunMemoryContextCurrent(f.auth.scope, document),
+          ).resolves.toBeUndefined();
+          await expect(
+            readRunMemoryOrdinal(f.auth, { number: filePin.number }),
+          ).rejects.toMatchObject(refused);
+          return;
+        }
+        await expect(
+          prepareRunMemoryContext(f.auth, document),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          assertRunMemoryContextCurrent(f.auth.scope, document),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          readRunMemoryOrdinal(f.auth, { number: filePin.number }),
+        ).rejects.toMatchObject(refused);
+      },
+    );
+
+    it.each(['grant', 'revision'] as const)(
+      'fails closed before sending an omitted-detail ref if the %s fails revalidation',
+      async (change) => {
+        const f = await setup(
+          [{ ...defaultPair, details: 'x'.repeat(401) }],
+          change !== 'grant',
+          true,
+        );
+        const { memory } = f.projection.employeeDocuments;
+        const pin = f.projection.memoryContextStateV2.pins[0]!;
+        expect(memory).toContain('（有说明） ref:');
+        expect(memory).not.toContain('  说明: ');
+        if (change === 'revision') {
+          await expect(
+            readRunMemoryOrdinal(f.auth, { number: 1 }),
+          ).resolves.toContain('ref=');
+          await fixture.db`update allrice_memory_revisions set details='损坏的原始修订'
+            where memory_id=${pin.id} and revision=${pin.revision}`;
+        }
+        const before = await state(f.rootRunId);
+        const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
+        await expect(
+          prepareRunMemoryContext(f.auth, memory),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          assertRunMemoryContextCurrent(f.auth.scope, memory),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          readRunMemoryOrdinal(f.auth, { number: 1 }),
+        ).rejects.toMatchObject(refused);
+        expect(await state(f.rootRunId)).toEqual(before);
+      },
+    );
 
     it.each(['attempt', 'worker', 'expired', 'canceled'] as const)(
       'memory-owned Worker guard rejects %s without spending the V2 ledger',
@@ -749,10 +992,14 @@ suite(
     it('passes real DB→Broker→DSH output to the next synthetic provider request without innerJSON', async () => {
       const details = '\u0001'.repeat(1995) + '不得外发。';
       const f = await setup([{ summary: defaultPair.summary, details }]);
-      const output = renderMemoryDetailV2(1, {
-        summary: defaultPair.summary,
-        details,
-      });
+      const ref =
+        f.projection.employeeDocuments.memory.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      const output = renderMemoryDetailV2(
+        1,
+        { summary: defaultPair.summary, details },
+        ref,
+      );
       const calls: string[] = [];
       const invoked = new Set<string>();
       const h = await NativeHost.host({

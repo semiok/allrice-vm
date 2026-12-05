@@ -923,7 +923,9 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
           )
           .at(-1),
       );
-      expect(current).toContain(`[${pin.number}] ${pair.summary}（有说明）`);
+      expect(current).toContain(
+        `[${pin.number}] ${pair.summary}\\n  说明: ${pair.details}`,
+      );
       expect(current).toContain(
         JSON.stringify(frozen!.prompt_snapshot.employeeDocuments.persona).slice(
           1,
@@ -3023,7 +3025,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
       summary: '日报按财务模板',
       details: '\u0001'.repeat(1995) + '不得外发。',
     };
-    const text = renderMemoryDetailV2(1, pair);
+    let text: string;
     const f = await setup(
       async (request, count) => {
         const tools = request.tools!.map((tool) => tool.function.name);
@@ -3074,6 +3076,11 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
         await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${task.runId}`;
       expect(frozen!.prompt_snapshot.employeeDocuments.schemaVersion).toBe(2);
       expect(frozen!.prompt_snapshot.memories).toEqual([]);
+      const ref = (
+        frozen!.prompt_snapshot.employeeDocuments.memory as string
+      ).match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      text = renderMemoryDetailV2(1, pair, ref);
       expect(frozen!.memory_context_state.pins).toEqual([
         {
           number: 1,
@@ -3108,6 +3115,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
       expect(current!.memory_context_state).toEqual({
         ...frozen!.memory_context_state,
         toolReads: 1,
+        readOrdinals: [1],
         spentBytes:
           frozen!.memory_context_state.initial.bytes + Buffer.byteLength(text),
       });
@@ -3303,10 +3311,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
             await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${confirmedReply.run!.id}`;
           expect(confirmed!.prompt_snapshot.memories).toEqual([]);
           expect(confirmed!.prompt_snapshot.employeeDocuments.memory).toContain(
-            `[1] ${content}（有说明）`,
-          );
-          expect(JSON.stringify(confirmed!.prompt_snapshot)).not.toContain(
-            memories[0]!.details,
+            `[1] ${content}\n  说明: ${memories[0]!.details}`,
           );
           expect(confirmed!.memory_context_state.pins).toEqual([
             expect.objectContaining({

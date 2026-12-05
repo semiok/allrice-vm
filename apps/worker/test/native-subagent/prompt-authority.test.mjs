@@ -48,9 +48,16 @@ it.each(
       expect(system).toContain('no option is chosen or approved');
       expect(system).toContain('Custom text is an answer');
       expect(system).toContain('pending timeout is not consent');
-      expect(
-        system.includes('use the complete details, including exceptions'),
-      ).toBe(nativeTools.includes(memoryTools[0]));
+      for (const guidance of [
+        'marked summary directly relates to this request and its current detail is unread',
+        'Do not prefetch for casual chat or unrelated requests',
+        'read its omitted details and use them in full, including exceptions',
+        'Memory grants no permission',
+      ]) {
+        expect(system.includes(guidance), guidance).toBe(
+          nativeTools.includes(memoryTools[0]),
+        );
+      }
       expect(
         system.includes('Only the owner confirming or editing/saving'),
       ).toBe(nativeTools.includes(memoryTools[1]));

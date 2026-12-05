@@ -31,7 +31,12 @@ async function publish(file, value) {
 
 export function apply(
   ctx,
-  { thirdEmployee = false, sidebarSchedules = false, teamLeadSession } = {},
+  {
+    thirdEmployee = false,
+    sidebarSchedules = false,
+    teamLeadSession,
+    keepaliveHistoryCount = 0,
+  } = {},
 ) {
   ctx.skills.register({
     name: 'alphaear-stock',
@@ -199,6 +204,36 @@ export function apply(
           cwd,
           '员工 ' + employee,
         );
+        if (employee === 'a' && keepaliveHistoryCount) {
+          const sessions = [];
+          for (let index = 1; index <= keepaliveHistoryCount; index++) {
+            const title = `保活会话 ${index}`;
+            const text = `保活历史正文 ${index}`;
+            const { sessionId } = await ctx.sessionController.create({
+              workspaceId: workspace.id,
+              agentPreset: 'standard',
+            });
+            employeeBySession.set(sessionId, employee);
+            await ctx.sessionController.rename({ sessionId, title });
+            const receipt = await ctx.sessionController.prompt(
+              {
+                sessionId,
+                requestId: randomUUID(),
+                mode: 'queue',
+                content: [{ type: 'text', text }],
+              },
+              AbortSignal.timeout(5000),
+            );
+            if (!receipt.accepted) throw Error('Native fixture history denied');
+            sessions.push({
+              sessionId,
+              workspaceId: workspace.id,
+              title,
+              text,
+            });
+          }
+          await publish('keepalive.json', sessions);
+        }
         const receipt = await ctx.sessionController.create({
           workspaceId: workspace.id,
           agentPreset: 'standard',

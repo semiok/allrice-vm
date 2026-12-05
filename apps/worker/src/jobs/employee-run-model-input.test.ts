@@ -109,10 +109,11 @@ describe('employee first-call input estimates', () => {
 
   it('includes the independent maximum PERSONA and full V2 index in the real model input estimate', () => {
     const memory = renderMemoryIndexV2(
-      Array.from({ length: 100 }, () => ({
-        summary: '🧑'.repeat(40),
-        hasDetails: true,
-      })),
+      Array.from({ length: 100 }, (_, i) =>
+        i === 0
+          ? { summary: '🧑'.repeat(40), details: 'complete' }
+          : { summary: '🧑'.repeat(40), hasDetails: true },
+      ),
     );
     const persona =
       '# PERSONA.md\n' + 'p'.repeat(16384 - '# PERSONA.md\n'.length);

@@ -7,6 +7,7 @@ import {
   type getDatabase,
 } from '@allrice/database';
 import { PostgresPersonVmStore, type PersonVmStore } from '@allrice/person-vm';
+import type { BusinessTransaction } from '../production-dentry-business.js';
 
 type Sql = ReturnType<typeof getDatabase>;
 const activityRead = new AsyncLocalStorage<{
@@ -73,7 +74,12 @@ export function createAccountUpgradeReaders(
   }
   return {
     vm: {
-      read(personId: string, signal?: AbortSignal) {
+      read(
+        personId: string,
+        signal?: AbortSignal,
+        transaction?: BusinessTransaction,
+      ) {
+        if (transaction) return vm.read(personId, signal, transaction);
         return read(
           () => vm.read(personId, signal),
           (sql) => new PostgresPersonVmStore(() => sql).read(personId),
@@ -82,7 +88,8 @@ export function createAccountUpgradeReaders(
     },
     account: {
       ...account,
-      read(personId: string) {
+      read(personId: string, transaction?: BusinessTransaction) {
+        if (transaction) return account.read(personId, transaction);
         return read(
           () => account.read(personId),
           (sql) => createDEntryAccountHostStore(sql).read(personId),

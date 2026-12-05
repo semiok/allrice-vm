@@ -42,6 +42,11 @@ export type BusinessTransaction = Parameters<
   Parameters<typeof withDEntryBusinessAuthority>[2]
 >[1];
 
+export async function boundBusinessFirstWrite(tx: BusinessTransaction) {
+  await tx`select set_config('lock_timeout', '500ms', true),
+    set_config('statement_timeout', '1500ms', true)`;
+}
+
 export type NativeModelBusinessAdmission = Readonly<{
   call: ModelCallBinding;
   recovering: boolean;
@@ -58,7 +63,10 @@ export type NativeModelBusinessAdmission = Readonly<{
     write: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
   ): Promise<T>;
   assertCanIssue(signal: AbortSignal): Promise<void>;
-  assertCurrent(signal: AbortSignal): Promise<void>;
+  assertCurrent(
+    signal: AbortSignal,
+    transaction?: BusinessTransaction,
+  ): Promise<void>;
   withDispatch<T>(
     signal: AbortSignal,
     run: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
@@ -97,6 +105,7 @@ export type AccountBusinessProof = Readonly<{
     source: DEntryBusinessSource,
     session: DEntryEmployeeSessionBinding,
     signal: AbortSignal,
+    transaction?: BusinessTransaction,
   ): Promise<void>;
   assertBuiltinModule(
     module: 'enterprise-materials' | 'deliverables' | 'memory',
@@ -119,6 +128,9 @@ export function createProductionDEntryBusiness(input: {
   host: PersonVmBinding;
   lifetime: AbortSignal;
   session: DEntryEmployeeSessionNativePort;
+  sessionForDispatch?: (
+    tx: BusinessTransaction,
+  ) => DEntryEmployeeSessionNativePort;
   proof: AccountBusinessProof;
   assertHostCurrent(
     signal: AbortSignal,
@@ -148,8 +160,11 @@ export function createProductionDEntryBusiness(input: {
       tx: BusinessTransaction,
       signal: AbortSignal,
     ) => Promise<T>,
-    transaction?: DEntryBusinessTransaction,
-    liveAttempt?: DEntryLiveModelAttempt,
+    options: {
+      withTransaction?: DEntryBusinessTransaction;
+      transaction?: BusinessTransaction;
+      liveAttempt?: DEntryLiveModelAttempt;
+    } = {},
   ) {
     if (
       !sameVmBinding(host, request.host) ||
@@ -158,19 +173,36 @@ export function createProductionDEntryBusiness(input: {
       request.address.personId !== host.personId
     )
       return deny();
+    const { transaction, withTransaction, liveAttempt } = options;
     const active = AbortSignal.any([input.lifetime, signal]);
-    await input.assertHostCurrent(active);
+    // First-write context already holds a connection. Carry it through the
+    // preliminary Host, session and A4 checks as well as the locked proof.
     active.throwIfAborted();
-    const before = await readOrigin(request.address, active);
+    if (transaction) await boundBusinessFirstWrite(transaction);
+    await input.assertHostCurrent(active, transaction);
+    active.throwIfAborted();
+    const before = transaction
+      ? await readDEntryEmployeeSessionOrigin(request.address, transaction)
+      : await readOrigin(request.address, active);
     if (!before) return deny();
-    await gate.assertPreset(before.binding, active);
+    const preset =
+      transaction && input.sessionForDispatch
+        ? createDEntryEmployeeSessionGate(input.sessionForDispatch(transaction))
+        : gate;
+    await preset.assertPreset(before.binding, active);
     if (request.source.kind === 'schedule-admission')
       await input.proof.assertScheduleAdmission(
         request.source.occurrenceId,
         before.binding,
         active,
       );
-    else await input.proof.assertSource(request.source, before.binding, active);
+    else
+      await input.proof.assertSource(
+        request.source,
+        before.binding,
+        active,
+        transaction,
+      );
     return withDEntryBusinessAuthority(
       request,
       active,
@@ -181,7 +213,7 @@ export function createProductionDEntryBusiness(input: {
         locked.throwIfAborted();
         return work(scope, tx, locked);
       },
-      transaction,
+      transaction ? (use) => use(transaction) : withTransaction,
       liveAttempt,
     );
   }
@@ -256,7 +288,7 @@ export function createProductionDEntryBusiness(input: {
         );
         return value;
       },
-      input.withHostWriter,
+      { withTransaction: input.withHostWriter },
     );
   }
 
@@ -284,11 +316,13 @@ export function createProductionDEntryBusiness(input: {
         );
         return run(scope, tx, active);
       },
-      transaction ? (use) => use(transaction) : undefined,
       {
-        callId: call.native.callId,
-        executionId: call.execution.executionId,
-        nativeInstanceId: call.native.instanceId,
+        transaction,
+        liveAttempt: {
+          callId: call.native.callId,
+          executionId: call.execution.executionId,
+          nativeInstanceId: call.native.instanceId,
+        },
       },
     );
   }
@@ -297,8 +331,15 @@ export function createProductionDEntryBusiness(input: {
     request: DEntryBusinessRequest,
     call: ModelCallBinding,
     signal: AbortSignal,
+    transaction?: BusinessTransaction,
   ) {
-    return withModelDispatch(request, call, signal, async () => {});
+    return withModelDispatch(
+      request,
+      call,
+      signal,
+      async () => {},
+      transaction,
+    );
   }
 
   function scheduled<T>(
@@ -320,7 +361,7 @@ export function createProductionDEntryBusiness(input: {
         if (!isDeepStrictEqual(scope.origin.session, binding)) return deny();
         return run(active);
       },
-      transaction,
+      { withTransaction: transaction },
     );
   }
 
@@ -431,7 +472,8 @@ export function createProductionDEntryBusiness(input: {
           withCurrent(request, active, async (scope) => {
             assertModelScope(request, scope, call);
           }),
-        assertCurrent: (active) => assertModelCall(request, call, active),
+        assertCurrent: (active, transaction) =>
+          assertModelCall(request, call, active, transaction),
         withDispatch: (active, run, transaction) =>
           withModelDispatch(
             request,

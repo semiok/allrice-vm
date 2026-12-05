@@ -633,6 +633,7 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
         prompt: {
           threadId: call.allriceThreadRef,
           vmId: call.vm.vmId,
+          rootSessionId: call.native.rootSessionId,
           loginSessionId: context.sessionId,
           employeeRelease: call.employeeRelease,
         },

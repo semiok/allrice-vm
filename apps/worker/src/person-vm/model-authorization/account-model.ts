@@ -116,13 +116,16 @@ export function createProductionAccountModel(
         read,
       );
     }
-    const currentModel = (signal: AbortSignal) =>
-      readProof(signal, () => owner.currentModel(binding, signal));
+    const currentModel = (signal: AbortSignal, tx?: BusinessTransaction) =>
+      tx
+        ? owner.currentModel(binding, signal, tx)
+        : readProof(signal, () => owner.currentModel(binding, signal));
 
     markStage?.('account_host');
     const {
       key,
       guest,
+      taskRuntimeRevoked,
       sessions,
       readTeamReturnPreference,
       excludeTeamHistory,
@@ -202,11 +205,14 @@ export function createProductionAccountModel(
         // use its own connection or concurrent calls can exhaust the pool
         // with transactions waiting for a second connection to resolve it.
         await assertDEntryAccountHostWriter(tx, key, true);
-      } else {
-        const now = await currentModel(signal);
-        if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
-          return denied();
       }
+      const now = await currentModel(signal, tx);
+      if (
+        !sameDEntryAccountHost(now.key, key) ||
+        now.guest !== guest ||
+        now.taskRuntimeRevoked !== taskRuntimeRevoked
+      )
+        return denied();
       guest.revoked.throwIfAborted();
       signal.throwIfAborted();
     }
@@ -858,20 +864,28 @@ export function createProductionAccountModel(
       host: binding,
       lifetime: guest.revoked,
       session: proofSessions,
+      sessionForDispatch: (tx) => ({
+        ...sessions,
+        inspect(id, workspaceId, signal) {
+          return sessions.inspect(id, workspaceId, signal, (current) =>
+            assertHostCurrent(current, tx),
+          );
+        },
+      }),
       assertHostCurrent: assertAdmission,
       withHostWriter: (write) => store.withWriter(key, ({ tx }) => write(tx)),
       proof: {
-        async assertSource(actual, selected, signal) {
+        async assertSource(actual, selected, signal, tx) {
           if (
             actual !== request.source ||
             selected.nativeSessionId !== session.nativeSessionId
           )
             return denied();
-          await assertAdmission(signal);
+          await assertAdmission(signal, tx);
           if (messages)
             await assertOwnerSchedule(
               guest,
-              assertHostCurrent,
+              (active) => assertHostCurrent(active, tx),
               session.nativeSessionId,
               messages,
               signal,
@@ -914,6 +928,7 @@ export function createProductionAccountModel(
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? messageId,
       guest,
+      taskRuntimeRevoked,
       openAiSolHigh,
       attempt,
       messages,

@@ -142,6 +142,7 @@ import { createAccountGoalGuestFixture } from '../../test/account-goal-guest.fix
 import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
+  type ProductionAccountModelOwner,
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
@@ -200,7 +201,10 @@ import {
   readAccountGuestTeamGrant,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
-import { PersonVmError } from '@allrice/person-vm';
+import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
+import { createAccountHostNative } from './account-host/native.js';
+import type { AccountHostInput, Entry } from './account-host/state.js';
+import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
 import {
   createEmployeeSessionAuthority,
   type EmployeeInboxTransaction,
@@ -245,6 +249,44 @@ function acceptance(task: DEntryTaskClaim) {
     kind: 'accepted' as const,
     messageId: task.attempt!.attemptId,
     cursor: 7,
+  };
+}
+
+function scheduleModelMessage(
+  binding: DEntryEmployeeSessionBinding,
+  cursor: number,
+  batch: number,
+) {
+  const at = '2026-11-30T17:45:00.000Z';
+  const messageId = MessageId(randomUUID());
+  const catalog = Array.from(
+    { length: batch },
+    () =>
+      ({
+        ...createEveryScheduleRecord(
+          ScheduleId(randomUUID()),
+          'Reminder',
+          60,
+          Date.parse(at),
+          'Scheduled fixture',
+        ),
+        sessionId: SessionId(binding.nativeSessionId),
+        status: 'active',
+        lastDelivery: { messageId, scheduledAt: at, deliveredAt: at },
+      }) satisfies ScheduleCatalogEntry,
+  );
+  const scheduleIds = catalog.map(({ id }) => id);
+  const digest = createHash('sha256')
+    .update(
+      renderRecurringReminderBatchFraming(
+        catalog.map((record) => ({ record, occurrenceAt: at })),
+      ),
+    )
+    .digest('hex');
+  return {
+    catalog,
+    receipt: { receiptId: digest, messageId, cursor, scheduleIds },
+    native: { messageId, scheduleIds, digest },
   };
 }
 
@@ -6683,13 +6725,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       })),
     };
     const excludeTeamHistory = vi.fn();
-    const currentModel = vi.fn(async () => ({
-      key: f.initial,
-      guest,
-      sessions: f.sessionNative,
-      excludeTeamHistory,
-      readAcceptedMessage: async () => null,
-    }));
+    const currentModel = vi.fn<ProductionAccountModelOwner['currentModel']>(
+      async () => ({
+        key: f.initial,
+        guest,
+        sessions: f.sessionNative,
+        excludeTeamHistory,
+        readAcceptedMessage: async () => null,
+      }),
+    );
     const authorize = createProductionAccountModel({
       runJournalOwners: () => [],
       currentModel,
@@ -6808,8 +6852,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     );
     const ownerReadsBeforeWire = currentModel.mock.calls.length;
-    await isolated.db.begin(dispatchTeamFrame);
-    expect(currentModel).toHaveBeenCalledTimes(ownerReadsBeforeWire);
+    await isolated.db.begin(async (tx) => {
+      await dispatchTeamFrame(tx);
+      expect(currentModel.mock.calls.slice(ownerReadsBeforeWire)).toEqual([
+        [f.initial, expect.any(AbortSignal), tx],
+      ]);
+    });
 
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
@@ -7013,8 +7061,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
     await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
     const unlockedReads = currentModel.mock.calls.length;
-    await isolated.db.begin((tx) => admitted.assertAdmission(signal, tx));
-    expect(currentModel).toHaveBeenCalledTimes(unlockedReads);
+    await isolated.db.begin(async (tx) => {
+      await admitted.assertAdmission(signal, tx);
+      expect(currentModel.mock.calls.slice(unlockedReads)).toEqual([
+        [f.initial, expect.any(AbortSignal), tx],
+      ]);
+    });
     const binding = await admitted.bind(
       {
         context: admitted.context,
@@ -7148,7 +7200,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const echoSteps = 3;
       const remembered = {
         summary: '隔离员工已确认的测试记忆',
-        details: 'exact body of the isolated employee memory',
+        details: 'Exact body of the isolated employee memory. '
+          .repeat(12)
+          .trim(),
       };
       const publicReport = 'Report reference AR-7138';
       const compactedSummary = `${publicReport}. Memory index excerpt: ${remembered.summary}`;
@@ -8227,7 +8281,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             sessionId: SessionId(session.nativeSessionId),
             requestId,
             mode: 'queue',
-            content: [{ type: 'text', text: '请每分钟提醒我一次。' }],
+            content: [
+              {
+                type: 'text',
+                text: '请参考我已确认的提醒偏好，每分钟提醒我一次。',
+              },
+            ],
           },
         };
         // With the native 65,536-token headroom, two inputs cross the route's
@@ -8809,39 +8868,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         promptMessage = acceptance(armed);
         await queue.accepted(f.initial, armed, promptMessage);
       }
-      const at = '2026-11-30T17:45:00.000Z';
-      const makeScheduleMessage = (cursor: number, batch: number) => {
-        const messageId = MessageId(randomUUID());
-        const catalog = Array.from(
-          { length: batch },
-          () =>
-            ({
-              ...createEveryScheduleRecord(
-                ScheduleId(randomUUID()),
-                'Reminder',
-                60,
-                Date.parse(at),
-                'Scheduled fixture',
-              ),
-              sessionId: SessionId(f.a.nativeSessionId),
-              status: 'active',
-              lastDelivery: { messageId, scheduledAt: at, deliveredAt: at },
-            }) satisfies ScheduleCatalogEntry,
-        );
-        const scheduleIds = catalog.map(({ id }) => id);
-        const digest = createHash('sha256')
-          .update(
-            renderRecurringReminderBatchFraming(
-              catalog.map((record) => ({ record, occurrenceAt: at })),
-            ),
-          )
-          .digest('hex');
-        return {
-          catalog,
-          receipt: { receiptId: digest, messageId, cursor, scheduleIds },
-          native: { messageId, scheduleIds, digest },
-        };
-      };
+      const makeScheduleMessage = (cursor: number, batch: number) =>
+        scheduleModelMessage(f.a, cursor, batch);
       const first = makeScheduleMessage(23, 2);
       const second = makeScheduleMessage(25, 1);
       const schedule = { turn: 1, messages: [first.receipt, second.receipt] };
@@ -9454,4 +9482,336 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
     },
   );
+
+  it('writes four scheduled turns without personal memory with all four business connections occupied', async () => {
+    await openModelGate();
+    const { db } = isolated;
+    const poolSize = 4;
+    const accounts = [];
+    for (let index = 0; index < poolSize; index++) {
+      const f = await setup();
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const summary = `Reminder preference ${index + 1}`;
+      await db`insert into allrice_memories
+        (id,organization_id,workspace_id,employee_id,owner_id,instance_id,
+         content,summary,source_type,lifecycle_state,trust_level)
+        select ${randomUUID()},i.organization_id,i.workspace_id,a.employee_id,i.owner_id,i.id,
+          ${summary},${summary},'user','durable','user_confirmed'
+        from allrice_employee_instances i
+        join allrice_employee_assignments a on a.id=i.assignment_id
+        where i.id=${f.a.employeeInstanceId}`;
+      accounts.push(f);
+    }
+
+    const pool = database.createDedicatedDatabase(db, {
+      max: poolSize,
+      lockTimeoutMs: 500,
+      statementTimeoutMs: 1500,
+    });
+    const lifetime = new AbortController();
+    const active = lifetime.signal;
+    const close: (() => Promise<void>)[] = [];
+    const writes: Promise<void>[] = [];
+    const occupied = new Set<number>();
+    const allOccupied = deferred();
+    const delivered: string[] = [];
+    const entries = new Map<string, Entry>();
+    const readers = createAccountUpgradeReaders(
+      pool,
+      new PostgresPersonVmStore(() => database.createDedicatedDatabase(pool)),
+      createDEntryAccountHostStore(pool),
+    );
+    const carrier = createAccountHostNative(
+      { store: readers.account, vmStore: readers.vm } as AccountHostInput,
+      entries,
+    );
+    const route = {
+      provider: 'deepseek',
+      model: 'fixture',
+      transport: 'sse',
+    } as const;
+    const getDatabase = vi.mocked(database.getDatabase);
+    getDatabase.mockReturnValue(pool);
+    try {
+      const turns = [];
+      for (const f of accounts) {
+        const entry = {
+          host: f.initial,
+          job: { jobId: f.jobId },
+          stop: lifetime,
+        } as Entry;
+        entries.set(f.initial.personId, entry);
+        const execution = createProductionNativeModelExecution();
+        type Attach = typeof execution.attach;
+        const current = createProductionPersonVmAuthority(active);
+        close.push(() => current.close());
+        const { catalog, receipt, native } = scheduleModelMessage(f.a, 23, 1);
+        const attempt = {
+          kind: 'assistant' as const,
+          id: randomUUID(),
+          turn: 1,
+          cursor: SessionSeq(44),
+          sourceTurn: 1,
+          rootSessionId: f.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'e'.repeat(43),
+          prompts: [],
+          promptIds: [],
+          scheduled: [native],
+        };
+        const guest = {
+          modelAdapterId: 'd'.repeat(64),
+          nativeInstanceId: randomUUID(),
+          revoked: active,
+          async readNativeAttemptFor(
+            _context: unknown,
+            _target: unknown,
+            signal: AbortSignal,
+            _kind?: unknown,
+            verify?: (signal: AbortSignal) => Promise<void>,
+          ) {
+            if (!verify) throw Error('Missing fixture Guest authority');
+            await verify(signal);
+            return attempt;
+          },
+          async readScheduleCatalog(
+            verify: (signal: AbortSignal) => Promise<void>,
+            signal: AbortSignal,
+          ) {
+            await verify(signal);
+            return catalog;
+          },
+          async readScheduleDelivery() {
+            return undefined;
+          },
+          async readManagedModelImageFor() {
+            throw Error('No image in the fixture');
+          },
+        };
+        const reserve =
+          vi.fn<Parameters<Attach>[0]['reserveNativeModelCall']>();
+        const runtimeStop = new AbortController();
+        const carrierReads = new Set<TransactionSql>();
+        const currentModel: ProductionAccountModelOwner['currentModel'] =
+          async (_binding, signal, transaction) => {
+            runtimeStop.signal.throwIfAborted();
+            await carrier.assertExact(
+              entry,
+              signal,
+              false,
+              undefined,
+              transaction ? { transaction } : { shortRead: true },
+            );
+            if (transaction) carrierReads.add(transaction);
+            return {
+              key: f.initial,
+              guest,
+              taskRuntimeRevoked: runtimeStop.signal,
+              sessions: {
+                ...f.sessionNative,
+                async inspect(id, workspace, active, verify) {
+                  await verify?.(active);
+                  return f.sessionNative.inspect(id, workspace, active);
+                },
+              },
+              readAcceptedMessage: async (_id: string, id: string) =>
+                id === receipt.messageId ? receipt : null,
+            };
+          };
+        const issueReference: Parameters<Attach>[0]['issueReference'] = async (
+          _call,
+          signal,
+          issue,
+        ) => issue(signal);
+        const attached = await execution.attach(
+          {
+            lifetime: active,
+            current,
+            issueReference,
+            reserveNativeModelCall: reserve,
+            nativeMemory: {
+              ...createProductionNativeMemorySource(),
+              moduleConfigRevisionRef: 'sha256:' + 'a'.repeat(64),
+            },
+            providers: {
+              applicationBuild: { manifestDigest: 'fixture-build' },
+            },
+            account: {
+              runJournalOwners: () => [],
+              currentModel,
+            },
+          } as unknown as Parameters<Attach>[0],
+          {
+            routeRevoked: active,
+            route: { ...route, classify: () => null },
+            assertRouteCurrent: async () => active,
+            bindReference() {},
+            issueCall: async () => 'fixture-reference',
+            confirmTransportStopped: vi.fn(),
+            readModelMetadata: vi.fn(),
+          },
+        );
+        close.unshift(() => attached.close());
+        const content = Buffer.from(
+          JSON.stringify({
+            sessionId: f.a.nativeSessionId,
+            adapterId: guest.modelAdapterId,
+            recipient: attempt.recipient,
+            provider: route.provider,
+            model: route.model,
+          }),
+        );
+        const request = Object.assign(Readable.from([content]), {
+          headers: {
+            'content-length': String(content.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const response = new ServerResponse(request);
+        const reference = await attached.references![0]!.resolve!(
+          request,
+          f.initial,
+          active,
+        );
+        await reference.dispatch(response, active);
+        expect(response.statusCode).toBe(200);
+        expect(reserve).toHaveBeenCalledOnce();
+        const [call] = reserve.mock.calls[0]!;
+        attached.redeem!(call, active);
+        await expect(
+          attached.readMemoryIndex!(call, active, 'seal'),
+        ).resolves.toBeUndefined();
+        turns.push({
+          execution,
+          call,
+          runtimeStop,
+          carrierReads,
+        });
+      }
+      for (const { execution, call, carrierReads } of turns) {
+        const scheduledDispatch = execution.authority.withScheduledDispatch!;
+        writes.push(
+          pool.begin(async (tx) => {
+            const [connection] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            occupied.add(connection!.pid);
+            if (occupied.size === poolSize) allOccupied.resolve();
+            // Every first write must reuse its held transaction, even when
+            // there are no spare connections for the Run and A4 reads.
+            await allOccupied.promise;
+            active.throwIfAborted();
+            await scheduledDispatch(
+              call,
+              active,
+              async (allowed) => {
+                allowed.throwIfAborted();
+                expect(carrierReads.has(tx)).toBe(true);
+                delivered.push(call.execution.runId);
+              },
+              tx as unknown as Parameters<typeof scheduledDispatch>[3],
+            );
+          }),
+        );
+      }
+      await Promise.race([
+        Promise.all(writes),
+        delay(8_000, undefined, { signal: active }).then(() => {
+          throw Error(
+            `Scheduled first writes stalled with ${occupied.size} occupied connections`,
+          );
+        }),
+      ]);
+      expect(occupied.size).toBe(poolSize);
+      expect(delivered.toSorted()).toEqual(
+        turns.map(({ call }) => call.execution.runId).sort(),
+      );
+      const runs = await db`select id,state,execution_spec->>'source' as source
+        from allrice_runs where id in ${db(delivered)} order by id`;
+      expect(runs).toEqual(
+        delivered.toSorted().map((id) => ({
+          id,
+          state: 'running',
+          source: 'dsh-native-schedule',
+        })),
+      );
+
+      const { execution, call, runtimeStop } = turns[0]!;
+      const write = vi.fn(async () => {});
+      const scheduledDispatch = execution.authority.withScheduledDispatch!;
+
+      const rollback = Error('restore the persisted evidence');
+      const dispatchWith = (tx: TransactionSql) =>
+        scheduledDispatch(
+          call,
+          active,
+          write,
+          tx as unknown as Parameters<typeof scheduledDispatch>[3],
+        );
+      await expect(
+        db.begin(async (tx) => {
+          await tx`update allrice_runs
+            set execution_spec=execution_spec || ${tx.json({ rootSessionId: randomUUID() })}
+            where id=${call.execution.runId}`;
+          await expect(dispatchWith(tx)).rejects.toMatchObject({
+            code: 'AUTHORIZATION_DENIED',
+          });
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+      await expect(
+        db.begin(async (tx) => {
+          await tx`update allrice_run_events
+            set payload=payload || ${tx.json({ cursor: 45 })}
+            where run_id=${call.execution.runId} and id=${call.execution.executionId}`;
+          await expect(dispatchWith(tx)).rejects.toMatchObject({
+            code: 'AUTHORIZATION_DENIED',
+          });
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+      await expect(
+        db.begin(async (tx) => {
+          await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+            where person_id=${call.vm.personId}`;
+          await expect(dispatchWith(tx)).rejects.toMatchObject({
+            code: 'RUNTIME_NOT_READY',
+          });
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+
+      const stopped = Error('fixture account runtime stopped');
+      await expect(
+        pool.begin(async (tx) => {
+          await scheduledDispatch(
+            call,
+            active,
+            async (beforeWire) => {
+              // The SQL and native proof are complete. The task runtime can
+              // still stop while transport is about to write its first bytes.
+              runtimeStop.abort(stopped);
+              expect(active.aborted).toBe(false);
+              beforeWire.throwIfAborted();
+              await write();
+            },
+            tx as unknown as Parameters<typeof scheduledDispatch>[3],
+          );
+        }),
+      ).rejects.toBe(stopped);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      lifetime.abort();
+      allOccupied.resolve();
+      await pool.end({ timeout: 0 });
+      await Promise.allSettled(writes);
+      getDatabase.mockReturnValue(db);
+      for (const release of close) await release();
+    }
+  }, 35_000);
 });
