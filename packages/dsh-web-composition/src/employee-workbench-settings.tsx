@@ -41,12 +41,21 @@ function AccountActions({
     let confirmed = false;
     try {
       settle = beginEmployeePageWrite(document);
+      const workbench = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+      const owner =
+        workbench?.loginSessionId === loginSessionId && workbench.confirmLogout
+          ? workbench
+          : undefined;
       const response = await fetch('/api/v1/auth/logout', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'x-allrice-expected-session-id': loginSessionId },
-        signal,
+        signal: owner?.signal ?? signal,
       });
+      if (response.status === 204 && owner?.confirmLogout?.(loginSessionId)) {
+        confirmed = true;
+        return;
+      }
       if (signal.aborted) return;
       if (!response.ok) {
         confirmed = response.status === 401;
