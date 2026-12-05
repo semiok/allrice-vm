@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
 import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client';
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AccountPasswordSettings } from '../../../apps/web/app/chatflow/account-password-settings';
@@ -84,7 +84,6 @@ function AccountActions({
       <div className={styles.logoutRow}>
         <Button
           variant="outline"
-          size="sm"
           disabled={pending}
           onClick={() => void logout()}
         >
@@ -128,6 +127,14 @@ export function applyEmployeeWorkbenchSettings(ctx: Context) {
         };
       };
       scope.effect(() => () => lifetime.abort());
+      // The native launcher, dialog stack, shortcuts and preference store
+      // remain together. Scope the workbench presentation to this profile.
+      scope.effect(() => {
+        const body = document.body;
+        const appearance = styles.workbenchAppearance!;
+        body.classList.add(appearance);
+        return () => body.classList.remove(appearance);
+      });
 
       function Launcher({
         wide,

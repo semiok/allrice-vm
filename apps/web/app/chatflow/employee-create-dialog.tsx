@@ -7,10 +7,14 @@ import {
 } from '@allrice/contracts';
 import type { Workspace } from './chatflow-types';
 import {
-  Button,
-  IconCloseOutlineRegular,
-  Modal,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+} from '@allrice/ui/workbench';
+import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import createCss from './employee-create.module.css';
 import {
   EmployeeProfileForm,
@@ -19,6 +23,10 @@ import {
   type EmployeeProfileFormValues,
 } from './employee-profile-form';
 import { readJson } from './chatflow-utils';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 
 async function personalEmployeeCapacityMessage(response: Response) {
@@ -75,11 +83,19 @@ export function EmployeeCreateDialog({
         workspace.employees[0]
       )?.id;
   const canCreate = personal === true || Boolean(assignmentId);
+  const opener = useRef<HTMLElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<{ payload: string; id: string } | null>(null);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
+  useLayoutEffect(() => {
+    // Capture the trigger before the portaled form focuses its name field.
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused !== document.body)
+      opener.current = focused;
+  }, []);
   useLayoutEffect(() => {
     if (!busy) return;
     const workbench = document.querySelector<HTMLElement>('[data-slot="root"]');
@@ -167,43 +183,54 @@ export function EmployeeCreateDialog({
   const close = () => {
     if (!active.current) onClose();
   };
+  const popup = useEmployeeDialogLayer(close);
   return (
-    <Modal
-      open
-      headless
-      title="创建 AI 员工"
-      className={createCss.dialog}
-      onClose={close}
-    >
-      <header>
-        <div>
-          <h2>创建 AI 员工</h2>
-          <p className={createCss.titleDescription}>
-            员工由人设、技能、工作场景、插件、记忆五部分组成
-          </p>
-        </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label="关闭"
-          disabled={busy}
-          onClick={close}
+    <>
+      <Dialog
+        open
+        disablePointerDismissal={busy}
+        onOpenChange={(open, event) => {
+          if (open) return;
+          if (active.current || ignoreEscape(event.reason, event.event))
+            event.cancel();
+          else close();
+        }}
+      >
+        <DialogContent
+          ref={popup}
+          aria-modal="true"
+          initialFocus={false}
+          finalFocus={() => {
+            if (active.current) return false;
+            return opener.current?.isConnected ? opener.current : null;
+          }}
         >
-          <IconCloseOutlineRegular size={14} />
-        </Button>
-      </header>
-      <div className={createCss.body}>
-        <EmployeeProfileForm
-          mode="create"
-          initialValue={defaultEmployeeProfileFormValues}
-          busy={busy}
-          disabled={!canCreate}
-          namePlaceholder={personal ? '例如：文案专家、财务专员' : undefined}
-          error={error}
-          onSubmit={createEmployee}
-          onCancel={close}
-        />
-      </div>
-    </Modal>
+          <DialogHeader className={createCss.header}>
+            <div>
+              <DialogTitle className={createCss.title}>
+                创建 AI 员工
+              </DialogTitle>
+              <DialogDescription>
+                员工由人设、技能、工作场景、插件、记忆五部分组成
+              </DialogDescription>
+            </div>
+            <IconButton aria-label="关闭" disabled={busy} onClick={close}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
+          </DialogHeader>
+          <EmployeeProfileForm
+            mode="create"
+            focusNameOnMount
+            initialValue={defaultEmployeeProfileFormValues}
+            busy={busy}
+            disabled={!canCreate}
+            namePlaceholder={personal ? '例如：文案专家、财务专员' : undefined}
+            error={error}
+            onSubmit={createEmployee}
+            onCancel={close}
+          />
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

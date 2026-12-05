@@ -7,6 +7,7 @@ import { build } from 'esbuild';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
+import { registerVocationalCatalogTests } from './employee-vocational-catalog.browser-suite';
 import {
   brandBody,
   brandBodyName,
@@ -24,6 +25,11 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
+
+suite(
+  'vocational catalog on the installed rc.2 AppFrame',
+  registerVocationalCatalogTests,
+);
 
 function privatePdf() {
   const objects = [

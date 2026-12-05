@@ -4,7 +4,11 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
+import {
+  IconAgentPresetOutlineRegular,
+  IconUsersOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   useCallback,
   useEffect,
@@ -23,9 +27,11 @@ import {
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
 import css from './employee-vocational-skills.module.css';
-import styles from './employee-team-task-plugin.module.css';
+import {
+  EmployeeTeamTaskPluginDialog,
+  type PluginDialog,
+} from './employee-team-task-plugin-dialog';
 
-type Dialog = 'details' | EmployeeApplicationPluginChange['operation'];
 const responseTimeoutMs = 8_000;
 
 type PluginDefinition = typeof teamTaskPlugin | typeof subagentPlugin;
@@ -99,7 +105,7 @@ function EmployeeApplicationPlugin({
 }) {
   const loadError = `暂时无法读取${plugin.name}状态。`;
   const [view, setView] = useState<EmployeeApplicationPluginView>();
-  const [dialog, setDialog] = useState<Dialog>();
+  const [dialog, setDialog] = useState<PluginDialog>();
   const [selected, setSelected] = useState<readonly string[]>([]);
   const [initial, setInitial] = useState<EmployeeApplicationPluginView>();
   const [saving, setSaving] = useState(false);
@@ -107,8 +113,24 @@ function EmployeeApplicationPlugin({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const opening = useRef<AbortController | undefined>(undefined);
   const latest = useRef<EmployeeApplicationPluginView | undefined>(undefined);
+  const authority = useRef(0);
   const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
   const pendingKey = plugin.id + ':' + workspaceId;
+  const clearDenied = useCallback((cause: unknown) => {
+    if (
+      !(cause instanceof VocationalSkillRequestError) ||
+      (cause.status !== 401 && cause.status !== 403)
+    )
+      return false;
+    authority.current++;
+    opening.current?.abort();
+    latest.current = undefined;
+    setView(undefined);
+    setDialog(undefined);
+    setSelected([]);
+    setInitial(undefined);
+    return true;
+  }, []);
 
   const observe = useCallback(
     (next: EmployeeApplicationPluginView) => {
@@ -165,6 +187,7 @@ function EmployeeApplicationPlugin({
 
   useEffect(() => {
     const controller = new AbortController();
+    const revision = authority.current;
     const active = AbortSignal.any([controller.signal, scopeSignal]);
     const request = AbortSignal.any([
       active,
@@ -172,7 +195,7 @@ function EmployeeApplicationPlugin({
     ]);
     void client.request(scope, request).then(
       (next) => {
-        if (!active.aborted) {
+        if (!active.aborted && revision === authority.current) {
           observe(next);
           setError((previous) => {
             // r1-exempt(display): clear this component's own load error after a successful GET
@@ -180,12 +203,22 @@ function EmployeeApplicationPlugin({
           });
         }
       },
-      () => {
-        if (!active.aborted) setError((previous) => previous || loadError);
+      (cause: unknown) => {
+        if (active.aborted || revision !== authority.current) return;
+        clearDenied(cause);
+        setError((previous) => previous || loadError);
       },
     );
     return () => controller.abort();
-  }, [client, scope, scopeSignal, loadAttempt, loadError, observe]);
+  }, [
+    client,
+    scope,
+    scopeSignal,
+    loadAttempt,
+    loadError,
+    observe,
+    clearDenied,
+  ]);
 
   function submit(operation: EmployeeApplicationPluginChange['operation']) {
     if (!initial || saving) return;
@@ -213,6 +246,7 @@ function EmployeeApplicationPlugin({
 
   async function applyChange(change: EmployeeApplicationPluginChange) {
     if (saving) return;
+    const revision = authority.current;
     setSaving(true);
     setError('');
     try {
@@ -222,17 +256,27 @@ function EmployeeApplicationPlugin({
       ]);
       const next = await client.request(scope, request, change);
       if (scopeSignal.aborted) return;
+      if (revision !== authority.current) {
+        // Notify peers to reauthorize their reads without restoring this view.
+        client.notify(scope, change);
+        return;
+      }
       if (observe(next) === next) client.notify(scope, change);
       if (!renderEmployees) setDialog('details');
     } catch (error) {
       if (scopeSignal.aborted) return;
-      if (!renderEmployees) setDialog('details');
-      setError('暂时无法确认操作结果，请重新读取。');
       if (
         !(error instanceof VocationalSkillRequestError) ||
         error.status >= 500
       )
         pendingChanges.set(pendingKey, change);
+      if (revision !== authority.current) return;
+      if (clearDenied(error)) {
+        setError(loadError);
+        return;
+      }
+      if (!renderEmployees) setDialog('details');
+      setError('暂时无法确认操作结果，请重新读取。');
       setLoadAttempt((attempt) => attempt + 1);
     } finally {
       if (!scopeSignal.aborted) setSaving(false);
@@ -272,8 +316,11 @@ function EmployeeApplicationPlugin({
       } else {
         setDialog('details');
       }
-    } catch {
-      if (!active.aborted) setError(loadError);
+    } catch (cause) {
+      if (!active.aborted) {
+        clearDenied(cause);
+        setError(loadError);
+      }
     } finally {
       if (opening.current === controller) {
         opening.current = undefined;
@@ -283,14 +330,11 @@ function EmployeeApplicationPlugin({
   }
 
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
-  const title =
-    dialog === 'install'
-      ? `安装${plugin.name}`
-      : dialog === 'configure'
-        ? '启用到员工'
-        : dialog === 'uninstall'
-          ? `卸载${plugin.name}？`
-          : plugin.name;
+  function retry() {
+    setError('');
+    setLoadAttempt((attempt) => attempt + 1);
+  }
+
   const notice = error ? (
     <>
       <p role="alert" className={css.muted}>
@@ -298,7 +342,6 @@ function EmployeeApplicationPlugin({
       </p>
       <Button
         type="button"
-        size="sm"
         variant="outline"
         onClick={() => {
           setError('');
@@ -327,11 +370,13 @@ function EmployeeApplicationPlugin({
     });
 
   const employeeAction = {
+    kind: 'configure' as const,
     label: '启用到员工…',
     disabled: saving,
     onClick: () => configure('configure'),
   };
   const openAction = {
+    kind: view?.installed ? ('open' as const) : ('install' as const),
     label: view?.installed ? '打开' : '安装',
     disabled: saving,
     onClick: () => void open(),
@@ -343,11 +388,16 @@ function EmployeeApplicationPlugin({
       : currentEnabled
         ? [employeeAction, openAction]
         : [employeeAction];
+  const Icon =
+    plugin.id === teamTaskPlugin.id
+      ? IconUsersOutlineRegular
+      : IconAgentPresetOutlineRegular;
   return (
     <>
       <EmployeeVocationalPluginCard
         title={plugin.name}
         description={plugin.description}
+        icon={<Icon size={16} />}
         status={
           view &&
           (view.installed
@@ -363,144 +413,37 @@ function EmployeeApplicationPlugin({
         {!view && !error && <p role="status">正在读取安装状态…</p>}
       </EmployeeVocationalPluginCard>
       {dialog && (
-        <Modal
-          open
-          closeLabel="关闭"
-          title={title}
-          description={
-            dialog === 'details' ? '应用插件 · AllRice 官方' : undefined
-          }
-          className={`${styles.modal} ${css.pluginTheme}`}
-          contentClassName={styles.content}
-          onClose={() => {
-            if (!saving) setDialog(undefined);
-          }}
-          footer={
-            view &&
-            (dialog === 'details' ? (
-              <>
-                {view.installed && (
-                  <>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      disabled={saving}
-                      onClick={() => {
-                        setInitial(view);
-                        setDialog('uninstall');
-                      }}
-                    >
-                      卸载
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={saving}
-                      onClick={() => configure('configure')}
-                    >
-                      启用到员工…
-                    </Button>
-                  </>
-                )}
-                <Button
-                  type="button"
-                  variant="primary"
-                  disabled={saving || (currentEnabled && !scope.threadId)}
-                  onClick={() => void open()}
-                >
-                  {view.installed ? '打开' : '安装…'}
-                </Button>
-              </>
-            ) : (
-              <>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={saving}
-                  onClick={() => setDialog('details')}
-                >
-                  返回
-                </Button>
-                <Button
-                  type="button"
-                  variant="primary"
-                  disabled={saving}
-                  onClick={() => void submit(dialog)}
-                >
-                  {saving
-                    ? '正在保存…'
-                    : dialog === 'install'
-                      ? selected.length
-                        ? '安装并启用'
-                        : '仅安装'
-                      : dialog === 'uninstall'
-                        ? '确认卸载'
-                        : '保存'}
-                </Button>
-              </>
-            ))
-          }
-        >
-          {dialog === 'details' ? (
-            plugin.id === 'subagent' ? (
-              <p>
-                启用后，可在对话中请员工派出子智能体并行处理子任务。在对话顶部打开子智能体列表，查看进度和过程。
-              </p>
-            ) : (
-              <>
-                <p>
-                  为员工启用后，在对话输入框下方开启「团队任务」。员工可以把工作交给账号内的同事。
-                </p>
-                {currentEnabled && !scope.threadId && (
-                  <p>请先从左侧打开该员工的主会话。</p>
-                )}
-                <dl className={styles.features}>
-                  <dt>委派进度</dt>
-                  <dd>在原对话里查看受理、排队、执行和结果。</dd>
-                  <dt>同事各自工作</dt>
-                  <dd>
-                    同事使用自己的人设、工作区、记忆和权限，按账号权限共享文件。
-                  </dd>
-                  <dt>打开同事会话</dt>
-                  <dd>从进展卡打开同事的独立会话，查看具体过程。</dd>
-                </dl>
-              </>
+        <EmployeeTeamTaskPluginDialog
+          dialog={dialog}
+          name={plugin.name}
+          subagent={plugin.id === 'subagent'}
+          view={view}
+          currentEnabled={currentEnabled}
+          hasThread={Boolean(scope.threadId)}
+          employees={employees}
+          selected={selected}
+          saving={saving}
+          error={error}
+          close={() => setDialog(undefined)}
+          choose={(id, checked) =>
+            setSelected((previous) =>
+              checked
+                ? [...previous, id]
+                : previous.filter((employee) => employee !== id),
             )
-          ) : dialog === 'uninstall' ? (
-            <p>卸载后，账号下所有员工将停用{plugin.name}。</p>
-          ) : (
-            <>
-              <p>
-                {dialog === 'install'
-                  ? '安装到当前账号。你可以现在选择员工，也可以稍后启用。'
-                  : `选择当前工作区中可以使用${plugin.name}的员工。`}
-              </p>
-              {view?.installed && !currentEnabled && (
-                <p className={css.muted}>当前员工尚未启用。</p>
-              )}
-              <ul className={css.bindings}>
-                {employees.map(({ id, name }) => (
-                  <li key={id}>
-                    <span>{name}</span>
-                    <Switch
-                      label={name}
-                      checked={selected.includes(id)}
-                      disabled={saving}
-                      onChange={(checked) =>
-                        setSelected((previous) =>
-                          checked
-                            ? [...previous, id]
-                            : previous.filter((employee) => employee !== id),
-                        )
-                      }
-                    />
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-          {notice}
-        </Modal>
+          }
+          openPlugin={() => void open()}
+          configure={() => configure('configure')}
+          uninstall={() => {
+            setInitial(view);
+            setDialog('uninstall');
+          }}
+          back={() => setDialog('details')}
+          submit={() => {
+            if (dialog !== 'details') void submit(dialog);
+          }}
+          retry={retry}
+        />
       )}
     </>
   );

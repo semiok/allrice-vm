@@ -9,7 +9,15 @@ import type {
   ContentOwnership,
 } from '@allrice/contracts';
 import {
+  Badge,
   Button,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@allrice/ui/workbench';
+import {
+  IconEditOutlineRegular,
   IconSparkleRegular,
   IconShieldOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -83,10 +91,7 @@ export function ContentSourceBadge({
 }) {
   const maintainable = canMaintain && scope !== null && scope !== 'platform';
   return (
-    <span
-      className={css.badge}
-      data-maintenance={maintainable ? scope : 'readonly'}
-    >
+    <Badge data-maintenance={maintainable ? scope : 'readonly'}>
       {scope !== 'personal' || !maintainable ? (
         <IconShieldOutlineRegular size={13} />
       ) : null}
@@ -95,7 +100,7 @@ export function ContentSourceBadge({
           ? `个人${maintainable ? '' : '只读'}`
           : `${scopeNames[scope]}继承`
         : '已有授权引用'}
-    </span>
+    </Badge>
   );
 }
 
@@ -147,6 +152,7 @@ export function EmployeeProfileDetails({
   onPreview,
   view = 'personal',
   workflowContent,
+  flatPersona = false,
   workflowReadContent,
   memoryEntry,
   sceneContent,
@@ -157,6 +163,7 @@ export function EmployeeProfileDetails({
   onPreview: (reference: ReferenceSelection) => void;
   view?: 'personal' | 'shared';
   workflowContent?: ReactNode;
+  flatPersona?: boolean;
   workflowReadContent?: ReactNode;
   memoryEntry?: ReactNode;
   sceneContent?: ReactNode;
@@ -212,13 +219,25 @@ export function EmployeeProfileDetails({
             }),
           )
       : undefined;
+  const editAction =
+    view === 'personal' && canEditEmployeePersona(profile) && onEdit ? (
+      <Button
+        variant="outline"
+        aria-label="编辑员工"
+        startIcon={<IconEditOutlineRegular size={16} />}
+        onClick={onEdit}
+      >
+        编辑
+      </Button>
+    ) : null;
   if (view === 'personal' && sceneContent !== undefined)
     return (
       <div className={css.details}>
         <EmployeePersonaCard
           profile={profile}
+          flat={flatPersona}
           view={view}
-          onEdit={canEditEmployeePersona(profile) ? onEdit : undefined}
+          editAction={editAction}
         />
         {memoryEntry}
         {sceneContent}
@@ -234,11 +253,7 @@ export function EmployeeProfileDetails({
       <EmployeePersonaCard
         profile={profile}
         view={view}
-        onEdit={
-          view === 'personal' && canEditEmployeePersona(profile)
-            ? onEdit
-            : undefined
-        }
+        editAction={editAction}
       />
       {view === 'personal' && memoryEntry}
       {view === 'personal' && profile.kind === 'custom' && workflowReadContent}
@@ -248,7 +263,7 @@ export function EmployeeProfileDetails({
           <h4>工作场景</h4>
           <div className={css.sceneList} role="group" aria-label="工作场景">
             <Button
-              size="sm"
+              variant={!scene ? 'installed' : 'outline'}
               type="button"
               className={css.sceneButton}
               aria-pressed={!scene}
@@ -258,7 +273,7 @@ export function EmployeeProfileDetails({
             </Button>
             {content.scenes.map((entry) => (
               <Button
-                size="sm"
+                variant={sceneId === entry.id ? 'installed' : 'outline'}
                 key={entry.id}
                 type="button"
                 className={css.sceneButton}
@@ -272,8 +287,7 @@ export function EmployeeProfileDetails({
           {personal && onPrepare && (
             <div className={css.sceneFooter}>
               <Button
-                size="sm"
-                className={css.action}
+                variant="outline"
                 type="button"
                 aria-label="AI新增工作场景"
                 onClick={() => onPrepare(createEmployeeScenePrompt(details))}
@@ -284,142 +298,122 @@ export function EmployeeProfileDetails({
             </div>
           )}
         </aside>
-        <div className={css.workMain} aria-label={scene?.name ?? '通用内容'}>
-          <div className={css.tabs} role="tablist" aria-label="工作内容">
+        <Tabs
+          className={css.workMain}
+          aria-label={scene?.name ?? '通用内容'}
+          value={section}
+          onValueChange={setSection}
+        >
+          <TabsList aria-label="工作内容" activateOnFocus className={css.tabs}>
             {(Object.entries(sectionNames) as [Section, string][]).map(
-              ([key, name], index, entries) => (
-                <Button
-                  size="sm"
-                  key={key}
-                  type="button"
-                  role="tab"
-                  id={`${tabsId}-${key}`}
-                  aria-controls={`${tabsId}-panel`}
-                  aria-selected={section === key}
-                  tabIndex={section === key ? 0 : -1}
-                  onClick={() => setSection(key)}
-                  onKeyDown={(event) => {
-                    const next =
-                      event.key === 'ArrowRight'
-                        ? (index + 1) % entries.length
-                        : event.key === 'ArrowLeft'
-                          ? (index + entries.length - 1) % entries.length
-                          : event.key === 'Home'
-                            ? 0
-                            : event.key === 'End'
-                              ? entries.length - 1
-                              : -1;
-                    if (next < 0) return;
-                    event.preventDefault();
-                    setSection(entries[next]![0]);
-                    document
-                      .getElementById(`${tabsId}-${entries[next]![0]}`)
-                      ?.focus();
-                  }}
-                >
+              ([key, name]) => (
+                <TabsTrigger key={key} value={key}>
                   {name}
-                </Button>
+                </TabsTrigger>
               ),
             )}
-          </div>
-          <section
-            className={css.content}
-            role="tabpanel"
-            id={`${tabsId}-panel`}
-            aria-labelledby={`${tabsId}-${section}`}
-            tabIndex={0}
-          >
-            {scene?.appliesWhen && (
-              <p className={css.hint}>{scene.appliesWhen}</p>
-            )}
-            {section === 'requirements' && publishedRules.length > 0 && (
-              <article className={css.item}>
-                <header>
-                  <div className={css.itemHeading}>
-                    <h4>
-                      {content.platform.revisionId
-                        ? '平台通用要求'
-                        : '历史配发要求'}
-                    </h4>
-                    <ContentSourceBadge
-                      scope={content.platform.revisionId ? 'platform' : null}
-                      canMaintain={false}
-                    />
-                  </div>
-                </header>
-                <ul>
-                  {publishedRules.map((text, i) => (
-                    <li key={i}>{text}</li>
-                  ))}
-                </ul>
-                <details className={css.origin}>
-                  <summary>查看来源与版本</summary>
-                  <p>
-                    来源版本：
-                    {content.platform.revisionId ??
-                      profile.source.employeeVersionId}
-                  </p>
-                </details>
-              </article>
-            )}
-            {section === 'procedures' ? (
-              <div className={css.procedureGroups}>
-                {procedureGroups.map((group) => {
-                  const entries = rows.filter(
-                    (source) => source.reference.sourceKind === group.kind,
-                  );
-                  const headingId = `${tabsId}-${group.kind}-heading`;
-                  return (
-                    <section
-                      key={group.kind}
-                      className={css.procedureGroup}
-                      aria-labelledby={headingId}
-                    >
-                      <div className={css.procedureIntroduction}>
-                        <h3 id={headingId}>{group.title}</h3>
-                        <p>{group.description}</p>
-                      </div>
-                      {entries.length ? (
-                        entries.map((source) => (
-                          <ContentItem
-                            key={exactKey(source.reference)}
-                            source={source}
-                            onPreview={onPreview}
-                            onPrepare={prepareContent}
+          </TabsList>
+          {Object.keys(sectionNames).map((key) => (
+            <TabsContent key={key} value={key} className={css.content}>
+              {key === section && (
+                <>
+                  {scene?.appliesWhen && (
+                    <p className={css.hint}>{scene.appliesWhen}</p>
+                  )}
+                  {section === 'requirements' && publishedRules.length > 0 && (
+                    <article className={css.item}>
+                      <header>
+                        <div className={css.itemHeading}>
+                          <h4>
+                            {content.platform.revisionId
+                              ? '平台通用要求'
+                              : '历史配发要求'}
+                          </h4>
+                          <ContentSourceBadge
+                            scope={
+                              content.platform.revisionId ? 'platform' : null
+                            }
+                            canMaintain={false}
                           />
-                        ))
-                      ) : (
-                        <p className={css.empty}>{group.empty}</p>
-                      )}
-                    </section>
-                  );
-                })}
-              </div>
-            ) : (
-              rows.map((source) => (
-                <ContentItem
-                  key={exactKey(source.reference)}
-                  source={source}
-                  onPreview={onPreview}
-                  onPrepare={prepareContent}
-                />
-              ))
-            )}
-            {section !== 'procedures' &&
-              !rows.length &&
-              !(section === 'requirements' && publishedRules.length) && (
-                <p className={css.empty}>
-                  {
-                    {
-                      requirements: '暂无已生效的执行要求。',
-                      procedures: '暂无已生效的执行流程。',
-                      references: '暂无已引用的参考资料。',
-                    }[section]
-                  }
-                </p>
+                        </div>
+                      </header>
+                      <ul>
+                        {publishedRules.map((text, i) => (
+                          <li key={i}>{text}</li>
+                        ))}
+                      </ul>
+                      <details className={css.origin}>
+                        <summary>查看来源与版本</summary>
+                        <p>
+                          来源版本：
+                          {content.platform.revisionId ??
+                            profile.source.employeeVersionId}
+                        </p>
+                      </details>
+                    </article>
+                  )}
+                  {section === 'procedures' ? (
+                    <div className={css.procedureGroups}>
+                      {procedureGroups.map((group) => {
+                        const entries = rows.filter(
+                          (source) =>
+                            source.reference.sourceKind === group.kind,
+                        );
+                        const headingId = `${tabsId}-${group.kind}-heading`;
+                        return (
+                          <section
+                            key={group.kind}
+                            className={css.procedureGroup}
+                            aria-labelledby={headingId}
+                          >
+                            <div className={css.procedureIntroduction}>
+                              <h3 id={headingId}>{group.title}</h3>
+                              <p>{group.description}</p>
+                            </div>
+                            {entries.length ? (
+                              entries.map((source) => (
+                                <ContentItem
+                                  key={exactKey(source.reference)}
+                                  source={source}
+                                  onPreview={onPreview}
+                                  onPrepare={prepareContent}
+                                />
+                              ))
+                            ) : (
+                              <p className={css.empty}>{group.empty}</p>
+                            )}
+                          </section>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    rows.map((source) => (
+                      <ContentItem
+                        key={exactKey(source.reference)}
+                        source={source}
+                        onPreview={onPreview}
+                        onPrepare={prepareContent}
+                      />
+                    ))
+                  )}
+                  {section !== 'procedures' &&
+                    !rows.length &&
+                    !(section === 'requirements' && publishedRules.length) && (
+                      <p className={css.empty}>
+                        {
+                          {
+                            requirements: '暂无已生效的执行要求。',
+                            procedures: '暂无已生效的执行流程。',
+                            references: '暂无已引用的参考资料。',
+                          }[section]
+                        }
+                      </p>
+                    )}
+                </>
               )}
-          </section>
-        </div>
+            </TabsContent>
+          ))}
+        </Tabs>
       </section>
     </div>
   );
@@ -452,7 +446,7 @@ function ContentItem({
           <h4>
             {source.referenceFile && !procedure ? (
               <Button
-                size="sm"
+                variant="outline"
                 className={css.file}
                 type="button"
                 onClick={() => onPreview(source.referenceFile!)}
@@ -484,9 +478,8 @@ function ContentItem({
           source.canMaintain &&
           source.ownership?.scope === 'personal' && (
             <Button
-              size="sm"
+              variant="outline"
               type="button"
-              className={css.action}
               aria-label={`AI调整${source.title}`}
               onClick={() => onPrepare(source)}
             >

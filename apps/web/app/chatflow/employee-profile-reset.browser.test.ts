@@ -8,6 +8,10 @@ import type {
   Browser,
   Locator,
 } from '../../../worker/node_modules/playwright-core/index.js';
+import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -59,6 +63,7 @@ suite('U1 Rice reset controlled presentation', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -168,7 +173,7 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(
           await trigger.evaluate((node) => {
             const probe = document.createElement('span');
-            probe.style.color = 'var(--ar-link)';
+            probe.style.color = 'var(--ar-text)';
             document.body.append(probe);
             const expected = getComputedStyle(probe).color;
             probe.remove();
@@ -181,8 +186,10 @@ suite('U1 Rice reset controlled presentation', () => {
           '人设重置后，记忆、技能和工作场景依然保留。',
         ]);
         expect(await dialog.getByRole('list').count()).toBe(0);
-        const geometry = await dialog.evaluate((node) => {
-          const bounds = node.getBoundingClientRect();
+        const geometry = await measureFixedDialog(dialog, {
+          simulateClassicScrollbar: width >= 600,
+        });
+        const appearance = await dialog.evaluate((node) => {
           const title = getComputedStyle(node.querySelector('h2')!);
           const text = getComputedStyle(node.querySelector('p')!);
           const paint = getComputedStyle(node);
@@ -192,10 +199,6 @@ suite('U1 Rice reset controlled presentation', () => {
           const token = getComputedStyle(probe).color;
           probe.remove();
           return {
-            left: bounds.left,
-            right: document.documentElement.clientWidth - bounds.right,
-            width: bounds.width,
-            viewport: document.documentElement.clientWidth,
             title: [title.fontSize, title.lineHeight, title.fontWeight],
             text: [text.fontSize, text.lineHeight],
             color: paint.color,
@@ -204,26 +207,27 @@ suite('U1 Rice reset controlled presentation', () => {
             radius: paint.borderRadius,
           };
         });
-        expect(geometry.title).toEqual(['20px', '28px', '600']);
-        expect(geometry.text).toEqual(['15px', '26px']);
-        expect(geometry.color).toBe(geometry.token);
-        expect(geometry.background).not.toMatch(/rgba\([^)]*, 0\)/);
+        expect(appearance.title).toEqual(['20px', '28px', '600']);
+        expect(appearance.text).toEqual(['15px', '26px']);
+        expect(appearance.color).toBe(appearance.token);
+        expect(appearance.background).not.toMatch(/rgba\([^)]*, 0\)/);
+        expect(await dialog.getAttribute('data-size')).toBe('confirm');
         expect(geometry.width).toBe(
-          width === 390 ? geometry.viewport - 40 : 408,
+          width === 390 ? geometry.viewportWidth - 32 : 528,
         );
-        if (width === 390) {
-          expect(geometry.left).toBe(20);
-          expect(geometry.right).toBe(20);
-          expect(geometry.radius).toBe('20px');
-          const actions = await dialog.locator('footer button').all();
-          const first = await actions[0]!.boundingBox();
-          const second = await actions[1]!.boundingBox();
-          expect(first).not.toBeNull();
-          expect(second).not.toBeNull();
-          expect(first!.width).toBe(second!.width);
-          expect(first!.height).toBeGreaterThanOrEqual(44);
-          expect(second!.height).toBeGreaterThanOrEqual(44);
-        }
+        expect(geometry.left).toBeCloseTo(geometry.right, 0);
+        expect(appearance.radius).toBe('28px');
+        const actions = await dialog.locator('footer button').all();
+        expect(
+          await actions[0]?.evaluate(
+            (node) => getComputedStyle(node, '::before').height,
+          ),
+        ).toBe('32px');
+        expect(
+          await actions[1]?.evaluate(
+            (node) => getComputedStyle(node, '::before').height,
+          ),
+        ).toBe('36px');
         await focusedWithin(dialog);
         await dialog.screenshot({
           path: resolve(
@@ -249,17 +253,22 @@ suite('U1 Rice reset controlled presentation', () => {
         expect(await success.locator('header button').count()).toBe(1);
         const back = await success.locator('header button').boundingBox();
         expect(back).not.toBeNull();
-        expect(back!.width).toBe(width === 390 ? 40 : 36);
-        expect(back!.height).toBe(width === 390 ? 40 : 36);
-        const box = await success.boundingBox();
-        expect(box).not.toBeNull();
-        expect(box!.width).toBe(width === 390 ? geometry.viewport : 552);
-        if (width === 390) {
-          expect(box!.x).toBe(0);
-          expect(box!.y).toBe(0);
-          expect(box!.height).toBe(844);
-        }
-        await focusedWithin(success);
+        expect(back!.width).toBe(width === 390 ? 44 : 32);
+        expect(back!.height).toBe(width === 390 ? 44 : 32);
+        const box = await measureFixedDialog(success, {
+          simulateClassicScrollbar: width >= 600,
+        });
+        expect(await success.getAttribute('data-size')).toBe('default');
+        expect(box.width).toBe(width === 390 ? box.viewportWidth - 32 : 560);
+        expect(box.left).toBeCloseTo((box.viewportWidth - box.width) / 2, 0);
+        expect(box.top).toBeGreaterThanOrEqual(16);
+        await expect
+          .poll(() =>
+            success
+              .locator('footer button')
+              .evaluate((node) => node === document.activeElement),
+          )
+          .toBe(true);
         await success.screenshot({
           path: resolve(
             evidence,
@@ -376,6 +385,13 @@ suite('U1 Rice reset controlled presentation', () => {
       expect(await dialog.getByRole('alert').textContent()).toBe(
         '恢复失败，请重试。',
       );
+      await expect
+        .poll(() =>
+          dialog
+            .getByRole('button', { name: '取消', exact: true })
+            .evaluate((node) => node === document.activeElement),
+        )
+        .toBe(true);
       expect(
         await f.page.getByRole('dialog', { name: '恢复完成' }).count(),
       ).toBe(0);
