@@ -18,6 +18,7 @@ import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 import {
   assertDEntryAccountHostWriter,
   withDEntryAccountReadPublication,
+  type DEntryAccountReadBudget,
 } from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
@@ -173,6 +174,7 @@ type HistoryRoot = Pick<
 type CheckHistoryDelivery = () => void;
 
 type TeamRead = {
+  budget?: DEntryAccountReadBudget;
   targetThreadId?: string;
   directoryRoots?: DEntryAccountDirectory['roots'];
   write?(
@@ -181,6 +183,12 @@ type TeamRead = {
     assertLive: CheckHistoryDelivery,
   ): void;
 };
+
+export class DEntryDelegationHistoryUnavailable extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
 
 function assertAccountHistoryContext(
   context: RequestContext,
@@ -254,6 +262,7 @@ export async function publishDEntryAccountHistoryCatalog(
   directory: DEntryAccountDirectory['roots'],
   signal: AbortSignal,
   write: (roots: ReadonlySet<string>, assertLive: CheckHistoryDelivery) => void,
+  budget?: DEntryAccountReadBudget,
 ) {
   assertAccountHistoryContext(context, host);
   return withDEntryAccountReadPublication(
@@ -279,7 +288,7 @@ export async function publishDEntryAccountHistoryCatalog(
         write(roots, assertLive);
       });
     },
-    { repeatableRead: true },
+    { repeatableRead: true, budget },
   );
 }
 
@@ -292,7 +301,7 @@ export async function readDEntryDelegationTeam(
   signal: AbortSignal,
   read?: TeamRead,
 ) {
-  const deny = () => new DataAccessError('authorization_denied');
+  const deny = () => new DEntryDelegationHistoryUnavailable();
   assertAccountHistoryContext(context, host);
   return withDEntryAccountReadPublication(
     getDatabase(),
@@ -447,7 +456,7 @@ export async function readDEntryDelegationTeam(
         if (
           !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
         )
-          throw deny();
+          throw new DataAccessError('authorization_denied');
 
         // Both team roots and ordinary roots must still exist at write time.
         const required = [selected, lead, ...tasks];
@@ -470,6 +479,6 @@ export async function readDEntryDelegationTeam(
       } else (await historyDeliveryCheck(tx, context, host, check))();
       return board;
     },
-    { repeatableRead: true },
+    { repeatableRead: true, budget: read?.budget },
   );
 }

@@ -22,7 +22,9 @@ import type {
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
 import {
+  createDEntryAccountReadBudget,
   DataAccessError,
+  DEntryDelegationHistoryUnavailable,
   readDEntryAccountDirectory,
   readDEntryDelegationTeam,
   publishDEntryAccountHistoryCatalog,
@@ -2216,7 +2218,10 @@ export function createProductionAccountCarrier(
                   )
                     accountResponseGuard.set(reply, {
                       async publish(write, final) {
-                        const active = AbortSignal.any([signal, final]);
+                        const budget = createDEntryAccountReadBudget(
+                          AbortSignal.any([signal, final]),
+                        );
+                        const active = budget.signal;
                         const focused = AbortSignal.any([
                           active,
                           selectedFocus,
@@ -2273,6 +2278,7 @@ export function createProductionAccountCarrier(
                               selectedRoot.threadId,
                               focused,
                               {
+                                budget,
                                 directoryRoots: ordinary.roots,
                                 write(board, locked, assertLive) {
                                   focused.throwIfAborted();
@@ -2299,7 +2305,16 @@ export function createProductionAccountCarrier(
                             );
                             return;
                           } catch (error) {
-                            if (published) throw error;
+                            if (
+                              published ||
+                              !budget.canStart() ||
+                              (!(focused.aborted && error === focused.reason) &&
+                                !(
+                                  error instanceof
+                                  DEntryDelegationHistoryUnavailable
+                                ))
+                            )
+                              throw error;
                           }
                         }
                         // Losing the independent team proof must not suppress
@@ -2312,6 +2327,7 @@ export function createProductionAccountCarrier(
                           active,
                           (locked, assertLive) =>
                             publish(ordinary.roots, locked, assertLive),
+                          budget,
                         );
                       },
                       release() {},

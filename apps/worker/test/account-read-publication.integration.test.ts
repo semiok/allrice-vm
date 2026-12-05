@@ -14,11 +14,13 @@ import {
   createDEntryCutoverGateStore,
   createEmployeeInstance,
   createSession,
+  DEntryAccountHostFenceError,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   publishDEntryAccountHistoryCatalog,
   readDEntryDelegationTeam,
 } from '@allrice/database';
+import { changeSubagentPlugin } from '@allrice/database/subagent-plugin';
 import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
 import {
   afterAll,
@@ -30,6 +32,7 @@ import {
   type MockInstance,
 } from 'vitest';
 import * as database from '../../../packages/database/src/core/client.ts';
+import * as authority from '../../../packages/database/src/d-entry-authority.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
@@ -202,7 +205,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       const service = createAccountHostReverseService(entries, native, handler);
       async function reverse(
-        command: 'read-ant-collab-grant' | 'watch-tool-grants',
+        command:
+          'read-ant-collab-grant' | 'read-subagent-grant' | 'watch-tool-grants',
         signal: AbortSignal,
       ) {
         const request = new IncomingMessage(new Socket());
@@ -331,6 +335,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           writes,
           async run() {
             await reverse.run();
+            expect(reverse.end).toHaveBeenCalledOnce();
             const [head] = reverse.end.mock.calls;
             if (head) writes.push(JSON.parse(String(head[0])));
           },
@@ -365,7 +370,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ...f.db.options,
               connection: {
                 ...f.db.options.connection,
-                // Exercise a real serialization failure on exact-job reads too.
+                // Directory reads retain RR and exact reads opt into RC.
                 default_transaction_isolation: 'repeatable read',
               },
             },
@@ -375,15 +380,46 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         useDatabase.mockReturnValue(readDb);
         const failures: string[] = [];
         let onConflict: (() => Promise<void>) | undefined;
+        let injectSerializationFailure = false;
         const begin = readDb.begin;
-        vi.spyOn(readDb, 'begin').mockImplementation(((...args: unknown[]) =>
-          (Reflect.apply(begin, readDb, args) as Promise<unknown>).catch(
-            async (error: { code?: string }) => {
-              if (error.code) failures.push(error.code);
-              if (error.code === '55P03') await onConflict?.();
-              throw error;
-            },
-          )) as typeof begin);
+        type Read = Parameters<typeof begin>[1];
+        const transactions = vi.spyOn(readDb, 'begin').mockImplementation(((
+          ...args: unknown[]
+        ) => {
+          const read = args.pop() as Read;
+          const throughHost = (tx: Parameters<Read>[0]) =>
+            read(
+              new Proxy(tx, {
+                apply(target, receiver, queryArgs) {
+                  const query = Reflect.apply(target, receiver, queryArgs);
+                  if (
+                    !injectSerializationFailure ||
+                    !String(queryArgs[0]?.[0]).startsWith(
+                      'select phase from allrice_d_entry_account_hosts',
+                    )
+                  )
+                    return query;
+                  // RC naturally sees the new row version after the writer
+                  // commits. Inject the SQLSTATE on the same barrier to test
+                  // the exact-job path's whole-transaction restart too.
+                  return Promise.resolve(query).then(async () => {
+                    injectSerializationFailure = false;
+                    await tx`do $$ begin raise serialization_failure; end $$`;
+                  });
+                },
+              }),
+            );
+          return (
+            Reflect.apply(begin, readDb, [
+              ...args,
+              throughHost,
+            ]) as Promise<unknown>
+          ).catch(async (error: { code?: string }) => {
+            if (error.code) failures.push(error.code);
+            if (error.code === '55P03') await onConflict?.();
+            throw error;
+          });
+        }) as typeof begin);
         try {
           for (const path of paths) {
             failures.length = 0;
@@ -395,6 +431,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               undefined,
               mode !== 'release-before-timeout',
             );
+            const before = transactions.mock.calls.length;
+            injectSerializationFailure =
+              mode === '40001' && (path === 'grant' || path === 'renewal');
             const save = read.run();
             void save.catch(() => {});
             if (mode === '55P03')
@@ -423,6 +462,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(failures).toEqual(
                 mode === 'release-before-timeout' ? [] : [mode],
               );
+              expect(transactions.mock.calls.length - before).toBe(
+                mode === 'release-before-timeout' ? 1 : 2,
+              );
             } finally {
               onConflict = undefined;
               active.abort();
@@ -444,8 +486,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ['catalog', 'generation'],
       ['grant', 'job'],
       ['grant', 'membership'],
+      ['grant', 'archive'],
       ['renewal', 'job'],
       ['renewal', 'membership'],
+      ['renewal', 'archive'],
     ] as const)(
       'publishes no %s bytes when %s changes first',
       async (path, revocation) => {
@@ -461,6 +505,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           else if (revocation === 'generation')
             await tx`update allrice_d_entry_account_hosts set generation=${randomUUID()}
             where person_id=${f.host.personId}`;
+          else if (revocation === 'archive')
+            await tx`update allrice_chat_sessions set archived_at=clock_timestamp()
+            where id=${f.root.threadId}`;
           else
             await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
             where person_id=${f.host.personId}`;
@@ -470,7 +517,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         try {
           await lock.waiting();
           await lock.release();
-          await expect(attempted).rejects.toBeInstanceOf(Error);
+          if (path === 'grant')
+            await expect(attempted).rejects.toMatchObject({ code: 'DENIED' });
+          else if (revocation === 'job' || revocation === 'generation')
+            await expect(attempted).rejects.toBeInstanceOf(
+              DEntryAccountHostFenceError,
+            );
+          else
+            await expect(attempted).rejects.toMatchObject({
+              code: 'authorization_denied',
+            });
           expect(read.writes).toHaveLength(start);
           if (path === 'grant') expect(read.end).not.toHaveBeenCalled();
         } finally {
@@ -482,10 +538,257 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       15_000,
     );
 
+    it.each(['grant', 'renewal'] as const)(
+      'orders %s against an independent root archive',
+      async (path) => {
+        const f = await setup();
+        const active = new AbortController();
+        const read = await publication(f, path, active.signal);
+        const count = read.writes.length;
+        const locked = deferred<number>();
+        const finish = deferred<void>();
+        const archive = f.db.begin(async (tx) => {
+          await tx`update allrice_chat_sessions set archived_at=clock_timestamp()
+            where id=${f.root.threadId}`;
+          const [row] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          locked.resolve(row!.pid);
+          await finish.promise;
+        });
+        const pid = await locked.promise;
+        const reading = read.run();
+        void reading.catch(() => {});
+        try {
+          await expect
+            .poll(
+              async () =>
+                (
+                  await f.db`select pid from pg_stat_activity
+              where query like '%select a.employee_id from allrice_chat_sessions%'
+                and ${pid}=any(pg_blocking_pids(pid))`
+                ).length,
+            )
+            .toBe(1);
+          expect(read.writes).toHaveLength(count);
+          finish.resolve();
+          await archive;
+          await expect(reading).rejects.toMatchObject({
+            code: path === 'grant' ? 'DENIED' : 'authorization_denied',
+          });
+          expect(read.writes).toHaveLength(count);
+          if (path === 'grant') expect(read.end).not.toHaveBeenCalled();
+        } finally {
+          active.abort();
+          finish.resolve();
+          await Promise.allSettled([archive, reading, read.stream]);
+        }
+      },
+    );
+
+    it('sees the first Subagent uninstall even when the pool defaults to RR', async () => {
+      const f = await setup();
+      const active = new AbortController();
+      const probe = await f.reverse('read-subagent-grant', active.signal);
+      await probe.run();
+      expect(JSON.parse(String(probe.end.mock.calls[0]![0]))).toEqual({
+        epoch: '00000000-0000-4000-8000-000000000001',
+      });
+      const readDb = database.createDedicatedDatabase({
+        options: {
+          ...f.db.options,
+          connection: {
+            ...f.db.options.connection,
+            default_transaction_isolation: 'repeatable read',
+          },
+        },
+      });
+      const reverse = await f.reverse('read-subagent-grant', active.signal);
+      const lock = await holdHost(f, undefined, false);
+      useDatabase.mockReturnValue(readDb);
+      const reading = reverse.run();
+      void reading.catch(() => {});
+      try {
+        await lock.waiting();
+        await changeSubagentPlugin(
+          f.context,
+          {
+            ...f.root,
+            employeeRevision: f.root.preset.employeeRevision,
+            employeeVersionId: f.root.preset.employeeVersionId,
+          },
+          { operation: 'uninstall', revision: 0 },
+          active.signal,
+          f.db,
+        );
+        await lock.release();
+        await reading;
+        expect(reverse.end).toHaveBeenCalledOnce();
+        expect(JSON.parse(String(reverse.end.mock.calls[0]![0]))).toEqual({
+          epoch: null,
+        });
+      } finally {
+        active.abort();
+        await lock.release();
+        await Promise.allSettled([reading]);
+        useDatabase.mockReturnValue(f.db);
+        await readDb.end({ timeout: 2 });
+      }
+    });
+
+    it('does not publish after a marker outlives its business connection', async () => {
+      const f = await setup();
+      const active = new AbortController();
+      const applicationName = 'authority-liveness-' + randomUUID();
+      const readDb = database.createDedicatedDatabase({
+        options: {
+          ...f.db.options,
+          connection: {
+            ...f.db.options.connection,
+            application_name: applicationName,
+          },
+        },
+      });
+      const finalProbe = vi.fn();
+      const callbackFinished = deferred<void>();
+      const originalBegin = readDb.begin.bind(readDb);
+      vi.spyOn(readDb, 'begin').mockImplementation(((
+        read: Parameters<typeof originalBegin>[1],
+      ) =>
+        originalBegin(async (tx) => {
+          try {
+            return await read(
+              new Proxy(tx, {
+                apply(target, receiver, args) {
+                  if (args[0]?.[0] === 'select 1') finalProbe();
+                  return Reflect.apply(target, receiver, args);
+                },
+              }),
+            );
+          } finally {
+            callbackFinished.resolve();
+          }
+        }).catch(async (error: unknown) => {
+          // Withhold the begin rejection until the marker resumes the original
+          // callback. The socket may die before its close event fences delivery.
+          await callbackFinished.promise;
+          throw error;
+        })) as typeof originalBegin);
+      const reachedMarker = deferred<void>();
+      const confirmMarker = deferred<void>();
+      const subscribe = authority.subscribeDEntryScopedChanges;
+      const observe = vi
+        .spyOn(authority, 'subscribeDEntryScopedChanges')
+        .mockImplementation(async (...args) => {
+          const feed = await subscribe(...args);
+          return {
+            ...feed,
+            async throughCommit(signal) {
+              await feed.throughCommit(signal);
+              reachedMarker.resolve();
+              await confirmMarker.promise;
+            },
+          };
+        });
+      const reverse = await f.reverse('watch-tool-grants', active.signal);
+      useDatabase.mockReturnValue(readDb);
+      const watch = reverse.run();
+      void watch.catch(() => {});
+      try {
+        await reachedMarker.promise;
+        const [backend] = await f.db<{ pid: number }[]>`
+          select pid from pg_stat_activity where application_name=${applicationName}
+            and state='idle in transaction' and datname=current_database()`;
+        expect(backend).toBeDefined();
+        await expect(
+          f.db`select pg_terminate_backend(${backend!.pid},1000) as ended`,
+        ).resolves.toEqual([{ ended: true }]);
+        confirmMarker.resolve();
+        await expect(watch).rejects.toMatchObject({
+          code: expect.stringMatching(/^(CONNECTION_CLOSED|57P01)$/),
+        });
+        expect(finalProbe).toHaveBeenCalledOnce();
+        expect(reverse.frames).toEqual([]);
+      } finally {
+        active.abort();
+        confirmMarker.resolve();
+        await Promise.allSettled([watch]);
+        observe.mockRestore();
+        useDatabase.mockReturnValue(f.db);
+        await readDb.end({ timeout: 2 });
+      }
+    });
+
+    it('bounds pool checkout and fences the late transaction callback', async () => {
+      const f = await setup();
+      const readDb = database.createDedicatedDatabase(f.db, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 1_500,
+      });
+      const held = deferred<void>();
+      const release = deferred<void>();
+      const occupation = readDb.begin(async () => {
+        held.resolve();
+        await release.promise;
+      });
+      await held.promise;
+      useDatabase.mockReturnValue(readDb);
+      const active = AbortSignal.timeout(80);
+      const read = await publication(f, 'catalog', active);
+      const transactions = vi.spyOn(readDb, 'begin');
+      const result = read.run();
+      void result.catch(() => {});
+      try {
+        let rejected: unknown;
+        void result.catch((error: unknown) => {
+          rejected = error;
+        });
+        await vi.waitFor(
+          () => {
+            expect(active.aborted).toBe(true);
+            expect(rejected).toBe(active.reason);
+          },
+          { timeout: 700 },
+        );
+        expect(transactions).toHaveBeenCalledOnce();
+        release.resolve();
+        await occupation;
+        // The driver's late checkout and rollback must leave the slot reusable.
+        await expect(readDb`select 1 as ready`).resolves.toEqual([
+          { ready: 1 },
+        ]);
+        expect(read.writes).toEqual([]);
+      } finally {
+        release.resolve();
+        await Promise.allSettled([occupation, result]);
+        useDatabase.mockReturnValue(f.db);
+        await readDb.end({ timeout: 2 });
+      }
+    });
+
+    it('refuses exact-job grant bytes when the cutover gate closes', async () => {
+      const f = await setup();
+      const signal = new AbortController().signal;
+      const reverse = await f.reverse('read-ant-collab-grant', signal);
+      const [open] = await f.db<
+        { value: unknown }[]
+      >`delete from allrice_settings
+        where scope_type='system' and key='d_entry_account_cutover' returning value`;
+      try {
+        await expect(reverse.run()).rejects.toMatchObject({ code: 'DENIED' });
+        expect(reverse.end).not.toHaveBeenCalled();
+      } finally {
+        await f.db`insert into allrice_settings(scope_type,key,value) values
+          ('system','d_entry_account_cutover',${JSON.stringify(open!.value)}::jsonb)`;
+      }
+    });
+
     it('does not reopen after the caller deadline', async () => {
       const f = await setup();
       const active = new AbortController();
       const read = await publication(f, 'catalog', active.signal);
+      const transactions = vi.spyOn(f.db, 'begin');
       const timeout = new DOMException('Caller deadline', 'TimeoutError');
       const lock = await holdHost(f);
       const attempted = read.run();
@@ -496,10 +799,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await lock.release();
         await expect(attempted).rejects.toBe(timeout);
         expect(read.writes).toEqual([]);
+        expect(transactions).toHaveBeenCalledOnce();
       } finally {
         active.abort(timeout);
         await lock.release();
         await Promise.allSettled([attempted]);
+        transactions.mockRestore();
       }
     });
 

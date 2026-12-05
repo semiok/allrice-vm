@@ -114,7 +114,7 @@ export type AccountHostReverseCall = {
     transaction?: { elapsedMs: number; deadlineMs: number },
   ): void;
   guestReadFailure(error: unknown): unknown;
-  verify(active: AbortSignal): Promise<void>;
+  verify(active: AbortSignal, leaseReadHeld?: true): Promise<void>;
 };
 
 export type AccountHostCapabilityHandler = (
@@ -266,7 +266,7 @@ export function createAccountHostReverseService(
         const checking = AbortSignal.any([active, entry.stop.signal]);
         return awaitAccountAuthorityRead(checking, () => read(checking));
       };
-      const verify = async (active: AbortSignal) => {
+      const verify = async (active: AbortSignal, leaseReadHeld?: true) => {
         if (waitsForReadAuthority)
           return readWithCurrentHost(active, (checking) =>
             assertExact(
@@ -274,7 +274,7 @@ export function createAccountHostReverseService(
               checking,
               true,
               job.jobId,
-              body.command === 'watch-tool-grants'
+              body.command === 'watch-tool-grants' && !leaseReadHeld
                 ? { toolLeaseId: body.args.id }
                 : undefined,
             ),

@@ -125,10 +125,11 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       (roots: { threadId: string }[]) =>
         new Set(roots.map(({ threadId }) => threadId)),
     );
-    vi.spyOn(database, 'publishDEntryAccountHistoryCatalog').mockImplementation(
-      async (_context, _host, roots, signal, write) =>
+    const publishDirectory = vi
+      .spyOn(database, 'publishDEntryAccountHistoryCatalog')
+      .mockImplementation(async (_context, _host, roots, signal, write) =>
         write(lockDirectory(roots), () => signal.throwIfAborted()),
-    );
+      );
     const liveBoard: typeof database.readDEntryDelegationTeam = async (
       _context,
       _host,
@@ -290,6 +291,43 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       expect(await publish(initialCatalog)).toMatchObject({
         result: { value: { items: [...allowedRows.slice(0, 2), child] } },
       });
+      if (cross) {
+        const calls = publishDirectory.mock.calls.length;
+        const conflict = Object.assign(Error('fixture lock conflict'), {
+          code: '55P03',
+        });
+        const busy = await catalog();
+        roster.mockRejectedValueOnce(conflict);
+        await expect(publish(busy)).rejects.toBe(conflict);
+        expect(publishDirectory).toHaveBeenCalledTimes(calls);
+
+        const denied = new database.DEntryDelegationHistoryUnavailable();
+        const exhausted = await catalog();
+        roster.mockImplementationOnce(
+          async (_context, _host, _thread, _signal, read) => {
+            read!.budget!.start();
+            read!.budget!.start();
+            throw denied;
+          },
+        );
+        await expect(publish(exhausted)).rejects.toBe(denied);
+        expect(publishDirectory).toHaveBeenCalledTimes(calls);
+
+        const withdrawn = await catalog();
+        roster.mockImplementationOnce(
+          async (_context, _host, _thread, _signal, read) => {
+            read!.budget!.start();
+            throw denied;
+          },
+        );
+        expect(await publish(withdrawn)).toMatchObject({
+          result: { value: { items: [allowedRows[0], child] } },
+        });
+        expect(publishDirectory).toHaveBeenCalledTimes(calls + 1);
+        expect(publishDirectory.mock.lastCall?.at(-1)).toBe(
+          roster.mock.lastCall?.[4]?.budget,
+        );
+      }
       const pendingHistory = await teamHistory();
       const pendingCatalog = await catalog();
       expect(accountResponseGuard.get(pendingHistory)).toBeDefined();

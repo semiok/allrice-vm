@@ -177,6 +177,7 @@ export function createAccountHostCapabilityHandler(
               response.end(payload);
             });
           },
+          { waitForHost: verify },
         ).catch((error: unknown) => {
           const elapsedMs = Math.round(performance.now() - transactionStarted);
           if (response.headersSent) {

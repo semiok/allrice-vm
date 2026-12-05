@@ -80,9 +80,12 @@ function epoch(state: Setting, employee: Employee) {
 export async function readSubagentPluginGrant(
   tx: TransactionSql,
   employee: Employee,
-  lock = false,
+  lock: boolean | 'bounded' = false,
 ) {
-  if (lock) {
+  if (lock === 'bounded') {
+    // The read publication has already set a local lock timeout.
+    await tx`select pg_advisory_xact_lock_shared(hashtextextended(${lockKey(employee)},0))`;
+  } else if (lock) {
     const [row] = await tx<{ held: boolean }[]>`
       select pg_try_advisory_xact_lock_shared(hashtextextended(${lockKey(employee)},0)) as held`;
     if (!row?.held) throw new SubagentPluginReadBusy();

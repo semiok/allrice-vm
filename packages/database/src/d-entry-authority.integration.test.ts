@@ -171,5 +171,32 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
       });
     }, 15_000);
+
+    it('invalidates the feed when a sent marker cannot be observed by its deadline', async () => {
+      await withMarkerBarrier(async ({ feed, waitingPid, markers }) => {
+        const signal = new AbortController().signal;
+        const lost = vi.fn();
+        const detach = await feed.subscribe({ changed: vi.fn(), lost }, signal);
+        try {
+          const result = expect(
+            feed.observeThroughCommit(signal),
+          ).rejects.toThrow('D_ENTRY_AUTHORITY_FENCE_TIMEOUT');
+          await waitingPid();
+          const queued = expect(
+            feed.observeThroughCommit(signal),
+          ).rejects.toThrow('D_ENTRY_AUTHORITY_FENCE_TIMEOUT');
+          await Promise.all([result, queued]);
+          expect(lost).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              message: 'D_ENTRY_AUTHORITY_FENCE_TIMEOUT',
+            }),
+          );
+          expect(feed.available).toBe(false);
+          expect(await markers()).toEqual([]);
+        } finally {
+          detach();
+        }
+      });
+    }, 10_000);
   },
 );

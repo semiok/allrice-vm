@@ -212,6 +212,42 @@ export function isDEntryAccountReadConflict(error: unknown) {
   );
 }
 
+/** A Team publication and its ordinary fallback share one caller deadline
+ * and at most two transactions. */
+export function createDEntryAccountReadBudget(signal: AbortSignal) {
+  const deadline = performance.now() + readPublicationMs;
+  const active = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(readPublicationMs),
+  ]);
+  let transactions = 0;
+  return {
+    signal: active,
+    remaining() {
+      active.throwIfAborted();
+      const ms = Math.ceil(deadline - performance.now());
+      if (ms <= 0)
+        throw new DOMException('Account read deadline', 'TimeoutError');
+      return ms;
+    },
+    canStart() {
+      return (
+        transactions < 2 && !active.aborted && deadline > performance.now()
+      );
+    },
+    start() {
+      const ms = this.remaining();
+      if (transactions >= 2) throw Error('D_ENTRY_ACCOUNT_READ_BUDGET_USED');
+      transactions++;
+      return ms;
+    },
+  };
+}
+
+export type DEntryAccountReadBudget = ReturnType<
+  typeof createDEntryAccountReadBudget
+>;
+
 /** Rebuild one read publication on a fresh snapshot after contention. The
  * callback must put its first externally visible write behind publish(). */
 export async function withDEntryAccountReadPublication<T>(
@@ -225,24 +261,23 @@ export async function withDEntryAccountReadPublication<T>(
       publish(write: () => void): void;
     },
   ) => Promise<T>,
-  options?: { repeatableRead: true },
+  options?: {
+    repeatableRead?: true;
+    budget?: DEntryAccountReadBudget;
+    waitForHost?: (signal: AbortSignal) => Promise<void>;
+  },
 ): Promise<T> {
-  const deadline = performance.now() + readPublicationMs;
-  const timeout = new DOMException('Account read deadline', 'TimeoutError');
-  const active = AbortSignal.any([
-    signal,
-    AbortSignal.timeout(readPublicationMs),
-  ]);
-  function remaining(current: AbortSignal) {
+  const budget = options?.budget ?? createDEntryAccountReadBudget(signal);
+  const active = AbortSignal.any([signal, budget.signal]);
+  const remaining = (current: AbortSignal) => {
     current.throwIfAborted();
-    const ms = Math.ceil(deadline - performance.now());
-    if (ms <= 0) throw timeout;
-    return ms;
-  }
-  for (let attempt = 0; ; attempt++) {
+    return budget.remaining();
+  };
+  for (;;) {
+    active.throwIfAborted();
     // PG measures transaction_timeout from BEGIN. Anchor the server duration
     // before checkout so our publication deadline cannot outlive its locks.
-    const transactionMs = remaining(active);
+    const transactionMs = budget.start();
     const settled = new AbortController();
     const current = AbortSignal.any([active, settled.signal]);
     let published = false;
@@ -250,6 +285,11 @@ export async function withDEntryAccountReadPublication<T>(
       remaining(current);
     };
     const run = async (tx: TransactionSql) => {
+      check();
+      // Exact job reads must see settings committed before their row or
+      // advisory lock was acquired, including the first Subagent uninstall.
+      if (!options?.repeatableRead)
+        await tx`set transaction isolation level read committed`;
       const ms = remaining(current);
       await tx`select set_config('lock_timeout', ${String(Math.min(ms, 500))}, true),
                       set_config('statement_timeout', ${String(ms)}, true),
@@ -266,20 +306,34 @@ export async function withDEntryAccountReadPublication<T>(
         },
       });
     };
+    // A queued BEGIN is still owned by the driver after cancellation.
+    // If checkout happens later, run() fences it before reading any data.
+    let abort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => {
+        if (!published) reject(active.reason);
+      };
+      active.addEventListener('abort', abort, { once: true });
+    });
     try {
-      const result = await (options?.repeatableRead
+      const operation = options?.repeatableRead
         ? sql.begin('isolation level repeatable read', run)
-        : sql.begin(run));
+        : sql.begin(run);
+      const result = await Promise.race([operation, cancelled]);
       if (!published) check();
       return result as T;
     } catch (error) {
       // A disconnect can reject begin before an asynchronous callback ends.
       // Its old authority must not publish after the transaction has failed.
       settled.abort(error);
-      if (published || attempt > 0 || !isDEntryAccountReadConflict(error))
-        throw error;
+      if (published) throw error;
       remaining(active);
+      if (!budget.canStart()) throw error;
+      if (error instanceof DEntryAccountHostLeaseBusy && options?.waitForHost)
+        await options.waitForHost(active);
+      else if (!isDEntryAccountReadConflict(error)) throw error;
     } finally {
+      active.removeEventListener('abort', abort);
       settled.abort();
     }
   }

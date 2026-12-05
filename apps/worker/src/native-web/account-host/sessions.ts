@@ -91,7 +91,11 @@ export function readAccountGuestTeamGrant(
 ) {
   if (session.parentNativeSessionId !== null) throw denied();
   const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
-    await assertDEntryA2WriteOpen(tx, session);
+    await assertDEntryA2WriteOpen(
+      tx,
+      session,
+      transaction && { pinRoot: true },
+    );
     // Keep the user's opt-in while the receiver is running a delegated turn.
     const blocked = forExecution && (await hasActiveDelegation(tx, session));
     const epoch = await readTeamTaskPluginGrant(tx, session, !!transaction);
@@ -108,11 +112,21 @@ export function readAccountGuestSubagentGrant(
   transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
 ) {
   const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
-    await assertDEntryA2WriteOpen(tx, session);
+    await assertDEntryA2WriteOpen(
+      tx,
+      session,
+      transaction && { pinRoot: true },
+    );
     // An A4 Team delivery or return reserves a delegation Run. A native
     // subagent can wake the root after that Run's turn has ended.
     if (await hasActiveDelegation(tx, session)) return { epoch: null };
-    return { epoch: await readSubagentPluginGrant(tx, session, !!transaction) };
+    return {
+      epoch: await readSubagentPluginGrant(
+        tx,
+        session,
+        transaction ? 'bounded' : false,
+      ),
+    };
   };
   return transaction ? read(transaction) : getDatabase().begin(read);
 }

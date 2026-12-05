@@ -174,7 +174,7 @@ export function notifyAccountToolGrantTaskWake(entry: Entry, taskId?: string) {
 }
 
 export async function streamAccountToolGrants(
-  { entry, job, origin, id, receivedAt }: AccountHostReverseCall,
+  { entry, job, origin, id, receivedAt, verify }: AccountHostReverseCall,
   response: ServerResponse,
   active: AbortSignal,
 ) {
@@ -221,9 +221,9 @@ export async function streamAccountToolGrants(
   };
   peers.get(id)?.stop.abort();
   peers.set(id, observer);
-  const send = (frame: AccountToolLeaseFrame) => {
+  const send = (frame: string) => {
     signal.throwIfAborted();
-    if (!response.write(JSON.stringify(frame) + '\n'))
+    if (!response.write(frame))
       stop.abort(Error('D_ENTRY_ACCOUNT_TOOL_LEASE_BACKPRESSURE'));
     signal.throwIfAborted();
   };
@@ -277,7 +277,7 @@ export async function streamAccountToolGrants(
       const before = revision;
       const began = performance.now();
       if (began >= activeUntil) {
-        send({ type: 'heartbeat' });
+        send('{"type":"heartbeat"}\n');
         await sleep(accountToolLeaseHeartbeatMs);
         continue;
       }
@@ -300,7 +300,7 @@ export async function streamAccountToolGrants(
               'dispatch',
             );
             if (employee?.workspaceId !== binding.workspaceId) throw denied();
-            await assertDEntryA2WriteOpen(tx, binding);
+            await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true });
             const delegated = await readActiveDelegationTask(tx, binding);
             const delegationActive = delegated !== undefined;
             const team = await tx
@@ -310,7 +310,7 @@ export async function streamAccountToolGrants(
               ? null
               : await tx
                   .savepoint((read) =>
-                    readSubagentPluginGrant(read, binding, true),
+                    readSubagentPluginGrant(read, binding, 'bounded'),
                   )
                   .catch(optionalProjection);
             // Cold clients recover legacy report origins in this opening
@@ -333,42 +333,45 @@ export async function streamAccountToolGrants(
                     order by position desc limit ${accountTeamReturnNoticeLimit + 1}`,
                   )
                   .catch(optionalProjection);
-            // The Host read pin excludes A4 writers and the Subagent advisory
-            // lock excludes setting changes even without a corresponding NOTIFY.
-            await scoped!.throughCommit(locked);
-            check();
-            if (entry.job !== job || entry.unpublished) throw denied();
             // An observer that stops refreshing must not leave a usable
             // positive proof beyond its last active window.
             const expiresAt = Math.min(began + accountToolLeaseMs, activeUntil);
             if (before !== revision || expiresAt <= performance.now()) return;
-            delegationTaskId = delegated;
             const history = excludedHistory.get(entry)?.get(id);
-            publish(() =>
-              send({
-                type: 'snapshot',
-                generation: entry.host.generation,
-                binding: {
-                  nativeSessionId: binding.nativeSessionId,
-                  parentNativeSessionId: null,
-                  cwd: binding.cwd,
-                  preset: binding.preset,
-                },
-                expiresAt,
-                team,
-                subagent,
-                ...(team &&
-                  history?.epoch === team && { teamHistory: history.excluded }),
-                delegationActive,
-                ...(returnNotices &&
-                  returnNotices.length <= accountTeamReturnNoticeLimit && {
-                    returnNotices,
-                  }),
-              }),
-            );
+            const frame = {
+              type: 'snapshot',
+              generation: entry.host.generation,
+              binding: {
+                nativeSessionId: binding.nativeSessionId,
+                parentNativeSessionId: null,
+                cwd: binding.cwd,
+                preset: binding.preset,
+              },
+              expiresAt,
+              team,
+              subagent,
+              ...(team &&
+                history?.epoch === team && { teamHistory: history.excluded }),
+              delegationActive,
+              ...(returnNotices &&
+                returnNotices.length <= accountTeamReturnNoticeLimit && {
+                  returnNotices,
+                }),
+            } satisfies AccountToolLeaseFrame;
+            const bytes = JSON.stringify(frame) + '\n';
+            await scoped!.throughCommit(locked);
+            check();
+            // The LISTEN connection orders notifications. The original
+            // transaction still has to own the Host and plugin locks.
+            await tx`select 1`;
+            if (entry.job !== job || entry.unpublished) throw denied();
+            if (before !== revision || expiresAt <= performance.now()) return;
+            publish(() => send(bytes));
+            delegationTaskId = delegated;
             publishedUntil = expiresAt;
             initialized = true;
           },
+          { waitForHost: (checking) => verify(checking, true) },
         ),
       );
       current.throwIfAborted();

@@ -1085,6 +1085,16 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       // Retained Host adoption requires a materialized roster for every
       // assignment, including the unused assignment seeded by setup().
       await preparePersonNativeWebRoster(f.context, db);
+      const cutover = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await cutover.freeze(plan);
+      const receipt = 'b'.repeat(64);
+      await cutover.openOnce(plan, receipt, async () => receipt);
       const vmStore = new PostgresPersonVmStore(() =>
         createDedicatedDatabase(db),
       );
@@ -1548,7 +1558,12 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       ).toEqual([{ finished_at: null }]);
     } finally {
       stop.abort();
-      await observing;
+      try {
+        await observing;
+      } finally {
+        await db`delete from allrice_settings
+          where scope_type='system' and key='d_entry_account_cutover'`;
+      }
     }
   }, 30_000);
 

@@ -46,6 +46,7 @@ function orderingKey(scope: DEntryA2RevocationScope) {
 async function readEmployeeAssignment(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
+  pinRoot = false,
 ) {
   const [target] = await tx<{ employee_id: string }[]>`
     select a.employee_id from allrice_chat_sessions s
@@ -58,7 +59,8 @@ async function readEmployeeAssignment(
     where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
       and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
       and s.employee_instance_id=${binding.employeeInstanceId}
-      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'`;
+      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+      ${pinRoot ? tx`for share of s` : tx``}`;
   if (!target) return denied();
 
   return target.employee_id;
@@ -81,10 +83,11 @@ async function currentWriteTarget(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
   lockedEmployeeId?: string,
+  pinRoot = false,
 ) {
-  // Business authority reads do not wait for a revoker's row or advisory locks.
-  // Registration repeats the reads after acquiring its matching scope locks.
-  const employeeId = await readEmployeeAssignment(tx, binding);
+  // A bounded grant publication additionally pins the session until delivery.
+  // A2 registration repeats these reads under its matching scope locks.
+  const employeeId = await readEmployeeAssignment(tx, binding, pinRoot);
   if (lockedEmployeeId !== undefined && lockedEmployeeId !== employeeId)
     return denied();
 
@@ -139,8 +142,9 @@ async function currentWriteTarget(
 export async function assertDEntryA2WriteOpen(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
+  options?: { pinRoot: true },
 ): Promise<void> {
-  await currentWriteTarget(tx, binding);
+  await currentWriteTarget(tx, binding, undefined, options?.pinRoot);
 }
 
 function physicalScope(
