@@ -15,6 +15,7 @@ import {
   type Locator,
   type APIResponse,
   type Request as PlaywrightRequest,
+  type Response as PlaywrightResponse,
   type Route,
 } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
@@ -2084,9 +2085,11 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
 suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'A8 managed account transport with genuine rc.2 and PostgreSQL',
   () => {
+    const brandMediaBenchmark =
+      process.env.ALLRICE_RUN_BRAND_MEDIA_BENCHMARK === '1';
     it(
       'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
-      { timeout: 240_000 },
+      { timeout: brandMediaBenchmark ? 360_000 : 240_000 },
       async ({ onTestFinished }) => {
         let hostOpening: ReturnType<typeof startInstalledProfile> | undefined;
         let browserOpening: ReturnType<typeof chromium.launch> | undefined;
@@ -8294,9 +8297,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await stableOpening.release();
               }
 
+              const timingEntries = ['focused', 'cross-employee'] as const;
+              const rounds = brandMediaBenchmark ? 30 : 3;
               const timings = [];
-              for (const entry of ['focused', 'cross-employee'] as const) {
-                for (let index = 0; index < 3; index++) {
+              for (let round = 1; round <= rounds; round++) {
+                for (const entry of timingEntries) {
                   if (entry === 'cross-employee') {
                     await clickSidebarSession(/产品策划.*个工作/, threadId);
                     await waitForFocusedRoot(directory.roots[0]!);
@@ -8305,10 +8310,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await brandShortcut.waitFor();
                   const before = page.url();
                   const requests: string[] = [];
+                  const bootstrapStatuses: number[] = [];
                   const onRequest = (request: PlaywrightRequest) => {
                     const url = new URL(request.url());
-                    if (bootstrapBrand(url)) requests.push('bootstrap');
-                    else if (request.url() === selectUrl)
+                    if (
+                      url.pathname.endsWith('/brand-media/workspace') &&
+                      url.searchParams.get('operation') === 'bootstrap'
+                    ) {
+                      requests.push(
+                        request.method() === 'POST' && bootstrapBrand(url)
+                          ? 'bootstrap'
+                          : 'unexpected-bootstrap',
+                      );
+                    } else if (request.url() === selectUrl)
                       requests.push('select');
                     else if (
                       url.pathname.endsWith('/brand-media/workspace/context') ||
@@ -8316,16 +8330,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     )
                       requests.push('legacy-read');
                   };
+                  const onResponse = (response: PlaywrightResponse) => {
+                    if (bootstrapBrand(new URL(response.url())))
+                      bootstrapStatuses.push(response.status());
+                  };
                   page.on('request', onRequest);
+                  page.on('response', onResponse);
                   try {
                     const sample = await measureAccountBrandMediaOpen(
                       page,
                       brandShortcut,
                     );
+                    if (entry === 'focused') expect(page.url()).toBe(before);
+                    await page.waitForURL(
+                      (url) =>
+                        url.searchParams.get('threadId') === pendingB.threadId,
+                    );
                     const recorded = {
+                      round,
                       entry,
                       ...sample,
                       requests: [...requests],
+                      bootstrapStatuses: [...bootstrapStatuses],
                     };
                     timings.push(recorded);
                     console.info(
@@ -8338,21 +8364,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         JSON.stringify(timings, null, 2),
                       );
                     expect(requests).toEqual(['bootstrap']);
-                    expect(sample.usableMs).toBeLessThanOrEqual(
-                      entry === 'focused' ? 1_200 : 2_000,
-                    );
-                    expect(sample.shellMs).toBeLessThanOrEqual(200);
-                    if (entry === 'focused') expect(page.url()).toBe(before);
-                    await page.waitForURL(
-                      (url) =>
-                        url.searchParams.get('threadId') === pendingB.threadId,
-                    );
+                    expect(bootstrapStatuses).toEqual([200]);
+                    if (!brandMediaBenchmark) {
+                      expect(sample.usableMs).toBeLessThanOrEqual(
+                        entry === 'focused' ? 1_200 : 2_000,
+                      );
+                      expect(sample.shellMs).toBeLessThanOrEqual(200);
+                    }
                     await brandWorkspace
                       .getByRole('button', { name: '返回聊天' })
                       .click();
                     await draft.waitFor();
                   } finally {
                     page.off('request', onRequest);
+                    page.off('response', onResponse);
                   }
                 }
               }
@@ -8363,6 +8388,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   samples: timings,
                 }),
               );
+              if (brandMediaBenchmark) {
+                const percentile95 = (values: number[]) =>
+                  values.sort((left, right) => left - right)[
+                    Math.ceil(values.length * 0.95) - 1
+                  ]!;
+                for (const entry of timingEntries) {
+                  const samples = timings.filter(
+                    (sample) => sample.entry === entry,
+                  );
+                  expect(samples).toHaveLength(rounds);
+                  expect(
+                    percentile95(samples.map(({ shellMs }) => shellMs)),
+                  ).toBeLessThan(100);
+                  expect(
+                    percentile95(samples.map(({ usableMs }) => usableMs)),
+                  ).toBeLessThanOrEqual(entry === 'focused' ? 1_200 : 2_000);
+                }
+              }
 
               await page.setViewportSize({ width: 390, height: 900 });
               await expandSidebar.waitFor();
