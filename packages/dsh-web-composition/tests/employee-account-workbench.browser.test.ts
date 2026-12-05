@@ -5135,6 +5135,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             try {
               await retry.click();
               await pendingRetry.entered;
+              const busyExample = teamGuide.getByRole('button', {
+                name: '开启并填入示例',
+              });
+              expect(await busyExample.getAttribute('aria-busy')).toBe('true');
+              expect(
+                await busyExample.evaluate((el) => el.matches(':disabled')),
+              ).toBe(true);
+              await page.keyboard.press('Shift+Tab');
               await page.keyboard.press('Escape');
               await teamGuide.waitFor({ state: 'hidden' });
               await detailsFor('产品策划').waitFor();
@@ -5648,8 +5656,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     : teamGuide.getByRole('button', { name: '开启并填入示例' })
                 ).click();
                 await whileFixtureOpen(grantRequested.promise);
+                await page.keyboard.press('Shift+Tab');
                 await page.keyboard.press('Escape');
                 await teamGuide.waitFor({ state: 'hidden' });
+                await detailsFor('产品策划').waitFor();
               } finally {
                 releaseGrant.resolve();
               }

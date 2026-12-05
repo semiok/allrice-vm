@@ -49,13 +49,14 @@ function TeamTaskGuide({
   retry,
   insert,
 }: TeamTaskGuideProps) {
+  const busy = state.busy || working;
   const setPopup = useEmployeeDialogLayer(close);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const dismiss = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     // Keep keyboard dismissal on the guide when an action disables its control.
-    if (working || state.busy) dismiss.current?.focus({ preventScroll: true });
-  }, [working, state.busy]);
+    if (busy) dismiss.current?.focus({ preventScroll: true });
+  }, [busy]);
   return (
     <Dialog
       open
@@ -90,7 +91,7 @@ function TeamTaskGuide({
             <span>团队任务</span>
             <Switch
               checked={enabled}
-              disabled={state.enabled === undefined || state.busy || working}
+              disabled={state.enabled === undefined || busy}
               label="团队任务"
               onCheckedChange={change}
             />
@@ -105,7 +106,7 @@ function TeamTaskGuide({
               重新读取团队任务
             </WorkbenchButton>
           ) : (
-            <WorkbenchButton loading={state.busy || working} onClick={insert}>
+            <WorkbenchButton disabled={busy} aria-busy={busy} onClick={insert}>
               {enabled ? '填入示例到对话' : '开启并填入示例'}
             </WorkbenchButton>
           )}
