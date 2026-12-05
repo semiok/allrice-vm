@@ -261,6 +261,7 @@ export function createAccountHostDocument(
         rootSessionId: string,
         state: z.infer<typeof accountAntCollabStateSchema> | undefined,
         signal: AbortSignal,
+        readbackGrantEpoch?: string,
       ) {
         return runAccountTeamTaskControl({
           host: entry.host,
@@ -269,6 +270,7 @@ export function createAccountHostDocument(
           rootSessionId,
           state,
           signal,
+          readbackGrantEpoch,
           assertCurrent: () => assertCurrent(context, signal),
           invoke: (command, args) => call(entry, command, args, signal, owner),
         });

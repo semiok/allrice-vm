@@ -42,8 +42,9 @@ import {
 
 const state = vi.hoisted(() => ({
   settings: vi.fn<typeof readPlatformModelSettings>(),
+  database: {},
   statementTimeout: vi.fn(async () => []),
-  endSlotRead: vi.fn(async () => {}),
+  cancelSlotRead: vi.fn(),
   subscribe: vi.fn(),
   subscription:
     vi.fn<
@@ -60,18 +61,26 @@ vi.mock('@allrice/database', async (importOriginal) => ({
       DEntryAccountHostLeaseBusy: typeof DEntryAccountHostLeaseBusy;
     }>()
   ).DEntryAccountHostLeaseBusy,
-  getDatabase: () => ({}),
-  createDedicatedDatabase: () => ({
-    end: state.endSlotRead,
-    begin: (_mode: string, query: (tx: typeof state.subscription) => unknown) =>
-      query(((parts: TemplateStringsArray, connectionId: string) =>
-        parts[0]?.startsWith('set local statement_timeout')
-          ? state.statementTimeout()
-          : state.subscription(
-              parts,
-              connectionId,
-            )) as typeof state.subscription),
-  }),
+  getDatabase: () => state.database,
+  withDatabaseShortRead: async (
+    signal: AbortSignal,
+    query: (tx: typeof state.subscription) => Promise<unknown>,
+    database: unknown,
+  ) => {
+    expect(database).toBe(state.database);
+    const cancel = () => state.cancelSlotRead(signal.reason);
+    signal.throwIfAborted();
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      await state.statementTimeout();
+      signal.throwIfAborted();
+      const result = await query(state.subscription);
+      signal.throwIfAborted();
+      return result;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+  },
   readPlatformModelSettings: state.settings,
   subscribeDEntryScopedChanges: state.subscribe,
 }));
@@ -920,7 +929,7 @@ it('proves both transports stopped while a timed database read is still settling
     );
     expect(proof).toContain('undici-owner-stopped:slot-query-fixture:auth:');
     expect(state.statementTimeout).toHaveBeenCalledOnce();
-    expect(state.endSlotRead).toHaveBeenCalledWith({ timeout: 0 });
+    expect(state.cancelSlotRead).toHaveBeenCalledOnce();
     held.resolve([{ slot: 1, revision: '1' }]);
     await expect(reading).rejects.toMatchObject({ code: 'ADMISSION_CLOSED' });
     await closing;

@@ -8,7 +8,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture(hasInitialRoot = true) {
+function fixture(hasInitialRoot = true, hasNextRoot = true) {
   const organizationId = crypto.randomUUID();
   const viewerId = crypto.randomUUID();
   const workspaceId = crypto.randomUUID();
@@ -26,6 +26,7 @@ function fixture(hasInitialRoot = true) {
   });
   const first = target('native-first');
   const next = target('native-next');
+  const employeeVersionId = crypto.randomUUID();
   const selection = ({ threadId }: typeof first) => ({
     workspaceId,
     employeeInstanceId,
@@ -59,16 +60,46 @@ function fixture(hasInitialRoot = true) {
         organizationId,
         viewerId,
         workspaceId,
-        employees: [],
-        sessions: [],
+        employees: [
+          {
+            id: employeeInstanceId,
+            instanceId: employeeInstanceId,
+            employeeId: crypto.randomUUID(),
+            isDefault: true,
+            currentVersion: {
+              id: employeeVersionId,
+              manifest: { name: '策划' },
+            },
+            versions: [],
+          },
+        ],
+        sessions: [first, next].map(({ threadId }) => ({
+          id: threadId,
+          title: '会话',
+          ownerId: viewerId,
+          employeeAssignmentId: employeeInstanceId,
+          employeeVersionId,
+          visibility: 'private' as const,
+          archivedAt: null,
+          updatedAt: '2026-12-04T00:00:00Z',
+        })),
       },
-      roots: hasInitialRoot ? [first, next] : [next],
+      roots: [
+        ...(hasInitialRoot ? [first] : []),
+        ...(hasNextRoot ? [next] : []),
+      ],
     },
   };
   const pending: {
     threadId: string;
+    operationId?: string;
     signal: AbortSignal;
-    acknowledge(threadId?: string, revision?: number): void;
+    deny(): void;
+    acknowledge(
+      threadId?: string,
+      revision?: number,
+      roots?: AccountBootstrap['directory']['roots'],
+    ): void;
   }[] = [];
   const reads: string[] = [];
   const readSignals: AbortSignal[] = [];
@@ -84,39 +115,86 @@ function fixture(hasInitialRoot = true) {
     enabled: false,
     revision: 0,
     grantEpoch: crypto.randomUUID(),
+    rootProof: 'A'.repeat(43),
   };
   let latestDirectory = bootstrap.directory;
+  const directoryAt = (
+    revision: number,
+    roots = bootstrap.directory.roots,
+  ): AccountBootstrap['directory'] => ({
+    ...bootstrap.directory,
+    revision,
+    roots,
+    workspace: {
+      ...bootstrap.directory.workspace,
+      sessions: [
+        ...bootstrap.directory.workspace.sessions,
+        ...roots
+          .filter(
+            ({ threadId }) =>
+              threadId !== first.threadId && threadId !== next.threadId,
+          )
+          .map(({ threadId }) => ({
+            ...bootstrap.directory.workspace.sessions[1]!,
+            id: threadId,
+          })),
+      ],
+    },
+  });
   vi.stubGlobal(
     'location',
     new URL('https://example.test/chatflow/4.0/account'),
   );
   vi.stubGlobal('history', { replaceState: vi.fn(), pushState: vi.fn() });
-  vi.stubGlobal('document', { cookie: '', baseURI: 'https://example.test/' });
+  vi.stubGlobal(
+    'document',
+    Object.assign(new EventTarget(), {
+      cookie: '',
+      baseURI: 'https://example.test/',
+      body: { children: [], append() {} },
+      createElement: () => ({ setAttribute() {}, remove() {} }),
+    }),
+  );
   vi.stubGlobal(
     'WebSocket',
     class extends EventTarget {
+      close(code?: number) {
+        this.dispatchEvent(Object.assign(new Event('close'), { code }));
+      }
       send(data: string) {
         frames.push(parseRemoteStreamClientMessage(data));
       }
+    },
+  );
+  vi.stubGlobal(
+    'MutationObserver',
+    class {
+      observe() {}
+      disconnect() {}
     },
   );
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     if (path.endsWith('/status')) return Response.json(latestDirectory);
     if (path.endsWith('/select')) {
-      const threadId = body.selection.threadId as string;
+      const threadId = (body.selection.threadId ?? body.operationId) as string;
       return new Promise<Response>((resolve) => {
         pending.push({
           threadId,
+          operationId: body.operationId as string | undefined,
           signal: init.signal!,
+          deny() {
+            resolve(new Response(null, { status: 403 }));
+          },
           acknowledge(
             confirmed = threadId,
             revision = bootstrap.directory.revision,
+            roots = bootstrap.directory.roots,
           ) {
             resolve(
               Response.json({
                 threadId: confirmed,
-                directory: { ...bootstrap.directory, revision },
+                directory: directoryAt(revision, roots),
               }),
             );
           },
@@ -141,6 +219,11 @@ function fixture(hasInitialRoot = true) {
       });
     }
     if (body.endpoint === 'allrice-ant-collab/set') {
+      expect(envelope.payload.args).toHaveProperty(
+        'rootProof',
+        state.rootProof,
+      );
+      expect(envelope.payload.args.state).not.toHaveProperty('rootProof');
       return new Promise<Response>((resolve) => {
         writes.push({
           sessionId: envelope.payload.args.sessionId,
@@ -170,6 +253,8 @@ function fixture(hasInitialRoot = true) {
     { root: '', bundles: [] },
   );
   return {
+    workbench,
+    cancel: profileTransport.cancel,
     first,
     next,
     pending,
@@ -179,10 +264,14 @@ function fixture(hasInitialRoot = true) {
     historyScopes,
     frames,
     transport: profileTransport.transport,
+    socket: () =>
+      profileTransport.transport.createWebSocket(
+        'wss://example.test/api/remote.mux',
+      ),
     retainTeamHistory: workbench.retainTeamHistory!,
     writes,
     state,
-    enable: (target: typeof first, cancelBeforeDispatch: AbortSignal) =>
+    enable: (target: typeof first, cancelBeforeDispatch?: AbortSignal) =>
       workbench.antCollab!(
         target,
         { ...state, enabled: true },
@@ -195,8 +284,20 @@ function fixture(hasInitialRoot = true) {
         { workspaceId, employeeInstanceId },
         { create: true, signal },
       ),
-    async publishDirectory(roots: AccountBootstrap['directory']['roots']) {
-      latestDirectory = { ...bootstrap.directory, revision: 2, roots };
+    async publishDirectory(
+      roots: AccountBootstrap['directory']['roots'],
+      hiddenThread?: string,
+    ) {
+      latestDirectory = directoryAt(latestDirectory.revision + 1, roots);
+      if (hiddenThread)
+        latestDirectory.workspace.sessions =
+          latestDirectory.workspace.sessions.filter(
+            ({ id }) => id !== hiddenThread,
+          );
+      let notified = false;
+      const off = workbench.subscribeDirectory(() => {
+        notified = true;
+      });
       workbench.sidebar.management!.onSessionChanged({
         id: next.threadId,
         ownerId: viewerId,
@@ -207,11 +308,16 @@ function fixture(hasInitialRoot = true) {
         updatedAt: new Date().toISOString(),
         archivedAt: null,
       });
-      await vi.waitFor(() =>
-        expect(
-          workbench.getDirectory()?.roots.map(({ target }) => target),
-        ).toEqual(roots),
-      );
+      try {
+        await vi.waitFor(() => expect(notified).toBe(true));
+        const now = workbench.getDirectory();
+        expect(now?.roots.map(({ target }) => target)).toEqual(roots);
+        expect(now?.workspace.sessions).toEqual(
+          latestDirectory.workspace.sessions,
+        );
+      } finally {
+        off();
+      }
     },
     directoryRoots: () =>
       workbench.getDirectory()?.roots.map(({ target }) => target),
@@ -311,6 +417,18 @@ describe('account workbench browser focus', () => {
             .teamThreadId,
       ),
     ).toEqual(historyScopes);
+  });
+
+  it('retires reads only for the exact login on a successful logout', () => {
+    const { workbench } = fixture();
+    const reads = workbench.queryReadAuthority!();
+    expect(workbench.confirmLogout!(crypto.randomUUID())).toBe(false);
+    expect(reads.aborted).toBe(false);
+    expect(workbench.signal.aborted).toBe(false);
+    expect(workbench.confirmLogout!(workbench.loginSessionId!)).toBe(true);
+    expect(reads.aborted).toBe(true);
+    expect(workbench.signal.reason).toBe('sign-in');
+    expect(workbench.confirmLogout!(workbench.loginSessionId!)).toBe(false);
   });
 
   it('focuses a plugin root on the Host before recording browser history', async () => {
@@ -446,6 +564,30 @@ describe('account workbench browser focus', () => {
     navigation.abort();
   });
 
+  it('keeps a composer write on its original root through another selection and aborts it on removal', async () => {
+    const { first, next, pending, commit, enable, writes, publishDirectory } =
+      fixture();
+    commit(next);
+    const response = enable(first);
+    expect(writes[0]?.sessionId).toBe(first.nativeSessionId);
+    pending[0]!.acknowledge();
+    expect(writes[0]?.signal.aborted).toBe(false);
+    writes[0]!.reply();
+    await expect(response).resolves.toMatchObject({ enabled: true });
+
+    const revoked = expect(enable(first)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await publishDirectory([next]);
+    expect(writes[1]?.signal.aborted).toBe(true);
+    writes[1]!.reply();
+    await revoked;
+    await expect(enable(first)).rejects.toMatchObject({
+      name: 'NotAllowedError',
+    });
+    expect(writes).toHaveLength(2);
+  });
+
   it('rejects a different thread or employee before joining pending focus', async () => {
     const { first, next, pending, reads, commit, read } = fixture();
     commit(next);
@@ -516,7 +658,7 @@ describe('account workbench browser focus', () => {
     expect(pending).toEqual([]);
   });
 
-  it('does not use a superseded directory receipt to confirm a plugin root', async () => {
+  it('rejects a selection receipt predating the admitted account directory', async () => {
     const { next, pending, open } = fixture();
     const navigation = new AbortController();
     const plugin = open(next, navigation.signal, false);
@@ -526,6 +668,193 @@ describe('account workbench browser focus', () => {
     navigation.abort();
   });
 
+  it.each(['current', 'withdrawn', 'replaced'] as const)(
+    'joins the Host receipt against the newer directory with a %s root',
+    async (state) => {
+      const { next, first, pending, open, publishDirectory, directoryRoots } =
+        fixture();
+      const navigation = new AbortController();
+      const selecting = open(next, navigation.signal, false);
+      const outcome =
+        state === 'current'
+          ? expect(selecting).resolves.toBe(next.threadId)
+          : expect(selecting).rejects.toThrow('Session unavailable');
+      const roots =
+        state === 'current'
+          ? [first, next]
+          : state === 'withdrawn'
+            ? [first]
+            : [
+                first,
+                { ...next, nativeSessionId: 'replacement-native-session' },
+              ];
+      await publishDirectory(roots);
+      pending[0]!.acknowledge();
+      if (state === 'current') {
+        await vi.waitFor(() => expect(pending).toHaveLength(2));
+        pending[1]!.acknowledge(next.threadId, 3, roots);
+      }
+      await outcome;
+      expect(directoryRoots()).toEqual(roots);
+      navigation.abort();
+    },
+  );
+
+  it('never writes native identifiers or a withdrawn selection into browser history', async () => {
+    const { first, next, pending, workbench, publishDirectory } = fixture();
+    const focused = workbench.onSelectionCommitted!(next, false);
+    pending[0]!.acknowledge();
+    await focused;
+    expect(history.pushState).toHaveBeenCalledWith(
+      undefined,
+      '',
+      expect.objectContaining({
+        search:
+          '?' +
+          new URLSearchParams({
+            workspaceId: next.workspaceId,
+            employeeInstanceId: next.employeeInstanceId,
+            threadId: next.threadId,
+          }),
+      }),
+    );
+    await publishDirectory([first]);
+    await expect(workbench.onSelectionCommitted!(next, false)).rejects.toThrow(
+      'Session unavailable',
+    );
+    expect(history.pushState).toHaveBeenCalledOnce();
+  });
+
+  it('leaves history and the saved selection untouched until the Host confirms', async () => {
+    const { first, next, pending, commit } = fixture();
+    const cookie = document.cookie;
+    const rejected = expect(commit(next)).rejects.toThrow(
+      'Session unavailable',
+    );
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(document.cookie).toBe(cookie);
+    pending[0]!.acknowledge(first.threadId);
+    await rejected;
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(document.cookie).toBe(cookie);
+  });
+
+  it('records a confirmed address after another caller focuses the same root', async () => {
+    const { next, pending, commit, focus } = fixture();
+    const committed = commit(next);
+    const focused = focus(next);
+    expect(pending).toHaveLength(1);
+    expect(history.pushState).not.toHaveBeenCalled();
+    pending[0]!.acknowledge();
+    await Promise.all([committed, focused]);
+    expect(history.pushState).toHaveBeenCalledOnce();
+    expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+  });
+
+  it.each(['accepted', 'denied'] as const)(
+    'rechecks focus after an account reconnect and handles a %s receipt',
+    async (outcome) => {
+      const { next, pending, commit, socket, modelCatalog, workbench } =
+        fixture();
+      const connection = socket();
+      const first = expect(commit(next)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      connection.close(1006);
+      pending[0]!.acknowledge();
+      await first;
+      expect(history.pushState).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(workbench.queryReadAuthority?.().aborted).toBe(false),
+      );
+      const models = modelCatalog();
+      await vi.waitFor(() => expect(pending).toHaveLength(2));
+      const denied = vi.fn();
+      const off = workbench.subscribeFocusFailure?.(denied);
+      if (outcome === 'denied') {
+        pending[1]!.deny();
+        await expect(models).resolves.toMatchObject({ status: 503 });
+        expect(denied).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ target: next }),
+        );
+        expect(history.pushState).not.toHaveBeenCalled();
+        off?.();
+        return;
+      }
+      pending[1]!.acknowledge();
+      await expect(models).resolves.toMatchObject({ status: 200 });
+      expect(history.pushState).toHaveBeenCalledOnce();
+      expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+      expect(denied).not.toHaveBeenCalled();
+      off?.();
+    },
+  );
+
+  it('rejects a previous selection after archive and restore before its first native projection', async () => {
+    const { first, next, pending, workbench, open, publishDirectory } = fixture(
+      true,
+      false,
+    );
+    const navigation = new AbortController();
+    const denied = expect(open(next, navigation.signal, false)).rejects.toThrow(
+      'Session unavailable',
+    );
+    await publishDirectory([first], next.threadId);
+    await publishDirectory([first, next]);
+    pending[0]!.acknowledge(next.threadId, 2, [first, next]);
+    await denied;
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(false);
+    navigation.abort();
+  });
+
+  it('does not credit an unseen root with an acknowledgement from before withdrawal', async () => {
+    const { first, next, pending, workbench, open, publishDirectory } = fixture(
+      true,
+      false,
+    );
+    const navigation = new AbortController();
+    const opened = open(next, navigation.signal, false);
+    const denied = expect(opened).rejects.toThrow('Session unavailable');
+    await publishDirectory([first, next]);
+    const granted = workbench
+      .getDirectory()
+      ?.roots.find(({ target }) => target.threadId === next.threadId);
+    await publishDirectory([first]);
+    expect(granted?.signal.aborted).toBe(true);
+    await publishDirectory([first, next]);
+    pending[0]!.acknowledge(next.threadId, 2, [first, next]);
+    await denied;
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(false);
+    navigation.abort();
+  });
+
+  it('requires a new Host confirmation if a newer projection first reveals the selected root', async () => {
+    const { first, next, pending, workbench, open, publishDirectory } = fixture(
+      true,
+      false,
+    );
+    const navigation = new AbortController();
+    const selected = open(next, navigation.signal, false);
+    await publishDirectory([first, next]);
+    pending[0]!.acknowledge(next.threadId, 1, [first, next]);
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(false);
+    pending[1]!.acknowledge(next.threadId, 3, [first, next]);
+    await expect(selected).resolves.toBe(next.threadId);
+    expect(workbench.isHostSelectionCurrent!(next)).toBe(true);
+    navigation.abort();
+  });
+
+  it('retires the document read lifetime with the account transport', () => {
+    const { workbench, cancel } = fixture();
+    const authorization = workbench.queryReadAuthority!();
+    expect(authorization.aborted).toBe(false);
+    cancel();
+    expect(authorization.aborted).toBe(true);
+    expect(workbench.signal.aborted).toBe(true);
+    expect(workbench.getDirectory()).toBeNull();
+  });
+
   it.each(['preserved', 'withdrawn', 'replaced'] as const)(
     'checks the latest directory when a new session receipt was delayed: %s',
     async (authority) => {
@@ -533,18 +862,26 @@ describe('account workbench browser focus', () => {
         fixture();
       const navigation = new AbortController();
       const opened = create(navigation.signal);
+      const created = { ...next, threadId: pending[0]!.threadId };
       const result =
         authority === 'preserved'
-          ? expect(opened).resolves.toBe(next.threadId)
+          ? expect(opened).resolves.toBe(created.threadId)
           : expect(opened).rejects.toThrow('Session unavailable');
       const roots =
         authority === 'preserved'
-          ? [next]
+          ? [created]
           : authority === 'withdrawn'
             ? [first]
-            : [{ ...next, nativeSessionId: 'replacement-native-session' }];
+            : [{ ...created, nativeSessionId: 'replacement-native-session' }];
       await publishDirectory(roots);
-      pending[0]!.acknowledge(next.threadId);
+      pending[0]!.acknowledge(created.threadId, 1, [first, created]);
+      if (authority === 'preserved') {
+        await vi.waitFor(() => expect(pending).toHaveLength(2));
+        expect(pending[0]!.operationId).toBe(created.threadId);
+        expect(pending[1]!.operationId).toBeUndefined();
+        expect(pending[1]!.threadId).toBe(created.threadId);
+        pending[1]!.acknowledge(created.threadId, 3, roots);
+      }
       await result;
       expect(directoryRoots()).toEqual(roots);
       navigation.abort();

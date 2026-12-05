@@ -312,17 +312,19 @@ export async function fixture(
     roots.set(root.thread.id, root.rootNativeSessionId);
     registeredRoots.set(root.thread.id, root);
   };
-  const selectedRoot = vi.fn(async (_context: unknown, selection: unknown) => {
-    const root = await f.root();
-    const identity = selectionIdentity(selection);
-    return (
-      registeredRoots.get(identity.threadId!) ?? {
-        ...root,
-        identity,
-        rootNativeSessionId: roots.get(identity.threadId!)!,
-      }
-    );
-  });
+  const selectedRoot = vi.fn<DEntryHttpDependencies['root']>(
+    async (_context, selection) => {
+      const root = await f.root();
+      const identity = selectionIdentity(selection);
+      return (
+        registeredRoots.get(identity.threadId!) ?? {
+          ...root,
+          identity,
+          rootNativeSessionId: roots.get(identity.threadId!)!,
+        }
+      );
+    },
+  );
   let pinned = !newRoot;
   const prepareEditorRoot = vi.fn(async () => {
     pinned = true;
@@ -644,7 +646,12 @@ export async function fixture(
       },
       ...extra,
     });
-  const invoke = (scopeId: string, token = sessionToken, extra: object = {}) =>
+  const invoke = (
+    scopeId: string,
+    token = sessionToken,
+    extra: object = {},
+    signal?: AbortSignal,
+  ) =>
     fetch(workerOrigin + '/internal/d-entry/native-rpc?carrier=page', {
       method: 'POST',
       headers: {
@@ -652,6 +659,7 @@ export async function fixture(
         'content-type': 'application/json',
       },
       body: rpcBody(scopeId, extra),
+      signal,
     });
   const invokeThread = (scopeId: string, threadId: string) =>
     invoke(scopeId, sessionToken, {

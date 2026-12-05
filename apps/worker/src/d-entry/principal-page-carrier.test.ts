@@ -625,6 +625,7 @@ it('replaces the borrowed root while keeping native employee events on the same 
     signal.throwIfAborted();
     return readCatalog(signal, notDispatched);
   });
+  const firstPinCheck = f.selectedRoot.mock.calls.length;
   peer.send(
     JSON.stringify({
       type: 'open',
@@ -645,6 +646,8 @@ it('replaces the borrowed root while keeping native employee events on the same 
   );
   try {
     const readSignal = await readStarted.promise;
+    const pinSignal = f.selectedRoot.mock.calls[firstPinCheck]?.[2]?.signal;
+    expect(pinSignal?.aborted).toBe(false);
     send(peer, { type: 'cancel', streamId: 'cancelled-opening' });
     send(peer, {
       type: 'open',
@@ -663,6 +666,7 @@ it('replaces the borrowed root while keeping native employee events on the same 
       ).status,
     ).toBe(204);
     await vi.waitFor(() => expect(f.pageSignals.size).toBe(3));
+    expect(pinSignal?.aborted).toBe(true);
     expect(readSignal.aborted).toBe(false);
     expect(f.pageSignals.get(scopeId)?.aborted).toBe(false);
   } finally {

@@ -1,3 +1,4 @@
+import { PostgresPersonVmStore } from '@allrice/person-vm';
 import type { ReadProductionModelImage } from './model-images.js';
 import type { ReadAuthorizedCall, RunInTurn } from './types.js';
 
@@ -6,22 +7,28 @@ export function createTurnImageReader(
   readAuthorizedCall: ReadAuthorizedCall,
 ): ReadProductionModelImage {
   return function readModelImage(call, ref, target, signal) {
-    return run(signal, async (active) => {
-      const { owner, attempt } = await readAuthorizedCall(call, active);
-      const image = await owner.readManagedModelImageFor(
-        call.context,
-        {
-          sessionId: call.native.sessionId,
-          kind: attempt.kind,
-          id: attempt.managedAttemptId ?? attempt.id,
-        },
-        ref,
-        target,
+    return run(signal, (active) =>
+      PostgresPersonVmStore.withProofReadSignal(
+        call.vm.personId,
         active,
-      );
-      await readAuthorizedCall(call, active);
-      active.throwIfAborted();
-      return image;
-    });
+        async () => {
+          const { owner, attempt } = await readAuthorizedCall(call, active);
+          const image = await owner.readManagedModelImageFor(
+            call.context,
+            {
+              sessionId: call.native.sessionId,
+              kind: attempt.kind,
+              id: attempt.managedAttemptId ?? attempt.id,
+            },
+            ref,
+            target,
+            active,
+          );
+          await readAuthorizedCall(call, active);
+          active.throwIfAborted();
+          return image;
+        },
+      ),
+    );
   };
 }

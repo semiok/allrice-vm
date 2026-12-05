@@ -683,8 +683,9 @@ async function readCurrentWorkspaceWriters(
 export async function requireCurrentWorkspaceWriteAuthority(
   context: RequestContext,
   workspaceIdInput: string,
+  sql?: postgres.TransactionSql,
 ) {
-  await readCurrentWorkspaceWriters(context, workspaceIdInput);
+  await readCurrentWorkspaceWriters(context, workspaceIdInput, sql);
 }
 
 /** A durable account task carries a login ID, never a membership snapshot. */

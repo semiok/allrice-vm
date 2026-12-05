@@ -1,0 +1,88 @@
+import { once } from 'node:events';
+import { createServer, type Socket } from 'node:net';
+import {
+  closeDatabase,
+  getDatabase,
+  getDiagnosticsDatabase,
+  registerDatabaseCloseHook,
+} from '@allrice/database';
+import { expect, it, vi } from 'vitest';
+import { deferredPromptFact } from '../../native-web/prompt-observation.js';
+
+it('retires a failed dial, cancels a new handshake, and fences reads while closing', async () => {
+  const owner = new AbortController();
+  const sockets = new Set<Socket>();
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+  });
+  const onClose = deferredPromptFact<void>();
+  const finishClose = deferredPromptFact<void>();
+  let unregister: (() => boolean) | undefined;
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw Error('No test port');
+    const stopped = once(server, 'close');
+    server.close();
+    await stopped;
+    vi.stubEnv(
+      'DATABASE_URL',
+      `postgresql://fixture@127.0.0.1:${address.port}/fixture`,
+    );
+    const read = getDatabase().shortRead;
+    if (!read) throw Error('Missing short-read port');
+    const callback = vi.fn(async () => true);
+    await expect(read(owner.signal, callback)).rejects.toMatchObject({
+      code: 'ECONNREFUSED',
+    });
+
+    server.listen(address.port, '127.0.0.1');
+    await once(server, 'listening');
+    const connected = once(server, 'connection');
+    const cancelled = Error('caller left during authentication');
+    const pending = expect(read(owner.signal, callback)).rejects.toBe(
+      cancelled,
+    );
+    const [socket] = await connected;
+    await once(socket, 'data');
+    const closed = new Promise<void>((resolve) =>
+      socket.once('close', resolve),
+    );
+    owner.abort(cancelled);
+    await Promise.all([pending, closed]);
+    expect(callback).not.toHaveBeenCalled();
+
+    unregister = registerDatabaseCloseHook(async () => {
+      onClose.resolve();
+      await finishClose.promise;
+    });
+    const closing = closeDatabase();
+    try {
+      await onClose.promise;
+      expect(() => getDiagnosticsDatabase()).toThrow(
+        'DATABASE_DIAGNOSTICS_CLOSED',
+      );
+      await expect(
+        read(new AbortController().signal, callback),
+      ).rejects.toThrow('DATABASE_SHORT_READS_CLOSED');
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      finishClose.resolve();
+      await closing;
+    }
+  } finally {
+    owner.abort();
+    unregister?.();
+    for (const socket of sockets) socket.destroy();
+    await closeDatabase();
+    if (server.listening) {
+      const stopped = once(server, 'close');
+      server.close();
+      await stopped;
+    }
+    vi.unstubAllEnvs();
+  }
+}, 12_000);

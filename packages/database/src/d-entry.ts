@@ -20,6 +20,7 @@ import {
   getEmployeeInstanceForHistory,
   listEmployeeInstances,
 } from './employees/employee-instances.ts';
+import type { SessionAuthorityRead } from './workspace/service.ts';
 import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
@@ -41,6 +42,7 @@ export function createDEntryIdentityResolver(services = identityServices) {
     context: RequestContext,
     input: unknown,
     access: 'history' | 'execute',
+    proof?: SessionAuthorityRead,
   ): Promise<DEntryIdentity> {
     const selection = DEntrySelectionInputSchema.parse(input);
     if (
@@ -50,12 +52,16 @@ export function createDEntryIdentityResolver(services = identityServices) {
     )
       throw new DataAccessError('authorization_denied');
     const scope = { ...context, workspaceId: selection.workspaceId };
+    const proofArgs: [SessionAuthorityRead?] = proof ? [proof] : [];
+    const transactionArgs: [SessionAuthorityRead['tx']?] = proof
+      ? [proof.tx]
+      : [];
     const thread = selection.threadId
       ? await (
           access === 'history'
             ? services.authorizeSessionHistoryOwner
             : services.authorizeSessionOwner
-        )(scope, selection.workspaceId, selection.threadId)
+        )(scope, selection.workspaceId, selection.threadId, ...proofArgs)
       : null;
     if (
       thread &&
@@ -67,7 +73,7 @@ export function createDEntryIdentityResolver(services = identityServices) {
       thread && access === 'history'
         ? services.getEmployeeInstanceForHistory
         : services.getEmployeeInstance
-    )(scope, selection.employeeInstanceId);
+    )(scope, selection.employeeInstanceId, ...transactionArgs);
     if (
       employee.ownerId !== context.actor.id ||
       employee.organizationId !== context.organizationId ||
@@ -78,6 +84,7 @@ export function createDEntryIdentityResolver(services = identityServices) {
       await services.requireCurrentWorkspaceWriteAuthority(
         scope,
         selection.workspaceId,
+        ...transactionArgs,
       );
     return DEntryIdentitySchema.parse({
       organizationId: context.organizationId,
@@ -98,9 +105,18 @@ export const resolveDEntryIdentity = createDEntryIdentityResolver();
 export async function requireDEntryNativeIdentity(
   context: RequestContext,
   input: unknown,
+  proof?: SessionAuthorityRead,
 ) {
-  const identity = await resolveDEntryIdentity(context, input, 'execute');
-  const policy = await readDEntryReleasePolicy();
+  const proofArgs: [SessionAuthorityRead?] = proof ? [proof] : [];
+  const identity = await resolveDEntryIdentity(
+    context,
+    input,
+    'execute',
+    ...proofArgs,
+  );
+  const policy = proof
+    ? await readDEntryReleasePolicy(proof.tx)
+    : await readDEntryReleasePolicy();
   if (
     selectDEntryGeneration(policy, identity) !== '4.0' ||
     (identity.threadId &&
@@ -108,6 +124,7 @@ export async function requireDEntryNativeIdentity(
         context,
         identity.workspaceId,
         identity.threadId,
+        ...proofArgs,
       )) !== '4.0')
   )
     throw new DataAccessError('authorization_denied');

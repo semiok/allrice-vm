@@ -454,14 +454,19 @@ jobs:
         run: bash scripts/ci-build-inputs.sh pack
         env:
           CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
+      - name: Recompress build inputs and verify the original tar streams
+        run: python3 scripts/ci/recompress-build-inputs.py "$CI_BUILD_INPUTS_DIR" "$CI_BUILD_UPLOAD_DIR"
+        env:
+          CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
+          CI_BUILD_UPLOAD_DIR: ${{ runner.temp }}/allrice-ci-upload
       - uses: actions/upload-artifact@v4
         id: workspace-upload
         with:
           name: ci-build-inputs-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/allrice-ci-inputs/workspace.tar.zst
-            ${{ runner.temp }}/allrice-ci-inputs/workspace.sha256
-            ${{ runner.temp }}/allrice-ci-inputs/identity
+            ${{ runner.temp }}/allrice-ci-upload/workspace.tar.zst
+            ${{ runner.temp }}/allrice-ci-upload/workspace.sha256
+            ${{ runner.temp }}/allrice-ci-upload/identity
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
@@ -470,8 +475,8 @@ jobs:
         with:
           name: ci-build-store-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/allrice-ci-inputs/store.tar.zst
-            ${{ runner.temp }}/allrice-ci-inputs/store.sha256
+            ${{ runner.temp }}/allrice-ci-upload/store.tar.zst
+            ${{ runner.temp }}/allrice-ci-upload/store.sha256
           compression-level: 0
           if-no-files-found: error
           retention-days: 2

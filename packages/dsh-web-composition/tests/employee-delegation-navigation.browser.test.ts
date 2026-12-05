@@ -230,8 +230,8 @@ async function accountBrowserBundle() {
             },
             antCollab: board ? async (_root, wanted) => {
               if (!granted) throw Error('Team plugin revoked');
-              if (wanted) teamState = { enabled: wanted.enabled, revision: teamState.revision + 1 };
-              return { ...teamState, grantEpoch };
+              if (wanted && 'enabled' in wanted) teamState = { enabled: wanted.enabled, revision: teamState.revision + 1 };
+              return { ...teamState, grantEpoch, rootProof: 'A'.repeat(43) };
             } : undefined,
             loginSessionId: undefined,
             sidebar: { openEmployeeSettings() {} },
@@ -602,8 +602,9 @@ async function assertTeamSidebar(
   await revokePlugin();
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
   await trigger.waitFor({ state: 'hidden' });
+  // The tab title is rendered separately from the released history reference.
+  await expect.poll(() => tab('协作会话').count()).toBe(1);
   expect(await tab('实验助理').count()).toBe(0);
-  expect(await tab('协作会话').count()).toBe(1);
   expect(uploadedTo).toEqual([first.nativeSessionId]);
   expect(errors).toEqual([]);
   if (output)
@@ -1358,6 +1359,7 @@ suite(
                             enabled: false,
                             revision: 0,
                             grantEpoch: randomUUID(),
+                            rootProof: 'A'.repeat(43),
                           },
                         },
                       },

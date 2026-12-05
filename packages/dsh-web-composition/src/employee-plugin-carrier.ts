@@ -1,8 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
-import { createElement, type ComponentType } from 'react';
-import { flushSync } from 'react-dom';
+import { createElement, useSyncExternalStore, type ComponentType } from 'react';
+import { createPortal, flushSync } from 'react-dom';
+import { brandMediaModule } from '@allrice/contracts';
+import { TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { EmployeeAccountQueryBinding } from './employee-account-workbench';
 import {
   EmployeePluginUnavailableError,
   sameEmployeePluginGrant,
@@ -16,6 +19,7 @@ import {
   trackEmployeePluginSelection,
   type PluginNativeSessionId,
 } from './employee-plugin-carrier-selection';
+import css from './employee-brand-media.module.css';
 
 export interface EmployeePluginCarrierOwner {
   readonly signal: AbortSignal;
@@ -26,10 +30,16 @@ export interface EmployeePluginCarrierOwner {
     moduleId: string,
     signal: AbortSignal,
   ): Promise<EmployeePluginGrant | null>;
+  openQueries?(
+    selection: EmployeePluginSelection,
+    grant: EmployeePluginGrant,
+    signal: AbortSignal,
+  ): EmployeeAccountQueryBinding;
   subscribe(listener: () => void): () => void;
 }
 
 export interface EmployeePluginPanel extends EmployeePluginWriteTarget {
+  readonly queries?: EmployeeAccountQueryBinding['scope'];
   returnToChat(options?: { restoreFocus?: boolean }): void;
   /** The endpoint must check the supplied grant in its write transaction.
    * Surface an explicit access denial as EmployeePluginUnavailableError. */
@@ -93,10 +103,77 @@ export function bindEmployeePluginCarrier(
         readonly key: MainPanelId;
         readonly grant: EmployeePluginGrant;
         readonly panel: EmployeePluginPanel;
+        readonly queries?: EmployeeAccountQueryBinding;
       };
       let pending: (Use & { openSignal: AbortSignal }) | undefined;
       let active: Active | undefined;
       let bindingNavigation: { signal?: AbortSignal } | undefined;
+      let opening:
+        | {
+            use: Use;
+            moduleId: string;
+            dialog?: Element | null;
+          }
+        | undefined;
+      const openingListeners = new Set<() => void>();
+      function publishOpening(next?: typeof opening) {
+        opening = next;
+        openingListeners.forEach((listener) => listener());
+      }
+      const openingSnapshot = () => opening;
+      function subscribeOpening(listener: () => void) {
+        openingListeners.add(listener);
+        return () => openingListeners.delete(listener);
+      }
+      function Opening() {
+        const state = useSyncExternalStore(subscribeOpening, openingSnapshot);
+        if (!state) return null;
+        const content = createElement(
+          'section',
+          {
+            className: css.surface,
+            'data-allrice-plugin-pending': state.moduleId,
+            style: { blockSize: 'auto', pointerEvents: 'none' },
+          },
+          createElement(
+            'header',
+            { className: css['surface-header'] },
+            createElement(
+              'p',
+              { role: 'status' },
+              createElement(TextShimmer, {
+                active: true,
+                children:
+                  state.moduleId === brandMediaModule.id
+                    ? '正在加载品牌自媒体…'
+                    : '正在加载工作区…',
+              }),
+            ),
+          ),
+        );
+        if (state.dialog?.isConnected)
+          return createPortal(content, state.dialog);
+        return createElement(
+          'div',
+          {
+            style: {
+              position: 'absolute',
+              insetBlockStart: 'var(--dsh-frame-overlay-top, 20px)',
+              insetInline: 0,
+              display: 'grid',
+              justifyItems: 'center',
+              pointerEvents: 'none',
+            },
+          },
+          content,
+        );
+      }
+      native.slots.inject('shell.overlay', () =>
+        native.slots.register(
+          { name: 'shell.overlay', id: 'allrice.employee-plugin.opening' },
+          () => createElement(Opening),
+        ),
+      );
 
       const keyFor = (moduleId: string) =>
         `allrice.employee-plugin.${moduleId}` as MainPanelId;
@@ -153,6 +230,7 @@ export function bindEmployeePluginCarrier(
               const use = active;
               if (use?.registration !== registration || !use.current())
                 return null;
+              const content = createElement(Panel, use.panel);
               return createElement(
                 'div',
                 {
@@ -171,7 +249,7 @@ export function bindEmployeePluginCarrier(
                     use.panel.returnToChat();
                   },
                 },
-                createElement(Panel, use.panel),
+                use.queries?.render(content) ?? content,
               );
             }),
           );
@@ -214,7 +292,6 @@ export function bindEmployeePluginCarrier(
             selection.signal,
             abort.signal,
           ]);
-          signal.addEventListener('abort', checkOwner, { once: true });
           const current = () => {
             if (signal.aborted || registrations.get(moduleId) !== registration)
               return false;
@@ -225,7 +302,20 @@ export function bindEmployeePluginCarrier(
             );
           };
           const attempt = { registration, abort, current, openSignal: signal };
+          signal.addEventListener(
+            'abort',
+            () => {
+              if (opening?.use === attempt) publishOpening();
+              checkOwner();
+            },
+            { once: true },
+          );
           pending = attempt;
+          let offOpening: (() => void) | undefined;
+          const assertOpening = () => {
+            if (pending !== attempt || !current() || attempt.openSignal.aborted)
+              throw new EmployeePluginUnavailableError();
+          };
           try {
             previous?.abort.abort();
             if (pending !== attempt || !current())
@@ -250,15 +340,31 @@ export function bindEmployeePluginCarrier(
               ...(caller ? [caller] : []),
             ]);
             attempt.openSignal = openSignal;
-            if (pending !== attempt || openSignal.aborted)
-              throw new EmployeePluginUnavailableError();
+            assertOpening();
+            const interrupt = () => abort.abort();
+            openSignal.addEventListener('abort', interrupt, { once: true });
+            offOpening = () =>
+              openSignal.removeEventListener('abort', interrupt);
+            if (active?.registration !== registration || !active.current()) {
+              // Keep the source mounted while checking access. The guide and
+              // capability shelf cancel their intent when main unmounts.
+              const launcher =
+                typeof document === 'undefined'
+                  ? undefined
+                  : document.activeElement;
+              publishOpening({
+                use: attempt,
+                moduleId,
+                dialog: launcher?.closest('[role="dialog"]'),
+              });
+            }
+            assertOpening();
             const grantSnapshot = await owner.readGrant(
               scope,
               moduleId,
               openSignal,
             );
-            if (pending !== attempt || !current() || openSignal.aborted)
-              throw new EmployeePluginUnavailableError();
+            assertOpening();
             if (!grantSnapshot || grantSnapshot.release.moduleId !== moduleId) {
               if (active?.registration === registration) exit(active, true);
               throw new EmployeePluginUnavailableError();
@@ -280,12 +386,26 @@ export function bindEmployeePluginCarrier(
               await registration.observeGrant(target, openSignal, () =>
                 abort.abort(),
               );
+            assertOpening();
+            // A directory read authorizes the open. Scoped caching also
+            // needs the module's live withdrawal observer.
+            const queries = registration.observeGrant
+              ? owner.openQueries?.(selection, grant, signal)
+              : undefined;
+            queries?.scope.signal.throwIfAborted();
+            queries?.scope.signal.addEventListener('abort', interrupt, {
+              once: true,
+              signal,
+            });
+            const previousUse = active;
             const use: Active = {
               ...attempt,
               key: keyFor(moduleId),
               grant,
+              queries,
               panel: {
                 ...target,
+                queries: queries?.scope,
                 returnToChat(options) {
                   if (active !== use) return;
                   pending?.abort.abort();
@@ -345,17 +465,23 @@ export function bindEmployeePluginCarrier(
                 },
               },
             };
-            if (active) exit(active, false);
-            if (pending !== attempt || !current() || openSignal.aborted)
-              throw new EmployeePluginUnavailableError();
+            assertOpening();
+            // A valid native select consumes the waiting navigation itself.
+            // The admitted panel now belongs to the root and module lifetime.
+            offOpening();
             active = use;
             try {
               native.layout.selectPanel(use.key);
             } catch (error) {
-              exit(use, true);
+              if (active === use) active = previousUse;
               throw error;
             }
+            previousUse?.abort.abort();
+            if (active !== use || !current())
+              throw new EmployeePluginUnavailableError();
           } finally {
+            offOpening?.();
+            if (opening?.use === attempt) publishOpening();
             if (pending === attempt) pending = undefined;
             if (active?.abort !== abort) abort.abort();
           }

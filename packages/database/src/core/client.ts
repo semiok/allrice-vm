@@ -1,13 +1,120 @@
+import { isDeepStrictEqual } from 'node:util';
+import { types as pgTypes } from 'pg';
 import postgres from 'postgres';
+import {
+  createDedicatedPostgresClient,
+  createPostgresShortReadPool,
+  postgresShortReadEndpointKeys,
+  type PersonVmSqlFactory,
+  type PostgresShortReadOptions,
+  type PostgresStartupFence,
+} from '@allrice/person-vm';
 import { openPostgresNotifications } from './notification-client.ts';
 
-let client: ReturnType<typeof postgres> | undefined;
+type Database = ReturnType<PersonVmSqlFactory>;
+type ShortRead = NonNullable<Database['shortRead']>;
+let client: Database | undefined;
+let shortReads:
+  | {
+      binding: ReturnType<typeof shortReadBinding>;
+      endpoints: ReadonlySet<string>;
+      pool: ReturnType<typeof createPostgresShortReadPool>;
+    }
+  | undefined;
 let diagnostics: ReturnType<typeof postgres> | undefined;
+let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
+const injectedReaders = new WeakMap<Database, ShortRead>();
+let unfinishedStartups: readonly PostgresStartupFence[] = [];
+const proofArrayTypes = [
+  [pgTypes.builtins.INT4, 1007],
+  [pgTypes.builtins.TEXT, 1009],
+  [pgTypes.builtins.UUID, 2951],
+] as const;
+
+function serializeProofArray(
+  value: unknown,
+  serialize: (value: unknown) => unknown,
+  undefinedValue: unknown,
+): string {
+  if (!Array.isArray(value)) return String(value);
+  const cells = value.map((cell: unknown) => {
+    if (Array.isArray(cell))
+      return serializeProofArray(cell, serialize, undefinedValue);
+    if (cell === undefined) cell = undefinedValue;
+    if (cell === undefined) throw Error('UNDEFINED_VALUE');
+    if (cell === null) return 'NULL';
+    const escaped = String(serialize(cell)).replace(/[\\"]/g, '\\$&');
+    return `"${escaped}"`;
+  });
+  return `{${cells.join(',')}}`;
+}
+
+function createShortReadPool(
+  source: Database,
+  retain = true,
+  startupFences?: readonly PostgresStartupFence[],
+) {
+  const options = source.options;
+  const parsers = { ...options.parsers };
+  const serializers = { ...options.serializers };
+  const arrayTypeMap: Record<number, number> = {};
+  // Cold proof connections skip postgres.js catalog discovery. Seed the
+  // builtin arrays used by VM ports, model selection and employee proofs.
+  for (const [element, array] of proofArrayTypes) {
+    arrayTypeMap[element] = array;
+    parsers[array] ??= pgTypes.getTypeParser(
+      array as Parameters<typeof pgTypes.getTypeParser>[0],
+    );
+    serializers[array] ??= (value: unknown) =>
+      serializeProofArray(
+        value,
+        serializers[element] ?? String,
+        options.transform.undefined,
+      );
+  }
+  return createPostgresShortReadPool(
+    { ...options, parsers, serializers },
+    {
+      max: retain ? 4 : Math.min(4, options.max),
+      retain,
+      arrayTypeMap,
+      startupFences,
+    },
+  );
+}
 
 export function registerDatabaseCloseHook(hook: () => Promise<void>) {
   closeHooks.add(hook);
   return () => closeHooks.delete(hook);
+}
+
+function shortReadBinding(databaseUrl: string, database: Database) {
+  const {
+    host,
+    port,
+    path,
+    database: name,
+    user,
+    pass,
+    ssl,
+    target_session_attrs,
+    connection,
+  } = database.options;
+  // postgres.js can fill omitted connection fields from PG environment values.
+  return {
+    databaseUrl,
+    host: [...host],
+    port: [...port],
+    path,
+    name,
+    user,
+    pass,
+    ssl,
+    sslNegotiation: Reflect.get(database.options, 'sslnegotiation') as unknown,
+    target_session_attrs,
+    connection: { ...connection },
+  };
 }
 
 export function getDatabase() {
@@ -16,16 +123,69 @@ export function getDatabase() {
     throw new Error('DATABASE_URL is required');
   }
 
-  client ??= postgres(databaseUrl, {
-    connect_timeout: 5,
-    idle_timeout: 20,
-    max: process.env.ALLRICE_SERVICE_ROLE === 'worker' ? 10 : 5,
-    connection: {
-      application_name: `allrice-${process.env.ALLRICE_SERVICE_ROLE === 'worker' ? 'worker' : 'app'}`,
-    },
-  });
+  if (!client) {
+    if (closingDatabase) throw Error('DATABASE_SHORT_READS_CLOSED');
+    const worker = process.env.ALLRICE_SERVICE_ROLE === 'worker';
+    const database = postgres(databaseUrl, {
+      connect_timeout: 5,
+      idle_timeout: 20,
+      max: worker ? 10 : 5,
+      connection: {
+        application_name: worker ? 'allrice-worker' : 'allrice-app',
+      },
+    });
+    const binding = shortReadBinding(databaseUrl, database);
+    // The driver exposes false for a TCP socket even though path is typed
+    // as a string. Keep unrelated TCP endpoint sets independent.
+    const endpoints = new Set(postgresShortReadEndpointKeys(database.options));
+    const startupFences = unfinishedStartups.filter((fence) =>
+      endpoints.has(fence),
+    );
+    shortReads = {
+      binding,
+      endpoints,
+      pool: createShortReadPool(database, true, startupFences),
+    };
+    const shortRead: ShortRead = (signal, read, options) => {
+      const current = shortReads;
+      // A retained VM store can follow an explicit reopen of the same
+      // database. It must never follow a different connection configuration.
+      if (
+        closingDatabase ||
+        !current ||
+        (current.binding !== binding &&
+          !isDeepStrictEqual(current.binding, binding))
+      )
+        return Promise.reject(Error('DATABASE_SHORT_READS_CLOSED'));
+      return current.pool.read(signal, read, undefined, options);
+    };
+    client = Object.assign(database, { shortRead });
+  }
 
   return client;
+}
+
+/** One short, SQL-only transaction. Pass an existing writer transaction
+ * directly. An injected client without a reader port supplies configuration. */
+export async function withDatabaseShortRead<T>(
+  signal: AbortSignal,
+  read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
+  database?: Database,
+  options?: PostgresShortReadOptions,
+): Promise<T> {
+  signal.throwIfAborted();
+  const source = database ?? getDatabase();
+  if (source.shortRead) return source.shortRead(signal, read, options);
+  let reader = injectedReaders.get(source);
+  if (!reader) {
+    // A foreign pool cannot cancel exactly its queued BEGIN or close exactly
+    // the stalled socket. Own the read-only connections and join their close.
+    const pool = createShortReadPool(source, false);
+    reader = (active, use, request) =>
+      pool.read(active, use, undefined, request);
+    injectedReaders.set(source, reader);
+  }
+  return reader(signal, read, options);
 }
 
 export function openDatabaseNotifications(
@@ -102,35 +262,15 @@ export function openDatabaseNotifications(
  * No connection/pool handle is borrowed. The runtime accepts ParsedOptions'
  * host/port arrays; its constructor declaration narrows those input fields. */
 export function createDedicatedDatabase(
-  db: Pick<ReturnType<typeof postgres>, 'options'>,
+  db: Pick<Database, 'options' | 'shortRead'>,
   limits?: { max: number; lockTimeoutMs: number; statementTimeoutMs: number },
-) {
-  const shared: unknown = Reflect.get(db.options, 'shared');
-  if (
-    !shared ||
-    typeof shared !== 'object' ||
-    !('typeArrayMap' in shared) ||
-    !shared.typeArrayMap ||
-    typeof shared.typeArrayMap !== 'object'
-  )
-    throw new Error('unsupported_postgres_options');
-  return postgres({
-    ...db.options,
-    max: limits?.max ?? 1,
-    ...(limits && {
-      connection: {
-        ...db.options.connection,
-        lock_timeout: limits.lockTimeoutMs,
-        statement_timeout: limits.statementTimeoutMs,
-      },
-    }),
-    // A caller-owned lease can span non-SQL work until its owner calls end().
-    idle_timeout: 0,
-    shared: { retries: 0, typeArrayMap: { ...shared.typeArrayMap } },
-    parameters: {},
-    parsers: { ...db.options.parsers },
-    serializers: { ...db.options.serializers },
-  } as unknown as NonNullable<Parameters<typeof postgres>[1]>);
+): Database {
+  const dedicated = createDedicatedPostgresClient(db.options, limits);
+  // The dedicated client remains unopened and independently owned. Only
+  // the process database's distinct reader port travels to the VM store.
+  return db.shortRead
+    ? Object.assign(dedicated, { shortRead: db.shortRead })
+    : dedicated;
 }
 
 export async function pingDatabase() {
@@ -140,6 +280,7 @@ export async function pingDatabase() {
 /** One bounded connection keeps lock diagnostics available when the business
  * pool is occupied. It never executes tenant queries or long transactions. */
 export function getDiagnosticsDatabase() {
+  if (closingDatabase) throw Error('DATABASE_DIAGNOSTICS_CLOSED');
   if (!process.env.DATABASE_URL) throw Error('DATABASE_URL is required');
   diagnostics ??= postgres(process.env.DATABASE_URL, {
     max: 1,
@@ -154,11 +295,54 @@ export function getDiagnosticsDatabase() {
   return diagnostics;
 }
 
-export async function closeDatabase() {
-  await diagnostics?.end({ timeout: 2 });
-  diagnostics = undefined;
-  if (!client) return;
-  for (const hook of closeHooks) await hook();
-  await client.end({ timeout: 5 });
-  client = undefined;
+export function closeDatabase() {
+  return (closingDatabase ??= Promise.resolve()
+    .then(closeDatabaseOwners)
+    .finally(() => {
+      closingDatabase = undefined;
+    }));
+}
+
+async function closeDatabaseOwners() {
+  const database = client;
+  const current = shortReads;
+  const readers = current?.pool.close();
+  void readers?.catch(() => {});
+  const errors: unknown[] = [];
+  try {
+    await diagnostics?.end({ timeout: 2 });
+    diagnostics = undefined;
+  } catch (error) {
+    errors.push(error);
+  }
+  if (database)
+    for (const hook of closeHooks) {
+      try {
+        await hook();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+  try {
+    await readers;
+    if (current) {
+      unfinishedStartups = [
+        ...unfinishedStartups.filter((fence) => !current.endpoints.has(fence)),
+        ...current.pool.unfinishedStartupFences(),
+      ];
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+  try {
+    await database?.end({ timeout: 5 });
+    if (client === database) {
+      client = undefined;
+      shortReads = undefined;
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, 'Database close failed');
 }

@@ -20,6 +20,7 @@ let owned = false;
 
 export interface P27CodexWorkerFixtureCleanup {
   globalDatabaseClosed: boolean;
+  globalCloseFailure?: { stage: 'global-database-close'; sqlState?: string };
   databaseEnvironmentRestored: boolean;
   fixture: RuntimeFixtureCleanupProof | null;
 }
@@ -109,8 +110,15 @@ export async function createP27CodexWorkerFixture(
           await globalClose!();
           proof.globalDatabaseClosed = true;
         }
-      } catch {
+      } catch (error) {
         // Do not drop a schema while the global pool might still use it.
+        const { runtimeFixtureCleanupSqlState } =
+          await import('../../../packages/database/src/runtime.fixture.ts');
+        const sqlState = runtimeFixtureCleanupSqlState(error);
+        proof.globalCloseFailure = {
+          stage: 'global-database-close',
+          ...(sqlState && { sqlState }),
+        };
       }
       if (proof.globalDatabaseClosed && fixture) {
         try {

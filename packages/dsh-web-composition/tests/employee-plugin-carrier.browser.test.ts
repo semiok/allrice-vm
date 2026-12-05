@@ -18,6 +18,7 @@ import {
 } from './fixtures/employee-brand-media-http';
 import { startInstalledProfile } from './installed-profile';
 import { documentSession, processSession } from './native-history.mjs';
+import './account-selection-directory.browser-cases';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'

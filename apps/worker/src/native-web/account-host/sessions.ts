@@ -13,6 +13,7 @@ import {
   readActiveOfficialSkills,
   readCurrentPersonVmWakeEmployee,
   readDEntryEmployeeSessionOrigin,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import type { z } from 'zod';
 import type { NativeWebModelAdapter } from '../launch.js';
@@ -22,29 +23,44 @@ import type { AccountGuestReadSessionRequestSchema } from './wire.js';
 export async function readCurrentAccountGuestSessionOrigin(
   host: DEntryAccountHostKey,
   nativeSessionId: string,
+  signal?: AbortSignal,
 ) {
-  const origin = await readDEntryEmployeeSessionOrigin({
-    organizationId: host.organizationId,
-    personId: host.personId,
-    vmId: host.vmId,
-    nativeSessionId,
-  });
-  if (!origin) return null;
-  const row = origin.binding;
-  // The immutable A1 preset may be older than the employee's current
-  // revision. Join current business ownership and the independent pin.
-  const [current] = await getDatabase()<{ id: string }[]>`
+  signal?.throwIfAborted();
+  const db = getDatabase();
+  type Transaction = Parameters<typeof readCurrentPersonVmWakeEmployee>[0];
+  const read = async (tx?: Transaction) => {
+    const sql = tx ?? db;
+    const origin = await readDEntryEmployeeSessionOrigin(
+      {
+        organizationId: host.organizationId,
+        personId: host.personId,
+        vmId: host.vmId,
+        nativeSessionId,
+      },
+      sql,
+    );
+    if (!origin) return null;
+    const row = origin.binding;
+    // The immutable A1 preset may be older than the employee's current
+    // revision. Join current business ownership and the independent pin.
+    const [current] = await sql<{ id: string }[]>`
       select id from allrice_chat_sessions s
       where s.id=${row.threadId} and s.organization_id=${row.organizationId}
         and s.workspace_id=${row.workspaceId} and s.owner_id=${row.personId}
         and s.employee_instance_id=${row.employeeInstanceId}
         and s.archived_at is null and s.visibility='private'
         and s.execution_generation='4.0'`;
-  if (!current) return null;
-  const employee = await getDatabase().begin((tx) =>
-    readCurrentPersonVmWakeEmployee(tx, host, row.employeeInstanceId),
-  );
-  return employee?.workspaceId === row.workspaceId ? origin : null;
+    if (!current) return null;
+    const readEmployee = (transaction: Transaction) =>
+      readCurrentPersonVmWakeEmployee(
+        transaction,
+        host,
+        row.employeeInstanceId,
+      );
+    const employee = await (tx ? readEmployee(tx) : db.begin(readEmployee));
+    return employee?.workspaceId === row.workspaceId ? origin : null;
+  };
+  return signal ? withDatabaseShortRead(signal, read, db) : read();
 }
 
 export async function hasActiveDelegation(
@@ -156,6 +172,14 @@ export async function readAccountGuestSession(input: {
   });
 }
 
-export function currentOrigin(entry: Entry, nativeSessionId: string) {
-  return readCurrentAccountGuestSessionOrigin(entry.host, nativeSessionId);
+export function currentOrigin(
+  entry: Entry,
+  nativeSessionId: string,
+  signal?: AbortSignal,
+) {
+  return readCurrentAccountGuestSessionOrigin(
+    entry.host,
+    nativeSessionId,
+    signal,
+  );
 }

@@ -207,7 +207,7 @@ export function createAccountHostLifecycle(
           },
         }),
       async readAcceptedMessage(id, messageId, signal) {
-        if (!(await currentOrigin(entry, id))) throw denied();
+        if (!(await currentOrigin(entry, id, signal))) throw denied();
         return readInbox(
           entry,
           id,
@@ -217,7 +217,8 @@ export function createAccountHostLifecycle(
         );
       },
       async readAcceptedPrompt(prompt, signal) {
-        if (!(await currentOrigin(entry, prompt.sessionId))) throw denied();
+        if (!(await currentOrigin(entry, prompt.sessionId, signal)))
+          throw denied();
         return readInbox(
           entry,
           prompt.sessionId,

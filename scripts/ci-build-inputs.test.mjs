@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
   link,
@@ -10,6 +10,7 @@ import {
   readlink,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
@@ -25,6 +26,9 @@ import { parse } from 'yaml';
 
 const exec = promisify(execFile);
 const script = fileURLToPath(new URL('./ci-build-inputs.sh', import.meta.url));
+const recompress = fileURLToPath(
+  new URL('./ci/recompress-build-inputs.py', import.meta.url),
+);
 const token =
   'e30.' +
   Buffer.from(
@@ -142,7 +146,7 @@ async function setup(onTestFinished, options = {}) {
     cwd: checkout,
     env: { ...env, CI_BUILD_INPUTS_DIR: packed },
   });
-  await options.editPack?.(packed);
+  const upload = (await options.editPack?.(packed)) ?? packed;
   // The normal restore creates these from the producer's archives.
   await Promise.all([
     rm(modules, { recursive: true }),
@@ -150,13 +154,13 @@ async function setup(onTestFinished, options = {}) {
   ]);
 
   const payload = {
-    [workspaceName]: await zip(packed, join(temp, 'workspace.zip'), [
+    [workspaceName]: await zip(upload, join(temp, 'workspace.zip'), [
       'workspace.tar.zst',
       'workspace.sha256',
       'identity',
       ...(options.extraMembers ?? []),
     ]),
-    [storeName]: await zip(packed, join(temp, 'store.zip'), [
+    [storeName]: await zip(upload, join(temp, 'store.zip'), [
       'store.tar.zst',
       'store.sha256',
     ]),
@@ -294,10 +298,62 @@ function closeShortRead(call, response, payload, history) {
   return true;
 }
 
+function distantRepeat() {
+  // Repeated data beyond the original zstd window produces a smaller candidate.
+  const block = randomBytes(2 * 1024 * 1024);
+  return Buffer.concat([block, block]);
+}
+
 test.concurrent(
-  'verifies and restores both archives from the exact run and attempt',
+  'recompresses and restores both exact tar streams from the same run and attempt',
   async ({ onTestFinished }) => {
-    const f = await setup(onTestFinished, { store: true });
+    const repeated = distantRepeat();
+    const f = await setup(onTestFinished, {
+      store: true,
+      configure: (_checkout, modules, store) =>
+        Promise.all([
+          writeFile(join(modules, 'repeated'), repeated),
+          writeFile(join(store, 'files/repeated'), repeated),
+        ]),
+      async editPack(packed) {
+        const upload = packed + '-upload';
+        const identityPath = join(packed, 'identity');
+        const originalIdentity = await readFile(identityPath);
+        const archives = ['workspace.tar.zst', 'store.tar.zst'];
+        async function unpackedDigest(path) {
+          const { stdout } = await exec('zstd', ['-dc', '--', path], {
+            encoding: 'buffer',
+            maxBuffer: 8 * 1024 * 1024,
+          });
+          return digest(stdout);
+        }
+        const before = await Promise.all(
+          archives.map(async (name) => {
+            const path = join(packed, name);
+            return {
+              bytes: (await stat(path)).size,
+              compressed: digest(await readFile(path)),
+              tar: await unpackedDigest(path),
+            };
+          }),
+        );
+        await exec('python3', [recompress, packed, upload]);
+        expect(await readFile(join(upload, 'identity'))).toEqual(
+          originalIdentity,
+        );
+        for (const [index, name] of archives.entries()) {
+          const published = join(upload, name);
+          expect((await stat(published)).size).toBeLessThan(
+            before[index].bytes,
+          );
+          expect(await unpackedDigest(published)).toBe(before[index].tar);
+          expect(digest(await readFile(join(packed, name)))).toBe(
+            before[index].compressed,
+          );
+        }
+        return upload;
+      },
+    });
     const result = await f.run();
     expect(await readFile(join(f.modules, 'workspace-proof'), 'utf8')).toBe(
       'new workspace',
@@ -310,6 +366,12 @@ test.concurrent(
     );
     expect(await readFile(join(f.store, 'files/store-proof'), 'utf8')).toBe(
       'new store',
+    );
+    expect(digest(await readFile(join(f.modules, 'repeated')))).toBe(
+      digest(repeated),
+    );
+    expect(digest(await readFile(join(f.store, 'files/repeated')))).toBe(
+      digest(repeated),
     );
     expect(await readdir(f.runner)).toEqual([]);
     expect(
@@ -342,6 +404,99 @@ test.concurrent(
         });
       }
     }
+  },
+);
+
+test.concurrent.for([
+  [
+    'an identity from another attempt',
+    'store: original SHA-256 manifest does not match',
+  ],
+  ['an invalid zstd stream', 'store.tar.zst: zstd decode exited'],
+])(
+  'leaves the packed inputs available for retry when the store has %s',
+  async ([problem, diagnostic], { onTestFinished }) => {
+    await setup(onTestFinished, {
+      configure: (_checkout, modules) =>
+        writeFile(join(modules, 'repeated'), distantRepeat()),
+      async editPack(packed) {
+        const upload = packed + '-upload';
+        const store = join(packed, 'store.tar.zst');
+        const manifest = join(packed, 'store.sha256');
+        const original = await readFile(store);
+        const originalManifest = await readFile(manifest);
+        const identity = await readFile(join(packed, 'identity'), 'utf8');
+        if (problem === 'an identity from another attempt') {
+          const priorIdentity = identity.replace(/\n7001\n2\n/, '\n7001\n1\n');
+          expect(priorIdentity).not.toBe(identity);
+          await writeFile(
+            manifest,
+            `${digest(original)}  store.tar.zst\n${digest(priorIdentity)}  identity\n`,
+          );
+        } else {
+          const corrupt = Buffer.from('invalid zstd stream');
+          await writeFile(store, corrupt);
+          await writeFile(
+            manifest,
+            `${digest(corrupt)}  store.tar.zst\n${digest(identity)}  identity\n`,
+          );
+        }
+        const names = (await readdir(packed)).sort();
+        const before = await Promise.all(
+          names.map(async (name) => digest(await readFile(join(packed, name)))),
+        );
+        await expect(
+          exec('python3', [recompress, packed, upload]),
+        ).rejects.toMatchObject({
+          code: 1,
+          stderr: expect.stringContaining(diagnostic),
+        });
+        await expect(stat(upload)).rejects.toHaveProperty('code', 'ENOENT');
+        expect((await readdir(packed)).sort()).toEqual(names);
+        expect(
+          await Promise.all(
+            names.map(async (name) =>
+              digest(await readFile(join(packed, name))),
+            ),
+          ),
+        ).toEqual(before);
+        await writeFile(store, original);
+        await writeFile(manifest, originalManifest);
+        await exec('python3', [recompress, packed, upload]);
+        expect((await readdir(upload)).sort()).toEqual(names);
+        return upload;
+      },
+    });
+  },
+);
+
+test.concurrent(
+  'leaves both directories intact when the final publication rename fails',
+  async ({ onTestFinished }) => {
+    await setup(onTestFinished, {
+      async editPack(packed) {
+        const upload = packed + '-upload';
+        await mkdir(upload);
+        const marker = join(upload, 'previous-output');
+        await writeFile(marker, 'previous output');
+        const names = (await readdir(packed)).sort();
+        const before = await Promise.all(
+          names.map((name) => readFile(join(packed, name))),
+        );
+        await expect(
+          exec('python3', [recompress, packed, upload]),
+        ).rejects.toMatchObject({
+          code: 1,
+          stderr: expect.stringContaining('Build input recompression failed:'),
+        });
+        expect(await readdir(upload)).toEqual(['previous-output']);
+        expect(await readFile(marker, 'utf8')).toBe('previous output');
+        expect((await readdir(packed)).sort()).toEqual(names);
+        expect(
+          await Promise.all(names.map((name) => readFile(join(packed, name)))),
+        ).toEqual(before);
+      },
+    });
   },
 );
 
@@ -808,18 +963,34 @@ test('every CI restore uses the IDs output by its producer uploads', async () =>
   const uploads = producer.steps.filter(
     (step) => step.uses === 'actions/upload-artifact@v4',
   );
+  const publication = producer.steps.find((step) =>
+    step.run?.startsWith('python3 scripts/ci/recompress-build-inputs.py '),
+  );
+  const uploadRoot = '${{ runner.temp }}/allrice-ci-upload';
+  expect(publication?.env.CI_BUILD_UPLOAD_DIR).toBe(uploadRoot);
+  for (const upload of uploads) {
+    expect(producer.steps.indexOf(upload)).toBeGreaterThan(
+      producer.steps.indexOf(publication),
+    );
+  }
   expect(uploads).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
         id: 'workspace-upload',
         with: expect.objectContaining({
           name: 'ci-build-inputs-${{ github.run_attempt }}',
+          path: ['workspace.tar.zst', 'workspace.sha256', 'identity']
+            .map((name) => uploadRoot + '/' + name + '\n')
+            .join(''),
         }),
       }),
       expect.objectContaining({
         id: 'store-upload',
         with: expect.objectContaining({
           name: 'ci-build-store-${{ github.run_attempt }}',
+          path: ['store.tar.zst', 'store.sha256']
+            .map((name) => uploadRoot + '/' + name + '\n')
+            .join(''),
         }),
       }),
     ]),
