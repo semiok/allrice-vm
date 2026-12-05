@@ -7874,18 +7874,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const failures: unknown[] = [];
       const reported = new Set<unknown>();
       function addFailure(error: unknown) {
-        if (reported.has(error)) return;
+        if (error === shutdown || reported.has(error)) return;
         reported.add(error);
         if (error instanceof AggregateError && error.errors.length) {
           error.errors.forEach(addFailure);
         } else {
           failures.push(error);
         }
-        if (
-          error instanceof Error &&
-          error.cause !== undefined &&
-          error.cause !== shutdown
-        ) {
+        if (error instanceof Error && error.cause !== undefined) {
           addFailure(error.cause);
         }
       }
