@@ -134,8 +134,10 @@ export function getDatabase() {
       },
     });
     const binding = shortReadBinding(databaseUrl, database);
+    // The driver exposes false for a TCP socket even though path is typed
+    // as a string. Keep unrelated TCP endpoint sets independent.
     const endpoints = JSON.stringify(
-      binding.path ??
+      binding.path ||
         binding.host.map((host, index) => [host, binding.port[index]]),
     );
     const now = performance.now();
