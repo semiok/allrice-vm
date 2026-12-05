@@ -425,6 +425,21 @@ suite('production account idle ownership', () => {
           frozenNewTcp,
         });
 
+        const observedControl = vi.spyOn(control, 'get');
+        try {
+          await expect(
+            assembly.runningControl(host, signal, undefined, true),
+          ).resolves.toBe(guest);
+          expect(observedControl).toHaveBeenLastCalledWith(
+            host,
+            jobId,
+            signal,
+            { shortRead: true },
+          );
+        } finally {
+          observedControl.mockRestore();
+        }
+
         await db`update allrice_d_entry_account_hosts
           set job_id=${randomUUID()} where person_id=${host.personId}`;
         await expect(
@@ -467,11 +482,6 @@ suite('production account idle ownership', () => {
                   nativeDocument.assertCurrent(context, active),
               ],
               ['document Host', checkDocument],
-              [
-                'observed Host',
-                (active: AbortSignal) =>
-                  assembly.runningControl(host, active, undefined, true),
-              ],
               [
                 'Guest get Host',
                 (active: AbortSignal) =>
