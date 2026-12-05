@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, version } from 'react';
 import { Button } from '@allrice/ui/workbench';
 import type { Context } from '@deepseek-ai/cordis';
 import { closeTopModal } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -200,6 +200,7 @@ export function apply(ctx: Context) {
         open: () => ctx.layout.selectPanel(key),
         theme: (mode: 'light' | 'dark') => ctx.theme.setTheme(mode),
         closeTopModal: () => closeTopModal(document),
+        reactVersion: version,
       },
     });
     return () => {

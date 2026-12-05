@@ -24,6 +24,7 @@ declare global {
       open(): void;
       theme(mode: 'light' | 'dark'): void;
       closeTopModal(): void;
+      reactVersion: string;
     };
   }
 }
@@ -285,6 +286,13 @@ export function registerEmployeeManagementBrowserCases() {
           )
             await proceed.click();
           await page.waitForFunction(() => !!window.__u3EmployeeManagement);
+          if (width === 1440 && theme === 'light')
+            console.log(
+              'U3 rc.2 React:',
+              await page.evaluate(
+                () => window.__u3EmployeeManagement!.reactVersion,
+              ),
+            );
           await page.evaluate((mode) => {
             const manager = window.__u3EmployeeManagement!;
             manager.theme(mode);

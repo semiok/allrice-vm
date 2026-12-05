@@ -92,6 +92,7 @@ function AddSkill({
           <label htmlFor={id}>GitHub 仓库地址</label>
           <Input
             ref={repositoryInput}
+            data-modal-autofocus
             id={id}
             inputMode="url"
             autoComplete="off"

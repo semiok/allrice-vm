@@ -6374,7 +6374,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           for (const plugin of ['团队任务', '品牌自媒体', '子智能体'])
             await pluginShelf
-              .getByRole('button', { name: plugin, exact: true })
+              .getByRole('article', { name: plugin, exact: true })
               .waitFor();
           await pluginShelf
             .getByRole('button', { name: '返回聊天', exact: true })
