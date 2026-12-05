@@ -124,7 +124,7 @@ export function createAccountHostNative(
         entry.host,
         signal,
         guestReadJobId !== undefined,
-        options?.shortRead
+        options?.shortRead || PostgresPersonVmStore.usesDedicatedReads()
           ? signal
           : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId),
         lease,
@@ -205,13 +205,23 @@ export function createAccountHostNative(
       ),
     beforeSend?: () => void,
   ): Promise<unknown> {
-    const raw = await owner.readAccountControl(
-      entry.secret,
-      JSON.stringify({ generation: entry.host.generation, command, args }),
-      assertCurrent,
-      AbortSignal.any([signal, owner.revoked]),
-      beforeSend,
-    );
+    const send = () =>
+      owner.readAccountControl(
+        entry.secret,
+        JSON.stringify({ generation: entry.host.generation, command, args }),
+        assertCurrent,
+        AbortSignal.any([signal, owner.revoked]),
+        beforeSend,
+      );
+    const recovering =
+      command === 'recover-delegation-inbox' ||
+      command === 'read-resume' ||
+      command === 'resume' ||
+      command === 'discard-team-return' ||
+      command === 'goal-close';
+    const raw = await (recovering
+      ? PostgresPersonVmStore.withDedicatedReads(send)
+      : send());
     const active = nativeSessionActiveFailure.safeParse(raw);
     if (active.success) throw active.data;
     // A retained Guest can still serve the original exact preference read.
@@ -315,16 +325,7 @@ export function createAccountHostNative(
       }),
       lifetime: owner.revoked,
       invoke: (command, args, signal) =>
-        call(
-          entry,
-          command,
-          args,
-          signal,
-          owner,
-          command === 'goal-close'
-            ? (checking) => assertExact(entry, checking, true)
-            : undefined,
-        ),
+        call(entry, command, args, signal, owner),
     }));
   }
 

@@ -266,13 +266,6 @@ const proofRead = new AsyncLocalStorage<
   ProofReadScope | { owners: readonly { active: boolean }[] }
 >();
 
-function usesDedicatedReads() {
-  const scope = proofRead.getStore();
-  return (
-    scope && 'owners' in scope && scope.owners.some((owner) => owner.active)
-  );
-}
-
 /** Return a NEW, unopened, exclusive max:1 client on every call. The store owns
  * end(). A separately owned short-read port may be carried by this client. */
 export type PersonVmSqlFactory = () => postgres.Sql & {
@@ -574,6 +567,13 @@ export class PostgresPersonVmStore implements PersonVmStore {
   private readonly activeRecoveries = new Map<string, string>();
   private shortRead?: ShortRead;
   private legacyShortReads?: ReturnType<typeof createPostgresShortReadPool>;
+  static usesDedicatedReads() {
+    const scope = proofRead.getStore();
+    return (
+      scope && 'owners' in scope && scope.owners.some((owner) => owner.active)
+    );
+  }
+
   /** A caller that owns a physical lease or a frozen sample must not wait on
    * the shared read queue, including for proofs made by a nested Guest RPC. */
   static async withDedicatedReads<T>(read: () => Promise<T>): Promise<T> {
@@ -599,7 +599,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
     read: () => Promise<T>,
   ): Promise<T> {
     signal.throwIfAborted();
-    if (usesDedicatedReads()) return read();
+    if (PostgresPersonVmStore.usesDedicatedReads()) return read();
     const done = new AbortController();
     const scope: ProofReadScope = {
       personId,
@@ -778,7 +778,9 @@ export class PostgresPersonVmStore implements PersonVmStore {
       active?.throwIfAborted();
       return row;
     }
-    const shortRead = usesDedicatedReads() ? undefined : active;
+    const shortRead = PostgresPersonVmStore.usesDedicatedReads()
+      ? undefined
+      : active;
     const findLegacy = async (tx: postgres.TransactionSql) => {
       const [row] = await tx`
         select vm.*, to_jsonb(vm.gateway_ports) as gateway_ports

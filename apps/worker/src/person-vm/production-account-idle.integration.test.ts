@@ -696,14 +696,17 @@ suite('production account idle ownership', () => {
           }, relation);
         }
 
+        await checkDefaultProof(signal);
         await underReadLock(async (blocked) => {
           const caller = new AbortController();
           const reason = Error('Dedicated observation cancelled');
+          const beforeDedicatedProof = opened;
           const pending = PostgresPersonVmStore.withDedicatedReads(() =>
-            readOrdinaryVm(caller.signal),
+            checkDefaultProof(caller.signal),
           ).catch((error: unknown) => error);
           try {
             const backend = await blockedBackend(blocked);
+            expect(opened - beforeDedicatedProof).toBe(1);
             caller.abort(reason);
             await expect(pending).resolves.toBe(reason);
             await expectJoined(backend);
