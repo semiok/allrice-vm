@@ -38,6 +38,7 @@ export function createAccountHostNative(
     read: () => Promise<T>,
     lease?: { entry: Entry; id: string },
   ) {
+    signal.throwIfAborted();
     return lease
       ? readAccountToolLease(lease.entry, lease.id, signal, read)
       : waitForPromptFact(read(), signal);
@@ -111,7 +112,11 @@ export function createAccountHostNative(
       signal,
       () =>
         options?.shortRead
-          ? PostgresPersonVmStore.withProofReadSignal(personId, signal, readHost)
+          ? PostgresPersonVmStore.withProofReadSignal(
+              personId,
+              signal,
+              readHost,
+            )
           : readHost(),
       lease,
     );

@@ -5,6 +5,7 @@ import type { DEntryAccountHostKey, RequestContext } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import * as subagents from '@allrice/database/subagent-plugin';
 import * as teams from '@allrice/database/team-task-plugin';
+import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
@@ -84,6 +85,48 @@ it('keeps a canceled lease read in its root slot until the pool operation settle
     'ready',
   );
   expect(followup).toHaveBeenCalledOnce();
+});
+
+it('does not start a Host short read after cancellation races a busy VM read', async () => {
+  const current = entry();
+  const vm = {
+    ...current.host,
+    phase: 'running',
+    diskRetained: true,
+    nativeCreated: true,
+    leaseOwner: 'fixture-lease-holder',
+    leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    egressReceipt: {},
+  };
+  const pending = deferred<typeof vm>();
+  const readHost = vi.fn();
+  const proofRead = vi.spyOn(PostgresPersonVmStore, 'withProofReadSignal');
+  const input = {
+    vmStore: { read: () => pending.promise },
+    store: { read: readHost },
+  } as unknown as AccountHostInput;
+  const native = createAccountHostNative(
+    input,
+    new Map([[current.host.personId, current]]),
+  );
+  const active = new AbortController();
+  const canceled = Error('the workbench document closed');
+  const checking = native.assertExact(
+    current,
+    active.signal,
+    false,
+    undefined,
+    {
+      shortRead: true,
+    },
+  );
+
+  pending.resolve(vm);
+  active.abort(canceled);
+
+  await expect(checking).rejects.toBe(canceled);
+  expect(proofRead).not.toHaveBeenCalled();
+  expect(readHost).not.toHaveBeenCalled();
 });
 
 it('cleans up just the old entry when its confirmed job join returns after replacement', async () => {
