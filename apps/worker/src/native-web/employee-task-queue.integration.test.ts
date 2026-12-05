@@ -7747,7 +7747,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           active,
         );
         const [employee] = await db<{ employee_id: string }[]>`
-          select employee_id from allrice_employee_instances where id=${session.employeeInstanceId}
+          select a.employee_id from allrice_employee_instances i
+          join allrice_employee_assignments a on a.id=i.assignment_id
+          where i.id=${session.employeeInstanceId}
         `;
         if (!employee) throw Error('Missing employee for the memory fixture');
         await insertEmployeeMemoryPair(
