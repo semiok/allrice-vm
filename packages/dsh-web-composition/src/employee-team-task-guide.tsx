@@ -63,11 +63,7 @@ function TeamTaskGuide({
         else close();
       }}
     >
-      <DialogContent
-        ref={setPopup}
-        aria-modal="true"
-        container={container}
-      >
+      <DialogContent ref={setPopup} aria-modal="true" container={container}>
         <DialogHeader className={styles.teamHeader}>
           <div>
             <DialogTitle>团队任务</DialogTitle>

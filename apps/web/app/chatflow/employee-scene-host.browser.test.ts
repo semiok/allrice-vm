@@ -3018,7 +3018,12 @@ suite('U1 mounted employee Workflow host', () => {
           const employeeGeometry = await employee.evaluate((node) => {
             const rect = node.getBoundingClientRect(),
               style = getComputedStyle(node),
-              title = getComputedStyle(node.querySelector('h2')!);
+              title = getComputedStyle(node.querySelector('h2')!),
+              surface = document.createElement('span');
+            surface.style.backgroundColor = 'var(--dsw-alias-bg-layer-2)';
+            node.append(surface);
+            const surfaceColor = getComputedStyle(surface).backgroundColor;
+            surface.remove();
             return {
               width: rect.width,
               height: rect.height,
@@ -3028,6 +3033,7 @@ suite('U1 mounted employee Workflow host', () => {
               clientHeight: document.documentElement.clientHeight,
               radius: style.borderRadius,
               background: style.backgroundColor,
+              surfaceColor,
               titleSize: title.fontSize,
               titleLine: title.lineHeight,
               fits:
@@ -3039,14 +3045,21 @@ suite('U1 mounted employee Workflow host', () => {
           expect(employeeGeometry.titleSize).toBe('20px');
           expect(employeeGeometry.titleLine).toBe('28px');
           expect(employeeGeometry.fits).toBe(true);
-          if (width < 700) {
-            expect(employeeGeometry.x).toBe(0);
-            expect(employeeGeometry.y).toBe(0);
-            expect(employeeGeometry.width).toBe(employeeGeometry.clientWidth);
-            expect(employeeGeometry.height).toBe(employeeGeometry.clientHeight);
-            expect(employeeGeometry.radius).toBe('0px');
-          } else expect(employeeGeometry.width).toBe(848);
-          expect(employeeGeometry.background).toBe(geometry.background);
+          const gutter = width < 700 ? 16 : 24;
+          expect(employeeGeometry.width).toBe(
+            Math.min(640, employeeGeometry.clientWidth - gutter * 2),
+          );
+          expect(employeeGeometry.x).toBe(
+            (employeeGeometry.clientWidth - employeeGeometry.width) / 2,
+          );
+          expect(employeeGeometry.y).toBeGreaterThanOrEqual(gutter);
+          expect(employeeGeometry.height).toBeLessThanOrEqual(
+            employeeGeometry.clientHeight - gutter * 2,
+          );
+          expect(parseFloat(employeeGeometry.radius)).toBeGreaterThan(0);
+          expect(employeeGeometry.background).toBe(
+            employeeGeometry.surfaceColor,
+          );
           const memoryAppearance = await employee
             .getByRole('region', { name: '记忆', exact: true })
             .getByRole('button', { name: '查看', exact: true })
