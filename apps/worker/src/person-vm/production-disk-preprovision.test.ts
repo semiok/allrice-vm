@@ -109,6 +109,10 @@ it('keeps the yield and pause in place after the maintenance wait expires', asyn
     expect(refill).toHaveBeenCalledOnce();
     owner.resume();
     await turn();
+    expect(refill).toHaveBeenCalledOnce();
+    await owner.pause(new AbortController().signal);
+    owner.resume();
+    await turn();
     expect(refill).toHaveBeenCalledTimes(2);
   } finally {
     hold.resolve();

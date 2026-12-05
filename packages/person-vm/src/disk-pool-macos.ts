@@ -19,6 +19,7 @@ import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import {
   DiskPoolLedger,
   missing,
+  privatePersonVmDirectory,
   publishDiskPoolRecord,
   syncDiskPoolDirectory,
   type DiskPoolSlot,
@@ -277,7 +278,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     slots: readonly DiskPoolSlot[],
     signal: AbortSignal,
   ) {
-    const { disk, keys } = stockStorage(options);
+    const { root, disk, keys } = stockStorage(options);
     const known = new Set(
       slots.flatMap(({ entry }) =>
         entry?.state === 'ready' ||
@@ -287,12 +288,18 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
           : [],
       ),
     );
-    const observed = await disk.listFormalDiskIds(signal);
-    for (const ref of observed) {
-      signal.throwIfAborted();
-      const cold = disk.poolFiles({ vmId: ref, tier: 'cold' }).image;
-      if (!known.has(ref) || (await identity(cold))) return false;
+    const warmRoot = await privatePersonVmDirectory(join(root, 'warm'));
+    if (warmRoot) {
+      const names = new Set(
+        [...known].map((ref) => basename(disk.poolFiles(warm(ref)).image)),
+      );
+      if ((await readdir(warmRoot)).some((name) => !names.has(name)))
+        return false;
     }
+    const coldRoot = await privatePersonVmDirectory(join(root, 'cold'));
+    if (coldRoot && (await readdir(coldRoot)).length !== 0) return false;
+    const observed = await disk.listFormalDiskIds(signal);
+    if (observed.some((ref) => !known.has(ref))) return false;
     for (const { entry } of slots) {
       if (entry?.state !== 'ready') continue;
       signal.throwIfAborted();

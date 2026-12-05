@@ -182,6 +182,7 @@ export function startProductionAccountDiskPoolRefill(input: {
       assertCleanupConfirmed();
       signal.throwIfAborted();
       const refill = current;
+      inventoryUnverified = true;
       const finished = new AbortController();
       const settling = (async () => {
         // Yield at the same checkpoints as a first account open. Keep this
@@ -191,7 +192,6 @@ export function startProductionAccountDiskPoolRefill(input: {
         if (refill) await input.inForeground(() => refill);
         wait.throwIfAborted();
         assertCleanupConfirmed();
-        inventoryUnverified = true;
         const settled = await input
           .checkRefillSettled(wait)
           .catch((error: unknown) => {

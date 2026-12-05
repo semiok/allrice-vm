@@ -181,6 +181,11 @@ it('matches ready stock inode proofs and rejects a cold image with the same refe
   await expect(verify()).resolves.toBe(false);
   expect(await fs.readFile(cold, 'utf8')).toBe('synthetic physical image');
   await fs.unlink(cold);
+  const backup = image + '.bak';
+  await fs.copyFile(image, backup);
+  await expect(verify()).resolves.toBe(false);
+  expect(await fs.readFile(backup, 'utf8')).toBe('synthetic physical image');
+  await fs.unlink(backup);
   await expect(verify()).resolves.toBe(true);
 });
 
