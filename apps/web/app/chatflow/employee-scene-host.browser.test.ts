@@ -2058,10 +2058,19 @@ suite('U1 mounted employee Workflow host', () => {
         });
         await archive.waitFor();
         await f.page.mouse.move(1, 1);
-        expect(await capabilityAppearance(archive)).toEqual(
-          referenceAppearance,
-        );
-        expect(await dangerSpacing(archive)).toEqual(referenceSpacing);
+        expect(await archive.getAttribute('data-variant')).toBe('outline');
+        expect(
+          await archive.evaluate((node) => {
+            const paint = getComputedStyle(node, '::before');
+            return {
+              paintHeight: paint.height,
+              borderWidth: paint.borderTopWidth,
+              endInset:
+                node.parentElement!.getBoundingClientRect().right -
+                node.getBoundingClientRect().right,
+            };
+          }),
+        ).toEqual({ paintHeight: '32px', borderWidth: '1px', endInset: 0 });
         expect(referenceSpacing).toMatchObject({
           marginTop: '24px',
           paddingTop: '20px',
@@ -2365,13 +2374,13 @@ suite('U1 mounted employee Workflow host', () => {
         const navigation = f.page.getByRole('dialog', {
           name: '任务与历史',
           exact: true,
+          includeHidden: true,
         });
+        const dialogs = f.page.getByRole('dialog', { includeHidden: true });
         const navigationCount = width < 760 ? 1 : 0;
         expect(await navigation.count()).toBe(navigationCount);
         expect(await employee.count()).toBe(1);
-        expect(await f.page.getByRole('dialog').count()).toBe(
-          navigationCount + 1,
-        );
+        expect(await dialogs.count()).toBe(navigationCount + 1);
         const employeeSkill = employee.getByRole('button', {
           name: '翻译校对',
           exact: true,
@@ -2430,9 +2439,7 @@ suite('U1 mounted employee Workflow host', () => {
         expect(await navigation.count()).toBe(navigationCount);
         expect(await employee.count()).toBe(0);
         expect(await employeeDetail.count()).toBe(1);
-        expect(await f.page.getByRole('dialog').count()).toBe(
-          navigationCount + 1,
-        );
+        expect(await dialogs.count()).toBe(navigationCount + 1);
         expect(
           await f.page.evaluate(
             () => document.documentElement.scrollWidth <= innerWidth,
@@ -2445,9 +2452,7 @@ suite('U1 mounted employee Workflow host', () => {
         expect(await employee.count()).toBe(1);
         expect(await employeeDetail.count()).toBe(0);
         expect(await navigation.count()).toBe(navigationCount);
-        expect(await f.page.getByRole('dialog').count()).toBe(
-          navigationCount + 1,
-        );
+        expect(await dialogs.count()).toBe(navigationCount + 1);
       });
     });
   }

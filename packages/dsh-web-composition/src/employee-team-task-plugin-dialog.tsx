@@ -16,13 +16,14 @@ import type {
   EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useEmployeeDialogKeyboard } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import styles from './employee-team-task-plugin.module.css';
 
 export type PluginDialog =
   'details' | EmployeeApplicationPluginChange['operation'];
 
 // The parent keeps ownership of its existing directory or shortcut surface.
-export function renderEmployeeTeamTaskPluginDialog({
+export function EmployeeTeamTaskPluginDialog({
   dialog,
   name,
   subagent,
@@ -61,6 +62,7 @@ export function renderEmployeeTeamTaskPluginDialog({
   submit: () => void;
   retry: () => void;
 }) {
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const title =
     dialog === 'install'
       ? `安装${name}`
@@ -74,7 +76,7 @@ export function renderEmployeeTeamTaskPluginDialog({
       open
       onOpenChange={(open, event) => {
         if (open) return;
-        if (saving) event.cancel();
+        if (saving || ignoreEscape(event.reason, event.event)) event.cancel();
         else close();
       }}
     >

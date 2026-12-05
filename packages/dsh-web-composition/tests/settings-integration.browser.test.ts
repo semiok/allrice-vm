@@ -883,6 +883,8 @@ suite('production settings owner in the installed rc.2 workbench', () => {
             ),
           ).toBeCloseTo(width === 1440 ? 528 : 358, 0);
           expect(await employeePicker.getAttribute('aria-modal')).toBe('true');
+          await page.keyboard.press('Shift+Escape');
+          expect(await employeePicker.isVisible()).toBe(true);
           await page.keyboard.press(
             process.platform === 'darwin'
               ? 'Meta+Alt+Comma'

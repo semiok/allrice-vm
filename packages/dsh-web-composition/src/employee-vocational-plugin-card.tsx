@@ -1,13 +1,9 @@
 import { Badge, Button } from '@allrice/ui/workbench';
-import {
-  IconAgentPresetOutlineRegular,
-  IconEditOutlineRegular,
-  IconUsersOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
 import type { ReactNode } from 'react';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 
 type CardAction = {
+  kind: 'open' | 'install' | 'configure' | 'enable';
   label: string;
   onClick(): void;
   disabled?: boolean;
@@ -16,6 +12,7 @@ type CardAction = {
 export function EmployeeVocationalPluginCard({
   title,
   description,
+  icon,
   status,
   actions,
   onDetails,
@@ -23,14 +20,15 @@ export function EmployeeVocationalPluginCard({
 }: {
   title: string;
   description: string;
+  icon: ReactNode;
   status?: string;
   actions: readonly CardAction[];
   onDetails(): void;
   children?: ReactNode;
 }) {
-  const open = actions.find(({ label }) => label === '打开');
-  const install = actions.find(({ label }) => label === '安装');
-  const configure = actions.find(({ label }) => label === '启用到员工…');
+  const open = actions.find(({ kind }) => kind === 'open');
+  const install = actions.find(({ kind }) => kind === 'install');
+  const configure = actions.find(({ kind }) => kind === 'configure');
   const primary = open ?? install ?? configure;
   const action = primary
     ? {
@@ -43,12 +41,6 @@ export function EmployeeVocationalPluginCard({
         busy: primary.disabled,
       }
     : undefined;
-  const Icon =
-    title === '品牌自媒体'
-      ? IconEditOutlineRegular
-      : title === '团队任务'
-        ? IconUsersOutlineRegular
-        : IconAgentPresetOutlineRegular;
   return (
     <EmployeeVocationalCatalogCard
       title={title}
@@ -56,12 +48,12 @@ export function EmployeeVocationalPluginCard({
       source={
         <>
           <span>AllRice 官方</span>
-          {configure && !open && status === '未启用' && <Badge>{status}</Badge>}
+          {configure && !open && status && <Badge>{status}</Badge>}
           {actions
             .filter((item) => item !== primary)
-            .map(({ label, disabled, onClick }) => (
+            .map(({ kind, label, disabled, onClick }) => (
               <Button
-                key={label}
+                key={kind}
                 variant="outline"
                 disabled={disabled}
                 onClick={onClick}
@@ -72,7 +64,7 @@ export function EmployeeVocationalPluginCard({
         </>
       }
       statusLabel={status}
-      icon={<Icon size={16} />}
+      icon={icon}
       action={action}
       onDetails={onDetails}
     >

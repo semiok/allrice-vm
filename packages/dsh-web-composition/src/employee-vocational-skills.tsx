@@ -793,10 +793,12 @@ function VocationalView({
           ({ id }) => id === item.installationId,
         );
         const onDetails = () => selectDetails(item);
+        // r1-exempt(own-text): 研究与证据是官方技能目录的固定分类，只选卡片图标。
+        const isResearchCategory = item.category === '研究与证据';
         const Icon =
           section === 'workflows'
             ? IconChecklistOutlineRegular
-            : item.category === '研究与证据'
+            : isResearchCategory
               ? IconSearchOutlineRegular
               : IconSkillOutlineRegular;
         const action =

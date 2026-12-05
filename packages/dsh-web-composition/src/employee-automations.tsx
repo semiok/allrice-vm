@@ -32,6 +32,7 @@ import {
   registerScheduleManager,
   subscribeScheduleDirectory,
 } from '../../../apps/web/lib/d-entry/schedule-directory';
+import { useEmployeeDialogKeyboard } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import styles from './employee-automations.module.css';
 
 type Employee = { id: string; name: string; workspaceId: string };
@@ -111,6 +112,7 @@ function wrapSchedule(
       getScheduleDirectory,
     );
     const [choosing, setChoosing] = useState(false);
+    const { ignoreEscape } = useEmployeeDialogKeyboard(choosing);
     const [failure, setFailure] = useState(false);
     const [managerReadFinished, setManagerReadFinished] = useState(false);
     const container = useRef<HTMLDivElement>(null);
@@ -273,7 +275,14 @@ function wrapSchedule(
           native
         )}
         {choosing && (
-          <Dialog open onOpenChange={(open) => setChoosing(open)}>
+          <Dialog
+            open
+            onOpenChange={(open, event) => {
+              if (open) return;
+              if (ignoreEscape(event.reason, event.event)) event.cancel();
+              else setChoosing(false);
+            }}
+          >
             <DialogContent
               aria-modal="true"
               size="confirm"

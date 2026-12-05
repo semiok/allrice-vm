@@ -23,6 +23,7 @@ declare global {
     __u3EmployeeManagement?: {
       open(): void;
       theme(mode: 'light' | 'dark'): void;
+      closeTopModal(): void;
     };
   }
 }
@@ -381,10 +382,6 @@ export function registerEmployeeManagementBrowserCases() {
           const closeBox = (await details
             .getByRole('button', { name: '关闭', exact: true })
             .boundingBox())!;
-          const closePoint = {
-            x: closeBox.x + closeBox.width / 2,
-            y: closeBox.y + closeBox.height / 2,
-          };
 
           await team.click();
           const guide = dialog('团队任务');
@@ -402,9 +399,16 @@ export function registerEmployeeManagementBrowserCases() {
           ).not.toBe('none');
           await shot('team-guide');
           const guideBox = (await guide.boundingBox())!;
-          // The lower dialog's close button is outside the guide at this viewport.
-          expect(closePoint.y).toBeLessThan(guideBox.y);
-          await page.mouse.click(closePoint.x, closePoint.y);
+          // Exercise the part of the lower close button covered only by the mask.
+          const exposedBottom = Math.min(
+            closeBox.y + closeBox.height,
+            guideBox.y,
+          );
+          expect(exposedBottom).toBeGreaterThan(closeBox.y);
+          await page.mouse.click(
+            closeBox.x + closeBox.width / 2,
+            (closeBox.y + exposedBottom) / 2,
+          );
           await guide.waitFor({ state: 'detached' });
           expect(await details.isVisible()).toBe(true);
           await team.click();
@@ -416,6 +420,22 @@ export function registerEmployeeManagementBrowserCases() {
               team.evaluate((node) => node === document.activeElement),
             )
             .toBe(true);
+
+          await team.click();
+          await guide.waitFor();
+          const closeTopModal = () =>
+            page.evaluate(() => window.__u3EmployeeManagement!.closeTopModal());
+          await closeTopModal();
+          await guide.waitFor({ state: 'detached' });
+          await expect
+            .poll(() =>
+              team.evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
+          await closeTopModal();
+          await details.waitFor({ state: 'detached' });
+          await open('员工详情');
+          await details.waitFor();
 
           await details.getByRole('button', { name: '编辑员工' }).click();
           const edit = dialog('编辑人设');

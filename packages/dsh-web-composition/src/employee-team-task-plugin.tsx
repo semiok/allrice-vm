@@ -4,7 +4,11 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  IconAgentPresetOutlineRegular,
+  IconUsersOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   useCallback,
   useEffect,
@@ -24,7 +28,7 @@ import {
 } from './employee-vocational-skills-http';
 import css from './employee-vocational-skills.module.css';
 import {
-  renderEmployeeTeamTaskPluginDialog,
+  EmployeeTeamTaskPluginDialog,
   type PluginDialog,
 } from './employee-team-task-plugin-dialog';
 
@@ -326,11 +330,13 @@ function EmployeeApplicationPlugin({
     });
 
   const employeeAction = {
+    kind: 'configure' as const,
     label: '启用到员工…',
     disabled: saving,
     onClick: () => configure('configure'),
   };
   const openAction = {
+    kind: view?.installed ? ('open' as const) : ('install' as const),
     label: view?.installed ? '打开' : '安装',
     disabled: saving,
     onClick: () => void open(),
@@ -342,11 +348,16 @@ function EmployeeApplicationPlugin({
       : currentEnabled
         ? [employeeAction, openAction]
         : [employeeAction];
+  const Icon =
+    plugin.id === teamTaskPlugin.id
+      ? IconUsersOutlineRegular
+      : IconAgentPresetOutlineRegular;
   return (
     <>
       <EmployeeVocationalPluginCard
         title={plugin.name}
         description={plugin.description}
+        icon={<Icon size={16} />}
         status={
           view &&
           (view.installed
@@ -361,37 +372,39 @@ function EmployeeApplicationPlugin({
         {!dialog && notice}
         {!view && !error && <p role="status">正在读取安装状态…</p>}
       </EmployeeVocationalPluginCard>
-      {dialog &&
-        renderEmployeeTeamTaskPluginDialog({
-          dialog,
-          name: plugin.name,
-          subagent: plugin.id === 'subagent',
-          view,
-          currentEnabled,
-          hasThread: Boolean(scope.threadId),
-          employees,
-          selected,
-          saving,
-          error,
-          close: () => setDialog(undefined),
-          choose: (id, checked) =>
+      {dialog && (
+        <EmployeeTeamTaskPluginDialog
+          dialog={dialog}
+          name={plugin.name}
+          subagent={plugin.id === 'subagent'}
+          view={view}
+          currentEnabled={currentEnabled}
+          hasThread={Boolean(scope.threadId)}
+          employees={employees}
+          selected={selected}
+          saving={saving}
+          error={error}
+          close={() => setDialog(undefined)}
+          choose={(id, checked) =>
             setSelected((previous) =>
               checked
                 ? [...previous, id]
                 : previous.filter((employee) => employee !== id),
-            ),
-          openPlugin: () => void open(),
-          configure: () => configure('configure'),
-          uninstall: () => {
+            )
+          }
+          openPlugin={() => void open()}
+          configure={() => configure('configure')}
+          uninstall={() => {
             setInitial(view);
             setDialog('uninstall');
-          },
-          back: () => setDialog('details'),
-          submit: () => {
+          }}
+          back={() => setDialog('details')}
+          submit={() => {
             if (dialog !== 'details') void submit(dialog);
-          },
-          retry,
-        })}
+          }}
+          retry={retry}
+        />
+      )}
     </>
   );
 }

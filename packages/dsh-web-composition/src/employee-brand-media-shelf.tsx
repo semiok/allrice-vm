@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Button, StatusNotice, Switch } from '@allrice/ui/workbench';
+import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaModule,
   brandMediaRelease,
@@ -291,7 +292,20 @@ export function EmployeeBrandMediaShelf({
         <>
           <div className={css.bindingLine}>
             <span>{title}</span>
-            {toggle}
+            {binding ? (
+              toggle
+            ) : entry?.available && canManage ? (
+              <Button
+                variant="outline"
+                disabled={disabled}
+                aria-label={`为${employee.name}安装并启用${title}`}
+                onClick={() => setEnabled(true)}
+              >
+                安装并启用
+              </Button>
+            ) : (
+              <span className={css.muted}>{status}</span>
+            )}
           </div>
           {feedback}
         </>
@@ -301,12 +315,14 @@ export function EmployeeBrandMediaShelf({
   const canOpen = enabled && !!open && !!scope.threadId;
   const action = canOpen
     ? {
+        kind: 'open' as const,
         label: '打开',
         disabled: busy || !!uncertain,
         onClick: () => void openWorkspace(),
       }
     : !enabled && writable
       ? {
+          kind: binding ? ('enable' as const) : ('install' as const),
           label: binding ? '为当前员工启用' : '安装',
           disabled,
           onClick: () => setEnabled(true),
@@ -317,6 +333,7 @@ export function EmployeeBrandMediaShelf({
       <EmployeeVocationalPluginCard
         title={title}
         description={description}
+        icon={<IconEditOutlineRegular size={16} />}
         status={status}
         actions={action ? [action] : []}
         onDetails={() => {

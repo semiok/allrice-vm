@@ -10279,7 +10279,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         await loading
           .getByRole('status', { name: '正在加载员工详情', exact: true })
           .waitFor();
-        const modalWidth = width < 700 ? width - 32 : 560;
+        const modalWidth = width < 700 ? width - 32 : 640;
         expect((await loading.boundingBox())!.width).toEqual(
           pixelGeometry(modalWidth),
         );

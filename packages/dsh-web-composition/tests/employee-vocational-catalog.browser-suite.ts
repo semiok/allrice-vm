@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  AddEmployeeModuleInputSchema,
   brandMediaModule,
   brandMediaRelease,
   EmployeeModuleBindingSchema,
@@ -313,6 +314,7 @@ export function registerVocationalCatalogTests() {
           );
           let canManage = true;
           let teamEnabled = false;
+          let teamWrites = 0;
           const writes: unknown[] = [];
           const workflowWrite = Promise.withResolvers<void>();
           const previewWrite = Promise.withResolvers<void>();
@@ -442,6 +444,7 @@ export function registerVocationalCatalogTests() {
                 },
               });
             } else if (url.pathname.endsWith('/team-task-plugin')) {
+              if (request.method() === 'POST') teamWrites++;
               await route.fulfill({
                 json: teamEnabled
                   ? {
@@ -463,6 +466,29 @@ export function registerVocationalCatalogTests() {
               url.pathname.endsWith('/modules') &&
               request.method() === 'POST'
             ) {
+              const add = AddEmployeeModuleInputSchema.safeParse(
+                request.postDataJSON(),
+              );
+              if (add.success) {
+                expect(url.searchParams.get('threadId')).toBeNull();
+                expect(add.data.instanceId).toBe(peer);
+                expect(add.data.workspaceId).toBe(target.workspaceId);
+                expect(add.data.release).toEqual(brandMediaRelease);
+                expect(grants.has(peer)).toBe(false);
+                const binding = EmployeeModuleBindingSchema.parse({
+                  organizationId: target.organizationId,
+                  ownerId: target.personId,
+                  workspaceId: add.data.workspaceId,
+                  instanceId: add.data.instanceId,
+                  release: add.data.release,
+                  revision: 1,
+                  enabledAt: '2026-12-01T16:00:00Z',
+                  revokedAt: null,
+                });
+                grants.set(peer, binding);
+                await route.fulfill({ json: { binding, replayed: false } });
+                return;
+              }
               const body = SetEmployeeModuleEnabledInputSchema.parse(
                 request.postDataJSON(),
               );
@@ -852,6 +878,15 @@ export function registerVocationalCatalogTests() {
             .getByRole('button', { name: '启用到员工…', exact: true })
             .click();
           await configure.waitFor();
+          const peerChoice = configure.getByRole('switch', {
+            name: '产品策划',
+            exact: true,
+          });
+          expect(await peerChoice.getAttribute('aria-checked')).toBe('false');
+          await peerChoice.click();
+          await page.keyboard.press('Shift+Escape');
+          expect(await peerChoice.getAttribute('aria-checked')).toBe('true');
+          expect(teamWrites).toBe(0);
           await configure
             .getByRole('button', { name: '关闭', exact: true })
             .click();
@@ -886,6 +921,28 @@ export function registerVocationalCatalogTests() {
           await a.click();
           await expect.poll(() => a.getAttribute('aria-checked')).toBe('false');
           expect(await b.getAttribute('aria-checked')).toBe('true');
+          const brandInstall = shelf.getByRole('button', {
+            name: '为产品策划安装并启用品牌自媒体',
+            exact: true,
+          });
+          const peerBrand = shelf.getByRole('switch', {
+            name: '产品策划 · 品牌自媒体',
+            exact: true,
+          });
+          await brandInstall.waitFor();
+          expect(await peerBrand.count()).toBe(0);
+          expect(grants.has(peer)).toBe(false);
+          await brandInstall.click();
+          await expect
+            .poll(() => peerBrand.getAttribute('aria-checked'))
+            .toBe('true');
+          expect(grants.get(peer)).toMatchObject({
+            revision: 1,
+            revokedAt: null,
+          });
+          expect(
+            grants.get(target.employeeInstanceId)?.revokedAt,
+          ).not.toBeNull();
 
           await select(/^通用技能 /);
           await page.setViewportSize({ width: 390, height: 844 });

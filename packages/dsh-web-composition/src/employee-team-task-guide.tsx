@@ -52,7 +52,7 @@ function TeamTaskGuide({
   const [popup, setPopup] = useState<HTMLDivElement | null>(null);
   const layer = useMemo(() => ({ current: popup }), [popup]);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
-  useModalLayer(layer, popup !== null && !container, close);
+  useModalLayer(layer, popup !== null, close);
   return (
     <Dialog
       open

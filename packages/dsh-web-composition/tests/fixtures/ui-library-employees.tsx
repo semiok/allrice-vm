@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Button } from '@allrice/ui/workbench';
 import type { Context } from '@deepseek-ai/cordis';
+import { closeTopModal } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { EmployeeDetailsProfile } from '@allrice/contracts';
 import { EmployeeArchiveConfirmation } from '../../../../apps/web/app/chatflow/employee-archive';
 import type { Workspace } from '../../../../apps/web/app/chatflow/chatflow-types';
@@ -198,6 +199,7 @@ export function apply(ctx: Context) {
       __u3EmployeeManagement: {
         open: () => ctx.layout.selectPanel(key),
         theme: (mode: 'light' | 'dark') => ctx.theme.setTheme(mode),
+        closeTopModal: () => closeTopModal(document),
       },
     });
     return () => {

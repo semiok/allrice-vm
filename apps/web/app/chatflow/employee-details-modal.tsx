@@ -21,6 +21,7 @@ import {
 import {
   IconChevronLeftOutlineRegular,
   IconCloseOutlineRegular,
+  useModalLayer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { NativeDocumentPreview } from './native-document-preview';
 import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
@@ -58,6 +59,9 @@ export function EmployeeDetailsModal({
   const dismiss = useRef<HTMLButtonElement>(null);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const editing = !!onBack;
+  useModalLayer(popup, true, () => {
+    if (!closeDisabled) onClose();
+  });
   useLayoutEffect(() => {
     const dialog = popup.current;
     if (!dialog) return;
