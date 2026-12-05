@@ -102,13 +102,24 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
       update: true,
     },
   };
+  const checkpoint = {
+    id: 'native-checkpoint',
+    source: { kind: 'compact-checkpoint', compactionId: 'original-compaction' },
+  };
   function attempt(...messages) {
     const events = [
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'user/message', data: first },
       { type: 'turn/end', data: { turn: 1 } },
       { type: 'turn/start', data: { turn: 2 } },
-      ...messages.map((data) => ({ type: 'user/message', data })),
+      ...messages.map((data) => ({
+        type: 'user/message',
+        data,
+        ...(data === checkpoint && {
+          surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 },
+          sourceEventSeqs: [1, 2, 3],
+        }),
+      })),
     ].map((event, seq) => ({ ...event, seq }));
     return readPromptOrigins(
       events,
@@ -136,10 +147,11 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
     },
   });
   expect(attempt(userPrompt('human'))?.goal).toBeUndefined();
-  expect(attempt(schedule, catalog, repeat)?.scheduled).toEqual([
+  expect(attempt(schedule, catalog, checkpoint, repeat)?.scheduled).toEqual([
     expect.objectContaining({ messageId: schedule.id }),
   ]);
-  expect(attempt(second, repeat)?.goal?.messageId).toBe(second.id);
+  expect(attempt(second, checkpoint, repeat)?.goal?.messageId).toBe(second.id);
+  expect(attempt(schedule, { ...checkpoint })).toBeNull();
   expect(attempt(catalog, repeat)).toEqual({
     turn: 2,
     prompts: [],

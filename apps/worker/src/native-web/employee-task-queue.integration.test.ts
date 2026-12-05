@@ -7126,6 +7126,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const scheduledTools: string[][] = [];
       const stepsByRun = new Map<string, number>();
       const scheduleListIds = new Map<string, string>();
+      let echoRunId: string | undefined;
       const diagnostics: Error[] = [];
       const accountReads: { command: string; id: string; vocational?: true }[] =
         [];
@@ -7140,6 +7141,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         summary: '只在具备品牌读取授权的真人轮出现。',
       };
       const humanSteps = 9;
+      const echoSteps = 2;
       const remembered = {
         summary: '隔离员工已确认的测试记忆',
         details: 'exact body of the isolated employee memory',
@@ -7274,199 +7276,233 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return { codex, assertCurrent: () => signal.throwIfAborted() };
           },
           async *stream(call, input, signal) {
-            if (!call.native.brandMediaAi)
-              expect(input.tools?.map(({ name }) => name) ?? []).not.toContain(
-                brandMediaAiTool,
-              );
-            if (call.native.scheduledOnly) {
-              scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
-              expect(JSON.stringify(input.messages)).not.toContain(
-                historicalTopic.title,
-              );
-              expect(JSON.stringify(input.messages)).not.toContain(
-                remembered.details,
-              );
-            }
-            const response = await fetch(origin + '/fixture-upstream', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ model: call.model }),
-              signal,
-            });
-            expect(response.status).toBe(200);
-            await response.text();
-            let step = 0;
-            if (call.native.attemptKind === 'assistant') {
-              assistantCalls.push(call);
-              const run = call.execution.runId;
-              step = (stepsByRun.get(run) ?? 0) + 1;
-              stepsByRun.set(run, step);
-            }
-            if (call.native.scheduledOnly && step === 1) {
-              const previous = assistantCalls.findLast(
-                (earlier) =>
-                  earlier.native.scheduledOnly &&
-                  earlier.execution.runId !== call.execution.runId,
-              );
-              if (previous) {
+            try {
+              if (!call.native.brandMediaAi)
+                expect(
+                  input.tools?.map(({ name }) => name) ?? [],
+                ).not.toContain(brandMediaAiTool);
+              if (call.native.scheduledOnly) {
+                scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  historicalTopic.title,
+                );
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  remembered.details,
+                );
+              }
+              const response = await fetch(origin + '/fixture-upstream', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: call.model }),
+                signal,
+              });
+              expect(response.status).toBe(200);
+              await response.text();
+              let step = 0;
+              if (call.native.attemptKind === 'assistant') {
+                assistantCalls.push(call);
+                const run = call.execution.runId;
+                step = (stepsByRun.get(run) ?? 0) + 1;
+                stepsByRun.set(run, step);
+              }
+              if (call.native.scheduledOnly && step === 1) {
+                const previous = assistantCalls.findLast(
+                  (earlier) =>
+                    earlier.native.scheduledOnly &&
+                    earlier.execution.runId !== call.execution.runId,
+                );
+                if (previous) {
+                  expect(input.messages).toContainEqual(
+                    expect.objectContaining({
+                      role: 'tool',
+                      toolCallId: scheduleListIds.get(previous.execution.runId),
+                      isError: false,
+                    }),
+                  );
+                  expect(JSON.stringify(input.messages)).toContain(reminder);
+                }
+              }
+              if (call.native.brandMediaAi) {
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  'workspace_brand_media_read',
+                );
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  '已授权读取品牌自媒体记录',
+                );
+                if (step === 1) {
+                  expect(input.tools?.map(({ name }) => name)).toEqual([
+                    brandMediaAiTool,
+                  ]);
+                  yield {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: ToolCallId(randomUUID()),
+                    name: brandMediaAiTool,
+                    argumentsDelta: JSON.stringify({ candidates: [candidate] }),
+                  };
+                } else {
+                  expect(input.tools ?? []).toEqual([]);
+                  expect(JSON.stringify(input.messages)).toContain('succeeded');
+                  yield { type: 'text-delta', index: 0, text: 'Topics saved.' };
+                }
+                yield {
+                  type: 'finish',
+                  reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
+                };
+                return;
+              }
+              if (call.execution.runId === echoRunId && step) {
+                expect(JSON.stringify(input.messages)).toContain(
+                  remembered.details,
+                );
+                if (step === 1) {
+                  yield {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: ToolCallId(randomUUID()),
+                    name: 'schedule_list',
+                    argumentsDelta: '{}',
+                  };
+                } else {
+                  yield {
+                    type: 'text-delta',
+                    index: 0,
+                    text:
+                      'A later reply repeats the previous memory: ' +
+                      remembered.details,
+                  };
+                }
+                yield {
+                  type: 'finish',
+                  reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
+                };
+                return;
+              }
+              const human = !call.native.scheduledOnly && step > 0;
+              const memoryRead = human && step === 4;
+              const marketRead = human && step === 5;
+              const read = human && step === 6;
+              const create = human && step === 7;
+              const list = call.native.scheduledOnly
+                ? step === 1
+                : human && (step <= 3 || step === 8);
+              if (memoryRead) {
+                expect(input.tools).toEqual(
+                  expect.arrayContaining([
+                    expect.objectContaining({ name: 'schedule_create' }),
+                    expect.objectContaining({
+                      name: 'workspace_brand_media_read',
+                    }),
+                    ...marketTools.map(({ name }) =>
+                      expect.objectContaining({ name }),
+                    ),
+                    expect.objectContaining({
+                      name: 'mcp__allrice__memory_read',
+                    }),
+                    expect.objectContaining({
+                      name: 'mcp__allrice__memory_remember',
+                    }),
+                  ]),
+                );
                 expect(input.messages).toContainEqual(
                   expect.objectContaining({
-                    role: 'tool',
-                    toolCallId: scheduleListIds.get(previous.execution.runId),
-                    isError: false,
+                    source: expect.objectContaining({
+                      kind: 'repeat-tool-reminder',
+                      summary: 'schedule_list × 3',
+                    }),
                   }),
                 );
-                expect(JSON.stringify(input.messages)).toContain(reminder);
-              }
-            }
-            if (call.native.brandMediaAi) {
-              expect(JSON.stringify(input.messages)).not.toContain(
-                'workspace_brand_media_read',
-              );
-              expect(JSON.stringify(input.messages)).not.toContain(
-                '已授权读取品牌自媒体记录',
-              );
-              if (step === 1) {
-                expect(input.tools?.map(({ name }) => name)).toEqual([
-                  brandMediaAiTool,
-                ]);
                 yield {
                   type: 'tool-call-delta',
                   index: 0,
                   id: ToolCallId(randomUUID()),
-                  name: brandMediaAiTool,
-                  argumentsDelta: JSON.stringify({ candidates: [candidate] }),
+                  name: 'mcp__allrice__memory_read',
+                  argumentsDelta: '{"number":1}',
+                };
+              } else if (marketRead) {
+                expect(JSON.stringify(input.messages)).toContain(
+                  remembered.details,
+                );
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: ToolCallId(randomUUID()),
+                  name: quote.name,
+                  argumentsDelta: '{"symbol":"AAPL"}',
+                };
+              } else if (read) {
+                expect(JSON.stringify(input.messages)).toContain('123');
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: ToolCallId(randomUUID()),
+                  name: 'workspace_brand_media_read',
+                  argumentsDelta: JSON.stringify({ view: 'topics' }),
+                };
+              } else if (create) {
+                expect(JSON.stringify(input.messages)).toContain(
+                  historicalTopic.title,
+                );
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: ToolCallId(randomUUID()),
+                  name: 'schedule_create',
+                  argumentsDelta: JSON.stringify({
+                    title: 'Isolated recurring reminder',
+                    prompt: 'Return the isolated automation reminder.',
+                    every_seconds: 60,
+                  }),
+                };
+              } else if (list) {
+                expect(input.tools?.map(({ name }) => name)).toContain(
+                  'schedule_list',
+                );
+                // The native repeat-tool-reminder carries its chain over
+                // scheduled inbox messages. The third list produces a notice.
+                const id = ToolCallId(randomUUID());
+                scheduleListIds.set(call.execution.runId, id);
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id,
+                  name: 'schedule_list',
+                  argumentsDelta: '{}',
                 };
               } else {
-                expect(input.tools ?? []).toEqual([]);
-                expect(JSON.stringify(input.messages)).toContain('succeeded');
-                yield { type: 'text-delta', index: 0, text: 'Topics saved.' };
+                if (call.native.scheduledOnly)
+                  expect(input.messages).toContainEqual(
+                    expect.objectContaining({
+                      role: 'tool',
+                      toolCallId: scheduleListIds.get(call.execution.runId),
+                      isError: false,
+                    }),
+                  );
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: call.native.scheduledOnly
+                    ? reminder
+                    : human
+                      ? 'Reminder set. ' + remembered.details
+                      : 'Isolated reminder',
+                };
               }
               yield {
                 type: 'finish',
-                reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
+                reason: {
+                  kind:
+                    memoryRead || marketRead || read || create || list
+                      ? 'tool-calls'
+                      : 'stop',
+                },
               };
-              return;
+            } catch (cause) {
+              diagnostics.push(
+                new Error('Isolated provider stream', { cause }),
+              );
+              throw cause;
             }
-            const human = !call.native.scheduledOnly && step > 0;
-            const memoryRead = human && step === 4;
-            const marketRead = human && step === 5;
-            const read = human && step === 6;
-            const create = human && step === 7;
-            const list = call.native.scheduledOnly
-              ? step === 1
-              : human && (step <= 3 || step === 8);
-            if (memoryRead) {
-              expect(input.tools).toEqual(
-                expect.arrayContaining([
-                  expect.objectContaining({ name: 'schedule_create' }),
-                  expect.objectContaining({
-                    name: 'workspace_brand_media_read',
-                  }),
-                  ...marketTools.map(({ name }) =>
-                    expect.objectContaining({ name }),
-                  ),
-                  expect.objectContaining({
-                    name: 'mcp__allrice__memory_read',
-                  }),
-                  expect.objectContaining({
-                    name: 'mcp__allrice__memory_remember',
-                  }),
-                ]),
-              );
-              expect(input.messages).toContainEqual(
-                expect.objectContaining({
-                  source: expect.objectContaining({
-                    kind: 'repeat-tool-reminder',
-                    summary: 'schedule_list × 3',
-                  }),
-                }),
-              );
-              yield {
-                type: 'tool-call-delta',
-                index: 0,
-                id: ToolCallId(randomUUID()),
-                name: 'mcp__allrice__memory_read',
-                argumentsDelta: '{"number":1}',
-              };
-            } else if (marketRead) {
-              expect(JSON.stringify(input.messages)).toContain(
-                remembered.details,
-              );
-              yield {
-                type: 'tool-call-delta',
-                index: 0,
-                id: ToolCallId(randomUUID()),
-                name: quote.name,
-                argumentsDelta: '{"symbol":"AAPL"}',
-              };
-            } else if (read) {
-              expect(JSON.stringify(input.messages)).toContain('123');
-              yield {
-                type: 'tool-call-delta',
-                index: 0,
-                id: ToolCallId(randomUUID()),
-                name: 'workspace_brand_media_read',
-                argumentsDelta: JSON.stringify({ view: 'topics' }),
-              };
-            } else if (create) {
-              expect(JSON.stringify(input.messages)).toContain(
-                historicalTopic.title,
-              );
-              yield {
-                type: 'tool-call-delta',
-                index: 0,
-                id: ToolCallId(randomUUID()),
-                name: 'schedule_create',
-                argumentsDelta: JSON.stringify({
-                  title: 'Isolated recurring reminder',
-                  prompt: 'Return the isolated automation reminder.',
-                  every_seconds: 60,
-                }),
-              };
-            } else if (list) {
-              expect(input.tools?.map(({ name }) => name)).toContain(
-                'schedule_list',
-              );
-              // The native repeat-tool-reminder carries its chain over
-              // scheduled inbox messages. The third list produces a notice.
-              const id = ToolCallId(randomUUID());
-              scheduleListIds.set(call.execution.runId, id);
-              yield {
-                type: 'tool-call-delta',
-                index: 0,
-                id,
-                name: 'schedule_list',
-                argumentsDelta: '{}',
-              };
-            } else {
-              if (call.native.scheduledOnly)
-                expect(input.messages).toContainEqual(
-                  expect.objectContaining({
-                    role: 'tool',
-                    toolCallId: scheduleListIds.get(call.execution.runId),
-                    isError: false,
-                  }),
-                );
-              yield {
-                type: 'text-delta',
-                index: 0,
-                text: call.native.scheduledOnly
-                  ? reminder
-                  : human
-                    ? 'Reminder set. ' + remembered.details
-                    : 'Isolated reminder',
-              };
-            }
-            yield {
-              type: 'finish',
-              reason: {
-                kind:
-                  memoryRead || marketRead || read || create || list
-                    ? 'tool-calls'
-                    : 'stop',
-              },
-            };
           },
         },
       });
@@ -8194,6 +8230,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             }),
           ]),
         );
+        const echoRequestId = randomUUID();
+        const echoInput = {
+          request: {
+            ...input.request,
+            requestId: echoRequestId,
+            content: [{ type: 'text', text: '请复述一下刚才查到的记忆。' }],
+          },
+        };
+        const echo = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: echoRequestId, input: echoInput },
+          active,
+        );
+        echoRunId = echo.id;
+        await submitPrompt(echo.id, session, echoRequestId, echoInput);
+        if (diagnostics.length)
+          throw new AggregateError(diagnostics, 'Later human reference failed');
+        await finishRun(echo.id);
+        expect(stepsByRun.get(echo.id)).toBe(echoSteps);
         const readsAfterHuman = accountReads.length;
 
         async function transcript() {
@@ -8227,7 +8283,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const humanResults = (await transcript()).flatMap((event) =>
           event.type === 'tool/result' ? [event.data.message] : [],
         );
-        expect(humanResults).toHaveLength(humanSteps - 1);
+        expect(humanResults).toHaveLength(humanSteps + echoSteps - 2);
         expect(humanResults.every(({ isError }) => !isError)).toBe(true);
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
@@ -8271,7 +8327,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(await readScheduled()).toMatchObject({
             terminal: 'succeeded',
           });
-          expect(assistantCalls).toHaveLength(humanSteps + 2 * count);
+          expect(assistantCalls).toHaveLength(
+            humanSteps + echoSteps + 2 * count,
+          );
           const call = assistantCalls.at(-1)!;
           expect(call).toMatchObject({
             provider: model.provider,
@@ -8493,7 +8551,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(humanSteps + 6);
+        expect(assistantCalls).toHaveLength(humanSteps + echoSteps + 6);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue

@@ -1712,7 +1712,7 @@ export function installAccountEmployeeToolGuard(
       request = withoutHumanAccountTools(
         request,
         history
-          ? readAccountToolDisclosure(history, requiresHumanAccountInput)
+          ? readAccountToolDisclosure(history, requiresHumanAccountInput, true)
           : undefined,
       );
     }

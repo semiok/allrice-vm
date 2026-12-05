@@ -428,6 +428,7 @@ export function createAccountBrandMedia(
       const history =
         request.sessionId &&
         (automationInputId ||
+          request.purpose === 'compaction' ||
           request.messages.some(
             ({ source }) => source?.kind === 'compact-checkpoint',
           )) &&
@@ -486,9 +487,9 @@ export function projectAccountBrandMediaRequest(
       if (
         message.role === 'user' &&
         (source?.kind === 'user' ||
-          ((message.id === projection.automationInputId ||
-            (message.id &&
-              projection.disclosure?.boundaries.has(message.id))) &&
+          (message.id &&
+            (message.id === projection.automationInputId ||
+              projection.disclosure?.boundaries.has(message.id)) &&
             ['schedule', 'goal'].includes(source?.kind ?? '')))
       )
         brandHistory = false;

@@ -11,7 +11,7 @@ function record(value) {
 
 // A native advisory can precede a subsequent model attempt, but never supplies
 // the admitted schedule, Goal or human occurrence for that attempt.
-export function isNativeRuntimeContext(source) {
+export function isNativeRuntimeContext(source, event) {
   return (
     source?.kind === 'runtime-context' ||
     source?.kind === 'time-context' ||
@@ -25,7 +25,14 @@ export function isNativeRuntimeContext(source) {
       )) ||
     (source?.kind === 'repeat-tool-reminder' &&
       source.form === 'notice' &&
-      typeof source.summary === 'string')
+      typeof source.summary === 'string') ||
+    (source?.kind === 'compact-checkpoint' &&
+      typeof source.compactionId === 'string' &&
+      source.compactionId.length > 0 &&
+      event?.surfaceOp?.op === 'replace' &&
+      Array.isArray(event.sourceEventSeqs) &&
+      event.sourceEventSeqs.length > 2 &&
+      event.sourceEventSeqs.every((seq) => Number.isSafeInteger(seq)))
   );
 }
 
@@ -286,7 +293,7 @@ export function findDEntryNativeRunTerminal(
           return null;
         hasInput = true;
       } else if (
-        !isNativeRuntimeContext(source) &&
+        !isNativeRuntimeContext(source, event) &&
         !(
           seq > goal.cursor &&
           source.kind === 'tool-goal' &&
@@ -297,7 +304,7 @@ export function findDEntryNativeRunTerminal(
     } else if (scheduled && event.type === 'user/message') {
       const message = record(event.data);
       const source = record(message.source);
-      if (isNativeRuntimeContext(source)) continue;
+      if (isNativeRuntimeContext(source, event)) continue;
       if (source.kind !== 'schedule' || !scheduled.delete(message.id))
         return null;
     } else if (!goal && !scheduled && !hasInput)

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import type { Context } from '@deepseek-ai/cordis';
 import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent';
+import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
@@ -421,10 +422,30 @@ it('binds the round to its durable message and live native assistant attempt', a
         async () => ({ kind: 'enter', messages }),
       ),
     ).resolves.toMatchObject({ kind: 'enter' });
-    session.append('user/message', catalog, { surfaceOp: 'append' });
-    const context = session.append('user/message', reminder, {
+    const catalogEvent = session.append('user/message', catalog, {
       surfaceOp: 'append',
     });
+    const notice = session.append('user/message', reminder, {
+      surfaceOp: 'append',
+    });
+    const context = session.append(
+      'user/message',
+      createUserMessage({
+        content: [{ type: 'text', text: 'Compacted native context' }],
+        source: {
+          kind: 'compact-checkpoint',
+          compactionId: CompactionId(randomUUID()),
+        },
+      }),
+      {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: catalogEvent.seq,
+          endSeq: notice.seq,
+        },
+        sourceEventSeqs: [input.seq, catalogEvent.seq, notice.seq],
+      },
+    );
     const nativeAttemptId = LlmAttemptId('native-attempt-1');
     native.emit('agent/assistant-stream', {
       frame: {

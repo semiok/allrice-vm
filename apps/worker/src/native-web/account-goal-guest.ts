@@ -34,6 +34,7 @@ import type { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import { isNativeCompactionRecord } from './account-capabilities/tool-disclosure.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 
 const maxRounds = 16;
@@ -459,6 +460,7 @@ function roundsInJournal(
         if (
           start &&
           !contextInput(message) &&
+          !isNativeCompactionRecord(event) &&
           !(nativeWrapup && isWrapup(message))
         ) {
           mixed = true;

@@ -7,11 +7,28 @@ export type AccountToolDisclosure = Readonly<{
   hidden: ReadonlySet<string>;
 }>;
 
+export function isNativeCompactionRecord(
+  event: Extract<SessionEvent, { type: 'user/message' }>,
+) {
+  const source = event.data.source;
+  return (
+    source.kind === 'compact-checkpoint' &&
+    typeof source.compactionId === 'string' &&
+    source.compactionId.length > 0 &&
+    typeof event.surfaceOp === 'object' &&
+    event.surfaceOp.op === 'replace' &&
+    event.sourceEventSeqs !== undefined &&
+    event.sourceEventSeqs.length > 2 &&
+    event.sourceEventSeqs.every((seq) => Number.isSafeInteger(seq))
+  );
+}
+
 /** The visible request can start at a compacted checkpoint. Attribute the
  * remaining reply and notice IDs against the original native journal. */
 export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
   restricts: (name: string, args: string) => boolean,
+  carryIntoHumanTurns = false,
 ): AccountToolDisclosure {
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
@@ -35,6 +52,8 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         if (source.kind === 'user') {
+          if (firstInput && carryIntoHumanTurns && restrictedSequences.size)
+            afterRestrictedCall = true;
           firstInput = false;
         } else if (['schedule', 'goal'].includes(source.kind)) {
           if (firstInput) boundaries.add(id);
@@ -47,13 +66,8 @@ export function readAccountToolDisclosure(
           // rc.2 cites the compaction, the summary and the replaced nodes.
           // Older checkpoints without the replaced nodes cannot prove scope.
           const sources = event.sourceEventSeqs;
-          const cited =
-            typeof event.surfaceOp === 'object' &&
-            event.surfaceOp.op === 'replace' &&
-            sources &&
-            sources.length > 2;
           if (
-            cited
+            isNativeCompactionRecord(event) && sources
               ? sources.some((seq) => restrictedSequences.has(seq))
               : restrictedSequences.size > 0
           )

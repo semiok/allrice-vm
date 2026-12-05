@@ -420,7 +420,7 @@ export function readPromptOrigins(
       continue;
     }
     if (!nativeOriginInput(source)) {
-      unclassified ||= !isNativeRuntimeContext(source);
+      unclassified ||= !isNativeRuntimeContext(source, event);
       continue;
     }
     if (isNativeRpcPrompt(source)) {
