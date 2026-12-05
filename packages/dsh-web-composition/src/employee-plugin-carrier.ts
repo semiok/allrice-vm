@@ -82,7 +82,10 @@ export interface BrandMediaOpening {
 }
 
 export interface EmployeePluginCarrier {
-  beginBrandMediaOpening(caller: AbortSignal): BrandMediaOpening;
+  beginBrandMediaOpening(
+    caller: AbortSignal,
+    trigger?: HTMLElement,
+  ): BrandMediaOpening;
   register(registration: EmployeePluginRegistration): () => void;
   open(
     moduleId: string,
@@ -235,7 +238,10 @@ export function bindEmployeePluginCarrier(
         else state.signal.addEventListener('abort', hide, { once: true });
       }
 
-      function beginBrandMediaOpening(caller: AbortSignal) {
+      function beginBrandMediaOpening(
+        caller: AbortSignal,
+        launcher?: HTMLElement,
+      ) {
         const moduleId = brandMediaModule.id;
         const Shell = registrations.get(moduleId)?.Opening;
         const controller = new AbortController();
@@ -252,7 +258,10 @@ export function bindEmployeePluginCarrier(
           close: () => controller.abort(),
         };
         const trigger =
-          typeof document === 'undefined' ? undefined : document.activeElement;
+          launcher ??
+          (typeof document === 'undefined'
+            ? undefined
+            : document.activeElement);
         const source = getScope();
         brandOpening = use;
         signal.addEventListener(
@@ -272,19 +281,25 @@ export function bindEmployeePluginCarrier(
             onBack() {
               if (brandOpening !== use || signal.aborted) return;
               flushSync(() => controller.abort(brandMediaBack));
-              const focused = document.activeElement;
-              requestAnimationFrame(() => {
+              if (!(trigger instanceof HTMLElement)) return;
+              const restoreFocus = () => {
                 if (
                   !ownerSignal.aborted &&
                   !brandOpening &&
                   !opening &&
-                  document.activeElement === focused &&
                   getScope()?.signal === source?.signal &&
-                  trigger instanceof HTMLElement &&
                   trigger.isConnected
                 )
                   trigger.focus({ preventScroll: true });
-              });
+              };
+              // The shelf releases its disabled button after the cancelled
+              // open settles. Detail entries remain focusable inside the dialog.
+              if (trigger.matches(':disabled')) {
+                const focused = document.activeElement;
+                requestAnimationFrame(() => {
+                  if (document.activeElement === focused) restoreFocus();
+                });
+              } else restoreFocus();
             },
           });
         return use;

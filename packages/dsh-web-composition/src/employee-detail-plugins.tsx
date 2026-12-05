@@ -554,7 +554,7 @@ export function bindEmployeeDetailPlugins(
       setError(message);
     }
 
-    async function open(plugin: Plugin) {
+    async function open(plugin: Plugin, trigger: HTMLButtonElement) {
       if (working || opening.current || directory[plugin.id] !== 'enabled')
         return;
       const attempt = { plugin, controller: new AbortController() };
@@ -572,7 +572,7 @@ export function bindEmployeeDetailPlugins(
             : undefined;
         if (plugin.id === brand.id) {
           if (!carrier) throw Error('Employee plugin carrier unavailable');
-          openingBrand = carrier.beginBrandMediaOpening(caller);
+          openingBrand = carrier.beginBrandMediaOpening(caller, trigger);
           signal = openingBrand.signal;
         }
         let observedRevision = brandDirectoryRevision.current;
@@ -764,7 +764,7 @@ export function bindEmployeeDetailPlugins(
               aria-disabled={working}
               startIcon={<plugin.Icon size={16} />}
               endIcon={<IconChevronRightOutlineRegular size={16} />}
-              onClick={() => void open(plugin)}
+              onClick={(event) => void open(plugin, event.currentTarget)}
             >
               <span className={css.entryName}>{plugin.name}</span>
             </Button>

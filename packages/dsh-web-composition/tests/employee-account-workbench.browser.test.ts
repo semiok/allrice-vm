@@ -77,7 +77,7 @@ import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
   accountSelectReceiptSchema,
-  accountSelectSchema,
+  type accountSelectSchema,
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import {
