@@ -573,6 +573,55 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     },
   );
 
+  it('releases its reservation and permits maintenance after a capacity read fails before writing a key', async () => {
+    const { root, signal, platform, files, createPool, ledger } =
+      await stockPoolFixture();
+    const observe = vi.fn();
+    const pool = createPool(observe);
+    try {
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      const ready = (await ledger.read(signal)).slots[0]!;
+      platform.readCapacity
+        .mockImplementationOnce(platform.readCapacity.getMockImplementation()!)
+        .mockRejectedValueOnce(new PersonVmError('CLEANUP_INCOMPLETE'));
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (signal) => pool.refill(signal),
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
+        observe: vi.fn(),
+      });
+      try {
+        await vi.waitFor(
+          () =>
+            expect(observe).toHaveBeenCalledWith({ event: 'fill-deferred' }),
+          poll,
+        );
+        await expect(owner.pause(signal)).resolves.toBeUndefined();
+        expect((await ledger.read(signal)).slots.slice(0, 2)).toEqual([
+          ready,
+          expect.objectContaining({
+            revision: 2,
+            entry: expect.objectContaining({ state: 'released-before-write' }),
+          }),
+        ]);
+        expect([...files]).toEqual([ready.entry!.ref]);
+        owner.resume();
+        await vi.waitFor(async () => {
+          expect((await ledger.read(signal)).slots[1]?.entry?.state).toBe(
+            'ready',
+          );
+        }, poll);
+        await owner.pause(signal);
+        expect((await ledger.read(signal)).slots[0]).toEqual(ready);
+      } finally {
+        await owner.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   async function backends(peer: Peer) {
     if (peer.backendPid === undefined) return [];
     return fixture.db<

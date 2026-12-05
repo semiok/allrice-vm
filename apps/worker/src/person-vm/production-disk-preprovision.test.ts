@@ -259,23 +259,18 @@ it('does not start another stock refill after a probe reports unconfirmed SQL cl
   }
 });
 
-it('surfaces both refill and verification cleanup failures on close after a timed-out pause', async () => {
+it('holds a requested refill until the timed-out pause has joined its SQL session', async () => {
   const checking = latch();
   const releaseCheck = latch();
   const refilling = latch();
-  const releaseRefill = latch();
   const wait = new AbortController();
   const expired = Error('maintenance wait expired');
-  const unlockError = new PersonVmError('CLEANUP_INCOMPLETE');
-  const refillError = new PersonVmError('CLEANUP_INCOMPLETE');
   const refill = vi
-    .fn<() => Promise<DiskPoolRefill>>()
-    .mockResolvedValueOnce('settled')
-    .mockImplementation(async () => {
+    .fn(async () => {
       refilling.resolve();
-      await releaseRefill.promise;
-      throw refillError;
-    });
+      return 'settled' as const;
+    })
+    .mockResolvedValueOnce('settled');
   const owner = startProductionAccountDiskPoolRefill({
     lifetime: new AbortController().signal,
     refill,
@@ -283,7 +278,8 @@ it('surfaces both refill and verification cleanup failures on close after a time
     async checkRefillSettled() {
       checking.resolve();
       await releaseCheck.promise;
-      throw unlockError;
+      wait.signal.throwIfAborted();
+      return true;
     },
     observe: vi.fn(),
   });
@@ -293,17 +289,14 @@ it('surfaces both refill and verification cleanup failures on close after a time
     wait.abort(expired);
     await expect(pausing).rejects.toBe(expired);
     owner.resume();
-    await refilling.promise;
-  } finally {
-    const closing = owner.close();
-    releaseRefill.resolve();
+    await turn();
+    expect(refill).toHaveBeenCalledOnce();
     releaseCheck.resolve();
-    const failure = await closing.catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(AggregateError);
-    const errors = (failure as AggregateError).errors;
-    expect(errors).toHaveLength(2);
-    expect(errors[0]).toBe(refillError);
-    expect(errors[1]).toBe(unlockError);
+    await refilling.promise;
+    expect(refill).toHaveBeenCalledTimes(2);
+  } finally {
+    releaseCheck.resolve();
+    await owner.close();
   }
 });
 

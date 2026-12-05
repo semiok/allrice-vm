@@ -90,7 +90,6 @@ export function startProductionAccountDiskPoolRefill(input: {
   let wake: (() => void) | undefined;
   let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
-  let pauseCleanupFailure: { error: unknown } | undefined;
   let pendingPause: { task: Promise<void>; finished: AbortSignal } | undefined;
   async function waitForPause(finished: AbortSignal, wait: AbortSignal) {
     wait.throwIfAborted();
@@ -109,7 +108,6 @@ export function startProductionAccountDiskPoolRefill(input: {
   }
   function assertCleanupConfirmed() {
     if (failedClose) throw failedClose.error;
-    if (pauseCleanupFailure) throw pauseCleanupFailure.error;
   }
   async function refill() {
     try {
@@ -151,8 +149,10 @@ export function startProductionAccountDiskPoolRefill(input: {
     wake?.();
   }
   const work = (async () => {
-    while (!signal.aborted && !pauseCleanupFailure) {
-      if (paused || !requested) {
+    while (!signal.aborted && !failedClose) {
+      // An expired drain may reopen the Host while the old probe is still
+      // joining its SQL session. No refill can pass until its result is known.
+      if (paused || pendingPause || !requested) {
         await park();
         continue;
       }
@@ -197,8 +197,7 @@ export function startProductionAccountDiskPoolRefill(input: {
               vmError(error, 'CLEANUP_INCOMPLETE') &&
               !(wait.aborted && error === wait.reason)
             ) {
-              pauseCleanupFailure = { error };
-              wake?.();
+              failedClose = { error };
             }
             throw error;
           });
@@ -206,6 +205,7 @@ export function startProductionAccountDiskPoolRefill(input: {
       })().finally(() => {
         pendingPause = undefined;
         finished.abort();
+        wake?.();
       });
       pendingPause = { task: settling, finished: finished.signal };
       void settling.catch(() => {});
@@ -221,11 +221,6 @@ export function startProductionAccountDiskPoolRefill(input: {
     async close() {
       stop.abort();
       const [refill] = await Promise.allSettled([work, pendingPause?.task]);
-      if (refill.status === 'rejected' && pauseCleanupFailure)
-        throw new AggregateError(
-          [refill.reason, pauseCleanupFailure.error],
-          'Account disk pool cleanup failed',
-        );
       if (refill.status === 'rejected') throw refill.reason;
       assertCleanupConfirmed();
     },

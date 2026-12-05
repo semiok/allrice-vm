@@ -62,7 +62,7 @@ function incomplete(cause?: unknown): never {
 
 function stockInspectionError(cause: unknown, signal: AbortSignal): unknown {
   if (cause instanceof PersonVmError && cause.code === 'CLEANUP_INCOMPLETE') {
-    // A read rejected before any stock mutation can be retried after repair.
+    // A read rejected before starting physical work can be retried after repair.
     // Preserve the deadline and leave physical/SQL cleanup to its owner.
     signal.throwIfAborted();
     return new Error('Disk pool inventory could not be verified', { cause });
@@ -363,12 +363,10 @@ export class PersonVmDiskPool {
   private async capacity(
     signal: AbortSignal,
     options: PersonVmDiskPoolOptions,
-    beforeReservation = false,
+    { preflight = false } = {},
   ) {
     const readLedger = () =>
-      beforeReservation
-        ? this.readStockLedger(signal)
-        : this.ledger.read(signal);
+      preflight ? this.readStockLedger(signal) : this.ledger.read(signal);
     let { slots } = await readLedger();
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const inventory = slots.flatMap(({ entry }) =>
@@ -390,7 +388,7 @@ export class PersonVmDiskPool {
         measured = await options.platform.readCapacity(inventory, signal);
       } catch (cause) {
         if (!(cause instanceof DiskPoolInventoryMismatch))
-          throw beforeReservation ? stockInspectionError(cause, signal) : cause;
+          throw preflight ? stockInspectionError(cause, signal) : cause;
         mismatch = cause;
       }
       const latest = (await readLedger()).slots;
@@ -518,7 +516,7 @@ export class PersonVmDiskPool {
       active.throwIfAborted();
     };
     try {
-      const check = await this.capacity(active, options);
+      const check = await this.capacity(active, options, { preflight: true });
       await checkpoint();
       if (check.availableBytes < minimumFreeBytes + reserveBytes)
         throw new DiskPoolBudgetExceeded(check);
@@ -750,7 +748,7 @@ export class PersonVmDiskPool {
         );
         const capacity =
           options.targetReadyDisks !== undefined && ready.length
-            ? await this.capacity(active, options, true)
+            ? await this.capacity(active, options, { preflight: true })
             : undefined;
         if (
           capacity &&
@@ -800,7 +798,7 @@ export class PersonVmDiskPool {
           }
           const initial =
             (!retire && capacity) ||
-            (await this.capacity(active, options, true));
+            (await this.capacity(active, options, { preflight: true }));
           if (
             initial.availableBytes <
             options.minimumFreeBytes + options.reserveBytes
