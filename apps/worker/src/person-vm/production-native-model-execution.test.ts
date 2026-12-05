@@ -469,12 +469,12 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
     const sessionId = child ? randomUUID() : root;
     const parentRunId = randomUUID();
     const execution = { runId: randomUUID(), executionId: randomUUID() };
-    const readExecution = vi
-      .fn()
-      .mockResolvedValueOnce(child ? [] : [{ id: execution.runId }])
-      .mockResolvedValueOnce(child ? [{ id: execution.runId }] : [])
-      .mockResolvedValueOnce([{ id: execution.executionId }])
-      .mockResolvedValueOnce([]);
+    const readExecution = vi.fn(async ([query]: TemplateStringsArray) => {
+      if (query?.includes('allrice_runs')) return [{ id: execution.runId }];
+      if (query?.includes('with facts'))
+        return [{ existed: false, conflict: false }];
+      return [];
+    });
     const tx = Object.assign(readExecution, {
       json: (value: unknown) => value,
       savepoint: (work: (tx: BusinessTransaction) => Promise<unknown>) =>
