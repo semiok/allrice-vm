@@ -2,8 +2,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { subscribe } from 'node:diagnostics_channel';
 import { registerHooks } from 'node:module';
-import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { createConnection } from 'node:net';
 import { join } from 'node:path';
+import {
+  monitorEventLoopDelay,
+  performance,
+  PerformanceObserver,
+} from 'node:perf_hooks';
 import { clearInterval, setInterval } from 'node:timers';
 import { pathToFileURL } from 'node:url';
 import { getCallSites } from 'node:util';
@@ -56,7 +61,11 @@ function executionSource(source) {
     throw Error('BENCH_TRACE_ANCHOR_CHANGED reference-end');
   result = result.slice(0, end) + '});\n' + result.slice(end);
   for (const [anchor, change, label] of [
-    [ready, ready + use + '.select(wanted.sessionId);', 'reference-selection'],
+    [
+      ready,
+      ready + use + '.select(wanted.sessionId, wanted.recipient);',
+      'reference-selection',
+    ],
     [
       bind,
       bind +
@@ -199,11 +208,18 @@ function streamAdmissionSource(source) {
 }
 
 function egressSource(source) {
-  const start = source.indexOf("state.server.on('request', (req, res) => {");
+  const entry = "state.server.on('request', (req, res) => {";
+  const start = source.indexOf(entry);
   const end = source.indexOf("state.server.on('checkContinue',", start);
   if (start < 0 || end < start)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED egress-service');
   let handler = source.slice(start, end);
+  handler = replaceObservation(
+    handler,
+    entry,
+    entry + '\n' + use + '.referenceEnter(req);',
+    'reference-http-entry',
+  );
   const live = 'if (!state.active) {';
   const route = 'const service = services.find(';
   const resolved = 'if (service) {';
@@ -291,6 +307,48 @@ function bench42Guest(reference) {
   };
 }
 ` + result
+  );
+}
+
+export function guestReferenceSource(source, runId) {
+  if (!/^[a-f0-9]{32}$/u.test(runId)) throw Error('BENCH_GUEST_RUN_ID');
+  const entry =
+    'async function resolveCallReference(selection, active, purpose) {';
+  const start = source.indexOf(entry);
+  const end = source.indexOf('const groups = new Map(', start);
+  if (
+    start < 0 ||
+    end < start ||
+    source.indexOf(entry, start + entry.length) !== -1
+  )
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-reference-owner');
+  const body = replaceObservation(
+    source.slice(start, end),
+    'const response = await globalThis.fetch(endpoint, {',
+    'const response = await bench42ReferenceFetch(owned.recipient, endpoint, {',
+    'guest-reference-fetch',
+  );
+  return (
+    `import { appendFile as bench42ReferenceAppend } from 'node:fs';
+import { createHash as bench42ReferenceHash } from 'node:crypto';
+async function bench42ReferenceFetch(recipient, endpoint, options) {
+  const referenceRequestKey = bench42ReferenceHash('sha256')
+    .update(recipient).digest('hex').slice(0, 24);
+  const note = (stage) => {
+    const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
+    bench42ReferenceAppend('/tmp/allrice-b42-${runId}.jsonl',
+      JSON.stringify({ stage, atGuestMonoMs, referenceRequestKey }) + '\\n',
+      { mode: 0o600 }, () => {});
+  };
+  note('guest.reference_send');
+  const response = await globalThis.fetch(endpoint, options);
+  note('guest.reference_recv');
+  return response;
+}
+` +
+    source.slice(0, start) +
+    body +
+    source.slice(end)
   );
 }
 
@@ -675,6 +733,33 @@ function stackLocations(stack, checkout) {
   });
 }
 
+function startWorkerHeartbeat(root) {
+  let socket;
+  const timer = setInterval(() => {
+    if (!socket) {
+      const next = createConnection(join(root, 'worker-heartbeat.sock'));
+      socket = next;
+      next.unref();
+      next.on('error', () => next.destroy());
+      next.once('close', () => {
+        socket = undefined;
+      });
+    } else if (socket.readyState === 'open' && socket.writableLength === 0) {
+      socket.write(process.pid + ' ' + now() + '\n');
+    }
+  }, 400).unref();
+  process.once('exit', () => {
+    clearInterval(timer);
+    socket?.destroy();
+  });
+}
+
+const referencePaths = new Set([
+  '/v1/reference',
+  '/v1/reference/compaction',
+  '/v1/reference/session-title',
+]);
+
 export function installWorkerTrace({ checkout, runId, root, probe }) {
   if (!/^[a-f0-9]{32}$/u.test(runId) || !['heavy', 'light'].includes(probe))
     throw Error('BENCH_TRACE_CONFIGURATION');
@@ -686,15 +771,34 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   const factories = new WeakMap();
   const localRoot = checkout.endsWith('/') ? checkout : checkout + '/';
   let physicalId = 0;
-  const record = (stage, data = {}, context = clock.getStore()) => {
+  const record = (stage, data = {}, context = clock.getStore(), at = now()) => {
     writer.record({
       ...context?.keys,
       stage,
       ...data,
-      atMonoMs: now(),
+      atMonoMs: at,
       workerPid: process.pid,
     });
   };
+  let gc;
+  if (process.env.ALLRICE_BENCH_WATCHDOG === '1') {
+    startWorkerHeartbeat(root);
+    const origin = now() - performance.now();
+    gc = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries())
+        record(
+          'worker.gc',
+          {
+            startedMonoMs: origin + entry.startTime,
+            durationMs: entry.duration,
+            gcKind: entry.detail.kind,
+            gcFlags: entry.detail.flags,
+          },
+          null,
+        );
+    });
+    gc.observe({ entryTypes: ['gc'] });
+  }
   const resolution = 20;
   const loop = monitorEventLoopDelay({ resolution });
   loop.enable();
@@ -728,6 +832,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   const seal = (boundary) => {
     if (sealed) return;
     sealed = true;
+    gc?.disconnect();
     clearInterval(loopTimer);
     loopWindow(true);
     loop.disable();
@@ -772,6 +877,13 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         event,
       );
     },
+    referenceEnter(request) {
+      const entered = now();
+      if (request.method !== 'POST' || !referencePaths.has(request.url)) return;
+      const context = { keys: { referenceAttemptKey: key(randomUUID()) } };
+      requests.set(request, context);
+      record('host.reference_enter', {}, context, entered);
+    },
     withinReference(request, callback) {
       let context = requests.get(request);
       if (!context) {
@@ -780,9 +892,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       }
       return clock.run(context, callback);
     },
-    select(sessionId) {
+    select(sessionId, recipient) {
       clock.getStore().keys.sessionKey = key(sessionId);
-      record('worker.reference_selected');
+      record('worker.reference_selected', {
+        referenceRequestKey: key(recipient),
+      });
     },
     bind(nativeCallId, requestId) {
       Object.assign(clock.getStore().keys, {
@@ -1181,6 +1295,10 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         source = source.slice(0, close) + '});\n' + source.slice(close);
       } else if (url === launch) {
         const anchor = '...modelFiles,';
+        const ownerFile =
+          '{ path: plugin, contents: ownerSource, mode: 0o600 },';
+        globalThis[symbol].guestReferenceSource = (source) =>
+          guestReferenceSource(source, runId);
         globalThis[symbol].guestSource = (file) =>
           file.path.endsWith('/model-gateway/dsh-provider.js')
             ? { ...file, contents: guestSource(file.contents, runId) }
@@ -1190,6 +1308,14 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           anchor,
           '...modelFiles.map(' + use + '.guestSource),',
           'guest-staging',
+        );
+        source = replaceObservation(
+          source,
+          ownerFile,
+          '{ path: plugin, contents: modelAdapter ? ' +
+            use +
+            '.guestReferenceSource(ownerSource) : ownerSource, mode: 0o600 },',
+          'guest-reference-staging',
         );
       } else source = postgresSource(source, url.endsWith('/connection.js'));
       return { ...result, source };

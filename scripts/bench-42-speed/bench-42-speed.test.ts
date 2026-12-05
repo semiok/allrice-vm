@@ -26,6 +26,7 @@ import {
 } from './bench-42-provider-fixture.ts';
 import { connectionWindow, dispatchClaim } from './postgres.ts';
 import { joinRestart, restartJournal } from './owner.ts';
+import { heartbeatOverdue, watchdogDatabase } from './fixtures/m1-owner.mjs';
 import {
   concurrentScheduleReads,
   firstScheduleList,
@@ -39,6 +40,7 @@ import {
   pgLockEvents,
   postgresAttribution,
   readTraceEvents,
+  referenceClockBounds,
   segmentedTraces,
   traceSummary,
 } from './trace-report.ts';
@@ -51,6 +53,40 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+it('takes one watchdog capture per expired heartbeat and accepts only the run database', () => {
+  expect(heartbeatOverdue(undefined, 9000, undefined)).toBe(false);
+  expect(heartbeatOverdue(100, 2099, undefined)).toBe(false);
+  expect(heartbeatOverdue(100, 2100, undefined)).toBe(true);
+  expect(heartbeatOverdue(100, 9000, 100)).toBe(false);
+  expect(heartbeatOverdue(9200, 11200, 100)).toBe(true);
+  const runId = 'a'.repeat(32);
+  const url =
+    'postgres://qa_bench_' +
+    runId.slice(0, 16) +
+    ':' +
+    'b'.repeat(64) +
+    '@127.0.0.1:6444/bench42_' +
+    runId;
+  expect(watchdogDatabase(url, runId)).toBe(url);
+  expect(() =>
+    watchdogDatabase(url.replace('127.0.0.1', 'localhost'), runId),
+  ).toThrow('m1-watchdog-database-identity');
+  expect(() =>
+    watchdogDatabase(url.replace('/bench42_', '/allrice_'), runId),
+  ).toThrow('m1-watchdog-database-identity');
+  expect(() =>
+    watchdogDatabase(url + '?application_name=worker', runId),
+  ).toThrow('m1-watchdog-database-identity');
+});
+
+it('preserves the paired workload and seed when switching from default heavy to light', () => {
+  const heavy = optionsFrom([...args, '--seed', '27']);
+  const light = optionsFrom([...args, '--seed', '27', '--probe', 'light']);
+  expect(heavy.probe).toBe('heavy');
+  expect(light.probe).toBe('light');
+  expect([...batches(light)]).toEqual([...batches(heavy)]);
+});
 
 it('preserves complete supervisor marks before a torn Worker trace write', async () => {
   const mark = {
@@ -1325,6 +1361,99 @@ it('uses causal bounds across monotonic clock domains and rejects inconsistent o
   );
 });
 
+it('splits the reference request without imposing a common Guest and Host epoch', () => {
+  expect(referenceClockBounds(1000, 1530, 1544, 220, 246)).toEqual({
+    guestToHostOffsetMs: { lower: 1298, upper: 1310 },
+    ackToGuestSendMs: { lower: 518, upper: 530 },
+    guestSendToHostEnterMs: { lower: 0, upper: 12 },
+  });
+  expect(referenceClockBounds(1000, 1530, 1544, 220, 226)).toBeUndefined();
+  expect(referenceClockBounds(1000, 1530, 1520, 220, 246)).toBeUndefined();
+  expect(
+    referenceClockBounds(1550, 1530, 1544, 220, 246)?.ackToGuestSendMs?.upper,
+  ).toBe(-20);
+});
+
+it('joins reference headers by attempt and Guest nonce digest, including before provider fetch', () => {
+  const sample = run('allrice', 0, 60);
+  const requestKey = sample.requestKey!;
+  const ref = 'c'.repeat(24);
+  const other = 'b'.repeat(24);
+  const event = (stage: string, atMonoMs: number) => ({
+    stage,
+    atMonoMs,
+    workerPid: 23,
+    referenceAttemptKey: 'attempt',
+  });
+  const worker = [
+    {
+      ...event('host.reference_enter', 1531),
+      referenceAttemptKey: 'other-attempt',
+    },
+    event('host.reference_enter', 1530),
+    { ...event('worker.reference_selected', 1541), referenceRequestKey: ref },
+    {
+      ...event('worker.native_call_bound', 1542),
+      nativeCallKey: 'call',
+      requestKey,
+    },
+    {
+      ...event('worker.reference_issued', 1544),
+      nativeCallKey: 'call',
+      requestKey,
+    },
+  ];
+  const guest = guestEvents(
+    [
+      {
+        stage: 'guest.reference_send',
+        atGuestMonoMs: 221,
+        referenceRequestKey: other,
+      },
+      {
+        stage: 'guest.reference_send',
+        atGuestMonoMs: 220,
+        referenceRequestKey: ref,
+      },
+      {
+        stage: 'guest.reference_recv',
+        atGuestMonoMs: 246,
+        referenceRequestKey: ref,
+      },
+    ]
+      .map((row) => JSON.stringify(row) + '\n')
+      .join(''),
+  );
+  const wire = [
+    { stage: 'guest.inbox.accepted', requestId: requestKey, atMonoMs: 1000 },
+  ];
+  const observed = (guestTrace: typeof guest, workerTrace = worker) =>
+    segmentedTraces([sample], wire, workerTrace, guestTrace, [], new Map())
+      .rows[0]?.referenceAttempts[0];
+  expect(observed(guest)).toMatchObject({
+    nativeCallKey: 'call',
+    referenceRequestKey: ref,
+    ackToSelectionMs: 541,
+    hostEnterToSelectionMs: 11,
+    guestRoundTripMs: 26,
+    clockBounds: { guestSendToHostEnterMs: { lower: 0, upper: 12 } },
+  });
+  expect(observed([...guest, guest[1]!])?.clockBounds).toBeUndefined();
+  expect(
+    observed(guest, [
+      ...worker,
+      { ...event('host.reference_enter', 1530), workerPid: 22 },
+    ])?.hostEnterMonoMs,
+  ).toBe(1530);
+  expect(
+    observed(guest, [...worker, event('host.reference_enter', 1530)])
+      ?.clockBounds,
+  ).toBeUndefined();
+  expect(() =>
+    guestEvents('{"stage":"guest.reference_send","atGuestMonoMs":1}\n'),
+  ).toThrow('guest-trace-invalid');
+});
+
 it('correlates failure and transfer by exact proofs when traces overlap in time', () => {
   const sample = run('allrice', 0, 60);
   const browser = sample.browser!;
@@ -1335,6 +1464,7 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
   provider.firstDeltaMonoMs = 110;
   provider.eofMonoMs = 160;
   const key = 'e'.repeat(24);
+  const referenceRequestKey = 'a'.repeat(24);
   const request = sample.requestKey!;
   const event = (stage: string, atMonoMs: number) => ({
     stage,
@@ -1342,8 +1472,11 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
     workerPid: 123,
     nativeCallKey: 'call-1',
     referenceKey: key,
+    referenceAttemptKey: 'attempt-1',
   });
   const input = [
+    event('host.reference_enter', 9.2),
+    { ...event('worker.reference_selected', 9.5), referenceRequestKey },
     { ...event('worker.native_call_bound', 10), requestKey: request },
     { ...event('worker.reference_issued', 22), requestKey: request },
     {
@@ -1405,6 +1538,16 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
   ];
   const guest = guestEvents(
     [
+      {
+        stage: 'guest.reference_send',
+        referenceRequestKey,
+        atGuestMonoMs: 80,
+      },
+      {
+        stage: 'guest.reference_recv',
+        referenceRequestKey,
+        atGuestMonoMs: 96,
+      },
       { stage: 'guest.stream_fetch', referenceKey: key, atGuestMonoMs: 100 },
       {
         stage: 'guest.frame',
@@ -1432,6 +1575,33 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
       eofToTerminalJoinMs: 10,
     },
   ]);
+  const withoutHostEnter = input.filter(
+    (event) => event.stage !== 'host.reference_enter',
+  );
+  const withoutGuestSend = guest.filter(
+    (event) => event.stage !== 'guest.reference_send',
+  );
+  const duplicateGuestSend = [...guest, guest[0]!];
+  for (const [workerProof, guestProof] of [
+    [withoutHostEnter, guest],
+    [input, withoutGuestSend],
+    [input, duplicateGuestSend],
+  ] as const) {
+    const incomplete = segmentedTraces(
+      [sample],
+      wire,
+      workerProof,
+      guestProof,
+      [],
+      clock,
+    );
+    expect(incomplete.coverage.allrice.complete).toBe(0);
+    expect(incomplete.rows[0]?.timelines[0]).toMatchObject({
+      complete: false,
+      ackToFetchMs: 31,
+      eofToTerminalJoinMs: 10,
+    });
+  }
   expect(result.unboundFailures).toMatchObject([
     { checkpoint: 'memory-context', code: 'TIMEOUT' },
   ]);
