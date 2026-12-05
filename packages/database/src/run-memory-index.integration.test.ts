@@ -57,7 +57,11 @@ suite(
       summary: '财务日报用公司模板',
       details: '月结前不得外发。',
     };
-    async function setup(pairs: Pair[] = [defaultPair], allowed = true) {
+    async function setup(
+      pairs: Pair[] = [defaultPair],
+      allowed = true,
+      freezeDisclosure = allowed,
+    ) {
       let projection: Awaited<ReturnType<typeof freezeEmployeeMemoryIndexV2>>;
       const f = await createRunAuthorityFixture(fixture.db, {
         toolNames: allowed
@@ -91,7 +95,7 @@ suite(
               employeeId: assignment!.employee_id as string,
             },
             {},
-            { inlineDetails: allowed },
+            { inlineDetails: freezeDisclosure },
           );
           return {
             systemPrompt: 'Synthetic memory policy',
@@ -691,22 +695,23 @@ suite(
     it.each(['grant', 'revision'] as const)(
       'fails closed before sending an omitted-detail ref if the %s fails revalidation',
       async (change) => {
-        const f = await setup([{ ...defaultPair, details: 'x'.repeat(401) }]);
+        const f = await setup(
+          [{ ...defaultPair, details: 'x'.repeat(401) }],
+          change !== 'grant',
+          true,
+        );
         const { memory } = f.projection.employeeDocuments;
         const pin = f.projection.memoryContextStateV2.pins[0]!;
         expect(memory).toContain('（有说明） ref:');
         expect(memory).not.toContain('  说明: ');
-        await expect(
-          readRunMemoryOrdinal(f.auth, { number: 1 }),
-        ).resolves.toContain('ref=');
-        const before = await state(f.rootRunId);
-        if (change === 'grant')
-          await fixture.db`update allrice_employee_runs
-            set execution_snapshot=jsonb_set(execution_snapshot,'{capabilitySnapshot,bindings,toolNames}','[]')
-            where run_id=${f.rootRunId}`;
-        else
+        if (change === 'revision') {
+          await expect(
+            readRunMemoryOrdinal(f.auth, { number: 1 }),
+          ).resolves.toContain('ref=');
           await fixture.db`update allrice_memory_revisions set details='损坏的原始修订'
             where memory_id=${pin.id} and revision=${pin.revision}`;
+        }
+        const before = await state(f.rootRunId);
         const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
         await expect(
           prepareRunMemoryContext(f.auth, memory),
