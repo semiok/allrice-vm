@@ -981,14 +981,21 @@ export class PersonVmAdmissionHost
                 owned.rosterIdleBefore,
                 permit.permitId,
               );
-            const [record] =
-              await tx.sql`select * from person_vm_admission_permits where permit_id=${permit.permitId} and owner_ref=${owned.owner} for update`;
-            if (!record || record.disposition === 'deferred')
-              throw new PersonVmError('LEASE_LOST');
-            if (active && record.disposition !== 'active') {
-              await tx.sql`update person_vm_admission_permits set disposition='active' where permit_id=${permit.permitId}`;
-              tx.touch(permit.participant, true);
-            }
+            const [record] = await tx.sql`with accepted as (
+              select permit_id, disposition from person_vm_admission_permits
+              where permit_id=${permit.permitId} and owner_ref=${owned.owner}
+                and disposition<>'deferred'
+              for update
+            ), activation as (
+              update person_vm_admission_permits as stored
+              set disposition='active' from accepted
+              where stored.permit_id=accepted.permit_id and ${active}::boolean
+                and accepted.disposition='queued'
+              returning 1
+            )
+            select exists (select 1 from activation) as activated from accepted`;
+            if (!record) throw new PersonVmError('LEASE_LOST');
+            if (record.activated) tx.touch(permit.participant, true);
           },
           false,
           preparingRoster,
