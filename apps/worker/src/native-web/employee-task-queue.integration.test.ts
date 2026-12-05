@@ -7453,16 +7453,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               }
               const human = !call.native.scheduledOnly && step > 0;
               if (human && step === 1) {
-                expect(input.messages).toContainEqual(
-                  expect.objectContaining({
-                    role: 'user',
-                    source: expect.objectContaining({
-                      kind: 'compact-checkpoint',
-                    }),
-                    content: expect.arrayContaining([
-                      expect.objectContaining({ text: compactedSummary }),
-                    ]),
-                  }),
+                const checkpoint = input.messages.find(
+                  (message) =>
+                    message.role === 'user' &&
+                    message.source?.kind === 'compact-checkpoint',
+                );
+                expect(checkpoint?.content).toContainEqual(
+                  expect.objectContaining({ text: compactedSummary }),
                 );
               }
               const memoryRead = human && step === 4;
@@ -7863,7 +7860,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               id: model.model,
               name: model.model,
               defaultMaxTokens: 512,
-              context: { contextWindow: 50_000 },
+              context: { contextWindow: 110_000 },
             },
           },
         );
@@ -8231,8 +8228,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             content: [{ type: 'text', text: '请每分钟提醒我一次。' }],
           },
         };
-        // Two sizeable native inputs cross the route's threshold. The newer
-        // input remains verbatim so the older answer must enter the summary.
+        // With the native 65,536-token headroom, two inputs cross the route's
+        // threshold. The newer one remains verbatim and the old reply compacts.
         const background = ' Batch A52 reports observation value 37.'.repeat(
           2400,
         );
