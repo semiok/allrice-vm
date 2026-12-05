@@ -148,7 +148,15 @@ export async function openBrandMediaBenchmarkOwner(input: {
     }
   };
   try {
-    const boot = await owner.bootstrap(context, initial, signal);
+    const boot = await owner.bootstrap(
+      context,
+      {
+        workspaceId: initial.workspaceId,
+        employeeInstanceId: initial.employeeInstanceId,
+        threadId: initial.threadId,
+      },
+      signal,
+    );
     const document = await owner.lookup(boot.accountId);
     if (!document) throw Error('Missing production benchmark document');
     // Keep the blocker held until the exact observed Host query has rejected.
