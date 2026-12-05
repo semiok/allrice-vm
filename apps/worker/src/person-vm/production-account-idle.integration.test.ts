@@ -319,7 +319,7 @@ suite('production account idle ownership', () => {
       const inbox = createAccountHostInbox(input, entries, native);
       const guest = inbox.guestControl(entry, job, owner);
       entry.guest = guest;
-      const { control } = createAccountHostLifecycle(
+      const { control, currentModel } = createAccountHostLifecycle(
         input,
         entries,
         uploads,
@@ -454,6 +454,32 @@ suite('production account idle ownership', () => {
           defaultProofNewTcp: 0,
           ordinaryVmNewTcp: 0,
         });
+
+        // A ready model lookup consumes the Host row from the same proof.
+        entry.model = {
+          key: host,
+          guest: owner,
+          sessions: guest.sessions,
+        } as NonNullable<Entry['model']>;
+        entry.tasks = { revoked: signal } as NonNullable<Entry['tasks']>;
+        const vmReads = vi.spyOn(readers.vm, 'read');
+        const hostReads = vi.spyOn(readers.account, 'read');
+        try {
+          await expect(
+            PostgresPersonVmStore.withProofReadSignal(
+              host.personId,
+              signal,
+              () => currentModel(host, signal),
+            ),
+          ).resolves.toMatchObject({ key: host, guest: owner });
+          expect(vmReads).toHaveBeenCalledOnce();
+          expect(hostReads).toHaveBeenCalledOnce();
+        } finally {
+          vmReads.mockRestore();
+          hostReads.mockRestore();
+          entry.model = undefined;
+          entry.tasks = undefined;
+        }
 
         const reverse = createAccountHostReverseService(
           entries,

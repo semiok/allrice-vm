@@ -171,7 +171,14 @@ export function createAccountHostLifecycle(
       throw error;
     });
     try {
-      const evidence = await call(entry, 'prove', {}, active, owner, exact);
+      const evidence = await call(
+        entry,
+        'prove',
+        {},
+        active,
+        owner,
+        (checking) => assertExact(entry, checking, true),
+      );
       if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
         throw unavailable();
       if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
@@ -817,11 +824,16 @@ export function createAccountHostLifecycle(
     }
     for (;;) {
       const current = await native.readExact(entry, active, true);
-      if (entry.failure || entry.owner?.revoked.aborted) throw denied();
-      if (entry.model && current.phase === 'running') {
-        const { guest, owner } = entry;
-        if (!guest || !owner) throw denied();
-        await assertExact(entry, active);
+      active.throwIfAborted();
+      if (
+        entries.get(binding.personId) !== entry ||
+        entry.failure ||
+        entry.owner?.revoked.aborted
+      )
+        throw denied();
+      const { model, guest, owner } = entry;
+      if (model && current.phase === 'running') {
+        if (!guest || !owner || model.guest !== owner) throw denied();
         // A scheduled turn may reach the gateway without ever opening a
         // page. Its accepted task needs a live owner for terminal release.
         const { revoked: taskRuntimeRevoked } = taskRuntime(
@@ -830,7 +842,7 @@ export function createAccountHostLifecycle(
           owner,
         );
         taskRuntimeRevoked.throwIfAborted();
-        return { ...entry.model, taskRuntimeRevoked };
+        return { ...model, taskRuntimeRevoked };
       }
       await delay(25, undefined, { signal: active, ref: false });
     }

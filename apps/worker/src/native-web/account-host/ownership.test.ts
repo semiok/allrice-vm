@@ -147,17 +147,20 @@ it('revokes the default Guest proof while its shared VM reader is waiting', asyn
     new Map([[current.host.personId, current]]),
   );
   const caller = new AbortController();
-  const owner = {
+  const owner: Pick<NativeWebOwner, 'revoked' | 'readAccountControl'> = {
     revoked: caller.signal,
     async readAccountControl(_secret, _body, check, active) {
       await check(active);
       throw Error('Guest should not be reached');
     },
-  } satisfies Pick<
-    NativeWebOwner,
-    'revoked' | 'readAccountControl'
-  > as NativeWebOwner;
-  const pending = native.call(current, 'read-title', {}, caller.signal, owner);
+  };
+  const pending = native.call(
+    current,
+    'read-title',
+    {},
+    caller.signal,
+    owner as NativeWebOwner,
+  );
   const reason = Error('Host generation retired');
   try {
     const active = await started.promise;
