@@ -67,10 +67,18 @@ function nearestEven(value: number) {
 function startupTimeoutMagnitude(value: string) {
   const hexFloat = value.match(/^0x([\da-f]+)\.([\da-f]*)(?:p([+-]?\d+))?$/i);
   if (hexFloat) {
-    const whole = Number.parseInt(hexFloat[1]!, 16);
-    const digits = hexFloat[2]!;
-    const fraction = (Number.parseInt(digits, 16) || 0) / 16 ** digits.length;
-    return (whole + fraction) * 2 ** Number(hexFloat[3] ?? 0);
+    const whole = hexFloat[1]!;
+    const digits = whole + hexFloat[2]!;
+    const significant = digits.replace(/^0+/, '');
+    if (significant === '') return 0;
+    // Remove leading zeros before applying the exponent. The separate
+    // significand and exponent can overflow even when the value fits.
+    const precision = significant.slice(0, 14);
+    const leading = digits.length - significant.length;
+    const exponent =
+      Number(hexFloat[3] ?? 0) +
+      4 * (whole.length - leading - precision.length);
+    return Number.parseInt(precision, 16) * 2 ** exponent;
   }
   return /^0[0-7]+$/.test(value) ? Number.parseInt(value, 8) : Number(value);
 }
@@ -81,7 +89,7 @@ function boundedStartupIdleTimeout(value: string) {
     .match(
       /^([+-]?)(0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*(?:[pP][+-]?\d+)?)?|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(us|ms|s|min|h|d)?$/,
     );
-  if (!parts) return value; // Let PostgreSQL reject an invalid startup value.
+  if (!parts) return idleSessionTimeoutMs;
   const [, sign, amount, unit] = parts;
   const milliseconds = {
     d: 86_400_000,
@@ -100,8 +108,9 @@ function boundedStartupIdleTimeout(value: string) {
   const ms = nearestEven(
     nextUnitMs ? nearestEven(scaled / nextUnitMs) * nextUnitMs : scaled,
   );
-  if (!Number.isInteger(ms) || ms < 0 || ms > 2_147_483_647) return value;
-  return ms > 0 && ms <= idleSessionTimeoutMs ? value : idleSessionTimeoutMs;
+  return Number.isInteger(ms) && ms > 0 && ms <= idleSessionTimeoutMs
+    ? ms
+    : idleSessionTimeoutMs;
 }
 
 function dedicatedStartupSettings(source: ClientOptions['connection']) {
@@ -115,12 +124,10 @@ function dedicatedStartupSettings(source: ClientOptions['connection']) {
     delete settings[name];
   }
   // Send a single bound even before the first SQL message reaches the server.
-  Reflect.set(
-    settings,
-    'idle_session_timeout',
-    boundedStartupIdleTimeout(explicit ?? '0'),
-  );
-  return settings;
+  return {
+    ...settings,
+    idle_session_timeout: boundedStartupIdleTimeout(explicit ?? '0'),
+  };
 }
 
 function endpointStartupBudget(endpoints: number) {

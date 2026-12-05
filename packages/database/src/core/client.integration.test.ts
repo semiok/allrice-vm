@@ -1956,6 +1956,12 @@ suite('short reads on real PostgreSQL', () => {
       target: 'read-write',
       statement: 'pg_catalog.set_config(',
       forwarded: false,
+      extraStartup: { options: '-c idle_session_timeout=0x0.0p1024ms' },
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
       extraStartup: { idle_session_timeout: 6000, IDLE_SESSION_TIMEOUT: '0' },
     },
     { target: undefined, statement: 'begin read only', forwarded: false },
