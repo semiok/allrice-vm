@@ -2115,6 +2115,55 @@ suite('short reads on real PostgreSQL', () => {
     }
   }, 12_000);
 
+  it('keeps the same strict startup idle timeout as PostgreSQL at a hex rounding boundary', async () => {
+    const url = fixtureUrl();
+    const value = '0x1.0000000000000fp-1';
+    const reference = postgres(url.href, { max: 1 });
+    try {
+      await expect(
+        reference.begin('read only', async (tx) => {
+          const [row] = await tx<{ timeout: string }[]>`
+            select pg_catalog.set_config('idle_session_timeout', ${value}, true) as timeout
+          `;
+          return row!.timeout;
+        }),
+      ).resolves.toBe('1ms');
+    } finally {
+      await reference.end({ timeout: 0 });
+    }
+    const source = postgres(url.href, {
+      target_session_attrs: 'read-write',
+      connection: { options: `-c idle_session_timeout=${value}` },
+    });
+
+    const caller = new AbortController();
+    const cancelled = Error('finish before the one-millisecond idle budget');
+    const inspect = vi.fn((options: typeof source.options) => {
+      caller.abort(cancelled);
+      return options.connection.idle_session_timeout;
+    });
+    Reflect.set(source.options, 'socket', (options: typeof source.options) => {
+      inspect(options);
+      throw cancelled;
+    });
+    const read = vi.fn(readOnlyProbe);
+    // Compare the actual startup parameter with PostgreSQL's interpretation
+    // without a wall-clock race against a one-millisecond idle socket.
+    try {
+      await expect(
+        PostgresPersonVmStore.readDedicatedSql(
+          source.options,
+          caller.signal,
+          read,
+        ),
+      ).rejects.toBe(cancelled);
+      expect(inspect).toHaveReturnedWith(1);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      await source.end({ timeout: 0 });
+    }
+  });
+
   it('tries each verified primary when a dedicated prefer-standby reader falls back', async () => {
     const url = fixtureUrl();
     const proxy = await pauseStatement(url, () => false);

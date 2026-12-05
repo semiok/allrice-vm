@@ -73,12 +73,16 @@ function startupTimeoutMagnitude(value: string) {
     if (significant === '') return 0;
     // Remove leading zeros before applying the exponent. The separate
     // significand and exponent can overflow even when the value fits.
-    const precision = significant.slice(0, 14);
+    const prefix = significant.slice(0, 14);
+    // A nonzero discarded digit can break a tie at IEEE double precision.
+    const precision = /[1-9a-f]/i.test(significant.slice(14))
+      ? prefix + '1'
+      : prefix;
     const leading = digits.length - significant.length;
     const exponent =
       Number(hexFloat[3] ?? 0) +
       4 * (whole.length - leading - precision.length);
-    return Number.parseInt(precision, 16) * 2 ** exponent;
+    return Number(BigInt(`0x${precision}`)) * 2 ** exponent;
   }
   return /^0[0-7]+$/.test(value) ? Number.parseInt(value, 8) : Number(value);
 }
