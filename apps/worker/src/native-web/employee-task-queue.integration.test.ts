@@ -7231,15 +7231,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
         },
         store,
-        readTrustedContext(...args) {
+        async readTrustedContext(...args) {
           if (!installedModel.readMemoryIndex)
             throw Error('Missing native memory context');
-          return installedModel.readMemoryIndex(...args);
+          return installedModel
+            .readMemoryIndex(...args)
+            .catch((cause: unknown) => {
+              diagnostics.push(
+                new Error('Seal the isolated native memory context', { cause }),
+              );
+              throw cause;
+            });
         },
-        withTrustedContext(...args) {
+        async withTrustedContext(...args) {
           if (!installedModel.withMemoryIndex)
             throw Error('Missing native memory dispatch');
-          return installedModel.withMemoryIndex(...args);
+          return installedModel
+            .withMemoryIndex(...args)
+            .catch((cause: unknown) => {
+              diagnostics.push(
+                new Error('Dispatch with the isolated native memory context', {
+                  cause,
+                }),
+              );
+              throw cause;
+            });
         },
         admission: new FixtureAdmission().injection,
         provider: {
