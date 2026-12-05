@@ -1410,7 +1410,7 @@ it.skipIf(
             recall.memory,
             active,
             authority.codex,
-            async ({ memoryIndexDocument }, tx) => {
+            async ({ memoryIndexDocument }, tx, writer) => {
               wireGrants++;
               if (wireGrants === 1) {
                 const [writer] = await tx<
@@ -1425,7 +1425,7 @@ it.skipIf(
                 expect(writer?.active).toBe(false);
                 expect(upstream.requests).toHaveLength(0);
               }
-              await dispatch(memoryIndexDocument, tx);
+              await dispatch(memoryIndexDocument, tx, writer);
             },
           );
         },

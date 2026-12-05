@@ -198,8 +198,7 @@ export async function closeCallerSourceQueries(
   }
 }
 
-/** @internal Historical comparison fixture; production writers use the
- * dedicated lifecycle below. Join an already-started db.begin and callback.
+/** @internal Join an already-started db.begin and its callback.
  * postgres3.4.9 may reject begin on connection close before its callback ends.
  * This starts no transaction and never reports that an unknown commit rolled
  * back. On normal commit, a later abort cannot replace the committed result. */
@@ -234,19 +233,40 @@ type DedicatedCallerDatabase = Pick<
 >;
 
 /** @internal Keep external writers tied to the dedicated PostgreSQL socket. */
-export function withDedicatedCallerWriter<T>(
+export async function withDedicatedCallerWriter<T>(
   db: DedicatedCallerDatabase,
   signal: AbortSignal,
-  work: (tx: Sql, active: AbortSignal) => Promise<T>,
+  work: (tx: TransactionSql, active: AbortSignal) => Promise<T>,
 ) {
+  signal.throwIfAborted();
+  const owned = createDedicatedDatabase(db);
   const disconnected = new AbortController();
   const active = AbortSignal.any([signal, disconnected.signal]);
-  return withDedicatedCallerTransaction(
-    db,
-    (tx) => work(tx, active),
-    active,
-    disconnected,
+  let writing: Promise<T> | undefined;
+  const pending = owned
+    .begin(async (tx) => {
+      active.throwIfAborted();
+      writing = work(tx, active);
+      return { value: await writing };
+    })
+    .catch((error: unknown) => {
+      disconnected.abort(error);
+      throw error;
+    });
+  const outcome = await joinCallerSave(pending, () => writing).then(
+    ({ value }) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
   );
+  try {
+    await owned.end({ timeout: 5 });
+  } catch (error) {
+    if (outcome.ok) throw error;
+    throw new AggregateError([outcome.error, error], 'caller_end_failed', {
+      cause: outcome.error,
+    });
+  }
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
 }
 
 /** @internal Pin a session in this dedicated client's transaction until end.
@@ -256,9 +276,9 @@ export async function withDedicatedCallerTransaction<T>(
   db: DedicatedCallerDatabase,
   work: (tx: Sql) => Promise<T>,
   signal?: AbortSignal,
-  disconnected?: AbortController,
 ): Promise<T> {
   signal?.throwIfAborted();
+  const dedicated = createDedicatedDatabase(db);
   let session: ReservedSql | undefined;
   let accepting = true,
     began = false,
@@ -269,24 +289,6 @@ export async function withDedicatedCallerTransaction<T>(
   const cleanupFailures: unknown[] = [];
   const pending = new Set<Promise<unknown>>();
   const failures: unknown[] = [];
-  const dedicated = createDedicatedDatabase(
-    disconnected
-      ? {
-          options: {
-            ...db.options,
-            onclose(id) {
-              if (session && accepting && !knownIdle)
-                disconnected.abort(
-                  Object.assign(Error('CALLER_TRANSACTION_DISCONNECTED'), {
-                    code: 'CONNECTION_CLOSED',
-                  }),
-                );
-              db.options.onclose?.(id);
-            },
-          },
-        }
-      : db,
-  );
   const check = () => {
     if (!accepting) throw new DataAccessError('authorization_denied');
     signal?.throwIfAborted();
@@ -416,13 +418,7 @@ export async function withDedicatedCallerTransaction<T>(
       error,
       ...failures.filter((item) => !includes(error, item)),
     ];
-    if (
-      session &&
-      began &&
-      !committing &&
-      !uncertain &&
-      !disconnected?.signal.aborted
-    ) {
+    if (session && began && !committing && !uncertain) {
       try {
         await session`rollback`;
         knownIdle = true;

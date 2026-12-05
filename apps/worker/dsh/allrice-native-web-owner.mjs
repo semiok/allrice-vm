@@ -2643,6 +2643,25 @@ export function applyNativeWebOwner(
           // This listener runs in the same native owner as the call slot.
           // A Worker-side stream notification cannot attest a live attempt.
           const assistantOpenings = new WeakMap();
+          const compactionOpenings = new WeakMap();
+          scope.on(
+            'session/event',
+            (session, event) => {
+              const native = original(session);
+              if (event.type === 'compaction/start')
+                compactionOpenings.set(native, {
+                  id: event.data.compactionId,
+                  turn: event.data.turn,
+                  cursor: event.seq,
+                });
+              else if (
+                event.type === 'compaction/end' ||
+                event.type === 'session/end-seed'
+              )
+                compactionOpenings.delete(native);
+            },
+            { global: true },
+          );
           scope.on(
             'agent/assistant-stream',
             ({ agent, frame }) => {
@@ -2677,7 +2696,9 @@ export function applyNativeWebOwner(
           scope.on(
             'agent/disposed',
             ({ agent }) => {
-              assistantOpenings.delete(original(agent.session));
+              const session = original(agent.session);
+              assistantOpenings.delete(session);
+              compactionOpenings.delete(session);
             },
             { global: true },
           );
@@ -2995,6 +3016,7 @@ export function applyNativeWebOwner(
                     const pin = found.firstWrite;
                     found.firstWrite = undefined;
                     if (found.retiring) modelCalls.delete(modelCallKey);
+                    pin.releasePreference?.();
                     pin.done.resolve();
                   }
                 }
@@ -3004,18 +3026,20 @@ export function applyNativeWebOwner(
                 return new globalThis.Response(null, { status: 404 });
               const headers = { 'cache-control': 'no-store' };
               if (value.action === 'begin-first-write') {
-                const opening = assistantOpenings.get(
-                  original(found.session),
-                )?.active;
+                const session = original(found.session);
+                const opening =
+                  value.purpose === 'compaction'
+                    ? compactionOpenings.get(session)
+                    : assistantOpenings.get(session)?.active;
                 if (
                   request.signal.aborted ||
                   value.carrier !== writeCarrier ||
-                  value.purpose !== 'assistant' ||
+                  value.purpose === 'session-title' ||
                   !opening ||
                   opening.id !== value.nativeAttemptId ||
                   opening.turn !== value.turn ||
                   opening.cursor !== value.cursor ||
-                  currentSession(value.sessionId) !== original(found.session) ||
+                  currentSession(value.sessionId) !== session ||
                   value.managedAttemptId !== found.id ||
                   value.recipient !== found.recipient ||
                   found.retiring ||
@@ -3025,9 +3049,33 @@ export function applyNativeWebOwner(
                   return new globalThis.Response(null, { status: 404 });
                 // Native cancellation retires this slot only after this
                 // exact writer has joined its socket receipt.
+                let releasePreference;
+                if (value.teamPreference !== undefined) {
+                  const { rootSessionId, grantEpoch, revision, legacy } =
+                    value.teamPreference ?? {};
+                  if (
+                    typeof rootSessionId !== 'string' ||
+                    typeof grantEpoch !== 'string' ||
+                    typeof revision !== 'number' ||
+                    !Number.isSafeInteger(revision) ||
+                    typeof legacy !== 'boolean'
+                  )
+                    return new globalThis.Response(null, { status: 404 });
+                  releasePreference = account?.pinTeamWritePreference?.(
+                    rootSessionId,
+                    grantEpoch,
+                    revision,
+                    legacy,
+                  );
+                  if (releasePreference === null)
+                    return globalThis.Response.json('busy', { headers });
+                  if (!releasePreference)
+                    return new globalThis.Response(null, { status: 404 });
+                }
                 found.firstWrite = {
                   id: value.pin,
                   done: Promise.withResolvers(),
+                  releasePreference,
                 };
                 return globalThis.Response.json(true, { headers });
               }

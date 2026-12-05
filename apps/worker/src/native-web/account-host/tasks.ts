@@ -108,6 +108,7 @@ export function createAccountHostTaskRuntime(
 ) {
   const {
     assertCarrier,
+    assertExact,
     call,
     readInbox,
     antActivity,
@@ -118,12 +119,19 @@ export function createAccountHostTaskRuntime(
     entry: Entry,
     task: DEntryTaskClaim,
     receiptOnly = false,
+    transaction?: EmployeeInboxTransaction,
+    active?: AbortSignal,
   ) {
     const origin = receiptOnly
       ? await readDEntryEmployeeSessionOrigin(
           address(entry, task.nativeSessionId),
         )
-      : await currentOrigin(entry, task.nativeSessionId);
+      : await currentOrigin(
+          entry,
+          task.nativeSessionId,
+          active,
+          transaction ? { transaction } : undefined,
+        );
     if (!origin) throw denied();
     const { binding } = origin;
     if (
@@ -751,7 +759,7 @@ export function createAccountHostTaskRuntime(
           acceptance: { receiptId: messageId, ...proof },
         };
       },
-      async resume(task, checkpointId, signal, markOffered) {
+      async resume(task, checkpointId, signal, markOffered, tx) {
         const source = task.checkpoint?.source;
         if (
           !task.attempt ||
@@ -761,7 +769,7 @@ export function createAccountHostTaskRuntime(
           source.cursor === null
         )
           throw unavailable();
-        const { binding } = await taskOrigin(entry, task);
+        const { binding } = await taskOrigin(entry, task, false, tx, signal);
         const moved = z
           .strictObject({
             messageId: nativeId,
@@ -785,7 +793,12 @@ export function createAccountHostTaskRuntime(
               },
               signal,
               owner,
-              undefined,
+              tx
+                ? (active) =>
+                    assertExact(entry, active, true, undefined, {
+                      transaction: tx,
+                    })
+                : undefined,
               markOffered,
             ),
           );

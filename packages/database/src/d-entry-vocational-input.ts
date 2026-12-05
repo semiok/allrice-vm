@@ -7,7 +7,8 @@ import {
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { cloudStableId } from './cloud-execution.ts';
-import { createDedicatedDatabase, getDatabase } from './core/client.ts';
+import { getDatabase } from './core/client.ts';
+import { withDedicatedCallerWriter } from './business-runtime/caller-transaction.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
   promoteDEntryToolStorage,
@@ -32,20 +33,11 @@ type Authority = Pick<
 
 /** Host preflight borrows from the main pool before it joins this transaction. */
 export async function withDEntryVocationalInputTransaction<T>(
-  work: (tx: TransactionSql) => Promise<T>,
+  work: (tx: TransactionSql, active: AbortSignal) => Promise<T>,
   signal: AbortSignal,
   db = getDatabase(),
 ) {
-  signal.throwIfAborted();
-  const owned = createDedicatedDatabase(db);
-  try {
-    return await owned.begin(async (tx) => {
-      signal.throwIfAborted();
-      return work(tx);
-    });
-  } finally {
-    await owned.end({ timeout: 2 });
-  }
+  return withDedicatedCallerWriter(db, signal, work);
 }
 
 export async function lockDEntryVocationalInputSkills(

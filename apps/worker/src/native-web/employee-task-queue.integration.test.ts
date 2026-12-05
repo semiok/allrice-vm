@@ -151,6 +151,7 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { createProductionAccountModelDispatch } from '../person-vm/production-sources.js';
 import { withAccountModelDispatchTransaction } from '../person-vm/production-dentry-business.js';
 import {
   createProductionNativeMemorySource,
@@ -676,7 +677,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       async () => attempt,
     );
     const pin = vi.fn<
-      NonNullable<AccountNativeModelGuest['withNativeAssistantFirstWrite']>
+      NonNullable<AccountNativeModelGuest['withNativeModelFirstWrite']>
     >(async (address, opening, active, send) => {
       expect(address).toEqual({
         kind: 'session',
@@ -691,7 +692,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       modelAdapterId: 'd'.repeat(64),
       revoked: signal,
       readNativeAttemptFor: follow,
-      withNativeAssistantFirstWrite: pin,
+      withNativeModelFirstWrite: pin,
       async readScheduleCatalog() {
         return [];
       },
@@ -789,10 +790,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   async function openModelInboxGateway(
     model: Awaited<ReturnType<typeof modelInbox>>,
-    pool: typeof isolated.db,
     report?: () => Promise<void>,
   ) {
-    const { binding } = model;
     const body: Buffer[] = [];
     const execution = createProductionNativeModelExecution();
     type Attach = typeof execution.attach;
@@ -847,19 +846,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       nextBinding: () => call,
       authority: {
         ...execution.authority,
-        async withAccountModelDispatch(call, active, _route, _effort, send) {
-          await pool.begin((tx) =>
-            withDEntryAccountFirstModelDispatch(
-              call.context,
-              binding,
-              active,
-              (guard) => send(undefined, guard),
-              tx,
-              (locked) =>
-                execution.authority.lockAccountExecution!(call, active, locked),
-            ),
-          );
-        },
+        withAccountModelDispatch: createProductionAccountModelDispatch(
+          execution.authority,
+          {
+            matches: () => true,
+            accountModelSelection: undefined,
+          },
+        ),
       },
       provider: {
         classify: () => ({
@@ -1098,7 +1091,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       lockTimeoutMs: 500,
       statementTimeoutMs: 1500,
     });
-    const gateway = await openModelInboxGateway(team, pool);
+    const gateway = await openModelInboxGateway(team);
     try {
       const concurrent = await independentFirstWrites(f, pool);
       const acquire = team.pin.getMockImplementation()!;
@@ -4905,7 +4898,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       const getDatabase = vi.mocked(database.getDatabase);
       const response = vi.fn(async () => {});
-      const gateway = await openModelInboxGateway(model, pool, response);
+      const gateway = await openModelInboxGateway(model, response);
       const sendReturn = async (
         block: () => Promise<void>,
         revoked = false,
@@ -8580,10 +8573,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ensurePreset: (preset, signal) =>
             control('ensure-preset', { preset }, signal),
           create: (args) => control('create-session', args),
-          async inspect(id, workspaceId, signal) {
+          async inspect(id, workspaceId, signal, verify, liveModel) {
+            await verify?.(signal);
             const fact = await control<
               Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
-            >('inspect-session', { id, workspaceId }, signal);
+            >(
+              'inspect-session',
+              { id, workspaceId, ...(liveModel && { liveModel }) },
+              signal,
+            );
             expect(fact.cwd).toBe(placement.cwd);
             return { ...fact, cwd: f.a.cwd };
           },
@@ -10282,7 +10280,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               taskRuntimeRevoked: runtimeStop.signal,
               sessions: {
                 ...f.sessionNative,
-                async inspect(id, workspace, active, verify) {
+                async inspect(id, workspace, active, verify, liveModel) {
+                  if (verify) expect(liveModel).toBe(true);
                   await verify?.(active);
                   return f.sessionNative.inspect(id, workspace, active);
                 },

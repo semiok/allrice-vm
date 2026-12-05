@@ -247,8 +247,13 @@ export function createModelTurnHandler(
     };
     const sendObserved = (chunk: StreamChunk, active: AbortSignal) =>
       ownedDelivery?.deliver
-        ? ownedDelivery.deliver(active, (guard) =>
-            send(response, chunk, active, guard),
+        ? ownedDelivery.deliver(active, (guard, authority) =>
+            send(
+              response,
+              chunk,
+              authority ? AbortSignal.any([active, authority]) : active,
+              guard,
+            ),
           )
         : send(response, chunk, active);
     const key = vmKey(binding.vm);

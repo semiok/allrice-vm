@@ -780,9 +780,16 @@ export async function apply(ctx: Context, config: Configuration) {
       return created;
     },
     'inspect-session': (
-      args: { id: string; workspaceId: string },
+      args: { id: string; workspaceId: string; liveModel?: true },
       signal: AbortSignal,
-    ) => guest.sessions.inspect(args.id, args.workspaceId, signal),
+    ) =>
+      guest.sessions.inspect(
+        args.id,
+        args.workspaceId,
+        signal,
+        undefined,
+        args.liveModel,
+      ),
     'select-blank-preset': async (
       args: { id: string; preset: string },
       signal: AbortSignal,
@@ -1416,6 +1423,7 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
     prepareTeamModelRequest,
+    pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
     ...(brandMedia && {

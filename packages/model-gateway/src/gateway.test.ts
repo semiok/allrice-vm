@@ -394,7 +394,10 @@ it.each([
     expect(withGoalDispatch).toHaveBeenCalledTimes(goal ? 2 : 0);
     expect(withScheduledDispatch).toHaveBeenCalledTimes(scheduled ? 1 : 0);
     if (scheduled) expect(scheduleChecks).toBeGreaterThanOrEqual(2);
-    if (state === 'schedule changes on socket') expect(loginChecks).toBe(3);
+    if (state === 'schedule changes on socket') {
+      expect(loginChecks).toBe(3);
+      expect(upstream.requestBodyBytes).toBe(0);
+    }
     expect(upstream.requests).toHaveLength(shouldSend ? 1 : 0);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: shouldSend },

@@ -167,32 +167,32 @@ export function createTurnReferenceContext(dependencies: {
           : message,
       ),
       async withCurrent(signal, authority, dispatch, transaction) {
-        const guard = async (tx: BusinessTransaction) => {
+        const guard = async (tx: BusinessTransaction, active: AbortSignal) => {
           await lockDEntryVocationalInputSkills(
             tx,
             account.session.organizationId,
           );
           const joined = tx as unknown as NonNullable<typeof transaction>;
-          const send = async (current = joined) => {
+          const send = async (current = joined, referenceSignal = active) => {
             if (!('savepoint' in current)) return reject();
             await business.withDispatch(
-              signal,
+              AbortSignal.any([active, referenceSignal]),
               async (scopedTx, scoped) => {
                 await assertFileSkill(scoped, scopedTx);
-                await dispatch(current);
+                await dispatch(current, scoped);
               },
               current as unknown as BusinessTransaction,
             );
           };
           if (prepared)
-            await prepared.withCurrent(signal, authority, send, joined);
+            await prepared.withCurrent(active, authority, send, joined);
           else await send();
         };
         if (!transaction)
           await withDEntryVocationalInputTransaction(guard, signal);
         else {
           if (!('savepoint' in transaction)) return reject();
-          await guard(transaction as unknown as BusinessTransaction);
+          await guard(transaction as unknown as BusinessTransaction, signal);
         }
       },
     };

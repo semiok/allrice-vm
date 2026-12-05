@@ -1694,48 +1694,54 @@ export function createProductionNativeModelExecution(
             current: AbortSignal,
             tx?: BusinessTransaction,
           ) => {
-            let scheduleWriteCurrent: (() => boolean) | undefined;
-            if (owned.account) {
-              if (!tx) return reject();
-              const ids = new Set(
-                owned.scheduled!.flatMap(({ scheduleIds }) => scheduleIds),
-              );
-              for (const id of [...ids].sort())
-                if (
-                  !(await lockAccountSchedule(
-                    tx,
-                    call.vm,
-                    call.native.sessionId,
-                    id,
-                  ))
-                )
+            const scheduleReading = new AbortController();
+            try {
+              let scheduleWriteCurrent: (() => boolean) | undefined;
+              if (owned.account) {
+                if (!tx) return reject();
+                const ids = new Set(
+                  owned.scheduled!.flatMap(({ scheduleIds }) => scheduleIds),
+                );
+                for (const id of [...ids].sort())
+                  if (
+                    !(await lockAccountSchedule(
+                      tx,
+                      call.vm,
+                      call.native.sessionId,
+                      id,
+                    ))
+                  )
+                    throw new AccountAuthorityLeaseBusy();
+                scheduleWriteCurrent = owned.account.guest.scheduleWriteGuard?.(
+                  call.native.sessionId,
+                  ids,
+                  scheduleReading.signal,
+                );
+                if (scheduleWriteCurrent?.() === false)
                   throw new AccountAuthorityLeaseBusy();
-              scheduleWriteCurrent = owned.account.guest.scheduleWriteGuard?.(
+              }
+              const observe = (checking: AbortSignal) => verify(checking, tx);
+              await assertOwnerSchedule(
+                profile.owner,
+                observe,
                 call.native.sessionId,
-                ids,
+                owned.scheduled!,
+                current,
               );
-              if (scheduleWriteCurrent?.() === false)
-                throw new AccountAuthorityLeaseBusy();
+              await observe(current);
+              const lockTeam = owned.account?.lockPluginModelDispatch;
+              if (lockTeam && !tx) return reject();
+              const assertPluginCurrent = await (tx && lockTeam?.(current, tx));
+              const assertCurrent = () => {
+                if (scheduleWriteCurrent?.() === false)
+                  throw new AccountAuthorityLeaseBusy();
+                assertPluginCurrent?.();
+              };
+              assertCurrent();
+              await dispatch(current, assertCurrent);
+            } finally {
+              scheduleReading.abort();
             }
-            const observe = (checking: AbortSignal) => verify(checking, tx);
-            await assertOwnerSchedule(
-              profile.owner,
-              observe,
-              call.native.sessionId,
-              owned.scheduled!,
-              current,
-            );
-            await observe(current);
-            const lockTeam = owned.account?.lockPluginModelDispatch;
-            if (lockTeam && !tx) return reject();
-            const assertPluginCurrent = await (tx && lockTeam?.(current, tx));
-            const assertCurrent = () => {
-              if (scheduleWriteCurrent?.() === false)
-                throw new AccountAuthorityLeaseBusy();
-              assertPluginCurrent?.();
-            };
-            assertCurrent();
-            await dispatch(current, assertCurrent);
           };
           if (owned.business) {
             if (transaction && !tx) return reject();

@@ -101,9 +101,20 @@ export function createNativeEmployeeSessionPort(
       return creation;
     },
 
-    async inspect(sessionId, workspaceId, signal) {
+    async inspect(sessionId, workspaceId, signal, _assertCurrent, liveModel) {
       const id = sessionId as SessionId;
-      const { meta, events } = await ctx.sessionController.inspect(id, signal);
+      signal.throwIfAborted();
+      const attached = liveModel ? ctx.sessions.get(id) : undefined;
+      if (liveModel && !attached)
+        throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      const snapshot = attached
+        ? undefined
+        : await ctx.sessionController.inspect(id, signal);
+      const meta = attached?.header ?? snapshot?.meta;
+      if (!meta) throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      const agent = ctx.agents.get(id);
+      if (attached && (!agent || agent.session.id !== attached.id))
+        throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
       const workspace = ctx.workspaceRegistry.get(workspaceId as WorkspaceId);
       const subagent = meta.origin === 'subagent';
       const member =
@@ -111,23 +122,28 @@ export function createNativeEmployeeSessionPort(
         !!workspace &&
         !ctx.workspaceRegistry.archivedSessionIds.includes(id) &&
         (subagent || workspace.sessionIds.includes(id));
-      const selected = events.findLast(
+      const selected = snapshot?.events.findLast(
         (event) => event.type === 'agent-preset/selected',
       );
-      const agent = ctx.agents.get(id);
       return {
         nativeSessionId: meta.id,
         parentNativeSessionId: meta.parentSession ?? null,
         cwd: meta.cwd,
         nativeWorkspaceId: member ? workspace.id : undefined,
-        agentPreset: selected?.data.agentPreset ?? meta.agentPreset,
+        agentPreset:
+          (attached &&
+            ctx.sessionProjections.stateOf(attached, 'agentPreset')) ??
+          selected?.data.agentPreset ??
+          meta.agentPreset,
         liveAgentPreset: agent
           ? (ctx.agentPresets.composedPreset(agent.ctx) ?? null)
           : undefined,
-        started: events.some(
-          (event) =>
-            event.type === 'turn/start' || event.type === 'user/message',
-        ),
+        started:
+          !!attached ||
+          snapshot?.events.some(
+            (event) =>
+              event.type === 'turn/start' || event.type === 'user/message',
+          ) === true,
         subagent,
       };
     },

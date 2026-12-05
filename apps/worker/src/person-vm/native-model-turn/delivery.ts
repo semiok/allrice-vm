@@ -53,13 +53,13 @@ export function createTurnDelivery(dependencies: {
       const deliver = (
         active: AbortSignal,
         guard: (paired?: true) => void,
-        write: (guard: () => void) => Promise<void>,
+        write: (guard: () => void, authority?: AbortSignal) => Promise<void>,
       ) =>
         account.withTeamReturnDelivery
-          ? account.withTeamReturnDelivery(active, () =>
+          ? account.withTeamReturnDelivery(active, (authority) =>
               // The freshly locked disclosures pair with the current
               // Host proof. Fixed-time renewal alone may advance it.
-              write(() => guard(true)),
+              write(() => guard(true), authority),
             )
           : write(guard);
       return {
@@ -92,8 +92,13 @@ export function createTurnDelivery(dependencies: {
           );
           try {
             await proof.deliver((guard) =>
-              deliver(proof.signal, guard, (guard) =>
-                write(guard, proof.signal),
+              deliver(proof.signal, guard, (guard, authority) =>
+                write(
+                  guard,
+                  authority
+                    ? AbortSignal.any([proof.signal, authority])
+                    : proof.signal,
+                ),
               ),
             );
           } finally {

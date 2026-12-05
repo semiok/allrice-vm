@@ -665,51 +665,61 @@ suite('host caller transaction bindings with original SQL owners', () => {
     expect(reused?.pid).not.toBe(pid);
   }, 15000);
 
-  it('signals and joins a dedicated writer when PostgreSQL terminates the pinned backend', async () => {
-    const sql = await ownClient();
-    const entered = gate<number>();
-    const stopped = gate();
-    const release = gate();
-    releases.push(() => release.resolve());
-    const write = vi.fn();
-    let returned = false;
-    const pending = track(
-      withDedicatedCallerWriter(
-        sql,
-        AbortSignal.timeout(5_000),
-        async (tx, active) => {
-          const [row] = await tx<
-            { pid: number }[]
-          >`select pg_backend_pid() as pid`;
-          if (!row) throw Error('Actual dedicated backend required');
-          const disconnected = new Promise<void>((resolve) => {
-            active.addEventListener('abort', () => resolve(), { once: true });
-          });
-          entered.resolve(row.pid);
-          await disconnected;
-          stopped.resolve();
-          await release.promise;
-          active.throwIfAborted();
-          write();
-        },
-      ).finally(() => {
-        returned = true;
-      }),
-    );
-    try {
-      const pid = await entered.promise;
-      expect(
-        await sql`select pg_terminate_backend(${pid}) as terminated`,
-      ).toEqual([{ terminated: true }]);
-      await stopped.promise;
-      expect(returned).toBe(false);
+  it.each([false, true])(
+    'signals and joins a dedicated writer when PostgreSQL terminates the pinned backend (prior SQL error=%s)',
+    async (priorError) => {
+      const sql = await ownClient();
+      const entered = gate<number>();
+      const stopped = gate();
+      const release = gate();
+      releases.push(() => release.resolve());
+      const write = vi.fn();
+      let returned = false;
+      const pending = track(
+        withDedicatedCallerWriter(
+          sql,
+          AbortSignal.timeout(5_000),
+          async (tx, active) => {
+            const [row] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            if (!row) throw Error('Actual dedicated backend required');
+            if (priorError)
+              await expect(tx`select 1 / 0`).rejects.toMatchObject({
+                code: '22012',
+              });
+            const disconnected = new Promise<void>((resolve) => {
+              active.addEventListener('abort', () => resolve(), { once: true });
+            });
+            entered.resolve(row.pid);
+            await disconnected;
+            stopped.resolve();
+            await release.promise;
+            active.throwIfAborted();
+            write();
+          },
+        ).finally(() => {
+          returned = true;
+        }),
+      );
+      try {
+        const pid = await entered.promise;
+        expect(
+          await sql`select pg_terminate_backend(${pid}) as terminated`,
+        ).toEqual([{ terminated: true }]);
+        await stopped.promise;
+        expect(returned).toBe(false);
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+      }
+      await expect(pending).rejects.toMatchObject({
+        code: expect.stringMatching(/^(57P01|CONNECTION_CLOSED)$/),
+      });
       expect(write).not.toHaveBeenCalled();
-    } finally {
-      release.resolve();
-    }
-    await expect(pending).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
-    expect(write).not.toHaveBeenCalled();
-  }, 15_000);
+    },
+    15_000,
+  );
 
   it('rolls back a native UNDEFINED_VALUE build failure after a real write before ending its client', async () => {
     const sql = await ownClient(),

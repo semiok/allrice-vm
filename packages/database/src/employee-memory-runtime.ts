@@ -338,7 +338,9 @@ async function caller<T>(
     }
   }
   return operation === 'dispatch'
-    ? withDedicatedCallerWriter(db, signal, bind)
+    ? withDedicatedCallerWriter(db, signal, (tx, active) =>
+        bind(tx as unknown as Sql, active),
+      )
     : withDedicatedCallerTransaction(db, (tx) => bind(tx, signal), signal);
 }
 async function isOrdinary(

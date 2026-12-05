@@ -1075,7 +1075,7 @@ it
       const pin = (
         body: (lease?: AbortSignal) => Promise<void>,
         proof = native,
-      ) => f.owner.withNativeAssistantFirstWrite(address, proof, signal, body);
+      ) => f.owner.withNativeModelFirstWrite(address, proof, signal, body);
       const protectedWrite = vi.fn(async (lease?: AbortSignal) => {
         expect(lease?.aborted).toBe(false);
       });

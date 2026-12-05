@@ -36,6 +36,7 @@ export type DEntryEmployeeSessionNativePort = Readonly<{
     workspaceId: string,
     signal: AbortSignal,
     assertCurrent?: (signal: AbortSignal) => Promise<void>,
+    liveModel?: true,
   ): Promise<DEntryNativeEmployeeSessionObservation>;
   selectBlankPreset(
     sessionId: string,

@@ -258,7 +258,7 @@ export function createAccountRecoveryAuthority(
           if (teamReturn)
             await assertDEntryAccountHostWriter(tx, host, true, true);
           active.throwIfAborted();
-          return operation(active);
+          return operation(active, tx);
         },
         teamReturn
           ? undefined

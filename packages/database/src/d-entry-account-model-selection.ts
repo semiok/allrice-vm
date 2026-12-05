@@ -319,7 +319,9 @@ export async function withDEntryAccountModelPoolDispatch(
     await send(tx, active);
   }
   if (transaction) return locked(transaction, signal);
-  return withDedicatedCallerWriter(getDatabase(), signal, locked);
+  return withDedicatedCallerWriter(getDatabase(), signal, (tx, active) =>
+    locked(tx as unknown as Sql, active),
+  );
 }
 
 /** Translate the login deadline into the Worker's monotonic clock without
@@ -421,5 +423,7 @@ export async function withDEntryAccountFirstModelDispatch(
     return send();
   }
   if (transaction) return locked(transaction, signal);
-  return withDedicatedCallerWriter(getDatabase(), signal, locked);
+  return withDedicatedCallerWriter(getDatabase(), signal, (tx, active) =>
+    locked(tx as unknown as Sql, active),
+  );
 }

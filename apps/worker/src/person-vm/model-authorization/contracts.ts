@@ -24,7 +24,7 @@ export type AccountNativeModelGuest = Pick<
 > & {
   readonly revoked: AbortSignal;
   accountMemoryPrompt?: NativeWebOwner['accountMemoryPrompt'];
-  withNativeAssistantFirstWrite?: NativeWebOwner['withNativeAssistantFirstWrite'];
+  withNativeModelFirstWrite?: NativeWebOwner['withNativeModelFirstWrite'];
   scheduleWriteGuard?: NativeWebOwner['scheduleWriteGuard'];
   readVocationalFilesFor?: NativeWebOwner['readVocationalFilesFor'];
   observeNativeSearchCallFor?: NativeWebOwner['observeNativeSearchCallFor'];

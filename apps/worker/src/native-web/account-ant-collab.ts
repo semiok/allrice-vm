@@ -7,6 +7,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { createScope } from '@deepseek-ai/dsh-scope';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { matchesTeamReturnPreference } from './account-capabilities/native-proof.js';
+import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 import type { z as Zod } from 'zod';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];
@@ -648,6 +649,10 @@ export function createAccountAntCollab(
   const pending = new Map<string, Promise<unknown>>();
   const unknown = new Set<string>();
   const saving = new Set<string>();
+  const writers = new Map<
+    string,
+    { count: number; done: ReturnType<typeof deferredPromptFact<void>> }
+  >();
   function isUnknown(epoch: string) {
     return unknown.has(epoch) || store?.isUnconfirmed(epoch);
   }
@@ -688,6 +693,34 @@ export function createAccountAntCollab(
     if (!store?.available() || isUnknown(epoch) || saving.has(epoch))
       return null;
     return returnPreference(rootId, epoch);
+  }
+
+  function pinWritePreference(
+    rootId: string,
+    epoch: string,
+    revision: number,
+    legacy: boolean,
+  ) {
+    const preference = checkReadyReturnPreference(rootId, epoch, active.signal);
+    if (preference === null) return null;
+    if (
+      legacy
+        ? !matchesTeamReturnPreference(preference, revision)
+        : !preference.enabled || preference.revision !== revision
+    )
+      return false;
+    let entry = writers.get(epoch);
+    if (!entry) {
+      entry = { count: 0, done: deferredPromptFact<void>() };
+      writers.set(epoch, entry);
+    }
+    const held = entry;
+    held.count++;
+    return () => {
+      if (--held.count !== 0) return;
+      writers.delete(epoch);
+      held.done.resolve();
+    };
   }
 
   async function readReturnPreference(
@@ -888,7 +921,12 @@ export function createAccountAntCollab(
         if (current.revision !== wanted.revision) throw unavailable();
         if (current.enabled !== wanted.enabled) {
           saving.add(grant);
+          let offered = false;
           try {
+            const writer = writers.get(grant);
+            if (writer) await waitForPromptFact(writer.done.promise, signal);
+            signal.throwIfAborted();
+            offered = true;
             await store.compareAndSet(rootId, grant, current.revision, {
               enabled: wanted.enabled,
               revision: current.revision + 1,
@@ -896,8 +934,10 @@ export function createAccountAntCollab(
           } catch (error) {
             // A lost acknowledgement fences all the employee's roots until
             // a fresh native-domain read confirms the durable value.
-            unknown.add(grant);
-            await retireGrant(grant);
+            if (offered) {
+              unknown.add(grant);
+              await retireGrant(grant);
+            }
             throw error;
           } finally {
             saving.delete(grant);
@@ -955,6 +995,7 @@ export function createAccountAntCollab(
     read,
     readReturnPreference,
     checkReadyReturnPreference,
+    pinWritePreference,
     allowsReturnHistory(agent: Agent, epoch: string, revision: number) {
       const root = rootOf(agent);
       return (

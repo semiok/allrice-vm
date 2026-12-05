@@ -434,6 +434,7 @@ export async function upstreamFixture(
   const closed = deferred();
   let active = 0;
   let maxActive = 0;
+  let requestBodyBytes = 0;
   let redirectHits = 0;
   let redirect = false;
   const complete = (response: ServerResponse) => {
@@ -455,6 +456,9 @@ export async function upstreamFixture(
     response.end(options.missingTerminal ? '' : 'data: [DONE]\n\n');
   };
   const server = createServer((request, response) => {
+    request.on('data', (chunk: Buffer) => {
+      requestBodyBytes += chunk.length;
+    });
     void (async () => {
       const bytes = [];
       for await (const chunk of request) bytes.push(Buffer.from(chunk));
@@ -546,6 +550,9 @@ export async function upstreamFixture(
     },
     get maxActive() {
       return maxActive;
+    },
+    get requestBodyBytes() {
+      return requestBodyBytes;
     },
     get redirectHits() {
       return redirectHits;

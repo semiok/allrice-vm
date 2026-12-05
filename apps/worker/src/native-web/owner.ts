@@ -102,6 +102,7 @@ import {
   DEntryScheduleJoinUnknown,
   DEntryScheduleSnapshotTooLarge,
 } from '../d-entry/native-owner.js';
+import { AccountAuthorityLeaseBusy } from '../person-vm/model-authorization/authority-read.js';
 
 export class NativeRootJoinUnknown extends Error {
   constructor(cause: unknown) {
@@ -125,6 +126,13 @@ type EditorEvidence<T> = (
 
 export type NativeModelAttemptKind =
   'assistant' | 'compaction' | 'session-title';
+
+export type NativeTeamWritePreference = Readonly<{
+  rootSessionId: string;
+  grantEpoch: string;
+  revision: number;
+  legacy: boolean;
+}>;
 
 const nativeTerminalInventory = z.array(
   z.object({
@@ -392,7 +400,10 @@ export async function openNativeWebOwner(input: {
   let installedModelAdapter: string | undefined;
   const writeCarrier = randomUUID();
   let writeCarrierReady = false;
-  const scheduleWrites = new Map<string, { pending: boolean }>();
+  const scheduleWrites = new Map<
+    string,
+    { pending: boolean; current: boolean; readers: number }
+  >();
   let activityRevision = 0;
   // job/list is a visibility filter, with unowned Jobs visible to every
   // selector. This fresh selector creates no native Session.
@@ -416,7 +427,7 @@ export async function openNativeWebOwner(input: {
   // The account model owns this address for one request. The opening
   // coordinates are released with that address.
   const managedAttempts = new WeakMap<SessionAddress, ReusableNativeAttempt>();
-  const managedAssistantProofs = new WeakMap<
+  const managedWriteProofs = new WeakMap<
     object,
     Omit<ReusableNativeAttempt, 'key'> & {
       address: SessionAddress;
@@ -868,7 +879,7 @@ export async function openNativeWebOwner(input: {
         }),
         cursor: attempt.cursor,
         turn: attempt.turn,
-        ...(attempt.kind === 'assistant' && { firstWriteFence: true }),
+        ...(attempt.kind !== 'session-title' && { firstWriteFence: true }),
       }),
       active,
     );
@@ -1187,9 +1198,10 @@ export async function openNativeWebOwner(input: {
       .parse(inputArgs).request;
     const key = JSON.stringify([sessionId, id]);
     caller.throwIfAborted();
-    if (scheduleWrites.get(key)?.pending)
-      throw new PersonVmError('LEASE_CONFLICT');
-    const write = { pending: true };
+    const previous = scheduleWrites.get(key);
+    if (previous?.pending) throw new PersonVmError('LEASE_CONFLICT');
+    if (previous) previous.current = false;
+    const write = { pending: true, current: true, readers: 0 };
     scheduleWrites.set(key, write);
     const mark = (action: string, checking: AbortSignal) =>
       transport.readManagedModelProof(
@@ -1208,6 +1220,14 @@ export async function openNativeWebOwner(input: {
       fenceUnconfirmedAccountWrite(error);
       throw new DEntryScheduleJoinUnknown(error);
     };
+    const settle = async () => {
+      if (!writeCarrierReady) return;
+      const joined = await mark(
+        'finish-schedule-write',
+        AbortSignal.any([carrier.signal, AbortSignal.timeout(2_500)]),
+      );
+      if (joined !== 'true') throw new PersonVmError('RUNTIME_NOT_READY');
+    };
     try {
       if (writeCarrierReady) {
         const entered = await mark(
@@ -1216,26 +1236,25 @@ export async function openNativeWebOwner(input: {
         ).catch(uncertain);
         if (entered !== 'true') throw new PersonVmError('LEASE_LOST');
       }
-      try {
+      if (caller.aborted) {
+        // The Guest mutation has not been sent. Retire only the marker.
+        await settle().catch(uncertain);
         caller.throwIfAborted();
+      }
+      try {
         const reply = await readAfterDispatch(
           caller,
           input.cleanupTimeoutMs,
           (active) => read(AbortSignal.any([active, deadline])),
         );
-        if (writeCarrierReady) {
-          const joined = await mark(
-            'finish-schedule-write',
-            AbortSignal.any([carrier.signal, AbortSignal.timeout(2_500)]),
-          );
-          if (joined !== 'true') throw new PersonVmError('RUNTIME_NOT_READY');
-        }
+        await settle();
         return reply;
       } catch (error) {
         return uncertain(error);
       }
     } finally {
       write.pending = false;
+      if (write.readers === 0) scheduleWrites.delete(key);
     }
   }
   async function readOwnedSessions(
@@ -2188,14 +2207,46 @@ export async function openNativeWebOwner(input: {
             : result;
         });
       },
-      scheduleWriteGuard(sessionId: string, ids: Iterable<string>) {
-        const snapshot = [...ids].map((id) => {
-          const key = JSON.stringify([sessionId, id]);
-          return { key, write: scheduleWrites.get(key) };
+      scheduleWriteGuard(
+        sessionId: string,
+        ids: Iterable<string>,
+        lifetime = signal,
+      ) {
+        const keys = [...new Set(ids)].map((id) =>
+          JSON.stringify([sessionId, id]),
+        );
+        if (
+          lifetime.aborted ||
+          keys.some((key) => scheduleWrites.get(key)?.pending)
+        )
+          return () => false;
+        const snapshot = keys.map((key) => {
+          const write = scheduleWrites.get(key) ?? {
+            pending: false,
+            current: true,
+            readers: 0,
+          };
+          write.readers++;
+          scheduleWrites.set(key, write);
+          return { key, write };
         });
-        if (snapshot.some(({ write }) => write?.pending)) return () => false;
+        lifetime.addEventListener(
+          'abort',
+          () => {
+            for (const { key, write } of snapshot) {
+              write.readers--;
+              if (
+                write.readers === 0 &&
+                !write.pending &&
+                scheduleWrites.get(key) === write
+              )
+                scheduleWrites.delete(key);
+            }
+          },
+          { once: true },
+        );
         return () =>
-          snapshot.every(({ key, write }) => scheduleWrites.get(key) === write);
+          !lifetime.aborted && snapshot.every(({ write }) => write.current);
       },
       /** The existing native index supplies the running Host's own graph.
        * The release publisher independently verifies its complete code graph and
@@ -2458,8 +2509,8 @@ export async function openNativeWebOwner(input: {
             await frames.return?.();
           }
         }).then((proof) => {
-          if (proof && opening && kind === 'assistant')
-            managedAssistantProofs.set(proof, { ...opening, address: target });
+          if (proof && opening && kind !== 'session-title')
+            managedWriteProofs.set(proof, { ...opening, address: target });
           // Only publish an opening frame once the final Host guard passes.
           // Concurrent reads still each obtain and authorize their own proof.
           if (key !== undefined && managedAttempts.get(address) === previous) {
@@ -2471,13 +2522,14 @@ export async function openNativeWebOwner(input: {
       },
       /** Serialize this write with retirement of the exact native recipient.
        * Only the proof minted by this owner can acquire the Guest fence. */
-      async withNativeAssistantFirstWrite(
+      async withNativeModelFirstWrite(
         address: SessionAddress,
         proof: object,
         caller: AbortSignal,
         write: (fenced?: AbortSignal) => Promise<void>,
+        teamPreference?: NativeTeamWritePreference,
       ) {
-        const opening = managedAssistantProofs.get(proof);
+        const opening = managedWriteProofs.get(proof);
         const adapterId = installedModelAdapter;
         if (
           !adapterId ||
@@ -2504,6 +2556,7 @@ export async function openNativeWebOwner(input: {
           managedAttemptId: opening.managedId,
           recipient: opening.recipient,
           pin: randomUUID(),
+          ...(teamPreference && { teamPreference }),
         };
         const statement = (action: string, checking: AbortSignal) =>
           transport.readManagedModelProof(
@@ -2538,6 +2591,8 @@ export async function openNativeWebOwner(input: {
               );
               if (accepted !== 'true') {
                 needsRelease = false;
+                if (accepted === '"busy"')
+                  throw new AccountAuthorityLeaseBusy();
                 throw new PersonVmError('AUTHORIZATION_DENIED');
               }
               active.throwIfAborted();
@@ -2904,6 +2959,7 @@ export async function openNativeWebOwner(input: {
         binding,
         unacknowledgedLaunch,
       );
+    if (error instanceof NativeAccountWriteCarrierRetired) throw error;
     if (
       error instanceof PersonVmError &&
       (error.code === 'CLEANUP_INCOMPLETE' ||
