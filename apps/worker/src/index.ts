@@ -3,6 +3,7 @@ import { createProductionPersonVmSources } from './person-vm/production-sources.
 import { createProductionPersonVmDeleteHttp } from './person-vm/production-delete-http.js';
 import {
   openProductionRecoverySocket,
+  productionMaintenanceFailureCode,
   type ProductionShutdownStatus,
 } from './person-vm/production-recovery-socket.js';
 import { PersonVmError } from '@allrice/person-vm';
@@ -1220,8 +1221,10 @@ const stopWorker = (signal: string) => {
       try {
         await result.host.assertWorkerShutdownSafe(AbortSignal.timeout(5000));
       } catch (error) {
-        const reason =
-          error instanceof PersonVmError ? error.code : 'PRECHECK_UNCONFIRMED';
+        const reason = productionMaintenanceFailureCode(
+          error,
+          'PRECHECK_UNCONFIRMED',
+        );
         shutdownStatus = { ...attempt, state: 'deferred', reason };
         console.warn('[MET-273] worker stop deferred', shutdownStatus);
         await keepLocalShutdownMaintenance(result.host);

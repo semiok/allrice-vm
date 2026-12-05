@@ -8,7 +8,28 @@ import {
   modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { ProductionAccountDiskPoolPauseFailed } from './production-disk-preprovision.js';
-import { openProductionRecoverySocket } from './production-recovery-socket.js';
+import {
+  openProductionRecoverySocket,
+  productionMaintenanceFailureCode,
+} from './production-recovery-socket.js';
+
+it('keeps stock pause failures distinct from ordinary cleanup and unknown shutdown failures', () => {
+  const cause = Error('private disk path');
+  const fallback = 'PRECHECK_UNCONFIRMED';
+  expect(
+    productionMaintenanceFailureCode(
+      new ProductionAccountDiskPoolPauseFailed(cause),
+      fallback,
+    ),
+  ).toBe('PREPROVISION_PAUSE');
+  expect(
+    productionMaintenanceFailureCode(
+      new PersonVmError('CLEANUP_INCOMPLETE', { cause }),
+      fallback,
+    ),
+  ).toBe('CLEANUP_INCOMPLETE');
+  expect(productionMaintenanceFailureCode(cause, fallback)).toBe(fallback);
+});
 
 it('keeps the exact maintenance owner reachable over a private Unix socket until authorized completion', async () => {
   let pending = true;

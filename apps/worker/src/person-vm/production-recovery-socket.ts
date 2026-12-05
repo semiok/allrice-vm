@@ -17,6 +17,15 @@ export type ProductionShutdownStatus = Readonly<{
     | Readonly<{ state: 'deferred' | 'drain-failed'; reason: string }>
   );
 
+export function productionMaintenanceFailureCode(
+  error: unknown,
+  fallback: string,
+) {
+  if (error instanceof ProductionAccountDiskPoolPauseFailed)
+    return 'PREPROVISION_PAUSE';
+  return error instanceof PersonVmError ? error.code : fallback;
+}
+
 export async function openProductionRecoverySocket(input: {
   authenticate: typeof authenticateSession;
   recover(context: RequestContext, signal: AbortSignal): Promise<number>;
@@ -118,10 +127,10 @@ export async function openProductionRecoverySocket(input: {
           const drained = await upgrade.drain(context, disconnected.signal);
           writeStatus(200, { ...drained, bootId: upgrade.bootId });
         } catch (error) {
-          let code = 'DRAIN_UNCONFIRMED';
-          if (error instanceof ProductionAccountDiskPoolPauseFailed)
-            code = 'PREPROVISION_PAUSE';
-          else if (error instanceof PersonVmError) code = error.code;
+          const code = productionMaintenanceFailureCode(
+            error,
+            'DRAIN_UNCONFIRMED',
+          );
           console.warn('[MET-273] upgrade drain declined', {
             requestId: context.requestId,
             code,
