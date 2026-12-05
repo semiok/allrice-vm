@@ -46,7 +46,7 @@
   color: var(--dsw-alias-state-success-primary);
   background: var(--dsw-alias-bg-module-platform);
 }
-.tabs-root {
+.contents {
   display: contents;
 }
 .source-tabs {

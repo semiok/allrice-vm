@@ -609,14 +609,16 @@ function BrandMediaHeader({
   onBack(): void;
   onHelp?(): void;
 }) {
-  const back = useRef<HTMLButtonElement>(null);
+  const header = useRef<HTMLElement>(null);
   useEffect(() => {
-    back.current?.focus({ preventScroll: true });
+    header.current
+      ?.querySelector<HTMLButtonElement>('[data-brand-media-back]')
+      ?.focus({ preventScroll: true });
   }, []);
   return (
-    <header className={css['surface-header']}>
+    <header ref={header} className={css['surface-header']}>
       <Button
-        ref={back}
+        data-brand-media-back
         size="sm"
         icon={<IconChevronLeftOutlineRegular size={16} />}
         onClick={onBack}
@@ -751,9 +753,8 @@ function BrandMediaWorkspaceContent({
   const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
   const [entered, setEntered] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
+  const surface = useRef<HTMLElement>(null);
   const focusArticle = useRef<HTMLElement | null>(null);
-  const activeFilter = useRef<HTMLButtonElement>(null);
-  const savedTopicAction = useRef<HTMLButtonElement>(null);
   const pendingTopicFocus = useRef<string | undefined>(undefined);
   const inFlight = useRef(false);
   const topicFormId = useId();
@@ -853,7 +854,9 @@ function BrandMediaWorkspaceContent({
     topicList?.items ?? (savedTopic && !cursor ? [savedTopic] : undefined);
 
   useEffect(() => {
-    const button = savedTopicAction.current;
+    const button = surface.current?.querySelector<HTMLButtonElement>(
+      '[data-brand-media-created-topic]',
+    );
     if (
       !savedTopic ||
       pendingTopicFocus.current !== savedTopic.id ||
@@ -1342,6 +1345,7 @@ function BrandMediaWorkspaceContent({
 
   return (
     <main
+      ref={surface}
       className={css.surface}
       aria-label="品牌自媒体工作区"
       data-employee-brand-media={opening ? undefined : ''}
@@ -1453,10 +1457,8 @@ function BrandMediaWorkspaceContent({
                     )}
                     <Button
                       size="sm"
-                      ref={
-                        savedTopic?.id === topic.id
-                          ? savedTopicAction
-                          : undefined
+                      data-brand-media-created-topic={
+                        savedTopic?.id === topic.id ? '' : undefined
                       }
                       variant="outline"
                       onClick={() =>
@@ -1507,7 +1509,9 @@ function BrandMediaWorkspaceContent({
                       : counts[value]);
                   return (
                     <Button
-                      ref={filter === value ? activeFilter : undefined}
+                      data-brand-media-filter={
+                        filter === value ? '' : undefined
+                      }
                       size="sm"
                       variant={filter === value ? 'installed' : 'outline'}
                       aria-pressed={filter === value}
@@ -1636,7 +1640,9 @@ function BrandMediaWorkspaceContent({
                     const previous = focusArticle.current;
                     (previous?.isConnected
                       ? previous
-                      : activeFilter.current
+                      : surface.current?.querySelector<HTMLButtonElement>(
+                          '[data-brand-media-filter]',
+                        )
                     )?.focus({ preventScroll: true });
                   });
                 }}

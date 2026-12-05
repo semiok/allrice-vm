@@ -346,10 +346,12 @@ function BrandMediaFileRow({
           </span>
           <Button
             size="sm"
-            ref={previewTrigger}
             disabled={pending}
             aria-label={`预览 ${name}`}
-            onClick={() => void perform('preview')}
+            onClick={(event) => {
+              previewTrigger.current = event.currentTarget;
+              void perform('preview');
+            }}
           >
             预览
           </Button>

@@ -27,7 +27,7 @@ export function BrandMediaButton({
   className,
   style,
   ...props
-}: Omit<ButtonProps, 'variant' | 'startIcon' | 'className'> & {
+}: Omit<ButtonProps, 'variant' | 'startIcon' | 'className' | 'ref'> & {
   variant?: 'primary' | 'outline' | 'installed';
   size?: 'sm';
   icon?: ReactNode;
@@ -69,7 +69,7 @@ export function BrandMediaTabs<Value extends string>({
 }) {
   return (
     <Tabs
-      className={css['tabs-root']}
+      className={css.contents}
       value={value}
       onValueChange={(next) => {
         const item = items.find((option) => option.value === next);
@@ -116,7 +116,7 @@ export function BrandMediaDialog({
   footer: ReactNode;
   children: ReactNode;
 }) {
-  const popup = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const composition = useRef<ReturnType<typeof observeComposition>>(null);
   const [trigger] = useState(
     () =>
@@ -165,14 +165,15 @@ export function BrandMediaDialog({
       }}
     >
       <DialogContent
-        ref={popup}
         size={size}
         aria-modal="true"
         finalFocus={() => (trigger?.isConnected ? trigger : false)}
         initialFocus={() =>
-          popup.current?.querySelector<HTMLElement>(
-            '[data-modal-autofocus]:not(:disabled)',
-          ) ?? null
+          content.current
+            ?.closest('[role="dialog"]')
+            ?.querySelector<HTMLElement>(
+              '[data-modal-autofocus]:not(:disabled)',
+            ) ?? null
         }
       >
         <DialogHeader className={css['modal-header']}>
@@ -185,7 +186,11 @@ export function BrandMediaDialog({
             }
           />
         </DialogHeader>
-        <DialogBody className={css['modal-body']}>{children}</DialogBody>
+        <DialogBody className={css['modal-body']}>
+          <div className={css.contents} ref={content}>
+            {children}
+          </div>
+        </DialogBody>
         <DialogFooter>{footer}</DialogFooter>
       </DialogContent>
     </Dialog>
