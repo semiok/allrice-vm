@@ -129,6 +129,50 @@ it('does not start a Host short read after cancellation races a busy VM read', a
   expect(readHost).not.toHaveBeenCalled();
 });
 
+it('revokes the default Guest proof while its shared VM reader is waiting', async () => {
+  const current = entry();
+  const started = deferred<AbortSignal>();
+  const finished = deferred<null>();
+  const readHost = vi.fn();
+  const native = createAccountHostNative(
+    {
+      vmStore: {
+        read(_personId: string, active: AbortSignal) {
+          started.resolve(active);
+          return finished.promise;
+        },
+      },
+      store: { read: readHost },
+    } as unknown as AccountHostInput,
+    new Map([[current.host.personId, current]]),
+  );
+  const caller = new AbortController();
+  const owner = {
+    revoked: caller.signal,
+    async readAccountControl(_secret, _body, check, active) {
+      await check(active);
+      throw Error('Guest should not be reached');
+    },
+  } satisfies Pick<
+    NativeWebOwner,
+    'revoked' | 'readAccountControl'
+  > as NativeWebOwner;
+  const pending = native.call(current, 'read-title', {}, caller.signal, owner);
+  const reason = Error('Host generation retired');
+  try {
+    const active = await started.promise;
+    current.stop.abort(reason);
+    expect(active.reason).toBe(reason);
+    expect(caller.signal.aborted).toBe(false);
+    await expect(pending).rejects.toBe(reason);
+    expect(readHost).not.toHaveBeenCalled();
+  } finally {
+    finished.resolve(null);
+    caller.abort();
+    await pending.catch(() => {});
+  }
+});
+
 it('cleans up just the old entry when its confirmed job join returns after replacement', async () => {
   const old = entry();
   const replacement = entry(old.host);

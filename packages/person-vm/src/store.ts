@@ -262,7 +262,14 @@ type ProofReadScope = {
   personId: string;
   signal: AbortSignal | undefined;
 };
-const proofRead = new AsyncLocalStorage<ProofReadScope>();
+const proofRead = new AsyncLocalStorage<
+  ProofReadScope | { dedicated: boolean }
+>();
+
+function usesDedicatedReads() {
+  const scope = proofRead.getStore();
+  return scope && 'dedicated' in scope && scope.dedicated;
+}
 
 /** Return a NEW, unopened, exclusive max:1 client on every call. The store owns
  * end(). A separately owned short-read port may be carried by this client. */
@@ -565,6 +572,19 @@ export class PostgresPersonVmStore implements PersonVmStore {
   private readonly activeRecoveries = new Map<string, string>();
   private shortRead?: ShortRead;
   private legacyShortReads?: ReturnType<typeof createPostgresShortReadPool>;
+  /** A caller that owns a physical lease or a frozen sample must not wait on
+   * the shared read queue, including for proofs made by a nested Guest RPC. */
+  static async withDedicatedReads<T>(read: () => Promise<T>): Promise<T> {
+    if (usesDedicatedReads()) return read();
+    const scope = { dedicated: true };
+    try {
+      return await proofRead.run(scope, read);
+    } finally {
+      // Observers started by an owned operation can outlive its lock.
+      scope.dedicated = false;
+    }
+  }
+
   /** Scope cancellation to physical reads during the model Host check.
    * A task observer initialized by that check can outlive it. */
   static async withProofReadSignal<T>(
@@ -573,6 +593,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
     read: () => Promise<T>,
   ): Promise<T> {
     signal.throwIfAborted();
+    if (usesDedicatedReads()) return read();
     const done = new AbortController();
     const scope: ProofReadScope = {
       personId,
@@ -588,7 +609,9 @@ export class PostgresPersonVmStore implements PersonVmStore {
 
   static proofReadSignalFor(personId: string) {
     const scope = proofRead.getStore();
-    return scope?.personId === personId ? scope.signal : undefined;
+    return scope && 'personId' in scope && scope.personId === personId
+      ? scope.signal
+      : undefined;
   }
   constructor(
     private readonly openSql: PersonVmSqlFactory,
@@ -749,6 +772,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
       active?.throwIfAborted();
       return row;
     }
+    const shortRead = usesDedicatedReads() ? undefined : active;
     const findLegacy = async (tx: postgres.TransactionSql) => {
       const [row] = await tx`
         select vm.*, to_jsonb(vm.gateway_ports) as gateway_ports
@@ -756,21 +780,20 @@ export class PostgresPersonVmStore implements PersonVmStore {
       `;
       return row ? fromRow(row) : null;
     };
-    // Model proof reads borrow this port. Capacity, upgrade, and lifecycle
-    // reads keep their existing independent connection ownership.
-    if (active && this.shortRead) return this.shortRead(active, find);
+    // Only ordinary, cancellable observations may borrow the reader.
+    if (shortRead && this.shortRead) return this.shortRead(shortRead, find);
 
     const sql = this.openSql();
     const session = new VmSqlSession(sql);
-    if (active && sql.shortRead) {
+    if (shortRead && sql.shortRead) {
       // The lease factory returned an unopened client. Remember only its
       // reader port and dispose of the unused exclusive handle.
       await session.end();
       this.shortRead = sql.shortRead;
-      return this.shortRead(active, find);
+      return this.shortRead(shortRead, find);
     }
 
-    if (active) {
+    if (shortRead) {
       // Every checkout uses the factory's current configuration and the same
       // bounded slot, including when an injected database has been rebound.
       const readers = (this.legacyShortReads ??= createPostgresShortReadPool(
@@ -778,11 +801,13 @@ export class PostgresPersonVmStore implements PersonVmStore {
         { max: 1, retain: false },
       ));
       await session.end();
-      return readers.read(active, findLegacy, sql.options);
+      return readers.read(shortRead, findLegacy, sql.options);
     }
 
     try {
-      return await session.query(() => find(session.client));
+      const row = await session.query(() => find(session.client));
+      active?.throwIfAborted();
+      return row;
     } finally {
       await session.end();
     }
@@ -900,19 +925,21 @@ export class PostgresPersonVmStore implements PersonVmStore {
       );
       if (!lock?.locked) throw new PersonVmError('LEASE_CONFLICT');
       const before = await read();
-      return await work(before, {
-        binding: bindingOf(before),
-        signal: active,
-        async assertCurrent() {
-          const current = await read();
-          if (
-            current.diskTier !== before.diskTier ||
-            !isDeepStrictEqual(current.egressReceipt, before.egressReceipt) ||
-            !isDeepStrictEqual(current.gatewayPorts, before.gatewayPorts)
-          )
-            throw new PersonVmError('LEASE_LOST');
-        },
-      });
+      return await PostgresPersonVmStore.withDedicatedReads(() =>
+        work(before, {
+          binding: bindingOf(before),
+          signal: active,
+          async assertCurrent() {
+            const current = await read();
+            if (
+              current.diskTier !== before.diskTier ||
+              !isDeepStrictEqual(current.egressReceipt, before.egressReceipt) ||
+              !isDeepStrictEqual(current.gatewayPorts, before.gatewayPorts)
+            )
+              throw new PersonVmError('LEASE_LOST');
+          },
+        }),
+      );
     } finally {
       await session.end();
     }
@@ -1008,9 +1035,8 @@ export class PostgresPersonVmStore implements PersonVmStore {
         },
       });
       await scope.assertCurrent();
-      const result = await work(
-        scope,
-        Object.freeze({ vmId: exact.vmId, tier }),
+      const result = await PostgresPersonVmStore.withDedicatedReads(() =>
+        work(scope, Object.freeze({ vmId: exact.vmId, tier })),
       );
       await scope.assertCurrent();
       return result;
@@ -1581,7 +1607,9 @@ export class PostgresPersonVmStore implements PersonVmStore {
           return clean?.ok === true;
         },
       };
-      result = await work(lease);
+      result = await PostgresPersonVmStore.withDedicatedReads(() =>
+        work(lease),
+      );
     } catch (error) {
       bodyError = error;
     } finally {
@@ -1782,7 +1810,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
         if (found.admission_state?.revoked)
           throw new PersonVmError('AUTHORIZATION_DENIED');
       };
-      const result = await work({
+      const lease: VmLease = {
         row,
         ownerToken: token,
         signal: session.signal,
@@ -1817,7 +1845,10 @@ export class PostgresPersonVmStore implements PersonVmStore {
         audit: async (value, event) => {
           await session.query(() => insertVmAudit(sql, value, event));
         },
-      });
+      };
+      const result = await PostgresPersonVmStore.withDedicatedReads(() =>
+        work(lease),
+      );
       const [cleared] = await session.query(
         () =>
           sql`update person_virtual_machines set lease_owner=null,lease_expires_at=null where person_id=${personId} and lease_owner=${token} returning vm_id`,

@@ -28,7 +28,10 @@ import {
   requireDEntryEmployeeSessionTarget,
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
-import type { PersonVmBinding } from '@allrice/person-vm';
+import {
+  PostgresPersonVmStore,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 
 function deny(): never {
@@ -80,7 +83,9 @@ export function createEmployeeSessionAuthority(
         if (accountHost)
           await assertDEntryAccountHostWriter(tx, accountHost, requireCutover);
         active.throwIfAborted();
-        return operation(tx, current, active);
+        return PostgresPersonVmStore.withDedicatedReads(() =>
+          operation(tx, current, active),
+        );
       },
       undefined,
       nativeDispatch,

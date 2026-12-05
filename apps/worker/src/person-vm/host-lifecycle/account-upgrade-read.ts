@@ -21,7 +21,9 @@ export async function sampleAccountUpgrade<T>(
 ) {
   const pending: Promise<unknown>[] = [];
   try {
-    return await activityRead.run({ signal, pending }, run);
+    return await PostgresPersonVmStore.withDedicatedReads(() =>
+      activityRead.run({ signal, pending }, run),
+    );
   } finally {
     await Promise.allSettled(pending);
   }

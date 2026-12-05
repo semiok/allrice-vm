@@ -625,7 +625,8 @@ export function delegationStatus(
 ) {
   return readAccountDelegationStatus(entry.host, context, id, signal, {
     forTeamReturn,
-    assertCurrent: (active) => assertExact(entry, active, true),
+    assertCurrent: (active) =>
+      assertExact(entry, active, true, undefined, { shortRead: true }),
     readResult: (request, active) =>
       call(entry, 'read-delegation-result', request, active, owner),
     ...(!forTeamReturn && { cache: (entry.delegationResults ??= new Map()) }),

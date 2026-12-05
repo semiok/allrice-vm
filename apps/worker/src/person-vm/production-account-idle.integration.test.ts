@@ -97,7 +97,7 @@ const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
 suite('production account idle ownership', () => {
-  it('reuses warmed workbench VM reads without reusing their authority', async () => {
+  it('reuses warmed ordinary VM and Guest proofs while keeping physical reads dedicated', async () => {
     const fixture = await createRuntimeFixtureDatabase({
       ownDatabase: true,
       ownSchemaOnly: true,
@@ -272,9 +272,21 @@ suite('production account idle ownership', () => {
         wait: unexpected,
         cancelAndWait: unexpected,
       };
-      const owner = { revoked: ownerRevoked.signal } as NonNullable<
-        Entry['owner']
-      >;
+      const owner = {
+        revoked: ownerRevoked.signal,
+        async readAccountControl(_secret, body, assertCurrent, active) {
+          expect(JSON.parse(body)).toMatchObject({
+            command: 'read-title',
+            generation: host.generation,
+          });
+          await assertCurrent(active);
+          await assertCurrent(active);
+          return { value: 'Current title' };
+        },
+      } satisfies Pick<
+        NonNullable<Entry['owner']>,
+        'revoked' | 'readAccountControl'
+      > as NonNullable<Entry['owner']>;
       const entry: Entry = {
         host,
         stop,
@@ -396,8 +408,19 @@ suite('production account idle ownership', () => {
           document.assertCurrent(context, active);
         const checkControl = (active: AbortSignal) =>
           assembly.runningControl(host, active, { host, jobId });
+        const checkDefaultProof = (active: AbortSignal) =>
+          native.call(
+            entry,
+            'read-title',
+            { id: root.nativeSessionId },
+            active,
+            owner,
+          );
+        const readOrdinaryVm = (active: AbortSignal) =>
+          vmStore.read(host.personId, active);
         await checkDocument(signal);
         expect(await checkControl(signal)).toBe(guest);
+        expect(await assembly.runningControl(host, signal)).toBe(guest);
 
         const samples = 20;
         const warmed = opened;
@@ -410,9 +433,26 @@ suite('production account idle ownership', () => {
         for (let i = 0; i < samples; i++)
           expect(await checkControl(signal)).toBe(guest);
         const controlNewTcp = opened - beforeControl;
-        expect({ documentNewTcp, controlNewTcp }).toEqual({
+        const beforeDefaultProof = opened;
+        for (let i = 0; i < samples; i++)
+          expect(await checkDefaultProof(signal)).toBe('Current title');
+        const defaultProofNewTcp = opened - beforeDefaultProof;
+        const beforeOrdinaryVm = opened;
+        for (let i = 0; i < samples; i++) {
+          expect(await readOrdinaryVm(signal)).toMatchObject(binding);
+          expect(await assembly.runningControl(host, signal)).toBe(guest);
+        }
+        const ordinaryVmNewTcp = opened - beforeOrdinaryVm;
+        expect({
+          documentNewTcp,
+          controlNewTcp,
+          defaultProofNewTcp,
+          ordinaryVmNewTcp,
+        }).toEqual({
           documentNewTcp: 0,
           controlNewTcp: 0,
+          defaultProofNewTcp: 0,
+          ordinaryVmNewTcp: 0,
         });
 
         const reverse = createAccountHostReverseService(
@@ -490,9 +530,7 @@ suite('production account idle ownership', () => {
         await readSession(signal);
         const beforeSession = opened;
         for (let i = 0; i < 5; i++) await readSession(signal);
-        // Each projection keeps one dedicated final proof after reading its
-        // authorized data. Earlier physical proofs reuse the warmed reader.
-        expect(opened - beforeSession).toBe(5);
+        expect(opened - beforeSession).toBe(0);
 
         const readModel = (active: AbortSignal) =>
           guestRead('read-model', active);
@@ -500,7 +538,7 @@ suite('production account idle ownership', () => {
         const beforeModel = opened;
         for (let i = 0; i < 5; i++)
           await expect(readModel(signal)).resolves.toBeNull();
-        expect(opened - beforeModel).toBe(5);
+        expect(opened - beforeModel).toBe(0);
 
         try {
           await expect(
@@ -685,20 +723,41 @@ suite('production account idle ownership', () => {
         }
         const activityNewTcp = opened - beforeDedicated;
         expect(activityNewTcp).toBe(2);
-        await sampleAccountUpgrade(signal, async () => {
-          await expect(
-            readers.vm.read(host.personId, AbortSignal.abort()),
-          ).resolves.toMatchObject(binding);
-        });
+        await PostgresPersonVmStore.withProofReadSignal(
+          host.personId,
+          signal,
+          () =>
+            sampleAccountUpgrade(signal, async () => {
+              await expect(
+                readers.vm.read(host.personId, AbortSignal.abort()),
+              ).resolves.toMatchObject(binding);
+            }),
+        );
         const frozenNewTcp = opened - beforeDedicated - activityNewTcp;
         expect(frozenNewTcp).toBe(1);
         await vi.waitFor(() => expect(closed - beforeClose).toBe(3));
+        const beforeLease = opened;
+        const beforeLeaseClose = closed;
+        await vmStore.withLease(
+          host.personId,
+          { now: () => new Date(), ttlMs: 5_000 },
+          async (lease) => {
+            expect(lease.row).toMatchObject(binding);
+            await lease.guard();
+          },
+        );
+        const leaseNewTcp = opened - beforeLease;
+        expect(leaseNewTcp).toBe(1);
+        await vi.waitFor(() => expect(closed - beforeLeaseClose).toBe(1));
         console.info('Account workbench PostgreSQL TCP', {
           samples,
           documentNewTcp,
           controlNewTcp,
+          defaultProofNewTcp,
+          ordinaryVmNewTcp,
           activityNewTcp,
           frozenNewTcp,
+          leaseNewTcp,
         });
 
         const observedControl = vi.spyOn(control, 'get');
@@ -739,6 +798,9 @@ suite('production account idle ownership', () => {
         await expect(checkControl(signal)).rejects.toBeInstanceOf(
           AccountWorkbenchHostLost,
         );
+        await expect(checkDefaultProof(signal)).rejects.toMatchObject({
+          code: 'RUNTIME_NOT_READY',
+        });
         await expect(readSession(signal)).rejects.toMatchObject({
           code: 'DENIED',
         });
@@ -746,6 +808,9 @@ suite('production account idle ownership', () => {
           set job_id=${jobId} where person_id=${host.personId}`;
         await db`update person_virtual_machines
           set lease_epoch=lease_epoch+1 where person_id=${host.personId}`;
+        await expect(checkDefaultProof(signal)).rejects.toMatchObject({
+          code: 'LEASE_LOST',
+        });
         await expect(
           nativeDocument.assertCurrent(context, signal),
         ).rejects.toMatchObject({
@@ -762,6 +827,9 @@ suite('production account idle ownership', () => {
         for (const [table, label, check] of [
           [vmTable, 'document VM', checkDocument],
           [vmTable, 'runtime VM', checkControl],
+          [vmTable, 'ordinary VM', readOrdinaryVm],
+          [vmTable, 'default Guest proof VM', checkDefaultProof],
+          [hostTable, 'default Guest proof Host', checkDefaultProof],
           [
             hostTable,
             'carrier Host',

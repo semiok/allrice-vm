@@ -87,9 +87,9 @@ export function createAccountHostNative(
     signal.throwIfAborted();
   }
 
-  async function assertExact(
+  async function readExact(
     entry: Entry,
-    signal: AbortSignal,
+    caller: AbortSignal,
     allowStarting = false,
     guestReadJobId?: string,
     options?: {
@@ -99,6 +99,9 @@ export function createAccountHostNative(
     },
   ) {
     entry.stop.signal.throwIfAborted();
+    const signal = options?.shortRead
+      ? AbortSignal.any([caller, entry.stop.signal])
+      : caller;
     const lease = options?.toolLeaseId
       ? { entry, id: options.toolLeaseId }
       : undefined;
@@ -152,6 +155,11 @@ export function createAccountHostNative(
     }
     signal.throwIfAborted();
     if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
+    return row;
+  }
+
+  async function assertExact(...args: Parameters<typeof readExact>) {
+    await readExact(...args);
   }
 
   function withAccountSessionAuthority<T>(
@@ -179,7 +187,8 @@ export function createAccountHostNative(
     args: object,
     signal: AbortSignal,
     owner: NativeWebOwner,
-    assertCurrent = (active: AbortSignal) => assertExact(entry, active, true),
+    assertCurrent = (active: AbortSignal) =>
+      assertExact(entry, active, true, undefined, { shortRead: true }),
     beforeSend?: () => void,
   ): Promise<unknown> {
     const raw = await owner.readAccountControl(
@@ -270,10 +279,16 @@ export function createAccountHostNative(
     entry: Entry,
     owner: NativeWebOwner,
     signal: AbortSignal,
-    options?: { shortRead: true },
+    options: { shortRead: true } = { shortRead: true },
   ) {
     owner.revoked.throwIfAborted();
-    await assertExact(entry, signal, false, undefined, options);
+    await assertExact(
+      entry,
+      AbortSignal.any([signal, owner.revoked]),
+      false,
+      undefined,
+      options,
+    );
     if (entry.owner !== owner) throw unavailable();
     owner.revoked.throwIfAborted();
   }
@@ -292,6 +307,7 @@ export function createAccountHostNative(
 
   return {
     assertExact,
+    readExact,
     assertCarrier,
     call,
     readStoredTeamPreference,

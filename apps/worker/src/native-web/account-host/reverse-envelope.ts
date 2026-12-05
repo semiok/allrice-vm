@@ -311,7 +311,10 @@ export function createAccountHostReverseService(
             assertExact(entry, checking, true, undefined, { shortRead: true }),
           );
         }
-        if (!finishing) return assertExact(entry, active, true);
+        if (!finishing)
+          return assertExact(entry, active, true, undefined, {
+            shortRead: true,
+          });
         // Receipt-only access survives business freeze and Host retirement
         // while the original Guest can still reach its authenticated egress.
         active.throwIfAborted();

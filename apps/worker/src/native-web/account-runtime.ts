@@ -626,7 +626,8 @@ export function createStageAAccountRuntime(input: {
     const joined = supervisor
       .supervise({
         async currentVm() {
-          const row = await input.vmStore.read(personId);
+          const row = await input.vmStore.read(personId, lifetime);
+          lifetime.throwIfAborted();
           if (
             !row ||
             !row.instanceId ||
@@ -682,17 +683,32 @@ export function createStageAAccountRuntime(input: {
     return joined;
   }
 
-  async function runningControl(
+  function runningControl(
     binding: PersonVmBinding,
     signal: AbortSignal,
     expected?: { host: DEntryAccountHostKey; jobId: string },
     observe?: true,
   ) {
+    return readRunningControl(binding, signal, {
+      expected,
+      observe,
+      shortRead: true,
+    });
+  }
+
+  async function readRunningControl(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    options?: {
+      expected?: { host: DEntryAccountHostKey; jobId: string };
+      observe?: true;
+      shortRead: true;
+    },
+  ) {
+    const { expected, observe } = options ?? {};
     if (requireCutover)
       await assertDEntryCutoverOpen('account', observe ? signal : undefined);
-    // A known document or an observed selection can use the read-only path.
-    const readOptions =
-      expected || observe ? { shortRead: true as const } : undefined;
+    const readOptions = options && { shortRead: true as const };
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
       await assertPhysical(binding, signal, readOptions);
@@ -837,11 +853,14 @@ export function createStageAAccountRuntime(input: {
       signal.throwIfAborted();
     },
     async activity(binding, signal) {
-      const port = await runningControl(binding, signal);
-      const sample = await port.activity(signal);
-      signal.throwIfAborted();
-      if (!sameDEntryAccountVm(binding, sample.binding)) return unavailable();
-      return sample;
+      // Startup takeover can sample while the physical lease is held.
+      return PostgresPersonVmStore.withDedicatedReads(async () => {
+        const port = await readRunningControl(binding, signal);
+        const sample = await port.activity(signal);
+        signal.throwIfAborted();
+        if (!sameDEntryAccountVm(binding, sample.binding)) return unavailable();
+        return sample;
+      });
     },
     async readiness(binding, signal, context, editor) {
       const port = await runningControl(binding, signal);

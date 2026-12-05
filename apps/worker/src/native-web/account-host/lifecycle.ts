@@ -16,6 +16,7 @@ import {
 import {
   PersonVmAccountAttestationFailed,
   PersonVmError,
+  PostgresPersonVmStore,
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import { z } from 'zod';
@@ -170,7 +171,7 @@ export function createAccountHostLifecycle(
       throw error;
     });
     try {
-      const evidence = await call(entry, 'prove', {}, active, owner);
+      const evidence = await call(entry, 'prove', {}, active, owner, exact);
       if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
         throw unavailable();
       if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
@@ -815,10 +816,9 @@ export function createAccountHostLifecycle(
       return { ...entry.model, taskRuntimeRevoked: entry.tasks.revoked };
     }
     for (;;) {
-      await assertExact(entry, active, true);
+      const current = await native.readExact(entry, active, true);
       if (entry.failure || entry.owner?.revoked.aborted) throw denied();
-      const current = await input.store.read(binding.personId);
-      if (entry.model && current?.phase === 'running') {
+      if (entry.model && current.phase === 'running') {
         const { guest, owner } = entry;
         if (!guest || !owner) throw denied();
         await assertExact(entry, active);
@@ -983,5 +983,12 @@ export function createAccountHostLifecycle(
       );
   }
 
-  return { control, currentModel, runJournalOwners, recover, close };
+  return {
+    control,
+    currentModel,
+    runJournalOwners,
+    recover: (...args: Parameters<typeof recover>) =>
+      PostgresPersonVmStore.withDedicatedReads(() => recover(...args)),
+    close,
+  };
 }

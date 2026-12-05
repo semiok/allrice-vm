@@ -10,6 +10,7 @@ import {
   readCurrentPersonVmWakeEmployee,
 } from '@allrice/database';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
+import { PostgresPersonVmStore } from '@allrice/person-vm';
 import type { z } from 'zod';
 import type { StageAAccountControlPort } from '../account-runtime.js';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
@@ -284,7 +285,12 @@ export function createAccountHostDocument(
           signal,
           readbackGrantEpoch,
           assertCurrent: () => assertCurrent(context, signal),
-          invoke: (command, args) => call(entry, command, args, signal, owner),
+          invoke: (command, args) => {
+            const send = () => call(entry, command, args, signal, owner);
+            return state || readbackGrantEpoch
+              ? PostgresPersonVmStore.withDedicatedReads(send)
+              : send();
+          },
         });
       },
       async listWorkspaceDirectory(
@@ -351,7 +357,8 @@ export function createAccountHostDocument(
               offset,
               length,
             }),
-            (active) => assertExact(entry, active),
+            (active) =>
+              assertExact(entry, active, false, undefined, { shortRead: true }),
             signal,
           );
         if (path.baseRelative)
