@@ -19,6 +19,10 @@ import type {
   Locator,
 } from '../../../worker/node_modules/playwright-core/index.js';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
+import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -40,72 +44,73 @@ const json = (value: unknown, status = 200) => ({
   body: JSON.stringify(value),
 });
 async function expectMobileRoot(dialog: Locator) {
-  const geometry = await dialog.evaluate((node) => {
-    const rect = node.getBoundingClientRect();
+  const geometry = await measureFixedDialog(dialog, {
+    simulateClassicScrollbar: true,
+  });
+  const style = await dialog.evaluate((node) => {
     const heading = node.querySelector('h2')!;
     return {
-      x: rect.x,
-      y: rect.y,
       gutter: innerWidth <= 600 ? 16 : 24,
-      width: rect.width,
-      height: rect.height,
-      viewportWidth: document.documentElement.clientWidth,
-      viewportHeight: document.documentElement.clientHeight,
       preset: (node as HTMLElement).dataset.size,
       radius: getComputedStyle(node).borderRadius,
       font: getComputedStyle(heading).fontSize,
       line: getComputedStyle(heading).lineHeight,
     };
   });
-  expect(geometry.preset).toBe('default');
+  expect(style.preset).toBe('default');
   expect(geometry.width).toBe(
-    Math.min(560, geometry.viewportWidth - geometry.gutter * 2),
+    Math.min(560, geometry.viewportWidth - style.gutter * 2),
   );
-  expect(geometry.x + geometry.width / 2).toBeCloseTo(
+  expect(geometry.left + geometry.width / 2).toBeCloseTo(
     geometry.viewportWidth / 2,
     0,
   );
-  expect(geometry.y).toBeGreaterThanOrEqual(geometry.gutter);
-  expect(geometry.y + geometry.height).toBeLessThanOrEqual(
-    geometry.viewportHeight - geometry.gutter,
+  expect(geometry.top).toBeGreaterThanOrEqual(style.gutter);
+  expect(geometry.top + geometry.height).toBeLessThanOrEqual(
+    geometry.viewportHeight - style.gutter,
   );
-  expect(geometry.radius).toBe('28px');
-  expect(geometry.font).toBe('20px');
-  expect(geometry.line).toBe('28px');
-  console.info('U1 archive mobile root geometry', JSON.stringify(geometry));
+  expect(style.radius).toBe('28px');
+  expect(style.font).toBe('20px');
+  expect(style.line).toBe('28px');
+  console.info(
+    'U1 archive mobile root geometry',
+    JSON.stringify({ ...geometry, ...style }),
+  );
 }
 async function expectMobileConfirmation(dialog: Locator) {
-  const card = await dialog.evaluate((node) => {
-    const rect = node.getBoundingClientRect();
-    const layoutWidth = document.documentElement.clientWidth;
-    return {
-      left: rect.left,
-      right: layoutWidth - rect.right,
-      width: rect.width,
-      height: rect.height,
-      layoutWidth,
-      layoutHeight: document.documentElement.clientHeight,
-      windowWidth: innerWidth,
-      preset: (node as HTMLElement).dataset.size,
-      radius: getComputedStyle(node).borderRadius,
-      font: getComputedStyle(node.querySelector('h2')!).fontSize,
-      line: getComputedStyle(node.querySelector('h2')!).lineHeight,
-      buttons: [...node.querySelectorAll('footer button')].map(
-        (button) => getComputedStyle(button, '::before').height,
-      ),
-    };
+  const geometry = await measureFixedDialog(dialog, {
+    simulateClassicScrollbar: true,
   });
+  const card = await dialog.evaluate((node) => ({
+    gutter: innerWidth <= 600 ? 16 : 24,
+    preset: (node as HTMLElement).dataset.size,
+    radius: getComputedStyle(node).borderRadius,
+    font: getComputedStyle(node.querySelector('h2')!).fontSize,
+    line: getComputedStyle(node.querySelector('h2')!).lineHeight,
+    buttons: [...node.querySelectorAll('footer button')].map(
+      (button) => getComputedStyle(button, '::before').height,
+    ),
+  }));
   expect(card.preset).toBe('confirm');
-  const gutter = card.windowWidth <= 600 ? 16 : 24;
-  expect(card.width).toBe(Math.min(528, card.layoutWidth - gutter * 2));
-  expect(card.left).toBeCloseTo((card.layoutWidth - card.width) / 2, 0);
-  expect(card.right).toBeCloseTo(card.left, 0);
-  expect(card.height).toBeLessThan(card.layoutHeight - gutter * 2);
+  expect(geometry.width).toBe(
+    Math.min(528, geometry.viewportWidth - card.gutter * 2),
+  );
+  expect(geometry.left).toBeCloseTo(
+    (geometry.viewportWidth - geometry.width) / 2,
+    0,
+  );
+  expect(geometry.right).toBeCloseTo(geometry.left, 0);
+  expect(geometry.height).toBeLessThan(
+    geometry.viewportHeight - card.gutter * 2,
+  );
   expect(card.radius).toBe('28px');
   expect(card.font).toBe('20px');
   expect(card.line).toBe('28px');
   expect(card.buttons).toEqual(['32px', '36px']);
-  console.info('U1 archive mobile confirmation geometry', JSON.stringify(card));
+  console.info(
+    'U1 archive mobile confirmation geometry',
+    JSON.stringify({ ...geometry, ...card }),
+  );
 }
 function instance(n: number, archived = false) {
   return EmployeeInstanceSchema.parse({
@@ -229,6 +234,7 @@ suite('U1 employee archive lifecycle', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -2541,23 +2547,42 @@ suite('U1 employee archive lifecycle', () => {
     const f = await fixture({ width: 390 });
     const pagePolicy = () =>
       f.page.evaluate(() => {
-        const style = getComputedStyle(document.documentElement);
-        return { gutter: style.scrollbarGutter, overflow: style.overflowY };
+        const root = document.documentElement;
+        const style = getComputedStyle(root);
+        return {
+          gutter: style.scrollbarGutter,
+          overflow: style.overflowY,
+          bodyOverflow: getComputedStyle(document.body).overflowY,
+          scrollable: root.scrollHeight > root.clientHeight,
+        };
       });
     try {
       const before = await pagePolicy();
-      expect(before).toEqual({ gutter: 'stable', overflow: 'scroll' });
+      expect(before).toMatchObject({ gutter: 'stable', overflow: 'scroll' });
+      const expectLocked = () =>
+        expect
+          .poll(async () => {
+            const policy = await pagePolicy();
+            return {
+              gutter: policy.gutter,
+              locked:
+                policy.overflow === 'hidden' ||
+                (policy.overflow === 'scroll' &&
+                  policy.bodyOverflow === 'hidden' &&
+                  !policy.scrollable),
+            };
+          })
+          .toEqual({ gutter: before.gutter, locked: true });
       const confirm = await f.begin();
       await expectMobileConfirmation(confirm);
-      const locked = { gutter: before.gutter, overflow: 'hidden' };
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
       await confirm.getByRole('button', { name: '取消', exact: true }).click();
       const detail = f.page.getByRole('dialog', {
         name: '流程哥员工详情',
         exact: true,
       });
       await detail.waitFor();
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
       await detail.getByRole('button', { name: '关闭', exact: true }).click();
       await expect.poll(pagePolicy).toEqual(before);
 
@@ -2573,10 +2598,13 @@ suite('U1 employee archive lifecycle', () => {
         .getByText('当前没有可恢复的已归档员工', { exact: true })
         .waitFor();
       await expectMobileRoot(archived);
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
       await f.page.setViewportSize({ width: 1440, height: 950 });
       expect((await archived.boundingBox())!.width).toBe(560);
-      expect(await pagePolicy()).toEqual(locked);
+      await expectLocked();
+      await f.page.setViewportSize({ width: 390, height: 950 });
+      await expectMobileRoot(archived);
+      await expectLocked();
       await archived
         .getByRole('button', { name: '关闭归档', exact: true })
         .click();

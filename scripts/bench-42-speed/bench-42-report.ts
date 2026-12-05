@@ -1,10 +1,11 @@
 import { random } from './contracts.ts';
-import type { Engine, Options, Phase } from './contracts.ts';
+import type { Case, Engine, Options, Phase } from './contracts.ts';
 import type {
   ProviderAttempt,
   ProviderReceipt,
 } from './bench-42-provider-fixture.ts';
 import type { A4Observation, ConnectionWindow } from './postgres.ts';
+import type { ScheduleEvidence } from './schedule.ts';
 
 export type BrowserMarks = {
   actionEpochMs: number;
@@ -17,6 +18,7 @@ export type BrowserMarks = {
   finishedMs?: number;
   finishedPaintMs?: number;
   ackMs?: number;
+  schedule?: Pick<ScheduleEvidence, 'receipt' | 'paintedMs'>;
   foreground: boolean;
 };
 
@@ -73,6 +75,7 @@ export function overlappingSubmissions(samples: Sample[]) {
 
 export type Sample = {
   engine: Engine;
+  scenario?: Case;
   trace: string;
   index: number;
   phase: Phase;
@@ -91,6 +94,7 @@ export type Sample = {
   providerClientAttempts?: string[];
   providerClientWrites?: string[];
   provider: ProviderAttempt[];
+  schedule?: ScheduleEvidence;
 };
 
 export type PgWindow = ConnectionWindow & {
@@ -152,6 +156,7 @@ export type Pair = {
   width: number;
   native?: Sample;
   allrice?: Sample;
+  comparable: boolean;
   matched: boolean;
   firstDeltaMs: number | null;
   finishedDeltaMs: number | null;
@@ -255,10 +260,10 @@ export function pairSamples(samples: Sample[]) {
       const allrice = legs.find((leg) => leg.engine === 'allrice');
       const a = allrice?.provider[0],
         n = native?.provider[0];
-      const matched =
+      const comparable =
         legs.length === 2 &&
-        native?.status === 'ok' &&
-        allrice?.status === 'ok' &&
+        native !== undefined &&
+        allrice !== undefined &&
         native.index === allrice.index &&
         native.concurrency === allrice.concurrency &&
         native.width === allrice.width &&
@@ -273,6 +278,8 @@ export function pairSamples(samples: Sample[]) {
         a.model === n.model &&
         a.effort === n.effort &&
         a.alpn === n.alpn;
+      const matched =
+        comparable && native.status === 'ok' && allrice.status === 'ok';
       const delta = (metric: 'firstTextMs' | 'finishedMs') => {
         const left = allrice?.browser?.[metric],
           right = native?.browser?.[metric];
@@ -287,6 +294,7 @@ export function pairSamples(samples: Sample[]) {
         width: first.width,
         native,
         allrice,
+        comparable,
         matched,
         firstDeltaMs: delta('firstTextMs'),
         finishedDeltaMs: delta('finishedMs'),
@@ -420,16 +428,131 @@ function limits(first: boolean) {
 
 type GateState = 'pass' | 'fail' | 'review' | 'smoke';
 
+const scheduleEndpoints = {
+  toolResult: (sample?: ScheduleEvidence) => sample?.receipt?.elapsedMs,
+  cardPainted: (sample?: ScheduleEvidence) => sample?.paintedMs,
+  reconnected: (sample?: ScheduleEvidence) =>
+    sample?.reconnected?.count === 1 ? sample.reconnected.elapsedMs : undefined,
+  restarted: (sample?: ScheduleEvidence) =>
+    sample?.restarted?.count === 1 ? sample.restarted.elapsedMs : undefined,
+} as const;
+
+type ScheduleEndpoint = keyof typeof scheduleEndpoints;
+function scheduleValue(
+  endpoint: ScheduleEndpoint,
+  sample: Sample | undefined,
+  timeoutMs: number,
+) {
+  if (!sample?.schedule?.receiptBound) return;
+  if (
+    (endpoint === 'reconnected' || endpoint === 'restarted') &&
+    sample &&
+    sample.width > 1 &&
+    sample.schedule?.[endpoint]?.concurrent !== true
+  )
+    return;
+  const ms = scheduleEndpoints[endpoint](sample?.schedule);
+  if (ms !== undefined && Number.isFinite(ms) && ms >= 0 && ms <= timeoutMs)
+    return ms;
+}
+
+const schedulePhases = Object.keys(scheduleEndpoints) as ScheduleEndpoint[];
+function completeSchedule(sample: Sample | undefined, timeoutMs: number) {
+  return (
+    sample?.status === 'ok' &&
+    schedulePhases.every(
+      (endpoint) => scheduleValue(endpoint, sample, timeoutMs) !== undefined,
+    )
+  );
+}
+
+function scheduleGates(
+  slots: Pair[],
+  expected: number,
+  options: Options,
+  requiredEngines: readonly Engine[],
+) {
+  const absoluteMs = 12_000,
+    deltaMs = 1_200;
+  return schedulePhases.map((endpoint) => {
+    const value = (sample?: Sample) =>
+      scheduleValue(endpoint, sample, options.timeoutMs);
+    const engines = Object.fromEntries(
+      requiredEngines.map((engine) => {
+        const values = slots.flatMap(
+          (pair) =>
+            value(engine === 'allrice' ? pair.allrice : pair.native) ?? [],
+        );
+        return [
+          engine,
+          {
+            ...distribution(values),
+            expected,
+            missing: expected - values.length,
+            ...plannedBounds(values, [], expected),
+          },
+        ];
+      }),
+    );
+    const deltas = slots.map((pair) => {
+      const n = value(pair.native),
+        a = value(pair.allrice);
+      return pair.comparable && n !== undefined && a !== undefined
+        ? { ...pair, finishedDeltaMs: a - n }
+        : { ...pair, finishedDeltaMs: null };
+    });
+    const delta = {
+      ...bootstrap(batchDeltas(deltas, 'finishedDeltaMs'), options.seed),
+      ...plannedBounds(
+        deltas.flatMap((pair) => pair.finishedDeltaMs ?? []),
+        [],
+        expected,
+      ),
+    };
+    const coverage =
+      Object.values(engines).every(({ n }) => n / expected >= 0.99) &&
+      (options.engine !== 'paired' || delta.n / expected >= 0.99);
+    const absolute = engines.allrice ?? engines['native-dsh']!;
+    const paired = options.engine === 'paired';
+    const state =
+      !coverage ||
+      (absolute.plannedLowerBound.p95 ?? 0) > absoluteMs ||
+      (paired &&
+        ((delta.plannedLowerBound.p95 ?? 0) > deltaMs ||
+          (delta.p95Ci95?.[0] ?? 0) > deltaMs))
+        ? 'fail'
+        : (absolute.plannedUpperBound.p95 ?? Infinity) > absoluteMs ||
+            (paired &&
+              ((delta.plannedUpperBound.p95 ?? Infinity) > deltaMs ||
+                (delta.p95Ci95?.[1] ?? Infinity) > deltaMs))
+          ? 'review'
+          : 'pass';
+    return { endpoint, engines, delta, coverage, state, absoluteMs, deltaMs };
+  });
+}
+
 export function report(
   options: Options,
   samples: Sample[],
   pg: PgWindow[],
   released: boolean,
 ) {
-  const pairs = pairSamples(samples);
+  const scheduled = options.scenario === 'schedule-create';
+  const pairs = pairSamples(samples).map((pair) =>
+    scheduled
+      ? {
+          ...pair,
+          matched:
+            pair.matched &&
+            completeSchedule(pair.native, options.timeoutMs) &&
+            completeSchedule(pair.allrice, options.timeoutMs),
+        }
+      : pair,
+  );
   const gateProfile =
     options.engine === 'paired' &&
     options.heat === 'warm' &&
+    options.probe === 'heavy' &&
     options.warmup >= 30 &&
     options.runs >= 200 &&
     [1, 4].every((n) => options.concurrency.includes(n));
@@ -444,7 +567,8 @@ export function report(
             run.concurrency === concurrency &&
             run.engine === engine &&
             (run.width === 1 || run.concurrentSubmissions === true) &&
-            run.status === 'ok',
+            run.status === 'ok' &&
+            (!scheduled || completeSchedule(run, options.timeoutMs)),
         ).length === options.warmup,
     ),
   );
@@ -481,7 +605,15 @@ export function report(
             options.timeoutMs,
           ),
         };
-        const matched = slots.filter(({ matched }) => matched).length;
+        const complete = (sample?: Sample) =>
+          completeSchedule(sample, options.timeoutMs);
+        const matched = slots.filter((pair) => pair.matched).length;
+        const passes = (engine: Engine) =>
+          scheduled
+            ? selected.filter(
+                (sample) => sample.engine === engine && complete(sample),
+              ).length
+            : rates[engine].ok;
         const firstText = bootstrap(
           batchDeltas(slots, 'firstDeltaMs'),
           options.seed,
@@ -490,6 +622,9 @@ export function report(
           batchDeltas(slots, 'finishedDeltaMs'),
           options.seed,
         );
+        const schedule = scheduled
+          ? scheduleGates(slots, expected, options, requiredEngines)
+          : undefined;
         const coverage = requiredEngines.every(
           (engine) =>
             rates[engine].attempted === expected &&
@@ -498,10 +633,15 @@ export function report(
         );
         const success =
           requiredEngines.every(
-            (engine) => rates[engine].successRate >= 0.99,
+            (engine) => passes(engine) / expected >= 0.99,
           ) &&
           (options.engine !== 'paired' || matched / expected >= 0.99);
-        let state: GateState = coverage && success ? 'smoke' : 'fail';
+        let state: GateState =
+          coverage &&
+          success &&
+          (schedule?.every((endpoint) => endpoint.coverage) ?? true)
+            ? 'smoke'
+            : 'fail';
         if (
           state === 'smoke' &&
           gateProfile &&
@@ -534,10 +674,21 @@ export function report(
             )
               state = 'review';
           }
-          for (const [delta, absolute, budget] of [
-            [firstText, rates.allrice.firstText, limits(true)],
-            [finished, rates.allrice.finished, limits(false)],
-          ] as const) {
+          if (schedule) {
+            if (schedule.some((endpoint) => endpoint.state === 'fail'))
+              state = 'fail';
+            else if (
+              state === 'pass' &&
+              schedule.some((endpoint) => endpoint.state === 'review')
+            )
+              state = 'review';
+          }
+          for (const [delta, absolute, budget] of schedule
+            ? []
+            : ([
+                [firstText, rates.allrice.firstText, limits(true)],
+                [finished, rates.allrice.finished, limits(false)],
+              ] as const)) {
             if (
               !delta.p50Ci95 ||
               !delta.p95Ci95 ||
@@ -569,12 +720,17 @@ export function report(
           engines: rates,
           firstTextDeltaMs: firstText,
           finishedDeltaMs: finished,
+          schedule,
+          completeSchedules: scheduled
+            ? { allrice: passes('allrice'), 'native-dsh': passes('native-dsh') }
+            : undefined,
         };
       });
   });
   const firstFailure =
-    samples.find((sample) => sample.status !== 'ok') ??
-    pairs.find((pair) => options.engine === 'paired' && !pair.matched);
+    samples.find(
+      (sample) => sample.status !== 'ok' || sample.schedule?.failure,
+    ) ?? pairs.find((pair) => options.engine === 'paired' && !pair.matched);
   const status =
     !released || !warmupPass || groups.some(({ state }) => state === 'fail')
       ? 'fail'
@@ -657,6 +813,8 @@ export function summary(gate: Report, options: Options, sha: string) {
       ' · ' +
       options.heat +
       ' · ' +
+      options.probe +
+      ' · ' +
       gate.status,
     '',
     '| 计划并发 | 批次宽度 | 配对成功 | 重采样批次 | 原生成功 | AllRice 成功 | 首字 Δ P50 / P95（ms） | 终帧 Δ P50 / P95（ms） | 判定 |',
@@ -672,9 +830,13 @@ export function summary(gate: Report, options: Options, sha: string) {
         '|',
         g.firstTextDeltaMs.batches,
         '|',
-        g.engines['native-dsh'].ok + '/' + g.expected,
+        (g.completeSchedules?.['native-dsh'] ?? g.engines['native-dsh'].ok) +
+          '/' +
+          g.expected,
         '|',
-        g.engines.allrice.ok + '/' + g.expected,
+        (g.completeSchedules?.allrice ?? g.engines.allrice.ok) +
+          '/' +
+          g.expected,
         '|',
         stats(g.firstTextDeltaMs),
         '|',
@@ -688,5 +850,45 @@ export function summary(gate: Report, options: Options, sha: string) {
     'Δ 为同一对的 AllRice 减原生时延。括号内为按并发批次重采样的 95% 区间，批内保留原配对。',
     'PG 连接计数、provider TCP/TLS 复用率和失败明细见 gate.json。',
     '',
+    ...(options.scenario === 'schedule-create'
+      ? [
+          '首次发送点击计入工具回执及可见卡片时延。重新连接及重启组以新连接就绪后发起读取为起点，启动及连接耗时另列。',
+          '',
+          '| 计划并发 / 宽度 | 定时端点 | 原生覆盖 / P95 ms | AllRice 覆盖 / P95 ms | 配对覆盖 / Δ P95 ms | 12,000 ms / 1,200 ms |',
+          '| --- | --- | --- | --- | --- | --- |',
+          ...gate.groups.flatMap(
+            (group) =>
+              group.schedule?.map((endpoint) => {
+                const leg = (name: Engine) => {
+                  const result = endpoint.engines[name];
+                  return result
+                    ? result.n +
+                        '/' +
+                        group.expected +
+                        ' · ' +
+                        (cell(result.p95) || '—')
+                    : '—';
+                };
+                return (
+                  '| ' +
+                  [
+                    group.concurrency + ' / ' + group.width,
+                    endpoint.endpoint,
+                    leg('native-dsh'),
+                    leg('allrice'),
+                    endpoint.delta.n +
+                      '/' +
+                      group.expected +
+                      ' · ' +
+                      (cell(endpoint.delta.p95) || '—'),
+                    endpoint.state,
+                  ].join(' | ') +
+                  ' |'
+                );
+              }) ?? [],
+          ),
+          '',
+        ]
+      : []),
   ].join('\n');
 }

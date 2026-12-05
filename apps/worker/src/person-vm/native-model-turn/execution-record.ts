@@ -50,11 +50,15 @@ export async function persistExecution(
     business?.root ??
     (prompt.scheduled
       ? await prompt.scheduled.readPin(signal)
-      : await getDEntryNativeRootPin(context, {
-          workspaceId: identity.workspaceId,
-          employeeInstanceId: identity.employeeInstanceId,
-          threadId: call.allriceThreadRef,
-        }));
+      : await getDEntryNativeRootPin(
+          context,
+          {
+            workspaceId: identity.workspaceId,
+            employeeInstanceId: identity.employeeInstanceId,
+            threadId: call.allriceThreadRef,
+          },
+          { signal },
+        ));
   if (
     pin.vmId !== vm.vmId ||
     pin.rootNativeSessionId !== native.rootSessionId ||

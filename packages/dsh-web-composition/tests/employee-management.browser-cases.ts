@@ -191,7 +191,7 @@ async function preset(
     return {
       width: rect.width,
       x: rect.x,
-      viewport: document.documentElement.clientWidth,
+      viewport: window.innerWidth,
       token: css.getPropertyValue('--ar-workbench-dialog-size').trim(),
       overflow: node.scrollWidth > node.clientWidth,
       title: getComputedStyle(node.querySelector('h2')!).fontSize,

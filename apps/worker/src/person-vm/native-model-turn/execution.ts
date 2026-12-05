@@ -20,13 +20,14 @@ import {
   getDEntryNativeRootPin,
   getDEntryScheduledRootPin,
   withDEntryScheduledRootAuthority,
-  type getDatabase,
+  getDatabase,
   watchDEntryNativeRosterAuthority,
   requireCurrentPlatformAdmin,
   requireDEntryNativeIdentity,
   readDEntryNativeExecution,
   readDEntryLoginDispatchDeadline,
   requireCurrentWorkspaceWriteAuthority,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
 import {
@@ -220,9 +221,12 @@ export function createProductionNativeModelExecution(
         signal.throwIfAborted();
         if (context.actor.type !== 'user' || !context.workspaceId)
           return reject();
-        await requireCurrentWorkspaceWriteAuthority(
-          context,
-          context.workspaceId,
+        const workspaceId = context.workspaceId;
+        await withDatabaseShortRead(
+          signal,
+          (tx) =>
+            requireCurrentWorkspaceWriteAuthority(context, workspaceId, tx),
+          getDatabase(),
         );
         signal.throwIfAborted();
         return {
@@ -527,11 +531,15 @@ export function createProductionNativeModelExecution(
                 identity.employeeInstanceId,
               );
               if (profile.owner.modelAdapterId !== adapterId) return reject();
-              const root = await interactiveRoot(context, {
-                workspaceId: identity.workspaceId,
-                employeeInstanceId: identity.employeeInstanceId,
-                threadId: identity.threadId,
-              });
+              const root = await interactiveRoot(
+                context,
+                {
+                  workspaceId: identity.workspaceId,
+                  employeeInstanceId: identity.employeeInstanceId,
+                  threadId: identity.threadId,
+                },
+                { signal: active },
+              );
               if (
                 root.vmId !== binding.vmId ||
                 root.rootNativeSessionId !== issue.root.nativeSessionId ||
@@ -1516,9 +1524,15 @@ export function createProductionNativeModelExecution(
           }
           const account = owned.account;
           if (account?.loginSessionId) {
-            await requireCurrentWorkspaceWriteAuthority(
-              account.context,
-              account.identity.workspaceId,
+            await withDatabaseShortRead(
+              active,
+              (tx) =>
+                requireCurrentWorkspaceWriteAuthority(
+                  account.context,
+                  account.identity.workspaceId,
+                  tx,
+                ),
+              getDatabase(),
             );
           }
           active.throwIfAborted();
@@ -1806,20 +1820,26 @@ export function createProductionNativeModelExecution(
                   accountAdmission.subagentGrantEpoch) &&
                 input.scoped?.allowsAccountSelection(binding, native);
               const preference = canChoose
-                ? await resolveAccountModelRoute(
-                    root,
-                    {
-                      ...option,
-                      openAiSolHigh: accountAdmission.openAiSolHigh,
-                    },
-                    maintenance
-                      ? (input.scoped?.accountModelPin(binding, native) ??
-                          wanted)
-                      : {
-                          ...fallback,
-                          reasoningEffort: option.reasoningEffort,
+                ? await withDatabaseShortRead(
+                    active,
+                    (tx) =>
+                      resolveAccountModelRoute(
+                        root,
+                        {
+                          ...option,
+                          openAiSolHigh: accountAdmission.openAiSolHigh,
                         },
-                    maintenance,
+                        maintenance
+                          ? (input.scoped?.accountModelPin(binding, native) ??
+                              wanted)
+                          : {
+                              ...fallback,
+                              reasoningEffort: option.reasoningEffort,
+                            },
+                        maintenance,
+                        tx,
+                      ),
+                    getDatabase(),
                   )
                 : null;
               if (canChoose && !preference) return reject();
@@ -2004,11 +2024,15 @@ export function createProductionNativeModelExecution(
                       item.scopeId === adopted.occurrence.scopeId,
                   )
                 ) {
-                  const pin = await getDEntryNativeRootPin(probe.context, {
-                    workspaceId: probe.identity.workspaceId,
-                    employeeInstanceId: probe.identity.employeeInstanceId,
-                    threadId: probe.identity.threadId,
-                  });
+                  const pin = await getDEntryNativeRootPin(
+                    probe.context,
+                    {
+                      workspaceId: probe.identity.workspaceId,
+                      employeeInstanceId: probe.identity.employeeInstanceId,
+                      threadId: probe.identity.threadId,
+                    },
+                    { signal: active },
+                  );
                   if (
                     pin.vmId !== binding.vmId ||
                     pin.rootNativeSessionId !== probe.root

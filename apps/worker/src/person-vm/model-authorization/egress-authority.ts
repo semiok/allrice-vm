@@ -8,8 +8,10 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   IdentityError,
+  getDatabase,
   getDEntryNativeRootPin,
   requireCurrentWorkspaceWriteAuthority,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import { EgressError, type EgressAuthority } from '@allrice/egress-gateway';
 import {
@@ -161,7 +163,9 @@ export function createProductionEgressAuthority(input: {
         };
         const account = input.modelAuthority.hasAccountAttribution?.(call);
         if (!account && !call.native.scheduledOnly) {
-          const pin = await getDEntryNativeRootPin(context, selection);
+          const pin = await getDEntryNativeRootPin(context, selection, {
+            signal: active,
+          });
           active.throwIfAborted();
           if (
             pin.vmId !== binding.vmId ||
@@ -181,9 +185,15 @@ export function createProductionEgressAuthority(input: {
         await input.modelAuthority.assertCall(call, active);
         active.throwIfAborted();
         if (!account && !call.native.scheduledOnly) {
-          await requireCurrentWorkspaceWriteAuthority(
-            context,
-            selection.workspaceId,
+          await withDatabaseShortRead(
+            active,
+            (tx) =>
+              requireCurrentWorkspaceWriteAuthority(
+                context,
+                selection.workspaceId,
+                tx,
+              ),
+            getDatabase(),
           );
           active.throwIfAborted();
         }

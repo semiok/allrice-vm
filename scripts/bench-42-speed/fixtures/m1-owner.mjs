@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BenchError, check } from '../contracts.ts';
@@ -196,8 +197,7 @@ async function buildStep(
   }
 }
 
-/** Force retirement only after the isolated Worker has exited. */
-async function retireGuest(config, id, signal) {
+async function ownedGuest(config, id, signal) {
   check(/^[0-9a-f-]{36}$/u.test(id), 'm1-invalid-guest-id');
   const mount = join(config.disk.root, 'mounts', id);
   const alias = join(config.native.socketRoot, id);
@@ -221,12 +221,14 @@ async function retireGuest(config, id, signal) {
     MSB_HOME: alias,
     MSB_CONFIG_PATH: join(mount, 'msb-config.json'),
   };
-  const invoke = (...args) =>
+  const run = (args, maxBuffer = 8 * 1024 * 1024) =>
     exec(config.native.binary, args, {
       env: environment,
       signal,
       timeout: 42_000,
+      maxBuffer,
     });
+  const invoke = (...args) => run(args);
   const inspect = async () => {
     const found = JSON.parse(
       (await invoke('inspect', name, '--format', 'json')).stdout,
@@ -235,6 +237,14 @@ async function retireGuest(config, id, signal) {
     check(vm.name === name, 'm1-guest-identity-mismatch');
     return String(vm.state ?? vm.status).toLowerCase();
   };
+  return { invoke, inspect, mount, name, run };
+}
+
+/** Force retirement only after the isolated Worker has exited. */
+async function retireGuest(config, id, signal) {
+  const guest = await ownedGuest(config, id, signal);
+  if (!guest) return;
+  const { invoke, inspect, mount, name } = guest;
   if ((await inspect()) !== 'stopped')
     await invoke('stop', '--timeout', '30', name);
   check((await inspect()) === 'stopped', 'm1-guest-stop-unconfirmed');
@@ -599,43 +609,46 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         ...runtime,
         serviceOrigins: [origin, 'http://127.0.0.1:' + webPort, workerOrigin],
       });
-      worker = await launch(
-        process.execPath,
-        [fixture('m1-worker-entry.mjs')],
-        {
-          cwd: checkout,
-          env: { ...env, ...wire },
-          logPath: join(root, 'worker.log'),
-        },
-      );
-      web = await launch(
-        process.execPath,
-        [
-          '--import',
-          join(checkout, 'scripts/bench-42-speed/provider-wire.mjs'),
-          join(checkout, 'apps/web/server.mjs'),
-          '--hostname',
-          '127.0.0.1',
-          '--port',
-          String(webPort),
-        ],
-        {
-          cwd: join(checkout, 'apps/web'),
-          env: { ...env, ...wire },
-          logPath: join(root, 'web.log'),
-        },
-      );
-      await stage('m1-services-ready', () =>
-        Promise.all([
-          ready(
-            workerOrigin + '/health/ready',
-            worker,
-            signal,
-            (body) => body.personVmRecovery?.state === 'host-ready',
-          ),
-          ready(origin + '/api/health/ready', web, signal, () => true),
-        ]),
-      );
+      const startServices = async (active) => {
+        worker = await launch(
+          process.execPath,
+          [fixture('m1-worker-entry.mjs')],
+          {
+            cwd: checkout,
+            env: { ...env, ...wire },
+            logPath: join(root, 'worker.log'),
+          },
+        );
+        web = await launch(
+          process.execPath,
+          [
+            '--import',
+            join(checkout, 'scripts/bench-42-speed/provider-wire.mjs'),
+            join(checkout, 'apps/web/server.mjs'),
+            '--hostname',
+            '127.0.0.1',
+            '--port',
+            String(webPort),
+          ],
+          {
+            cwd: join(checkout, 'apps/web'),
+            env: { ...env, ...wire },
+            logPath: join(root, 'web.log'),
+          },
+        );
+        await stage('m1-services-ready', () =>
+          Promise.all([
+            ready(
+              workerOrigin + '/health/ready',
+              worker,
+              active,
+              (body) => body.personVmRecovery?.state === 'host-ready',
+            ),
+            ready(origin + '/api/health/ready', web, active, () => true),
+          ]),
+        );
+      };
+      await startServices(signal);
     },
     runtime() {
       check(runtime && web?.alive() && worker?.alive(), 'm1-owner-not-ready');
@@ -707,6 +720,107 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             'm1-workbench-entry-unavailable',
           );
         },
+      };
+    },
+    async collectGuestTrace(signal) {
+      const ids = JSON.parse((await db('owned-identities', signal)).stdout);
+      check(ids.length === 1, 'm1-guest-trace-identity-unconfirmed');
+      const guest = await ownedGuest(config, ids[0], signal);
+      check(
+        guest && (await guest.inspect()) === 'running',
+        'm1-guest-trace-not-ready',
+      );
+      return (
+        // Even the maximum matrix fits here (up to four short marks per call).
+        (
+          await guest.run(
+            [
+              'exec',
+              guest.name,
+              '--',
+              'cat',
+              '/tmp/allrice-b42-' + input.runId + '.jsonl',
+            ],
+            64 * 1024 * 1024,
+          )
+        ).stdout
+      );
+    },
+    async restart(signal) {
+      const { readMicrosandboxJobInspection, readMicrosandboxJobExit } =
+        await import(
+          pathToFileURL(
+            join(checkout, 'packages/person-vm/dist/microsandbox-bootstrap.js'),
+          ).href
+        );
+      const current = async (active) =>
+        JSON.parse((await db('owned-job', active)).stdout);
+      const before = await current(signal);
+      const validJob = (row) =>
+        row &&
+        /^[\w-]{1,160}$/u.test(row.jobId) &&
+        /^[0-9a-f-]{36}$/u.test(row.generation);
+      check(validJob(before), 'm1-restart-job-unconfirmed');
+      const guest = await ownedGuest(config, before.vmId, signal);
+      check(
+        guest && (await guest.inspect()) === 'running',
+        'm1-restart-guest-unconfirmed',
+      );
+      const inspect = async (target, jobId) =>
+        readMicrosandboxJobInspection(
+          (
+            await target.invoke(
+              'inspect',
+              target.name,
+              '--job',
+              jobId,
+              '--format',
+              'json',
+            )
+          ).stdout,
+          jobId,
+        );
+      const old = await inspect(guest, before.jobId);
+      check(old.state === 'running', 'm1-restart-job-unconfirmed');
+      // Retire the isolated native DSH process, keeping its VM and storage.
+      // Let the Worker reconcile the exact exited job and start its successor.
+      const started = performance.now();
+      await guest.invoke('kill', guest.name, '--job', before.jobId);
+      const wait = await guest
+        .invoke('wait', guest.name, '--job', before.jobId, '--format', 'json')
+        .catch((error) => {
+          if (typeof error.code === 'number' && error.stdout)
+            return { stdout: error.stdout };
+          throw error;
+        });
+      const exit = readMicrosandboxJobExit(wait.stdout);
+      check(!exit.timedOut, 'm1-restart-job-join-unconfirmed');
+      return async (active, readyAtMs) => {
+        const after = await current(active);
+        check(
+          validJob(after) &&
+            after.vmId === before.vmId &&
+            after.jobId !== before.jobId &&
+            after.generation !== before.generation,
+          'm1-restart-successor-unconfirmed',
+        );
+        const retained = await ownedGuest(config, after.vmId, active);
+        check(retained, 'm1-restart-guest-unconfirmed');
+        const replacement = await inspect(retained, after.jobId);
+        check(
+          replacement.state === 'running' &&
+            replacement.runtimeBootId === old.runtimeBootId,
+          'm1-restart-successor-unconfirmed',
+        );
+        return {
+          target: 'guest-dsh',
+          stoppedJobId: before.jobId,
+          startedJobId: after.jobId,
+          stoppedPid: old.pid,
+          startedPid: replacement.pid,
+          exitCode: exit.exitCode,
+          elapsedMs: readyAtMs - started,
+        };
       };
     },
     async close(signal) {

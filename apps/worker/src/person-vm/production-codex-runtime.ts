@@ -11,7 +11,6 @@ import {
 import { readPlatformModelSettings } from '@allrice/database';
 import {
   ModelGatewayError,
-  createOwnedModelTransport,
   withGatewayAuthTransaction,
   type DshGatewayRoute,
   type GatewayFetchClassification,
@@ -23,6 +22,7 @@ import {
   type ReadProductionModelImage,
 } from './production-model-images.js';
 import { codexSubscriptionHome } from '../codex-subscription-home.js';
+import { createCodexUpstreamTransport } from './native-model-turn/codex-transport.js';
 
 const provider = 'openai-codex';
 const credential = PiAi.recordKeyFor(provider);
@@ -72,7 +72,7 @@ async function openCodexGeneration(
   model: string,
   reasoning: PlatformModelConfiguration['reasoningEffort'],
   images: ReturnType<typeof createProductionModelImages> | undefined,
-  trackAuth: <T>(work: Promise<T>) => Promise<T>,
+  upstream: ReturnType<typeof createCodexUpstreamTransport>,
 ) {
   lifetime.throwIfAborted();
   const historicalIds =
@@ -82,6 +82,7 @@ async function openCodexGeneration(
   const stopped = new AbortController();
   const revoked = AbortSignal.any([lifetime, stopped.signal]);
   const host = new Context();
+  const transport = upstream.openEpoch();
   const users = new Set<Promise<void>>();
   function retain() {
     revoked.throwIfAborted();
@@ -103,11 +104,11 @@ async function openCodexGeneration(
         return Promise.reject(new ModelGatewayError('AUTHORIZATION_DENIED'));
       // Join the original DSH operation, including writer lock and persistence.
       const release = retain();
-      return trackAuth(
-        withGatewayAuthTransaction(() => super.modifyRecord(...args)).finally(
-          release,
-        ),
-      );
+      return transport
+        .authenticate(() =>
+          withGatewayAuthTransaction(() => super.modifyRecord(...args)),
+        )
+        .finally(release);
     }
   }
 
@@ -115,7 +116,16 @@ async function openCodexGeneration(
   function close() {
     if (closing) return closing;
     stopped.abort(new ModelGatewayError('ADMISSION_CLOSED'));
-    return (closing = Promise.all([...users]).then(() => host.fiber.dispose()));
+    return (closing = Promise.allSettled([
+      transport.close(),
+      Promise.all([...users]).then(() => host.fiber.dispose()),
+    ]).then((results) => {
+      const failures = results.flatMap((result) =>
+        result.status === 'rejected' ? [result.reason] : [],
+      );
+      if (failures.length)
+        throw new AggregateError(failures, 'CODEX_GENERATION_CLOSE_UNKNOWN');
+    }));
   }
   async function assertCurrent(signal: AbortSignal) {
     const active = AbortSignal.any([signal, revoked]);
@@ -165,6 +175,7 @@ async function openCodexGeneration(
     return {
       revoked,
       selection,
+      transport,
       retain,
       close,
       modelMetadata: { modelInfo, historicalModels },
@@ -213,17 +224,7 @@ export async function createProductionCodexRuntime(
   const images = readModelImage
     ? createProductionModelImages(readModelImage)
     : undefined;
-  const transport = createOwnedModelTransport(ownerId);
-  // A route may stop its model sockets without interrupting a rotating OAuth
-  // grant that another route sharing this slot will subsequently need.
-  const oauth = createOwnedModelTransport(ownerId + ':auth');
-  const authTransactions = new Set<Promise<unknown>>();
-  function trackAuth<T>(work: Promise<T>) {
-    authTransactions.add(work);
-    const release = () => authTransactions.delete(work);
-    void work.then(release, release);
-    return work;
-  }
+  const upstream = createCodexUpstreamTransport(ownerId, oauthEndpoint);
   let generation: Awaited<ReturnType<typeof openCodexGeneration>> | undefined;
   let operations = Promise.resolve();
   const retiring = new Set<Promise<void>>();
@@ -259,7 +260,7 @@ export async function createProductionCodexRuntime(
           model,
           reasoningEffort,
           images,
-          trackAuth,
+          upstream,
         );
         active.throwIfAborted();
         return generation;
@@ -367,32 +368,14 @@ export async function createProductionCodexRuntime(
       };
     },
   };
-  let oauthStopped: Promise<void> | undefined;
-  async function stoppedEvidence(candidate: string, signal: AbortSignal) {
-    signal.throwIfAborted();
-    if (candidate !== ownerId || !oauthStopped)
-      throw new ModelGatewayError('AUTHORIZATION_DENIED');
-    const [modelEvidence, oauthEvidence] = await Promise.all([
-      transport.stoppedEvidence(candidate, signal),
-      oauthStopped.then(() =>
-        oauth.stoppedEvidence(candidate + ':auth', signal),
-      ),
-    ]);
-    signal.throwIfAborted();
-    return modelEvidence + '|' + oauthEvidence;
-  }
   function close() {
     if (closing && (!catalog || closingCatalog)) return closing;
     const tasks: Promise<unknown>[] = [];
     if (closing) tasks.push(closing);
     else {
       stopped.abort(new ModelGatewayError('ADMISSION_CLOSED'));
-      oauthStopped = Promise.allSettled([...authTransactions]).then(() =>
-        oauth.close(),
-      );
       tasks.push(
-        transport.close(),
-        oauthStopped,
+        upstream.close(),
         operations.then(async () => {
           if (generation) retire(generation);
           await Promise.allSettled([...retiring]);
@@ -450,21 +433,20 @@ export async function createProductionCodexRuntime(
       };
     },
     transport: {
-      ...transport,
+      fetchOwned: upstream.fetchOwned,
+      confirmClosed: upstream.confirmClosed,
       close,
-      stoppedEvidence,
-      fetchOwned: (...args: Parameters<typeof transport.fetchOwned>) =>
-        (args[1].url === oauthEndpoint ? oauth : transport).fetchOwned(...args),
+      stoppedEvidence: upstream.stoppedEvidence,
       async beforeDispatch(signal: AbortSignal) {
         const selected = await current(signal);
         signal.throwIfAborted();
-        return {
+        return selected.transport.bind({
           codex: { connectionId, ...selected.selection },
           assertCurrent: () => selected.revoked.throwIfAborted(),
-        };
+        });
       },
     },
-    confirmTransportStopped: stoppedEvidence,
+    confirmTransportStopped: upstream.stoppedEvidence,
     close,
   });
 }

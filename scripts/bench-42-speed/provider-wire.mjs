@@ -81,6 +81,7 @@ function inputWitness(messages) {
 }
 
 const socketWriters = new WeakMap();
+const providerCalls = new Map();
 const now = () => Number(process.hrtime.bigint()) / 1_000_000;
 const record = (event) =>
   appendFileSync(config.log, JSON.stringify(event) + '\n', { mode: 0o600 });
@@ -113,7 +114,7 @@ channel('undici:client:sendHeaders').subscribe(
         return written;
       };
     }
-    writer.pending = { wire, trace };
+    writer.pending = { wire, trace, nativeCallKey: providerCalls.get(wire) };
   },
 );
 
@@ -125,15 +126,17 @@ globalThis.fetch = (input, options) => {
     const messages = inputScope.getStore();
     const trace = inputTrace(messages);
     const wire = randomUUID().replaceAll('-', '');
-    record({ stage: 'provider.fetch_started', wire, trace, atMonoMs: now() });
+    const nativeCallKey =
+      globalThis[Symbol.for('allrice.bench-42.trace')]?.nativeCallKey();
+    const identity = { wire, trace, nativeCallKey };
+    record({ stage: 'provider.fetch_started', ...identity, atMonoMs: now() });
     let sourceHeader;
     try {
       sourceHeader = inputWitness(messages);
     } catch (error) {
       record({
         stage: 'provider.fetch_rejected',
-        wire,
-        trace,
+        ...identity,
         atMonoMs: now(),
       });
       throw error;
@@ -148,7 +151,8 @@ globalThis.fetch = (input, options) => {
     headers.delete('x-bench-trace');
     if (trace) headers.set('x-bench-trace', trace);
     // Keep the SDK's string/byte body unboxed so Undici keeps its real length.
-    return fetch(new URL(url.pathname, target), {
+    if (nativeCallKey) providerCalls.set(wire, nativeCallKey);
+    const response = fetch(new URL(url.pathname, target), {
       ...(original
         ? {
             method: original.method,
@@ -161,6 +165,21 @@ globalThis.fetch = (input, options) => {
       headers,
       redirect: 'error',
     });
+    return response.then(
+      (result) => {
+        providerCalls.delete(wire);
+        return result;
+      },
+      (error) => {
+        providerCalls.delete(wire);
+        record({
+          stage: 'provider.fetch_rejected',
+          ...identity,
+          atMonoMs: now(),
+        });
+        throw error;
+      },
+    );
   }
   if (!serviceOrigins.has(url.origin))
     throw Error('BENCH_EXTERNAL_FETCH_BLOCKED');
@@ -175,7 +194,7 @@ globalThis[ack] = (requestId) => {
     record({ stage: 'guest.inbox.accepted', requestId, atMonoMs: now() });
 };
 const expected = config.ackModule && pathToFileURL(config.ackModule).href;
-const guestLaunch = expected && new URL('./launch.js', expected).href;
+const guestLaunch = expected && new URL('../launch.js', expected).href;
 const adapter = pathToFileURL(config.adapterModule).href;
 const scopeCall =
   "globalThis[Symbol.for('allrice.bench-42.user-message-provenance')]";

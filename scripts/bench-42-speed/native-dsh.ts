@@ -130,26 +130,46 @@ export async function nativeDsh(
       serviceOrigins: [origin],
     })),
   });
-  const child = await launch(
-    process.execPath,
-    [
-      '--import',
-      join(base, 'scripts/bench-42-speed/provider-wire.mjs'),
-      bin,
-      '--profile',
-      'bench-42',
-      '--no-open',
-      '--host',
-      '127.0.0.1',
-      '--port',
-      String(port),
-      '--public-url',
-      origin,
-    ],
-    { cwd: workspace, env, logPath: join(root, 'native.log') },
-  );
-  try {
-    const ready = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+  let generation = 0;
+  async function start(active: AbortSignal) {
+    const attempt = ++generation;
+    const child = await launch(
+      process.execPath,
+      [
+        '--import',
+        join(base, 'scripts/bench-42-speed/provider-wire.mjs'),
+        bin,
+        '--profile',
+        'bench-42',
+        '--no-open',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(port),
+        '--public-url',
+        origin,
+      ],
+      {
+        cwd: workspace,
+        env,
+        logPath: join(
+          root,
+          attempt === 1 ? 'native.log' : 'native-' + attempt + '.log',
+        ),
+      },
+    );
+    try {
+      return await ready(child, active);
+    } catch (error) {
+      await child.close();
+      throw error;
+    }
+  }
+  async function ready(
+    child: Awaited<ReturnType<typeof launch>>,
+    active: AbortSignal,
+  ) {
+    const ready = AbortSignal.any([active, AbortSignal.timeout(60_000)]);
     let authUrl: URL | undefined;
     while (!authUrl) {
       ready.throwIfAborted();
@@ -162,25 +182,44 @@ export async function nativeDsh(
       }
       if (!authUrl) await delay(100, undefined, { signal: ready });
     }
-    const login = authUrl.href;
-    const target: Target = {
-      origin,
-      runId: input.runId,
-      async open(page, signal) {
-        signal.throwIfAborted();
-        await page.goto(login, { waitUntil: 'domcontentloaded' });
-        const proceed = page.getByRole('button', {
-          name: /^(继续|Continue)$/u,
-        });
-        await proceed
-          .waitFor({ state: 'visible', timeout: 4000 })
-          .catch(() => {});
-        if (await proceed.isVisible()) await proceed.click();
-      },
-    };
-    return { target, identity, close: child.close };
-  } catch (error) {
-    await child.close();
-    throw error;
+    return { child, login: authUrl.href };
   }
+  let current = await start(signal);
+  const target: Target = {
+    origin,
+    runId: input.runId,
+    async open(page, signal) {
+      signal.throwIfAborted();
+      await page.goto(current.login, { waitUntil: 'domcontentloaded' });
+      const proceed = page.getByRole('button', {
+        name: /^(继续|Continue)$/u,
+      });
+      await proceed
+        .waitFor({ state: 'visible', timeout: 4000 })
+        .catch(() => {});
+      if (await proceed.isVisible()) await proceed.click();
+    },
+  };
+  return {
+    target,
+    identity,
+    close: () => current.child.close(),
+    async restart(active: AbortSignal) {
+      const stoppedPid = current.child.pid;
+      const started = performance.now();
+      await current.child.close();
+      current = await start(active);
+      const startedPid = current.child.pid;
+      check(
+        stoppedPid && startedPid && startedPid !== stoppedPid,
+        'native-restart-unconfirmed',
+      );
+      return async (_signal: AbortSignal, readyAtMs: number) => ({
+        target: 'native-dsh' as const,
+        stoppedPid,
+        startedPid,
+        elapsedMs: readyAtMs - started,
+      });
+    },
+  };
 }

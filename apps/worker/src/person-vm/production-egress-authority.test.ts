@@ -15,11 +15,26 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import { admissionFixture } from '../../../../packages/egress-gateway/src/admission.fixture.ts';
 import { createProductionEgressAuthority } from './production-egress-authority.js';
 
-const db = vi.hoisted(() => ({ pin: vi.fn(), session: vi.fn() }));
+const db = vi.hoisted(() => ({
+  pin: vi.fn(),
+  session: vi.fn(),
+  transaction: Symbol('short read'),
+  sql: Symbol('database'),
+}));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
+  getDatabase: () => db.sql,
   getDEntryNativeRootPin: db.pin,
   requireCurrentWorkspaceWriteAuthority: db.session,
+  withDatabaseShortRead: (
+    signal: AbortSignal,
+    read: (tx: symbol) => Promise<unknown>,
+    sql: symbol,
+  ) => {
+    expect(sql).toBe(db.sql);
+    signal.throwIfAborted();
+    return read(db.transaction);
+  },
 }));
 
 const id = (n: number) =>
@@ -160,7 +175,9 @@ it('requires the one managed request context and signal for the configured model
   ).rejects.toMatchObject({ code: 'DENIED' });
   expect(db.pin).not.toHaveBeenCalled();
   await allow();
-  expect(db.pin).toHaveBeenCalledExactlyOnceWith(call.context, f.selection);
+  expect(db.pin).toHaveBeenCalledExactlyOnceWith(call.context, f.selection, {
+    signal: expect.any(AbortSignal),
+  });
   expect(f.assertCall).toHaveBeenCalledExactlyOnceWith(
     call,
     expect.any(AbortSignal),
@@ -169,6 +186,7 @@ it('requires the one managed request context and signal for the configured model
   expect(db.session).toHaveBeenCalledExactlyOnceWith(
     call.context,
     f.selection.workspaceId,
+    db.transaction,
   );
   expect(Object.isFrozen(call.context.actor)).toBe(true);
   expect(Object.isFrozen(call.vm)).toBe(true);

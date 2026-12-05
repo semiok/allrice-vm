@@ -15,7 +15,7 @@ import {
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
-import { getDatabase } from './core/client.ts';
+import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
@@ -37,7 +37,10 @@ import {
   EmployeeAccessBusyError,
   employeeAccessTransaction,
 } from './employees/employee-access-cancellation.ts';
-import { createAssignedChatSession } from './workspace/service.ts';
+import {
+  createAssignedChatSession,
+  type SessionAuthorityRead,
+} from './workspace/service.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 
 const hostSchema = z
@@ -211,12 +214,14 @@ export async function getDEntryScheduledRootPin(
   sql = getDatabase(),
 ): Promise<DEntryHistoryRootPin | null> {
   signal.throwIfAborted();
-  const pin = await sql.begin(
-    'isolation level repeatable read read only',
+  const pin = await withDatabaseShortRead(
+    signal,
     async (tx) => {
       await tx`set local statement_timeout = '2s'`;
       return readScheduledPin(tx, binding, employee, nativeSessionId, false);
     },
+    sql,
+    { repeatableRead: true },
   );
   signal.throwIfAborted();
   return pin;
@@ -290,23 +295,43 @@ export async function getDEntryHistoryRootPin(
 export async function getDEntryNativeRootPin(
   context: RequestContext,
   input: unknown,
-  options?: { runningSnapshot?: boolean },
+  options?: { runningSnapshot?: boolean; signal?: AbortSignal },
 ) {
-  const identity = await requireDEntryNativeIdentity(context, input);
-  if (!identity.threadId) return deny();
-  const sql = getDatabase();
-  const pin = await readPin(sql, identity);
-  if (!pin) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
-  if (options?.runningSnapshot) {
-    const [running] = await sql<{ active: boolean }[]>`
+  const read = async (proof?: SessionAuthorityRead) => {
+    const identity = await requireDEntryNativeIdentity(context, input, proof);
+    if (!identity.threadId) return deny();
+    const sql = proof?.tx ?? getDatabase();
+    const pin = await readPin(sql, identity);
+    if (!pin) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
+    if (options?.runningSnapshot) {
+      const [running] = await sql<{ active: boolean }[]>`
       select exists (
         select 1 from person_virtual_machines
         where person_id=${identity.personId} and organization_id=${identity.organizationId}
           and vm_id=${pin.vmId} and phase='running' and lease_owner is null
       ) as active`;
-    if (!running?.active) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
+      if (!running?.active) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
+    }
+    return pin;
+  };
+  if (!options?.signal) return read();
+  let auditDenied: (() => Promise<void>) | undefined;
+  try {
+    return await withDatabaseShortRead(
+      options.signal,
+      (tx) =>
+        read({
+          tx,
+          deferDenialAudit(record) {
+            auditDenied = record;
+          },
+        }),
+      getDatabase(),
+    );
+  } finally {
+    // Keep the existing denial audit on its writer after the reader is free.
+    await auditDenied?.();
   }
-  return pin;
 }
 
 /** An active employee can manage its owned historical roots without opening

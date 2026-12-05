@@ -53,6 +53,10 @@ import type {
 import type { Session, Workspace } from './chatflow-types';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
 import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
+import {
   skillTestCatalog,
   skillTestCatalogAfter,
   skillTestConfirmed,
@@ -209,6 +213,7 @@ suite('U1 mounted employee Workflow host', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -3028,9 +3033,11 @@ suite('U1 mounted employee Workflow host', () => {
             .click();
           await root.waitFor({ state: 'detached' });
           const employee = await f.openEmployeeDetails();
-          const employeeGeometry = await employee.evaluate((node) => {
-            const rect = node.getBoundingClientRect(),
-              style = getComputedStyle(node),
+          const employeeGeometry = await measureFixedDialog(employee, {
+            simulateClassicScrollbar: width >= 600,
+          });
+          const employeeAppearance = await employee.evaluate((node) => {
+            const style = getComputedStyle(node),
               title = getComputedStyle(node.querySelector('h2')!),
               surface = document.createElement('span');
             surface.style.backgroundColor = 'var(--dsw-alias-bg-layer-2)';
@@ -3038,12 +3045,6 @@ suite('U1 mounted employee Workflow host', () => {
             const surfaceColor = getComputedStyle(surface).backgroundColor;
             surface.remove();
             return {
-              width: rect.width,
-              height: rect.height,
-              x: rect.x,
-              y: rect.y,
-              clientWidth: document.documentElement.clientWidth,
-              clientHeight: document.documentElement.clientHeight,
               radius: style.borderRadius,
               background: style.backgroundColor,
               surfaceColor,
@@ -3055,23 +3056,23 @@ suite('U1 mounted employee Workflow host', () => {
                   document.documentElement.clientWidth,
             };
           });
-          expect(employeeGeometry.titleSize).toBe('20px');
-          expect(employeeGeometry.titleLine).toBe('28px');
-          expect(employeeGeometry.fits).toBe(true);
+          expect(employeeAppearance.titleSize).toBe('20px');
+          expect(employeeAppearance.titleLine).toBe('28px');
+          expect(employeeAppearance.fits).toBe(true);
           const gutter = width < 700 ? 16 : 24;
           expect(employeeGeometry.width).toBe(
-            Math.min(640, employeeGeometry.clientWidth - gutter * 2),
+            Math.min(640, employeeGeometry.viewportWidth - gutter * 2),
           );
-          expect(employeeGeometry.x).toBe(
-            (employeeGeometry.clientWidth - employeeGeometry.width) / 2,
+          expect(employeeGeometry.left).toBe(
+            (employeeGeometry.viewportWidth - employeeGeometry.width) / 2,
           );
-          expect(employeeGeometry.y).toBeGreaterThanOrEqual(gutter);
+          expect(employeeGeometry.top).toBeGreaterThanOrEqual(gutter);
           expect(employeeGeometry.height).toBeLessThanOrEqual(
-            employeeGeometry.clientHeight - gutter * 2,
+            employeeGeometry.viewportHeight - gutter * 2,
           );
-          expect(parseFloat(employeeGeometry.radius)).toBeGreaterThan(0);
-          expect(employeeGeometry.background).toBe(
-            employeeGeometry.surfaceColor,
+          expect(parseFloat(employeeAppearance.radius)).toBeGreaterThan(0);
+          expect(employeeAppearance.background).toBe(
+            employeeAppearance.surfaceColor,
           );
           const memoryAppearance = await employee
             .getByRole('region', { name: '记忆', exact: true })

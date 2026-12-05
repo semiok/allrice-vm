@@ -31,11 +31,12 @@ export function createAccountHostNative(
   async function assertPhysical(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    guestRead = false,
+    guestRead: boolean,
+    readSignal?: AbortSignal,
   ) {
     signal.throwIfAborted();
     const vm = await waitForPromptFact(
-      input.vmStore.read(binding.personId),
+      input.vmStore.read(binding.personId, readSignal),
       signal,
     );
     const sameVm =
@@ -68,11 +69,17 @@ export function createAccountHostNative(
     signal: AbortSignal,
     allowStarting = false,
     guestReadJobId?: string,
+    options?: { shortRead: true },
   ) {
     entry.stop.signal.throwIfAborted();
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
-      await assertPhysical(entry.host, signal, guestReadJobId !== undefined);
+      await assertPhysical(
+        entry.host,
+        signal,
+        guestReadJobId !== undefined,
+        options?.shortRead ? signal : undefined,
+      );
     } catch (error) {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
@@ -199,9 +206,10 @@ export function createAccountHostNative(
     entry: Entry,
     owner: NativeWebOwner,
     signal: AbortSignal,
+    options?: { shortRead: true },
   ) {
     owner.revoked.throwIfAborted();
-    await assertExact(entry, signal);
+    await assertExact(entry, signal, false, undefined, options);
     if (entry.owner !== owner) throw unavailable();
     owner.revoked.throwIfAborted();
   }

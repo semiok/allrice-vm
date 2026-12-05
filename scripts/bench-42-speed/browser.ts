@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { addAbortListener } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -18,10 +19,18 @@ import {
   BenchError,
   browserSettings,
   check,
+  failureCode,
   idPattern,
   loopbackOrigin,
+  schedule,
 } from './contracts.ts';
 import type { Engine } from './contracts.ts';
+import {
+  scheduleReceipt,
+  verifyScheduleList,
+  type ScheduleRead,
+  type ScheduleReceipt,
+} from './schedule.ts';
 import type { BrowserMarks, PreparationEvidence } from './bench-42-report.ts';
 import type { Target } from './owner.ts';
 import { monoMs } from './bench-42-provider-fixture.ts';
@@ -192,16 +201,35 @@ type Paint = Pick<
   | 'firstTextMs'
   | 'finishedPaintMs'
   | 'observedElapsedMs'
->;
+> & { schedulePaintedMs?: number };
 type DomState = {
-  arm(button: Element, config: { session: string; expected: string }): void;
+  arm(
+    button: Element,
+    config: { session: string; expected: string; schedule?: string },
+  ): void;
   read(turn?: number): Paint | undefined;
   stop(): void;
 };
+type BrowserScheduleRead = ScheduleRead & {
+  rows?: unknown;
+  endedEpochMs: number;
+};
+type ScheduleBrowserMark =
+  | { kind: 'dispatch'; starts: number[]; throughEpochMs: number }
+  | {
+      kind: 'failure';
+      index: number;
+      read: Pick<ScheduleRead, 'startedEpochMs' | 'failedEpochMs' | 'failure'>;
+    }
+  | { kind: 'settled'; index: number; read: BrowserScheduleRead };
 
 declare global {
   interface Window {
     __bench42Paint: DomState;
+    __bench42ScheduleRead(
+      batchId: string,
+      mark: ScheduleBrowserMark,
+    ): Promise<void>;
   }
 }
 
@@ -235,7 +263,13 @@ type NativeEvent = {
     source?: { kind: string; rpcId?: string };
     reason?: { kind: string };
     interrupted?: boolean;
-    message?: { content?: { type: string; text?: string }[] };
+    name?: string;
+    callId?: string;
+    message?: {
+      content?: { type: string; text?: string }[];
+      isError?: boolean;
+      toolCallId?: string;
+    };
   };
 };
 
@@ -265,6 +299,12 @@ type Attempt = {
   turn?: number;
   error?: string;
   assistant: boolean;
+  schedule?: {
+    delaySeconds: number;
+    callId?: string;
+    receipt?: ScheduleReceipt;
+    epochMs?: number;
+  };
 };
 
 function watchWire(
@@ -287,6 +327,7 @@ function watchWire(
     {
       streams: Map<string, Subscription>;
       epochOffsetMs?: number;
+      url: URL;
     }
   >();
   const drop = (streams: Map<string, Subscription>, key: string) => {
@@ -305,7 +346,7 @@ function watchWire(
   cdp.on('Network.webSocketCreated', ({ requestId, url: address }) => {
     const url = new URL(address);
     if (url.host === new URL(origin).host && url.pathname === paths.mux)
-      sockets.set(requestId, { streams: new Map() });
+      sockets.set(requestId, { streams: new Map(), url });
   });
   cdp.on(
     'Network.webSocketWillSendHandshakeRequest',
@@ -375,7 +416,36 @@ function watchWire(
           else run.turn = turn;
         }
         if (run.turn === undefined || data.turn !== run.turn) continue;
-        if (event.type === 'tool/call') run.error = 'unexpected-tool-call';
+        if (event.type === 'tool/call') {
+          if (
+            !run.schedule ||
+            data.name !== schedule.tool ||
+            !/^[\w-]{1,128}(?:\|[\w-]{1,128})?$/u.test(data.callId ?? '') ||
+            run.schedule.callId
+          )
+            run.error = 'unexpected-tool-call';
+          else run.schedule.callId = data.callId;
+        }
+        if (event.type === 'tool/result' && run.schedule?.callId) {
+          const message = data.message;
+          const receipt = scheduleReceipt(
+            message?.content,
+            run.session,
+            run.schedule.delaySeconds,
+          );
+          if (
+            message?.toolCallId !== run.schedule.callId ||
+            message.isError ||
+            !receipt ||
+            run.schedule.receipt ||
+            epochOffsetMs === undefined
+          )
+            run.error = 'schedule-tool-receipt-unconfirmed';
+          else {
+            run.schedule.receipt = receipt;
+            run.schedule.epochMs = epochOffsetMs + timestamp * 1000;
+          }
+        }
         if (event.type === 'assistant/message' && !data.interrupted) {
           const text = data.message?.content
             ?.filter((part) => part.type === 'text')
@@ -500,9 +570,27 @@ function watchWire(
   });
   return {
     ready: (session: string) => (followed.get(session) ?? 0) > 0,
-    begin(session: string, prompt: string, output: string) {
+    account(session: string) {
+      return [...sockets.values()].find(({ streams }) =>
+        [...streams.values()].some(
+          ({ root, confirmed }) => root === session && confirmed,
+        ),
+      )?.url.searchParams;
+    },
+    begin(
+      session: string,
+      prompt: string,
+      output: string,
+      delaySeconds?: number,
+    ) {
       check(!active, 'browser-attempt-already-active');
-      const run: Attempt = { session, prompt, output, assistant: false };
+      const run: Attempt = {
+        session,
+        prompt,
+        output,
+        assistant: false,
+        ...(delaySeconds !== undefined && { schedule: { delaySeconds } }),
+      };
       active = run;
       return run;
     },
@@ -520,9 +608,13 @@ export async function openLane(
   paintProbe: string,
   signal: AbortSignal,
   onUnexpectedPrompt: () => void,
+  openingSignal: AbortSignal = signal,
 ) {
   const origin = loopbackOrigin(target.origin);
-  const creation = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+  const creation = AbortSignal.any([
+    openingSignal,
+    AbortSignal.timeout(15_000),
+  ]);
   const context = await withBrowserDeadline(
     () => {},
     creation,
@@ -540,7 +632,10 @@ export async function openLane(
   signal.addEventListener('abort', cancel, { once: true });
   context.once('close', () => signal.removeEventListener('abort', cancel));
   try {
-    const startup = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+    const startup = AbortSignal.any([
+      openingSignal,
+      AbortSignal.timeout(120_000),
+    ]);
     const { page, wire } = await withBrowserDeadline(
       cancel,
       startup,
@@ -559,7 +654,9 @@ export async function openLane(
     );
     check(new URL(page.url()).origin === origin, 'browser-origin-mismatch');
     const input = page.locator(editable + ':visible');
-    await input.waitFor({ state: 'visible', timeout: 240_000 });
+    await withBrowserDeadline(cancel, openingSignal, () =>
+      input.waitFor({ state: 'visible', timeout: 240_000 }),
+    );
     const currentSession = async () => {
       const sessions = await input.evaluateAll((nodes) =>
         nodes.map((node) =>
@@ -571,7 +668,10 @@ export async function openLane(
       return sessions.length === 1 ? sessions[0] : undefined;
     };
     async function followedSession(previous?: string) {
-      const connected = AbortSignal.any([signal, AbortSignal.timeout(35_000)]);
+      const connected = AbortSignal.any([
+        openingSignal,
+        AbortSignal.timeout(35_000),
+      ]);
       for (;;) {
         connected.throwIfAborted();
         const id = await withBrowserDeadline(cancel, connected, currentSession);
@@ -582,6 +682,9 @@ export async function openLane(
     }
     let session = await followedSession();
     let used = false;
+    let scheduleBinding: ReturnType<Page['exposeBinding']> | undefined;
+    let scheduleBatch:
+      { id: string; receive(mark: ScheduleBrowserMark): void } | undefined;
     return {
       page,
       context,
@@ -590,11 +693,251 @@ export async function openLane(
         return session;
       },
       target,
+      async readSchedules(
+        requests: readonly { session: string; receipt?: ScheduleReceipt }[],
+        timeoutMs: number,
+      ) {
+        const scope = wire.account(session);
+        const accountId = scope?.get('accountId');
+        const organizationId = scope?.get('organizationId');
+        const workspaceId = scope?.get('workspaceId');
+        check(
+          requests.every((request) => idPattern.test(request.session)) &&
+            (engine === 'native-dsh' ||
+              (accountId && organizationId && workspaceId && target.personId)),
+          'schedule-read-scope-unconfirmed',
+        );
+        check(!scheduleBatch, 'schedule-read-already-active');
+        check(!closing, 'schedule-read-context-closing');
+        const id = randomUUID();
+        let dispatch:
+          Extract<ScheduleBrowserMark, { kind: 'dispatch' }> | undefined;
+        const settled = new Map<number, BrowserScheduleRead>();
+        const errors = new Map<
+          number,
+          Extract<ScheduleBrowserMark, { kind: 'failure' }>['read']
+        >();
+        scheduleBatch = {
+          id,
+          receive(mark) {
+            if (mark.kind === 'dispatch') dispatch = mark;
+            else if (mark.kind === 'failure') errors.set(mark.index, mark.read);
+            else settled.set(mark.index, mark.read);
+          },
+        };
+        let interrupted: string | undefined;
+        let interruptedAt: number | undefined;
+        let closeUnconfirmed = false;
+        try {
+          await withBrowserDeadline(
+            cancel,
+            AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+            () =>
+              (scheduleBinding ??= page.exposeBinding(
+                '__bench42ScheduleRead',
+                ({ frame }, batchId: string, mark: ScheduleBrowserMark) => {
+                  if (
+                    frame === page.mainFrame() &&
+                    scheduleBatch?.id === batchId
+                  )
+                    scheduleBatch.receive(mark);
+                },
+              )),
+          );
+          const cutoff = AbortSignal.any([
+            signal,
+            AbortSignal.timeout(timeoutMs + 2000),
+          ]);
+          await withBrowserDeadline(cancel, cutoff, () =>
+            page.evaluate(
+              async ({
+                origin,
+                engine,
+                roots,
+                accountId,
+                organizationId,
+                workspaceId,
+                personId,
+                timeoutMs,
+                id,
+              }) => {
+                if (location.origin !== origin)
+                  throw Error('BENCH_SCHEDULE_ORIGIN');
+                const method = 'schedule/list';
+                const starts: number[] = [];
+                const pending = roots.map(async (root, index) => {
+                  const rpcId = crypto.randomUUID();
+                  const envelope = JSON.stringify({
+                    type: 'client-request',
+                    method,
+                    rpcId,
+                    payload: { args: { request: { sessionId: root } } },
+                  });
+                  const allrice = engine === 'allrice';
+                  const deadline = AbortSignal.timeout(timeoutMs);
+                  const started = performance.now();
+                  const startedEpochMs = performance.timeOrigin + started;
+                  starts.push(startedEpochMs);
+                  let failure: string | undefined;
+                  let failedEpochMs: number | undefined;
+                  let rows: unknown;
+                  try {
+                    const response = await fetch(
+                      allrice
+                        ? '/api/v1/d-entry/account/rpc'
+                        : '/api/' + method,
+                      {
+                        method: 'POST',
+                        redirect: 'error',
+                        cache: 'no-store',
+                        credentials: 'same-origin',
+                        signal: deadline,
+                        headers: {
+                          'content-type': 'application/json',
+                          ...(allrice && {
+                            'x-allrice-organization-id': organizationId!,
+                            'x-allrice-workspace-id': workspaceId!,
+                            'x-allrice-expected-viewer-id': personId!,
+                          }),
+                        },
+                        body: allrice
+                          ? JSON.stringify({
+                              accountId,
+                              endpoint: method,
+                              envelope,
+                            })
+                          : envelope,
+                      },
+                    );
+                    if (!response.ok) {
+                      failure = 'schedule-read-http-' + response.status;
+                      failedEpochMs =
+                        performance.timeOrigin + performance.now();
+                      await window.__bench42ScheduleRead(id, {
+                        kind: 'failure',
+                        index,
+                        read: {
+                          failure,
+                          failedEpochMs,
+                          startedEpochMs,
+                        },
+                      });
+                      await response.arrayBuffer();
+                    } else {
+                      const frame = await response.json();
+                      if (
+                        frame?.type === 'server-response' &&
+                        frame.rpcId === rpcId &&
+                        frame.result?.ok === true
+                      )
+                        rows = frame.result.value;
+                      else failure = 'schedule-read-rpc-unconfirmed';
+                    }
+                  } catch {
+                    failure ??= deadline.aborted
+                      ? 'timeout'
+                      : 'schedule-read-transport-unconfirmed';
+                  }
+                  const elapsedMs = performance.now() - started;
+                  const endedEpochMs = startedEpochMs + elapsedMs;
+                  await window.__bench42ScheduleRead(id, {
+                    kind: 'settled',
+                    index,
+                    read: {
+                      rows,
+                      failure,
+                      failedEpochMs: failure
+                        ? (failedEpochMs ?? endedEpochMs)
+                        : undefined,
+                      elapsedMs,
+                      startedEpochMs,
+                      endedEpochMs,
+                    },
+                  });
+                });
+                // All fetches begin in this one task, before any response continuation.
+                await window.__bench42ScheduleRead(id, {
+                  kind: 'dispatch',
+                  starts,
+                  throughEpochMs: performance.timeOrigin + performance.now(),
+                });
+                await Promise.all(pending);
+              },
+              {
+                origin,
+                engine,
+                roots: requests.map((request) => request.session),
+                accountId,
+                organizationId,
+                workspaceId,
+                personId: target.personId,
+                timeoutMs,
+                id,
+              },
+            ),
+          );
+        } catch (error) {
+          interrupted = failureCode(error);
+          interruptedAt = Date.now();
+          try {
+            await close();
+          } catch {
+            closeUnconfirmed = true;
+          }
+        } finally {
+          scheduleBatch = undefined;
+        }
+        const reads = requests.map(
+          ({ session, receipt }, index): ScheduleRead | undefined => {
+            const read = settled.get(index);
+            if (!read) {
+              const reported = errors.get(index);
+              const startedEpochMs =
+                reported?.startedEpochMs ?? dispatch?.starts[index];
+              return startedEpochMs === undefined
+                ? undefined
+                : {
+                    startedEpochMs,
+                    activeThroughEpochMs: dispatch?.throughEpochMs,
+                    failure:
+                      reported?.failure ??
+                      interrupted ??
+                      'schedule-read-observation-incomplete',
+                    failedEpochMs:
+                      reported?.failedEpochMs ?? interruptedAt ?? Date.now(),
+                  };
+            }
+            const { rows, ...interval } = read;
+            if (interval.failure) return interval;
+            let failure: string;
+            if (!receipt) failure = 'schedule-receipt-binding-unconfirmed';
+            else if (Date.parse(receipt.scheduledAt) <= interval.endedEpochMs)
+              failure = 'schedule-due-before-verification';
+            else {
+              try {
+                return {
+                  ...interval,
+                  count: verifyScheduleList(rows, session, receipt),
+                };
+              } catch (error) {
+                failure = failureCode(error);
+              }
+            }
+            return {
+              ...interval,
+              failure,
+              failedEpochMs: interval.endedEpochMs,
+            };
+          },
+        );
+        return { reads, interruption: interrupted, closeUnconfirmed };
+      },
       async prepare(
         prompt: string,
         expected: string,
         createRoot: boolean,
         evidence: PreparationEvidence,
+        delaySeconds?: number,
       ) {
         await withBrowserDeadline(
           cancel,
@@ -643,18 +986,22 @@ export async function openLane(
           }
           await send.evaluate(
             (button, config) => window.__bench42Paint.arm(button, config),
-            { session: bound, expected },
+            {
+              session: bound,
+              expected,
+              ...(delaySeconds !== undefined && { schedule: schedule.title }),
+            },
           );
         });
-        const attempt = wire.begin(bound, prompt, expected);
-        const marks = async (
-          deadline: AbortSignal,
-        ): Promise<BrowserMarks | undefined> => {
-          const turn = attempt.turn;
-          const dom = await withBrowserDeadline(cancel, deadline, () =>
-            page.evaluate((turn) => window.__bench42Paint.read(turn), turn),
-          );
-          if (!dom) return;
+        const attempt = wire.begin(bound, prompt, expected, delaySeconds);
+        let lastPaint: Paint | undefined;
+        let paintTurn: number | undefined;
+        const snapshot = (): BrowserMarks | undefined => {
+          if (!lastPaint) return;
+          const dom = lastPaint;
+          const paintBound =
+            paintTurn !== undefined && paintTurn === attempt.turn;
+          const painted = paintBound ? dom.finishedPaintMs : undefined;
           const terminal =
             attempt.endedEpochMs === undefined
               ? undefined
@@ -663,29 +1010,54 @@ export async function openLane(
           const sent = attempt.promptSent;
           return {
             ...dom,
+            firstTextMs: paintBound ? dom.firstTextMs : undefined,
+            finishedPaintMs: painted,
+            ...(attempt.schedule && {
+              schedule: {
+                ...(attempt.schedule.receipt &&
+                  attempt.schedule.epochMs !== undefined && {
+                    receipt: {
+                      ...attempt.schedule.receipt,
+                      toolCallId: attempt.schedule.callId!,
+                      elapsedMs: attempt.schedule.epochMs - dom.actionEpochMs,
+                    },
+                  }),
+                paintedMs: paintBound ? dom.schedulePaintedMs : undefined,
+              },
+            }),
             promptEpochMs:
               sent && sent.requestId === attempt.requestId
                 ? sent.epochMs
                 : undefined,
-            nativeTurnBound: turn !== undefined,
+            nativeTurnBound: attempt.turn !== undefined,
             nativeTerminalMonoMs: attempt.endedMonoMs,
             nativeTerminalElapsedMs: terminal,
             finishedMs:
-              attempt.error ||
-              dom.finishedPaintMs === undefined ||
-              terminal === undefined
+              attempt.error || painted === undefined || terminal === undefined
                 ? undefined
-                : Math.max(dom.finishedPaintMs, terminal),
+                : Math.max(painted, terminal),
             ackMs:
               attempt.ackConfirmed && ack && ack.requestId === attempt.requestId
                 ? ack.epochMs - dom.actionEpochMs
                 : undefined,
           };
         };
+        const marks = async (deadline: AbortSignal) => {
+          const turn = attempt.turn;
+          const dom = await withBrowserDeadline(cancel, deadline, () =>
+            page.evaluate((turn) => window.__bench42Paint.read(turn), turn),
+          );
+          if (dom) {
+            lastPaint = dom;
+            paintTurn = turn;
+          }
+          return snapshot();
+        };
         return {
           attempt,
           session: bound,
           marks,
+          snapshot,
           click: (timeoutMs: number) => send.click({ timeout: timeoutMs }),
           async end() {
             wire.end();
