@@ -1284,13 +1284,22 @@ suite('short reads on real PostgreSQL', () => {
       for (const name of [first, next]) {
         await admin`create schema ${admin(name)}`;
         await admin`create table ${admin(name)}.person_virtual_machines (
-          person_id uuid, gateway_ports integer[]
+          person_id uuid, gateway_ports integer[], last_activity_at timestamptz default now(),
+          stopped_at timestamptz, idle_since timestamptz, activity_observed_at timestamptz
         )`;
       }
       await expect(store.read(randomUUID(), signal)).resolves.toBeNull();
       await admin`drop schema ${admin(first)} cascade`;
       schema = next;
       await expect(store.read(randomUUID(), signal)).resolves.toBeNull();
+      const personId = randomUUID();
+      await admin`insert into ${admin(next)}.person_virtual_machines
+        (person_id, gateway_ports) values (${personId}, array[6123,6124])`;
+      await expect(
+        PostgresPersonVmStore.withDedicatedReads(() =>
+          store.read(personId, signal),
+        ),
+      ).resolves.toMatchObject({ gatewayPorts: [6123, 6124] });
     } finally {
       try {
         await admin`drop schema if exists ${admin(first)}, ${admin(next)} cascade`;
@@ -1815,6 +1824,37 @@ suite('short reads on real PostgreSQL', () => {
       } finally {
         await admin.end({ timeout: 2 });
       }
+    }
+  });
+
+  it('cancels a cold dedicated reader without starting type discovery', async () => {
+    const proxy = await pauseStatement(
+      fixtureUrl(),
+      (sql) => sql.includes('pg_catalog.pg_type') || sql === 'begin read only',
+    );
+    const source = postgres(proxy.endpoint.href, { max: 1 });
+    const caller = new AbortController();
+    const cancelled = Error('quit before the dedicated BEGIN acknowledgement');
+    const outcome = PostgresPersonVmStore.readDedicatedSql(
+      source.options,
+      caller.signal,
+      (sql) => sql.begin('read only', readOnlyProbe),
+    ).catch((error: unknown) => error);
+    try {
+      const firstStatement = await Promise.race([
+        proxy.statement,
+        outcome.then(() => {
+          throw Error('Dedicated reader stopped before its first statement');
+        }),
+      ]);
+      expect(firstStatement).toBe('begin read only');
+      caller.abort(cancelled);
+      await expect(outcome).resolves.toBe(cancelled);
+      await proxy.released;
+      expect(proxy.accepted).toHaveBeenCalledOnce();
+    } finally {
+      caller.abort(cancelled);
+      await Promise.all([outcome, source.end({ timeout: 0 }), proxy.close()]);
     }
   });
 

@@ -106,7 +106,7 @@ export function createAccountUpgradeReaders(
         const { value } = await read(
           () =>
             PostgresPersonVmStore.readDedicatedSql(
-              createDedicatedDatabase(database),
+              database.options,
               signal,
               find,
             ),
