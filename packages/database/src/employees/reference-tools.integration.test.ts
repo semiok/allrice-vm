@@ -119,6 +119,8 @@ suite('R3 actual-read receipts and private Run authority', () => {
       origin: { kind: 'tool', toolName: 'workspace.reference.search' },
       runId: run.scope.runId,
       generationId: run.runtime.generationId,
+      jobId: run.worker.jobId,
+      workerId: run.worker.workerId,
       citation: {
         reference: saved.pin,
         locator: { start: 6000, end: text.length },
@@ -135,7 +137,11 @@ suite('R3 actual-read receipts and private Run authority', () => {
         })
       ).modelContent,
     );
-    expect(reread.citation.id).toBe(first[0]!.receiptId);
+    expect(reread).toMatchObject({
+      ...saved.pin,
+      content: '差旅上限九百元。',
+      citation: { id: first[0]!.receiptId },
+    });
     expect(await receipts(run)).toEqual(first);
     const next = JSON.parse(
       (
@@ -146,11 +152,23 @@ suite('R3 actual-read receipts and private Run authority', () => {
         })
       ).modelContent,
     );
-    expect(next.citation.referenceLabel).toBe('R2');
-    expect(await receipts(run)).toHaveLength(2);
-    expect((await receipts(run))[1]!.origin).toEqual({
-      kind: 'tool',
-      toolName: 'workspace.reference.read',
+    const recorded = await receipts(run);
+    expect(recorded).toHaveLength(2);
+    const directContent = text.slice(0, 100);
+    expect(next).toMatchObject({
+      ...saved.pin,
+      content: directContent,
+      citation: { id: recorded[1]!.receiptId, referenceLabel: 'R2' },
+    });
+    expect(recorded[1]).toMatchObject({
+      origin: { kind: 'tool', toolName: 'workspace.reference.read' },
+      runId: run.scope.runId,
+      generationId: run.runtime.generationId,
+      jobId: run.worker.jobId,
+      workerId: run.worker.workerId,
+      citation: { reference: saved.pin, locator: { start: 0, end: 100 } },
+      contentChecksum:
+        'sha256:' + createHash('sha256').update(directContent).digest('hex'),
     });
     expect(JSON.stringify([found, reread, next])).not.toContain('file:');
     expect(reread.fileName).toBe('差旅规定.txt');
@@ -240,6 +258,9 @@ suite('R3 actual-read receipts and private Run authority', () => {
 
   it('rejects forged owner, Run, generation, lease and source pins without appending evidence', async () => {
     const saved = await x.publish('私有范围测试政策');
+    const privateSource = await x.publish('发布者私有资料。', {
+      audience: { scope: 'personal', departmentIds: [] },
+    });
     const run = await x.run();
     for (const scope of [
       { ...run.scope, ownerId: randomUUID() },
@@ -272,12 +293,15 @@ suite('R3 actual-read receipts and private Run authority', () => {
         saved.pin,
       ),
     ).rejects.toMatchObject({ code: 'EMPLOYEE_CONTENT_UNAVAILABLE' });
-    await expect(
-      invoke(run, 'workspace.reference.read', {
-        ...saved.pin,
-        digest: 'sha256:' + 'f'.repeat(64),
-      }),
-    ).rejects.toMatchObject({ code: 'REFERENCE_UNAVAILABLE' });
+    const wrongHash = 'sha256:' + 'f'.repeat(64);
+    for (const pin of [
+      privateSource.pin,
+      { ...saved.pin, digest: wrongHash },
+      { ...saved.pin, checksum: wrongHash },
+    ])
+      await expect(
+        invoke(run, 'workspace.reference.read', pin),
+      ).rejects.toMatchObject({ code: 'REFERENCE_UNAVAILABLE' });
     expect(await receipts(run)).toEqual([]);
   }, 120000);
 

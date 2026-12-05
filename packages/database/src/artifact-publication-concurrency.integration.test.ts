@@ -161,10 +161,14 @@ suite(
       };
     }
 
-    async function settleCanceled(f: Awaited<ReturnType<typeof setup>>) {
+    async function settleCanceled(
+      f: Awaited<ReturnType<typeof setup>>,
+      leaseToken = f.worker.leaseToken,
+    ) {
       // The actual terminal transaction must reject a late successful handler.
       await completeJob({
         ...f.worker,
+        leaseToken,
         result: { text: 'synthetic late success, never an accepted outcome' },
       });
       const [run] =
@@ -212,6 +216,26 @@ suite(
       const dashboard = await readOrganizationDashboard(admin, f.org);
       expect(dashboard.work).toMatchObject({ completed: 0, canceled: 1 });
       expect(dashboard.deliverables.availableSeries).toBe(artifacts.length);
+    }
+
+    async function captureExecution(f: Awaited<ReturnType<typeof setup>>) {
+      const [job] = await fixture.db<{ attempt: number }[]>`
+        select attempt from allrice_jobs where id=${f.worker.jobId}`;
+      return {
+        jobId: f.worker.jobId,
+        workerId: f.worker.workerId,
+        leaseToken: f.worker.leaseToken,
+        attempt: job!.attempt,
+      };
+    }
+
+    async function publicationEffects(f: Awaited<ReturnType<typeof setup>>) {
+      const [counts] = await fixture.db`select
+        (select count(*)::int from allrice_deliverable_versions where organization_id=${f.org} and workspace_id=${f.workspace}) versions,
+        (select count(*)::int from allrice_workbench_artifacts where run_id=${f.rootRunId}) artifacts,
+        (select count(*)::int from allrice_storage_objects where organization_id=${f.org} and workspace_id=${f.workspace}) objects,
+        (select count(*)::int from allrice_audit_events where organization_id=${f.org} and workspace_id=${f.workspace} and action='artifact.published') publications`;
+      return counts;
     }
 
     async function seedArtifact(
@@ -669,6 +693,71 @@ suite(
       );
     });
 
+    it('rejects stale or mismatched publication leases before writing immutable bytes', async () => {
+      const f = await setup();
+      const originating = await captureExecution(f);
+      const put = vi.fn(f.storage.put.bind(f.storage));
+      const storage = storageWithPut(f.storage, put);
+      const before = await publicationEffects(f);
+      const current = { ...originating, leaseToken: randomUUID() };
+      await fixture.db`update allrice_jobs set lease_token=${current.leaseToken} where id=${current.jobId}`;
+
+      for (const expectedExecution of [
+        originating,
+        { ...current, attempt: current.attempt + 1 },
+        { ...current, attempt: -1 },
+        { ...current, leaseToken: '' },
+        { ...current, leaseToken: 'not-a-uuid' },
+        { ...current, workerId: randomUUID() },
+        { ...current, jobId: randomUUID() },
+      ])
+        await expect(
+          publishWorkbenchArtifact(
+            { ...f.input, expectedExecution },
+            storage,
+            fixture.db,
+          ),
+        ).rejects.toMatchObject({ code: 'run_unavailable' });
+
+      expect(put).not.toHaveBeenCalled();
+      expect(await publicationEffects(f)).toEqual(before);
+      const published = await publishWorkbenchArtifact(
+        { ...f.input, expectedExecution: current },
+        storage,
+        fixture.db,
+      );
+      expect(put).toHaveBeenCalledOnce();
+      expect(published.object.immutable).toBe(true);
+      expect(await readArtifactBytes(storage, published.object)).toEqual(
+        f.input.bytes,
+      );
+    });
+
+    it('rolls back a publication when its locked lease expires during real storage IO', async () => {
+      const f = await setup();
+      const expectedExecution = await captureExecution(f);
+      const before = await publicationEffects(f);
+      const put = vi.fn<StoragePort['put']>(async (object, stream) => {
+        await f.storage.put(object, stream);
+        // Database time can expire even while publication holds FOR SHARE.
+        await fixture.db`select pg_sleep(greatest(0,extract(epoch from (lease_expires_at-clock_timestamp())))+0.05)
+          from allrice_jobs where id=${f.worker.jobId}`;
+      });
+      await fixture.db`update allrice_jobs set lease_expires_at=clock_timestamp()+interval '5 seconds'
+        where id=${f.worker.jobId}`;
+
+      await expect(
+        publishWorkbenchArtifact(
+          { ...f.input, expectedExecution },
+          storageWithPut(f.storage, put),
+          fixture.db,
+        ),
+      ).rejects.toMatchObject({ code: 'run_unavailable' });
+      expect(put).toHaveBeenCalledOnce();
+      expect(await f.storage.exists(put.mock.calls[0]![0])).toBe(false);
+      expect(await publicationEffects(f)).toEqual(before);
+    }, 120000);
+
     it('atomically rolls back a business composition after artifact registration and rechecks cached replay before returning it', async () => {
       const f = await setup(['browser.workspace']);
       const previous = await publishWorkbenchArtifact(
@@ -1030,74 +1119,120 @@ suite(
       expect(await f.storage.exists(artifact.object)).toBe(true);
     });
 
-    it('delivery.publication-recovery.v1: lost commit response preserves actual bytes and same callId recovers once, including after cancellation', async () => {
-      const f = await setup();
-      let loseReply = true;
-      const observed = new Proxy(fixture.db, {
-        get(target, key) {
-          if (key !== 'begin') return Reflect.get(target, key, target);
-          return async (body: (tx: TransactionSql) => Promise<unknown>) => {
-            const committed = await target.begin(body);
-            if (loseReply) {
-              loseReply = false;
-              throw Object.assign(
-                Error('synthetic reply lost after actual commit'),
-                { code: 'ECONNRESET' },
-              );
-            }
-            return committed;
-          };
-        },
-      });
-      const storage = {
-        put: vi.fn(f.storage.put.bind(f.storage)),
-        get: f.storage.get.bind(f.storage),
-        exists: f.storage.exists.bind(f.storage),
-        delete: vi.fn(f.storage.delete.bind(f.storage)),
-      };
-      await expect(
-        publishWorkbenchArtifact(f.input, storage, observed),
-      ).rejects.toMatchObject({ code: 'ECONNRESET' });
-      expect(storage.delete).not.toHaveBeenCalled();
-      const artifact = await publishWorkbenchArtifact(
-        f.input,
-        storage,
-        observed,
-      );
-      expect(storage.put).toHaveBeenCalledTimes(1);
-      expect(
-        Buffer.from(await readArtifactBytes(storage, artifact.object)),
-      ).toEqual(f.input.bytes);
-      expect(
-        await fixture.db`select version_id from allrice_workbench_artifacts where run_id=${f.rootRunId}`,
-      ).toHaveLength(1);
-      await expect(
-        publishWorkbenchArtifact(
-          {
-            ...f.input,
-            bytes: Buffer.from('different bytes with the same identity'),
+    it.each([false, true])(
+      'delivery.publication-recovery.v1: lost commit response preserves bytes and recovers once after cancellation (captured execution: %s)',
+      async (capture) => {
+        const f = await setup();
+        const execution = capture ? await captureExecution(f) : undefined;
+        const input = execution
+          ? { ...f.input, expectedExecution: execution }
+          : f.input;
+        const changed = {
+          ...input,
+          bytes: Buffer.from('different bytes with the same identity'),
+        };
+        let loseReply = true;
+        const observed = new Proxy(fixture.db, {
+          get(target, key) {
+            if (key !== 'begin') return Reflect.get(target, key, target);
+            return async (body: (tx: TransactionSql) => Promise<unknown>) => {
+              const committed = await target.begin(body);
+              if (loseReply) {
+                loseReply = false;
+                throw Object.assign(
+                  Error('synthetic reply lost after actual commit'),
+                  { code: 'ECONNRESET' },
+                );
+              }
+              return committed;
+            };
           },
+        });
+        const storage = {
+          put: vi.fn(f.storage.put.bind(f.storage)),
+          get: f.storage.get.bind(f.storage),
+          exists: f.storage.exists.bind(f.storage),
+          delete: vi.fn(f.storage.delete.bind(f.storage)),
+        };
+        await expect(
+          publishWorkbenchArtifact(input, storage, observed),
+        ).rejects.toMatchObject({ code: 'ECONNRESET' });
+        expect(storage.delete).not.toHaveBeenCalled();
+        const artifact = await publishWorkbenchArtifact(
+          input,
           storage,
           observed,
-        ),
-      ).rejects.toMatchObject({ code: 'idempotency_conflict' });
-      await cancelRun(f.requestContext, f.workspace, f.rootRunId, {
-        reason: 'isolated cancellation after confirmed commit',
-      });
-      await settleCanceled(f);
-      const recovered = await publishWorkbenchArtifact(
-        f.input,
-        storage,
-        observed,
-      );
-      expect(recovered.id).toBe(artifact.id);
-      expect(recovered.object.checksum).toBe(artifact.object.checksum);
-      expect(storage.put).toHaveBeenCalledTimes(1);
-      expect(storage.delete).not.toHaveBeenCalled();
-      expect(
-        await fixture.db`select id from allrice_deliverable_versions where object_id=${artifact.object.id}`,
-      ).toHaveLength(1);
-    });
+        );
+        expect(storage.put).toHaveBeenCalledTimes(1);
+        expect(
+          Buffer.from(await readArtifactBytes(storage, artifact.object)),
+        ).toEqual(f.input.bytes);
+        expect(
+          await fixture.db`select version_id from allrice_workbench_artifacts where run_id=${f.rootRunId}`,
+        ).toHaveLength(1);
+        await expect(
+          publishWorkbenchArtifact(changed, storage, observed),
+        ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+        const committed = await publicationEffects(f);
+        async function verifyReplay() {
+          const recovered = await publishWorkbenchArtifact(
+            input,
+            storage,
+            observed,
+          );
+          expect(recovered.id).toBe(artifact.id);
+          expect(recovered.object.checksum).toBe(artifact.object.checksum);
+          await expect(
+            publishWorkbenchArtifact(changed, storage, observed),
+          ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+          expect(await publicationEffects(f)).toEqual(committed);
+          expect(storage.put).toHaveBeenCalledTimes(1);
+          expect(storage.delete).not.toHaveBeenCalled();
+        }
+        let currentLease = f.worker.leaseToken;
+        if (execution) {
+          currentLease = randomUUID();
+          await fixture.db`update allrice_jobs set lease_token=${currentLease}, attempt=attempt+1
+          where id=${execution.jobId}`;
+        }
+        await cancelRun(f.requestContext, f.workspace, f.rootRunId, {
+          reason: 'isolated cancellation after confirmed commit',
+        });
+        if (execution) {
+          const [draining] =
+            await fixture.db`select status, worker_id, lease_token, attempt,
+            cancel_requested_at is not null as cancel_requested
+            from allrice_jobs where id=${execution.jobId}`;
+          expect(draining).toMatchObject({
+            status: 'running',
+            worker_id: execution.workerId,
+            lease_token: currentLease,
+            attempt: execution.attempt + 1,
+            cancel_requested: true,
+          });
+          await verifyReplay();
+        }
+        await settleCanceled(f, currentLease);
+        await verifyReplay();
+        await expect(
+          publishWorkbenchArtifact(
+            { ...input, callId: randomUUID() },
+            storage,
+            observed,
+          ),
+        ).rejects.toMatchObject({ code: 'run_unavailable' });
+        await fixture.db`update allrice_memberships set active=false where id=${f.membership}`;
+        await expect(
+          publishWorkbenchArtifact(input, storage, observed),
+        ).rejects.toMatchObject({ code: 'identity_denied' });
+        expect(await publicationEffects(f)).toEqual(committed);
+        expect(storage.put).toHaveBeenCalledTimes(1);
+        expect(storage.delete).not.toHaveBeenCalled();
+        expect(
+          await fixture.db`select id from allrice_deliverable_versions where object_id=${artifact.object.id}`,
+        ).toHaveLength(1);
+      },
+    );
 
     it.each([false, true])(
       'marks a SQL-aborted publication only after cleanup is confirmed (cleanup fails=%s)',

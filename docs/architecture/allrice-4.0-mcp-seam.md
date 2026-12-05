@@ -71,24 +71,21 @@ CallToolResultSchema 保原生 text/image/resource/structuredContent，不替业
 
 身份工具只输出 personId/organizationId/workspaceId/employeeInstanceId 的展示投影，不能授权。登录 RequestContext.sessionId 与 AllRice thread、DSH native session 不混用。host binding 固定企业、本人、workspace、员工实例、thread、DSH instance/profile/session、executionGeneration；guest 无权通过 arguments/header 选择其中任何一项。host.current 的 requestId 仅为不可信关联选择器，gateway 必须从自己受管映射解析 nativeCallRef。调用前后须保持同一 call/config revision；变化时不披露旧结果。
 
-## 公开符号 allowlist 与既有合同映射
+## C12 旧适配器退役与现行合同
 
-这些是已批准三 Port 的 **M1 子集与 legacy 迁移适配**，不是整个 proposed Port 已完成。worker 只从 `@allrice/database` 导入以下符号；原有 barrel 的其他导出没有因此成为跨模块许可。
+显式 3.x MCP service、三个数据库适配工厂及其两个类型已退役。当前 4.0 MCP 服务沿用 SDK 注册、受管调用和现权复核。`createBusinessRuntimeCaller`、`employee-memory-port` 导出与历史 3.x Run 的业务原语继续对各自调用方提供原合同。
 
-| 允许符号/方法                                                                 | input/result/error 与实际 owner 原语                                                                                                                                                                                          |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LegacyMcpExecution`                                                          | host-only 真 3.x ExecutionContext、session 与精确 worker/job/lease/attempt；schema parse 不认证，实际原语查持久权威。不能标成 4.0。                                                                                           |
-| `createLegacyEnterpriseMaterialsMcpPort().readExact`                          | ReferenceReadInputSchema → executeEmployeeReferenceTool 的原 modelContent（实际正文、精确 source/revision/manifest digest/file checksum、committed citation ID）。不新造 receipt；完整 ReferenceRead 仍在 owner 真实 ledger。 |
-| `createLegacyEmployeeMemoryMcpPort().readOrdinal`                             | MemoryOrdinalInputSchema → readRunMemoryOrdinal 的原 renderMemoryDetailV2 文本。issued pin、revision/pairDigest、active/current scope、真实 UTF-8 budget 均由原服务核验；MCP 不添加猜测的结构化 pin/hash。                    |
-| `PreparedMcpDeliverable`、`createLegacyDeliverablesMcpPort().publishPrepared` | host-only 真实生成 bytes、既有 source/Office receipt → publishWorkbenchArtifact 的真实 immutable object/series/version/receipt。返回 persisted normalized object.checksum，不把输入 hash 当落库 hash；不降为 user-upload。    |
+| 业务原语                       | 权威记录                                                                   |
+| ------------------------------ | -------------------------------------------------------------------------- |
+| `executeEmployeeReferenceTool` | 精确资料版本、正文、摘要及校验和，引用回执带 Run、世代、Job、Worker 归因。 |
+| `readRunMemoryOrdinal`         | 已签发 ordinal、记忆版本、当前作用域和实际 UTF-8 支出。                    |
+| `publishWorkbenchArtifact`     | 不可变字节、版本、发布回执及当前 Run/Job 权限。                            |
 
-公开 schema 全沿 `@allrice/contracts` ApiVersion=v1、ContractVersion=1、CompatibilityPolicy rolling [1]；业务记忆为既有 V2 schema，原生 DSH 为当前单代。ReferenceReadSchema 强制 Run/generation/job/worker，RunMemoryContextV2StateSchema 强制 issued pins/预算，WorkbenchArtifact publisher 强制当前 Run/call；没有为 4.0 伪造这些字段。真实源码基线 `ec13399e7abcff68a6fae419c46a5c61a64f214e`；新增符号的固定 SHA/tree 由任务最终回执绑定。
+公开 schema 继续使用 `@allrice/contracts` 的版本约定。4.0 server 拒绝走 3.x 适配协议，原生绑定使用自己的执行世代。历史 Run 的资料回执、记忆 V2 已签发 pin 与预算、成果发布权限由上表中的业务原语校验。
 
-`createLegacyAllriceMcpServices` 明确声明 3.x，并校验 host person/org/workspace/employee/thread/native instance/profile/session/call 与实际 gateway execution 关联一致。4.0 server 不发布或调用 3.x adapter。默认 inline provider 仅绑定已有 markdown/text/html/json 生成路径；Office/python/转换和 changeset provider 未接时返回既有 DEPENDENCY_UNAVAILABLE，不伪造 Office 质量。模型 input 沿现 workspace.export.create JSON Schema；prepared bytes、host quality stamp、worker 和外发批准不入 guest schema。
+成果发布事务在首次写入和提交前复核当前 Run、Job 和租约。调用方传入 `expectedExecution` 时，还逐项比对 Job、Worker、token 和 attempt。`FOR SHARE` 串行化租约轮换，持锁期间租约到期会回滚未提交的版本与审计。主库确认新对象未登记后才尝试删除，主库不可查或删除失败时保留私有对象等待对账。同 Run、call 和请求摘要的提交回执仍可在运行取消后按现权对账。换摘要会发生幂等冲突，撤权会拒绝回读。
 
-成果 owner 从本次 host authority 强制捕获 `expectedExecution` 的 worker/job/leaseToken/attempt，prepared 类型不能携带或覆盖它。既有 publisher 的三个事务检查点在首次 storage.put 前及提交前校验精确租约，保持原 `FOR SHARE` 锁；锁前换租约会拒绝，锁后轮换被串行化，真实时间到期仍会回滚新版本。该参数仅供受管接缝使用，原调用不传时语义不变。既有同 Run+call+requestDigest receipt 分支仍先查当前资源权限、恢复已提交版本，允许原执行取消后对账；异 digest 拒绝，不把恢复权限当成新发布权限。
-
-业务错误保留现有 code/message/retryable，通过原生 isError 返回：DataAccessError 映射既有 ApiErrorSchema 对应码；MemoryContextError、ReferenceRuntimeError、EmployeeRuntimeContentError、ArtifactReviewError 沿现有具名工具错误投影；ReferenceSelectionUnavailableError 沿 ReferenceSelectionErrorSchema，ID 限本次输入。已确认 publication rollback 才映射 TOOL_PUBLICATION_ROLLED_BACK/retryable；未知 SQL/transport 错误不暴露 stack/SQL，也不伪造失败效果或自动重试。
+MCP server 保留业务回调返回的 `CallToolResult`。抛出的错误通过 `ApiErrorSchema` 或 `ReferenceSelectionErrorSchema` 校验后以原生 `isError` 返回，资料选择错误的 ID 限本次输入；其余业务异常返回脱敏的 `InternalError`。普通 Run 的 `tool-broker/handlers/delivery.ts` 将允许重试的 `ArtifactPublicationRollbackError` 映射为 `TOOL_PUBLICATION_ROLLED_BACK`，由工具代理提供该转换。
 
 ## 取消、关闭、恢复与占位
 
@@ -100,11 +97,9 @@ owner 配置/撤权变更调用原生 notifyCatalogChanged；即使客户端刷�
 
 ## 验证与剩余绑定
 
-新增单文件 SDK 协议测试覆盖缺失 carrier、3.x/4.0 拒绝、身份/路由与 call/config 切换、guest 权限字段、旧目录撤权、原生 cancel/close/drain、原生错误。新增 DB suite 使用明确 3.x gateway fixture，走 SDK → 新公开 owner 适配 → 实际 PG 服务与 storage：资料真实正文/pin/receipt、私有/撤权/改 hash、记忆 issued ordinal/预算/失效 lease、成果 immutable 字节/hash/版本/幂等冲突、实际存储写取消后收敛。没有调用模型、VM 或共享 Dev。
+`allrice-server.test.ts` 保留 4.0 世代拒绝、身份和调用关联、撤权及 SDK 取消和关闭收敛。`employee-memory-services.test.ts` 校验真实执行身份后才委派给记忆所有者。`allrice-mcp-deliverable-read.integration.test.ts` 保留 MCP 交付读取的跨主体拒绝、引用精确版本及取消回归。
 
-成果租约回归还覆盖同 worker 的 token 轮换、错误 attempt、空/无效 token、worker/job 与 context 不符、真实生成等待期间换租约，以及持锁 storage IO 等待时真实 lease 到期后无新增版本/publication audit 且私有 blob 清理。已提交 receipt 在换租约并取消后可恢复，异内容仍冲突、新 call 仍拒绝，撤销当前成员资格后恢复也拒绝。这些用例由最终 SHA 的根线门禁执行，源码断言本身不是通过证据。
-
-DB suite 由 ALLRICE_RUN_DB_INTEGRATION 开启，CI 文件责任登记为 db；现有 fixture 初始化/每项 timeout 保持 120000ms，清理 30000ms。直接影响既有回归：native-client.test.ts、employees/reference-tools.integration.test.ts、run-memory-index.integration.test.ts、artifact-publication-concurrency.integration.test.ts；未改下载/版本读取链。重门禁和独审由 root 绑定最终 SHA 执行，不能把 skip/fixture 当生产通过。
+显式 3.x MCP 夹具的业务断言由现行 PostgreSQL 测试承接。`employees/reference-tools.integration.test.ts` 覆盖精确 pin、正文、引用回执及私有资料和换租约拒绝。`run-memory-index.integration.test.ts`、`memory-context-store.integration.test.ts` 覆盖记忆预算、跨主体拒绝、取消、回滚及历史读回。`artifact-publication-concurrency.integration.test.ts` 覆盖 Worker 租约轮换、调用归因、实际存储写入中租约到期、取消、幂等恢复与事务回滚。这些实库用例继续由 `ALLRICE_RUN_DB_INTEGRATION` 启用。
 
 仍待 271 受管 MCP 连接到可信当前身份、native call/root/撤权的公开映射；273 currentScope/currentModuleQualification/currentContentAuthority 与 builtin release/binding；281/283 所属业务的 4.0 receipt/memory issued pins+budget/publisher carrier。代际类型回交不关闭这些生产映射缺口。274 历史快照不是这些业务账本 owner，本卡不扩其表。旧文档的 gateway executionBinding/nativeCallContext 是 proposed 名称，不是本片已实现的 model gateway 导出。四段 instructions、逐实际父/子 request token/schema/Skill 证据属于 MET-273/285 装配，本卡没有实际模型请求，不能声称已验 ≤2048 token。
 
