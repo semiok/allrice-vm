@@ -910,31 +910,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(response.statusCode).toBe(200);
         call = reserve.mock.lastCall![0];
         attached.redeem!(call, signal);
-        const frames = await gateway
-          .collect(gateway.input(signal))
-          .catch((error: unknown) => {
-            if (
-              revoked &&
-              error instanceof TypeError &&
-              error.cause &&
-              typeof error.cause === 'object' &&
-              'code' in error.cause &&
-              error.cause.code === 'UND_ERR_SOCKET'
-            )
-              return [];
-            throw error;
-          });
-        if (revoked && frames.length)
-          expect(frames).toEqual([
-            expect.objectContaining({
+        const frames: Awaited<ReturnType<typeof gateway.collect>> = [];
+        try {
+          for await (const frame of gateway.adapter.stream(
+            gateway.input(signal),
+          )) {
+            frames.push(frame);
+            if (frame.type === 'text-delta') await report?.();
+          }
+          if (revoked) {
+            expect(frames).toMatchObject([
+              {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: { code: 'AUTHORIZATION_DENIED' },
+                },
+              },
+            ]);
+          } else {
+            expect(frames.at(-1)).toMatchObject({
               type: 'finish',
-              reason: expect.objectContaining({
-                kind: expect.stringMatching(/^(error|aborted)$/),
-              }),
-            }),
-          ]);
-        for (const frame of frames)
-          if (frame.type === 'text-delta') await report?.();
+              reason: { kind: 'stop' },
+            });
+          }
+        } catch (error) {
+          if (
+            !revoked ||
+            !(error instanceof TypeError) ||
+            !error.cause ||
+            typeof error.cause !== 'object' ||
+            !('code' in error.cause) ||
+            error.cause.code !== 'UND_ERR_SOCKET'
+          )
+            throw error;
+          expect(frames).toEqual([]);
+        }
         model.startStep();
         return frames;
       },

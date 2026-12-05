@@ -867,6 +867,8 @@ it
     let hideWriteCarrierReceipt = false;
     let createSchedule = outcome === 'lost schedule receipt';
     const lostScheduleReceipt = Error('Schedule receipt was lost');
+    const updateReturned = latch();
+    const releaseUpdate = latch();
     const scheduleReturned = latch();
     const releaseSchedule = latch();
     const createTransport = NativeTransport.nativeWebTransport;
@@ -879,6 +881,13 @@ it
         vi.spyOn(transport, 'readUnaryReply').mockImplementation(
           async (...args) => {
             const reply = await unary(...args);
+            if (
+              outcome === 'lost schedule receipt' &&
+              args[0] === 'schedule/update'
+            ) {
+              updateReturned.resolve();
+              await releaseUpdate.promise;
+            }
             if (dropScheduleReceipt && args[0] === 'schedule/delete') {
               expect(
                 serverResponseSchema.parse(JSON.parse(reply)).result,
@@ -1178,10 +1187,58 @@ it
           const previous = catalog.find(
             ({ sessionId: owner }) => owner === sessionId,
           );
-          if (!previous) throw Error('Missing original native reminder');
-          const schedule = previous.id;
+          if (previous?.kind !== 'after')
+            throw Error('Missing original native reminder');
+          const {
+            id: schedule,
+            kind,
+            title,
+            prompt,
+            afterSeconds,
+            scheduledAt,
+          } = previous;
+          const guard = () => f.owner.scheduleWriteGuard(sessionId, [schedule]);
+          const beforeUpdate = guard();
+          expect(beforeUpdate()).toBe(true);
+          const updated = f.owner.runSchedule(
+            'schedule/update',
+            {
+              request: {
+                id: schedule,
+                sessionId,
+                expected: {
+                  id: schedule,
+                  kind,
+                  title,
+                  prompt,
+                  afterSeconds,
+                  scheduledAt,
+                },
+                title: 'Updated native reminder',
+              },
+            },
+            async (active) => active.throwIfAborted(),
+            signal,
+          );
+          let pendingUpdate!: () => boolean;
+          try {
+            await waitForPromptFact(
+              Promise.race([updateReturned.promise, updated]),
+              signal,
+            );
+            pendingUpdate = guard();
+            expect(pendingUpdate()).toBe(false);
+          } finally {
+            releaseUpdate.resolve();
+          }
+          await expect(updated).resolves.toMatchObject({
+            ok: true,
+            value: { updated: true },
+          });
+          expect(beforeUpdate()).toBe(false);
+          expect(pendingUpdate()).toBe(false);
           dropScheduleReceipt = true;
-          const beforeWrite = f.owner.scheduleWriteGuard(sessionId, [schedule]);
+          const beforeWrite = guard();
           expect(beforeWrite()).toBe(true);
           const edited = f.owner.runSchedule(
             'schedule/delete',
