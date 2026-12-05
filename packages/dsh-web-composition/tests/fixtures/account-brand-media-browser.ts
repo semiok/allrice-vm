@@ -390,9 +390,12 @@ export async function measureAccountBrandMediaOpen(
               )
             )
               shellMs ??= elapsed;
-            const paintedThread = visible(ready)?.closest<HTMLElement>(
+            const readyPanel = visible(ready);
+            const paintedThread = readyPanel?.closest<HTMLElement>(
               '[data-employee-brand-media-ready]',
             )?.dataset.employeeBrandMediaThread;
+            if (readyPanel && paintedThread !== to.threadId)
+              return reject(Error('BrandMedia painted the wrong conversation'));
             const root = current(to);
             if (
               shellMs !== undefined &&

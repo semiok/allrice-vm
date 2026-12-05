@@ -8354,6 +8354,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               benchmarkOwner = brandMediaBenchmark
                 ? await openBrandMediaBenchmarkOwner({
                     db,
+                    vm: aiRunner.vm,
                     host: hostKey,
                     jobId,
                     context,

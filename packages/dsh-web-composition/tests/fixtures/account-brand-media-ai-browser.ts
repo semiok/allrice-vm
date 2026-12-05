@@ -48,6 +48,7 @@ export async function openBrandMediaAiBrowserRunner(input: {
   type Gate = { release: () => void; done: Promise<void> };
   const gates = new Map<string, Gate>();
   return {
+    vm: relay.vm,
     async start(
       context: RequestContext,
       ticket: BrandMediaAiTicket,

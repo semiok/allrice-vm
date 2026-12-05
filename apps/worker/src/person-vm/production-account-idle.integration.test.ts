@@ -460,8 +460,11 @@ suite('production account idle ownership', () => {
             probes: [
               (active: AbortSignal) =>
                 nativeDocument.assertCurrent(context, active),
+              checkDocument,
               (active: AbortSignal) =>
-                assembly.runningControl(host, active, { host, jobId }, true),
+                assembly.runningControl(host, active, undefined, true),
+              (active: AbortSignal) =>
+                control.get(host, jobId, active, { shortRead: true }),
             ],
           },
         ]) {

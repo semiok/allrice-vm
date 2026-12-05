@@ -9,9 +9,8 @@ import {
   readDEntryEmployeeSessionOrigin,
 } from '@allrice/database';
 import {
-  PersonVmService,
   PostgresPersonVmStore,
-  type PersonVmEgressReceipt,
+  type PersonVmService,
 } from '@allrice/person-vm';
 import { expect, vi } from 'vitest';
 import {
@@ -22,15 +21,14 @@ import {
   createStageAAccountRuntime,
   type StageAAccountGuestControl,
 } from '../../../../apps/worker/src/native-web/account-runtime';
-import { createProductionPersonVmAuthority } from '../../../../apps/worker/src/person-vm/production-authority';
 import {
   createDedicatedDatabase,
   type getDatabase,
 } from '../../../database/src/core/client';
-import { harness } from '../../../person-vm/src/test-support';
 
 export async function openBrandMediaBenchmarkOwner(input: {
   db: ReturnType<typeof getDatabase>;
+  vm: PersonVmService;
   host: DEntryAccountHostKey;
   jobId: string;
   context: RequestContext;
@@ -42,8 +40,6 @@ export async function openBrandMediaBenchmarkOwner(input: {
 }) {
   const { db, host, jobId, context, initial, roots, signal } = input;
   const store = new PostgresPersonVmStore(() => createDedicatedDatabase(db));
-  const vm = harness(store);
-  const authority = createProductionPersonVmAuthority(signal);
   const unused = async (): Promise<never> => {
     throw Error('BrandMedia benchmark must reuse the running fixture Host');
   };
@@ -127,41 +123,19 @@ export async function openBrandMediaBenchmarkOwner(input: {
   const owner = createStageAAccountWorkbenchOwner({
     runtime: {
       ...runtime,
-      service: new PersonVmService({
-        ...vm.options,
-        authority: authority.authority,
-      }),
+      service: input.vm,
     },
     lifetime: signal,
     openCarrier: input.openCarrier,
   });
-  let egress: PersonVmEgressReceipt | undefined;
-  let receiptInstalled = false;
   const close = async () => {
     try {
       await owner.close();
     } finally {
-      try {
-        await runtime.close();
-        await authority.close();
-      } finally {
-        if (egress)
-          await vm.egress.revoke(egress, 'stop', new AbortController().signal);
-        if (receiptInstalled)
-          await db`update person_virtual_machines set egress_receipt='{}'::jsonb
-            where vm_id=${host.vmId} and person_id=${host.personId}`;
-      }
+      await runtime.close();
     }
   };
   try {
-    egress = await vm.egress.prepare(
-      host,
-      { gatewayPorts: [38_990], mount: '/synthetic/' + host.vmId },
-      signal,
-    );
-    await db`update person_virtual_machines set egress_receipt=${db.json(egress)}
-      where vm_id=${host.vmId} and person_id=${host.personId}`;
-    receiptInstalled = true;
     const boot = await owner.bootstrap(
       context,
       {

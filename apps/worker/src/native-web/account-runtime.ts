@@ -708,7 +708,7 @@ export function createStageAAccountRuntime(input: {
       busy = error;
     }
     const readHost = () => store.read(binding.personId);
-    const row = await (observe
+    const row = await (readOptions?.shortRead
       ? PostgresPersonVmStore.withProofReadSignal(
           binding.personId,
           signal,
