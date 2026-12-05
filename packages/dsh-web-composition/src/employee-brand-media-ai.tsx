@@ -7,6 +7,8 @@ import { EmployeeBrandMediaRequestError } from './employee-brand-media-client';
 import { BrandMediaButton as Button } from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
+type ImageInput = Extract<BrandMediaAiInput, { operation: 'image' }>;
+
 export function brandMediaAiActive(run: BrandMediaAiRun) {
   return (
     run.state === 'queued' ||
@@ -56,17 +58,31 @@ export function useBrandMediaAiRuns(
   const [runs, setRuns] = useState<BrandMediaAiRun[]>([]);
   const [readError, setReadError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [unknownImages, setUnknownImages] = useState<
+    ReadonlyMap<string, ImageInput>
+  >(new Map());
   const currentRuns = useRef<BrandMediaAiRun[]>([]);
   const version = useRef(0);
   const reading = useRef<Promise<void> | undefined>(undefined);
-  const unconfirmed = useRef(new Set<string>());
+  const unconfirmed = useRef(new Map<string, BrandMediaAiInput>());
   const applied = useRef(new Set<string>());
   const request = useRef(false);
   const reconcile = useCallback(
     (receipts: readonly BrandMediaAiRun[]) => {
       const changed: BrandMediaAiInput[] = [];
       for (const run of receipts) {
-        if (unconfirmed.current.delete(run.input.requestId)) setActionError('');
+        if (unconfirmed.current.delete(run.input.requestId)) {
+          setActionError('');
+          if (run.input.operation === 'image') {
+            const { articleId, requestId } = run.input;
+            setUnknownImages((images) => {
+              if (images.get(articleId)?.requestId !== requestId) return images;
+              const updated = new Map(images);
+              updated.delete(articleId);
+              return updated;
+            });
+          }
+        }
         if (run.state !== 'succeeded' && run.state !== 'conflict') continue;
         const key = run.id + ':' + run.state;
         if (applied.current.has(key)) continue;
@@ -101,7 +117,11 @@ export function useBrandMediaAiRuns(
         setRuns(result);
         setReadError('');
       } catch (cause) {
-        if (before === version.current) failure(cause);
+        if (
+          cause instanceof EmployeePluginUnavailableError ||
+          before === version.current
+        )
+          failure(cause);
       } finally {
         reading.current = undefined;
       }
@@ -123,19 +143,29 @@ export function useBrandMediaAiRuns(
   const pending = runs.some(brandMediaAiActive);
   const uncertain = runs.some(({ state }) => state === 'uncertain');
   useEffect(() => {
-    if (!enabled || (!pending && !uncertain)) return;
+    if (!enabled || (!pending && !uncertain && !unknownImages.size)) return;
     const timer = window.setInterval(
       () => void refresh(),
       pending ? 1500 : 5000,
     );
     return () => window.clearInterval(timer);
-  }, [enabled, pending, uncertain, refresh]);
+  }, [enabled, pending, uncertain, unknownImages.size, refresh]);
 
   async function change(
     action: () => Promise<BrandMediaAiRun>,
     input?: BrandMediaAiInput,
   ) {
     if (!enabled || request.current) return false;
+    if (
+      input?.operation === 'image' &&
+      [...unconfirmed.current.values()].some(
+        (prior) =>
+          prior.operation === 'image' &&
+          prior.articleId === input.articleId &&
+          prior.requestId !== input.requestId,
+      )
+    )
+      return false;
     request.current = true;
     setActionError('');
     try {
@@ -152,20 +182,29 @@ export function useBrandMediaAiRuns(
       return true;
     } catch (cause) {
       if (!signal.aborted) {
+        if (cause instanceof EmployeePluginUnavailableError) {
+          unavailable();
+          return false;
+        }
         if (input) {
           if (
             cause instanceof EmployeeBrandMediaRequestError &&
             cause.status === 409
           )
             reload([input]);
-          else unconfirmed.current.add(input.requestId);
+          else if (!(
+            cause instanceof EmployeeBrandMediaRequestError &&
+            cause.status < 500
+          )) {
+            unconfirmed.current.set(input.requestId, input);
+            if (input.operation === 'image')
+              setUnknownImages((images) =>
+                new Map(images).set(input.articleId, input),
+              );
+          }
         }
         setActionError(
-          cause instanceof EmployeePluginUnavailableError
-            ? '当前对话已切换，请重新打开品牌自媒体。'
-            : cause instanceof Error
-              ? cause.message
-              : '无法提交生成请求。',
+          cause instanceof Error ? cause.message : '无法提交生成请求。',
         );
       }
       // An already running GET may have started before the write. Read once
@@ -181,6 +220,7 @@ export function useBrandMediaAiRuns(
     error: actionError || readError,
     refresh,
     reconcile,
+    unknownImages,
     start: (input: BrandMediaAiInput) =>
       change(() => write((current) => current.startAi(input)), input),
     cancel: (id: string) =>
@@ -194,11 +234,12 @@ export function useBrandMediaArticleReceipts(
   articleId: string | undefined,
   unavailable: () => void,
   reconcile: (receipts: readonly BrandMediaAiRun[]) => void,
+  observedImage?: string,
 ) {
   const [attempt, setAttempt] = useState(0);
   const request = useMemo(
-    () => ({ articleId, attempt, client, signal }),
-    [articleId, attempt, client, signal],
+    () => ({ articleId, attempt, client, signal, observedImage }),
+    [articleId, attempt, client, signal, observedImage],
   );
   const [receipt, setReceipt] = useState<{
     request: typeof request;
@@ -224,7 +265,12 @@ export function useBrandMediaArticleReceipts(
           timer = setTimeout(() => void read(id), 5_000);
       } catch (cause) {
         if (active.aborted) return;
-        if (cause instanceof EmployeePluginUnavailableError) unavailable();
+        if (
+          cause instanceof EmployeePluginUnavailableError ||
+          (cause instanceof EmployeeBrandMediaRequestError &&
+            [403, 404, 409, 410].includes(cause.status))
+        )
+          unavailable();
         else setReceipt({ request });
       }
     }
@@ -308,9 +354,11 @@ export function BrandMediaAiStatus({
 export function BrandMediaAiHistory({
   articleId,
   client,
+  unavailable,
 }: {
   articleId: string;
   client: BrandMediaClient;
+  unavailable: () => void;
 }) {
   const [history, setHistory] = useState<BrandMediaAiRun[]>();
   const [next, setNext] = useState<string>();
@@ -325,8 +373,11 @@ export function BrandMediaAiHistory({
         before ? [...(existing ?? []), ...batch] : batch,
       );
       setNext(batch.length === 10 ? batch.at(-1)?.id : undefined);
-    } catch {
-      setError(true);
+    } catch (cause) {
+      setHistory(undefined);
+      setNext(undefined);
+      if (cause instanceof EmployeePluginUnavailableError) unavailable();
+      else setError(true);
     } finally {
       setBusy(false);
     }

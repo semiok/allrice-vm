@@ -413,20 +413,6 @@
 }
 .notice,
 .ai-status {
-  margin: 8px 14px;
-  padding: 8px 10px;
-  border-radius: var(--dsw-radius-sm);
-}
-.error,
-.ai-status {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.notice,
-.ai-status {
   background: var(--dsw-alias-bg-layer-1);
 }
 .ai-status {

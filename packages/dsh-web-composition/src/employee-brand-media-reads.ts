@@ -82,9 +82,14 @@ export function createBrandMediaReads(
     : panel.signal;
   const resourceKeys = new Map<
     string,
-    { group: BrandMediaReadGroup; name: string; params: ResourceParams }
+    {
+      group: BrandMediaReadGroup;
+      name: string;
+      params: ResourceParams;
+      articleId?: string;
+    }
   >();
-  const uncachedReads = new Map<BrandMediaReadGroup, AbortController>();
+  const uncachedReads = new Map<string, AbortController>();
   const authority = [
     grant.release.digest,
     grant.employee?.versionId ?? null,
@@ -144,24 +149,26 @@ export function createBrandMediaReads(
   ) {
     const active = AbortSignal.any([signal, reader]);
     active.throwIfAborted();
+    const name = `brand-media.${group}`;
+    const params = [...authority, ...args];
+    const key = JSON.stringify([name, ...params]);
+    resourceKeys.set(key, {
+      group,
+      name,
+      params,
+      articleId: group === 'article' ? String(args[0]) : undefined,
+    });
     if (!queries) {
-      let generation = uncachedReads.get(group);
+      let generation = uncachedReads.get(key);
       if (!generation) {
         generation = new AbortController();
-        uncachedReads.set(group, generation);
+        uncachedReads.set(key, generation);
       }
       const current = AbortSignal.any([active, generation.signal]);
       const value = await read(current);
       current.throwIfAborted();
       return value;
     }
-    const name = `brand-media.${group}`;
-    const params = [...authority, ...args];
-    resourceKeys.set(JSON.stringify([name, ...params]), {
-      group,
-      name,
-      params,
-    });
     const value = await queries.fetch({
       resource: name,
       params,
@@ -198,23 +205,26 @@ export function createBrandMediaReads(
         return client.read(input, active);
       });
     },
-    async invalidate(groups: readonly BrandMediaReadGroup[]) {
+    async invalidate(
+      groups: readonly BrandMediaReadGroup[],
+      articleIds?: ReadonlySet<string>,
+    ) {
       if (groups.includes('context')) contextSeed = false;
       if (groups.includes('calendar')) calendarSeed = false;
       if (signal.aborted) return;
-      if (!queries) {
-        for (const group of groups) {
-          const generation = uncachedReads.get(group);
-          uncachedReads.delete(group);
-          generation?.abort();
-        }
-        return;
-      }
       const retire: Promise<void>[] = [];
-      for (const [key, { group, name, params }] of resourceKeys) {
-        if (!groups.includes(group)) continue;
+      for (const [key, { group, name, params, articleId }] of resourceKeys) {
+        if (
+          !groups.includes(group) ||
+          (articleId && articleIds && !articleIds.has(articleId))
+        )
+          continue;
         resourceKeys.delete(key);
-        retire.push(queries.invalidate(name, ...params));
+        if (queries) retire.push(queries.invalidate(name, ...params));
+        else {
+          uncachedReads.get(key)?.abort();
+          uncachedReads.delete(key);
+        }
       }
       await Promise.all(retire);
     },

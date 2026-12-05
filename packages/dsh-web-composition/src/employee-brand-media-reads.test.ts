@@ -147,6 +147,46 @@ it('does not reuse revoked, previous-root, other-employee or other-document data
   expect(first.fetcher).toHaveBeenCalledOnce();
 });
 
+it.each([true, false])(
+  'retires only the article named by a write receipt, with query scope %s',
+  async (useQueries) => {
+    const { reads, fetcher } = fixture('document-1', useQueries).start();
+    const signal = new AbortController().signal;
+    const callbacks: ((value: Response) => void)[] = [];
+    fetcher.mockImplementation(
+      () => new Promise((resolve) => callbacks.push(resolve)),
+    );
+    const a = reads.read({ view: 'article', articleId: id(10) }, signal);
+    const b = reads.read({ view: 'article', articleId: id(11) }, signal);
+    const rejected = expect(a).rejects.toBeDefined();
+    expect(callbacks).toHaveLength(2);
+    await reads.invalidate(['article'], new Set([id(10)]));
+    expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(fetcher.mock.calls[1]?.[1]?.signal?.aborted).toBe(false);
+    const article = {
+      id: id(11),
+      topicId: id(12),
+      workspaceId: scope.workspaceId,
+      instanceId: scope.employeeInstanceId,
+      title: '第二篇稿件',
+      revision: 1,
+      createdAt: '2026-12-04T00:00:00.000Z',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+      requirements: '',
+      body: null,
+      references: [],
+      images: [],
+      publication: { state: 'draft', schedule: null, links: null },
+    };
+    callbacks[0]!(
+      Response.json({ view: 'article', article: { ...article, id: id(10) } }),
+    );
+    callbacks[1]!(Response.json({ view: 'article', article }));
+    await rejected;
+    await expect(b).resolves.toEqual({ view: 'article', article });
+  },
+);
+
 it.each([
   ['scope withdrawal', true],
   ['write invalidation on the query scope', true],

@@ -5,11 +5,19 @@ import {
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaArticle } from '@allrice/contracts';
-import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import {
+  createEmployeePanelsHttpClient,
+  EmployeePanelsHttpError,
+} from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { ReferenceSelectionUnavailableError } from '../../../apps/web/lib/chatflow/reference-selection';
 import type { ArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
 import { NativeDocumentPreview } from '../../../apps/web/app/chatflow/native-document-preview';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
-import type { createEmployeeBrandMediaClient } from './employee-brand-media-client';
+import {
+  EmployeeBrandMediaRequestError,
+  type createEmployeeBrandMediaClient,
+} from './employee-brand-media-client';
+import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 import {
   BrandMediaButton as Button,
   BrandMediaDialog,
@@ -59,30 +67,80 @@ function BrandMediaPdfPreview({
   );
 }
 type FilePin = { objectId: string; checksum: string };
-type Asset = { label: string } & (
-  FilePin | { revisionId: string; sourceId: string }
-);
+type AssetPin = FilePin | { revisionId: string; sourceId: string };
+type Asset = { label: string } & AssetPin;
+const emptyAccess = { epoch: 0, denied: false };
+const pinKey = (file: AssetPin) =>
+  'objectId' in file
+    ? file.objectId + ':' + file.checksum
+    : file.sourceId + ':' + file.revisionId;
 
-export function useBrandMediaFileAccess(signal: AbortSignal) {
-  const [epochs, setEpochs] = useState<Record<string, number>>({});
-  const observed = useRef(epochs);
-  const key = ({ objectId, checksum }: FilePin) => objectId + ':' + checksum;
-  return {
-    epoch(file: FilePin) {
-      return epochs[key(file)] ?? 0;
-    },
-    verify(file: FilePin, epoch: number) {
+export function useBrandMediaFileAccess(
+  signal: AbortSignal,
+  unavailable: () => void,
+) {
+  const [pins, setPins] = useState<Record<string, typeof emptyAccess>>({});
+  const current = useRef(pins);
+  const verify = useCallback(
+    (file: AssetPin, epoch: number) => {
       signal.throwIfAborted();
-      if ((observed.current[key(file)] ?? 0) !== epoch)
+      if ((current.current[pinKey(file)] ?? emptyAccess).epoch !== epoch)
         throw Error('这份文件的读取已失效，请重试。');
     },
-    retire(file: FilePin, expected: number) {
-      if (signal.aborted) return;
-      const id = key(file);
-      if ((observed.current[id] ?? 0) !== expected) return;
-      observed.current = { ...observed.current, [id]: expected + 1 };
-      setEpochs(observed.current);
+    [signal],
+  );
+  const read = useCallback(
+    async <T,>(
+      file: AssetPin,
+      epoch: number,
+      operation: () => Promise<T>,
+      reauthorize = false,
+    ) => {
+      const key = pinKey(file);
+      const isCurrent = () =>
+        (current.current[key] ?? emptyAccess).epoch === epoch;
+      try {
+        verify(file, epoch);
+        const value = await operation();
+        verify(file, epoch);
+        if (reauthorize && current.current[key]?.denied) {
+          current.current = {
+            ...current.current,
+            [key]: { epoch, denied: false },
+          };
+          setPins(current.current);
+        }
+        return value;
+      } catch (error) {
+        if (!signal.aborted) {
+          if (
+            error instanceof EmployeePluginUnavailableError ||
+            (error instanceof EmployeePanelsHttpError && error.status === 401)
+          )
+            unavailable();
+          else if (
+            isCurrent() &&
+            (error instanceof ReferenceSelectionUnavailableError ||
+              ((error instanceof EmployeePanelsHttpError ||
+                error instanceof EmployeeBrandMediaRequestError) &&
+                [403, 404, 409, 410].includes(error.status)))
+          ) {
+            current.current = {
+              ...current.current,
+              [key]: { epoch: epoch + 1, denied: true },
+            };
+            setPins(current.current);
+          }
+        }
+        throw error;
+      }
     },
+    [signal, unavailable, verify],
+  );
+  return {
+    read,
+    verify,
+    snapshot: (file: AssetPin) => pins[pinKey(file)] ?? emptyAccess,
   };
 }
 
@@ -107,30 +165,34 @@ export function BrandMediaReadError({
 
 export function useBrandMediaAsset(
   client: BrandMediaClient,
-  file: BrandMediaArticle['body'],
+  file: FilePin | null,
+  access: ReturnType<typeof useBrandMediaFileAccess>,
 ) {
   const objectId = file?.objectId;
   const checksum = file?.checksum;
-  const key = file
-    ? `${file.objectId}:${file.versionId}:${file.checksum}`
-    : null;
-  const [body, setBody] = useState<{ key: string; text: string }>();
+  const { denied, epoch } = file ? access.snapshot(file) : emptyAccess;
+  const key = file ? pinKey(file) + ':' + epoch : null;
+  const { read } = access;
+  const [record, setRecord] = useState<{
+    key: string;
+    preview: ArtifactPreview;
+  }>();
   useEffect(() => {
-    if (!key || !objectId || !checksum) return;
+    if (!key || !objectId || !checksum || denied) return;
     const abort = new AbortController();
-    void client
-      .fileInfo({ objectId, checksum })
-      .then(() => client.previewFile(objectId, undefined, abort.signal))
+    void read({ objectId, checksum }, epoch, async () => {
+      await client.fileInfo({ objectId, checksum }, abort.signal);
+      return client.previewFile(objectId, undefined, abort.signal);
+    })
       .then((preview) => {
-        if (!abort.signal.aborted && preview.kind === 'text')
-          setBody({ key, text: preview.text });
+        if (!abort.signal.aborted) setRecord({ key, preview });
       })
       .catch(() => {
         // The exact authorized preview remains available as a file action.
       });
     return () => abort.abort();
-  }, [client, key, objectId, checksum]);
-  return body?.key === key ? body?.text : undefined;
+  }, [client, key, objectId, checksum, denied, epoch, read]);
+  return !denied && record?.key === key ? record?.preview : undefined;
 }
 
 export function BrandMediaFiles({
@@ -191,7 +253,6 @@ export function BrandMediaFiles({
       client={client}
       source={source}
       signal={signal}
-      epoch={'objectId' in file ? access.epoch(file) : 0}
       access={access}
     />
   );
@@ -206,17 +267,12 @@ export function BrandMediaFiles({
                 key={file.objectId + ':' + file.checksum}
                 className={css['image-card']}
               >
-                {access.epoch(file) ? (
-                  <div className={css['image-preview']}>
-                    <small>{label}</small>
-                  </div>
-                ) : (
-                  <BrandMediaThumbnail
-                    client={client}
-                    file={file}
-                    label={label}
-                  />
-                )}
+                <BrandMediaThumbnail
+                  client={client}
+                  file={file}
+                  label={label}
+                  access={access}
+                />
                 {row({ ...file, label: '配图' })}
               </div>
             );
@@ -232,33 +288,18 @@ function BrandMediaThumbnail({
   client,
   file,
   label,
+  access,
 }: {
   client: BrandMediaClient;
   file: BrandMediaArticle['images'][number]['file'];
   label: string;
+  access: ReturnType<typeof useBrandMediaFileAccess>;
 }) {
-  const { objectId, checksum } = file;
-  const [preview, setPreview] =
-    useState<Extract<ArtifactPreview, { kind: 'image' }>>();
-  useEffect(() => {
-    const active = new AbortController();
-    void client
-      .fileInfo({ objectId, checksum })
-      .then(() => client.previewFile(objectId, undefined, active.signal))
-      .then((value) => {
-        if (
-          !active.signal.aborted &&
-          value.kind === 'image' &&
-          ['image/png', 'image/jpeg', 'image/webp'].includes(value.mediaType)
-        )
-          setPreview(value);
-      })
-      .catch(() => undefined);
-    return () => active.abort();
-  }, [client, objectId, checksum]);
+  const preview = useBrandMediaAsset(client, file, access);
   return (
     <div className={css['image-preview']}>
-      {preview ? (
+      {preview?.kind === 'image' &&
+      ['image/png', 'image/jpeg', 'image/webp'].includes(preview.mediaType) ? (
         <img
           src={`data:${preview.mediaType};base64,${preview.base64}`}
           alt={label}
@@ -276,7 +317,6 @@ function BrandMediaFileRow({
   source,
   scope,
   signal,
-  epoch,
   access,
 }: {
   file: Asset;
@@ -284,14 +324,17 @@ function BrandMediaFileRow({
   source: ReturnType<typeof createEmployeePanelsHttpClient>;
   scope: EmployeePluginPanel['scope'];
   signal: AbortSignal;
-  epoch: number;
   access: ReturnType<typeof useBrandMediaFileAccess>;
 }) {
   const objectId = 'objectId' in file ? file.objectId : undefined;
   const checksum = 'checksum' in file ? file.checksum : undefined;
   const revisionId = 'revisionId' in file ? file.revisionId : undefined;
   const sourceId = 'sourceId' in file ? file.sourceId : undefined;
-  const [name, setName] = useState(file.label);
+  const { denied, epoch } = access.snapshot(file);
+  const { read } = access;
+  const [nameRecord, setName] = useState<{ epoch: number; name: string }>();
+  const name =
+    !denied && nameRecord?.epoch === epoch ? nameRecord.name : file.label;
   const [record, setRecord] = useState<{
     epoch: number;
     preview: ArtifactPreview;
@@ -302,90 +345,119 @@ function BrandMediaFileRow({
   const [error, setError] = useState('');
   const previewTrigger = useRef<HTMLButtonElement>(null);
   const readName = useCallback(
-    () =>
-      objectId && checksum
-        ? client.fileInfo({ objectId, checksum }).then((meta) => meta.fileName)
-        : revisionId && sourceId
-          ? source
-              .selectMaterial(
-                { workspaceId: scope.workspaceId, revisionId },
-                signal,
-              )
-              .then((meta) =>
-                meta.viewerId === scope.personId &&
-                meta.workspaceId === scope.workspaceId &&
-                meta.selection.revisionId === revisionId &&
-                meta.selection.sourceId === sourceId
-                  ? meta.selection.fileName
-                  : null,
-              )
-          : Promise.resolve(null),
-    [client, objectId, checksum, revisionId, sourceId, source, scope, signal],
+    async (active: AbortSignal) => {
+      if (objectId && checksum)
+        return read(
+          { objectId, checksum },
+          epoch,
+          async () =>
+            (await client.fileInfo({ objectId, checksum }, active)).fileName,
+        );
+      if (!revisionId || !sourceId) throw Error('无法读取这份文件。');
+      return read({ revisionId, sourceId }, epoch, async () => {
+        const meta = await source.selectMaterial(
+          { workspaceId: scope.workspaceId, revisionId },
+          active,
+        );
+        if (
+          meta.viewerId !== scope.personId ||
+          meta.workspaceId !== scope.workspaceId ||
+          meta.selection.revisionId !== revisionId ||
+          meta.selection.sourceId !== sourceId
+        )
+          throw new EmployeePanelsHttpError(403, '无法读取这份文件。');
+        return meta.selection.fileName;
+      });
+    },
+    [
+      client,
+      objectId,
+      checksum,
+      revisionId,
+      sourceId,
+      source,
+      scope,
+      epoch,
+      read,
+    ],
   );
   useEffect(() => {
-    let active = true;
-    void readName()
+    if (denied) return;
+    const active = new AbortController();
+    void readName(active.signal)
       .then((fileName) => {
-        if (active && fileName) setName(fileName);
+        if (!active.signal.aborted) setName({ epoch, name: fileName });
       })
       .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [readName]);
+    return () => active.abort();
+  }, [denied, epoch, readName]);
 
   async function readFile(
     page?: { source?: boolean; offset?: number },
     readSignal = signal,
   ) {
-    if ('revisionId' in file)
-      return source.previewMaterial(
-        {
-          workspaceId: scope.workspaceId,
-          revisionId: file.revisionId,
-          ...page,
-        },
-        readSignal,
-      );
-    await client.fileInfo(file);
-    const value = await client.previewFile(file.objectId, page, readSignal);
-    access.verify(file, epoch);
-    return value;
+    return read(
+      file,
+      epoch,
+      async () => {
+        if ('revisionId' in file)
+          return source.previewMaterial(
+            {
+              workspaceId: scope.workspaceId,
+              revisionId: file.revisionId,
+              ...page,
+            },
+            readSignal,
+          );
+        await client.fileInfo(file, readSignal);
+        return client.previewFile(file.objectId, page, readSignal);
+      },
+      true,
+    );
   }
 
   async function perform(action: 'preview' | 'download') {
     setError('');
     setPending(true);
     try {
-      const fileName = await readName();
-      if (!fileName) throw Error('无法读取这份文件。');
+      const fileName = await readName(signal);
       if (action === 'preview') {
         const extension = fileName.split('.').at(-1)?.toLowerCase();
         const value =
           extension && ['xlsx', 'xls', 'csv', 'tsv'].includes(extension)
-            ? { kind: 'download_only' as const, reason: '请下载查看表格原件。' }
+            ? await read(
+                file,
+                epoch,
+                async () => ({
+                  kind: 'download_only' as const,
+                  reason: '请下载查看表格原件。',
+                }),
+                true,
+              )
             : await readFile();
-        if ('objectId' in file) access.verify(file, epoch);
-        else signal.throwIfAborted();
+        access.verify(file, epoch);
+        setName({ epoch, name: fileName });
         setRecord({ epoch, preview: value });
         setOpen(true);
         return;
       }
-      let blob: Blob;
-      if ('objectId' in file) {
-        blob = await client.downloadFile(file.objectId);
-      } else {
-        blob = await source.downloadMaterial(
-          { workspaceId: scope.workspaceId, revisionId: file.revisionId },
-          signal,
-        );
-      }
-      if ('objectId' in file) access.verify(file, epoch);
-      else signal.throwIfAborted();
+      const blob = await read(
+        file,
+        epoch,
+        () =>
+          'objectId' in file
+            ? client.downloadFile(file.objectId)
+            : source.downloadMaterial(
+                { workspaceId: scope.workspaceId, revisionId: file.revisionId },
+                signal,
+              ),
+        true,
+      );
+      access.verify(file, epoch);
+      setName({ epoch, name: fileName });
       saveBrandMediaFile(blob, fileName);
     } catch (error) {
       if (!signal.aborted) {
-        if ('objectId' in file) access.retire(file, epoch);
         setOpen(false);
         setRecord(undefined);
         setError(error instanceof Error ? error.message : '无法读取这份文件。');
@@ -465,7 +537,6 @@ function BrandMediaFileRow({
                 fileName={name}
                 readPage={readFile}
                 onReadFailure={() => {
-                  if ('objectId' in file) access.retire(file, epoch);
                   setRecord(undefined);
                   setOpen(false);
                   if (!signal.aborted)

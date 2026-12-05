@@ -165,21 +165,25 @@ export function createEmployeeBrandMediaClient(
     return result.selection;
   }
 
-  async function fileInfo(file: { objectId: string; checksum: string }) {
+  async function fileInfo(
+    file: { objectId: string; checksum: string },
+    reader?: AbortSignal,
+  ) {
     const objectId = UuidSchema.parse(file.objectId);
+    const active = reader ? AbortSignal.any([signal, reader]) : signal;
     const query = new URLSearchParams({ workspaceId: scope.workspaceId });
     const result = fileMetadata.parse(
       await (
-        await call(`/api/v1/workbench/files/${objectId}?${query}`, signal)
+        await call(`/api/v1/workbench/files/${objectId}?${query}`, active)
       ).json(),
     );
-    signal.throwIfAborted();
+    active.throwIfAborted();
     if (
       result.viewerId !== scope.personId ||
       result.objectId !== objectId ||
       result.checksum !== file.checksum
     )
-      throw Error('当前版本的文件不可用。');
+      throw new EmployeeBrandMediaRequestError(409, '当前版本的文件不可用。');
     return result;
   }
 
