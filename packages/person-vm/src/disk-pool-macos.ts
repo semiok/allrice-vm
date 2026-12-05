@@ -14,7 +14,7 @@ import {
   statfs,
   unlink,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import {
   DiskPoolLedger,
