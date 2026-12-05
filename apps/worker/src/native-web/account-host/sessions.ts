@@ -61,6 +61,8 @@ export async function readCurrentAccountGuestSessionOrigin(
         transaction,
         host,
         row.employeeInstanceId,
+        false,
+        signal,
       );
     };
     const employee = await (tx ? readEmployee(tx) : db.begin(readEmployee));

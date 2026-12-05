@@ -643,7 +643,9 @@ export function createEgressGateway(
                       context,
                       binding,
                       service.id,
-                      active,
+                      // Resolution registered this exact signal as the
+                      // request's authority. The deadline fences dispatch.
+                      serviceSignal,
                     );
                   })();
                   if (resolved?.deadline) {

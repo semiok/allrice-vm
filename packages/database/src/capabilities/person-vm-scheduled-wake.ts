@@ -123,7 +123,9 @@ async function readWakeRosterEntries(
   ids: readonly string[],
   lock: boolean | 'dispatch' | 'publication',
   allowEmpty = false,
+  signal?: AbortSignal,
 ): Promise<PersonVmWebRoster | null> {
+  signal?.throwIfAborted();
   const { personId, organizationId } = binding;
   if (!ids.length && !allowEmpty) return null;
   const shareEmployee = lock === 'dispatch' || lock === 'publication';
@@ -162,6 +164,7 @@ async function readWakeRosterEntries(
           ? tx`for share of i,a,u,o,ws nowait for update of e nowait`
           : tx``
     }`;
+  signal?.throwIfAborted();
   if (rows.length !== ids.length) return null;
   if (lock) {
     // The dispatch share lock allows other current deliveries. The production
@@ -176,6 +179,7 @@ async function readWakeRosterEntries(
       join allrice_employee_instances i on i.assignment_id=a.id
       where i.id=any(${ids}::uuid[])
       order by d.id for share of d ${lockWait}`;
+    signal?.throwIfAborted();
     if (deployments.some(({ active }) => !active)) return null;
   }
   const policy = await readDEntryReleasePolicy(tx, Boolean(lock));
@@ -268,12 +272,15 @@ export async function readCurrentPersonVmWakeEmployee(
   binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   employeeInstanceId: string,
   lock: false | 'dispatch' | 'publication' = false,
+  signal?: AbortSignal,
 ) {
   const roster = await readWakeRosterEntries(
     tx,
     binding,
     [employeeInstanceId],
     lock,
+    false,
+    signal,
   );
   return roster?.entries[0] ?? null;
 }

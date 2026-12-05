@@ -23,6 +23,10 @@ import {
 import { changeSubagentPlugin } from '@allrice/database/subagent-plugin';
 import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
 import {
+  createEgressGateway,
+  type GuestEgressAccess,
+} from '@allrice/egress-gateway';
+import {
   afterAll,
   beforeAll,
   describe,
@@ -35,6 +39,7 @@ import * as database from '../../../packages/database/src/core/client.ts';
 import * as authority from '../../../packages/database/src/d-entry-authority.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
+import { admissionFixture } from '../../../packages/egress-gateway/src/admission.fixture.ts';
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createAccountHostCapabilityHandler } from '../src/native-web/account-host/capabilities.js';
 import { createAccountHostNative } from '../src/native-web/account-host/native.js';
@@ -44,6 +49,8 @@ import type {
   Entry,
 } from '../src/native-web/account-host/state.js';
 import { touchAccountToolGrants } from '../src/native-web/account-host/team-lease.js';
+import { createProductionEgressAuthority } from '../src/person-vm/production-egress-authority.js';
+import { bindProductionAccountControl } from '../src/person-vm/production-sources.js';
 
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'account read publication under a real Host writer',
@@ -242,6 +249,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         root,
         epoch,
         fixture,
+        service,
         reverse,
       };
     }
@@ -853,6 +861,84 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await Promise.allSettled([occupation, result]);
         useDatabase.mockReturnValue(f.db);
         await readDb.end({ timeout: 2 });
+      }
+    });
+
+    it('publishes exact Team and Subagent grants through real HTTP and the one-use production policy', async () => {
+      const f = await setup();
+      const active = new AbortController();
+      const egress = createProductionEgressAuthority({
+        lifetime: active.signal,
+        accountHost: true,
+        modelRoute: { provider: 'fixture', model: 'fixture' },
+        startup: { catalog: vi.fn() },
+        modelAuthority: { assertCall: vi.fn() },
+      });
+      let access!: GuestEgressAccess;
+      const gateway = createEgressGateway({
+        lifetime: active.signal,
+        authority: egress.authority,
+        vm: {
+          async assertAdmissionBinding(_context, _binding, signal) {
+            signal.throwIfAborted();
+          },
+        },
+        admission: admissionFixture(),
+        transport: {
+          read: vi.fn().mockRejectedValue(Error('Unexpected upstream')),
+        },
+        revokeModel: async () => {},
+        policy: { routes: [] },
+        services: [
+          bindProductionAccountControl(
+            f.service,
+            {
+              registerModelRead: () => () => {},
+            },
+            egress,
+          ),
+        ],
+        provisioner: {
+          endpoint: async () => ({
+            host: '127.0.0.1',
+            port: 0,
+            guestOrigin: 'http://127.0.0.1:0',
+          }),
+          async install(_binding, _mount, value) {
+            access = value;
+          },
+          remove: async () => {},
+        },
+      });
+      const receipt = await gateway.prepare(
+        f.host,
+        { mount: '/fixture', gatewayPorts: [] },
+        active.signal,
+      );
+      try {
+        for (const [command, epoch] of [
+          ['read-ant-collab-grant', f.epoch],
+          ['read-subagent-grant', '00000000-0000-4000-8000-000000000001'],
+        ]) {
+          const response = await fetch(access.origin + '/v1/account-control', {
+            method: 'POST',
+            headers: {
+              authorization: 'Bearer ' + access.capability,
+              'x-allrice-account-control': f.entry.secret,
+            },
+            body: JSON.stringify({
+              command,
+              generation: f.host.generation,
+              args: { id: f.root.nativeSessionId },
+            }),
+            signal: AbortSignal.timeout(3_000),
+          });
+          expect(response.status).toBe(200);
+          await expect(response.json()).resolves.toEqual({ epoch });
+        }
+      } finally {
+        await gateway.revoke(receipt, 'stop', active.signal);
+        active.abort();
       }
     });
 
