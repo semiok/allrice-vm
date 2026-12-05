@@ -1447,55 +1447,70 @@ suite(
       },
     );
 
-    it('refuses a pinned file whose resource access expired without changing the memory row', async () => {
-      const f = await setup();
-      const id = randomUUID();
-      await createStorageMetadata(f.context, {
-        id,
-        workspaceId: f.scope.workspaceId,
-        category: 'uploads',
-        mediaType: 'text/plain',
-        sizeBytes: 1,
-        checksum: `sha256:${'f'.repeat(64)}`,
-        visibility: 'private',
-        retentionUntil: null,
-        immutable: false,
-      });
-      await markStorageReady(f.context, id);
-      await database.db.begin((tx) =>
-        insertEmployeeMemoryPair(
-          tx,
-          f.context,
-          f.scope,
-          { summary: 'Pinned file source', details: null },
-          {
-            sourceType: 'file',
-            sourceId: id,
-            sourceLabel: 'Previously confirmed',
-            trust: 'user_confirmed',
-            confidence: 1,
-            lifecycleState: 'durable',
-            memoryClass: 'work_note',
-          },
-        ),
-      );
-      const document = await f.issue();
-      expect(document).toContain('Pinned file source');
-      await f.change({ execution_live: false, first_allowed: false });
-      expect(await f.restore()).toBe(document);
-      const before = await f.state();
-      await database.db`update allrice_storage_objects
+    it.each(['issue', 'restore'] as const)(
+      'refuses %s disclosure when a file source has expired without changing the memory row',
+      async (phase) => {
+        const f = await setup();
+        const id = randomUUID();
+        await createStorageMetadata(f.context, {
+          id,
+          workspaceId: f.scope.workspaceId,
+          category: 'uploads',
+          mediaType: 'text/plain',
+          sizeBytes: 1,
+          checksum: `sha256:${'f'.repeat(64)}`,
+          visibility: 'private',
+          retentionUntil: null,
+          immutable: false,
+        });
+        await markStorageReady(f.context, id);
+        await database.db.begin((tx) =>
+          insertEmployeeMemoryPair(
+            tx,
+            f.context,
+            f.scope,
+            { summary: 'Pinned file source', details: 'Confirmed file detail' },
+            {
+              sourceType: 'file',
+              sourceId: id,
+              sourceLabel: 'Previously confirmed',
+              trust: 'user_confirmed',
+              confidence: 1,
+              lifecycleState: 'durable',
+              memoryClass: 'work_note',
+            },
+          ),
+        );
+        if (phase === 'restore') {
+          const document = await f.issue();
+          expect(document).toContain(
+            '[1] Pinned file source\n  说明: Confirmed file detail',
+          );
+          await f.change({ execution_live: false, first_allowed: false });
+          expect(await f.restore()).toBe(document);
+        }
+        const before = await f.state();
+        await database.db`update allrice_storage_objects
         set created_at=clock_timestamp()-interval '2 minutes',
           retention_until=clock_timestamp()-interval '1 minute' where id=${id}`;
-      await expect(f.restore()).rejects.toMatchObject({
-        code: 'authorization_denied',
-      });
-      await f.change({ execution_live: true });
-      await expect(f.read(1)).rejects.toMatchObject({
-        code: 'authorization_denied',
-      });
-      expect(await f.state()).toEqual(before);
-    });
+        if (phase === 'issue') {
+          expect(before).toBeNull();
+          await expect(f.issue()).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+          expect(await f.state()).toBeNull();
+          return;
+        }
+        await expect(f.restore()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        await f.change({ execution_live: true });
+        await expect(f.read(1)).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(await f.state()).toEqual(before);
+      },
+    );
 
     it('shares root/child allowance, charges complete repeated reads and refuses the thirteenth without reset', async () => {
       const pair = { summary: '重复读取', details: '完整说明😀' },

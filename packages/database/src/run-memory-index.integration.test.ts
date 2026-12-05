@@ -602,6 +602,18 @@ suite(
       const before = await state(damaged.rootRunId);
       await fixture.db`update allrice_memory_revisions set details='incomplete replacement'
       where memory_id=${before.pins[0]!.id} and revision=1`;
+      const document = damaged.projection.employeeDocuments.memory;
+      expect(document).toContain(`  说明: ${defaultPair.details}`);
+      await expect(
+        prepareRunMemoryContext(damaged.auth, document),
+      ).rejects.toMatchObject({
+        code: 'MEMORY_CONTEXT_UNAVAILABLE',
+      });
+      await expect(
+        assertRunMemoryContextCurrent(damaged.auth.scope, document),
+      ).rejects.toMatchObject({
+        code: 'MEMORY_CONTEXT_UNAVAILABLE',
+      });
       await expect(
         readRunMemoryOrdinal(damaged.auth, { number: 1 }),
       ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });

@@ -228,7 +228,7 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
         renderNativeMemoryIndexV2([
           { summary: '财务规则', details: '内容\n限制' },
         ]),
-      ).toContain(`${name}(number) only for marked`);
+      ).toContain(`${name}(number) only if marked`);
       const result = await ctx.tools.execute({
         name: name!,
         arguments: { number: 1 },

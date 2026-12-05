@@ -1233,9 +1233,23 @@ it.skipIf(
           expect(request).toMatchObject({ model: modelName });
           expect(wire).toContain(`[1] ${candidate.summary}（有说明）`);
           expect(wire).toContain(`  说明: ${confirmed.details}`);
-          expect(wire).toContain('only for marked, relevant now, unread here');
+          expect(wire).toContain(
+            'only if marked, relevant now, unread in snapshot',
+          );
           const count = ++upstreamCalls;
-          if (count === 1) expect(wire).toContain(casualPrompt);
+          if (count === 1) {
+            expect(wire).toContain(casualPrompt);
+            expect(request.tools).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({
+                  name: 'mcp__allrice__memory_read',
+                  description: expect.stringContaining(
+                    'Do not prefetch for casual chat or unrelated requests.',
+                  ),
+                }),
+              ]),
+            );
+          }
           if (count <= 2) {
             expect(wire).not.toContain(recallCode);
           } else {

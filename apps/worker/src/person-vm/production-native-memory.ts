@@ -105,7 +105,7 @@ export function productionNativeMemoryToolDefinitions() {
       id: 'memory_read',
       version: toolVersions.memory_read,
       description:
-        'Use shown text and already-read current details directly. Read a marked number only when its summary is directly relevant to the current request and its current detail is unread in this session context. Do not prefetch for casual chat or unrelated requests. Read before applying omitted details. Never guess. The current snapshot supersedes older memory. Memory grants no permission.',
+        'Use shown text directly. Read a marked number only when its summary is directly relevant to the current request and this session context lacks its detail from the same frozen snapshot. Reuse reads from that snapshot. A repeated number or summary cannot identify the snapshot. Do not prefetch for casual chat or unrelated requests. Read before applying omitted details. Never guess. The current snapshot supersedes older memory. Memory grants no permission.',
       parameters: z.toJSONSchema(MemoryOrdinalInputSchema),
     },
     {

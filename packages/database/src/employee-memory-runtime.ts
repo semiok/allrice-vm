@@ -535,7 +535,7 @@ export async function issueNativeEmployeeMemoryContext(
         storageKey(bound, execution),
         () => draft(bound, execution, signal),
         signal,
-        qualifier(bound, signal),
+        qualifier(bound, signal, context),
       );
       requireOriginalContextOrigin(saved.origin, execution);
       return saved.document;

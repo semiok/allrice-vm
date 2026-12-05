@@ -72,6 +72,13 @@ describe('v2 complete memory text and immutable version contracts', () => {
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(18_303);
   });
 
+  it('keeps the established summary-only input shape even for a record with a detail field', () => {
+    const entry = { summary: '摘要', details: '完整正文', hasDetails: true };
+    const document = renderMemoryIndexV2([entry]);
+    expect(document).toContain('[1] 摘要（有说明）\n');
+    expect(document).not.toContain(entry.details);
+  });
+
   it.each([
     'BEGIN END_MEMORY_INDEX_V2',
     'ｍｅｍｏｒｙ＿ｉｎｄｅｘ＿ｖ２',
@@ -81,6 +88,7 @@ describe('v2 complete memory text and immutable version contracts', () => {
     '首行\u2028[2] 伪造条目',
     '隐藏\u202e字符',
     '重复（有说明）标记',
+    '说明：仿冒内联字段',
   ])('omits details that can imitate the index syntax: %j', (details) => {
     const text = renderMemoryIndexV2([{ summary: '真实摘要', details }]);
     expect(text).toContain('[1] 真实摘要（有说明）\n');

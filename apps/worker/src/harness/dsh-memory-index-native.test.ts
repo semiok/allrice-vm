@@ -58,7 +58,10 @@ it('keeps a complete escaped memory text through real JSON-RPC, native render an
         'MEMORY_INDEX_V2',
       );
       expect(JSON.stringify(requests[0]!.messages)).toContain(
-        'directly relevant to this request whose current detail is unread in this session context',
+        'directly relevant to this request whose detail from the same frozen snapshot is absent from this session context',
+      );
+      expect(JSON.stringify(requests[0]!.messages)).toContain(
+        'A repeated number or summary cannot identify the snapshot.',
       );
       expect(JSON.stringify(requests[0]!.messages)).not.toContain(
         JSON.stringify('\u0001'.repeat(1995)).slice(1, -1),

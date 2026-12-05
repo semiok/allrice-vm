@@ -740,10 +740,11 @@ it('keeps maximum V2 memory and PERSONA independent through native child, nested
   const heading = '# PERSONA.md\nPERSONA_CURRENT {{missing}}\n';
   const persona = heading + 'P'.repeat(16384 - Buffer.byteLength(heading));
   const memory = renderMemoryIndexV2(
-    Array.from({ length: 100 }, () => ({
-      summary: '🧑'.repeat(40),
-      hasDetails: true,
-    })),
+    Array.from({ length: 100 }, (_, i) =>
+      i === 0
+        ? { summary: '🧑'.repeat(40), details: 'complete' }
+        : { summary: '🧑'.repeat(40), hasDetails: true },
+    ),
   );
   const userHeading = '# USER.md\nROOT_ONLY_USER\n';
   const initial = {

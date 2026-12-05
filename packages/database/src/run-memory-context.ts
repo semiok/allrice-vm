@@ -11,7 +11,10 @@ import {
   PersonalMemoryPairSchema,
   MemoryOrdinalInputSchema,
   hasMemoryIndexReadTool,
+  hasInlineMemoryIndexDetails,
   renderMemoryDetailV2,
+  renderMemoryIndexV2,
+  type MemoryIndexPin,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
@@ -56,7 +59,7 @@ export type RunMemoryAuthority = {
  * before reading accounting; no independent scheduler, lock service or ledger. */
 async function withRun<T>(
   auth: RunMemoryAuthority,
-  read: (tx: Tx, state: unknown) => Promise<T>,
+  read: (tx: Tx, state: unknown, capabilitySnapshot: unknown) => Promise<T>,
 ) {
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     await tx`set local statement_timeout='5s'`;
@@ -70,6 +73,7 @@ async function withRun<T>(
     await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`employee-content:${who.organizationId}`},0))`;
     const [row] =
       await tx`select er.memory_context_state,er.employee_assignment_id,s.employee_instance_id,
+        er.execution_snapshot->'capabilitySnapshot' capability_snapshot,
         coalesce((er.execution_snapshot->'persona'->'source') ? 'task',false) task_source
       from allrice_employee_runs er join allrice_chat_sessions s on s.id=er.session_id
       and s.organization_id=er.organization_id and s.workspace_id=er.workspace_id and s.owner_id=er.owner_id
@@ -81,7 +85,11 @@ async function withRun<T>(
       row.employee_instance_id ?? undefined,
       tx,
     );
-    const result = await read(tx, row.memory_context_state);
+    const result = await read(
+      tx,
+      row.memory_context_state,
+      row.capability_snapshot,
+    );
     await assertMemoryWorker(tx, auth.scope, auth.worker, true);
     return result;
   }).catch((error: unknown) => {
@@ -97,20 +105,46 @@ async function save(tx: Tx, runId: string, state: RunMemoryContextV2State) {
   await tx`update allrice_employee_runs set memory_context_state=${tx.json(state)} where run_id=${runId}`;
 }
 
+function assertFrozenDocument(
+  document: string,
+  state: RunMemoryContextV2State,
+) {
+  if (
+    runtimePolicyDigest(document) !== state.initial.documentDigest ||
+    Buffer.byteLength(document, 'utf8') !== state.initial.bytes
+  )
+    return unavailable();
+}
+
+type StoredPair = { summary: string | null; details: string | null };
+
+function requirePinnedPair(row: StoredPair | undefined, pin: MemoryIndexPin) {
+  const pair = PersonalMemoryPairSchema.safeParse(row);
+  if (
+    !row ||
+    !pair.success ||
+    pair.data.summary !== row.summary ||
+    pair.data.details !== row.details ||
+    memoryPairDigest(pair.data) !== pin.pairDigest ||
+    (pair.data.details !== null) !== pin.hasDetails
+  )
+    return unavailable();
+  return pair.data;
+}
+
 /** Initial assembly is frozen once. A resumed Worker cannot reset tool spend or
  * replace selected content with a new, unaccounted set. Current auth still runs. */
 export async function prepareRunMemoryContext(
   auth: RunMemoryAuthority,
   document: string,
 ) {
-  return withRun(auth, async (tx, raw) => {
+  return withRun(auth, async (tx, raw, capabilitySnapshot) => {
     const state = parseState(raw);
-    if (
-      runtimePolicyDigest(document) !== state.initial.documentDigest ||
-      Buffer.byteLength(document, 'utf8') !== state.initial.bytes
-    )
-      return unavailable();
-    await assertMemoryIndexCurrent(tx, auth.scope, state);
+    assertFrozenDocument(document, state);
+    await assertMemoryIndexCurrent(tx, auth.scope, state, {
+      document,
+      capabilitySnapshot,
+    });
     return [];
   });
 }
@@ -119,9 +153,38 @@ async function assertMemoryIndexCurrent(
   sql: ReturnType<typeof getDatabase> | Tx,
   scope: MemoryRunScope,
   state: RunMemoryContextV2State,
+  projection?: { document: string; capabilitySnapshot: unknown },
 ) {
   const current = await memoryScopeForRun(sql, scope);
   if (!current) return unavailable();
+  if (projection && hasInlineMemoryIndexDetails(projection.document)) {
+    // Initial disclosure needs the same current source and pinned pair checks
+    // as an ordinal read. An ordinary edit still keeps the issued revision.
+    if (
+      !hasMemoryIndexReadTool({
+        capabilitySnapshot: projection.capabilitySnapshot,
+      })
+    )
+      return unavailable();
+    const pinned = await sql<(StoredPair & { id: string })[]>`
+      select m.id,r.summary,r.details from
+      unnest(${state.pins.map((pin) => pin.id)}::uuid[],
+        ${state.pins.map((pin) => pin.revision)}::integer[]) p(id,revision)
+      join allrice_memories m on m.id=p.id
+      join allrice_memory_revisions r on r.memory_id=m.id
+        and r.organization_id=m.organization_id and r.workspace_id=m.workspace_id
+        and r.revision=p.revision
+      where ${personalMemoryIndexReadPredicate(sql, current)}`;
+    const byId = new Map(
+      pinned.map(({ id, summary, details }) => [id, { summary, details }]),
+    );
+    const pairs = state.pins.map((pin) =>
+      requirePinnedPair(byId.get(pin.id), pin),
+    );
+    if (renderMemoryIndexV2(pairs) !== projection.document)
+      return unavailable();
+    return current;
+  }
   if (!state.pins.length) return current;
   const rows = await sql<{ id: string }[]>`select m.id from allrice_memories m
     where m.id=any(${state.pins.map((pin) => pin.id)}::uuid[])
@@ -138,42 +201,23 @@ export async function readRunMemoryOrdinal(
   input: unknown,
 ) {
   const { number } = MemoryOrdinalInputSchema.parse(input);
-  return withRun(auth, async (tx, raw) => {
+  return withRun(auth, async (tx, raw, capabilitySnapshot) => {
     const state = parseState(raw);
-    const [run] =
-      await tx`select execution_snapshot,prompt_snapshot->'employeeDocuments' documents
+    const [run] = await tx`select prompt_snapshot->'employeeDocuments' documents
       from allrice_employee_runs where run_id=${auth.scope.runId}`;
     const documents = EmployeeDocumentsV2Schema.safeParse(run?.documents);
-    if (
-      !hasMemoryIndexReadTool(run?.execution_snapshot) ||
-      !documents.success ||
-      runtimePolicyDigest(documents.data.memory) !==
-        state.initial.documentDigest ||
-      Buffer.byteLength(documents.data.memory, 'utf8') !== state.initial.bytes
-    )
+    if (!hasMemoryIndexReadTool({ capabilitySnapshot }) || !documents.success)
       return unavailable();
+    assertFrozenDocument(documents.data.memory, state);
     const pin = state.pins.find((entry) => entry.number === number);
     if (!pin) return unavailable();
     const current = await assertMemoryIndexCurrent(tx, auth.scope, state);
-    const [row] = await tx<
-      { summary: string | null; details: string | null }[]
-    >`
+    const [row] = await tx<StoredPair[]>`
       select r.summary,r.details from allrice_memories m
       join allrice_memory_revisions r on r.memory_id=m.id and r.organization_id=m.organization_id
         and r.workspace_id=m.workspace_id and r.revision=${pin.revision}
       where m.id=${pin.id} and ${personalMemoryIndexReadPredicate(tx, current)}`;
-    const pair = PersonalMemoryPairSchema.safeParse(
-      row && { summary: row.summary, details: row.details },
-    );
-    if (
-      !pair.success ||
-      pair.data.summary !== row!.summary ||
-      pair.data.details !== row!.details ||
-      memoryPairDigest(pair.data) !== pin.pairDigest ||
-      (pair.data.details !== null) !== pin.hasDetails
-    )
-      return unavailable();
-    const text = renderMemoryDetailV2(number, pair.data);
+    const text = renderMemoryDetailV2(number, requirePinnedPair(row, pin));
     const bytes = Buffer.byteLength(text, 'utf8');
     if (
       state.toolReads >= state.limits.maximumToolReads ||
@@ -193,13 +237,24 @@ export async function readRunMemoryOrdinal(
 /** Read-only companion to the existing live Run/lease admission. An ordinary
  * edit keeps its issued revision; loss of current eligibility stops the Run.
  * No read locks, new allowance, history rewrite or silent snapshot replacement. */
-export async function assertRunMemoryContextCurrent(scope: MemoryRunScope) {
+export async function assertRunMemoryContextCurrent(
+  scope: MemoryRunScope,
+  expectedDocument?: string,
+) {
   const sql = getDatabase();
   const instanceId = await memoryInstanceForRun(sql, scope);
   if (!instanceId) return unavailable();
-  const [run] = await sql`select memory_context_state from allrice_employee_runs
+  const [run] = await sql`select memory_context_state,
+    execution_snapshot->'capabilitySnapshot' capability_snapshot,
+    prompt_snapshot->'employeeDocuments'->>'memory' document from allrice_employee_runs
     where run_id=${scope.runId} and organization_id=${scope.organizationId}
       and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and session_id=${scope.sessionId}`;
   const state = parseState(run?.memory_context_state);
-  await assertMemoryIndexCurrent(sql, scope, state);
+  const document = expectedDocument ?? run?.document;
+  if (typeof document !== 'string') return unavailable();
+  assertFrozenDocument(document, state);
+  await assertMemoryIndexCurrent(sql, scope, state, {
+    document,
+    capabilitySnapshot: run?.capability_snapshot,
+  });
 }
