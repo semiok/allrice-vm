@@ -85,13 +85,49 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
       },
     ],
   };
+  const repeat = {
+    id: 'repeated-tool-notice',
+    source: {
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'schedule_list × 3',
+    },
+  };
+  const catalog = {
+    id: 'replacement-skill-catalog',
+    source: {
+      kind: 'skill-catalog',
+      form: 'catalog',
+      entries: [],
+      update: true,
+    },
+  };
+  const checkpoint = {
+    id: 'native-checkpoint',
+    source: { kind: 'compact-checkpoint', compactionId: 'original-compaction' },
+  };
+  const selection = {
+    id: 'new-model-notice',
+    source: {
+      kind: 'model-selection',
+      form: 'notice',
+      summary: 'Previous model → New model',
+    },
+  };
   function attempt(...messages) {
     const events = [
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'user/message', data: first },
       { type: 'turn/end', data: { turn: 1 } },
       { type: 'turn/start', data: { turn: 2 } },
-      ...messages.map((data) => ({ type: 'user/message', data })),
+      ...messages.map((data) => ({
+        type: 'user/message',
+        data,
+        ...(data === checkpoint && {
+          surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 },
+          sourceEventSeqs: [1, 2, 3],
+        }),
+      })),
     ].map((event, seq) => ({ ...event, seq }));
     return readPromptOrigins(
       events,
@@ -119,6 +155,33 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
     },
   });
   expect(attempt(userPrompt('human'))?.goal).toBeUndefined();
+  expect(attempt(schedule, catalog, checkpoint, repeat)?.scheduled).toEqual([
+    expect.objectContaining({ messageId: schedule.id }),
+  ]);
+  expect(attempt(second, checkpoint, repeat)?.goal?.messageId).toBe(second.id);
+  expect(attempt(userPrompt('human'), schedule, selection)).toMatchObject({
+    prompts: [expect.objectContaining({ requestId: 'human' })],
+    scheduled: [expect.objectContaining({ messageId: schedule.id })],
+  });
+  expect(attempt(schedule, { ...checkpoint })).toBeNull();
+  expect(attempt(catalog, repeat)).toEqual({
+    turn: 2,
+    prompts: [],
+    delegated: false,
+    inherited: [],
+  });
+  expect(
+    attempt(schedule, {
+      ...catalog,
+      source: { ...catalog.source, entries: null },
+    }),
+  ).toBeNull();
+  expect(
+    attempt(schedule, {
+      ...repeat,
+      source: { ...repeat.source, form: 'other' },
+    }),
+  ).toBeNull();
   for (const mixed of [userPrompt('human'), schedule, first]) {
     expect(attempt(mixed, second)).toBeNull();
     expect(attempt(second, mixed)).toBeNull();
@@ -1169,6 +1232,22 @@ it('binds the real same-ID steer and rejects a second claimed native input', asy
           .update(JSON.stringify([text]))
           .digest('hex'),
     };
+    expect(f.observe.attest(f.agent.session, 'root:1', 4, 1, human)).toEqual({
+      human: { ...human, kind: 'adopted-steering' },
+      proofState: 'adopted',
+    });
+    f.emit(
+      'claimed',
+      {
+        id: 'stock-reminder',
+        source: {
+          kind: 'repeat-tool-reminder',
+          form: 'notice',
+          summary: 'schedule_list × 3',
+        },
+      },
+      1,
+    );
     expect(f.observe.attest(f.agent.session, 'root:1', 4, 1, human)).toEqual({
       human: { ...human, kind: 'adopted-steering' },
       proofState: 'adopted',

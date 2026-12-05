@@ -34,6 +34,7 @@ import type { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import { isNativeCompactionRecord } from './account-capabilities/tool-disclosure.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 
 const maxRounds = 16;
@@ -334,8 +335,30 @@ function goalUuid(fields: readonly unknown[]) {
 }
 
 function contextInput(message: UserMessage) {
-  const kind: string = message.source.kind;
-  return kind === 'runtime-context' || kind === 'time-context';
+  const source = message.source as {
+    kind: string;
+    form?: string;
+    summary?: string;
+    entries?: readonly { name: string; description: string }[];
+  };
+  return (
+    source.kind === 'runtime-context' ||
+    source.kind === 'time-context' ||
+    (source.kind === 'model-selection' &&
+      source.form === 'notice' &&
+      typeof source.summary === 'string') ||
+    (source.kind === 'skill-catalog' &&
+      source.form === 'catalog' &&
+      Array.isArray(source.entries) &&
+      source.entries.every(
+        (entry) =>
+          typeof entry?.name === 'string' &&
+          typeof entry.description === 'string',
+      )) ||
+    (source.kind === 'repeat-tool-reminder' &&
+      source.form === 'notice' &&
+      typeof source.summary === 'string')
+  );
 }
 
 function isWrapup(message: UserMessage) {
@@ -440,6 +463,7 @@ function roundsInJournal(
         if (
           start &&
           !contextInput(message) &&
+          !isNativeCompactionRecord(event) &&
           !(nativeWrapup && isWrapup(message))
         ) {
           mixed = true;

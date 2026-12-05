@@ -5,9 +5,11 @@ import type {
   ToolSchema,
   UserMessage,
 } from '@deepseek-ai/dsh-llm';
+import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
 import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
 import { readAccountRecoveryCut } from '../account-pending-recovery.js';
+import { isNativeCompactionRecord } from './tool-disclosure.js';
 
 export const accountEmployeeToolUnavailable =
   'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
@@ -425,6 +427,10 @@ export function nativeDelegationIssuer(
       // same step. A direct message or a subagent input still ends this scan.
       if (
         (source.kind === 'model-selection' && source.form === 'notice') ||
+        isNativeCompactionRecord(event) ||
+        (source.kind === 'repeat-tool-reminder' &&
+          source.form === 'notice' &&
+          typeof source.summary === 'string') ||
         [
           'runtime-context',
           'skill-catalog',

@@ -526,7 +526,9 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
+       import { appendPluginRecord } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session')).href)};
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(accountModuleUrl('account-employee-tool-guard.js'))};
+       import { accountHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/team-history.js'))};
        import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(accountModuleUrl('account-guest-control.js'))};
        import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(accountModuleUrl('account-ant-collab.js'))};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(accountModuleUrl('employee-session-native.js'))};
@@ -573,7 +575,8 @@ export async function setupNativeWebFixture(
            });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
-           let brandMedia, brandOrigin, joinContextSections, antCollab, delegationOrigin, subagents;
+           let brandMedia, brandOrigin, joinContextSections, antCollab, delegationOrigin, subagents, readToolTurn;
+           const enrolled = new Map();
            if (${isolated.accountVocationalControl === true}) {
              const { createScope } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-scope')).href)});
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
@@ -617,7 +620,6 @@ export async function setupNativeWebFixture(
              }
              const preferences = createAccountAntCollabPreferenceStore(ctx, z);
              await preferences.ensureAvailable();
-             const enrolled = new Map();
              antCollab = createAccountAntCollab(ctx, {
                createScope,
                delegationTool: createAccountGuestDelegationTool(ctx, config, lifetime.signal, z, {
@@ -792,6 +794,10 @@ export async function setupNativeWebFixture(
            const { admitMemoryTools, prepareTeamModelRequest } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
              brandMedia, joinContextSections, antCollab, subagents,
+             readToolTurn: id => readToolTurn?.(id) ?? 'other',
+             ...(${isolated.accountBrandMedia === 'production-control'} && {
+               appendAccountHistory: (session, record) => appendPluginRecord(session, accountHistoryRecord, record),
+             }),
              webSearchEnabled: config.webSearchEnabled,
              ...(vocational && { vocational: vocational.registration }),
              linux: { async run() { throw Error('No Linux execution in the account startup fixture'); } },
@@ -802,11 +808,14 @@ export async function setupNativeWebFixture(
                  // declares a local workspace and the native standard preset.
                  const current = await readAccountGuestSessionBinding(config, lifetime.signal, agent.id, signal);
                  if (!current) throw Error('Missing current account session');
-                 assertNativeEmployeeAgent(ctx, agent, {
-                   ...current.binding,
-                   cwd: ${JSON.stringify(configuration.workdir)},
-                   preset: { ...current.binding.preset, agentPreset: 'standard' },
-                 });
+                 const workspace = enrolled.get(current.binding.employeeInstanceId);
+                 assertNativeEmployeeAgent(ctx, agent, workspace
+                   ? { ...current.binding, cwd: workspace.cwd }
+                   : {
+                       ...current.binding,
+                       cwd: ${JSON.stringify(configuration.workdir)},
+                       preset: { ...current.binding.preset, agentPreset: 'standard' },
+                     });
                  return current;
                }
                return { binding: { nativeSessionId: agent.id }, revoked: lifetime.signal };
@@ -817,7 +826,7 @@ export async function setupNativeWebFixture(
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
            ctx.provide('allriceAccountGuestReady', {
-             admitMemoryTools, ...vocational?.tools, ...((vocational || subagents) && {
+             admitMemoryTools, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
                async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent) {
                  return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent)) ?? { request };
                },
@@ -839,18 +848,19 @@ export async function setupNativeWebFixture(
                  return response.json();
                },
              }),
-             ...((brandMedia || antCollab) && {
-               setAntProof(read, _busy, _children, _drain, readBrandMedia) {
-                 delegationOrigin = read;
-                 brandOrigin = readBrandMedia;
-                 return () => {
-                   delegationOrigin = undefined;
-                   brandOrigin = undefined;
-                 };
-               },
-             }),
+             setAntProof(read, _busy, _children, _drain, readBrandMedia, toolTurn) {
+               delegationOrigin = read;
+               brandOrigin = readBrandMedia;
+               readToolTurn = toolTurn;
+               return () => {
+                 delegationOrigin = undefined;
+                 brandOrigin = undefined;
+                 readToolTurn = undefined;
+               };
+             },
              ...(brandMedia && {
-               prepareBrandMediaModelRequest: request => brandMedia.prepare(request, joinContextSections),
+               prepareBrandMediaModelRequest: (request, automationInputId) =>
+                 brandMedia.prepare(request, joinContextSections, automationInputId),
                brandMediaSearchGrant: brandMedia.searchGrant,
              }),
            });

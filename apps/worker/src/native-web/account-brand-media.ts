@@ -1,12 +1,19 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
+import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import {
+  projectedBrandRequests,
+  readAccountToolDisclosure,
+  type AccountToolDisclosure,
+} from './account-capabilities/tool-disclosure.js';
 const providerName = 'allrice-brand-media';
 const contextName = 'allrice:brand-media';
 const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
@@ -76,6 +83,7 @@ export function createAccountBrandMedia(
   const { readTool, writeTool, toolNames, skillName, skillContent } =
     descriptor;
   const mounted = new WeakMap<Agent, ToolDefinition>();
+  const readerPublished = new WeakMap<Agent, boolean>();
   const writers = new WeakMap<Agent, ToolDefinition>();
   const catalog = new WeakMap<Agent, SkillProviderControl>();
   const assembled = new WeakMap<
@@ -90,6 +98,10 @@ export function createAccountBrandMedia(
     write: boolean;
   }>();
   const aiApprovals = new WeakSet<AbortSignal>();
+  const beforeTeam = new WeakMap<
+    GenerateOptions,
+    GenerateOptions['messages']
+  >();
   const listening = new WeakMap<Agent, string>();
   const turns = new WeakMap<
     Agent,
@@ -212,6 +224,11 @@ export function createAccountBrandMedia(
   }
 
   return {
+    isAiRoot,
+    noteTeamProjection(input: GenerateOptions, projected: GenerateOptions) {
+      if (input.messages !== projected.messages)
+        beforeTeam.set(projected, input.messages);
+    },
     permitsTool(agent: Agent, name: string) {
       const kind = authority.rootKind?.(agent);
       // Only an admitted BrandMedia model call can produce a page action.
@@ -219,29 +236,53 @@ export function createAccountBrandMedia(
       if (kind === 'brand-media') return name === writeTool?.name;
       return name !== writeTool?.name;
     },
-    definition(agent: Agent, name: string) {
-      if (!listening.has(agent)) return;
-      if (name === writeTool?.name) return writers.get(agent);
-      if (name === readTool.name && !isAiRoot(agent)) return mounted.get(agent);
+    definition(agent: Agent, name: string, retainReader = false) {
+      if (name === writeTool?.name && listening.has(agent))
+        return writers.get(agent);
+      if (
+        name === readTool.name &&
+        !isAiRoot(agent) &&
+        ((retainReader && readerPublished.get(agent)) || listening.has(agent))
+      )
+        return mounted.get(agent);
     },
-    async observe(agent: Agent, signal?: AbortSignal) {
+    async observe(agent: Agent, signal?: AbortSignal, readGrant = true) {
       if (signal) {
         assembled.delete(signal);
         permitted.delete(signal);
         aiApprovals.delete(signal);
       }
       const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+      active.throwIfAborted();
       const previous = listening.get(agent);
       listening.delete(agent);
+      if (!readGrant) {
+        if (previous) catalog.get(agent)?.invalidate();
+        if (readerPublished.has(agent) || isAiRoot(agent)) return false;
+        // On a cold automated turn, keep the last native header's matching
+        // reader schema for presentation. No execution grant is installed.
+        const retained = agent.session
+          .requestHeader()
+          ?.tools?.some(
+            (schema) =>
+              schema.name === readTool.name &&
+              schema.description === readTool.description &&
+              !schema.deferLoading &&
+              isDeepStrictEqual(schema.parameters, readTool.parameters),
+          );
+        readerPublished.set(agent, Boolean(retained));
+        return retained ? mount(agent) : false;
+      }
       const grant = await authority.grant(agent, active, 'assembly');
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
       if (signal) assembled.set(signal, { agent, grant });
+      const aiRoot = isAiRoot(agent);
+      readerPublished.set(agent, Boolean(grant && !aiRoot));
       if (!grant) return false;
-      const changed = mount(agent);
-      const writer = mountWriter(agent);
+      const changed = aiRoot ? mountWriter(agent) : mount(agent);
       listening.set(agent, grant);
-      return changed || writer;
+      return changed;
     },
     requiresGrant(name: string, args: unknown) {
       return (
@@ -280,7 +321,11 @@ export function createAccountBrandMedia(
         next,
       );
     },
-    async prepare(request: GenerateOptions, join: typeof joinContextSections) {
+    async prepare(
+      request: GenerateOptions,
+      join: typeof joinContextSections,
+      automationInputId?: string,
+    ) {
       if (request.signal) {
         permitted.delete(request.signal);
         aiApprovals.delete(request.signal);
@@ -303,18 +348,17 @@ export function createAccountBrandMedia(
           : request.messages.findLastIndex(
               ({ role, source }) => role === 'user' && source?.kind === 'user',
             );
+      const hasBrandCall = (message: GenerateOptions['messages'][number]) =>
+        message.role === 'assistant' &&
+        message.content.some(
+          (block) =>
+            block.type === 'tool-call' &&
+            (toolNames.includes(block.name) ||
+              isBrandSkillCall(block.name, block.arguments, skillName)),
+        );
       const brandDerived = request.messages
         .slice(lastUserInput + 1)
-        .some(
-          (message) =>
-            message.role === 'assistant' &&
-            message.content.some(
-              (block) =>
-                block.type === 'tool-call' &&
-                (toolNames.includes(block.name) ||
-                  isBrandSkillCall(block.name, block.arguments, skillName)),
-            ),
-        );
+        .some(hasBrandCall);
       const active =
         proof &&
         proof.grant &&
@@ -363,6 +407,7 @@ export function createAccountBrandMedia(
           descriptor,
           currentInput,
           true,
+          { hideReader: true },
         );
         return {
           request: {
@@ -388,15 +433,45 @@ export function createAccountBrandMedia(
         if (hideVocational) vocationalBlocked.set(request.signal, proof.agent);
         else vocationalBlocked.delete(request.signal);
       }
+      // Team may have removed the only visible BrandMedia call. Use the
+      // pre-projection messages to decide whether to inspect the native log.
+      const historyInput = beforeTeam.get(request) ?? request.messages;
+      const history =
+        request.sessionId &&
+        (automationInputId ||
+          request.purpose === 'compaction' ||
+          historyInput.some(
+            (message) =>
+              hasBrandCall(message) ||
+              ['compact-checkpoint', 'goal', 'schedule'].includes(
+                message.source?.kind ?? '',
+              ),
+          )) &&
+        (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
+          ?.events;
+      const projected = projectAccountBrandMediaRequest(
+        request,
+        Boolean(admitted),
+        join,
+        descriptor,
+        currentInput,
+        hideVocational,
+        {
+          automationInputId,
+          disclosure: history
+            ? readAccountToolDisclosure(
+                history,
+                (name, args) =>
+                  toolNames.includes(name) ||
+                  isBrandSkillCall(name, args, skillName),
+              )
+            : undefined,
+        },
+      );
+      if (history && (!admitted || !hideVocational))
+        projectedBrandRequests.add(projected);
       return {
-        request: projectAccountBrandMediaRequest(
-          request,
-          Boolean(admitted),
-          join,
-          descriptor,
-          currentInput,
-          hideVocational,
-        ),
+        request: projected,
         ...(admitted && { grant: admitted.grant }),
       };
     },
@@ -410,19 +485,39 @@ export function projectAccountBrandMediaRequest(
   { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
   currentInput = -1,
   hideVocational = false,
+  projection: {
+    automationInputId?: string;
+    disclosure?: AccountToolDisclosure;
+    hideReader?: true;
+  } = {},
 ): GenerateOptions {
+  const showReader = allowed && !projection.hideReader;
   const keep = ({ name }: { name: string }) =>
     (!hideVocational || !isVocationalTool(name)) &&
-    (!toolNames.includes(name) || (allowed && name === readTool.name));
+    (!toolNames.includes(name) || (showReader && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
+  const redactedRepeatedTools = new Set<string>();
   let brandHistory = false;
   const messages = request.messages.flatMap(
     (message, index): GenerateOptions['messages'] => {
       const source = message.source;
       const allowHistory = allowed && index >= currentInput;
-      if (message.role === 'user' && source?.kind === 'user')
+      if (
+        message.role === 'user' &&
+        (source?.kind === 'user' ||
+          (message.id &&
+            (message.id === projection.automationInputId ||
+              projection.disclosure?.boundaries.has(message.id)) &&
+            ['schedule', 'goal'].includes(source?.kind ?? '')))
+      )
         brandHistory = false;
+      if (
+        !allowHistory &&
+        message.id &&
+        projection.disclosure?.hidden.has(message.id)
+      )
+        return [];
       if (message.role === 'assistant') {
         // Native tool call IDs can repeat when a later assistant replies.
         // Associate the following results only with their owning assistant.
@@ -433,8 +528,11 @@ export function projectAccountBrandMediaRequest(
         const isBrandCall = (call: (typeof calls)[number]) =>
           toolNames.includes(call.name) ||
           isBrandSkillCall(call.name, call.arguments, skillName);
-        const afterBrandCall = brandHistory;
-        brandHistory ||= calls.some(isBrandCall);
+        const projected =
+          message.id && projection.disclosure?.projectedReplies.has(message.id);
+        const afterBrandCall = !projected && brandHistory;
+        brandHistory =
+          !projected && (afterBrandCall || calls.some(isBrandCall));
         if (allowHistory) return [message];
         const ordinary = calls.filter((call) => {
           // Any later model step can carry a prior result into a tool.
@@ -451,6 +549,9 @@ export function projectAccountBrandMediaRequest(
           revokedCalls.add(call.id);
           return false;
         });
+        for (const { name } of ordinary) redactedRepeatedTools.delete(name);
+        for (const { id, name } of calls)
+          if (revokedCalls.has(id)) redactedRepeatedTools.add(name);
         // Text and replay state from a reply after a BrandMedia call can
         // restate its result. Keep the Session transcript, but project only
         // unrelated structured calls from this part of the model history.
@@ -472,12 +573,27 @@ export function projectAccountBrandMediaRequest(
       if (
         !allowHistory &&
         message.role === 'user' &&
+        source?.kind === 'repeat-tool-reminder' &&
+        source.form === 'notice' &&
+        typeof source.summary === 'string'
+      ) {
+        const separator = source.summary.lastIndexOf(' × ');
+        if (
+          brandHistory ||
+          (separator >= 0 &&
+            redactedRepeatedTools.has(source.summary.slice(0, separator)))
+        )
+          return [];
+      }
+      if (
+        (!allowHistory || projection.hideReader) &&
+        message.role === 'user' &&
         source?.kind === 'skill-invocation' &&
         source.name === skillName
       )
         return [];
       if (
-        !allowed &&
+        !showReader &&
         message.role === 'user' &&
         message.id !== undefined &&
         source?.kind === 'skill-catalog'
@@ -492,7 +608,7 @@ export function projectAccountBrandMediaRequest(
             },
           ];
       }
-      if (!allowed && message.role === 'user' && message.id !== undefined) {
+      if (!showReader && message.role === 'user' && message.id !== undefined) {
         const snapshot = readRuntimeContextSnapshot(source);
         if (snapshot) {
           const sections = snapshot.filter(({ name }) => name !== contextName);

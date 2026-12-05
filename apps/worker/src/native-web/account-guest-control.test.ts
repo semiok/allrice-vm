@@ -990,6 +990,26 @@ it('accepts only the direct native tool call in the current human turn', () => {
       callId,
     ),
   ).toBe(prompt.id);
+  const repeat: SessionEvent = {
+    ...snapshot,
+    data: createUserMessage({
+      content: [{ type: 'text', text: 'Repeated tool invocation' }],
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: 'schedule_list × 3',
+      },
+    }),
+  };
+  expect(
+    nativeDelegationIssuer(
+      log([insertion, start, used, repeat, nextCall]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+  expect(
+    nativeDelegationIssuer(log([start, repeat, nextCall]), callId),
+  ).toBeNull();
   expect(nativeDelegationIssuer(log(events), 'forged')).toBeNull();
   expect(nativeDelegationIssuer(log(events, 4), callId)).toBeNull();
   expect(nativeDelegationIssuer(log([start, call]), callId)).toBeNull();

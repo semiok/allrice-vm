@@ -236,6 +236,41 @@ it('does not lend a proof to a different delivery owner', async () => {
   expect(f.readAuthorizedCall).toHaveBeenCalledOnce();
 });
 
+it.each([true, undefined] as const)(
+  'does not read or dispatch an index when the certified turn has a schedule receipt (schedule-only %s)',
+  async (scheduledOnly) => {
+    const f = fixture();
+    delete f.entry.memoryEvidence;
+    const withConfirmedMemory = vi.fn((): never => {
+      throw Error('Unexpected confirmed memory read');
+    });
+    f.entry.business = {
+      withConfirmedMemory,
+    } as unknown as NativeModelBusinessAdmission;
+    const call = {
+      ...f.call,
+      native: {
+        ...f.call.native,
+        scheduledOnly,
+        scheduledMessageIds: ['schedule-occurrence'],
+      },
+    };
+    const signal = new AbortController().signal;
+    await expect(
+      f.readMemoryIndex(call, signal, 'seal'),
+    ).resolves.toBeUndefined();
+    const start = vi.fn();
+    await expect(
+      f.readMemoryIndex(call, signal, 'dispatch', {
+        authority: { assertCurrent: () => signal.throwIfAborted() },
+        start,
+      }),
+    ).rejects.toThrow('AUTHORIZATION_DENIED');
+    expect(withConfirmedMemory).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['different Guest', 'retired route'] as const)(
   'rejects the owned Gateway seal for a %s before provider dispatch',
   async (changed) => {

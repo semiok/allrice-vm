@@ -2,11 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import type { Context } from '@deepseek-ai/cordis';
 import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent';
+import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-tool-skill';
 import { expect, it, vi } from 'vitest';
 import { createAccountGoalGuestFixture as fixture } from '../../test/account-goal-guest.fixture.js';
 import type { installAccountGoalGuest } from './account-goal-guest.js';
@@ -399,20 +402,64 @@ it('binds the round to its durable message and live native assistant attempt', a
     const input = session.append('user/message', message, {
       surfaceOp: 'append',
     });
+    const reminder = createUserMessage({
+      content: [{ type: 'text', text: 'Repeated tool invocation' }],
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: 'get_goal × 3',
+      },
+    });
+    const catalog = createUserMessage({
+      content: [{ type: 'text', text: 'Current skill catalog' }],
+      source: { kind: 'skill-catalog', form: 'catalog', entries: [] },
+    });
+    const messages = [catalog, reminder];
+    await expect(
+      native.waterfall(
+        'agent/pre-step',
+        { messages, turn: 1, step: 2, signal },
+        async () => ({ kind: 'enter', messages }),
+      ),
+    ).resolves.toMatchObject({ kind: 'enter' });
+    const catalogEvent = session.append('user/message', catalog, {
+      surfaceOp: 'append',
+    });
+    const notice = session.append('user/message', reminder, {
+      surfaceOp: 'append',
+    });
+    const context = session.append(
+      'user/message',
+      createUserMessage({
+        content: [{ type: 'text', text: 'Compacted native context' }],
+        source: {
+          kind: 'compact-checkpoint',
+          compactionId: CompactionId(randomUUID()),
+        },
+      }),
+      {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: catalogEvent.seq,
+          endSeq: notice.seq,
+        },
+        sourceEventSeqs: [input.seq, catalogEvent.seq, notice.seq],
+      },
+    );
     const nativeAttemptId = LlmAttemptId('native-attempt-1');
     native.emit('agent/assistant-stream', {
       frame: {
         type: 'start',
         attemptId: nativeAttemptId,
         turn: 1,
-        step: 1,
+        step: 2,
         revision: 1,
       },
     });
     const request = {
       id: agent.id,
       nativeAttemptId,
-      cursor: input.seq,
+      cursor: context.seq,
       turn: 1,
     };
     expect(

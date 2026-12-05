@@ -25,6 +25,7 @@ import type {
 } from '@allrice/contracts';
 import {
   BrandMediaAiTicketSchema,
+  brandMediaAiTool,
   brandMediaRelease,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
@@ -121,6 +122,8 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
+import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import {
   assertToolBrokerSourceFile,
   getToolBrokerFile,
@@ -144,7 +147,10 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
-import { createProductionNativeMemorySource } from '../person-vm/production-native-memory.js';
+import {
+  createProductionNativeMemorySource,
+  selectNativeMemoryConfiguration,
+} from '../person-vm/production-native-memory.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
 import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
@@ -152,6 +158,7 @@ import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
+import { startAccountBrandMedia } from '../d-entry/account-brand-media-start.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
 import {
@@ -7126,17 +7133,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   });
 
   it(
-    'executes a native recurring reminder with a managed Skill and without a browser login',
-    { timeout: 180_000 },
+    'executes native recurring reminders with managed capabilities and writes BrandMedia topics for the same employee',
+    { timeout: 245_000 },
     async () => {
       const f = await setup({
         productionFence: true,
+        historicalEmployee: true,
       });
       await openModelGate();
       const { db } = isolated;
       const context = f.context;
       const host = f.initial;
-      const active = AbortSignal.timeout(170_000);
+      const active = AbortSignal.timeout(230_000);
+      const { generation, ...vm } = host;
       const queue = createDEntryTaskQueue(db, f.hostStore);
       await queue.configureAccount(host.personId, 1);
       const identity = await requireEmployeePanelsAccess(
@@ -7166,7 +7175,47 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const cleanup: (() => Promise<void>)[] = [];
       const roots: string[] = [];
       const assistantCalls: ModelCallBinding[] = [];
-      const diagnostics: unknown[] = [];
+      const compactionCalls: ModelCallBinding[] = [];
+      const scheduledTools: string[][] = [];
+      const stepsByRun = new Map<string, number>();
+      const scheduleListIds = new Map<string, string>();
+      let summaryRunId: string | undefined;
+      let backgroundRunId: string | undefined;
+      let echoRunId: string | undefined;
+      let followScheduleRunId: string | undefined;
+      const diagnostics: Error[] = [];
+      const accountReads: { command: string; id: string; vocational?: true }[] =
+        [];
+      const brandRoot: { binding?: DEntryEmployeeSessionBinding } = {};
+      let brandRelay: Awaited<ReturnType<typeof openBrandMediaControlFixture>>;
+      const candidate = {
+        title: '隔离账号的原生选题',
+        summary: '检查账号工具与自动轮次隔离。',
+      };
+      const historicalTopic = {
+        title: '真人授权读取的历史选题',
+        summary: '只在具备品牌读取授权的真人轮出现。',
+      };
+      const humanSteps = 9;
+      const echoSteps = 3;
+      const remembered = {
+        summary: '隔离员工已确认的测试记忆',
+        details: 'Exact body of the isolated employee memory. '
+          .repeat(12)
+          .trim(),
+      };
+      const publicReport = 'Report reference AR-7138';
+      const compactedSummary = `${publicReport}. Memory index excerpt: ${remembered.summary}`;
+      const build = {
+        sourceSha: 'a'.repeat(40),
+        sourceTree: 'b'.repeat(40),
+        manifestDigest: 'sha256:' + 'c'.repeat(64),
+        webBuildId: 'schedule-capability-fixture',
+      };
+      const memory = selectNativeMemoryConfiguration(
+        createProductionNativeMemorySource(),
+        build,
+      );
       const { skills } = await readOfficialSkillSources(
         active,
         vocationalManagedTools,
@@ -7177,6 +7226,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         market.requiredToolRefs.includes(ref),
       );
       expect(marketTools).toHaveLength(2);
+      const quote = marketTools.find(({ ref }) => ref === 'market.quote');
+      if (!quote) throw Error('Missing market quote declaration');
       const modelExecution = createProductionNativeModelExecution(
         undefined,
         undefined,
@@ -7205,7 +7256,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ) {
             if (!routeAuthority?.codex)
               throw Error('Missing exact Codex grant');
-            const scope = { ...session, codex: routeAuthority.codex };
+            const target = call.native.brandMediaAi
+              ? brandRoot.binding
+              : session;
+            if (!target) throw Error('Missing model target');
+            const scope = { ...target, codex: routeAuthority.codex };
             await withDEntryAccountModelPoolDispatch(
               scope,
               {
@@ -7239,6 +7294,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
         },
         store,
+        async readTrustedContext(...args) {
+          if (!installedModel.readMemoryIndex)
+            throw Error('Missing native memory context');
+          return installedModel
+            .readMemoryIndex(...args)
+            .catch((cause: unknown) => {
+              diagnostics.push(
+                new Error('Seal the isolated native memory context', { cause }),
+              );
+              throw cause;
+            });
+        },
+        async withTrustedContext(...args) {
+          if (!installedModel.withMemoryIndex)
+            throw Error('Missing native memory dispatch');
+          return installedModel
+            .withMemoryIndex(...args)
+            .catch((cause: unknown) => {
+              diagnostics.push(
+                new Error('Dispatch with the isolated native memory context', {
+                  cause,
+                }),
+              );
+              throw cause;
+            });
+        },
         admission: new FixtureAdmission().injection,
         provider: {
           classify(input) {
@@ -7255,53 +7336,312 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return { codex, assertCurrent: () => signal.throwIfAborted() };
           },
           async *stream(call, input, signal) {
-            if (call.native.scheduledOnly)
-              expect(
-                input.tools?.some(({ name }) =>
-                  marketTools.some((tool) => tool.name === name),
-                ),
-              ).toBe(false);
-            const response = await fetch(origin + '/fixture-upstream', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ model: call.model }),
-              signal,
-            });
-            expect(response.status).toBe(200);
-            await response.text();
-            const create =
-              call.native.attemptKind === 'assistant' &&
-              assistantCalls.length === 0;
-            if (call.native.attemptKind === 'assistant')
-              assistantCalls.push(call);
-            if (create) {
-              expect(input.tools).toEqual(
-                expect.arrayContaining([
-                  expect.objectContaining({ name: 'schedule_create' }),
-                ]),
+            try {
+              if (!call.native.brandMediaAi)
+                expect(
+                  input.tools?.map(({ name }) => name) ?? [],
+                ).not.toContain(brandMediaAiTool);
+              if (call.native.scheduledOnly || call.native.brandMediaAi)
+                expect(input.system ?? '').not.toContain(remembered.summary);
+              if (call.native.scheduledOnly) {
+                scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  historicalTopic.title,
+                );
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  remembered.details,
+                );
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  remembered.summary,
+                );
+              }
+              const response = await fetch(origin + '/fixture-upstream', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: call.model }),
+                signal,
+              });
+              expect(response.status).toBe(200);
+              await response.text();
+              if (call.native.attemptKind === 'compaction') {
+                expect(input.purpose).toBe('compaction');
+                expect(JSON.stringify(input.messages)).toContain(publicReport);
+                expect(JSON.stringify(input.messages)).toContain(
+                  remembered.summary,
+                );
+                compactionCalls.push(call);
+                yield { type: 'text-delta', index: 0, text: compactedSummary };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+                return;
+              }
+              let step = 0;
+              if (call.native.attemptKind === 'assistant') {
+                assistantCalls.push(call);
+                const run = call.execution.runId;
+                step = (stepsByRun.get(run) ?? 0) + 1;
+                stepsByRun.set(run, step);
+              }
+              if (call.native.scheduledOnly && step === 1) {
+                const previous = assistantCalls.findLast(
+                  (earlier) =>
+                    earlier.native.scheduledOnly &&
+                    earlier.execution.runId !== call.execution.runId,
+                );
+                if (previous) {
+                  expect(input.messages).toContainEqual(
+                    expect.objectContaining({
+                      role: 'tool',
+                      toolCallId: scheduleListIds.get(previous.execution.runId),
+                      isError: false,
+                    }),
+                  );
+                  expect(JSON.stringify(input.messages)).toContain(reminder);
+                }
+              }
+              if (call.native.brandMediaAi) {
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  'workspace_brand_media_read',
+                );
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  '已授权读取品牌自媒体记录',
+                );
+                if (step === 1) {
+                  expect(input.tools?.map(({ name }) => name)).toEqual([
+                    brandMediaAiTool,
+                  ]);
+                  yield {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: ToolCallId(randomUUID()),
+                    name: brandMediaAiTool,
+                    argumentsDelta: JSON.stringify({ candidates: [candidate] }),
+                  };
+                } else {
+                  expect(input.tools ?? []).toEqual([]);
+                  expect(JSON.stringify(input.messages)).toContain('succeeded');
+                  yield { type: 'text-delta', index: 0, text: 'Topics saved.' };
+                }
+                yield {
+                  type: 'finish',
+                  reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
+                };
+                return;
+              }
+              if (call.execution.runId === summaryRunId && step) {
+                expect(input.system).toContain(remembered.summary);
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: `${remembered.summary}\n${publicReport}`,
+                };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+                return;
+              }
+              if (call.execution.runId === backgroundRunId && step) {
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: 'Background read.',
+                };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+                return;
+              }
+              if (call.execution.runId === echoRunId && step) {
+                expect(JSON.stringify(input.messages)).toContain(
+                  remembered.details,
+                );
+                if (step === 1) {
+                  yield {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: ToolCallId(randomUUID()),
+                    name: 'workspace_brand_media_read',
+                    argumentsDelta: '{"view":"topics"}',
+                  };
+                } else if (step === 2) {
+                  expect(JSON.stringify(input.messages)).toContain(
+                    historicalTopic.title,
+                  );
+                  yield {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: ToolCallId(randomUUID()),
+                    name: 'schedule_list',
+                    argumentsDelta: '{}',
+                  };
+                } else {
+                  yield {
+                    type: 'text-delta',
+                    index: 0,
+                    text:
+                      'A later reply repeats the previous memory: ' +
+                      remembered.details,
+                  };
+                }
+                yield {
+                  type: 'finish',
+                  reason: { kind: step < echoSteps ? 'tool-calls' : 'stop' },
+                };
+                return;
+              }
+              if (call.execution.runId === followScheduleRunId && step) {
+                const previous = assistantCalls.findLast(
+                  ({ native }) => native.scheduledOnly,
+                );
+                if (!previous) throw Error('Missing earlier automation result');
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  historicalTopic.title,
+                );
+                expect(input.messages).toContainEqual(
+                  expect.objectContaining({
+                    role: 'tool',
+                    toolCallId: scheduleListIds.get(previous.execution.runId),
+                    isError: false,
+                  }),
+                );
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: 'Reminder delivered.',
+                };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+                return;
+              }
+              const human = !call.native.scheduledOnly && step > 0;
+              if (human && step === 1) {
+                const checkpoint = input.messages.find(
+                  (message) =>
+                    message.role === 'user' &&
+                    message.source?.kind === 'compact-checkpoint',
+                );
+                expect(checkpoint?.content).toContainEqual(
+                  expect.objectContaining({ text: compactedSummary }),
+                );
+              }
+              const memoryRead = human && step === 4;
+              const marketRead = human && step === 5;
+              const read = human && step === 6;
+              const create = human && step === 7;
+              const list = call.native.scheduledOnly
+                ? step === 1
+                : human && (step <= 3 || step === 8);
+              if (memoryRead) {
+                expect(input.tools).toEqual(
+                  expect.arrayContaining([
+                    expect.objectContaining({ name: 'schedule_create' }),
+                    expect.objectContaining({
+                      name: 'workspace_brand_media_read',
+                    }),
+                    ...marketTools.map(({ name }) =>
+                      expect.objectContaining({ name }),
+                    ),
+                    expect.objectContaining({
+                      name: 'mcp__allrice__memory_read',
+                    }),
+                    expect.objectContaining({
+                      name: 'mcp__allrice__memory_remember',
+                    }),
+                  ]),
+                );
+                expect(input.messages).toContainEqual(
+                  expect.objectContaining({
+                    source: expect.objectContaining({
+                      kind: 'repeat-tool-reminder',
+                      summary: 'schedule_list × 3',
+                    }),
+                  }),
+                );
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: ToolCallId(randomUUID()),
+                  name: 'mcp__allrice__memory_read',
+                  argumentsDelta: '{"number":1}',
+                };
+              } else if (marketRead) {
+                expect(JSON.stringify(input.messages)).toContain(
+                  remembered.details,
+                );
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: ToolCallId(randomUUID()),
+                  name: quote.name,
+                  argumentsDelta: '{"symbol":"AAPL"}',
+                };
+              } else if (read) {
+                expect(JSON.stringify(input.messages)).toContain('123');
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: ToolCallId(randomUUID()),
+                  name: 'workspace_brand_media_read',
+                  argumentsDelta: JSON.stringify({ view: 'topics' }),
+                };
+              } else if (create) {
+                expect(JSON.stringify(input.messages)).toContain(
+                  historicalTopic.title,
+                );
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: ToolCallId(randomUUID()),
+                  name: 'schedule_create',
+                  argumentsDelta: JSON.stringify({
+                    title: 'Isolated recurring reminder',
+                    prompt: 'Return the isolated automation reminder.',
+                    every_seconds: 60,
+                  }),
+                };
+              } else if (list) {
+                expect(input.tools?.map(({ name }) => name)).toContain(
+                  'schedule_list',
+                );
+                // The native repeat-tool-reminder carries its chain over
+                // scheduled inbox messages. The third list produces a notice.
+                const id = ToolCallId(randomUUID());
+                scheduleListIds.set(call.execution.runId, id);
+                yield {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id,
+                  name: 'schedule_list',
+                  argumentsDelta: '{}',
+                };
+              } else {
+                if (call.native.scheduledOnly)
+                  expect(input.messages).toContainEqual(
+                    expect.objectContaining({
+                      role: 'tool',
+                      toolCallId: scheduleListIds.get(call.execution.runId),
+                      isError: false,
+                    }),
+                  );
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: call.native.scheduledOnly
+                    ? reminder
+                    : human
+                      ? 'Reminder set. ' + remembered.details
+                      : 'Isolated reminder',
+                };
+              }
+              yield {
+                type: 'finish',
+                reason: {
+                  kind:
+                    memoryRead || marketRead || read || create || list
+                      ? 'tool-calls'
+                      : 'stop',
+                },
+              };
+            } catch (cause) {
+              diagnostics.push(
+                new Error('Isolated provider stream', { cause }),
               );
-              yield {
-                type: 'tool-call-delta',
-                index: 0,
-                id: ToolCallId(randomUUID()),
-                name: 'schedule_create',
-                argumentsDelta: JSON.stringify({
-                  title: 'Isolated recurring reminder',
-                  prompt: 'Return the isolated automation reminder.',
-                  every_seconds: 60,
-                }),
-              };
-            } else {
-              yield {
-                type: 'text-delta',
-                index: 0,
-                text: call.native.scheduledOnly ? reminder : 'Reminder set.',
-              };
+              throw cause;
             }
-            yield {
-              type: 'finish',
-              reason: { kind: create ? 'tool-calls' : 'stop' },
-            };
           },
         },
       });
@@ -7327,7 +7667,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ): Promise<T> {
         const result = await native.readAccountControl(
           '3'.repeat(64),
-          JSON.stringify({ generation: host.generation, command, args }),
+          JSON.stringify({ generation, command, args }),
           (checking) => fixture.current(context, host, checking),
           signal,
         );
@@ -7377,30 +7717,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ({ path }) => path === request.url,
           );
           if (service?.resolve) {
-            if (request.url === '/v1/reference' && armed) {
-              const observed = await native.readNativeAttemptFor(
-                context,
-                {
-                  kind: 'session',
-                  sessionId: SessionId(armed.nativeSessionId),
-                },
-                active,
-              );
-              const human = observed?.observation?.human;
-              if (!human || human.occurrence.requestId !== armed.requestId)
-                throw Error('Missing actual human model observation');
+            if (
+              armed &&
+              (request.url === '/v1/reference' ||
+                request.url === '/v1/reference/compaction')
+            ) {
+              const pending = armed;
               const inbox = await readInbox(
-                armed.nativeSessionId,
+                pending.nativeSessionId,
                 {
                   source: 'prompt',
-                  requestId: armed.requestId,
-                  messageId: human.occurrence.messageId,
+                  requestId: pending.requestId,
+                  scopeId: pending.attempt!.attemptId,
                 },
                 active,
               );
-              if (!inbox) throw Error('Missing durable human splice');
+              if (!inbox) throw Error('Missing native acceptance receipt');
               expect(
-                await queue.accepted(host, armed, {
+                await queue.accepted(host, pending, {
                   ...inbox,
                   receiptId: inbox.messageId,
                 }),
@@ -7409,14 +7743,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             }
             const resolved = await service.resolve(
               request,
-              host,
+              vm,
               active,
               () => {},
             );
             try {
               await egress.authority.allow(
                 resolved.context,
-                host,
+                vm,
                 'model-reference',
                 active,
               );
@@ -7432,13 +7766,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             const { command, args } = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             );
+            accountReads.push({
+              command,
+              id: args.id,
+              vocational: args.vocational,
+            });
             if (
-              command !== 'read-session' ||
-              args.id !== session.nativeSessionId
-            )
+              command === 'read-brand-media-grant' ||
+              command === 'brand-media-ai' ||
+              command === 'brand-media'
+            ) {
+              const result = await brandRelay.request(command, args);
+              response
+                .writeHead(result.status, {
+                  'content-type': 'application/json',
+                })
+                .end(JSON.stringify(result.body));
+              return;
+            }
+            if (
+              command === 'read-ant-collab-grant' ||
+              command === 'read-subagent-grant'
+            ) {
+              response
+                .writeHead(200, { 'content-type': 'application/json' })
+                .end(JSON.stringify({ epoch: null }));
+              return;
+            }
+            if (command !== 'read-session')
               throw Error('Unexpected Guest operation');
+            const target = await readCurrentAccountGuestSessionOrigin(
+              host,
+              args.id,
+            );
+            if (!target) throw Error('Unknown native session');
             const value = await readAccountGuestSession({
-              session,
+              session: target.binding,
               request: args,
               adapter: { vocationalTools: marketTools },
               requestId: randomUUID(),
@@ -7453,15 +7816,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             throw Error('Unexpected isolated model operation');
           const call = await references.resolveCall(
             request.headers,
-            host,
+            vm,
             active,
           );
           installedModel.redeem(call, active);
           egress.bindModelCall(call, active);
-          await egress.authority.allow(call.context, host, 'model', active);
+          await egress.authority.allow(call.context, vm, 'model', active);
           await gateway.handle(request, response, call, active);
         })().catch((error: unknown) => {
-          diagnostics.push(error);
+          diagnostics.push(
+            new Error('Isolated native endpoint ' + request.url, {
+              cause: error,
+            }),
+          );
           if (!response.headersSent) response.writeHead(403).end();
           else response.destroy();
         });
@@ -7470,6 +7837,52 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let session: DEntryEmployeeSessionBinding;
       const failures: unknown[] = [];
       try {
+        const seal = vi
+          .spyOn(buildIdentity, 'readServiceBuildIdentity')
+          .mockResolvedValue({
+            ...build,
+            schemaVersion: 1,
+            environment: 'dev',
+            repository: 'semiok/allrice-vm',
+            repositoryId: 1469490636,
+            service: 'worker',
+            mode: 'production',
+            artifactDigest: 'sha256:' + 'd'.repeat(64),
+            runtimeGraphDigest: 'sha256:' + 'e'.repeat(64),
+            bootId: randomUUID(),
+            pid: 1,
+            startedAt: new Date().toISOString(),
+            nodeVersion: 'v22.23.2',
+            protocols: {
+              identity: 1,
+              ordinaryConsumer: 1,
+              releaseAdmission: 'disabled',
+            },
+          });
+        cleanup.push(async () => {
+          seal.mockRestore();
+        });
+        const fetchOutsideMarket = globalThis.fetch;
+        const marketFetch = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async (input, init) => {
+            const url = new URL(
+              input instanceof Request ? input.url : String(input),
+            );
+            if (url.hostname !== 'query1.finance.yahoo.com')
+              return fetchOutsideMarket(input, init);
+            expect(url.pathname).toBe('/v8/finance/chart/AAPL');
+            return Response.json({
+              chart: {
+                result: [
+                  { meta: { currency: 'USD', regularMarketPrice: 123 } },
+                ],
+              },
+            });
+          });
+        cleanup.push(async () => {
+          marketFetch.mockRestore();
+        });
         origin = await listen(server);
         cleanup.push(() => closeServer(server));
         const installed = createRequire(
@@ -7487,6 +7900,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             accountHost: true,
             accountHostKey: host,
             accountVocationalControl: true,
+            accountBrandMedia: 'production-control',
             nativeMemoryEnabled: true,
             identity,
             loginSessionId: context.sessionId,
@@ -7501,6 +7915,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               provider: model.provider,
               id: model.model,
               name: model.model,
+              defaultMaxTokens: 512,
+              context: { contextWindow: 110_000 },
             },
           },
         );
@@ -7543,6 +7959,33 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           active,
         );
+        const [employee] = await db<{ employee_id: string }[]>`
+          select a.employee_id from allrice_employee_instances i
+          join allrice_employee_assignments a on a.id=i.assignment_id
+          where i.id=${session.employeeInstanceId}
+        `;
+        if (!employee) throw Error('Missing employee for the memory fixture');
+        await insertEmployeeMemoryPair(
+          db,
+          context,
+          {
+            organizationId: host.organizationId,
+            workspaceId: session.workspaceId,
+            ownerId: host.personId,
+            instanceId: session.employeeInstanceId,
+            employeeId: employee.employee_id,
+          },
+          remembered,
+          {
+            sourceType: 'user',
+            sourceId: null,
+            sourceLabel: 'fixture owner confirmed',
+            trust: 'user_confirmed',
+            lifecycleState: 'durable',
+            confidence: 1,
+            memoryClass: 'work_note',
+          },
+        );
         await saveDEntryAccountModelSelection(
           context,
           host,
@@ -7552,6 +7995,46 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           active,
         );
         await db`update allrice_d_entry_account_hosts set job_id=${native.nativeInstanceId} where person_id=${host.personId}`;
+        brandRelay = await openBrandMediaControlFixture(
+          host,
+          f.hostStore,
+          db,
+          native.nativeInstanceId,
+        );
+        cleanup.push(() => brandRelay.close());
+        const brandSelection = {
+          workspaceId: session.workspaceId,
+          instanceId: session.employeeInstanceId,
+        };
+        const { binding: brand } = await addEmployeeInstanceModule(
+          context,
+          {
+            ...brandSelection,
+            requestId: randomUUID(),
+            release: brandMediaRelease,
+          },
+          db,
+          { identity, signal: active },
+        );
+        const brandAccess = {
+          identity,
+          bindingRevision: brand.revision,
+          signal: active,
+        };
+        await commandBrandMediaUser(
+          context,
+          {
+            ...brandSelection,
+            operation: 'topic.add',
+            sourceRunId: f.historicalRunId,
+            candidate: historicalTopic,
+            direction: '测试历史读取',
+            references: [],
+            requestId: randomUUID(),
+          },
+          db,
+          brandAccess,
+        );
         const current = createProductionPersonVmAuthority(
           fixture.lifetime.signal,
         );
@@ -7559,9 +8042,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           {
             current,
             lifetime: fixture.lifetime.signal,
-            providers: {
-              applicationBuild: { manifestDigest: 'schedule-fixture' },
-            },
+            providers: { applicationBuild: build },
+            nativeExecutionBuild: build,
+            nativeMemory: memory,
             account: {
               runJournalOwners: () => [],
               async currentModel() {
@@ -7674,119 +8157,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         } finally {
           warnings.mockRestore();
         }
-        const requestId = randomUUID();
-        const input = {
-          request: {
-            sessionId: SessionId(session.nativeSessionId),
-            requestId,
-            mode: 'queue',
-            content: [{ type: 'text', text: '请每分钟提醒我一次。' }],
-          },
-        };
-        const task = await queue.enqueuePrompt(
-          context,
-          session,
-          { requestId, input },
-          active,
-        );
-        const claim = await queue.reserve(host);
-        if (!claim) throw Error('Missing human claim');
-        expect(claim.id).toBe(task.id);
-        const dispatch = await queue.arm(host, claim, 'dispatch');
-        if (!dispatch?.attempt) throw Error('Missing human dispatch');
-        armed = dispatch;
-        const scopeId = dispatch.attempt.attemptId;
-        const principal = native.acquirePrincipal(
-          {
-            scopeId,
-            access: 'execute',
-            identity: { ...identity, threadId: thread.id },
-            root: {
-              nativeSessionId: SessionId(session.nativeSessionId),
-              rootOriginDigest: 'fixture-native-create-proof',
-              rootBindingRef: 'fixture-owner-root',
-            },
-          },
-          active,
-          context,
-        );
-        cleanup.push(() => principal.close());
-        const scope = await principal.run(active);
-        if (!native.modelAdapterId) throw Error('Missing native model adapter');
-        const observation = native.observeAccountPrompt(
-          {
-            adapterId: native.modelAdapterId,
-            scopeId,
-            requestId,
-            sessionId: SessionId(session.nativeSessionId),
-          },
-          active,
-          true,
-        );
-        cleanup.push(() => observation.close());
-        await observation.ready;
-        await expect(
-          scope.invoke(
-            {
-              endpoint: 'session/prompt',
-              scopeId,
-              args: NativeSession.methods['session/prompt']
-                .input({ strict: true })
-                .create()
-                .parse(input),
-            },
-            active,
-          ),
-        ).resolves.toMatchObject({ value: { accepted: true } });
-        await expect(observation.settled).resolves.toBe('ended');
-        if (diagnostics.length)
-          throw new AggregateError(diagnostics, 'Human reference failed');
-        expect(assistantCalls).toHaveLength(2);
-        async function finishRun(id: string) {
-          const journalOwner = {
-            ...host,
-            vmInstanceId: host.instanceId,
-            workspaceId: session.workspaceId,
-            employeeInstanceId: session.employeeInstanceId,
-            employeeRelease: session.preset.employeeVersionId,
-          };
-          const { candidates } =
-            await listDEntryNativeRunCandidates(journalOwner);
-          const candidate = candidates.findLast(
-            ({ runId, attempt }) =>
-              runId === id && attempt.kind === 'assistant',
-          );
-          if (!candidate) throw Error('Missing scheduled Run');
-          const readTerminal = () =>
-            native.readPersistedRunTerminalFor(
-              dEntryNativeRunJournalSelection(candidate),
-              verify,
-              active,
-            );
-          await expect.poll(readTerminal, { timeout: 5_000 }).not.toBeNull();
-          const terminal = await readTerminal();
-          if (!terminal) throw Error('Missing scheduled terminal');
-          expect(terminal.reason).toBe('completed');
-          await expect(
-            publishDEntryNativeRunTerminal(candidate, terminal, active, {
-              owner: journalOwner,
-            }),
-          ).resolves.toBe(true);
-          expect(
-            await db`select state from allrice_runs where id=${candidate.runId}`,
-          ).toEqual([{ state: 'succeeded' }]);
-          await expect
-            .poll(
-              async () => {
-                await dispatcher.observeRunning(active);
-                return f.state(id);
-              },
-              { timeout: 5_000 },
-            )
-            .toBe('succeeded');
-        }
-        await finishRun(task.id);
-        expect(await f.state(task.id)).toBe('succeeded');
         const builtin = await readAccountGuestSession({
           session,
           request: { id: session.nativeSessionId, vocational: true },
@@ -7842,6 +8212,263 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           session.employeeInstanceId,
         );
 
+        async function submitPrompt(
+          taskId: string,
+          target: DEntryEmployeeSessionBinding,
+          requestId: string,
+          input: unknown,
+        ) {
+          const claim = await queue.reserve(host);
+          if (!claim) throw Error('Missing human claim');
+          expect(claim.id).toBe(taskId);
+          const dispatch = await queue.arm(host, claim, 'dispatch');
+          if (!dispatch?.attempt) throw Error('Missing human dispatch');
+          armed = dispatch;
+          const scopeId = dispatch.attempt.attemptId;
+          const principal = native.acquirePrincipal(
+            {
+              scopeId,
+              access: 'execute',
+              identity: { ...identity, threadId: target.threadId },
+              root: {
+                nativeSessionId: SessionId(target.nativeSessionId),
+                rootOriginDigest: 'fixture-native-create-proof',
+                rootBindingRef: 'fixture-owner-root',
+              },
+            },
+            active,
+            context,
+          );
+          cleanup.push(() => principal.close());
+          const scope = await principal.run(active);
+          if (!native.modelAdapterId)
+            throw Error('Missing native model adapter');
+          const observation = native.observeAccountPrompt(
+            {
+              adapterId: native.modelAdapterId,
+              scopeId,
+              requestId,
+              sessionId: SessionId(target.nativeSessionId),
+              ...(target.threadId !== brandRoot.binding?.threadId && {
+                allowPreStepCompaction: true as const,
+              }),
+            },
+            active,
+            true,
+            true,
+          );
+          cleanup.push(() => observation.close());
+          await observation.ready;
+          await expect(
+            scope.invoke(
+              {
+                endpoint: 'session/prompt',
+                scopeId,
+                args: NativeSession.methods['session/prompt']
+                  .input({ strict: true })
+                  .create()
+                  .parse(input),
+              },
+              active,
+            ),
+          ).resolves.toMatchObject({ value: { accepted: true } });
+          await expect(observation.settled).resolves.toBe('ended');
+          return { scope, scopeId };
+        }
+        const requestId = randomUUID();
+        const input = {
+          request: {
+            sessionId: SessionId(session.nativeSessionId),
+            requestId,
+            mode: 'queue',
+            content: [
+              {
+                type: 'text',
+                text: '请参考我已确认的提醒偏好，每分钟提醒我一次。',
+              },
+            ],
+          },
+        };
+        // With the native 65,536-token headroom, two inputs cross the route's
+        // threshold. The newer one remains verbatim and the old reply compacts.
+        const background = ' Batch A52 reports observation value 37.'.repeat(
+          2400,
+        );
+        const summaryRequestId = randomUUID();
+        const summaryInput = {
+          request: {
+            ...input.request,
+            requestId: summaryRequestId,
+            content: [
+              {
+                type: 'text',
+                text: '结合背景说出第一条记忆摘要。' + background,
+              },
+            ],
+          },
+        };
+        const summaryTask = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: summaryRequestId, input: summaryInput },
+          active,
+        );
+        summaryRunId = summaryTask.id;
+        await submitPrompt(
+          summaryTask.id,
+          session,
+          summaryRequestId,
+          summaryInput,
+        );
+        if (diagnostics.length)
+          throw new AggregateError(
+            diagnostics,
+            'Trusted summary reference failed',
+          );
+        await finishRun(summaryTask.id);
+        expect(stepsByRun.get(summaryTask.id)).toBe(1);
+
+        const backgroundRequestId = randomUUID();
+        const backgroundInput = {
+          request: {
+            ...input.request,
+            requestId: backgroundRequestId,
+            content: [
+              { type: 'text', text: '继续读第二份背景。' + background },
+            ],
+          },
+        };
+        const backgroundTask = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: backgroundRequestId, input: backgroundInput },
+          active,
+        );
+        backgroundRunId = backgroundTask.id;
+        await submitPrompt(
+          backgroundTask.id,
+          session,
+          backgroundRequestId,
+          backgroundInput,
+        );
+        await finishRun(backgroundTask.id);
+        expect(compactionCalls).toHaveLength(0);
+
+        const task = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId, input },
+          active,
+        );
+        const { scope, scopeId } = await submitPrompt(
+          task.id,
+          session,
+          requestId,
+          input,
+        );
+        if (diagnostics.length)
+          throw new AggregateError(diagnostics, 'Human reference failed');
+        expect(compactionCalls).toEqual([
+          expect.objectContaining({
+            execution: expect.objectContaining({ runId: task.id }),
+            native: expect.objectContaining({
+              attemptKind: 'compaction',
+              sessionId: session.nativeSessionId,
+            }),
+          }),
+        ]);
+        expect(assistantCalls).toHaveLength(2 + humanSteps);
+        async function finishRun(id: string) {
+          const journalOwner = {
+            ...host,
+            vmInstanceId: host.instanceId,
+            workspaceId: session.workspaceId,
+            employeeInstanceId: session.employeeInstanceId,
+            employeeRelease: session.preset.employeeVersionId,
+          };
+          const { candidates } =
+            await listDEntryNativeRunCandidates(journalOwner);
+          const candidate = candidates.findLast(
+            ({ runId, attempt }) =>
+              runId === id && attempt.kind === 'assistant',
+          );
+          if (!candidate) throw Error('Missing scheduled Run');
+          const readTerminal = () =>
+            native.readPersistedRunTerminalFor(
+              dEntryNativeRunJournalSelection(candidate),
+              verify,
+              active,
+            );
+          await expect.poll(readTerminal, { timeout: 5_000 }).not.toBeNull();
+          const terminal = await readTerminal();
+          if (!terminal) throw Error('Missing scheduled terminal');
+          expect(terminal.reason).toBe('completed');
+          await expect(
+            publishDEntryNativeRunTerminal(candidate, terminal, active, {
+              owner: journalOwner,
+            }),
+          ).resolves.toBe(true);
+          expect(
+            await db`select state from allrice_runs where id=${candidate.runId}`,
+          ).toEqual([{ state: 'succeeded' }]);
+          await expect
+            .poll(
+              async () => {
+                await dispatcher.observeRunning(active);
+                return f.state(id);
+              },
+              { timeout: 5_000 },
+            )
+            .toBe('succeeded');
+        }
+        await finishRun(task.id);
+        expect(await f.state(task.id)).toBe('succeeded');
+        const tools = await db`
+          select payload from allrice_run_events where run_id=${task.id}
+          and event_type='harness.native'
+          and payload->>'kind' in ('memory-tool', 'witness')
+        `;
+        expect(tools.map(({ payload }) => payload)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              kind: 'memory-tool',
+              tool: expect.objectContaining({
+                name: 'mcp__allrice__memory_read',
+                dispatch: {
+                  kind: 'sealed-handler',
+                  version: memory.toolVersions.memory_read,
+                },
+              }),
+            }),
+            expect.objectContaining({
+              kind: 'witness',
+              tool: quote.ref,
+              toolVersion: quote.version,
+            }),
+          ]),
+        );
+        const echoRequestId = randomUUID();
+        const echoInput = {
+          request: {
+            ...input.request,
+            requestId: echoRequestId,
+            content: [{ type: 'text', text: '请复述一下刚才查到的记忆。' }],
+          },
+        };
+        const echo = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: echoRequestId, input: echoInput },
+          active,
+        );
+        echoRunId = echo.id;
+        await submitPrompt(echo.id, session, echoRequestId, echoInput);
+        if (diagnostics.length)
+          throw new AggregateError(diagnostics, 'Later human reference failed');
+        await finishRun(echo.id);
+        expect(stepsByRun.get(echo.id)).toBe(echoSteps);
+        const readsAfterHuman = accountReads.length;
+
         async function transcript() {
           const stream = scope.stream(
             {
@@ -7865,76 +8492,160 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               .parse(first.value?.value);
             if (snapshot.type !== 'snapshot')
               throw Error('Missing native history');
-            return snapshot.records.map(({ event }) => event);
+            return snapshot.records.map(({ event }) => event as SessionEvent);
           } finally {
             await stream.close();
           }
         }
+        const humanResults = (await transcript()).flatMap((event) =>
+          event.type === 'tool/result' ? [event.data.message] : [],
+        );
+        expect(humanResults).toHaveLength(humanSteps + echoSteps - 2);
+        expect(humanResults.every(({ isError }) => !isError)).toBe(true);
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
           kind: 'every',
           status: 'active',
           sessionId: session.nativeSessionId,
         });
-        await expect
-          .poll(
-            async () => {
-              const [record] = await native.readScheduleCatalog(verify, active);
-              return Boolean(record?.lastDelivery);
-            },
-            { timeout: 70_000 },
-          )
-          .toBe(true);
-        const [delivered] = await native.readScheduleCatalog(verify, active);
-        const messageId = delivered!.lastDelivery!.messageId;
-        const readScheduled = () =>
-          readInbox(
-            session.nativeSessionId,
-            { source: 'schedule', messageId },
-            active,
+        let delivered = scheduled!;
+        const runIds = new Set<string>();
+        for (let count = 1; count <= 2; count++) {
+          const previousDelivery = delivered.lastDelivery?.messageId;
+          const readSchedule = async () =>
+            (await native.readScheduleCatalog(verify, active))[0];
+          await expect
+            .poll(
+              async () => {
+                const messageId = (await readSchedule())?.lastDelivery
+                  ?.messageId;
+                return (
+                  messageId !== undefined && messageId !== previousDelivery
+                );
+              },
+              { timeout: 70_000 },
+            )
+            .toBe(true);
+          delivered = (await readSchedule())!;
+          const messageId = delivered.lastDelivery!.messageId;
+          const readScheduled = () =>
+            readInbox(
+              session.nativeSessionId,
+              { source: 'schedule', messageId },
+              active,
+            );
+          await expect
+            .poll(async () => (await readScheduled())?.terminal ?? null, {
+              timeout: 15_000,
+            })
+            .not.toBeNull();
+          if (diagnostics.length)
+            throw new AggregateError(diagnostics, 'Scheduled reference failed');
+          expect(await readScheduled()).toMatchObject({
+            terminal: 'succeeded',
+          });
+          expect(assistantCalls).toHaveLength(
+            2 + humanSteps + echoSteps + 2 * count,
           );
-        await expect
-          .poll(async () => (await readScheduled())?.terminal ?? null, {
-            timeout: 15_000,
-          })
-          .not.toBeNull();
+          const call = assistantCalls.at(-1)!;
+          expect(call).toMatchObject({
+            provider: model.provider,
+            model: model.model,
+            accountModelSelection: { connectionId, reasoningEffort: 'high' },
+            native: { scheduledOnly: true, scheduledMessageIds: [messageId] },
+          });
+          runIds.add(call.execution.runId);
+          expect(
+            await db`select source,state,login_session_id from allrice_d_entry_task_queue where id=${call.execution.runId}`,
+          ).toEqual([
+            { source: 'schedule', state: 'running', login_session_id: null },
+          ]);
+          await finishRun(call.execution.runId);
+          const attempts = await db`select a.closed_at is not null as closed,
+              a.receipt->>'outcome' as outcome, a.receipt->>'httpStatus' as status
+            from allrice_model_gateway_attempts a join allrice_model_gateway_calls c on c.id=a.call_id
+            where c.binding->'execution'->>'runId'=${call.execution.runId}`;
+          expect(attempts).toEqual([
+            { closed: true, outcome: 'closed', status: '200' },
+            { closed: true, outcome: 'closed', status: '200' },
+          ]);
+        }
+        expect(runIds.size).toBe(2);
         const events = await transcript();
+        const secondInput = events.findIndex(
+          (event) =>
+            event.type === 'user/message' &&
+            event.data.id === delivered.lastDelivery?.messageId,
+        );
+        const secondEnd = events.findIndex(
+          (event, index) => index > secondInput && event.type === 'turn/end',
+        );
+        expect(secondInput).toBeGreaterThanOrEqual(0);
+        expect(secondEnd).toBeGreaterThan(secondInput);
+        expect(JSON.stringify(events)).not.toContain(
+          'Native managed model call was denied',
+        );
+        expect(JSON.stringify(events)).not.toContain(
+          'Native memory call unavailable',
+        );
         expect(
-          JSON.stringify(events).includes(
-            'Native managed model call was denied',
+          events.filter(
+            ({ type, data }) =>
+              type === 'assistant/message' &&
+              JSON.stringify(data).includes(reminder),
           ),
-        ).toBe(false);
-        if (diagnostics.length)
-          throw new AggregateError(diagnostics, 'Scheduled reference failed');
-        expect(await readScheduled()).toMatchObject({ terminal: 'succeeded' });
+        ).toHaveLength(2);
         expect(
-          JSON.stringify(
-            events.filter(({ type }) => type === 'assistant/message'),
-          ).includes(reminder),
+          events
+            .slice(secondInput + 1, secondEnd)
+            .some(
+              (event) =>
+                event.type === 'user/message' &&
+                event.data.source.kind === 'repeat-tool-reminder' &&
+                event.data.source.form === 'notice' &&
+                event.data.source.summary === 'schedule_list × 3',
+            ),
         ).toBe(true);
-        expect(assistantCalls).toHaveLength(3);
-        const call = assistantCalls.at(-1)!;
-        expect(call).toMatchObject({
-          provider: model.provider,
-          model: model.model,
-          accountModelSelection: { connectionId, reasoningEffort: 'high' },
-          native: { scheduledOnly: true },
-        });
+        expect(scheduledTools).toHaveLength(4);
+        for (const tools of scheduledTools) {
+          expect(
+            tools.filter(
+              (name) =>
+                name === 'mcp__allrice__memory_read' ||
+                name === 'mcp__allrice__memory_remember' ||
+                name === 'workspace_brand_media_read' ||
+                marketTools.some((tool) => tool.name === name),
+            ),
+          ).toEqual([]);
+        }
+        const brandDeltas = events.flatMap((event) =>
+          event.type === 'developer/message' &&
+          event.data.message.source.kind === 'tool-registry'
+            ? event.data.message.content.filter(
+                (part) =>
+                  (part.type === 'tool-addition' ||
+                    part.type === 'tool-removal') &&
+                  part.toolName === 'workspace_brand_media_read',
+              )
+            : [],
+        );
         expect(
-          await db`select source,state,login_session_id from allrice_d_entry_task_queue where id=${call.execution.runId}`,
-        ).toEqual([
-          { source: 'schedule', state: 'running', login_session_id: null },
-        ]);
-        await finishRun(call.execution.runId);
-        const [attempt] = await db`select a.closed_at is not null as closed,
-            a.receipt->>'outcome' as outcome, a.receipt->>'httpStatus' as status
-          from allrice_model_gateway_attempts a join allrice_model_gateway_calls c on c.id=a.call_id
-          where c.binding->'execution'->>'runId'=${call.execution.runId}`;
-        expect(attempt).toEqual({
-          closed: true,
-          outcome: 'closed',
-          status: '200',
-        });
+          brandDeltas.filter(({ type }) => type === 'tool-removal'),
+        ).toEqual([]);
+        expect(brandDeltas.length).toBeLessThanOrEqual(1);
+        expect(
+          accountReads
+            .slice(readsAfterHuman)
+            .filter(
+              ({ command, vocational }) =>
+                vocational ||
+                [
+                  'read-ant-collab-grant',
+                  'read-subagent-grant',
+                  'read-brand-media-grant',
+                ].includes(command),
+            ),
+        ).toEqual([]);
         await expect(
           native.runSchedule(
             'schedule/delete',
@@ -7948,21 +8659,141 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             active,
           ),
         ).resolves.toMatchObject({ value: { deleted: true } });
+        const followRequestId = randomUUID();
+        const follow = {
+          request: {
+            ...input.request,
+            requestId: followRequestId,
+            content: [{ type: 'text', text: '上一次提醒的结果是什么？' }],
+          },
+        };
+        const followTask = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: followRequestId, input: follow },
+          active,
+        );
+        followScheduleRunId = followTask.id;
+        await submitPrompt(followTask.id, session, followRequestId, follow);
+        if (diagnostics.length)
+          throw new AggregateError(diagnostics, 'Schedule follow-up failed');
+        await finishRun(followTask.id);
+        expect(stepsByRun.get(followTask.id)).toBe(1);
+        const aiInput: BrandMediaAiInput = {
+          operation: 'topics',
+          direction: '生成一条隔离测试选题',
+          requestId: randomUUID(),
+        };
+        const ai = await startAccountBrandMedia(
+          {
+            store: f.hostStore,
+            service: {
+              async resolve() {
+                return host;
+              },
+              async assertCurrentBinding() {
+                await db.begin((tx) =>
+                  assertDEntryAccountHostWriter(tx, host, true),
+                );
+              },
+            },
+            async runningControl() {
+              return { host, revoked: active };
+            },
+            async openWorkbenchRoot(_context, _binding, selected, signal) {
+              const binding = await createEmployeeSessionAuthority(
+                sessions,
+              ).open(
+                context,
+                host,
+                {
+                  ...f.a,
+                  nativeWorkspaceId: placement.id,
+                  threadId: selected.threadId!,
+                },
+                signal,
+              );
+              await saveDEntryAccountModelSelection(
+                context,
+                host,
+                binding,
+                connectionId,
+                model,
+                signal,
+              );
+              brandRoot.binding = binding;
+              return binding;
+            },
+          },
+          context,
+          BrandMediaAiTicketSchema.parse({
+            identity,
+            bindingRevision: brand.revision,
+            input: aiInput,
+          }),
+          active,
+        );
+        const aiSession = brandRoot.binding;
+        if (!aiSession) throw Error('Missing distinct BrandMedia root');
+        expect(aiSession.nativeSessionId).not.toBe(session.nativeSessionId);
+        const [pendingAi] = await db<{ input: { request: unknown } }[]>`
+          select input from allrice_d_entry_task_queue where id=${ai.id}
+        `;
+        if (!pendingAi) throw Error('Missing BrandMedia A4 input');
+        await submitPrompt(ai.id, aiSession, aiInput.requestId, {
+          request: pendingAi.input.request,
+        });
+        // DSH generates a title independently on the first prompt.
+        // The hidden root only grants an assistant attempt for the panel job.
+        await expect
+          .poll(() => diagnostics, { timeout: 5_000 })
+          .toEqual([
+            expect.objectContaining({
+              message: 'Isolated native endpoint /v1/reference/session-title',
+              cause: expect.objectContaining({ code: 'AUTHORIZATION_DENIED' }),
+            }),
+          ]);
+        diagnostics.length = 0;
+        await finishRun(ai.id);
+        expect(stepsByRun.get(ai.id)).toBe(2);
+        expect(
+          accountReads.filter(
+            ({ id, command, vocational }) =>
+              id === aiSession.nativeSessionId &&
+              (vocational ||
+                ['read-ant-collab-grant', 'read-subagent-grant'].includes(
+                  command,
+                )),
+          ),
+        ).toEqual([]);
+        await expect(
+          readBrandMedia(
+            context,
+            { ...brandSelection, view: 'topics' },
+            db,
+            brandAccess,
+          ),
+        ).resolves.toMatchObject({
+          items: expect.arrayContaining([
+            expect.objectContaining({ candidate, sourceRunId: ai.id }),
+            expect.objectContaining({ candidate: historicalTopic }),
+          ]),
+        });
         // Observe beyond the deleted record's actual next scheduled time.
         await delay(
-          Math.max(0, Date.parse(delivered!.scheduledAt) - Date.now()) + 500,
+          Math.max(0, Date.parse(delivered.scheduledAt) - Date.now()) + 500,
           undefined,
           { signal: active },
         );
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(3);
+        expect(assistantCalls).toHaveLength(2 + humanSteps + echoSteps + 7);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue
           where person_id=${host.personId} and source='schedule'`,
-        ).toEqual([{ count: 1 }]);
+        ).toEqual([{ count: 2 }]);
       } catch (error) {
         failures.push(error);
       }
@@ -8652,7 +9483,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it('writes four scheduled turns from sealed memory with all four business connections occupied', async () => {
+  it('writes four scheduled turns without personal memory with all four business connections occupied', async () => {
     await openModelGate();
     const { db } = isolated;
     const poolSize = 4;
@@ -8669,7 +9500,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         from allrice_employee_instances i
         join allrice_employee_assignments a on a.id=i.assignment_id
         where i.id=${f.a.employeeInstanceId}`;
-      accounts.push({ f, summary });
+      accounts.push(f);
     }
 
     const pool = database.createDedicatedDatabase(db, {
@@ -8703,7 +9534,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     getDatabase.mockReturnValue(pool);
     try {
       const turns = [];
-      for (const { f, summary } of accounts) {
+      for (const f of accounts) {
         const entry = {
           host: f.initial,
           job: { jobId: f.jobId },
@@ -8852,49 +9683,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(reserve).toHaveBeenCalledOnce();
         const [call] = reserve.mock.calls[0]!;
         attached.redeem!(call, active);
-        const sealed = await attached.readMemoryIndex!(call, active, 'seal');
-        expect(sealed).toContain(summary);
+        await expect(
+          attached.readMemoryIndex!(call, active, 'seal'),
+        ).resolves.toBeUndefined();
         turns.push({
-          attached,
           execution,
           call,
-          sealed,
           runtimeStop,
           carrierReads,
         });
       }
-      for (const { attached, execution, call, sealed, carrierReads } of turns) {
+      for (const { execution, call, carrierReads } of turns) {
+        const scheduledDispatch = execution.authority.withScheduledDispatch!;
         writes.push(
-          attached.withMemoryIndex!(
-            call,
-            active,
-            { assertCurrent: () => active.throwIfAborted() },
-            async (document, tx) => {
-              expect(document).toBe(sealed);
-              if (!tx) throw Error('Missing sealed memory transaction');
-              const [connection] = await tx<
-                { pid: number }[]
-              >`select pg_backend_pid() as pid`;
-              occupied.add(connection!.pid);
-              if (occupied.size === poolSize) allOccupied.resolve();
-              // All accounts must reach the real memory transaction before any
-              // may revalidate the durable Run and A4 for the provider write.
-              await allOccupied.promise;
-              active.throwIfAborted();
-              await execution.authority.withScheduledDispatch!(
-                call,
-                active,
-                async (allowed) => {
-                  allowed.throwIfAborted();
-                  expect(
-                    carrierReads.has(tx as unknown as TransactionSql),
-                  ).toBe(true);
-                  delivered.push(call.execution.runId);
-                },
-                tx,
-              );
-            },
-          ),
+          pool.begin(async (tx) => {
+            const [connection] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            occupied.add(connection!.pid);
+            if (occupied.size === poolSize) allOccupied.resolve();
+            // Every first write must reuse its held transaction, even when
+            // there are no spare connections for the Run and A4 reads.
+            await allOccupied.promise;
+            active.throwIfAborted();
+            await scheduledDispatch(
+              call,
+              active,
+              async (allowed) => {
+                allowed.throwIfAborted();
+                expect(carrierReads.has(tx)).toBe(true);
+                delivered.push(call.execution.runId);
+              },
+              tx as unknown as Parameters<typeof scheduledDispatch>[3],
+            );
+          }),
         );
       }
       await Promise.race([
@@ -8919,7 +9741,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         })),
       );
 
-      const { attached, execution, call, runtimeStop } = turns[0]!;
+      const { execution, call, runtimeStop } = turns[0]!;
       const write = vi.fn(async () => {});
       const scheduledDispatch = execution.authority.withScheduledDispatch!;
 
@@ -8966,26 +9788,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       const stopped = Error('fixture account runtime stopped');
       await expect(
-        attached.withMemoryIndex!(
-          call,
-          active,
-          { assertCurrent: () => active.throwIfAborted() },
-          async (_document, tx) => {
-            await scheduledDispatch(
-              call,
-              active,
-              async (beforeWire) => {
-                // The SQL and native proof are complete. The task runtime can
-                // still stop while transport is about to write its first bytes.
-                runtimeStop.abort(stopped);
-                expect(active.aborted).toBe(false);
-                beforeWire.throwIfAborted();
-                await write();
-              },
-              tx,
-            );
-          },
-        ),
+        pool.begin(async (tx) => {
+          await scheduledDispatch(
+            call,
+            active,
+            async (beforeWire) => {
+              // The SQL and native proof are complete. The task runtime can
+              // still stop while transport is about to write its first bytes.
+              runtimeStop.abort(stopped);
+              expect(active.aborted).toBe(false);
+              beforeWire.throwIfAborted();
+              await write();
+            },
+            tx as unknown as Parameters<typeof scheduledDispatch>[3],
+          );
+        }),
       ).rejects.toBe(stopped);
       expect(write).not.toHaveBeenCalled();
     } finally {

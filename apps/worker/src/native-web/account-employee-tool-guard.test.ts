@@ -10,9 +10,22 @@ import {
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { Context } from '@deepseek-ai/cordis';
-import { createSystemMessage } from '@deepseek-ai/dsh-llm';
+import { GoalId } from '@deepseek-ai/dsh-goal';
+import {
+  createAssistantMessage,
+  createSystemMessage,
+  createToolResultMessage,
+  createUserMessage,
+  type GenerateOptions,
+} from '@deepseek-ai/dsh-llm';
+import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { createScope } from '@deepseek-ai/dsh-scope';
+import SessionStore, {
+  appendPluginRecord,
+  SessionId,
+} from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -28,11 +41,18 @@ import {
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
+  type AccountToolTurn,
 } from './account-employee-tool-guard.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { createAccountBrandMedia } from './account-brand-media.js';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
+import {
+  accountDisclosurePolicy,
+  accountHistoryRecord,
+  readAccountToolDisclosure,
+  type DisclosureKind,
+} from './account-capabilities/tool-disclosure.js';
 
 async function createToolRuntime() {
   const ctx = new Context();
@@ -101,6 +121,378 @@ it('keeps the account guard isolated to its owning Cordis scope', async () => {
     await legacy.ctx.fiber.dispose();
   }
 });
+
+it('projects human-only tool bodies and their native reminder out of an automated request', async () => {
+  const { ctx } = await createToolRuntime();
+  const signal = new AbortController().signal;
+  const names = [
+    'mcp__allrice__memory_read',
+    'mcp__allrice__memory_remember',
+    'mcp__allrice__vocational_search',
+    'schedule_list',
+  ];
+  function call(name: string, id: string, text: string) {
+    const toolCallId = ToolCallId(id);
+    return [
+      createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'tool-call', name, id: toolCallId, arguments: '{}' }],
+      }),
+      createToolResultMessage({
+        callId: toolCallId,
+        isError: false,
+        content: [{ type: 'text', text }],
+      }),
+    ];
+  }
+  const publicResult = call(names[3]!, 'reused-id', 'isolated schedule');
+  const boundary = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'New independent input' }],
+  });
+  const paraphrase = createAssistantMessage({
+    source: { provider: 'openai', model: 'fixture' },
+    content: [
+      { type: 'text', text: 'The private memory says to take a break' },
+    ],
+  });
+  const compactionNote = {
+    role: 'user' as const,
+    content: [{ type: 'text' as const, text: 'Compact this history' }],
+  };
+  const messages = [
+    ...call(names[0]!, 'reused-id', 'private memory'),
+    ...call(names[2]!, 'vocational-id', 'private vocational result'),
+    paraphrase,
+    createUserMessage({
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: names[0]! + ' × 3',
+      },
+      content: [{ type: 'text', text: 'Do not repeat the memory lookup' }],
+    }),
+    boundary,
+    ...publicResult,
+    compactionNote,
+  ];
+  try {
+    const prepare = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      readToolTurn: () => 'schedule',
+      readCurrent: vi.fn(),
+      current: new AsyncLocalStorage(),
+      lifetime: signal,
+    });
+    const result = await prepare?.({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: randomUUID() as Agent['id'],
+      purpose: 'compaction',
+      messages,
+      tools: names.map((name) => ({ name, description: name, parameters: {} })),
+    });
+    expect(result?.request.messages).toEqual([
+      boundary,
+      ...publicResult,
+      compactionNote,
+    ]);
+    expect(result?.request.tools?.map(({ name }) => name)).toEqual([
+      'schedule_list',
+    ]);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
+it.each(['schedule', 'human'] as const)(
+  'protects old mixed history after the %s arrives first and retains live tool results',
+  async (first) => {
+    const { ctx } = await createToolRuntime();
+    try {
+      await ctx.plugin(SessionStore);
+      const session = ctx.sessions.create(SessionId(randomUUID()), {});
+      const append = { surfaceOp: 'append' } as const;
+      function reminder() {
+        return createUserMessage({
+          source: {
+            kind: 'schedule',
+            form: 'notice',
+            summary: 'Scheduled check',
+          } as unknown as ReturnType<typeof createUserMessage>['source'],
+          content: [{ type: 'text', text: 'Scheduled check' }],
+        });
+      }
+      function acceptMixedInputs(beforeSecond?: () => void) {
+        const human = createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Continue with the report' }],
+        });
+        const scheduled = reminder();
+        const [initial, next] =
+          first === 'schedule'
+            ? ([scheduled, human] as const)
+            : ([human, scheduled] as const);
+        session.append('user/message', initial, append);
+        beforeSecond?.();
+        session.append('user/message', next, append);
+      }
+      function projectedStep(
+        turn: number,
+        step: number,
+        protectedKinds: readonly DisclosureKind[],
+      ) {
+        const start = session.append('step/start', { turn, step });
+        appendPluginRecord(session, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: start.seq,
+          claims: {},
+          disclosurePolicy: accountDisclosurePolicy,
+          protectedKinds,
+        });
+      }
+      const reply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Report and its memory-derived note' }],
+      });
+      const publicReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Independent automatic result' }],
+      });
+      const legacyInitialReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          { type: 'text', text: 'First unsealed reply from Host context' },
+        ],
+      });
+      session.append('turn/start', { turn: 1 });
+      acceptMixedInputs(() => {
+        session.append(
+          'assistant/message',
+          { message: legacyInitialReply, turn: 1, step: 1, stream: [] },
+          append,
+        );
+      });
+      const original = session.append(
+        'assistant/message',
+        { message: reply, turn: 1, step: 2, stream: [] },
+        append,
+      );
+      const compactionId = CompactionId('legacy-mixed');
+      const checkpoint = createUserMessage({
+        source: { kind: 'compact-checkpoint', compactionId },
+        content: [{ type: 'text', text: 'Compacted report and memory note' }],
+      });
+      const opened = session.append('compaction/start', {
+        compactionId,
+        turn: 1,
+      });
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'compaction',
+        anchor: opened.seq,
+        claims: {},
+        protectedKinds: ['human-tools', 'goal'],
+      });
+      const shadowedRange = { start: original.seq, end: original.seq };
+      const summary = session.append('compaction/summary', {
+        compactionId,
+        summary: [...checkpoint.content],
+        rawOutput: [...checkpoint.content],
+        llmStreamCall: true,
+        shadowedRange,
+        shadowedSeqs: [original.seq],
+        shadowedTokenCount: 1,
+        provider: 'openai',
+        model: 'fixture',
+      });
+      session.append('user/message', checkpoint, {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: original.seq,
+          endSeq: original.seq,
+        },
+        sourceEventSeqs: [opened.seq, summary.seq, original.seq],
+      });
+      session.append('compaction/end', { compactionId, turn: 1 });
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      session.append('turn/start', { turn: 2 });
+      const goal = createUserMessage({
+        content: [{ type: 'text', text: 'Continue the Goal' }],
+        source: {
+          kind: 'goal',
+          goalId: GoalId('legacy-goal'),
+          round: 1,
+          revision: 1,
+        },
+      });
+      session.append('user/message', goal, append);
+      const oldGoalReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          { type: 'text', text: 'Follows the earlier memory-derived note' },
+        ],
+      });
+      projectedStep(2, 1, ['goal', 'human-tools']);
+      session.append('assistant/attempt', { turn: 2, step: 1, stream: [] });
+      session.append(
+        'assistant/message',
+        { message: oldGoalReply, turn: 2, step: 1, stream: [] },
+        append,
+      );
+      const blockedNotice = createUserMessage({
+        source: {
+          kind: 'tool-goal',
+          form: 'notice',
+          summary: 'blocked: continue the report',
+        } as unknown as ReturnType<typeof createUserMessage>['source'],
+        content: [
+          { type: 'text', text: 'Blocked: follows the private memory note' },
+        ],
+      });
+      session.append('agent/inbox/spliced', {
+        target: 'next-step',
+        start: 0,
+        inserted: [blockedNotice],
+      });
+      session.append('step/end', { turn: 2, step: 1 });
+      projectedStep(2, 2, ['goal', 'human-tools']);
+      session.append(
+        'assistant/message',
+        { message: publicReply, turn: 2, step: 2, stream: [] },
+        append,
+      );
+      session.append('step/end', { turn: 2, step: 2 });
+      session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      const prior = session.snapshotEvents();
+      for (const kind of ['goal', 'human-tools'] as const) {
+        expect(
+          readAccountToolDisclosure(prior, () => false, kind).hidden,
+        ).toEqual(
+          new Set([
+            legacyInitialReply.id,
+            reply.id,
+            checkpoint.id,
+            oldGoalReply.id,
+            blockedNotice.id,
+          ]),
+        );
+      }
+      session.append('turn/start', { turn: 3 });
+      session.append('user/message', blockedNotice, append);
+      acceptMixedInputs();
+      const deniedCallId = ToolCallId('denied-memory');
+      const deniedCall = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            name: 'mcp__allrice__memory_read',
+            id: deniedCallId,
+            arguments: '{}',
+          },
+        ],
+      });
+      const deniedResult = createToolResultMessage({
+        callId: deniedCallId,
+        isError: true,
+        content: [
+          { type: 'text', text: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+        ],
+      });
+      projectedStep(3, 1, ['human-tools']);
+      session.append(
+        'assistant/message',
+        { message: deniedCall, turn: 3, step: 1, stream: [] },
+        append,
+      );
+      session.append(
+        'tool/result',
+        { message: deniedResult, turn: 3, step: 1 },
+        append,
+      );
+      session.append('step/end', { turn: 3, step: 1 });
+      const callId = ToolCallId('current-schedule-list');
+      const call = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            name: 'schedule_list',
+            id: callId,
+            arguments: '{}',
+          },
+        ],
+      });
+      const result = createToolResultMessage({
+        callId,
+        isError: false,
+        content: [{ type: 'text', text: 'Current schedule list' }],
+      });
+      projectedStep(3, 2, ['human-tools']);
+      session.append(
+        'assistant/message',
+        { message: call, turn: 3, step: 2, stream: [] },
+        append,
+      );
+      session.append(
+        'tool/result',
+        { message: result, turn: 3, step: 2 },
+        append,
+      );
+      ctx.provide('sessionController', {
+        async inspect() {
+          return { events: session.snapshotEvents() };
+        },
+      } as unknown as Context['sessionController']);
+      const signal = new AbortController().signal;
+      let turn: AccountToolTurn = 'mixed';
+      const prepare = installAccountEmployeeToolGuard(ctx, {
+        admitted: () => new Map(),
+        delegationDepthOf: () => 0,
+        readToolTurn: () => turn,
+        readCurrent: vi.fn(),
+        current: new AsyncLocalStorage(),
+        lifetime: signal,
+      })!;
+      const request = {
+        provider: 'openai',
+        model: 'fixture',
+        sessionId: session.id,
+        messages: [
+          checkpoint,
+          oldGoalReply,
+          blockedNotice,
+          publicReply,
+          deniedCall,
+          deniedResult,
+          call,
+          result,
+        ],
+      } satisfies GenerateOptions;
+      const compaction = { ...request, purpose: 'compaction' as const };
+      expect((await prepare(compaction))?.request ?? compaction).toBe(
+        compaction,
+      );
+      expect((await prepare(request))?.request.messages).toEqual([
+        publicReply,
+        call,
+        result,
+      ]);
+      turn = 'other';
+      expect(
+        (
+          await prepare({
+            ...request,
+            messages: [deniedCall, deniedResult, call, result],
+          })
+        )?.request.messages,
+      ).toEqual([call, result]);
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  },
+);
 
 async function managedFixture(
   mode: 'read-only' | 'workspace-write' = 'read-only',
@@ -522,10 +914,10 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
     };
     const origin = { tools: true };
     const admitted = await prepare(request, undefined, origin);
-    const proof = admitted?.finalize(admitted.request);
+    const proof = admitted?.finalize?.(admitted.request);
     expect(proof?.subagentGrantEpoch).toBe(epoch);
     expect(proof?.request.system).toContain(policy);
-    const clipped = admitted?.finalize({
+    const clipped = admitted?.finalize?.({
       ...admitted.request,
       tools: [],
       toolHistory: undefined,
@@ -539,8 +931,9 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
     );
     readGrant.mockRejectedValueOnce(timeout);
     const reduced = await prepare(request, undefined, origin);
+    expect(reduced?.finalize).toBeTypeOf('function');
     expect(
-      reduced?.finalize(reduced.request).subagentGrantEpoch,
+      reduced?.finalize?.(reduced.request).subagentGrantEpoch,
     ).toBeUndefined();
     expect(reduced?.request.tools).toEqual([]);
     await expect(
@@ -609,6 +1002,7 @@ it.each([
   'account-employee-tool-prompt-v9',
   'account-employee-tool-prompt-v10',
   'account-employee-tool-prompt-v11',
+  'account-employee-tool-prompt-v13',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {

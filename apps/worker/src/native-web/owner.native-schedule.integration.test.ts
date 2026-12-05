@@ -89,7 +89,9 @@ it.skipIf(!cli).each([
     const handlerCallId = randomUUID();
     const handlerVersion = 'sealed-test-handler-v1';
     const memoryCallId = randomUUID();
+    const steeredMemoryCallId = randomUUID();
     const memoryStarted = deferredPromptFact<NativeToolObservation>();
+    const steeredMemory = deferredPromptFact<NativeToolObservation>();
     const commitMemory = deferredPromptFact<string>();
     const memoryMarker = () =>
       join(roots.at(-1)!, 'dsh/native-web/fixture-memory-marker');
@@ -211,6 +213,8 @@ it.skipIf(!cli).each([
         if (kind === 'ordinary') ordinaryStreams++;
         else wires[kind].resolve();
         const create = kind === 'ordinary' && ordinaryStreams === 1;
+        const rememberSteering =
+          fixtureMemory && kind === 'ordinary' && ordinaryStreams === 2;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         response.end(
           [
@@ -226,7 +230,15 @@ it.skipIf(!cli).each([
                     after_seconds: 600,
                   }),
                 }
-              : { type: 'text-delta', index: 0, text: 'Reminder scheduled.' },
+              : rememberSteering
+                ? {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: steeredMemoryCallId,
+                    name: 'mcp__allrice__memory_remember',
+                    argumentsDelta: '{}',
+                  }
+                : { type: 'text-delta', index: 0, text: 'Reminder scheduled.' },
             ...(create
               ? [
                   'mcp__allrice__memory_read',
@@ -255,7 +267,9 @@ it.skipIf(!cli).each([
               : []),
             {
               type: 'finish',
-              reason: { kind: create ? 'tool-calls' : 'stop' },
+              reason: {
+                kind: create || rememberSteering ? 'tool-calls' : 'stop',
+              },
             },
           ]
             .map((chunk) => JSON.stringify(chunk) + '\n')
@@ -317,7 +331,10 @@ it.skipIf(!cli).each([
               parameters: { type: 'object', properties: {}, additionalProperties: false },
               output: { schema: { type: 'boolean' }, render: value => [{ type: 'text', text: String(value) }] },
               async execute(args, exec, nativeRequestRef) {
-                await writeFile(new URL('./fixture-memory-marker', import.meta.url), nativeRequestRef, { flag: 'wx' });
+                const filename = exec.callId === ${JSON.stringify(steeredMemoryCallId)}
+                  ? './fixture-steered-memory-marker'
+                  : './fixture-memory-marker';
+                await writeFile(new URL(filename, import.meta.url), nativeRequestRef, { flag: 'wx' });
                 return true;
               },
             }, ${JSON.stringify(handlerVersion)}));`
@@ -338,6 +355,10 @@ it.skipIf(!cli).each([
             },
             fixtureMemory
               ? async (fact, active) => {
+                  if (fact.callId === steeredMemoryCallId) {
+                    steeredMemory.resolve(fact);
+                    return 'committed-steered-fixture-call';
+                  }
                   memoryStarted.resolve(fact);
                   return waitForPromptFact(commitMemory.promise, active);
                 }
@@ -595,15 +616,28 @@ it.skipIf(!cli).each([
         sequence: nativeAttempt.observation.sequence,
         digest: nativeAttempt.observation.digest,
       });
+      expect(await checkWire(steeredMemory.promise)).toMatchObject({
+        callId: steeredMemoryCallId,
+        name: 'mcp__allrice__memory_remember',
+        executionSessionRef: sessionId,
+        human: proof.current,
+        dispatch: { kind: 'sealed-handler', version: handlerVersion },
+      });
     }
     expect(await checkWire(observation.settled)).toBe('ended');
     await checkWire(wires.title.promise);
     expect(ordinaryStreams).toBeGreaterThanOrEqual(2);
-    if (fixtureMemory)
+    if (fixtureMemory) {
       expect(await readFile(memoryMarker(), 'utf8')).toBe(
         'committed-private-fixture-call',
       );
-    else
+      expect(
+        await readFile(
+          join(roots.at(-1)!, 'dsh/native-web/fixture-steered-memory-marker'),
+          'utf8',
+        ),
+      ).toBe('committed-steered-fixture-call');
+    } else
       await expect(readFile(memoryMarker(), 'utf8')).rejects.toMatchObject({
         code: 'ENOENT',
       });

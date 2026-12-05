@@ -390,7 +390,12 @@ export function createTurnMemoryContext(dependencies: {
     dispatch?: MemoryDispatch,
   ) {
     const entry = calls.get(call.native.callId);
-    if (entry?.account?.goal) {
+    if (
+      entry?.account?.goal ||
+      call.native.scheduledOnly ||
+      call.native.scheduledMessageIds?.length ||
+      call.native.brandMediaAi
+    ) {
       if (dispatch) return reject();
       return undefined;
     }

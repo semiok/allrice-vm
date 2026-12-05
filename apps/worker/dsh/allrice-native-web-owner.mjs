@@ -11,6 +11,7 @@ import { isDeepStrictEqual, TextEncoder } from 'node:util';
 import {
   createNativeRunTerminalAttestations,
   isNativeForkHeader,
+  isNativeRuntimeContext,
   readPersistedRunTerminal,
 } from './allrice-native-run-journal.mjs';
 
@@ -419,8 +420,7 @@ export function readPromptOrigins(
       continue;
     }
     if (!nativeOriginInput(source)) {
-      const kind = source?.kind;
-      unclassified ||= kind !== 'runtime-context' && kind !== 'time-context';
+      unclassified ||= !isNativeRuntimeContext(source, event);
       continue;
     }
     if (isNativeRpcPrompt(source)) {
@@ -1003,7 +1003,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
       const session = original(agent.session);
-      if (capture?.()) {
+      if (capture?.() && !isNativeRuntimeContext(message.source)) {
         const previous = inboxClaims.get(session);
         inboxClaims.set(session, {
           turn,
@@ -2013,9 +2013,18 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const direct = nativePromptOccurrence(session, message, turn);
       // An undefined slot has seen no claim. Any competing input closes it.
       state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;
-      if (message.source?.kind === 'schedule') state.brandMediaBlocked = true;
-      if (readScheduledMessage(message)) {
-        state.firstInput ??= 'schedule';
+      if (message.source?.kind === 'schedule') {
+        state.brandMediaBlocked = true;
+        state.automatedInput = 'schedule';
+      } else if (message.source?.kind === 'goal') {
+        state.automatedInput ??= 'goal';
+      }
+      const schedule = readScheduledMessage(message);
+      if (schedule || message.source?.kind === 'goal') {
+        if (state.firstInput === undefined) {
+          state.firstInput = schedule ? 'schedule' : 'goal';
+          state.automationInputId = message.id;
+        }
       } else if (nativeOriginInput(message.source)) {
         state.firstInput ??= direct === null ? 'delegated' : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
@@ -2165,6 +2174,16 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     // cursor become available only after assembly, before model dispatch.
     return phase === 'assembly' ? state.stop.signal : antOrigin(id);
   }
+  function toolTurn(id) {
+    const agent = liveAgent(id);
+    const state = agent && turns.get(original(agent.session));
+    if (state?.automatedInput === 'schedule' && state.directClaims.size)
+      return 'mixed';
+    return (
+      state?.automatedInput ??
+      (state?.firstInput === 'prompt' ? 'human' : 'other')
+    );
+  }
   function antChildren(lead) {
     return [...activations.values()]
       .filter(({ team, parent }) => team && parent.id === lead)
@@ -2235,6 +2254,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     searchOrigin,
     antOrigin,
     brandMediaOrigin,
+    toolTurn,
+    automationInput(id) {
+      const agent = liveAgent(id);
+      return agent && turns.get(original(agent.session))?.automationInputId;
+    },
     antBusy,
     antChildren,
     drainAntChildren,
@@ -2648,6 +2672,7 @@ export function applyNativeWebOwner(
               delegations.antChildren,
               delegations.drainAntChildren,
               delegations.brandMediaOrigin,
+              delegations.toolTurn,
             );
           if (removeAntProof) scope.effect(() => removeAntProof);
           let openSearch;
@@ -3154,7 +3179,14 @@ export function applyNativeWebOwner(
                   lifetime: signal,
                   resolveCallReference,
                   prepareBrandMediaModelRequest:
-                    account?.prepareBrandMediaModelRequest,
+                    account?.prepareBrandMediaModelRequest &&
+                    ((request) =>
+                      account.prepareBrandMediaModelRequest(
+                        request,
+                        !request.purpose && request.sessionId
+                          ? delegations.automationInput(request.sessionId)
+                          : undefined,
+                      )),
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? async (request) => {
                         const session = currentSession(request.sessionId);
