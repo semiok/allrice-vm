@@ -39,6 +39,7 @@ M1 夹具每轮创建候选 SHA 的临时 checkout，从本机 pnpm store 离线
 - `trace-segments.jsonl` 按真实浏览器请求、Worker 绑定的 nativeCallId 和已受理的 provider wire 串接。reference 仅保留散列，用于对齐 Guest 解析和 Worker 写帧。Guest 与宿主各自使用单调时钟，跨时钟转发显示可证的上下界。Worker 探针仅在隔离进程内装载，退出前收集 Guest 侧观测。未签发 reference 的失败可按已解析的专属空会话对应回样本，无法绑定的失败与锁日志另存。`trace-summary.md` 提供分段覆盖和分位数。
 - PG checkout 从 Worker 驱动向池取连接计到取得连接。SQL 记录驱动排队和发起查询到 ReadyForQuery 的时长，使用 PostgreSQL 服务端长锁日志（默认 1 秒）和唯一 backend PID 归属锁等待。PG 内容、模型请求、reference 和原生调用 ID 的原文不会写入探针日志。事件循环延迟是同一 Worker 的公共时间窗口，逐样本报告重叠窗口。
 - Worker 记录及其 ACK、provider fetch 和首写时标由同一个有上限的写线程序列化和落盘。夹具停止 Worker 前确认两个日志已同步及 `trace-worker-receipt.json` 已原子发布。回执包含已写、丢失和待写峰值，缺少停机前确认或出现序号断点会使本次探针不通过。事件循环窗口同时保留实际长度、预期与实收样本数、窗口漂移及漏采数。Wave-2b 发出的 Gateway 计时按调用关联，按准备封签或回退路径汇总。
+- 批次计时结束后用写线程的确认读取 wire。确认失败时记录采集阶段的首败并停止新增样本，在封存后核验已发批次的原始时标。
 - 重档的 `pg-attribution.json` 按物理连接排行，保存工厂、候选代码位置、PG backend PID、用途及关闭原因。单次 SQL 统计以已观测关闭的连接为准。PG 服务端的新连、期初存量和窗口内总连接数分列。短读池的等待、拒绝及退役另列，SQL 记录中没有调用栈。
 - `schedule-restart-steps.jsonl` 分开记录旧 job、停止、后继 job、浏览器导航与就绪、首个读回的起止及错误。240 秒内的后端换代和浏览器就绪并行取证。固定 VM boot ID、进程换代证据和后端耗时独立写入 `schedule-restart-backend.jsonl`，`schedule-restarts.jsonl` 仍记录到浏览器就绪的耗时。Worker 的 supervisor 过程见 `schedule-restart-supervisor.jsonl`。首个 `schedule/list` 仍使用原样本时限。定时创建工具回执另判定配对 Δ P50 ≤500 ms。
 

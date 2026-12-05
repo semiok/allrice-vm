@@ -593,6 +593,8 @@ async function run(options: Options, signal: AbortSignal) {
     rejected: ClientEvidence[] = [];
   const wireTrace: WireEvent[] = [];
   const clocks = new Map<string, ClockBridge>([['run', clockBridge()]]);
+  let pendingWireLegs: Leg[] | undefined;
+  let sealedWireEvents: WireEvent[] | undefined;
   let workerTrace: WorkerEvent[] = [];
   let traceReceipt: unknown;
   let traceSealPid: number | undefined;
@@ -605,9 +607,10 @@ async function run(options: Options, signal: AbortSignal) {
       !owner ||
       !candidate ||
       guestTraceCollected ||
-      !samples.some(
+      (!samples.some(
         (sample) => sample.engine === 'allrice' && sample.requestKey,
-      )
+      ) &&
+        !pendingWireLegs?.some(({ sample }) => sample.requestKey))
     )
       return;
     guestTraceCollected = true;
@@ -885,6 +888,11 @@ async function run(options: Options, signal: AbortSignal) {
           sample.browser = measurement?.snapshot() ?? sample.browser;
         const overlap =
           prepared && overlappingSubmissions(legs.map(({ sample }) => sample));
+        for (const { sample } of legs) {
+          clocks.set(engine + ':' + sample.trace, clockBridge());
+          sample.concurrentSubmissions = overlap;
+          sample.providerDisconnectedMonoMs = droppedAt;
+        }
         if (engine === 'allrice') {
           try {
             // Visibility of prior wire marks is confirmed after measurement.
@@ -892,17 +900,18 @@ async function run(options: Options, signal: AbortSignal) {
               AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)]),
             );
           } catch (error) {
-            setupFailure ??=
+            const failure =
               failureCode(error) === 'timeout'
                 ? 'worker-wire-drain-timeout'
                 : 'worker-wire-drain-unconfirmed';
+            setupFailure ??= failure;
+            pendingWireLegs = legs;
+            await saveFirst(failureAt(legs[0]!.sample, 'wire-drain', failure));
+            throw error;
           }
         }
         const events = await wireEvents(root, engine);
         for (const leg of legs) {
-          clocks.set(engine + ':' + leg.sample.trace, clockBridge());
-          leg.sample.concurrentSubmissions = overlap;
-          leg.sample.providerDisconnectedMonoMs = droppedAt;
           finalizeLeg(leg, provider, events, options);
           samples.push(leg.sample);
           if (leg.measurement && options.scenario === 'schedule-create')
@@ -1225,8 +1234,10 @@ async function run(options: Options, signal: AbortSignal) {
     await dispose('provider', async () => provider?.close());
     await dispose('provider-write-evidence', async () => {
       if (!provider) return;
-      for (const engine of engines)
-        for (const event of await wireEvents(root, engine)) {
+      for (const engine of engines) {
+        const events = await wireEvents(root, engine);
+        if (engine === 'allrice' && pendingWireLegs) sealedWireEvents = events;
+        for (const event of events) {
           wireTrace.push({
             ...event,
             engine,
@@ -1244,6 +1255,7 @@ async function run(options: Options, signal: AbortSignal) {
           if (event.stage === 'provider.fetch_started') fetches.push(entry);
           if (event.stage === 'provider.fetch_rejected') rejected.push(entry);
         }
+      }
       await append('provider-writes.jsonl', writes);
       await append('provider-fetches.jsonl', fetches);
       await append('provider-rejections.jsonl', rejected);
@@ -1299,12 +1311,31 @@ async function run(options: Options, signal: AbortSignal) {
         rm(root, { force: true, recursive: true }),
       );
   }
-  const result = report(options, samples, pg, cleanup.length === 0);
   const traceComplete =
     completeTrace(traceReceipt, workerTrace, runId) &&
     fixtureTraceSealed(traceReceipt, runId, traceSealPid);
   if (candidate && !traceComplete)
     setupFailure ??= 'worker-trace-writer-unconfirmed';
+  if (pendingWireLegs) {
+    for (const leg of pendingWireLegs) {
+      if (traceComplete && sealedWireEvents && provider)
+        finalizeLeg(leg, provider, sealedWireEvents, options);
+      else if (leg.sample.status === 'ok') {
+        leg.sample.status = 'failed';
+        leg.sample.failure = 'worker-wire-evidence-unconfirmed';
+      }
+      samples.push(leg.sample);
+    }
+    await append(
+      'runs.jsonl',
+      pendingWireLegs.map(({ sample }) => sample),
+    );
+    await append(
+      'spans.jsonl',
+      pendingWireLegs.flatMap((leg) => spans(leg, options.timeoutMs)),
+    );
+  }
+  const result = report(options, samples, pg, cleanup.length === 0);
   const attribution = postgresAttribution(workerTrace, pg);
   if (options.probe === 'heavy' && candidate)
     await save(
