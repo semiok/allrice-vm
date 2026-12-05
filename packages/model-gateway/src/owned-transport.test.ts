@@ -10,6 +10,8 @@ import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { promisify } from 'node:util';
+import { runInNewContext } from 'node:vm';
+import { Client } from 'undici';
 import { expect, it, vi } from 'vitest';
 import {
   closeServer,
@@ -45,6 +47,35 @@ vi.mock('node:net', async (importOriginal) => {
     },
   };
 });
+
+async function localCertificate(dir: string, hostname: string) {
+  const keyPath = join(dir, 'fixture-key.pem');
+  const certPath = join(dir, 'fixture-cert.pem');
+  await promisify(execFile)('openssl', [
+    'req',
+    '-x509',
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:P-256',
+    '-nodes',
+    '-subj',
+    `/CN=${hostname}`,
+    '-addext',
+    `subjectAltName=DNS:${hostname}`,
+    '-days',
+    '1',
+    '-keyout',
+    keyPath,
+    '-out',
+    certPath,
+  ]);
+  const [key, cert] = await Promise.all([
+    readFile(keyPath, 'utf8'),
+    readFile(certPath, 'utf8'),
+  ]);
+  return { key, cert };
+}
 
 it('writes the request only after its guard admits it and releases the guard before the response', async () => {
   const admitted = deferred();
@@ -203,37 +234,13 @@ it.each(['handshake refusal', 'transport close'] as const)(
 
 it('completes validated TLS after the first of two candidate addresses fails', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'allrice-owned-transport-'));
-  const keyPath = join(dir, 'fixture-key.pem');
-  const certPath = join(dir, 'fixture-cert.pem');
   const trusted = getCACertificates();
   const owner = createOwnedModelTransport('multi-address-fixture');
   const wrongName = createOwnedModelTransport('invalid-name-fixture', 1);
   const failures: string[] = [];
   let server: ReturnType<typeof createHttpsServer> | undefined;
   try {
-    await promisify(execFile)('openssl', [
-      'req',
-      '-x509',
-      '-newkey',
-      'ec',
-      '-pkeyopt',
-      'ec_paramgen_curve:P-256',
-      '-nodes',
-      '-subj',
-      '/CN=localhost',
-      '-addext',
-      'subjectAltName=DNS:localhost',
-      '-days',
-      '1',
-      '-keyout',
-      keyPath,
-      '-out',
-      certPath,
-    ]);
-    const [key, cert] = await Promise.all([
-      readFile(keyPath, 'utf8'),
-      readFile(certPath, 'utf8'),
-    ]);
+    const { key, cert } = await localCertificate(dir, 'localhost');
     setDefaultCACertificates([...trusted, cert]);
     server = createHttpsServer({ key, cert }, (_request, response) =>
       response.end('TLS ready'),
@@ -268,31 +275,9 @@ it('completes validated TLS after the first of two candidate addresses fails', a
     ).rejects.toMatchObject({
       cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' },
     });
-    await promisify(execFile)('openssl', [
-      'req',
-      '-x509',
-      '-newkey',
-      'ec',
-      '-pkeyopt',
-      'ec_paramgen_curve:P-256',
-      '-nodes',
-      '-subj',
-      '/CN=other.localhost',
-      '-addext',
-      'subjectAltName=DNS:other.localhost',
-      '-days',
-      '1',
-      '-keyout',
-      keyPath,
-      '-out',
-      certPath,
-    ]);
-    const [correctedKey, correctedCertificate] = await Promise.all([
-      readFile(keyPath, 'utf8'),
-      readFile(certPath, 'utf8'),
-    ]);
-    server.setSecureContext({ key: correctedKey, cert: correctedCertificate });
-    setDefaultCACertificates([...trusted, cert, correctedCertificate]);
+    const corrected = await localCertificate(dir, 'other.localhost');
+    server.setSecureContext(corrected);
+    setDefaultCACertificates([...trusted, cert, corrected.cert]);
     await expect(
       (
         await wrongName.fetchOwned(
@@ -430,9 +415,17 @@ function streamPost(
 function meteredPost(
   owner: ReturnType<typeof createOwnedModelTransport>,
   endpoint: string,
-  checkpoints: Pick<
-    Parameters<typeof createMeteredTransport>[0],
-    'withContextCurrent' | 'canDispatchModel' | 'withFirstWritePreparation'
+  {
+    signal = AbortSignal.timeout(4_000),
+    ...checkpoints
+  }: Partial<
+    Pick<
+      Parameters<typeof createMeteredTransport>[0],
+      | 'withContextCurrent'
+      | 'canDispatchModel'
+      | 'withFirstWritePreparation'
+      | 'signal'
+    >
   > = {},
 ) {
   const store = new FixtureStore();
@@ -442,7 +435,7 @@ function meteredPost(
     callId: endpoint,
     ownerId: 'fixture',
     store,
-    signal: AbortSignal.timeout(4_000),
+    signal,
     ...checkpoints,
     async assertCurrent() {},
     async activate() {},
@@ -1155,6 +1148,256 @@ it.each(['headers', 'stream'] as const)(
     }
   },
 );
+
+it.each(['native Fetch', 'metered Fetch'] as const)(
+  'cancels an EOF-delimited HTTPS POST once and joins the failed lane before reuse (%s)',
+  async (mode) => {
+    const dir = await mkdtemp(join(tmpdir(), 'allrice-owned-transport-'));
+    const trusted = getCACertificates();
+    const owner = createOwnedModelTransport('eof-cancellation', 1);
+    const release = installScopedFetch();
+    const stop = new AbortController();
+    const reason: Error =
+      mode === 'native Fetch'
+        ? runInNewContext('new Error("Cancel partial provider response")')
+        : new Error('Cancel partial provider response');
+    const posts: string[] = [];
+    const peerClosed = [deferred(), deferred()];
+    const sockets: Net.Socket[] = [];
+    const closedSockets = new Set<Net.Socket>();
+    const liveBeforeConnect: number[] = [];
+    fixture.onConnect = (socket) => {
+      liveBeforeConnect.push(sockets.length - closedSockets.size);
+      sockets.push(socket);
+      socket.once('close', () => closedSockets.add(socket));
+    };
+    const cancelRequest = vi.fn<(error?: Error) => void>();
+    const dispatch = Client.prototype.dispatch;
+    const observeDispatch = vi
+      .spyOn(Client.prototype, 'dispatch')
+      .mockImplementation(function (this: Client, options, handler) {
+        if (options.path !== '/interrupted')
+          return dispatch.call(this, options, handler);
+        return dispatch.call(this, options, {
+          ...handler,
+          onConnect(cancel) {
+            handler.onConnect?.((error) => {
+              cancelRequest(error);
+              cancel(error);
+            });
+          },
+        });
+      });
+    const created = channel('undici:request:create');
+    const completed = channel('undici:request:trailers');
+    let firstRequest: object | undefined;
+    const observeRequest = (message: unknown) => {
+      firstRequest ??= (message as { request: object }).request;
+    };
+    const observeComplete = vi.fn();
+    const onComplete = (message: unknown) => {
+      if ((message as { request: object }).request === firstRequest)
+        observeComplete();
+    };
+    created.subscribe(observeRequest);
+    completed.subscribe(onComplete);
+    let server: ReturnType<typeof createHttpsServer> | undefined;
+    try {
+      const credentials = await localCertificate(dir, 'localhost');
+      setDefaultCACertificates([...trusted, credentials.cert]);
+      server = createHttpsServer(credentials, (request, response) => {
+        const closed = peerClosed[posts.length];
+        posts.push(`${request.method} ${request.url}`);
+        request.socket.once('close', () => closed?.resolve());
+        request.resume();
+        request.once('end', () => {
+          if (request.url === '/replacement') {
+            response.end('replacement complete');
+            return;
+          }
+          response.useChunkedEncodingByDefault = false;
+          response.writeHead(200, { connection: 'close' });
+          response.write('partial body');
+        });
+      });
+      const endpoint = new URL(await listen(server));
+      endpoint.protocol = 'https:';
+      endpoint.hostname = 'localhost';
+      const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(4_000)]);
+      const post =
+        mode === 'metered Fetch'
+          ? meteredPost(owner, endpoint.origin + '/interrupted', { signal })
+          : undefined;
+      const finishAttempt = post?.store.finishAttempt.bind(post.store);
+      const receipt =
+        post && finishAttempt
+          ? vi
+              .spyOn(post.store, 'finishAttempt')
+              .mockImplementation((value) => {
+                expect(closedSockets.has(sockets[0]!)).toBe(true);
+                return finishAttempt(value);
+              })
+          : undefined;
+      const response = await (post?.post() ??
+        streamPost(owner, endpoint.origin, '/interrupted', signal));
+      expect(response.headers.get('connection')).toBe('close');
+      expect(response.headers.get('content-length')).toBeNull();
+      expect(response.headers.get('transfer-encoding')).toBeNull();
+      const reader = response.body!.getReader();
+      expect(Buffer.from((await reader.read()).value!).toString()).toBe(
+        'partial body',
+      );
+      const interrupted = expect(reader.read()).rejects.toBe(reason);
+      // Queue the replacement while the only lane is occupied.
+      const next = streamPost(owner, endpoint.origin, '/replacement');
+      const replacement = next.then((value) => value.text());
+      void replacement.catch(() => {});
+      stop.abort(reason);
+      const drained = post && Promise.all([post.drain(), post.drain()]);
+      void drained?.catch(() => {});
+      await interrupted;
+      await drained;
+      reader.releaseLock();
+      await peerClosed[0]!.promise;
+      expect(cancelRequest).toHaveBeenCalledTimes(1);
+      expect(cancelRequest.mock.lastCall?.[0]).toBe(reason);
+      expect(observeComplete).not.toHaveBeenCalled();
+      if (post) {
+        expect(receipt).toHaveBeenCalledTimes(1);
+        expect([...post.store.rows.values()]).toEqual([
+          expect.objectContaining({ outcome: 'canceled' }),
+        ]);
+        expect(
+          [...post.store.slots.values()].flatMap((slots) => [...slots]),
+        ).toEqual([]);
+      }
+      await expect(replacement).resolves.toBe('replacement complete');
+      expect(posts).toEqual(['POST /interrupted', 'POST /replacement']);
+      expect(liveBeforeConnect).toEqual([0, 0]);
+      const closing = owner.close();
+      expect(owner.close()).toBe(closing);
+      await closing;
+      expect(closedSockets.size).toBe(sockets.length);
+      await peerClosed[1]!.promise;
+      await expect(owner.confirmClosed()).resolves.toBe(true);
+      const evidence = await owner.stoppedEvidence(
+        'eof-cancellation',
+        AbortSignal.timeout(1_000),
+      );
+      expect(evidence).toMatch(/^undici-owner-stopped:eof-cancellation:/);
+      await expect(
+        owner.stoppedEvidence('eof-cancellation', AbortSignal.timeout(1_000)),
+      ).resolves.toBe(evidence);
+    } finally {
+      stop.abort(reason);
+      fixture.onConnect = undefined;
+      observeDispatch.mockRestore();
+      created.unsubscribe(observeRequest);
+      completed.unsubscribe(onComplete);
+      release();
+      setDefaultCACertificates(trusted);
+      try {
+        if (server?.listening) await closeServer(server);
+      } finally {
+        await rm(dir, { force: true, recursive: true });
+        await owner.close();
+      }
+    }
+  },
+);
+
+it('joins a bodyless response lane even when the caller aborts after EOF', async () => {
+  const received = deferred();
+  const reply = deferred();
+  const server = createServer((request, response) => {
+    request.resume();
+    request.once('end', () => {
+      received.resolve();
+      void reply.promise.then(() => response.writeHead(204).end());
+    });
+  });
+  const origin = await listen(server);
+  const owner = createOwnedModelTransport('bodyless-settlement', 1);
+  const release = installScopedFetch();
+  const wire = observeNativeClose(() => {}, true);
+  const stop = new AbortController();
+  const stopWaiting = new AbortController();
+  const trailers = channel('undici:request:trailers');
+  const abortAfterTrailers = () => stopWaiting.abort();
+  trailers.subscribe(abortAfterTrailers);
+  const cleanupStarted = deferred();
+  const allowCleanup = deferred();
+  let closed = false;
+  fixture.onConnect = (socket) => {
+    socket.once('close', () => {
+      closed = true;
+    });
+    const write = socket.write;
+    socket.write = (...args: unknown[]) => {
+      const done = args.at(-1);
+      if (typeof done === 'function') {
+        args[args.length - 1] = (error?: Error | null) => {
+          void allowCleanup.promise.then(() => done(error));
+        };
+      }
+      return Reflect.apply(write, socket, args);
+    };
+  };
+  const destroy = Client.prototype.destroy;
+  const retire = vi
+    .spyOn(Client.prototype, 'destroy')
+    .mockImplementationOnce(function (this: Client, ...args) {
+      cleanupStarted.resolve();
+      return allowCleanup.promise.then(() => destroy.apply(this, args));
+    });
+  try {
+    const sending = wire.run(() =>
+      streamPost(owner, origin, '/bodyless', stop.signal),
+    );
+    void sending.catch(() => {});
+    await received.promise;
+    const duringEof = wire.waitForSettlement(stopWaiting.signal);
+    reply.resolve();
+    const response = await sending;
+    expect(response.status).toBe(204);
+    expect(response.body).toBeNull();
+    await expect(
+      Promise.race([
+        cleanupStarted.promise.then(() => true),
+        setTimeout(3_000, false, { ref: false }),
+      ]),
+    ).resolves.toBe(true);
+    stop.abort();
+    expect(stopWaiting.signal.aborted).toBe(true);
+    const afterEof = wire.waitForSettlement(stop.signal);
+    for (const settled of [duringEof, afterEof]) {
+      await expect(
+        Promise.race([settled, setTimeout(0, 'waiting')]),
+      ).resolves.toBe('waiting');
+    }
+    expect(closed).toBe(false);
+    allowCleanup.resolve();
+    await expect(Promise.all([duringEof, afterEof])).resolves.toEqual([
+      true,
+      true,
+    ]);
+    expect(closed).toBe(true);
+    await expect(wire.waitForSettlement(stop.signal)).resolves.toBe(true);
+  } finally {
+    reply.resolve();
+    allowCleanup.resolve();
+    retire.mockRestore();
+    fixture.onConnect = undefined;
+    trailers.unsubscribe(abortAfterTrailers);
+    wire.dispose();
+    release();
+    try {
+      await owner.close();
+    } finally {
+      await closeServer(server);
+    }
+  }
+});
 
 it.each(['reset at headers', 'premature EOF'] as const)(
   'fails a metered-style one-shot POST exactly once on %s',

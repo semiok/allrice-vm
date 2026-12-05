@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { channel } from 'node:diagnostics_channel';
 import type { Socket } from 'node:net';
+import { isNativeError } from 'node:util/types';
 
 type RequestClose = {
   complete: boolean;
@@ -12,17 +13,24 @@ type RequestClose = {
   onHeaders(socket: Socket): void;
   onBody(bytes: number): void;
   onBodySent(contentLength: number | null | undefined): void;
+  onReuse?(): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
-  owned?: { settled?: Promise<void> };
+  owned?: { settled?: Promise<void>; cancellation?: OwnedCancellation };
   needsUploadJoin?(): boolean;
   onHeaders(socket: Socket): void;
   onBody(bytes: number): void;
   onBodySent(contentLength: number | null | undefined): void;
+  restoreSocket(): void;
+};
+type OwnedCancellation = {
+  cancel(error: unknown): void;
+  readonly canceling: boolean;
 };
 const dispatches = new AsyncLocalStorage<Observation>();
 const requests = new WeakMap<object, RequestClose>();
+const socketRequests = new WeakMap<Socket, object>();
 const create = channel('undici:request:create');
 const headers = channel('undici:client:sendHeaders');
 const bodyChunk = channel('undici:request:bodyChunkSent');
@@ -31,11 +39,15 @@ const trailers = channel('undici:request:trailers');
 
 /** Opt this attempt into exact wire accounting before local admission. The
  * owned dispatcher joins a refused or aborted fetch before it can reject. */
-export function observeOwnedModelDispatch(settled?: Promise<void>) {
+export function observeOwnedModelDispatch(
+  settled?: Promise<void>,
+  cancellation?: OwnedCancellation,
+) {
   const observation = dispatches.getStore();
   if (!observation) return;
   const owned = (observation.owned ??= {});
   if (settled) owned.settled = settled;
+  if (cancellation) owned.cancellation = cancellation;
   return observation.needsUploadJoin;
 }
 
@@ -69,13 +81,22 @@ export function installNativeCloseObserver(): () => void {
       onHeaders: observation.requests.size ? () => {} : observation.onHeaders,
       onBody: observation.requests.size ? () => {} : observation.onBody,
       onBodySent: observation.requests.size ? () => {} : observation.onBodySent,
+      onReuse: observation.requests.size
+        ? undefined
+        : observation.restoreSocket,
     };
     observation.requests.set(request, entry);
     requests.set(request, entry);
   };
   const onHeaders = (message: unknown) => {
     const { request, socket } = message as { request: object; socket: Socket };
+    const previous = socketRequests.get(socket);
     const entry = requests.get(request);
+    if (entry || previous) socketRequests.set(socket, request);
+    if (previous && previous !== request) {
+      const completed = requests.get(previous);
+      if (completed?.complete) completed.onReuse?.();
+    }
     if (!entry) return;
     entry.socket = socket;
     entry.onHeaders(socket);
@@ -153,6 +174,7 @@ export function observeNativeClose(
   };
   const observation: Observation = {
     requests: new Map(),
+    restoreSocket,
     ...(requireCompleteBody && { needsUploadJoin: () => !bodyConfirmed }),
     onHeaders(socket) {
       attachedSocket = true;
@@ -163,7 +185,14 @@ export function observeNativeClose(
             assertFirstWrite?.();
           } catch (error) {
             writeRejected = true;
-            socket.destroy(error instanceof Error ? error : undefined);
+            const cancellation = observation.owned?.cancellation;
+            if (cancellation) cancellation.cancel(error);
+            else
+              socket.destroy(
+                error instanceof Error || isNativeError(error)
+                  ? error
+                  : new Error('Model first write refused', { cause: error }),
+              );
             throw error;
           }
         };
@@ -245,15 +274,35 @@ export function observeNativeClose(
     bodyWritten,
     bodyCompleted,
     async abortRequestWrites() {
-      for (const entry of observation.requests.values()) {
-        const { socket } = entry;
-        // EOF may already have returned this socket to the owned pool.
-        if (!socket || (entry.complete && observation.owned?.settled)) continue;
-        socket.destroy();
-        await entry.closed;
+      const reason = new Error('Model request write canceled');
+      try {
+        const owned = observation.owned;
+        if (owned?.settled) {
+          owned.cancellation?.cancel(reason);
+          await owned.settled;
+        } else {
+          for (const [request, entry] of observation.requests) {
+            const { socket } = entry;
+            if (!socket) continue;
+            if (entry.complete && !socket.destroyed) {
+              // A supplied dispatcher can reuse the connection after EOF.
+              // Join the old write proof without closing its new request.
+              if (socketRequests.get(socket) !== request) {
+                if (requireCompleteBody)
+                  await Promise.race([
+                    entry.closed,
+                    bodyCompleted.catch(() => entry.closed),
+                  ]);
+                continue;
+              }
+              socket.destroy(reason);
+            }
+            await entry.closed;
+          }
+        }
+      } finally {
+        restoreSocket();
       }
-      await observation.owned?.settled;
-      restoreSocket();
     },
     get wroteBody() {
       return wroteBody;
@@ -284,7 +333,12 @@ export function observeNativeClose(
         if (entry.complete) continue; // Entire response received, not just headers.
         // Native Fetch abort destroys its HTTP/1 socket before closing it. Await
         // the real close event; an abort signal or rejected cancel is not proof.
-        if (!entry.socket?.destroyed) return false;
+        if (
+          !entry.socket ||
+          (!entry.socket.destroyed &&
+            !observation.owned?.cancellation?.canceling)
+        )
+          return false;
         await entry.settled;
       }
       return (
@@ -305,7 +359,7 @@ export function observeNativeClose(
         if (entry.complete && !requireClose) continue;
         if (!entry.socket || signal.aborted) return false;
         const known = await new Promise<boolean>((resolve) => {
-          const abort = () => resolve(false);
+          const abort = () => resolve(entry.complete && !requireClose);
           signal.addEventListener('abort', abort, { once: true });
           void (requireClose ? entry.closed : entry.settled).then(() => {
             signal.removeEventListener('abort', abort);
@@ -314,7 +368,14 @@ export function observeNativeClose(
         });
         if (!known) return false;
       }
-      return true;
+      // A late abort cannot undo wire settlement. Join the lane's remaining
+      // cleanup before accepting that proof.
+      return (
+        observation.owned?.settled?.then(
+          () => true,
+          () => false,
+        ) ?? true
+      );
     },
     dispose() {
       releaseWriteGuard?.();
