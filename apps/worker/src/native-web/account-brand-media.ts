@@ -9,6 +9,10 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import {
+  readAccountToolDisclosure,
+  type AccountToolDisclosure,
+} from './account-capabilities/tool-disclosure.js';
 const providerName = 'allrice-brand-media';
 const contextName = 'allrice:brand-media';
 const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
@@ -421,6 +425,13 @@ export function createAccountBrandMedia(
         if (hideVocational) vocationalBlocked.set(request.signal, proof.agent);
         else vocationalBlocked.delete(request.signal);
       }
+      const history =
+        request.sessionId &&
+        (automationInputId ||
+          request.messages.some(
+            ({ source }) => source?.kind === 'compact-checkpoint',
+          )) &&
+        ctx.get('sessions')?.get(request.sessionId)?.snapshotEvents();
       return {
         request: projectAccountBrandMediaRequest(
           request,
@@ -429,7 +440,17 @@ export function createAccountBrandMedia(
           descriptor,
           currentInput,
           hideVocational,
-          { automationInputId },
+          {
+            automationInputId,
+            disclosure: history
+              ? readAccountToolDisclosure(
+                  history,
+                  (name, args) =>
+                    toolNames.includes(name) ||
+                    isBrandSkillCall(name, args, skillName),
+                )
+              : undefined,
+          },
         ),
         ...(admitted && { grant: admitted.grant }),
       };
@@ -444,7 +465,11 @@ export function projectAccountBrandMediaRequest(
   { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
   currentInput = -1,
   hideVocational = false,
-  projection: { automationInputId?: string; hideReader?: true } = {},
+  projection: {
+    automationInputId?: string;
+    disclosure?: AccountToolDisclosure;
+    hideReader?: true;
+  } = {},
 ): GenerateOptions {
   const showReader = allowed && !projection.hideReader;
   const keep = ({ name }: { name: string }) =>
@@ -461,10 +486,18 @@ export function projectAccountBrandMediaRequest(
       if (
         message.role === 'user' &&
         (source?.kind === 'user' ||
-          (message.id === projection.automationInputId &&
+          ((message.id === projection.automationInputId ||
+            (message.id &&
+              projection.disclosure?.boundaries.has(message.id))) &&
             ['schedule', 'goal'].includes(source?.kind ?? '')))
       )
         brandHistory = false;
+      if (
+        !allowHistory &&
+        message.id &&
+        projection.disclosure?.hidden.has(message.id)
+      )
+        return [];
       if (message.role === 'assistant') {
         // Native tool call IDs can repeat when a later assistant replies.
         // Associate the following results only with their owning assistant.

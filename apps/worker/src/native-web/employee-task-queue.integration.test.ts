@@ -7274,6 +7274,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return { codex, assertCurrent: () => signal.throwIfAborted() };
           },
           async *stream(call, input, signal) {
+            if (!call.native.brandMediaAi)
+              expect(input.tools?.map(({ name }) => name) ?? []).not.toContain(
+                brandMediaAiTool,
+              );
             if (call.native.scheduledOnly) {
               scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
               expect(JSON.stringify(input.messages)).not.toContain(
@@ -7297,6 +7301,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               const run = call.execution.runId;
               step = (stepsByRun.get(run) ?? 0) + 1;
               stepsByRun.set(run, step);
+            }
+            if (call.native.scheduledOnly && step === 1) {
+              const previous = assistantCalls.findLast(
+                (earlier) =>
+                  earlier.native.scheduledOnly &&
+                  earlier.execution.runId !== call.execution.runId,
+              );
+              if (previous) {
+                expect(input.messages).toContainEqual(
+                  expect.objectContaining({
+                    role: 'tool',
+                    toolCallId: scheduleListIds.get(previous.execution.runId),
+                    isError: false,
+                  }),
+                );
+                expect(JSON.stringify(input.messages)).toContain(reminder);
+              }
             }
             if (call.native.brandMediaAi) {
               expect(JSON.stringify(input.messages)).not.toContain(
@@ -7430,7 +7451,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               yield {
                 type: 'text-delta',
                 index: 0,
-                text: call.native.scheduledOnly ? reminder : 'Reminder set.',
+                text: call.native.scheduledOnly
+                  ? reminder
+                  : human
+                    ? 'Reminder set. ' + remembered.details
+                    : 'Isolated reminder',
               };
             }
             yield {
@@ -8272,6 +8297,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }
         expect(runIds.size).toBe(2);
         const events = await transcript();
+        const secondInput = events.findIndex(
+          (event) =>
+            event.type === 'user/message' &&
+            event.data.id === delivered.lastDelivery?.messageId,
+        );
+        const secondEnd = events.findIndex(
+          (event, index) => index > secondInput && event.type === 'turn/end',
+        );
+        expect(secondInput).toBeGreaterThanOrEqual(0);
+        expect(secondEnd).toBeGreaterThan(secondInput);
         expect(JSON.stringify(events)).not.toContain(
           'Native managed model call was denied',
         );
@@ -8286,11 +8321,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ),
         ).toHaveLength(2);
         expect(
-          events.some(
-            (event) =>
-              event.type === 'user/message' &&
-              event.data.source.kind === 'repeat-tool-reminder',
-          ),
+          events
+            .slice(secondInput + 1, secondEnd)
+            .some(
+              (event) =>
+                event.type === 'user/message' &&
+                event.data.source.kind === 'repeat-tool-reminder' &&
+                event.data.source.summary === 'schedule_list × 3',
+            ),
         ).toBe(true);
         expect(scheduledTools).toHaveLength(4);
         for (const tools of scheduledTools) {

@@ -15,6 +15,7 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt, {
   joinContextSections,
@@ -22,6 +23,7 @@ import SystemPrompt, {
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
+import { readAccountToolDisclosure } from './account-capabilities/tool-disclosure.js';
 import {
   createAccountBrandMedia,
   projectAccountBrandMediaRequest,
@@ -362,6 +364,16 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
     });
   }
   const secret = 'Private brand topic passed to a todo';
+  const priorRead = assistant(wire, 'Prior authorized lookup');
+  const priorTodo = assistant('todo_write', secret);
+  const priorReply = createAssistantMessage({
+    source: { provider: 'openai', model: 'placeholder' },
+    content: [{ type: 'text', text: secret }],
+  });
+  const checkpoint = createUserMessage({
+    content: [{ type: 'text', text: secret }],
+    source: { kind: 'compact-checkpoint' },
+  });
   const goal = createUserMessage({
     content: [{ type: 'text', text: 'Current Goal' }],
     source: {
@@ -373,14 +385,15 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
   });
   const currentCall = assistant('get_goal', 'Current round result');
   const currentReminder = reminder('get_goal', 'Current round reminder');
+  const priorReminder = reminder('todo_write', secret);
   const request = {
     provider: 'openai',
     model: 'placeholder',
     messages: [
-      assistant(wire, 'Prior authorized lookup'),
-      assistant('todo_write', secret),
+      priorRead,
+      priorTodo,
       goal,
-      reminder('todo_write', secret),
+      priorReminder,
       currentCall,
       currentReminder,
     ],
@@ -395,6 +408,41 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
     { automationInputId: goal.id },
   );
   expect(output.messages).toEqual([goal, currentCall, currentReminder]);
+
+  const events = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'assistant/message', data: { message: priorRead } },
+    { type: 'assistant/message', data: { message: priorTodo } },
+    { type: 'assistant/message', data: { message: priorReply } },
+    { type: 'user/message', data: checkpoint },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', data: goal },
+    { type: 'user/message', data: priorReminder },
+    { type: 'assistant/message', data: { message: currentCall } },
+    { type: 'user/message', data: currentReminder },
+  ] as SessionEvent[];
+  const disclosure = readAccountToolDisclosure(events, (name) => name === wire);
+  expect(
+    projectAccountBrandMediaRequest(
+      {
+        ...request,
+        messages: [
+          checkpoint,
+          priorReply,
+          goal,
+          priorReminder,
+          currentCall,
+          currentReminder,
+        ],
+      },
+      false,
+      joinContextSections,
+      accountBrandMediaDescriptor,
+      -1,
+      false,
+      { disclosure },
+    ).messages,
+  ).toEqual([goal, currentCall, currentReminder]);
 });
 
 it('keeps ordinary history and other skills while stripping native BrandMedia replay', () => {

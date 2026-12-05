@@ -53,6 +53,10 @@ import {
 } from './account-capabilities/registry.js';
 import type { ReadAccountToolLease } from './account-capabilities/team-lease.js';
 import {
+  readAccountToolDisclosure,
+  type AccountToolDisclosure,
+} from './account-capabilities/tool-disclosure.js';
+import {
   accountSubagentGrantRevoked,
   accountTeamHistoryReferenceLimit,
   type AccountTeamHistoryExclusion,
@@ -101,19 +105,34 @@ function requiresHumanAccountInput(name: string) {
   );
 }
 
-function withoutHumanAccountTools(request: GenerateOptions): GenerateOptions {
+function withoutHumanAccountTools(
+  request: GenerateOptions,
+  disclosure?: AccountToolDisclosure,
+): GenerateOptions {
   const keep = ({ name }: { name: string }) => !requiresHumanAccountInput(name);
   const emptyUpdates = new Set<string>();
   const removedCalls = new Set<string>();
+  let afterRestrictedCall = false;
   const messages = request.messages.flatMap(
     (message): GenerateOptions['messages'] => {
+      if (
+        message.role === 'user' &&
+        (message.source?.kind === 'user' ||
+          (message.id && disclosure?.boundaries.has(message.id)))
+      )
+        afterRestrictedCall = false;
+      if (message.id && disclosure?.hidden.has(message.id)) return [];
       if (message.role === 'assistant') {
+        const derived = afterRestrictedCall;
         removedCalls.clear();
         const content = message.content.filter((block) => {
-          if (block.type !== 'tool-call' || keep(block)) return true;
+          if (block.type !== 'tool-call' || (!derived && keep(block)))
+            return true;
           removedCalls.add(block.id);
           return false;
         });
+        afterRestrictedCall ||= removedCalls.size > 0;
+        if (derived) return [];
         if (!removedCalls.size) return [message];
         const { provider, model } = message.source;
         return content.length
@@ -140,7 +159,7 @@ function withoutHumanAccountTools(request: GenerateOptions): GenerateOptions {
         return [];
       if (
         message.role !== 'developer' ||
-        message.source.kind !== 'tool-registry'
+        message.source?.kind !== 'tool-registry'
       )
         return [message];
       const content = message.content.filter(
@@ -1686,7 +1705,17 @@ export function installAccountEmployeeToolGuard(
       special ||
       (options.readToolTurn && (turn !== 'human' || request.purpose));
     const original = request;
-    if (strip) request = withoutHumanAccountTools(request);
+    if (strip) {
+      const history =
+        request.sessionId &&
+        ctx.get('sessions')?.get(request.sessionId)?.snapshotEvents();
+      request = withoutHumanAccountTools(
+        request,
+        history
+          ? readAccountToolDisclosure(history, requiresHumanAccountInput)
+          : undefined,
+      );
+    }
     if (!join || (!options.antCollab && !options.subagents))
       return request === original ? undefined : { request };
     if (request.signal && !request.purpose)

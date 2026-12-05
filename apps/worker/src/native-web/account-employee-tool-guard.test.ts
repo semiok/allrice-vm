@@ -132,6 +132,16 @@ it('projects human-only tool bodies and their native reminder out of an automate
     ];
   }
   const publicResult = call(names[3]!, 'reused-id', 'isolated schedule');
+  const boundary = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'New independent input' }],
+  });
+  const paraphrase = createAssistantMessage({
+    source: { provider: 'openai', model: 'fixture' },
+    content: [
+      { type: 'text', text: 'The private memory says to take a break' },
+    ],
+  });
   const compactionNote = {
     role: 'user' as const,
     content: [{ type: 'text' as const, text: 'Compact this history' }],
@@ -139,6 +149,7 @@ it('projects human-only tool bodies and their native reminder out of an automate
   const messages = [
     ...call(names[0]!, 'reused-id', 'private memory'),
     ...call(names[2]!, 'vocational-id', 'private vocational result'),
+    paraphrase,
     createUserMessage({
       source: {
         kind: 'repeat-tool-reminder',
@@ -147,6 +158,7 @@ it('projects human-only tool bodies and their native reminder out of an automate
       },
       content: [{ type: 'text', text: 'Do not repeat the memory lookup' }],
     }),
+    boundary,
     ...publicResult,
     compactionNote,
   ];
@@ -167,7 +179,11 @@ it('projects human-only tool bodies and their native reminder out of an automate
       messages,
       tools: names.map((name) => ({ name, description: name, parameters: {} })),
     });
-    expect(result?.request.messages).toEqual([...publicResult, compactionNote]);
+    expect(result?.request.messages).toEqual([
+      boundary,
+      ...publicResult,
+      compactionNote,
+    ]);
     expect(result?.request.tools?.map(({ name }) => name)).toEqual([
       'schedule_list',
     ]);
