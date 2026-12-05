@@ -38,6 +38,8 @@ const brandMediaBack = Symbol('Return from BrandMedia opening');
 
 export interface EmployeePluginCarrierOwner {
   readonly signal: AbortSignal;
+  /** The native account switch will perform its own panel reveal. */
+  revealingSession?(): boolean;
   /** Resolve only an application-registered native address in the owner scope. */
   resolveScope(id: PluginNativeSessionId): EmployeePluginSelection | null;
   readGrant(
@@ -416,7 +418,8 @@ export function bindEmployeePluginCarrier(
 
       function checkOwner() {
         if (pending && !pending.current()) pending.abort.abort();
-        if (active && !active.current()) exit(active, true);
+        if (active && !active.current())
+          exit(active, !owner.revealingSession?.());
       }
 
       const offOwner = owner.subscribe(checkOwner);

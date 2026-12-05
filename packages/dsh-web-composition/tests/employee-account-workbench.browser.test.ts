@@ -240,6 +240,7 @@ declare global {
       cancelNavigation(): void;
       readModelCatalog(): Promise<boolean>;
       replacementNavigationAborted?: boolean;
+      earlyRetainObserved?: boolean;
       replaceNavigationOnPanelReveal(
         earlySession?: string,
         openBrand?: boolean,
@@ -8179,6 +8180,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         () => window.__a6Observed!.replacementNavigationAborted,
                       ),
                     ).toBe(false);
+                  if (stage === 'retain-handoff')
+                    expect(
+                      await page.evaluate(
+                        () => window.__a6Observed!.earlyRetainObserved,
+                      ),
+                    ).toBe(true);
                   expect(await brandWorkspace.isVisible()).toBe(false);
                   if (stage !== 'carrier-handoff')
                     await closeDetails('数据分析');
@@ -8193,6 +8200,56 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await publishDirectory(browserDirectory());
                 }
               }
+
+              // The previous BrandMedia panel loses its selected A root
+              // while rc.2 is revealing B from the employee detail entry.
+              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await waitForFocusedRoot(directory.roots[0]!);
+              const enabledBrandA = await page.request.post(
+                origin +
+                  `/api/v1/d-entry/panels/${employeeInstanceId}/modules?workspaceId=${workspaceId}`,
+                {
+                  headers: { origin, 'x-allrice-expected-viewer-id': viewerId },
+                  data: {
+                    workspaceId,
+                    instanceId: employeeInstanceId,
+                    release: brandMediaRelease,
+                    requestId: randomUUID(),
+                    enabled: true,
+                  },
+                },
+              );
+              expect(enabledBrandA.status(), await enabledBrandA.text()).toBe(
+                200,
+              );
+              try {
+                const detailsA = await openDetails('产品策划');
+                await detailEntry('产品策划', '品牌自媒体').click();
+                await detailsA.waitFor({ state: 'hidden' });
+                await brandWorkspace.waitFor();
+                expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                  threadId,
+                );
+                const detailsB = await openDetails('数据分析');
+                await brandShortcut.click();
+                await detailsB.waitFor({ state: 'hidden' });
+                await brandWorkspace.waitFor();
+                await page.waitForURL(
+                  (url) =>
+                    url.searchParams.get('threadId') === pendingB.threadId,
+                );
+                await brandWorkspace
+                  .getByRole('button', { name: '返回聊天' })
+                  .click();
+                await waitForFocusedRoot(pendingB);
+              } finally {
+                await db`update allrice_employee_module_bindings
+                  set revoked_at=clock_timestamp(), revision=revision+1
+                  where organization_id=${organizationId} and workspace_id=${workspaceId}
+                  and owner_id=${viewerId} and instance_id=${employeeInstanceId}
+                  and module_id=${brandMediaRelease.moduleId}`;
+              }
+
               await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
               const stableOpening = await holdBrandPanelOpening(

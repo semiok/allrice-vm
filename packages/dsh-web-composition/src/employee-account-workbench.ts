@@ -1175,6 +1175,7 @@ export function bindEmployeeAccountWorkbench(
       });
       bindEmployeePluginCarrier(native, {
         signal: active,
+        revealingSession: () => committingSelection,
         subscribe,
         resolveScope(nativeId) {
           const view = getSelected();

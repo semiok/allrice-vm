@@ -39,6 +39,7 @@ window.__ModuleLoader__.load({
         let replacementNavigation;
         let stopPanelWitness;
         let stopRetainWitness;
+        let earlyRetainObserved = false;
         const visibleInput = () => {
           const mounted = ctx.sidebarRight.mounted.getSnapshot();
           const binding = mounted && ctx.sessions.binding(mounted);
@@ -105,12 +106,17 @@ window.__ModuleLoader__.load({
           get replacementNavigationAborted() {
             return replacementNavigation?.aborted;
           },
+          get earlyRetainObserved() {
+            return earlyRetainObserved;
+          },
           replaceNavigationOnPanelReveal(earlySession, openBrand) {
             stopRetainWitness?.();
+            earlyRetainObserved = false;
             if (earlySession) {
               const retention = ctx.sessions.retainInfo(earlySession);
               stopRetainWitness = retention.subscribe(() => {
                 if (!retention.getSnapshot().retainedBy.mainView) return;
+                earlyRetainObserved = true;
                 stopRetainWitness?.();
                 stopRetainWitness = undefined;
                 ctx.layout.beginNavigation();
