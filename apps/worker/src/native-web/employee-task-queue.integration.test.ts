@@ -8327,6 +8327,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               (event) =>
                 event.type === 'user/message' &&
                 event.data.source.kind === 'repeat-tool-reminder' &&
+                event.data.source.form === 'notice' &&
                 event.data.source.summary === 'schedule_list × 3',
             ),
         ).toBe(true);

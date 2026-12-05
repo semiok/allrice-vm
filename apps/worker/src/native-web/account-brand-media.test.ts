@@ -5,6 +5,7 @@ import {
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import {
   createAssistantMessage,
@@ -372,11 +373,14 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
   });
   const checkpoint = createUserMessage({
     content: [{ type: 'text', text: secret }],
-    source: { kind: 'compact-checkpoint' },
+    source: { kind: 'compact-checkpoint', compactionId: CompactionId('brand') },
   });
   const ordinaryCheckpoint = createUserMessage({
     content: [{ type: 'text', text: 'Older independent notes' }],
-    source: { kind: 'compact-checkpoint' },
+    source: {
+      kind: 'compact-checkpoint',
+      compactionId: CompactionId('ordinary'),
+    },
   });
   const goal = createUserMessage({
     content: [{ type: 'text', text: 'Current Goal' }],
