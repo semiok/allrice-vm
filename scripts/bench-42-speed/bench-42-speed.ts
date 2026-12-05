@@ -124,6 +124,14 @@ type ObservedFailure = Pick<
   failure?: string;
 };
 
+function firstLegFailure(legs: Leg[]) {
+  return legs
+    .filter(({ sample }) => sample.status !== 'ok')
+    .sort(
+      (a, b) => (a.failedAtMonoMs ?? Infinity) - (b.failedAtMonoMs ?? Infinity),
+    )[0];
+}
+
 async function wireEvents(root: string, engine: Engine) {
   const events = jsonLines<WireEvent>(
     await optionalFile(wireLog(root, engine)),
@@ -906,7 +914,19 @@ async function run(options: Options, signal: AbortSignal) {
                 : 'worker-wire-drain-unconfirmed';
             setupFailure ??= failure;
             pendingWireLegs = legs;
-            await saveFirst(failureAt(legs[0]!.sample, 'wire-drain', failure));
+            const wireFailure = failureAt(
+              legs[0]!.sample,
+              'wire-drain',
+              failure,
+            );
+            const earlier = firstLegFailure(legs);
+            await saveFirst(
+              earlier ? failureAt(earlier.sample, 'creation') : wireFailure,
+            );
+            await save(
+              'first-wire-drain-failure.json',
+              JSON.stringify(wireFailure, null, 2) + '\n',
+            );
             throw error;
           }
         }
@@ -924,14 +944,7 @@ async function run(options: Options, signal: AbortSignal) {
           'runs.jsonl',
           legs.map(({ sample }) => sample),
         );
-        const first =
-          !firstObservedFailure &&
-          legs
-            .filter(({ sample }) => sample.status !== 'ok')
-            .sort(
-              (a, b) =>
-                (a.failedAtMonoMs ?? Infinity) - (b.failedAtMonoMs ?? Infinity),
-            )[0];
+        const first = !firstObservedFailure && firstLegFailure(legs);
         if (first) await saveFirst(failureAt(first.sample, 'creation'));
         const firstFailurePage = first ? first.lane?.page : undefined;
         await append(
