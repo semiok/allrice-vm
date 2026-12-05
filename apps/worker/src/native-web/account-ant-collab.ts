@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { addAbortListener } from 'node:events';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
@@ -7,7 +8,6 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { createScope } from '@deepseek-ai/dsh-scope';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { matchesTeamReturnPreference } from './account-capabilities/native-proof.js';
-import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 import type { z as Zod } from 'zod';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];
@@ -651,7 +651,7 @@ export function createAccountAntCollab(
   const saving = new Set<string>();
   const writers = new Map<
     string,
-    { count: number; done: ReturnType<typeof deferredPromptFact<void>> }
+    { count: number; done: Promise<void>; finish(): void }
   >();
   function isUnknown(epoch: string) {
     return unknown.has(epoch) || store?.isUnconfirmed(epoch);
@@ -711,7 +711,11 @@ export function createAccountAntCollab(
       return false;
     let entry = writers.get(epoch);
     if (!entry) {
-      entry = { count: 0, done: deferredPromptFact<void>() };
+      let finish!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      entry = { count: 0, done, finish };
       writers.set(epoch, entry);
     }
     const held = entry;
@@ -719,7 +723,7 @@ export function createAccountAntCollab(
     return () => {
       if (--held.count !== 0) return;
       writers.delete(epoch);
-      held.done.resolve();
+      held.finish();
     };
   }
 
@@ -924,7 +928,20 @@ export function createAccountAntCollab(
           let offered = false;
           try {
             const writer = writers.get(grant);
-            if (writer) await waitForPromptFact(writer.done.promise, signal);
+            if (writer) {
+              let stop!: (reason: unknown) => void;
+              const canceled = new Promise<never>((_, reject) => {
+                stop = reject;
+              });
+              const listening = addAbortListener(signal, () =>
+                stop(signal.reason),
+              );
+              try {
+                await Promise.race([writer.done, canceled]);
+              } finally {
+                listening[Symbol.dispose]();
+              }
+            }
             signal.throwIfAborted();
             offered = true;
             await store.compareAndSet(rootId, grant, current.revision, {

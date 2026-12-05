@@ -864,6 +864,9 @@ it
     let replaceProof: ((proof: string) => string) | undefined;
     let dropFinish = 0;
     let dropScheduleReceipt = false;
+    let cancelScheduleBeforeOffer: AbortController | undefined;
+    let holdScheduleUpdate = false;
+    let scheduleUpdates = 0;
     let hideWriteCarrierReceipt = false;
     let createSchedule = outcome === 'lost schedule receipt';
     const assistantReferences = new Set<string>();
@@ -882,12 +885,12 @@ it
         vi.spyOn(transport, 'readUnaryReply').mockImplementation(
           async (...args) => {
             const reply = await unary(...args);
-            if (
-              outcome === 'lost schedule receipt' &&
-              args[0] === 'schedule/update'
-            ) {
-              updateReturned.resolve();
-              await releaseUpdate.promise;
+            if (args[0] === 'schedule/update') {
+              scheduleUpdates++;
+              if (holdScheduleUpdate) {
+                updateReturned.resolve();
+                await releaseUpdate.promise;
+              }
             }
             if (dropScheduleReceipt && args[0] === 'schedule/delete') {
               expect(
@@ -930,6 +933,8 @@ it
               throw Error('First write finish was lost');
             }
             const proof = await read(...args);
+            if (body.action === 'begin-schedule-write' && proof === 'true')
+              cancelScheduleBeforeOffer?.abort();
             if (body.purpose !== 'assistant' || body.action !== undefined)
               return proof;
             wire.proofs++;
@@ -1209,26 +1214,43 @@ it
             scheduledAt,
           } = previous;
           const guard = () => f.owner.scheduleWriteGuard(sessionId, [schedule]);
+          const updateArgs = {
+            request: {
+              id: schedule,
+              sessionId,
+              expected: {
+                id: schedule,
+                kind,
+                title,
+                prompt,
+                afterSeconds,
+                scheduledAt,
+              },
+              title: 'Updated native reminder',
+            },
+          };
+          const assertCurrent = async (active: AbortSignal) =>
+            active.throwIfAborted();
+          const canceled = new AbortController();
+          cancelScheduleBeforeOffer = canceled;
+          await expect(
+            f.owner.runSchedule(
+              'schedule/update',
+              updateArgs,
+              assertCurrent,
+              canceled.signal,
+            ),
+          ).rejects.toMatchObject({ name: 'AbortError' });
+          cancelScheduleBeforeOffer = undefined;
+          expect(scheduleUpdates).toBe(0);
+          expect(f.owner.revoked.aborted).toBe(false);
           const beforeUpdate = guard();
           expect(beforeUpdate()).toBe(true);
+          holdScheduleUpdate = true;
           const updated = f.owner.runSchedule(
             'schedule/update',
-            {
-              request: {
-                id: schedule,
-                sessionId,
-                expected: {
-                  id: schedule,
-                  kind,
-                  title,
-                  prompt,
-                  afterSeconds,
-                  scheduledAt,
-                },
-                title: 'Updated native reminder',
-              },
-            },
-            async (active) => active.throwIfAborted(),
+            updateArgs,
+            assertCurrent,
             signal,
           );
           let pendingUpdate!: () => boolean;

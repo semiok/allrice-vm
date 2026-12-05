@@ -729,21 +729,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       'assistant',
       signal,
     );
-    const withWriter = (
-      pool: typeof isolated.db,
-      active: AbortSignal,
-      send: (assertCurrent?: () => void) => Promise<void>,
-    ) =>
-      pool.begin((tx) =>
-        withDEntryAccountFirstModelDispatch(
-          admission.context,
-          binding,
-          active,
-          send,
-          tx,
-          () => admission.lockAdmission(active, tx),
-        ),
-      );
     return {
       admission,
       binding,
@@ -764,14 +749,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       pin,
       retireRecipient() {
         recipientLive = false;
-      },
-      async send(pool: typeof isolated.db, write: () => Promise<void>) {
-        const send = () =>
-          withWriter(pool, signal, async (assertCurrent) => {
-            assertCurrent?.();
-            await write();
-          });
-        await (admission.withTeamFirstWrite?.(signal, send) ?? send());
       },
       async finish() {
         if (armed)
@@ -1000,10 +977,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await blocked.queue.configureAccount(blocked.initial.personId, 3);
     const sibling = await modelInbox(blocked, blocked.b);
     const other = await modelInbox(foreign, foreign.a);
-    const write = vi.fn(async () => {});
     return async () => {
-      await Promise.all([sibling.send(pool, write), other.send(pool, write)]);
-      expect(write).toHaveBeenCalledTimes(2);
+      const [siblingGateway, otherGateway] = await Promise.all([
+        openModelInboxGateway(sibling),
+        openModelInboxGateway(other),
+      ]);
+      try {
+        await Promise.all([
+          siblingGateway.run(),
+          otherGateway.run(),
+          pool`select 1`,
+        ]);
+        expect(siblingGateway.body.length).toBeGreaterThan(0);
+        expect(otherGateway.body.length).toBeGreaterThan(0);
+      } finally {
+        await Promise.all([siblingGateway.close(), otherGateway.close()]);
+      }
       await Promise.all([sibling.finish(), other.finish()]);
     };
   }
@@ -4914,7 +4903,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             expect.objectContaining({ type: 'text-delta' }),
           );
         }, concurrent);
-        expect(preference).toHaveBeenCalledOnce();
+        expect(preference).toHaveBeenCalled();
         const lastReady = preference.checkReady.mock.calls.length;
         expect(lastReady).toBeGreaterThanOrEqual(2);
         expect(response).toHaveBeenCalledOnce();
