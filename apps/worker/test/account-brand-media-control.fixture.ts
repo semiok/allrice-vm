@@ -32,6 +32,7 @@ export async function openBrandMediaControlFixture(
   store: DEntryAccountHostStore,
   db: ReturnType<typeof getDatabase>,
   jobId: string,
+  options?: { reusePhysicalReads: true },
 ) {
   const lifetime = new AbortController();
   let access: GuestEgressAccess | undefined;
@@ -41,6 +42,22 @@ export async function openBrandMediaControlFixture(
   }
   const openSql = () => createDedicatedDatabase(db);
   const vmStore = new PostgresPersonVmStore(openSql);
+  const physicalReads = options?.reusePhysicalReads
+    ? createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 2_000,
+      })
+    : undefined;
+  if (physicalReads) {
+    const read = vmStore.read.bind(vmStore);
+    // Keep the same live VM SQL and existing transaction pins. The isolated
+    // end-to-end fixture can reuse its own connection for stand-alone proofs.
+    vmStore.read = (personId, signal, transaction) =>
+      transaction
+        ? read(personId, signal, transaction)
+        : physicalReads.begin('read only', (tx) => read(personId, signal, tx));
+  }
   const runtimeDigest = '1'.repeat(64);
   let secret: string | undefined;
   const control = createProductionStageAAccountControl({
@@ -198,7 +215,11 @@ export async function openBrandMediaControlFixture(
       if (receipt)
         await gateway.revoke(receipt, 'stop', AbortSignal.timeout(5_000));
     } finally {
-      await control.close();
+      try {
+        await control.close();
+      } finally {
+        await physicalReads?.end({ timeout: 2 });
+      }
     }
   }
   const seal = vi

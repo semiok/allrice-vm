@@ -7134,7 +7134,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it(
     'executes native recurring reminders with managed capabilities and writes BrandMedia topics for the same employee',
-    { timeout: 245_000 },
+    { timeout: 120_000 },
     async () => {
       const f = await setup({
         productionFence: true,
@@ -7144,7 +7144,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const { db } = isolated;
       const context = f.context;
       const host = f.initial;
-      const active = AbortSignal.timeout(230_000);
+      const stop = new AbortController();
+      const active = AbortSignal.any([
+        stop.signal,
+        AbortSignal.timeout(100_000),
+      ]);
       const { generation, ...vm } = host;
       const queue = createDEntryTaskQueue(db, f.hostStore);
       await queue.configureAccount(host.personId, 1);
@@ -7691,6 +7695,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let native: NativeWebOwner;
       const capability = randomBytes(32).toString('base64url');
       const server = createServer((request, response) => {
+        let accountCommand: string | undefined;
         void (async () => {
           if (request.url === '/fixture-upstream') {
             request.resume();
@@ -7766,6 +7771,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             const { command, args } = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             );
+            accountCommand = command;
             accountReads.push({
               command,
               id: args.id,
@@ -7825,9 +7831,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await gateway.handle(request, response, call, active);
         })().catch((error: unknown) => {
           diagnostics.push(
-            new Error('Isolated native endpoint ' + request.url, {
-              cause: error,
-            }),
+            new Error(
+              'Isolated native endpoint ' +
+                request.url +
+                (accountCommand ? ` (${accountCommand})` : ''),
+              { cause: error },
+            ),
           );
           if (!response.headersSent) response.writeHead(403).end();
           else response.destroy();
@@ -7902,6 +7911,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             accountVocationalControl: true,
             accountBrandMedia: 'production-control',
             nativeMemoryEnabled: true,
+            scheduleClock: true,
             identity,
             loginSessionId: context.sessionId,
             startupTimeoutMs: 20_000,
@@ -8000,6 +8010,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           f.hostStore,
           db,
           native.nativeInstanceId,
+          { reusePhysicalReads: true },
         );
         cleanup.push(() => brandRelay.close());
         const brandSelection = {
@@ -8505,15 +8516,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
           kind: 'every',
+          everySeconds: 60,
           status: 'active',
           sessionId: session.nativeSessionId,
         });
+        expect(scheduled?.lastDelivery).toBeUndefined();
         let delivered = scheduled!;
         const runIds = new Set<string>();
+        async function advanceScheduleClock(scheduledAt: string) {
+          const now = await control<number>('fixture-advance-schedule-clock', {
+            scheduledAt,
+          });
+          expect(now).toBeGreaterThan(Date.parse(scheduledAt));
+        }
         for (let count = 1; count <= 2; count++) {
           const previousDelivery = delivered.lastDelivery?.messageId;
+          const due = delivered.scheduledAt;
           const readSchedule = async () =>
-            (await native.readScheduleCatalog(verify, active))[0];
+            (await native.readScheduleCatalog(verify, active)).find(
+              ({ id }) => id === scheduled!.id,
+            );
+          await advanceScheduleClock(due);
           await expect
             .poll(
               async () => {
@@ -8523,10 +8546,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   messageId !== undefined && messageId !== previousDelivery
                 );
               },
-              { timeout: 70_000 },
+              { timeout: 10_000 },
             )
             .toBe(true);
           delivered = (await readSchedule())!;
+          expect(delivered.lastDelivery).toMatchObject({ scheduledAt: due });
+          expect(Date.parse(delivered.scheduledAt) - Date.parse(due)).toBe(
+            60_000,
+          );
           const messageId = delivered.lastDelivery!.messageId;
           const readScheduled = () =>
             readInbox(
@@ -8779,15 +8806,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             expect.objectContaining({ candidate: historicalTopic }),
           ]),
         });
-        // Observe beyond the deleted record's actual next scheduled time.
-        await delay(
-          Math.max(0, Date.parse(delivered.scheduledAt) - Date.now()) + 500,
-          undefined,
-          { signal: active },
-        );
+        // Cross the deleted record's actual next deadline inside the Guest.
+        await advanceScheduleClock(delivered.scheduledAt);
+        await delay(500, undefined, { signal: active });
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
+        expect(
+          (await transcript()).filter(
+            (event) =>
+              event.type === 'user/message' &&
+              event.data.source.kind === 'schedule',
+          ),
+        ).toHaveLength(2);
         expect(assistantCalls).toHaveLength(2 + humanSteps + echoSteps + 7);
         expect(diagnostics).toHaveLength(0);
         expect(
@@ -8797,6 +8828,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       } catch (error) {
         failures.push(error);
       }
+      stop.abort();
       for (const close of cleanup.reverse()) {
         try {
           await close();

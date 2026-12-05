@@ -191,6 +191,7 @@ export async function setupNativeWebFixture(
     employeeInstructions?: string;
     terminalIdleTimeoutMs?: number;
     historicalModels?: NativeWebModelAdapter['historicalModels'];
+    scheduleClock?: true;
   },
   managedModel?: NativeWebModelAdapter,
   beforePrompt?: Parameters<typeof openNativeWebOwner>[0]['beforePrompt'],
@@ -734,6 +735,8 @@ export async function setupNativeWebFixture(
                    return Response.json({
                      value: ctx.workspaceRegistry.list().find(workspace => workspace.sessionIds.includes(id))?.id,
                    });
+                 if (${isolated.scheduleClock === true} && body.command === 'fixture-advance-schedule-clock')
+                   return Response.json({ value: globalThis.advanceFixtureScheduleClock(body.args.scheduledAt) });
                  if (${isolated.timeContextRefreshMs !== undefined} && body.command === 'fixture-turn-facts') {
                    const { events } = await ctx.sessionController.inspect(id, signal);
                    const turn = events.slice(events.findLastIndex(event => event.type === 'turn/start'));
@@ -992,6 +995,28 @@ export async function setupNativeWebFixture(
       import fs from 'node:fs';
       import { Server } from 'node:http';
       import { syncBuiltinESMExports } from 'node:module';
+      if (${isolated.scheduleClock === true}) {
+        const { mock } = await import('node:test');
+        mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+        // Keep ordinary Guest timeouts moving in real time between clock steps.
+        // The Host, PostgreSQL, and the test deadline still use real clocks.
+        let sampledAt = performance.now();
+        const sync = () => {
+          const elapsed = Math.floor(performance.now() - sampledAt);
+          if (elapsed > 0) {
+            sampledAt += elapsed;
+            mock.timers.tick(elapsed);
+          }
+        };
+        setInterval(sync, 20).unref();
+        globalThis.advanceFixtureScheduleClock = (scheduledAt) => {
+          const target = Date.parse(scheduledAt);
+          if (!Number.isFinite(target)) throw Error('Expected a native schedule deadline');
+          sync();
+          mock.timers.tick(Math.max(0, target + 1 - Date.now()));
+          return Date.now();
+        };
+      }
       const events = ${JSON.stringify(eventPrefix)} + '.' + process.pid + '.events';
       const mark = (event) => fs.appendFileSync(events, event + '\\n');
       const emit = Server.prototype.emit;
