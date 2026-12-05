@@ -837,7 +837,10 @@ export function bindEmployeeAccountWorkbench(
       ) {
         signal.throwIfAborted();
         const brandAuthority = brandMedia && port.brandMediaReadAuthority?.();
-        const retainedBeforePreflight = brandMedia ? getSelected() : null;
+        const retainedBeforePreflight =
+          brandMedia && request && !request.signal.aborted
+            ? getSelected()
+            : null;
         const panelBeforePreflight =
           native.layout.panelInfo.getSnapshot().activePanelId;
         const orderBeforePreflight = selectionOrder;

@@ -7861,7 +7861,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     currentSelection.requested,
                   );
                   expect(await brandWorkspace.isVisible()).toBe(false);
-                  expect(selectOnHost).not.toHaveBeenCalled();
+                  const confirmed = selectOnHost.mock.calls.map(
+                    ([selection]) => selection?.threadId,
+                  );
+                  // A model catalog read can join the retained root's ordinary
+                  // confirmation after the superseded history request aborts.
+                  expect(confirmed.length, outcome).toBeLessThanOrEqual(1);
+                  expect(
+                    confirmed.every((id) => id === pendingB.threadId),
+                    outcome,
+                  ).toBe(true);
                   currentSelection.resume();
                   await waitForAccountFixture(
                     'the BrandMedia event stream after selection',
@@ -7870,7 +7879,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                     threadId,
                   );
-                  expect(selectOnHost).not.toHaveBeenCalled();
+                  expect(selectOnHost, outcome).toHaveBeenCalledTimes(
+                    confirmed.length,
+                  );
                   if (outcome === 'open') {
                     await openingPanel.release();
                     await brandWorkspace.waitFor();
