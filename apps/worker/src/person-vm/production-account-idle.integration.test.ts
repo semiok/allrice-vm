@@ -103,7 +103,7 @@ suite('production account idle ownership', () => {
     let opened = 0;
     let closed = 0;
     const clients = new Set<Socket>();
-    const upstreamClients = new Map<number, Socket>();
+    const backendClients = new Map<number, Socket>();
     const proxy = createTcpServer((client) => {
       clients.add(client);
       opened++;
@@ -111,12 +111,26 @@ suite('production account idle ownership', () => {
         Number(endpoint.port || 5432),
         endpoint.hostname,
       );
-      let upstreamPort: number | undefined;
-      upstream.once('connect', () => {
-        upstreamPort = upstream.localPort;
-        if (upstreamPort !== undefined)
-          upstreamClients.set(upstreamPort, client);
-      });
+      let backendPid: number | undefined;
+      let startupFrames: Buffer = Buffer.alloc(0);
+      const identifyBackend = (chunk: Buffer) => {
+        startupFrames = Buffer.concat([startupFrames, chunk]);
+        while (startupFrames.length >= 5) {
+          const length = startupFrames.readUInt32BE(1) + 1;
+          if (length < 5 || startupFrames.length < length) return;
+          // BackendKeyData identifies the exact socket even through a
+          // forwarded PostgreSQL port. Retain only the backend PID.
+          if (startupFrames[0] === 0x4b && length >= 9) {
+            backendPid = startupFrames.readInt32BE(5);
+            backendClients.set(backendPid, client);
+            startupFrames = Buffer.alloc(0);
+            upstream.off('data', identifyBackend);
+            return;
+          }
+          startupFrames = startupFrames.subarray(length);
+        }
+      };
+      upstream.on('data', identifyBackend);
       const disconnect = () => {
         client.destroy();
         upstream.destroy();
@@ -129,7 +143,7 @@ suite('production account idle ownership', () => {
         upstream.destroy();
       });
       upstream.once('close', () => {
-        if (upstreamPort !== undefined) upstreamClients.delete(upstreamPort);
+        if (backendPid !== undefined) backendClients.delete(backendPid);
         client.destroy();
       });
       client.pipe(upstream).pipe(client);
@@ -526,8 +540,8 @@ suite('production account idle ownership', () => {
           let finished: Promise<void> | undefined;
           try {
             const blockerPid = await locked.promise;
-            const waiting = () => db<{ pid: number; client_port: number }[]>`
-              select pid, client_port from pg_stat_activity
+            const waiting = () => db<{ pid: number }[]>`
+              select pid from pg_stat_activity
               where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
             let settled = false;
             let rejection: unknown;
@@ -549,10 +563,10 @@ suite('production account idle ownership', () => {
                   });
                 const waiters = await waiting();
                 expect(waiters, label).toHaveLength(1);
-                const port = waiters[0]!.client_port;
-                const client = upstreamClients.get(port);
+                const { pid } = waiters[0]!;
+                const client = backendClients.get(pid);
                 expect(client, label + ' reader socket').toBeDefined();
-                return { port, client: client! };
+                return { pid, client: client! };
               },
               { interval: 10 },
             );
@@ -561,7 +575,7 @@ suite('production account idle ownership', () => {
             await expect(result).rejects.toBe(cancelled);
             await vi.waitFor(() => {
               expect(clients.has(reader.client)).toBe(false);
-              expect(upstreamClients.has(reader.port)).toBe(false);
+              expect(backendClients.has(reader.pid)).toBe(false);
             });
             await vi.waitFor(async () =>
               expect(await waiting()).toHaveLength(0),
