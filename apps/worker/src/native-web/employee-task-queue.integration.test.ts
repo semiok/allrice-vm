@@ -12,7 +12,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { performance as nodePerformance } from 'node:perf_hooks';
-import { Readable } from 'node:stream';
+import { addAbortSignal, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   BrandMediaAiInput,
@@ -201,7 +201,11 @@ import {
   readAccountGuestTeamGrant,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
-import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  createPostgresShortReadPool,
+  PersonVmError,
+  PostgresPersonVmStore,
+} from '@allrice/person-vm';
 import { createAccountHostNative } from './account-host/native.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
 import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
@@ -7134,7 +7138,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it(
     'executes native recurring reminders with managed capabilities and writes BrandMedia topics for the same employee',
-    { timeout: 245_000 },
+    { timeout: 120_000 },
     async () => {
       const f = await setup({
         productionFence: true,
@@ -7144,7 +7148,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const { db } = isolated;
       const context = f.context;
       const host = f.initial;
-      const active = AbortSignal.timeout(230_000);
+      const stop = new AbortController();
+      const shutdown = new Error('Native schedule fixture is closing');
+      const active = AbortSignal.any([
+        stop.signal,
+        AbortSignal.timeout(100_000),
+      ]);
       const { generation, ...vm } = host;
       const queue = createDEntryTaskQueue(db, f.hostStore);
       await queue.configureAccount(host.personId, 1);
@@ -7184,6 +7193,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let echoRunId: string | undefined;
       let followScheduleRunId: string | undefined;
       const diagnostics: Error[] = [];
+      const scheduleWarnings: string[] = [];
+      function recordDiagnostic(message: string, cause: unknown) {
+        const seen = new Set<Error>();
+        for (
+          let error = cause;
+          error instanceof Error && !seen.has(error);
+          error = error.cause
+        ) {
+          if (error === shutdown) return;
+          seen.add(error);
+        }
+        diagnostics.push(new Error(message, { cause }));
+      }
       const accountReads: { command: string; id: string; vocational?: true }[] =
         [];
       const brandRoot: { binding?: DEntryEmployeeSessionBinding } = {};
@@ -7300,8 +7322,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           return installedModel
             .readMemoryIndex(...args)
             .catch((cause: unknown) => {
-              diagnostics.push(
-                new Error('Seal the isolated native memory context', { cause }),
+              recordDiagnostic(
+                'Seal the isolated native memory context',
+                cause,
               );
               throw cause;
             });
@@ -7312,10 +7335,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           return installedModel
             .withMemoryIndex(...args)
             .catch((cause: unknown) => {
-              diagnostics.push(
-                new Error('Dispatch with the isolated native memory context', {
-                  cause,
-                }),
+              recordDiagnostic(
+                'Dispatch with the isolated native memory context',
+                cause,
               );
               throw cause;
             });
@@ -7637,9 +7659,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 },
               };
             } catch (cause) {
-              diagnostics.push(
-                new Error('Isolated provider stream', { cause }),
-              );
+              recordDiagnostic('Isolated provider stream', cause);
               throw cause;
             }
           },
@@ -7690,11 +7710,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let armed: DEntryTaskClaim | undefined;
       let native: NativeWebOwner;
       const capability = randomBytes(32).toString('base64url');
+      const handlers = new Set<Promise<void>>();
       const server = createServer((request, response) => {
-        void (async () => {
+        let accountCommand: string | undefined;
+        const handling = (async () => {
+          active.throwIfAborted();
+          addAbortSignal(active, request);
           if (request.url === '/fixture-upstream') {
+            const end = once(request, 'end', { signal: active });
             request.resume();
-            await once(request, 'end');
+            await end;
             response
               .writeHead(200, { 'content-type': 'text/event-stream' })
               .end(
@@ -7762,10 +7787,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }
           if (request.url === '/v1/account-control') {
             const chunks: Buffer[] = [];
-            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            for await (const chunk of request) {
+              chunks.push(Buffer.from(chunk));
+            }
             const { command, args } = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             );
+            accountCommand = command;
             accountReads.push({
               command,
               id: args.id,
@@ -7776,7 +7804,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               command === 'brand-media-ai' ||
               command === 'brand-media'
             ) {
-              const result = await brandRelay.request(command, args);
+              const result = await brandRelay.request(command, args, active);
               response
                 .writeHead(result.status, {
                   'content-type': 'application/json',
@@ -7798,6 +7826,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             const target = await readCurrentAccountGuestSessionOrigin(
               host,
               args.id,
+              active,
             );
             if (!target) throw Error('Unknown native session');
             const value = await readAccountGuestSession({
@@ -7824,19 +7853,54 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await egress.authority.allow(call.context, vm, 'model', active);
           await gateway.handle(request, response, call, active);
         })().catch((error: unknown) => {
-          diagnostics.push(
-            new Error('Isolated native endpoint ' + request.url, {
-              cause: error,
-            }),
+          const command = accountCommand ? ` (${accountCommand})` : '';
+          recordDiagnostic(
+            `Isolated native endpoint ${request.url}${command}`,
+            error,
           );
+          if (stop.signal.aborted) {
+            response.destroy();
+            return;
+          }
           if (!response.headersSent) response.writeHead(403).end();
           else response.destroy();
         });
+        handlers.add(handling);
+        const finished = () => handlers.delete(handling);
+        void handling.then(finished, finished);
       });
 
       let session: DEntryEmployeeSessionBinding;
       const failures: unknown[] = [];
+      const reported = new Set<unknown>();
+      function addFailure(error: unknown) {
+        if (error === shutdown || reported.has(error)) return;
+        reported.add(error);
+        if (error instanceof AggregateError && error.errors.length) {
+          error.errors.forEach(addFailure);
+        } else {
+          failures.push(error);
+        }
+        if (error instanceof Error && error.cause !== undefined) {
+          addFailure(error.cause);
+        }
+      }
       try {
+        // The suite injects a bare PG client. Give this scenario the retained
+        // proof reader port the real Worker uses instead of a new dial per read.
+        const proofs = createPostgresShortReadPool(db.options, {
+          max: 4,
+          retain: true,
+        });
+        const proofReader: NonNullable<
+          ReturnType<typeof database.getDatabase>['shortRead']
+        > = (signal, read, options) =>
+          proofs.read(signal, read, undefined, options);
+        Object.assign(db, { shortRead: proofReader });
+        cleanup.push(async () => {
+          Reflect.deleteProperty(db, 'shortRead');
+          await proofs.close();
+        });
         const seal = vi
           .spyOn(buildIdentity, 'readServiceBuildIdentity')
           .mockResolvedValue({
@@ -7884,7 +7948,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           marketFetch.mockRestore();
         });
         origin = await listen(server);
-        cleanup.push(() => closeServer(server));
+        cleanup.push(async () => {
+          try {
+            await closeServer(server);
+          } finally {
+            await Promise.allSettled(handlers);
+          }
+        });
         const installed = createRequire(
           new URL(
             '../../../../packages/dsh-web-composition/package.json',
@@ -7902,6 +7972,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             accountVocationalControl: true,
             accountBrandMedia: 'production-control',
             nativeMemoryEnabled: true,
+            scheduleClock: true,
+            onScheduleDiagnostic: (warning) => scheduleWarnings.push(warning),
             identity,
             loginSessionId: context.sessionId,
             startupTimeoutMs: 20_000,
@@ -8000,8 +8072,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           f.hostStore,
           db,
           native.nativeInstanceId,
+          { reusePhysicalReads: true },
         );
-        cleanup.push(() => brandRelay.close());
+        cleanup.push(() => brandRelay.close(shutdown));
         const brandSelection = {
           workspaceId: session.workspaceId,
           instanceId: session.employeeInstanceId,
@@ -8057,7 +8130,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     messageId: string,
                     signal: AbortSignal,
                   ) {
-                    if (!(await readCurrentAccountGuestSessionOrigin(host, id)))
+                    if (
+                      !(await readCurrentAccountGuestSessionOrigin(
+                        host,
+                        id,
+                        signal,
+                      ))
+                    )
                       throw Error('Missing current account session origin');
                     return readInbox(
                       id,
@@ -8505,29 +8584,64 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
           kind: 'every',
+          everySeconds: 60,
           status: 'active',
           sessionId: session.nativeSessionId,
         });
+        expect(scheduled?.lastDelivery).toBeUndefined();
         let delivered = scheduled!;
+        const deliveryIds: string[] = [];
         const runIds = new Set<string>();
+        async function advanceScheduleClock(scheduledAt: string) {
+          const now = await control<number>('fixture-advance-schedule-clock', {
+            scheduledAt,
+          });
+          expect(now).toBeGreaterThan(Date.parse(scheduledAt));
+        }
         for (let count = 1; count <= 2; count++) {
           const previousDelivery = delivered.lastDelivery?.messageId;
-          const readSchedule = async () =>
-            (await native.readScheduleCatalog(verify, active))[0];
-          await expect
-            .poll(
-              async () => {
-                const messageId = (await readSchedule())?.lastDelivery
-                  ?.messageId;
-                return (
-                  messageId !== undefined && messageId !== previousDelivery
-                );
-              },
-              { timeout: 70_000 },
-            )
-            .toBe(true);
-          delivered = (await readSchedule())!;
+          const due = delivered.scheduledAt;
+          let observed: typeof delivered | undefined = delivered;
+          await advanceScheduleClock(due);
+          try {
+            await expect
+              .poll(
+                async () => {
+                  observed = (
+                    await native.readScheduleCatalog(verify, active)
+                  ).find(({ id }) => id === scheduled!.id);
+                  const messageId = observed?.lastDelivery?.messageId;
+                  return (
+                    messageId !== undefined && messageId !== previousDelivery
+                  );
+                },
+                { timeout: 10_000 },
+              )
+              .toBe(true);
+          } catch (cause) {
+            const warnings = scheduleWarnings.filter(
+              (warning) =>
+                warning.includes(scheduled!.id) ||
+                warning.startsWith('schedule: dispatch stopped:'),
+            );
+            throw new AggregateError(
+              [
+                new Error(
+                  `Native reminder ${scheduled!.id} did not deliver at ${due}. Last catalog: ${JSON.stringify(observed)}`,
+                ),
+                cause,
+                ...warnings.map((warning) => new Error(warning)),
+              ],
+              'Native schedule delivery did not settle',
+            );
+          }
+          delivered = observed!;
+          expect(delivered.lastDelivery).toMatchObject({ scheduledAt: due });
+          expect(Date.parse(delivered.scheduledAt) - Date.parse(due)).toBe(
+            60_000,
+          );
           const messageId = delivered.lastDelivery!.messageId;
+          deliveryIds.push(messageId);
           const readScheduled = () =>
             readInbox(
               session.nativeSessionId,
@@ -8646,7 +8760,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 ].includes(command),
             ),
         ).toEqual([]);
-        await expect(
+        const deleteReminder = () =>
           native.runSchedule(
             'schedule/delete',
             {
@@ -8657,8 +8771,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             },
             verify,
             active,
-          ),
-        ).resolves.toMatchObject({ value: { deleted: true } });
+          );
+        await expect(deleteReminder()).resolves.toMatchObject({
+          value: { deleted: true },
+        });
         const followRequestId = randomUUID();
         const follow = {
           request: {
@@ -8779,15 +8895,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             expect.objectContaining({ candidate: historicalTopic }),
           ]),
         });
-        // Observe beyond the deleted record's actual next scheduled time.
-        await delay(
-          Math.max(0, Date.parse(delivered.scheduledAt) - Date.now()) + 500,
-          undefined,
-          { signal: active },
-        );
+        // Cross the deleted record's actual next deadline inside the Guest.
+        await advanceScheduleClock(delivered.scheduledAt);
+        // The second delete serializes behind any native delivery that woke.
+        await expect(deleteReminder()).resolves.toMatchObject({
+          value: { deleted: false },
+        });
+        await delay(500, undefined, { signal: active });
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
+        const finalHistory = await transcript();
+        // The loaded Schedule plugin extends the native source discriminator.
+        expect(
+          finalHistory.flatMap((event) =>
+            event.type === 'agent/inbox/spliced'
+              ? event.data.inserted
+                  .filter(({ source }) => String(source.kind) === 'schedule')
+                  .map(({ id }) => id)
+              : [],
+          ),
+        ).toEqual(deliveryIds);
+        expect(
+          finalHistory.flatMap((event) =>
+            event.type === 'user/message' &&
+            String(event.data.source.kind) === 'schedule'
+              ? [event.data.id]
+              : [],
+          ),
+        ).toEqual(deliveryIds);
         expect(assistantCalls).toHaveLength(2 + humanSteps + echoSteps + 7);
         expect(diagnostics).toHaveLength(0);
         expect(
@@ -8795,22 +8931,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           where person_id=${host.personId} and source='schedule'`,
         ).toEqual([{ count: 2 }]);
       } catch (error) {
-        failures.push(error);
+        addFailure(error);
       }
+      stop.abort(shutdown);
+      // Direct relay requests share active. Drain them before retiring control.
+      await Promise.allSettled(handlers);
       for (const close of cleanup.reverse()) {
         try {
           await close();
         } catch (error) {
-          failures.push(error);
+          addFailure(error);
         }
       }
       for (const root of roots) {
         try {
           await rm(root, { recursive: true, force: true });
         } catch (error) {
-          failures.push(error);
+          addFailure(error);
         }
       }
+      diagnostics.forEach(addFailure);
       if (failures.length === 1) throw failures[0];
       if (failures.length)
         throw new AggregateError(failures, 'Native schedule fixture failed');
