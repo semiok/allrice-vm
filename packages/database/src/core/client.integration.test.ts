@@ -455,6 +455,21 @@ suite('short reads on real PostgreSQL', () => {
     ]);
   });
 
+  it('opens a repeatable read-only snapshot for scheduled authority', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    await expect(
+      withDatabaseShortRead(
+        new AbortController().signal,
+        async (
+          tx,
+        ) => tx`select current_setting('transaction_isolation') as isolation,
+          current_setting('transaction_read_only') as mode`,
+        getDatabase(),
+        { repeatableRead: true },
+      ),
+    ).resolves.toEqual([{ isolation: 'repeatable read', mode: 'on' }]);
+  });
+
   it('joins a cancelled server-role check after PostgreSQL startup', async () => {
     const url = fixtureUrl();
     const proxy = await pauseStatement(url, (sql) =>
@@ -1467,7 +1482,7 @@ suite('short reads on real PostgreSQL', () => {
     14_000,
   );
 
-  it.each(['startup acknowledgement', 'late BEGIN'])(
+  it.each(['startup acknowledgement', 'startup driver timeout', 'late BEGIN'])(
     'keeps the upstream capacity charged after losing %s',
     async (phase) => {
       const url = fixtureUrl();
@@ -1480,6 +1495,7 @@ suite('short reads on real PostgreSQL', () => {
       );
       const source = postgres(proxy.endpoint.href, {
         max: 1,
+        ...(phase === 'startup driver timeout' && { connect_timeout: 1 }),
         connection: { application_name: app },
       });
       const admin = postgres(url.href, { max: 1 });
@@ -1502,8 +1518,14 @@ suite('short reads on real PostgreSQL', () => {
           select pid, state from pg_stat_activity where application_name = ${app + '-short-read'}`;
         expect(old?.state).toBe('idle');
         const pid = old!.pid;
-        caller.abort(reason);
-        await expect(outcome).resolves.toBe(reason);
+        if (phase === 'startup driver timeout')
+          await expect(outcome).resolves.toMatchObject({
+            code: 'CONNECT_TIMEOUT',
+          });
+        else {
+          caller.abort(reason);
+          await expect(outcome).resolves.toBe(reason);
+        }
         await proxy.released;
         expect(work).not.toHaveBeenCalled();
         const next = () =>
@@ -1517,11 +1539,8 @@ suite('short reads on real PostgreSQL', () => {
             },
             source,
           );
+        const firstTry = next().catch((error: unknown) => error);
         if (late) {
-          const firstTry = expect(next()).rejects.toMatchObject({
-            code: 'CONNECT_TIMEOUT',
-            message: 'DATABASE_SHORT_READ_DEADLINE',
-          });
           await delay(2_800);
           proxy.forwardHeldStatement();
           await vi.waitFor(async () => {
@@ -1529,9 +1548,14 @@ suite('short reads on real PostgreSQL', () => {
               admin`select state from pg_stat_activity where pid = ${pid}`,
             ).resolves.toEqual([{ state: 'idle in transaction' }]);
           });
-          await firstTry;
         }
-        await expect(next()).resolves.toEqual({ ready: 1, mode: 'on' });
+        await expect(firstTry).resolves.toMatchObject({
+          code: 'CONNECT_TIMEOUT',
+          message: 'DATABASE_SHORT_READ_DEADLINE',
+        });
+        expect(proxy.accepted).toHaveBeenCalledOnce();
+        if (late)
+          await expect(next()).resolves.toEqual({ ready: 1, mode: 'on' });
       } finally {
         caller.abort(reason);
         await Promise.all([
@@ -1543,6 +1567,104 @@ suite('short reads on real PostgreSQL', () => {
     },
     12_000,
   );
+
+  it('preserves an unconfirmed startup slot on close and reopen', async () => {
+    const proxy = await pauseStatement(fixtureUrl(), () => false, {
+      hideParameterStatus: true,
+      keepUpstream: true,
+    });
+    vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
+    const caller = new AbortController();
+    const reason = Error('withdraw during startup');
+    const outcome = withDatabaseShortRead(caller.signal, readOnlyProbe).catch(
+      (error: unknown) => error,
+    );
+    const reopened = new AbortController();
+    const ready = deferred();
+    const release = deferred();
+    let readers = 0;
+    const jobs: Promise<unknown>[] = [];
+    try {
+      await proxy.statement;
+      caller.abort(reason);
+      await expect(outcome).resolves.toBe(reason);
+      await closeDatabase();
+      const work = vi.fn(async (tx: TransactionSql) => {
+        const result = await readOnlyProbe(tx);
+        if (++readers === 3) ready.resolve();
+        await release.promise;
+        return result;
+      });
+      for (let slot = 0; slot < 4; slot++)
+        jobs.push(
+          withDatabaseShortRead(reopened.signal, work).catch(
+            (error: unknown) => error,
+          ),
+        );
+      await ready.promise;
+      await delay(100);
+      expect(work).toHaveBeenCalledTimes(3);
+      expect(proxy.accepted).toHaveBeenCalledTimes(4);
+    } finally {
+      caller.abort(reason);
+      reopened.abort(reason);
+      release.resolve();
+      await Promise.allSettled(jobs);
+      await proxy.close();
+    }
+  }, 12_000);
+
+  it('expires an aborted transaction while its ROLLBACK is still held', async () => {
+    const url = fixtureUrl();
+    const proxy = await pauseStatement(url, (sql) => sql === 'rollback', {
+      keepUpstream: true,
+      holdStatement: true,
+    });
+    const source = postgres(proxy.endpoint.href, { max: 1 });
+    const admin = postgres(url.href, { max: 1 });
+    const caller = new AbortController();
+    const reason = Error('withdraw with ROLLBACK held');
+    const backend = deferred<number>();
+    const reading = withDatabaseShortRead(
+      caller.signal,
+      async (tx) => {
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        backend.resolve(row!.pid);
+        await tx`select 1 / 0`;
+      },
+      source,
+    ).catch((error: unknown) => error);
+    try {
+      await Promise.race([
+        proxy.statement,
+        reading.then(() => {
+          throw Error('Driver stopped before ROLLBACK');
+        }),
+      ]);
+      const pid = await backend.promise;
+      caller.abort(reason);
+      await expect(reading).resolves.toBe(reason);
+      await proxy.released;
+      await vi.waitFor(
+        async () => {
+          await expect(
+            admin`select pid from pg_stat_activity where pid = ${pid}`,
+          ).resolves.toHaveLength(0);
+        },
+        { timeout: 2_000 },
+      );
+      proxy.forwardHeldStatement();
+    } finally {
+      caller.abort(reason);
+      await Promise.all([
+        source.end({ timeout: 2 }),
+        admin.end({ timeout: 2 }),
+        proxy.close(),
+      ]);
+    }
+  }, 8_000);
 
   it('cancels a legacy VM store read while PostgreSQL holds a table lock', async () => {
     const url = fixtureUrl();

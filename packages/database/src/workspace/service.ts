@@ -510,6 +510,7 @@ async function sessionRow(
   workspaceId: string,
   sessionId: string,
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  deferDenialAudit?: (record: () => Promise<void>) => void,
 ) {
   if (!hasWorkspaceAccess(context, workspaceId)) {
     throw new DataAccessError('authorization_denied');
@@ -523,15 +524,18 @@ async function sessionRow(
   const row = rows[0];
   if (!row) throw new DataAccessError('not_found');
   if (!canReadSession(context, row)) {
-    await audit({
-      context,
-      workspaceId,
-      action: 'session.read',
-      resourceType: 'chat_session',
-      resourceId: row.id,
-      decision: 'denied',
-      reason: 'resource_policy_denied',
-    });
+    const record = () =>
+      audit({
+        context,
+        workspaceId,
+        action: 'session.read',
+        resourceType: 'chat_session',
+        resourceId: row.id,
+        decision: 'denied',
+        reason: 'resource_policy_denied',
+      });
+    if (deferDenialAudit) deferDenialAudit(record);
+    else await record();
     throw new DataAccessError('authorization_denied');
   }
   return row;
@@ -1510,13 +1514,24 @@ export async function getChatSessionHistory(
   };
 }
 
+export type SessionAuthorityRead = {
+  tx: TransactionSql;
+  deferDenialAudit(record: () => Promise<void>): void;
+};
+
 export async function authorizeSessionOwner(
   context: RequestContext,
   workspaceId: string,
   sessionId: string,
-  tx?: TransactionSql,
+  proof?: SessionAuthorityRead,
 ) {
-  const session = await sessionRow(context, workspaceId, sessionId, tx);
+  const session = await sessionRow(
+    context,
+    workspaceId,
+    sessionId,
+    proof?.tx,
+    proof?.deferDenialAudit,
+  );
   if (session.owner_id !== requireUser(context) || session.archived_at) {
     throw new DataAccessError('authorization_denied');
   }
@@ -1549,9 +1564,15 @@ export async function authorizeSessionHistoryOwner(
   context: RequestContext,
   workspaceId: string,
   sessionId: string,
-  tx?: TransactionSql,
+  proof?: SessionAuthorityRead,
 ) {
-  const session = await sessionRow(context, workspaceId, sessionId, tx);
+  const session = await sessionRow(
+    context,
+    workspaceId,
+    sessionId,
+    proof?.tx,
+    proof?.deferDenialAudit,
+  );
   if (session.owner_id !== requireUser(context))
     throw new DataAccessError('authorization_denied');
   return mapSession(session);
@@ -1562,15 +1583,15 @@ export async function getSessionExecutionGeneration(
   context: RequestContext,
   workspaceId: string,
   sessionId: string,
-  tx?: TransactionSql,
+  proof?: SessionAuthorityRead,
 ) {
   const session = await authorizeSessionHistoryOwner(
     context,
     workspaceId,
     sessionId,
-    tx,
+    proof,
   );
-  return readChatExecutionGeneration(tx ?? getDatabase(), {
+  return readChatExecutionGeneration(proof?.tx ?? getDatabase(), {
     organizationId: session.organizationId,
     workspaceId: session.workspaceId,
     ownerId: session.ownerId,

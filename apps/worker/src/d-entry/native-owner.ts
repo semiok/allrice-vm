@@ -212,7 +212,9 @@ export async function resolveDEntryNativeResource(input: {
     employeeInstanceId: identity.employeeInstanceId,
     threadId: identity.threadId,
   };
-  const pin = await (input.root ?? getDEntryNativeRootPin)(context, selection);
+  const pin = await (input.root ?? getDEntryNativeRootPin)(context, selection, {
+    signal,
+  });
   if (!sameDEntryIdentity(pin.identity, identity)) return deny();
   if (pin.vmId !== owner.receipt.binding.vmId) return deny();
   await owner.assertCurrent(context, signal);
@@ -253,6 +255,7 @@ export async function resolveDEntryNativeResource(input: {
   const after = await (input.root ?? getDEntryNativeRootPin)(
     context,
     selection,
+    { signal },
   );
   if (
     !sameDEntryIdentity(after.identity, identity) ||

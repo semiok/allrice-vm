@@ -23,7 +23,10 @@ import {
   type PlatformVmDeletionRequest,
   type PlatformVmErasingDisk,
 } from './platform-deletion.ts';
-import { createPostgresShortReadPool } from './postgres-short-read.ts';
+import {
+  createPostgresShortReadPool,
+  type PostgresShortReadOptions,
+} from './postgres-short-read.ts';
 
 export type VmHold = {
   id: string;
@@ -247,6 +250,7 @@ function isConnectionFailure(error: unknown): boolean {
 type ShortRead = <T>(
   signal: AbortSignal,
   read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
+  options?: PostgresShortReadOptions,
 ) => Promise<T>;
 
 type ProofReadScope = {

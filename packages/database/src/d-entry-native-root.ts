@@ -37,7 +37,10 @@ import {
   EmployeeAccessBusyError,
   employeeAccessTransaction,
 } from './employees/employee-access-cancellation.ts';
-import { createAssignedChatSession } from './workspace/service.ts';
+import {
+  createAssignedChatSession,
+  type SessionAuthorityRead,
+} from './workspace/service.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 
 const hostSchema = z
@@ -211,12 +214,14 @@ export async function getDEntryScheduledRootPin(
   sql = getDatabase(),
 ): Promise<DEntryHistoryRootPin | null> {
   signal.throwIfAborted();
-  const pin = await sql.begin(
-    'isolation level repeatable read read only',
+  const pin = await withDatabaseShortRead(
+    signal,
     async (tx) => {
       await tx`set local statement_timeout = '2s'`;
       return readScheduledPin(tx, binding, employee, nativeSessionId, false);
     },
+    sql,
+    { repeatableRead: true },
   );
   signal.throwIfAborted();
   return pin;
@@ -292,10 +297,10 @@ export async function getDEntryNativeRootPin(
   input: unknown,
   options?: { runningSnapshot?: boolean; signal?: AbortSignal },
 ) {
-  const read = async (tx?: TransactionSql) => {
-    const identity = await requireDEntryNativeIdentity(context, input, tx);
+  const read = async (proof?: SessionAuthorityRead) => {
+    const identity = await requireDEntryNativeIdentity(context, input, proof);
     if (!identity.threadId) return deny();
-    const sql = tx ?? getDatabase();
+    const sql = proof?.tx ?? getDatabase();
     const pin = await readPin(sql, identity);
     if (!pin) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
     if (options?.runningSnapshot) {
@@ -309,9 +314,24 @@ export async function getDEntryNativeRootPin(
     }
     return pin;
   };
-  return options?.signal
-    ? withDatabaseShortRead(options.signal, read, getDatabase())
-    : read();
+  if (!options?.signal) return read();
+  let auditDenied: (() => Promise<void>) | undefined;
+  try {
+    return await withDatabaseShortRead(
+      options.signal,
+      (tx) =>
+        read({
+          tx,
+          deferDenialAudit(record) {
+            auditDenied = record;
+          },
+        }),
+      getDatabase(),
+    );
+  } finally {
+    // Keep the existing denial audit on its writer after the reader is free.
+    await auditDenied?.();
+  }
 }
 
 /** An active employee can manage its owned historical roots without opening

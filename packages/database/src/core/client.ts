@@ -5,6 +5,8 @@ import {
   createDedicatedPostgresClient,
   createPostgresShortReadPool,
   type PersonVmSqlFactory,
+  type PostgresShortReadOptions,
+  type PostgresStartupFence,
 } from '@allrice/person-vm';
 import { openPostgresNotifications } from './notification-client.ts';
 
@@ -14,6 +16,7 @@ let client: Database | undefined;
 let shortReads:
   | {
       binding: ReturnType<typeof shortReadBinding>;
+      endpoints: string;
       pool: ReturnType<typeof createPostgresShortReadPool>;
     }
   | undefined;
@@ -21,6 +24,7 @@ let diagnostics: ReturnType<typeof postgres> | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
 const injectedReaders = new WeakMap<Database, ShortRead>();
+const unfinishedStartups = new Map<string, readonly PostgresStartupFence[]>();
 const proofArrayTypes = [
   [pgTypes.builtins.INT4, 1007],
   [pgTypes.builtins.TEXT, 1009],
@@ -45,7 +49,11 @@ function serializeProofArray(
   return `{${cells.join(',')}}`;
 }
 
-function createShortReadPool(source: Database, retain = true) {
+function createShortReadPool(
+  source: Database,
+  retain = true,
+  startupFences?: readonly PostgresStartupFence[],
+) {
   const options = source.options;
   const parsers = { ...options.parsers };
   const serializers = { ...options.serializers };
@@ -66,7 +74,12 @@ function createShortReadPool(source: Database, retain = true) {
   }
   return createPostgresShortReadPool(
     { ...options, parsers, serializers },
-    { max: retain ? 4 : Math.min(4, options.max), retain, arrayTypeMap },
+    {
+      max: retain ? 4 : Math.min(4, options.max),
+      retain,
+      arrayTypeMap,
+      startupFences,
+    },
   );
 }
 
@@ -121,8 +134,23 @@ export function getDatabase() {
       },
     });
     const binding = shortReadBinding(databaseUrl, database);
-    shortReads = { binding, pool: createShortReadPool(database) };
-    const shortRead: ShortRead = (signal, read) => {
+    const endpoints = JSON.stringify(
+      binding.path ??
+        binding.host.map((host, index) => [host, binding.port[index]]),
+    );
+    const now = performance.now();
+    for (const [key, deadlines] of unfinishedStartups) {
+      const current = deadlines.filter(({ until }) => until > now);
+      if (current.length) unfinishedStartups.set(key, current);
+      else unfinishedStartups.delete(key);
+    }
+    const startupFences = unfinishedStartups.get(endpoints);
+    shortReads = {
+      binding,
+      endpoints,
+      pool: createShortReadPool(database, true, startupFences),
+    };
+    const shortRead: ShortRead = (signal, read, options) => {
       const current = shortReads;
       // A retained VM store can follow an explicit reopen of the same
       // database. It must never follow a different connection configuration.
@@ -133,7 +161,7 @@ export function getDatabase() {
           !isDeepStrictEqual(current.binding, binding))
       )
         return Promise.reject(Error('DATABASE_SHORT_READS_CLOSED'));
-      return current.pool.read(signal, read);
+      return current.pool.read(signal, read, undefined, options);
     };
     client = Object.assign(database, { shortRead });
   }
@@ -147,18 +175,21 @@ export async function withDatabaseShortRead<T>(
   signal: AbortSignal,
   read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
   database?: Database,
+  options?: PostgresShortReadOptions,
 ): Promise<T> {
   signal.throwIfAborted();
   const source = database ?? getDatabase();
-  if (source.shortRead) return source.shortRead(signal, read);
+  if (source.shortRead) return source.shortRead(signal, read, options);
   let reader = injectedReaders.get(source);
   if (!reader) {
     // A foreign pool cannot cancel exactly its queued BEGIN or close exactly
     // the stalled socket. Own the read-only connections and join their close.
-    reader = createShortReadPool(source, false).read;
+    const pool = createShortReadPool(source, false);
+    reader = (active, use, request) =>
+      pool.read(active, use, undefined, request);
     injectedReaders.set(source, reader);
   }
-  return reader(signal, read);
+  return reader(signal, read, options);
 }
 
 export function openDatabaseNotifications(
@@ -278,7 +309,8 @@ export function closeDatabase() {
 
 async function closeDatabaseOwners() {
   const database = client;
-  const readers = shortReads?.pool.close();
+  const current = shortReads;
+  const readers = current?.pool.close();
   void readers?.catch(() => {});
   const errors: unknown[] = [];
   try {
@@ -297,6 +329,11 @@ async function closeDatabaseOwners() {
     }
   try {
     await readers;
+    if (current) {
+      const fences = current.pool.unfinishedStartupFences();
+      if (fences.length) unfinishedStartups.set(current.endpoints, fences);
+      else unfinishedStartups.delete(current.endpoints);
+    }
   } catch (error) {
     errors.push(error);
   }

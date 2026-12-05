@@ -53,6 +53,8 @@ export {
 export {
   createDedicatedPostgresClient,
   createPostgresShortReadPool,
+  type PostgresShortReadOptions,
+  type PostgresStartupFence,
 } from './postgres-short-read.ts';
 export {
   MicrosandboxPersonVm,

@@ -400,7 +400,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           await writer`lock table ${writer(relation)} in access exclusive mode`;
           const reading = lookup(caller.signal);
           const outcome = reading.catch((error: unknown) => error);
-          const appName = f.db.options.connection.application_name;
+          const appName = String(f.db.options.connection.application_name);
           let pid: number | undefined;
           await vi.waitFor(async () => {
             const [row] = await f.db<
@@ -441,6 +441,58 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     },
     15_000,
   );
+
+  it('returns all four short-read slots while the denial audits wait for their writer', async () => {
+    const f = await setup();
+    const other = await createRunAuthorityFixture(f.db, { configure: false });
+    const { workspaceId, threadId, employeeInstanceId } = f.a.address;
+    await f.db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+      values (${f.host.organizationId},${workspaceId},${other.user},'member')`;
+    const login = await createSession(other.user);
+    const context = await authenticateSession(login.token, {
+      organizationId: f.host.organizationId,
+      workspaceId,
+    });
+    if (!context) throw Error('fixture_audit_caller_login');
+    const attempts: Promise<unknown>[] = [];
+    try {
+      await f.db.begin(async (writer) => {
+        await writer`lock table allrice_audit_events in access exclusive mode`;
+        for (let index = 0; index < 4; index++)
+          attempts.push(
+            getDEntryNativeRootPin(
+              { ...context, requestId: randomUUID() },
+              { workspaceId, threadId, employeeInstanceId },
+              { signal },
+            ).catch((error: unknown) => error),
+          );
+        const application = String(f.db.options.connection.application_name);
+        await vi.waitFor(async () => {
+          const [row] =
+            await f.db`select count(*)::int as n from pg_stat_activity
+            where application_name = ${application} and wait_event_type = 'Lock'
+              and position('insert into allrice_audit_events' in query) > 0`;
+          expect(row?.n).toBe(4);
+        });
+        await expect(
+          withDatabaseShortRead(
+            AbortSignal.timeout(1_500),
+            async (tx) => tx`select 1 as ready`,
+            f.db,
+          ),
+        ).resolves.toEqual([{ ready: 1 }]);
+      });
+    } finally {
+      await Promise.allSettled(attempts);
+    }
+    for (const result of await Promise.all(attempts))
+      expect(result).toMatchObject({ code: 'authorization_denied' });
+    await expect(f.db`select count(*)::int as n from allrice_audit_events
+      where actor_id=${other.user} and resource_id=${threadId}
+        and action='session.read' and decision='denied'`).resolves.toEqual([
+      { n: 4 },
+    ]);
+  }, 12_000);
 
   it('issues A5 for the real A4 Goal receipt and keeps stable per-round Runs', async () => {
     const f = await setup();
