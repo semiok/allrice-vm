@@ -1173,6 +1173,22 @@ suite(
         await expect(
           publishWorkbenchArtifact(changed, storage, observed),
         ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+        const committed = await publicationEffects(f);
+        async function verifyReplay() {
+          const recovered = await publishWorkbenchArtifact(
+            input,
+            storage,
+            observed,
+          );
+          expect(recovered.id).toBe(artifact.id);
+          expect(recovered.object.checksum).toBe(artifact.object.checksum);
+          await expect(
+            publishWorkbenchArtifact(changed, storage, observed),
+          ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+          expect(await publicationEffects(f)).toEqual(committed);
+          expect(storage.put).toHaveBeenCalledTimes(1);
+          expect(storage.delete).not.toHaveBeenCalled();
+        }
         let currentLease = f.worker.leaseToken;
         if (execution) {
           currentLease = randomUUID();
@@ -1182,18 +1198,22 @@ suite(
         await cancelRun(f.requestContext, f.workspace, f.rootRunId, {
           reason: 'isolated cancellation after confirmed commit',
         });
+        if (execution) {
+          const [draining] =
+            await fixture.db`select status, worker_id, lease_token, attempt,
+            cancel_requested_at is not null as cancel_requested
+            from allrice_jobs where id=${execution.jobId}`;
+          expect(draining).toMatchObject({
+            status: 'running',
+            worker_id: execution.workerId,
+            lease_token: currentLease,
+            attempt: execution.attempt + 1,
+            cancel_requested: true,
+          });
+          await verifyReplay();
+        }
         await settleCanceled(f, currentLease);
-        const committed = await publicationEffects(f);
-        const recovered = await publishWorkbenchArtifact(
-          input,
-          storage,
-          observed,
-        );
-        expect(recovered.id).toBe(artifact.id);
-        expect(recovered.object.checksum).toBe(artifact.object.checksum);
-        await expect(
-          publishWorkbenchArtifact(changed, storage, observed),
-        ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+        await verifyReplay();
         await expect(
           publishWorkbenchArtifact(
             { ...input, callId: randomUUID() },

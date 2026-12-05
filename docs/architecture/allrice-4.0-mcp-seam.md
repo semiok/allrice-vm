@@ -83,7 +83,7 @@ CallToolResultSchema 保原生 text/image/resource/structuredContent，不替业
 
 公开 schema 继续使用 `@allrice/contracts` 的版本约定。4.0 server 拒绝走 3.x 适配协议，原生绑定使用自己的执行世代。历史 Run 的资料回执、记忆 V2 已签发 pin 与预算、成果发布权限由上表中的业务原语校验。
 
-成果发布事务在首次写入和提交前复核当前 Run、Job 和租约。调用方传入 `expectedExecution` 时，还逐项比对 Job、Worker、token 和 attempt。由 `FOR SHARE` 串行化租约轮换，持锁期间租约到期会回滚版本和审计并清理新对象。同 Run、call 和请求摘要的提交回执仍可在运行取消后按现权对账。换摘要会发生幂等冲突，撤权会拒绝回读。
+成果发布事务在首次写入和提交前复核当前 Run、Job 和租约。调用方传入 `expectedExecution` 时，还逐项比对 Job、Worker、token 和 attempt。`FOR SHARE` 串行化租约轮换，持锁期间租约到期会回滚未提交的版本与审计。主库确认新对象未登记后才尝试删除，主库不可查或删除失败时保留私有对象等待对账。同 Run、call 和请求摘要的提交回执仍可在运行取消后按现权对账。换摘要会发生幂等冲突，撤权会拒绝回读。
 
 MCP server 保留业务回调返回的 `CallToolResult`。抛出的错误通过 `ApiErrorSchema` 或 `ReferenceSelectionErrorSchema` 校验后以原生 `isError` 返回，资料选择错误的 ID 限本次输入；其余业务异常返回脱敏的 `InternalError`。普通 Run 的 `tool-broker/handlers/delivery.ts` 将允许重试的 `ArtifactPublicationRollbackError` 映射为 `TOOL_PUBLICATION_ROLLED_BACK`，由工具代理提供该转换。
 
