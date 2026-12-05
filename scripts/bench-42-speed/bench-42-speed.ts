@@ -1195,7 +1195,7 @@ async function run(options: Options, signal: AbortSignal) {
       }
     }
   } catch (error) {
-    setupFailure = failureCode(error);
+    setupFailure ??= failureCode(error);
   } finally {
     const dispose = async (name: string, close: () => Promise<unknown>) => {
       try {

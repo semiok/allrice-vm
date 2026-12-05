@@ -320,7 +320,10 @@ function postgresSource(source, connection) {
       ],
       [
         connecting,
-        connecting + '\n    observedDial ??= ' + use + '.pgDial(options);',
+        connecting +
+          '\n    observedDial ??= ' +
+          use +
+          '.pgDial(options, initial);',
         'dial',
       ],
       [
@@ -395,6 +398,7 @@ function postgresSource(source, connection) {
   const reserved = 'function handler(q) {\n      c.queue === full';
   const transaction = 'function handler(q) {\n        q.catch';
   const checkout = 'async function reserve() {';
+  const reserveQuery = 'const query = { reserve: resolve, reject }';
   const acquired = 'move(c, reserved)\n    c.reserved = () => queue.length';
   const begin = "const started = sql.unsafe('begin '";
   const beginAcquired = 'function onexecute(c) {\n      connection = c';
@@ -404,6 +408,11 @@ function postgresSource(source, connection) {
   if (!beginEntry) throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-begin');
   for (const [anchor, change, label] of [
     [factory, use + '.pgFactory(options);\n  ' + factory, 'postgres-factory'],
+    [
+      reserveQuery,
+      reserveQuery + '\n        ' + use + '.pgQueryOrigin(query)',
+      'postgres-reserve-origin',
+    ],
     [pooled, '\n  const sql = Sql(handler, true)\n', 'postgres-pooled-sql'],
     [
       sqlFactory,
@@ -412,10 +421,7 @@ function postgresSource(source, connection) {
     ],
     [
       unsafeEntry,
-      unsafeEntry +
-        'if (mayDial && closed.length) ' +
-        use +
-        '.pgQueryOrigin(query);\n      ',
+      unsafeEntry + 'if (mayDial) ' + use + '.pgQueryOrigin(query);\n      ',
       'postgres-unsafe-origin',
     ],
     [handler, handler + '\n    ' + use + '.pgQueue(query);', 'postgres-queue'],
@@ -888,9 +894,9 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       if (factory) factory.purpose = 'short-read-pool';
     },
     pgQueryOrigin(query) {
-      // V8 formats this stack lazily. A pooled unsafe query can take a cold
-      // slot even if an idle socket existed when the query was constructed.
-      // Reserved/transaction SQL cannot open a socket and bypasses this path.
+      // V8 formats this stack only on access. A pooled query can open a
+      // socket even after waiting behind one that disconnected. SQL bound
+      // to an existing connection bypasses this origin capture.
       queryOrigins.set(query, new Error());
     },
     pgDial(options, query) {
