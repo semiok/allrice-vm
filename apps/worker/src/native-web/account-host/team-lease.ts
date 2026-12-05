@@ -235,8 +235,9 @@ export async function streamAccountToolGrants(
   };
   let scoped:
     Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
-  const optionalProjection = (error: unknown) => {
+  const optionalProjection = (error: unknown): undefined => {
     if (isDEntryAccountReadConflict(error)) throw error;
+    return undefined;
   };
   try {
     await readAccountToolLease(entry, id, signal, async () => {
