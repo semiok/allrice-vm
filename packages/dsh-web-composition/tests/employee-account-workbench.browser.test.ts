@@ -7198,38 +7198,75 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   } else if (invalidate === 'replace-login-before-commit') {
                     const modules = `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/modules`;
                     const samePerson = await createSession(viewerId);
+                    const replacementContext = await authenticateSession(
+                      samePerson.token,
+                      { organizationId, workspaceId },
+                    );
+                    expect(replacementContext?.actor.id).toBe(viewerId);
+                    expect(replacementContext?.sessionId).toBe(samePerson.id);
+                    expect(samePerson.id).not.toBe(login.id);
                     const checked = Promise.withResolvers<{
                       status: number;
                       expectedLogin?: string;
+                      sentReplacement: boolean;
                     }>();
+                    const releaseCheck = Promise.withResolvers<void>();
+                    void checked.promise.catch(() => {});
                     await page.route(
                       (url) => url.pathname === modules,
                       async (route) => {
-                        const headers = await route.request().allHeaders();
-                        const reply = await route.fetch({
-                          headers: {
-                            ...headers,
-                            cookie: `allrice_session=${samePerson.token}`,
-                          },
-                        });
-                        checked.resolve({
-                          status: reply.status(),
-                          expectedLogin:
-                            headers['x-allrice-expected-session-id'],
-                        });
-                        await route
-                          .fulfill({ response: reply })
-                          .catch(() => {});
+                        try {
+                          const headers = await route.request().allHeaders();
+                          const reply = await route.fetch();
+                          checked.resolve({
+                            status: reply.status(),
+                            expectedLogin:
+                              headers['x-allrice-expected-session-id'],
+                            sentReplacement: (headers.cookie ?? '')
+                              .split('; ')
+                              .includes(`allrice_session=${samePerson.token}`),
+                          });
+                          await releaseCheck.promise;
+                          await route.fulfill({ response: reply });
+                        } catch (error) {
+                          checked.reject(error);
+                        }
                       },
                       { times: 1 },
                     );
-                    releaseSelection.resolve();
-                    expect(
-                      await waitForAccountFixture(
-                        'module grant after login changes',
-                        checked.promise,
-                      ),
-                    ).toEqual({ status: 403, expectedLogin: login.sessionId });
+                    await page
+                      .context()
+                      .addCookies([
+                        {
+                          name: 'allrice_session',
+                          value: samePerson.token,
+                          url: origin,
+                        },
+                      ]);
+                    try {
+                      releaseSelection.resolve();
+                      expect(
+                        await waitForAccountFixture(
+                          'module grant after login changes',
+                          checked.promise,
+                        ),
+                      ).toEqual({
+                        status: 403,
+                        expectedLogin: login.id,
+                        sentReplacement: true,
+                      });
+                    } finally {
+                      await page
+                        .context()
+                        .addCookies([
+                          {
+                            name: 'allrice_session',
+                            value: token,
+                            url: origin,
+                          },
+                        ]);
+                      releaseCheck.resolve();
+                    }
                     await detail
                       .getByText('暂时无法打开品牌自媒体，请重试。')
                       .waitFor();
