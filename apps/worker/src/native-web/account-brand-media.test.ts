@@ -30,6 +30,7 @@ import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import {
   accountDisclosurePolicy,
   accountHistoryRecord,
+  projectedBrandRequests,
   readAccountToolDisclosure,
 } from './account-capabilities/tool-disclosure.js';
 import {
@@ -246,6 +247,10 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       ],
       source: { provider: 'openai', model: 'placeholder' },
     });
+    const inspect = vi.fn(async () => ({ events: [] }));
+    ctx.provide('sessionController', {
+      inspect,
+    } as unknown as Context['sessionController']);
     grant = newGrant;
     await brand.observe(a, signal);
     const replay = await brand.prepare(
@@ -283,6 +288,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect(fresh.grant).toBe(newGrant);
     expect(fresh.request.messages).toEqual([human]);
     expect(fresh.request.tools).toEqual(options.tools);
+    expect(projectedBrandRequests.has(fresh.request)).toBe(true);
     expect(() => brand.assertVocationalAllowed(a, signal)).not.toThrow();
     expect(brand.searchGrant(a, human.id)).toBeUndefined();
     await brand.observe(resumed, signal);
@@ -294,6 +300,15 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
         )
       ).grant,
     ).toBe(newGrant);
+    grant = null;
+    await brand.observe(a, signal);
+    const afterRevocation = await brand.prepare(
+      { ...options, messages: [priorCall, priorResult, priorReply, human] },
+      joinContextSections,
+    );
+    expect(afterRevocation.grant).toBeUndefined();
+    expect(afterRevocation.request.messages).toEqual([human]);
+    expect(projectedBrandRequests.has(afterRevocation.request)).toBe(true);
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();

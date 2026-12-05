@@ -110,6 +110,7 @@ function requiresHumanAccountInput(name: string) {
 
 function withoutHumanAccountTools(
   request: GenerateOptions,
+  filterDerivedHistory: boolean,
   disclosure?: AccountToolDisclosure,
 ): GenerateOptions {
   const keep = ({ name }: { name: string }) => !requiresHumanAccountInput(name);
@@ -136,7 +137,10 @@ function withoutHumanAccountTools(
           removedCalls.add(block.id);
           return false;
         });
-        afterRestrictedCall = !projected && (derived || removedCalls.size > 0);
+        afterRestrictedCall =
+          filterDerivedHistory &&
+          !projected &&
+          (derived || removedCalls.size > 0);
         if (derived) return [];
         if (!removedCalls.size) return [message];
         const { provider, model } = message.source;
@@ -1708,8 +1712,8 @@ export function installAccountEmployeeToolGuard(
     const special =
       isAutomatedToolTurn(turn) ||
       (agent && (goalRound(agent) || options.brandMedia?.isAiRoot(agent)));
-    // A human contributor may compact their own history, including a turn
-    // with an adopted schedule. Automated replay checks the original sources.
+    // A4 validates the current human's own conversation for mixed compaction.
+    // Replay without that authority checks the original sources.
     const humanCompaction =
       request.purpose === 'compaction' &&
       (turn === 'human' || turn === 'mixed');
@@ -1720,8 +1724,12 @@ export function installAccountEmployeeToolGuard(
         (turn !== 'human' || request.purpose === 'session-title'));
     const original = request;
     const signal = request.signal ?? options.lifetime;
+    // Delegation uses the recipient's authorized context at A5. Its tools
+    // still require their own native execution proof.
+    const filterDerivedHistory = Boolean(special || turn === 'mixed');
     const protectedHistory =
       strip &&
+      filterDerivedHistory &&
       request.sessionId &&
       request.purpose !== 'session-title' &&
       (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
@@ -1729,6 +1737,7 @@ export function installAccountEmployeeToolGuard(
     if (strip) {
       request = withoutHumanAccountTools(
         request,
+        filterDerivedHistory || request.purpose === 'session-title',
         protectedHistory
           ? readAccountToolDisclosure(
               protectedHistory,
@@ -2181,7 +2190,7 @@ export function installAccountEmployeeToolGuard(
             if (!session || !history || request.purpose === 'session-title')
               return;
             const protectedKinds: DisclosureKind[] = [];
-            if (protectedHistory && (special || turn === 'mixed')) {
+            if (protectedHistory) {
               protectedKinds.push('human-tools');
               if (protectGoalHistory) protectedKinds.push('goal');
             }

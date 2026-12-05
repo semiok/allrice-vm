@@ -123,6 +123,14 @@ export function readAccountToolDisclosure(
       case 'compaction/end':
         compacting = undefined;
         break;
+      case 'agent/inbox/spliced':
+        if (afterRestrictedCall) {
+          for (const { id, source } of event.data.inserted) {
+            const inputKind: string = source.kind;
+            if (inputKind === 'tool-goal') hidden.add(id);
+          }
+        }
+        break;
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
@@ -151,6 +159,8 @@ export function readAccountToolDisclosure(
               : restrictedSequences.size > 0
           )
             hide(id, event.seq);
+        } else if (inputKind === 'tool-goal') {
+          if (afterRestrictedCall || hidden.has(id)) hide(id, event.seq);
         } else if (
           source.kind === 'repeat-tool-reminder' &&
           source.form === 'notice' &&

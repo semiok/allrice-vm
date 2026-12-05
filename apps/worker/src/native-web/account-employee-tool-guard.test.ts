@@ -41,6 +41,7 @@ import {
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
+  type AccountToolTurn,
 } from './account-employee-tool-guard.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
@@ -339,6 +340,21 @@ it.each(['schedule', 'human'] as const)(
         { message: oldGoalReply, turn: 2, step: 1, stream: [] },
         append,
       );
+      const blockedNotice = createUserMessage({
+        source: {
+          kind: 'tool-goal',
+          form: 'notice',
+          summary: 'blocked: continue the report',
+        } as unknown as ReturnType<typeof createUserMessage>['source'],
+        content: [
+          { type: 'text', text: 'Blocked: follows the private memory note' },
+        ],
+      });
+      session.append('agent/inbox/spliced', {
+        target: 'next-step',
+        start: 0,
+        inserted: [blockedNotice],
+      });
       session.append('step/end', { turn: 2, step: 1 });
       projectedStep(2, 2, ['goal', 'human-tools']);
       session.append(
@@ -358,10 +374,12 @@ it.each(['schedule', 'human'] as const)(
             reply.id,
             checkpoint.id,
             oldGoalReply.id,
+            blockedNotice.id,
           ]),
         );
       }
       session.append('turn/start', { turn: 3 });
+      session.append('user/message', blockedNotice, append);
       acceptMixedInputs();
       const deniedCallId = ToolCallId('denied-memory');
       const deniedCall = createAssistantMessage({
@@ -428,10 +446,11 @@ it.each(['schedule', 'human'] as const)(
         },
       } as unknown as Context['sessionController']);
       const signal = new AbortController().signal;
+      let turn: AccountToolTurn = 'mixed';
       const prepare = installAccountEmployeeToolGuard(ctx, {
         admitted: () => new Map(),
         delegationDepthOf: () => 0,
-        readToolTurn: () => 'mixed',
+        readToolTurn: () => turn,
         readCurrent: vi.fn(),
         current: new AsyncLocalStorage(),
         lifetime: signal,
@@ -443,6 +462,7 @@ it.each(['schedule', 'human'] as const)(
         messages: [
           checkpoint,
           oldGoalReply,
+          blockedNotice,
           publicReply,
           deniedCall,
           deniedResult,
@@ -459,6 +479,15 @@ it.each(['schedule', 'human'] as const)(
         call,
         result,
       ]);
+      turn = 'other';
+      expect(
+        (
+          await prepare({
+            ...request,
+            messages: [deniedCall, deniedResult, call, result],
+          })
+        )?.request.messages,
+      ).toEqual([call, result]);
     } finally {
       await ctx.fiber.dispose();
     }

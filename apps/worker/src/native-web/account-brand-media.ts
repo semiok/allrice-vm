@@ -340,18 +340,17 @@ export function createAccountBrandMedia(
           : request.messages.findLastIndex(
               ({ role, source }) => role === 'user' && source?.kind === 'user',
             );
+      const hasBrandCall = (message: GenerateOptions['messages'][number]) =>
+        message.role === 'assistant' &&
+        message.content.some(
+          (block) =>
+            block.type === 'tool-call' &&
+            (toolNames.includes(block.name) ||
+              isBrandSkillCall(block.name, block.arguments, skillName)),
+        );
       const brandDerived = request.messages
         .slice(lastUserInput + 1)
-        .some(
-          (message) =>
-            message.role === 'assistant' &&
-            message.content.some(
-              (block) =>
-                block.type === 'tool-call' &&
-                (toolNames.includes(block.name) ||
-                  isBrandSkillCall(block.name, block.arguments, skillName)),
-            ),
-        );
+        .some(hasBrandCall);
       const active =
         proof &&
         proof.grant &&
@@ -430,10 +429,12 @@ export function createAccountBrandMedia(
         request.sessionId &&
         (automationInputId ||
           request.purpose === 'compaction' ||
-          request.messages.some(({ source }) =>
-            ['compact-checkpoint', 'goal', 'schedule'].includes(
-              source?.kind ?? '',
-            ),
+          request.messages.some(
+            (message) =>
+              hasBrandCall(message) ||
+              ['compact-checkpoint', 'goal', 'schedule'].includes(
+                message.source?.kind ?? '',
+              ),
           )) &&
         (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
           ?.events;
@@ -456,7 +457,8 @@ export function createAccountBrandMedia(
             : undefined,
         },
       );
-      if (history && !admitted) projectedBrandRequests.add(projected);
+      if (history && (!admitted || !hideVocational))
+        projectedBrandRequests.add(projected);
       return {
         request: projected,
         ...(admitted && { grant: admitted.grant }),
