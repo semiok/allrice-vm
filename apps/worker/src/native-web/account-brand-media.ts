@@ -4,7 +4,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
-import type {} from '@deepseek-ai/dsh-schedule';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
@@ -461,7 +460,7 @@ export function projectAccountBrandMediaRequest(
         message.role === 'user' &&
         (source?.kind === 'user' ||
           (message.id === projection.automationInputId &&
-            (source?.kind === 'schedule' || source?.kind === 'goal')))
+            ['schedule', 'goal'].includes(source?.kind ?? '')))
       )
         brandHistory = false;
       if (message.role === 'assistant') {
