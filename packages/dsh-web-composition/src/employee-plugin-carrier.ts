@@ -162,6 +162,7 @@ export function bindEmployeePluginCarrier(
             signal: AbortSignal;
             moduleId: string;
             dialog?: Element | null;
+            main?: HTMLElement | null;
             Shell?: EmployeePluginRegistration['Opening'];
             onBack?: () => void;
           }
@@ -181,9 +182,10 @@ export function bindEmployeePluginCarrier(
         const layer = useRef<HTMLDivElement>(null);
         const dialog = state?.dialog?.isConnected ? state.dialog : undefined;
         const header = dialog?.querySelector(':scope > header');
+        const main = state?.main?.isConnected ? state.main : undefined;
         useLayoutEffect(() => {
-          if (!dialog || !layer.current) return;
-          const covered = [...dialog.children].filter(
+          if (!layer.current) return;
+          const covered = (dialog ? [...dialog.children] : [main]).filter(
             (node): node is HTMLElement =>
               node instanceof HTMLElement &&
               node !== layer.current &&
@@ -192,7 +194,34 @@ export function bindEmployeePluginCarrier(
           );
           covered.forEach((node) => (node.inert = true));
           return () => covered.forEach((node) => (node.inert = false));
-        }, [state, dialog, header]);
+        }, [state, dialog, header, main]);
+        useLayoutEffect(() => {
+          const element = layer.current;
+          const parent = element?.offsetParent;
+          if (!main || !element || !parent) return;
+          // The shell is in DSH's overlay slot. Match the mounted source
+          // panel's bounds while the native sidebar or viewport changes.
+          const position = () => {
+            const outer = parent.getBoundingClientRect();
+            const inner = main.getBoundingClientRect();
+            element.style.inset = [
+              inner.top - outer.top,
+              outer.right - inner.right,
+              outer.bottom - inner.bottom,
+              inner.left - outer.left,
+            ]
+              .map((value) => `${value}px`)
+              .join(' ');
+          };
+          position();
+          const resize = new ResizeObserver(position);
+          resize.observe(main);
+          resize.observe(parent);
+          return () => {
+            resize.disconnect();
+            element.style.removeProperty('inset');
+          };
+        }, [main, state]);
         if (!state) return null;
         if (state.Shell && state.onBack) {
           // The source dialog's close action must keep its original hit area.
@@ -294,6 +323,9 @@ export function bindEmployeePluginCarrier(
             : document.activeElement);
         const source = getScope();
         const dialog = trigger?.closest('[role="dialog"]');
+        const main = dialog
+          ? undefined
+          : trigger?.closest<HTMLElement>('[data-allrice-vocational-catalog]');
         let focusAfterBack: Element | null;
         const use: BrandMediaOpening = {
           calendar: brandMediaInitialCalendar(),
@@ -335,6 +367,7 @@ export function bindEmployeePluginCarrier(
             moduleId,
             signal,
             dialog,
+            main,
             Shell,
             onBack() {
               if (brandOpening !== use || signal.aborted) return;

@@ -295,6 +295,7 @@ function VocationalPage({
     <section
       className={css.page}
       aria-label="职业技能"
+      data-allrice-vocational-catalog
       onKeyDown={(event) => {
         if (
           event.key !== 'Escape' ||

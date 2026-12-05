@@ -558,7 +558,15 @@ export async function exerciseAccountBrandMedia({
       '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
     );
     await shell.waitFor();
-    await shelf.waitFor();
+    const originalPanel = page.locator('[data-allrice-vocational-catalog]');
+    await originalPanel.waitFor();
+    const bounds = (await originalPanel.boundingBox())!;
+    const frame = (await shell.boundingBox())!;
+    expect(frame.x).toBeGreaterThanOrEqual(bounds.x);
+    expect(frame.x + frame.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+    expect(
+      await originalPanel.evaluate((element: HTMLElement) => element.inert),
+    ).toBe(true);
     await capture('h3-waiting-shell');
     await shell.getByRole('button', { name: '返回聊天' }).click();
     await shell.waitFor({ state: 'hidden' });

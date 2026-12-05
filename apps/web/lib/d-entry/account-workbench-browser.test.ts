@@ -1110,12 +1110,15 @@ describe('BrandMedia account navigation', () => {
   it('ignores a late management denial from the retired physical connection', async () => {
     const f = fixture();
     const original = globalThis.fetch;
-    const denial = Promise.withResolvers<Response>();
+    let deny!: (response: Response) => void;
+    const denial = new Promise<Response>((resolve) => {
+      deny = resolve;
+    });
     let previous: AbortSignal | null | undefined;
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
       if (!previous && String(input).endsWith('/status')) {
         previous = init?.signal;
-        return denial.promise;
+        return denial;
       }
       return original(input, init);
     });
@@ -1126,7 +1129,7 @@ describe('BrandMedia account navigation', () => {
     f.socket().close();
     expect(previous?.aborted).toBe(true);
     f.publishMux(f.mux(), crypto.randomUUID());
-    denial.resolve(new Response(null, { status: 403 }));
+    deny(new Response(null, { status: 403 }));
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(f.workbench.signal.aborted).toBe(false);
     expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
