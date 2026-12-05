@@ -150,13 +150,14 @@ export function createAccountHostCapabilityHandler(
         await withDEntryAccountReadPublication(
           getDatabase(),
           checking,
-          async (tx, { publish }) => {
+          async (tx, { signal: locked, publish }) => {
             await assertDEntryAccountHostReader(tx, entry.host, job.jobId);
             const employee = await readCurrentPersonVmWakeEmployee(
               tx,
               origin.binding,
               origin.binding.employeeInstanceId,
               'publication',
+              locked,
             );
             if (employee?.workspaceId !== origin.binding.workspaceId)
               throw denied();

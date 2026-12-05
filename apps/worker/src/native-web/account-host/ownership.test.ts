@@ -344,6 +344,7 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
       binding,
       binding.employeeInstanceId,
       'publication',
+      expect.any(AbortSignal),
     );
     expect(readEmployee.mock.invocationCallOrder[0]!).toBeLessThan(
       assertOpen.mock.invocationCallOrder[0]!,

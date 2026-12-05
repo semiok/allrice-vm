@@ -299,6 +299,7 @@ export async function streamAccountToolGrants(
             binding,
             binding.employeeInstanceId,
             'publication',
+            locked,
           );
           if (employee?.workspaceId !== binding.workspaceId) throw denied();
           await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true });
