@@ -279,13 +279,15 @@ export async function assertPersistedExecution(
   business?: NativeModelBusinessAdmission,
   accountSchedule?: DEntryTaskScheduleTurn,
   accountGoal?: DEntryGoalModelReceipt,
+  transaction?: BusinessTransaction,
 ) {
   const { state, prompt, attempt } = await readDEntryNativeExecution(
     call.context,
     call.execution,
     signal,
     business ? undefined : scheduled?.readPin,
-    business?.assertCurrent,
+    business && ((active) => business.assertCurrent(active, transaction)),
+    transaction,
   );
   if (
     (accountGoal
@@ -308,7 +310,10 @@ export async function assertPersistedExecution(
       : !business?.recovering &&
         prompt.loginSessionId !== call.context.sessionId) ||
     (accountSchedule &&
-      (attempt.accountScheduleTurn !== accountSchedule.turn ||
+      (attempt.kind !== call.native.attemptKind ||
+        attempt.turn !== (call.native.attemptTurn ?? null) ||
+        attempt.cursor !== call.native.attemptCursor ||
+        attempt.accountScheduleTurn !== accountSchedule.turn ||
         !isDeepStrictEqual(
           attempt.accountScheduleContributors,
           accountSchedule.messages,
@@ -317,6 +322,7 @@ export async function assertPersistedExecution(
     (!business?.recovering &&
       prompt.employeeRelease !== call.employeeRelease) ||
     prompt.vmId !== call.vm.vmId ||
+    prompt.rootSessionId !== call.native.rootSessionId ||
     attempt.vmInstanceId !== call.vm.instanceId ||
     attempt.leaseEpoch !== call.vm.leaseEpoch ||
     JSON.stringify(attempt.scheduledMessageIds) !==

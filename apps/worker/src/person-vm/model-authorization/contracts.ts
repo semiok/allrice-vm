@@ -11,6 +11,7 @@ import type {
   NativeWebOwner,
 } from '../../native-web/owner.js';
 import type { NativeRunJournalOwners } from '../production-native-run-reconciliation.js';
+import type { BusinessTransaction } from '../production-dentry-business.js';
 
 export type AccountNativeModelGuest = Pick<
   NativeWebOwner,
@@ -34,9 +35,11 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
   currentModel(
     binding: PersonVmBinding,
     signal: AbortSignal,
+    transaction?: BusinessTransaction,
   ): Promise<{
     key: DEntryAccountHostKey;
     guest: AccountNativeModelGuest;
+    taskRuntimeRevoked?: AbortSignal;
     sessions: DEntryEmployeeSessionNativePort;
     readTeamReturnPreference?: ReadTeamReturnPreference;
     excludeTeamHistory?(
