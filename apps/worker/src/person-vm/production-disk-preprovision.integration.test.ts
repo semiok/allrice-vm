@@ -67,13 +67,17 @@ const firstQualificationQuery = [
   Buffer.from('begin isolation level repeatable read read only'),
 ];
 const poll = { timeout: 5_000, interval: 25 };
-type Hold = 'startup' | 'listen' | 'qualification' | 'refill-lock' | null;
+type Hold = 'startup' | 'listen' | 'qualification' | null;
 type ScannerInput = Parameters<typeof startProductionDiskPreprovision>[0];
 
 // Both endpoints connect to real drivers. Observe only fixed query markers,
 // including across TCP reads. The relay never logs packets or destroys the
 // driver-facing socket to satisfy a test.
-async function relay(dbUrl: URL, hold: Hold = null) {
+async function relay(
+  dbUrl: URL,
+  hold: Hold = null,
+  firstClose?: Promise<void>,
+) {
   const sockets = new Set<Socket>();
   const peers: {
     upstream: Socket;
@@ -82,17 +86,17 @@ async function relay(dbUrl: URL, hold: Hold = null) {
     upstreamEnded: boolean;
     clientClosed: boolean;
     upstreamClosed: boolean;
+    holdReplies(): void;
   }[] = [];
   const server = createServer({ allowHalfOpen: true }, (clientSocket) => {
-    let holding = peers.length === 0 && hold === 'startup';
+    const first = peers.length === 0;
+    let holding = first && hold === 'startup';
     let markers =
-      peers.length === 0 && hold === 'listen'
+      first && hold === 'listen'
         ? [firstListen]
-        : peers.length === 0 && hold === 'refill-lock'
-          ? [Buffer.from('select pg_try_advisory_lock')]
-          : peers.length === 1 && hold === 'qualification'
-            ? firstQualificationQuery
-            : [];
+        : peers.length === 1 && hold === 'qualification'
+          ? firstQualificationQuery
+          : [];
     const tailSize = Math.max(...markers.map((marker) => marker.length), 1) - 1;
     let tail = Buffer.alloc(0);
     const upstream = createConnection({
@@ -106,6 +110,9 @@ async function relay(dbUrl: URL, hold: Hold = null) {
       upstreamEnded: false,
       clientClosed: false,
       upstreamClosed: false,
+      holdReplies() {
+        holding = true;
+      },
     };
     peers.push(peer);
     sockets.add(clientSocket);
@@ -148,16 +155,21 @@ async function relay(dbUrl: URL, hold: Hold = null) {
       sockets.delete(clientSocket);
       upstream.end();
     });
+    const finishClient = () => {
+      if (first && firstClose) {
+        void firstClose.then(() => clientSocket.end());
+      } else clientSocket.end();
+    };
     upstream.once('close', () => {
       peer.upstreamClosed = true;
       sockets.delete(upstream);
-      clientSocket.end();
+      finishClient();
     });
     // TCP half-close is forwarded without destroying the opposite end.
     clientSocket.once('end', () => upstream.end());
     upstream.once('end', () => {
       peer.upstreamEnded = true;
-      clientSocket.end();
+      finishClient();
     });
   });
   server.listen(0, loopback);
@@ -459,54 +471,82 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     }
   });
 
-  it('cancels and joins a read-only inventory probe whose PostgreSQL lock reply stalls', async () => {
-    const { root, signal, locks, createPool, readInventory } =
-      await stockPoolFixture();
-    const proxy = await relay(databaseUrl, 'refill-lock');
-    const probeLocks = new PostgresPersonVmStore(() =>
-      createDedicatedDatabase({
-        options: { ...fixture.db.options, port: [Number(proxy.url.port)] },
-      }),
-    ).diskPoolLocks(root, { cancelReadOnAbort: true });
-    const pool = createPool();
-    const owner = startProductionAccountDiskPoolRefill({
-      lifetime: signal,
-      refill: async () => 'settled',
-      inForeground: (work) => pool.inForeground(work),
-      checkRefillSettled: (wait) =>
-        pool.checkRefillSettled(wait, readInventory, probeLocks),
-      observe: vi.fn(),
-    });
-    try {
-      const wait = new AbortController();
-      const deadline = new DOMException('Maintenance expired', 'TimeoutError');
-      const pause = owner.pause(wait.signal);
-      void pause.catch(() => {});
-      await vi.waitFor(() => expect(proxy.peers[0]?.held).toBe(true), poll);
-      const peer = proxy.peers[0]!;
-      expect((await backends(peer))[0]?.query).toContain(
-        'pg_try_advisory_lock',
-      );
-      await expect(
-        locks.withLock('fill', signal, async () => 'acquired'),
-      ).resolves.toBeUndefined();
-      wait.abort(deadline);
-      await expect(pause).rejects.toBe(deadline);
-      await closed(peer);
-      await expect(owner.pause(signal)).resolves.toBeUndefined();
-      await expect(
-        locks.withLock('fill', signal, async () => 'acquired'),
-      ).resolves.toBe('acquired');
-      await expect(owner.close()).resolves.toBeUndefined();
-    } finally {
+  it.each(['retry', 'close'] as const)(
+    'joins the cancelled PostgreSQL inventory probe before %s',
+    async (next) => {
+      const { root, signal, locks, createPool, readInventory } =
+        await stockPoolFixture();
+      const releaseClose = deferred();
+      const proxy = await relay(databaseUrl, null, releaseClose.promise);
+      const probeLocks = new PostgresPersonVmStore(() =>
+        createDedicatedDatabase({
+          options: { ...fixture.db.options, port: [Number(proxy.url.port)] },
+        }),
+      ).diskPoolLocks(root, { cancelReadOnAbort: true });
+      const pool = createPool();
+      let held = false;
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: async () => 'settled',
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (wait) =>
+          pool.checkRefillSettled(
+            wait,
+            (slots) => {
+              if (!held) {
+                held = true;
+                // The callback runs with the fill lock already acknowledged.
+                proxy.peers[0]!.holdReplies();
+              }
+              return readInventory(slots);
+            },
+            probeLocks,
+          ),
+        observe: vi.fn(),
+      });
       try {
-        await proxy.close();
-        await owner.close();
+        const wait = new AbortController();
+        const deadline = new DOMException(
+          'Maintenance expired',
+          'TimeoutError',
+        );
+        const pause = owner.pause(wait.signal);
+        void pause.catch(() => {});
+        await vi.waitFor(() => expect(proxy.peers[0]?.held).toBe(true), poll);
+        const peer = proxy.peers[0]!;
+        expect((await backends(peer))[0]?.query.trim()).toBe('select 1');
+        await expect(
+          locks.withLock('fill', signal, async () => 'acquired'),
+        ).resolves.toBeUndefined();
+        wait.abort(deadline);
+        await expect(pause).rejects.toBe(deadline);
+        const finished = vi.fn();
+        const completing = (
+          next === 'retry' ? owner.pause(signal) : owner.close()
+        ).then(finished);
+        void completing.catch(() => {});
+        await vi.waitFor(() => expect(peer.upstreamEnded).toBe(true), poll);
+        await delay(0);
+        expect(peer.clientClosed).toBe(false);
+        expect(finished).not.toHaveBeenCalled();
+        releaseClose.resolve();
+        await completing;
+        await closed(peer);
+        await expect(
+          locks.withLock('fill', signal, async () => 'acquired'),
+        ).resolves.toBe('acquired');
+        await expect(owner.close()).resolves.toBeUndefined();
       } finally {
-        await rm(root, { recursive: true, force: true });
+        releaseClose.resolve();
+        try {
+          await proxy.close();
+          await owner.close();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
       }
-    }
-  });
+    },
+  );
 
   it('refuses to confirm a stock copy quarantined after a PostgreSQL statement timeout', async () => {
     const {

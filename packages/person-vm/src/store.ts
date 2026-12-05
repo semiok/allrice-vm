@@ -284,8 +284,10 @@ export class VmSqlSession {
   private failure: unknown;
   private disposing = false;
   private ending?: Promise<void>;
+  private dispatched = false;
   private readonly pending = new Set<Promise<unknown>>();
   private readonly closed: Promise<void>;
+  private readonly transportClosed: Promise<void>;
   constructor(readonly client: postgres.Sql) {
     if (usedClients.has(client) || client.options.max !== 1)
       throw new Error('VM_STORE_REQUIRES_NEW_SINGLE_CONNECTION_CLIENT');
@@ -294,6 +296,10 @@ export class VmSqlSession {
     this.closed = new Promise((resolve) => {
       notifyClosed = resolve;
     });
+    let notifyTransportClosed!: () => void;
+    this.transportClosed = new Promise((resolve) => {
+      notifyTransportClosed = resolve;
+    });
     this.invalidate = (error) => {
       this.failure ??= error;
       this.abort.abort(error);
@@ -301,6 +307,7 @@ export class VmSqlSession {
     };
     const previous = client.options.onclose;
     client.options.onclose = (id) => {
+      notifyTransportClosed();
       if (!this.disposing) this.invalidate(lostConnection());
       previous?.(id);
     };
@@ -315,6 +322,7 @@ export class VmSqlSession {
     const pending = Promise.resolve().then(() => {
       if (this.failure) throw this.failure;
       if (this.disposing) throw lostConnection();
+      this.dispatched = true;
       return operation();
     });
     this.pending.add(pending);
@@ -343,6 +351,26 @@ export class VmSqlSession {
       if (!abortPending) await settled;
       try {
         await this.client.end({ timeout: 0 });
+        if (abortPending && this.dispatched) {
+          // For a pending query, postgres.js may resolve end() after
+          // sending Terminate, before the actual close notification.
+          const waiting = new AbortController();
+          try {
+            await Promise.race([
+              this.transportClosed,
+              sleep(2000, undefined, {
+                signal: waiting.signal,
+                ref: false,
+              }).then(() => {
+                throw Error(
+                  'Disk pool observation transport close was not confirmed',
+                );
+              }),
+            ]);
+          } finally {
+            waiting.abort();
+          }
+        }
       } finally {
         await settled;
       }
