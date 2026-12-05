@@ -2,7 +2,6 @@ import {
   Button,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
-  Modal,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -28,6 +27,7 @@ import {
   IndustryArt,
 } from './employee-new-session-guide-art';
 import { NewSessionGuideDetailArt } from './employee-new-session-guide-detail-art';
+import { NewSessionGuideDialog } from './employee-new-session-guide-dialog';
 import {
   canShowNewSessionGuide,
   newSessionGuidePages,
@@ -427,6 +427,7 @@ function NewSessionGuide({
       ? detail
       : undefined;
   const inlineDetail = shownPage === 'guide' ? shownDetail : undefined;
+  const dialogDetail = inlineDetail ? undefined : shownDetail;
 
   useLayoutEffect(() => {
     const body = scroll.current;
@@ -594,7 +595,7 @@ function NewSessionGuide({
     setDetail(undefined);
   }
 
-  async function openBrandMedia() {
+  async function openBrandMedia(launcher: HTMLElement) {
     if (!current() || !brandMedia || opening) return;
     const operation = new AbortController();
     detailRequest.current = operation;
@@ -605,6 +606,7 @@ function NewSessionGuide({
         brandMediaRelease.moduleId,
         undefined,
         AbortSignal.any([root.signal, operation.signal]),
+        { launcher },
       );
     } catch {
       if (!operation.signal.aborted && current()) {
@@ -840,31 +842,22 @@ function NewSessionGuide({
           )}
         </div>
       </div>
-      {shownDetail && !inlineDetail && (
-        <Modal
-          open
-          title={shownDetail.title}
-          closeLabel="关闭示例"
-          className={css.dialog}
-          onClose={closeDetail}
-          footer={
-            <>
-              {shownDetail.kind === 'brand' && (
-                <Button
-                  variant="outline"
-                  disabled={opening}
-                  onClick={() => void openBrandMedia()}
-                >
-                  打开品牌自媒体
-                </Button>
-              )}
-              {insertButton}
-            </>
-          }
-        >
-          {exampleCopy}
-        </Modal>
-      )}
+      <NewSessionGuideDialog
+        title={dialogDetail?.title}
+        opening={opening}
+        onClose={closeDetail}
+        onInsert={() => {
+          if (dialogDetail) void insertExample(dialogDetail);
+        }}
+        onOpenBrandMedia={
+          dialogDetail?.kind === 'brand' ? openBrandMedia : undefined
+        }
+        returnFocus={() =>
+          dialogDetail && buttons.current.get(dialogDetail.kind)
+        }
+      >
+        {exampleCopy}
+      </NewSessionGuideDialog>
     </section>
   );
 }

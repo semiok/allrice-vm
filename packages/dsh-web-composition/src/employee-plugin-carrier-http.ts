@@ -39,6 +39,7 @@ export function employeePluginGrantChanged({
 export async function readEmployeePluginDirectory(
   scope: EmployeePluginScope,
   signal: AbortSignal,
+  expectedLogin?: string,
 ) {
   const query = new URLSearchParams({
     workspaceId: scope.workspaceId,
@@ -54,6 +55,9 @@ export async function readEmployeePluginDirectory(
         'x-allrice-expected-viewer-id': scope.personId,
         'x-allrice-organization-id': scope.organizationId,
         'x-allrice-workspace-id': scope.workspaceId,
+        ...(expectedLogin && {
+          'x-allrice-expected-session-id': expectedLogin,
+        }),
       },
     },
   );
@@ -69,7 +73,12 @@ export async function readEmployeePluginGrant(
   scope: EmployeePluginScope,
   moduleId: string,
   signal: AbortSignal,
+  expectedLogin?: string,
 ): Promise<EmployeePluginGrant | null> {
-  const modules = await readEmployeePluginDirectory(scope, signal);
+  const modules = await readEmployeePluginDirectory(
+    scope,
+    signal,
+    expectedLogin,
+  );
   return modules?.find(({ release }) => release.moduleId === moduleId) ?? null;
 }

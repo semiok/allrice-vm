@@ -861,10 +861,17 @@ return module.exports.createCarrierProbe(require);
         await page.keyboard.press('Tab');
         expect(await help.evaluate(focused)).toBe(true);
         await page.keyboard.press('Enter');
-        await workbench
-          .getByRole('dialog', { name: '使用说明' })
+        const helpDialog = workbench.getByRole('dialog', { name: '使用说明' });
+        await helpDialog
           .getByText('栏目 微信公众号 · 小红书', { exact: true })
           .waitFor();
+        await expect
+          .poll(() =>
+            helpDialog.evaluate((dialog) =>
+              dialog.contains(document.activeElement),
+            ),
+          )
+          .toBe(true);
         await page.keyboard.press('Escape');
         await expect.poll(() => help.evaluate(focused)).toBe(true);
         await page.keyboard.press('Shift+Tab');

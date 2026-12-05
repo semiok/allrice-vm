@@ -103,6 +103,7 @@ suite('production account idle ownership', () => {
     let opened = 0;
     let closed = 0;
     const clients = new Set<Socket>();
+    const backendClients = new Map<number, Socket>();
     const proxy = createTcpServer((client) => {
       clients.add(client);
       opened++;
@@ -110,6 +111,26 @@ suite('production account idle ownership', () => {
         Number(endpoint.port || 5432),
         endpoint.hostname,
       );
+      let backendPid: number | undefined;
+      let startupFrames: Buffer = Buffer.alloc(0);
+      const identifyBackend = (chunk: Buffer) => {
+        startupFrames = Buffer.concat([startupFrames, chunk]);
+        while (startupFrames.length >= 5) {
+          const length = startupFrames.readUInt32BE(1) + 1;
+          if (length < 5 || startupFrames.length < length) return;
+          // BackendKeyData identifies the exact socket even through a
+          // forwarded PostgreSQL port. Retain only the backend PID.
+          if (startupFrames[0] === 0x4b && length >= 9) {
+            backendPid = startupFrames.readInt32BE(5);
+            backendClients.set(backendPid, client);
+            startupFrames = Buffer.alloc(0);
+            upstream.off('data', identifyBackend);
+            return;
+          }
+          startupFrames = startupFrames.subarray(length);
+        }
+      };
+      upstream.on('data', identifyBackend);
       const disconnect = () => {
         client.destroy();
         upstream.destroy();
@@ -121,7 +142,10 @@ suite('production account idle ownership', () => {
         closed++;
         upstream.destroy();
       });
-      upstream.once('close', () => client.destroy());
+      upstream.once('close', () => {
+        if (backendPid !== undefined) backendClients.delete(backendPid);
+        client.destroy();
+      });
       client.pipe(upstream).pipe(client);
     });
     try {
@@ -425,6 +449,34 @@ suite('production account idle ownership', () => {
           frozenNewTcp,
         });
 
+        const observedControl = vi.spyOn(control, 'get');
+        const readHost = readers.account.read;
+        const readScopes: boolean[] = [];
+        const observedHostReads = vi
+          .spyOn(readers.account, 'read')
+          .mockImplementation((personId) => {
+            const active = PostgresPersonVmStore.proofReadSignalFor(personId);
+            readScopes.push(
+              personId === host.personId && active?.aborted === false,
+            );
+            return readHost(personId);
+          });
+        try {
+          await expect(
+            assembly.runningControl(host, signal, undefined, true),
+          ).resolves.toBe(guest);
+          expect(observedControl).toHaveBeenLastCalledWith(
+            host,
+            jobId,
+            signal,
+            { shortRead: true },
+          );
+          expect(readScopes).toEqual([true, true]);
+        } finally {
+          observedHostReads.mockRestore();
+          observedControl.mockRestore();
+        }
+
         await db`update allrice_d_entry_account_hosts
           set job_id=${randomUUID()} where person_id=${host.personId}`;
         await expect(
@@ -450,54 +502,93 @@ suite('production account idle ownership', () => {
         await db`update person_virtual_machines
           set lease_epoch=${host.leaseEpoch} where person_id=${host.personId}`;
 
-        const locked = deferred<number>();
-        const release = deferred();
-        const blocker = db.begin(async (tx) => {
-          await tx`lock table person_virtual_machines in access exclusive mode`;
-          const [backend] = await tx<
-            { pid: number }[]
-          >`select pg_backend_pid() as pid`;
-          locked.resolve(backend!.pid);
-          await release.promise;
-        });
-        void blocker.catch(locked.reject);
-        const checks: Promise<unknown>[] = [];
-        try {
-          const blockerPid = await locked.promise;
-          const waiting = () => db`select pid from pg_stat_activity
-            where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
-          for (const check of [checkDocument, checkControl]) {
-            const caller = new AbortController();
-            const cancelled = Error('workbench read cancelled');
-            const closedBefore = closed;
+        const vmTable = 'person_virtual_machines';
+        const hostTable = 'allrice_d_entry_account_hosts';
+        for (const [table, label, check] of [
+          [vmTable, 'document VM', checkDocument],
+          [vmTable, 'runtime VM', checkControl],
+          [
+            hostTable,
+            'carrier Host',
+            (active: AbortSignal) =>
+              nativeDocument.assertCurrent(context, active),
+          ],
+          [hostTable, 'document Host', checkDocument],
+          [
+            hostTable,
+            'Guest get Host',
+            (active: AbortSignal) =>
+              control.get(host, jobId, active, { shortRead: true }),
+          ],
+        ] as const) {
+          // After a cancelled backend, establish a healthy reader before
+          // holding the next lock. A queued checkout is not a SQL lock wait.
+          await check(signal);
+          const locked = deferred<number>();
+          const release = deferred();
+          const blocker = db.begin(async (tx) => {
+            await tx`lock table ${tx(table)} in access exclusive mode`;
+            const [backend] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            locked.resolve(backend!.pid);
+            await release.promise;
+          });
+          void blocker.catch(locked.reject);
+          const caller = new AbortController();
+          const cancelled = Error('workbench read cancelled');
+          let finished: Promise<void> | undefined;
+          try {
+            const blockerPid = await locked.promise;
+            const waiting = () => db<{ pid: number }[]>`
+              select pid from pg_stat_activity
+              where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
             let settled = false;
-            const result = check(caller.signal)
-              .catch((error: unknown) => error)
-              .finally(() => {
+            let rejection: unknown;
+            const result = check(caller.signal);
+            finished = result.then(
+              () => {
                 settled = true;
-              });
-            checks.push(result);
-            try {
-              await vi.waitFor(
-                async () => {
-                  expect(await waiting()).toHaveLength(1);
-                },
-                { interval: 10 },
-              );
-              caller.abort(cancelled);
-              await vi.waitFor(() => expect(settled).toBe(true));
-              await expect(result).resolves.toBe(cancelled);
-              await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
-              await vi.waitFor(async () =>
-                expect(await waiting()).toHaveLength(0),
-              );
-            } finally {
-              caller.abort(cancelled);
-            }
+              },
+              (error: unknown) => {
+                rejection = error;
+                settled = true;
+              },
+            );
+            const reader = await vi.waitFor(
+              async () => {
+                if (settled)
+                  throw Error(label + ' settled before the SQL lock wait', {
+                    cause: rejection,
+                  });
+                const waiters = await waiting();
+                expect(waiters, label).toHaveLength(1);
+                const { pid } = waiters[0]!;
+                const client = backendClients.get(pid);
+                expect(client, label + ' reader socket').toBeDefined();
+                return { pid, client: client! };
+              },
+              { interval: 10 },
+            );
+            caller.abort(cancelled);
+            await vi.waitFor(() => expect(settled).toBe(true));
+            await expect(result).rejects.toBe(cancelled);
+            await vi.waitFor(() => {
+              expect(clients.has(reader.client)).toBe(false);
+              expect(backendClients.has(reader.pid)).toBe(false);
+            });
+            await vi.waitFor(async () =>
+              expect(await waiting()).toHaveLength(0),
+            );
+            console.info(
+              'Workbench SQL reader cancelled before unlock:',
+              label,
+            );
+          } finally {
+            caller.abort(cancelled);
+            release.resolve();
+            await Promise.all([blocker, finished]);
           }
-        } finally {
-          release.resolve();
-          await Promise.all([blocker, ...checks]);
         }
         expect(await checkControl(signal)).toBe(guest);
         await revokeSession(login.token);

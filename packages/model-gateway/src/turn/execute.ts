@@ -13,7 +13,7 @@ import type {
   ModelPredispatchFailure,
 } from '../contract.ts';
 import { PersonVmError } from '@allrice/person-vm';
-import { createMeteredTransport } from '../transport.ts';
+import { createMeteredTransport, measureGatewayStage } from '../transport.ts';
 import { runGatewayAdmission } from '../admission.ts';
 import { assertBinding, vmKey } from './binding.ts';
 import type { ModelGatewayOptions, TurnLifecycle } from './types.ts';
@@ -23,6 +23,20 @@ import {
   readInput,
   send,
 } from './wire.ts';
+
+type SealPhase = 'pre' | 'reader' | 'post';
+type ReadSealedContext = () => Promise<string | undefined>;
+type TrustedContextReader = NonNullable<
+  ModelGatewayOptions['readTrustedContext']
+> & {
+  // An account Host can lend its live pre-seal read to its own reader. The
+  // ordinary reader has no such proof and runs behind the full gateway check.
+  prepareSeal?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    delivery: AbortSignal,
+  ): Promise<ReadSealedContext | undefined>;
+};
 
 // Use only fixed diagnostics. Native errors can include prompt text, payloads
 // or credentials in their message, cause or a provider-supplied code.
@@ -83,9 +97,18 @@ function diagnosticErrorName(error: unknown) {
   return diagnosticErrorNames.has(name) ? name : 'Error';
 }
 
+function deniedByIdentityOrData(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    error.code === 'authorization_denied'
+  );
+}
+
 function diagnosticCode(error: unknown): string {
   if (error instanceof ModelGatewayError || error instanceof PersonVmError)
     return error.code;
+  if (deniedByIdentityOrData(error)) return 'AUTHORIZATION_DENIED';
   if (
     error instanceof LlmError &&
     nativeDiagnosticCodes.has(error.failure.code)
@@ -100,7 +123,6 @@ function diagnosticCode(error: unknown): string {
     if (name === 'ZodError') return 'SCHEMA_INVALID';
     if (localDiagnosticCodes.has(message)) return message;
     const code = 'code' in error ? error.code : undefined;
-    if (code === 'authorization_denied') return 'AUTHORIZATION_DENIED';
     if (
       typeof code === 'string' &&
       /^[0-9][0-9A-Z]{4}$/.test(code) &&
@@ -133,6 +155,7 @@ export function createModelTurnHandler(
     }
     let callId: string | undefined;
     let diagnosed = false;
+    let sealPhase: SealPhase | undefined;
     type RequestStage =
       | 'request-input'
       | 'gateway-admission'
@@ -162,6 +185,7 @@ export function createModelTurnHandler(
           stage,
           code: diagnosticCode(error),
           errorName: diagnosticErrorName(error),
+          ...(sealPhase && { sealPhase }),
           ...(callId && { callId }),
           ...(!callId && { nativeCallId: binding.native.callId }),
         });
@@ -242,10 +266,13 @@ export function createModelTurnHandler(
         controller.abort(new Error('model_gateway_client_disconnected'));
     };
     response.on('close', onClose);
-    const assertCurrent = async (currentSignal: AbortSignal) => {
+    const assertLocalCurrent = (currentSignal: AbortSignal) => {
       currentSignal.throwIfAborted();
       if (isClosed() || revoked.has(key))
         throw new ModelGatewayError('ADMISSION_CLOSED');
+    };
+    const assertCurrent = async (currentSignal: AbortSignal) => {
+      assertLocalCurrent(currentSignal);
       await options.authority.assertCall(binding, currentSignal);
       currentSignal.throwIfAborted();
     };
@@ -288,13 +315,37 @@ export function createModelTurnHandler(
             let trustedContext: string | undefined;
             if (options.readTrustedContext && !received.purpose) {
               requestStage = 'memory-context';
-              await assertDelivery(signal, false);
-              trustedContext = await options.readTrustedContext(
-                binding,
-                signal,
-                'seal',
-              );
-              await assertDelivery(signal, false);
+              const reader: TrustedContextReader = options.readTrustedContext;
+              const measure = <T>(phase: SealPhase, work: () => Promise<T>) => {
+                sealPhase = phase;
+                return measureGatewayStage(
+                  binding.native.callId,
+                  `seal-${phase}`,
+                  work,
+                );
+              };
+              const read = await measure('pre', async () => {
+                try {
+                  if (ownedDelivery && reader.prepareSeal) {
+                    assertLocalCurrent(signal);
+                    const prepared = await reader.prepareSeal(
+                      binding,
+                      signal,
+                      ownedDelivery.signal,
+                    );
+                    assertLocalCurrent(signal);
+                    if (prepared) return prepared;
+                  }
+                  await assertDelivery(signal, false);
+                  return () => reader.call(options, binding, signal, 'seal');
+                } catch (error) {
+                  reportFailure('delivery-authorization', error);
+                  throw error;
+                }
+              });
+              trustedContext = await measure('reader', read);
+              await measure('post', () => assertDelivery(signal, false));
+              sealPhase = undefined;
             }
             requestStage = 'file-references';
             const references = received.purpose
@@ -684,7 +735,11 @@ export function createModelTurnHandler(
       // Drain before any error response; a ledger failure supersedes an
       // apparently successful provider and keeps its unresolved DB lease.
       const code =
-        error instanceof ModelGatewayError ? error.code : 'PROVIDER_FAILED';
+        error instanceof ModelGatewayError
+          ? error.code
+          : deniedByIdentityOrData(error)
+            ? 'AUTHORIZATION_DENIED'
+            : 'PROVIDER_FAILED';
       const rebind = code === 'EXECUTION_REBIND_REQUIRED';
       if (!response.destroyed) {
         if (

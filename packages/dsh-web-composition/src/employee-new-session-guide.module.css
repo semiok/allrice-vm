@@ -654,10 +654,6 @@
   font: var(--ar-font-body);
 }
 
-.dialog:global([role='dialog']) {
-  inline-size: min(576px, 100%);
-}
-
 .example {
   display: grid;
   gap: 13px;

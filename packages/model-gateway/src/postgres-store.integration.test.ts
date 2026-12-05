@@ -154,6 +154,7 @@ integration(
       try {
         await watch.wait(); // initial LISTEN generation notification
         expect(await second.tryStartAttempt(starts[8]!)).toBe(false);
+        expect(await second.attempts(starts[8]!.callId)).toEqual([]);
         await first.finishAttempt(closed(starts[0]!));
         await watch.wait(); // notification happened before this wait
         expect(await second.tryStartAttempt(starts[8]!)).toBe(true);
@@ -162,6 +163,57 @@ integration(
       }
       for (const start of starts.slice(1))
         await first.finishAttempt(closed(start));
+      for (const start of starts)
+        expect(await second.attempts(start.callId)).toEqual([closed(start)]);
+    });
+
+    it('registers a Codex model intent and slot in one post-lock query on PostgreSQL', async () => {
+      const binding = { ...modelBinding(), provider: 'openai-codex' };
+      let queries: string[] | undefined;
+      const db = postgres(databaseUrl, {
+        max: 1,
+        connection: { search_path: schema },
+        debug(_connection, query) {
+          queries?.push(query.trim());
+        },
+      });
+      const store = createPostgresModelGatewayStore(db);
+      const durations: number[] = [];
+      try {
+        for (let index = 0; index < 35; index++) {
+          const start = await attempt(binding, store);
+          const began = performance.now();
+          queries = [];
+          const admitted = await store.tryStartAttempt(start);
+          const durationMs = performance.now() - began;
+          const statements = queries.filter(
+            (query) => query !== 'begin' && query !== 'commit',
+          );
+          queries = undefined;
+          expect(admitted).toBe(true);
+          expect(statements).toHaveLength(4);
+          expect(statements[0]).toContain('from allrice_model_gateway_calls');
+          expect(statements[1]).toContain('pg_advisory_xact_lock_shared');
+          expect(statements[2]).toContain('pg_advisory_xact_lock(');
+          expect(statements[3]).toContain(
+            'insert into allrice_model_gateway_attempts',
+          );
+          expect(statements[3]).toContain(
+            'insert into allrice_model_gateway_slots',
+          );
+          await store.finishAttempt(closed(start));
+          if (index >= 5) durations.push(durationMs);
+        }
+      } finally {
+        await db.end({ timeout: 5 });
+      }
+      durations.sort((a, b) => a - b);
+      console.info('[model-gateway] atomic registration microbenchmark', {
+        samples: durations.length,
+        statementsAfterLock: 1,
+        p50Ms: durations[14]!,
+        p95Ms: durations[28]!,
+      });
     });
 
     it('两个store对同native call只有一个claim，body变更/重连不产生新派发资格', async () => {

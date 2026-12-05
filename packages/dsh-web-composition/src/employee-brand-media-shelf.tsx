@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import { Button, StatusNotice, Switch } from '@allrice/ui/workbench';
 import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -73,7 +80,7 @@ export function EmployeeBrandMediaShelf({
     }): ReactNode;
   };
   canManage: boolean;
-  open?: (signal: AbortSignal) => Promise<void>;
+  open?: (signal: AbortSignal, launcher: HTMLElement) => Promise<void>;
 }) {
   const employeeInstanceId = employee?.id ?? scope.employeeInstanceId;
   const threadId = employee ? undefined : scope.threadId;
@@ -97,6 +104,7 @@ export function EmployeeBrandMediaShelf({
   const [uncertain, setUncertain] = useState<Change>();
   const operating = useRef(false);
   const detailsOpener = useRef<HTMLElement | null>(null);
+  const openingRequest = useRef<AbortController>(undefined);
   const active = useRef<AbortSignal>(undefined);
   useEffect(() => {
     const owner = new AbortController();
@@ -213,7 +221,7 @@ export function EmployeeBrandMediaShelf({
     });
   }
 
-  async function openWorkspace() {
+  async function openWorkspace(launcher: HTMLElement) {
     const lifetime = active.current;
     if (
       !scope.threadId ||
@@ -226,17 +234,21 @@ export function EmployeeBrandMediaShelf({
       lifetime.aborted
     )
       return;
+    const attempt = new AbortController();
+    openingRequest.current = attempt;
     operating.current = true;
     setBusy(true);
     setError('');
     try {
-      await open(lifetime);
+      await open(AbortSignal.any([lifetime, attempt.signal]), launcher);
     } catch {
-      if (!lifetime.aborted) {
+      if (!lifetime.aborted && !attempt.signal.aborted) {
         reload();
         setError('暂时无法打开品牌自媒体，请核对当前员工的权限。');
       }
     } finally {
+      if (openingRequest.current === attempt)
+        openingRequest.current = undefined;
       if (!lifetime.aborted) {
         operating.current = false;
         setBusy(false);
@@ -318,7 +330,8 @@ export function EmployeeBrandMediaShelf({
         kind: 'open' as const,
         label: '打开',
         disabled: busy || !!uncertain,
-        onClick: () => void openWorkspace(),
+        onClick: (event: MouseEvent<HTMLElement>) =>
+          void openWorkspace(event.currentTarget),
       }
     : !enabled && writable
       ? {
@@ -350,11 +363,14 @@ export function EmployeeBrandMediaShelf({
         <EmployeeVocationalDialog
           title={title}
           description={`应用插件 · AllRice 官方 · ${brandMediaRelease.contentVersion}`}
-          blocked={busy}
+          blocked={busy && !openingRequest.current}
           returnFocus={() =>
             detailsOpener.current?.isConnected ? detailsOpener.current : null
           }
-          onClose={() => setDetails(false)}
+          onClose={() => {
+            openingRequest.current?.abort();
+            setDetails(false);
+          }}
           footer={
             action && (
               <Button

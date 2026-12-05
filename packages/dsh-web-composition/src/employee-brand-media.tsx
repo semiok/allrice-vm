@@ -31,6 +31,7 @@ import {
   type EmployeeBrandMediaTarget,
 } from './employee-brand-media-client';
 import {
+  EmployeeBrandMediaOpening,
   EmployeeBrandMediaWorkspace,
   type BrandMediaUploadRetry,
 } from './employee-brand-media-workspace';
@@ -136,6 +137,7 @@ export function bindEmployeeBrandMedia(ctx: Context) {
           : window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId;
       return native.allriceEmployeePluginCarrier.register({
         moduleId,
+        Opening: EmployeeBrandMediaOpening,
         Panel: (panel) => (
           <EmployeeBrandMediaWorkspace
             panel={panel}
@@ -143,6 +145,22 @@ export function bindEmployeeBrandMedia(ctx: Context) {
             loginSessionId={loginSessionId}
           />
         ),
+        async readOpeningMonth(target, calendar, signal) {
+          const month = await createEmployeeBrandMediaClient({
+            ...target,
+            loginSessionId,
+          }).read({ view: 'calendar', ...calendar }, signal);
+          if (
+            month.view !== 'calendar' ||
+            month.items.some(
+              (item) =>
+                item.workspaceId !== target.scope.workspaceId ||
+                item.instanceId !== target.scope.employeeInstanceId,
+            )
+          )
+            throw new EmployeePluginUnavailableError();
+          return month;
+        },
         observeGrant: (target, signal, revoke) =>
           observeBrandMediaGrant({ ...target, loginSessionId }, signal, revoke),
       });
@@ -262,6 +280,7 @@ export function EmployeeBrandMediaLauncher({
           restoreLauncher(trigger.current, selection, grant);
         },
         active,
+        { launcher: trigger.current ?? undefined },
       );
     } catch {
       if (!active.aborted && !signal.aborted) {

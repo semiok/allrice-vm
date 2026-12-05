@@ -20,6 +20,11 @@ import {
 import { GET as workspaceContext } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import { GET as events } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
 import { POST as upload } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
+import { resolvePortal } from '../portal/config';
+import {
+  createPortalSession,
+  portalSessionCookieName,
+} from '../portal/session';
 
 const ports = vi.hoisted(() => ({
   context: vi.fn(),
@@ -49,7 +54,10 @@ vi.mock('@allrice/database', async (original) => ({
   requireDEntryBrandMediaWriteAccess: ports.qualify,
   watchDEntryNativeAuthority: ports.observe,
 }));
-vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
+vi.mock('../identity/session', () => ({
+  getRequestContext: ports.context,
+  sessionCookieName: 'allrice_session',
+}));
 
 const selection = {
   workspaceId: randomUUID(),
@@ -218,6 +226,183 @@ it('withholds a snapshot when one of its fixed sources loses access during the r
   expect(response.status).toBe(409);
   expect(await response.text()).not.toContain('私有资料');
   expect(ports.read).toHaveBeenCalledTimes(1);
+});
+
+it('opens BrandMedia using one bound Worker request without a separate employee or plugin lookup', async () => {
+  const input = {
+    accountId: randomUUID(),
+    navigation: { connectionId: randomUUID(), sequence: 1 },
+    calendar: { month: '2026-11', timezone: 'UTC' },
+  };
+  const body = {
+    identity,
+    bindingRevision,
+    context: {
+      brands: [{ id: randomUUID(), name: '当前员工的品牌' }],
+      publicationPlatforms: ['wechat', 'xiaohongshu'],
+      truncated: false,
+    },
+    calendar: { view: 'calendar', items: [], complete: true },
+    root: {
+      ...selection,
+      organizationId: identity.organizationId,
+      personId: identity.personId,
+      vmId: randomUUID(),
+      nativeWorkspaceId: 'native-workspace',
+      nativeSessionId: 'native-session',
+    },
+  };
+  const relay = vi.spyOn(globalThis, 'fetch');
+  relay.mockResolvedValueOnce(Response.json(body));
+  const command = request('', input, {
+    cookie: 'allrice_session=fixture-login',
+    'x-allrice-expected-session-id': context.sessionId!,
+  });
+  const url = new URL(command.url);
+  url.searchParams.set('operation', 'bootstrap');
+  const open = () =>
+    new Request(url, {
+      method: 'POST',
+      headers: command.headers,
+      body: JSON.stringify(input),
+    });
+  try {
+    const response = await POST(open(), route);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(body);
+    expect(ports.context).toHaveBeenCalledOnce();
+    expect(ports.panelAccess).not.toHaveBeenCalled();
+    expect(ports.list).not.toHaveBeenCalled();
+    expect(ports.observe).not.toHaveBeenCalled();
+    expect(relay).toHaveBeenCalledOnce();
+    const [workerUrl, forwarded] = relay.mock.calls[0]!;
+    expect(String(workerUrl)).toMatch(
+      /\/internal\/d-entry\/account\/brand-media-bootstrap$/,
+    );
+    expect(forwarded?.headers).toMatchObject({
+      authorization: 'Bearer fixture-login',
+    });
+    expect(JSON.parse(String(forwarded?.body))).toEqual({
+      ...input,
+      organizationId: context.organizationId,
+      selection,
+    });
+
+    const wrongLogin = open();
+    wrongLogin.headers.set('x-allrice-expected-session-id', randomUUID());
+    expect((await POST(wrongLogin, route)).status).toBe(403);
+    expect(relay).toHaveBeenCalledOnce();
+
+    relay.mockResolvedValueOnce(
+      Response.json(
+        { state: 'renew' },
+        { status: 409, headers: { 'x-allrice-account-renew': '1' } },
+      ),
+    );
+    const renew = await POST(open(), route);
+    expect(renew.status).toBe(409);
+    expect(renew.headers.get('x-allrice-account-renew')).toBe('1');
+    expect(await renew.json()).toEqual({ state: 'renew' });
+  } finally {
+    relay.mockRestore();
+  }
+});
+
+it('forwards only the verified tenant portal deadline in a BrandMedia bootstrap', async () => {
+  vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '1');
+  vi.stubEnv('ALLRICE_LOCAL_PORTAL', 'snow');
+  vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', 'isolated-fixture-'.repeat(3));
+  const relay = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValue(Response.json({ ready: true }));
+  try {
+    const portal = resolvePortal('localhost')!;
+    const { value: token, expiresAt } = createPortalSession({
+      portal,
+      subject: identity.personId,
+      organizationId: identity.organizationId,
+      workspaceId: identity.workspaceId,
+    });
+    const deadline = expiresAt.getTime();
+    const input = {
+      accountId: randomUUID(),
+      navigation: { connectionId: randomUUID(), sequence: 1 },
+      calendar: { month: '2026-11', timezone: 'UTC' },
+    };
+    const url = new URL(request('', input).url);
+    url.host = 'localhost';
+    url.searchParams.set('operation', 'bootstrap');
+    const open = (body: object, signed: string) =>
+      new Request(url, {
+        method: 'POST',
+        headers: {
+          host: url.host,
+          origin: url.origin,
+          cookie: `allrice_session=fixture-login; ${portalSessionCookieName}=${signed}`,
+          'x-allrice-expected-session-id': context.sessionId!,
+          'x-allrice-expected-viewer-id': identity.personId,
+        },
+        body: JSON.stringify(body),
+      });
+    expect((await POST(open(input, token), route)).status).toBe(200);
+    expect(JSON.parse(String(relay.mock.calls[0]?.[1]?.body))).toEqual({
+      ...input,
+      selection,
+      organizationId: identity.organizationId,
+      portalExpiresAt: deadline,
+    });
+    expect((await POST(open(input, 'invalid-signature'), route)).status).toBe(
+      401,
+    );
+    expect(
+      (
+        await POST(
+          open({ ...input, portalExpiresAt: deadline + 1000 }, token),
+          route,
+        )
+      ).status,
+    ).toBe(422);
+    expect(relay).toHaveBeenCalledOnce();
+  } finally {
+    relay.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('ends a BrandMedia bootstrap observation when its original login check is still waiting', async () => {
+  const stop = new AbortController();
+  let finishLogin!: (context: RequestContext) => void;
+  const login = new Promise<RequestContext>((resolve) => {
+    finishLogin = resolve;
+  });
+  ports.context.mockReturnValueOnce(login);
+  const input = {
+    accountId: randomUUID(),
+    navigation: { connectionId: randomUUID(), sequence: 1 },
+    calendar: { month: '2026-11', timezone: 'UTC' },
+  };
+  const original = request('', input);
+  const url = new URL(original.url);
+  url.searchParams.set('operation', 'bootstrap');
+  const relay = vi.spyOn(globalThis, 'fetch');
+  try {
+    const response = POST(
+      new Request(url, {
+        method: 'POST',
+        headers: original.headers,
+        signal: stop.signal,
+        body: JSON.stringify(input),
+      }),
+      route,
+    );
+    await vi.waitFor(() => expect(ports.context).toHaveBeenCalledOnce());
+    stop.abort(new DOMException('Test observation deadline', 'TimeoutError'));
+    expect((await response).status).toBe(503);
+    expect(relay).not.toHaveBeenCalled();
+  } finally {
+    finishLogin(context);
+    relay.mockRestore();
+  }
 });
 
 it('withholds the response if the caller has been cancelled during the PG read', async () => {

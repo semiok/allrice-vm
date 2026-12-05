@@ -24,11 +24,23 @@ if (engine !== 'allrice') throw Error('BENCH_M1_WORKER_ISOLATION_REQUIRED');
 // Dedicated QA entry. Run the candidate's entrypoint with the fixture observer
 // installed as code. Its production CLI loader policy stays intact.
 await import('../provider-wire.mjs');
-installWorkerTrace({
+const traceWriter = installWorkerTrace({
   checkout: fileURLToPath(new URL('../../../', import.meta.url)),
   runId,
   root: dirname(wire),
   probe,
+});
+process.on('message', (message) => {
+  const id = message?.benchTraceBarrier;
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/u.test(id)) return;
+  const reply = (ok) => {
+    if (process.connected)
+      process.send({ benchTraceBarrier: id, ok }, () => {});
+  };
+  void traceWriter.barrier().then(
+    () => reply(true),
+    () => reply(false),
+  );
 });
 process.argv[1] = candidate;
 await import(candidate);

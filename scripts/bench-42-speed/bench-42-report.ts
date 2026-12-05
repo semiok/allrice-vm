@@ -102,6 +102,8 @@ export type PgWindow = ConnectionWindow & {
   width: number;
   phase: Phase;
   engine: Engine;
+  fromMonoMs?: number;
+  toMonoMs?: number;
 };
 
 export function accountForProviderRequests(
@@ -514,7 +516,7 @@ function scheduleGates(
       (options.engine !== 'paired' || delta.n / expected >= 0.99);
     const absolute = engines.allrice ?? engines['native-dsh']!;
     const paired = options.engine === 'paired';
-    const state =
+    const p95State =
       !coverage ||
       (absolute.plannedLowerBound.p95 ?? 0) > absoluteMs ||
       (paired &&
@@ -527,7 +529,35 @@ function scheduleGates(
                 (delta.p95Ci95?.[1] ?? Infinity) > deltaMs))
           ? 'review'
           : 'pass';
-    return { endpoint, engines, delta, coverage, state, absoluteMs, deltaMs };
+    const deltaP50LimitMs = 500;
+    const deltaP50State =
+      endpoint === 'toolResult' && paired
+        ? !coverage ||
+          (delta.plannedLowerBound.p50 ?? 0) > deltaP50LimitMs ||
+          (delta.p50Ci95?.[0] ?? 0) > deltaP50LimitMs
+          ? 'fail'
+          : (delta.plannedUpperBound.p50 ?? Infinity) > deltaP50LimitMs ||
+              (delta.p50Ci95?.[1] ?? Infinity) > deltaP50LimitMs
+            ? 'review'
+            : 'pass'
+        : undefined;
+    const state =
+      p95State === 'fail' || deltaP50State === 'fail'
+        ? 'fail'
+        : p95State === 'review' || deltaP50State === 'review'
+          ? 'review'
+          : 'pass';
+    return {
+      endpoint,
+      engines,
+      delta,
+      coverage,
+      state,
+      p95State,
+      absoluteMs,
+      deltaMs,
+      ...(deltaP50State && { deltaP50LimitMs, deltaP50State }),
+    };
   });
 }
 
@@ -854,8 +884,8 @@ export function summary(gate: Report, options: Options, sha: string) {
       ? [
           '首次发送点击计入工具回执及可见卡片时延。重新连接及重启组以新连接就绪后发起读取为起点，启动及连接耗时另列。',
           '',
-          '| 计划并发 / 宽度 | 定时端点 | 原生覆盖 / P95 ms | AllRice 覆盖 / P95 ms | 配对覆盖 / Δ P95 ms | 12,000 ms / 1,200 ms |',
-          '| --- | --- | --- | --- | --- | --- |',
+          '| 计划并发 / 宽度 | 定时端点 | 原生覆盖 / P95 ms | AllRice 覆盖 / P95 ms | 配对覆盖 / Δ P95 ms | P95 判定（12,000 / 1,200 ms） | Δ P50 / 判定（≤500 ms） |',
+          '| --- | --- | --- | --- | --- | --- | --- |',
           ...gate.groups.flatMap(
             (group) =>
               group.schedule?.map((endpoint) => {
@@ -881,7 +911,12 @@ export function summary(gate: Report, options: Options, sha: string) {
                       group.expected +
                       ' · ' +
                       (cell(endpoint.delta.p95) || '—'),
-                    endpoint.state,
+                    endpoint.p95State,
+                    endpoint.deltaP50State
+                      ? (cell(endpoint.delta.p50) || '—') +
+                        ' · ' +
+                        endpoint.deltaP50State
+                      : '—',
                   ].join(' | ') +
                   ' |'
                 );

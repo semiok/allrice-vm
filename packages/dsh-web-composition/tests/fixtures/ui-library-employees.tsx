@@ -65,6 +65,7 @@ export function apply(ctx: Context) {
     const Plugins = bindEmployeeDetailPlugins(
       ctx,
       principal,
+      id(11),
       { getSnapshot: () => root, subscribe: noSubscription },
       async () => ({ root }),
       lifetime.signal,

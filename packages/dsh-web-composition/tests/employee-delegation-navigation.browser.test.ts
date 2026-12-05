@@ -5,7 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, type Locator, type Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
-import type { AccountBootstrap } from '../../../apps/web/lib/d-entry/account-workbench-wire';
+import {
+  accountFramePrefix,
+  type AccountBootstrap,
+} from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
 import { processSession } from './native-history.mjs';
@@ -200,9 +203,14 @@ async function accountBrowserBundle() {
             if (select) events.push('select:' + response.status);
             return response;
           };
-          const { workbench } = createAccountWorkbenchBrowser(
+          const { workbench, profileTransport } = createAccountWorkbenchBrowser(
             bootstrap, bootstrap.accountId, { root: '', bundles: [] }
           );
+          // The installed profile keeps its real native socket. Connect the
+          // account browser to the fixture mux for its navigation authority.
+          const mux = new URL('api/remote.mux', document.baseURI);
+          mux.protocol = mux.protocol === 'https:' ? 'wss:' : 'ws:';
+          profileTransport.transport.createWebSocket(mux.href);
           let granted = true;
           let grantEpoch = bootstrap.accountId;
           let teamState = { enabled: true, revision: 1 };
@@ -766,8 +774,8 @@ async function assertTeamRestored(
   const away = async () => {
     await row(unrelated.threadId).click();
     await composer(page, unrelated.nativeSessionId).waitFor();
-    expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-      unrelated.threadId,
+    await page.waitForURL(
+      (url) => url.searchParams.get('threadId') === unrelated.threadId,
     );
     expect(await tab.count()).toBe(0);
     expect(await fallback.count()).toBe(0);
@@ -788,8 +796,8 @@ async function assertTeamRestored(
   const back = async () => {
     await row(first.threadId).click();
     await editor.waitFor();
-    expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-      first.threadId,
+    await page.waitForURL(
+      (url) => url.searchParams.get('threadId') === first.threadId,
     );
     await expect.poll(() => editor.textContent()).toBe(draft);
     await page.waitForFunction(
@@ -1228,6 +1236,8 @@ suite(
                 const { bootstrap, first, colleagues } = fixture;
                 const target = fixture.colleague;
                 const selection = fixture.selection(target);
+                let accountPeer:
+                  { connectionId: string; sequence: number } | undefined;
                 let serverThread = first.threadId;
                 let mismatchedRow = false;
                 const initial =
@@ -1237,6 +1247,33 @@ suite(
                         directory: { ...bootstrap.directory, roots: [first] },
                       }
                     : bootstrap;
+                await page.routeWebSocket(
+                  '**/api/v1/d-entry/account-mux?*',
+                  (socket) => {
+                    const { workspace } = initial.directory;
+                    expect(
+                      Object.fromEntries(new URL(socket.url()).searchParams),
+                    ).toEqual({
+                      accountId: bootstrap.accountId,
+                      organizationId: workspace.organizationId,
+                      workspaceId: workspace.workspaceId,
+                      brandMedia: '1',
+                    });
+                    const peer = { connectionId: randomUUID(), sequence: 0 };
+                    accountPeer = peer;
+                    socket.onClose(() => {
+                      if (accountPeer === peer) accountPeer = undefined;
+                    });
+                    socket.send(
+                      accountFramePrefix +
+                        JSON.stringify({
+                          type: 'directory',
+                          directory: initial.directory,
+                          brandMediaConnectionId: peer.connectionId,
+                        }),
+                    );
+                  },
+                );
                 await page.addInitScript({
                   content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster});`,
                 });
@@ -1283,6 +1320,12 @@ suite(
                   async (route) => {
                     const request = route.request().postDataJSON();
                     selects.push(request);
+                    const peer = accountPeer;
+                    if (!peer) throw Error('Account mux unavailable');
+                    expect(request.navigation).toEqual({
+                      connectionId: peer.connectionId,
+                      sequence: ++peer.sequence,
+                    });
                     await release.promise;
                     serverThread = request.selection.threadId;
                     await route.fulfill({
@@ -1476,8 +1519,9 @@ suite(
                       window.__delegationNavigation.replacedSidebarSession(),
                     ),
                   ).toBe(true);
-                  expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-                    target.threadId,
+                  await page.waitForURL(
+                    (url) =>
+                      url.searchParams.get('threadId') === target.threadId,
                   );
                   expect(
                     await page
@@ -1599,8 +1643,13 @@ suite(
                     { cause: error },
                   );
                 }
+                const { connectionId } = accountPeer!;
                 expect(selects).toEqual([
-                  { accountId: bootstrap.accountId, selection },
+                  {
+                    accountId: bootstrap.accountId,
+                    selection,
+                    navigation: { connectionId, sequence: 1 },
+                  },
                 ]);
                 expect(teamStatuses).toEqual([]);
                 if (cold)
@@ -1628,10 +1677,15 @@ suite(
                         'select:200',
                       ]);
                     expect(selects).toEqual([
-                      { accountId: bootstrap.accountId, selection },
+                      {
+                        accountId: bootstrap.accountId,
+                        selection,
+                        navigation: { connectionId, sequence: 1 },
+                      },
                       {
                         accountId: bootstrap.accountId,
                         selection: bootstrap.initial,
+                        navigation: { connectionId, sequence: 2 },
                       },
                     ]);
                     expect(serverThread).toBe(first.threadId);

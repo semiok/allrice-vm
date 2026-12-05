@@ -10,6 +10,7 @@ import {
   accountAttachmentRequestIdHeader,
   accountFirstEntryRequest,
   accountFirstEntryResult,
+  accountPortalDeadlineHeader,
   accountPreparationRequest,
   accountPreparationResult,
   type RequestContext,
@@ -19,6 +20,7 @@ import { cookies } from 'next/headers';
 import { z } from 'zod';
 import { requireRequestContext, sessionCookieName } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
+import { brandMediaPortalDeadline } from './brand-media-portal';
 import {
   accountWorkbenchAppearanceMarkup,
   readAccountWorkbenchAppearance,
@@ -121,7 +123,20 @@ export async function probeAccountWorkbench(request: Request) {
       (context.workspaceId && context.workspaceId !== query.workspaceId)
     )
       throw new DataAccessError('authorization_denied');
-    return reply(new Response(null, { status: 204 }));
+    const portalExpiresAt = brandMediaPortalDeadline(
+      request,
+      context,
+      query.workspaceId,
+    );
+    return reply(
+      new Response(null, {
+        status: 204,
+        headers:
+          portalExpiresAt === undefined
+            ? {}
+            : { [accountPortalDeadlineHeader]: String(portalExpiresAt) },
+      }),
+    );
   } catch (error) {
     return reply(dEntryErrorResponse(error));
   }
@@ -299,12 +314,23 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== fields.selection.workspaceId
         )
           throw new DataAccessError('authorization_denied');
-        const upstream = await requestAccountWorkbench(
-          input,
-          operation,
-          fields,
+        const portalExpiresAt = brandMediaPortalDeadline(
+          request,
+          input.context,
+          fields.selection.workspaceId,
         );
+        const upstream = await requestAccountWorkbench(input, operation, {
+          ...fields,
+          portalExpiresAt,
+        });
         if (accountRenewal(upstream)) return renewedDocument(upstream);
+        if (fields.navigation)
+          return reply(
+            new Response(upstream.body, {
+              status: upstream.status,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
         const receipt = await readDEntryWorkerJson(
           upstream,
           accountSelectReceiptSchema.parse,

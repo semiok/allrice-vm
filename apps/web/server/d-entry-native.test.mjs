@@ -2,7 +2,10 @@
 import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
-import { accountBrowserPresencePing } from '@allrice/contracts';
+import {
+  accountBrowserPresencePing,
+  accountPortalDeadlineHeader,
+} from '@allrice/contracts';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
@@ -204,13 +207,14 @@ it('forwards account presence only after a matching browser pong', async () => {
 
 it.for([
   { closeCode: 4403, backpressured: false },
+  { closeCode: 4403, backpressured: false, brandMedia: true },
   { closeCode: 1012, backpressured: false },
   { closeCode: 4403, backpressured: true },
   { closeCode: 4403, backpressured: true, announce: true },
   { closeCode: 4401, backpressured: true },
 ])(
-  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce)',
-  async ({ closeCode, backpressured, announce }) => {
+  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia)',
+  async ({ closeCode, backpressured, announce, brandMedia }) => {
     let upstream;
     const f = await fixture((url, options) => {
       upstream = new WebSocket(url, options);
@@ -226,8 +230,15 @@ it.for([
       'ALLRICE_WORKER_INTERNAL_URL',
       'http://127.0.0.1:' + worker.address().port,
     );
+    const signedDeadline = brandMedia ? '1800000000000' : undefined;
     f.probe.mockImplementationOnce(
-      async () => new Response(null, { status: 204 }),
+      async () =>
+        new Response(null, {
+          status: 204,
+          headers: signedDeadline
+            ? { [accountPortalDeadlineHeader]: signedDeadline }
+            : {},
+        }),
     );
     const query = new URLSearchParams({
       accountId: '9cb1d03d-297f-4d77-86fc-a02649d9156c',
@@ -235,13 +246,18 @@ it.for([
       workspaceId: f.worker.identity.workspaceId,
     });
     const joined = once(worker, 'connection');
+    const muxQuery = new URLSearchParams(query);
+    if (brandMedia) muxQuery.set('brandMedia', '1');
     worker.once('connection', (ws) => ws.send('initial authority frame'));
     const browser = new WebSocket(
-      f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+      f.origin.replace('http:', 'ws:') +
+        '/api/v1/d-entry/account-mux?' +
+        muxQuery,
       {
         headers: {
           origin: f.origin,
           cookie: 'allrice_session=original_browser_session_token',
+          [accountPortalDeadlineHeader]: '1900000000000',
         },
       },
     );
@@ -250,11 +266,12 @@ it.for([
     cleanups.push(() => browser.terminate());
     const [peer, request] = await joined;
     await once(browser, 'open');
-    expect(request.url).toBe('/internal/d-entry/account/mux?' + query);
+    expect(request.url).toBe('/internal/d-entry/account/mux?' + muxQuery);
     expect(request.headers.authorization).toBe(
       'Bearer original_browser_session_token',
     );
     expect(request.headers.cookie).toBeUndefined();
+    expect(request.headers[accountPortalDeadlineHeader]).toBe(signedDeadline);
     expect(f.probe.mock.calls[0][0]).toBe(
       f.origin + '/api/v1/d-entry/account/admission?' + query,
     );

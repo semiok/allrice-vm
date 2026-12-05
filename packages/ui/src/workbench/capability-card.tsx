@@ -2,11 +2,11 @@
 
 import type { ComponentPropsWithRef, ReactNode } from 'react';
 import { classes } from './class-name';
-import { Badge, Button, Switch } from './primitives';
+import { Badge, Button, Switch, type ButtonProps } from './primitives';
 import styles from './workbench.module.css';
 
 type Mode = 'catalog' | 'employee';
-type Action = () => void;
+type Action = NonNullable<ButtonProps['onClick']>;
 type CapabilityAction =
   | { mode?: 'catalog'; status: 'available'; actions: { install: Action } }
   | { mode?: 'catalog'; status: 'installed'; actions: { manage: Action } }

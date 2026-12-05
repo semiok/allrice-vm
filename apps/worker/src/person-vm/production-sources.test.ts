@@ -284,6 +284,20 @@ it.each([false, true])(
 
 it('installs the account model and only lets the private Guest route use its original operation context', async () => {
   const f = fixture();
+  const readMemoryIndex = Object.assign(
+    vi.fn(async () => undefined),
+    {
+      prepareSeal: vi.fn(),
+    },
+  );
+  const withMemoryIndex = vi.fn();
+  f.attach.mockResolvedValueOnce({
+    activity: vi.fn(),
+    close: f.nativeClose,
+    resolveSendRoute: f.resolve,
+    readMemoryIndex,
+    withMemoryIndex,
+  });
   const { context } = f.issued;
   const binding = f.issued.vm;
   const signal = f.lifetime.signal;
@@ -328,6 +342,9 @@ it('installs the account model and only lets the private Guest route use its ori
   expect(io.wake).not.toHaveBeenCalled();
   const request = new IncomingMessage(new Socket());
   try {
+    // A forwarding wrapper would silently drop the one-shot seal capability.
+    expect(bound.model.readMemoryIndex).toBe(readMemoryIndex);
+    expect(bound.model.withMemoryIndex).toBe(withMemoryIndex);
     const resolved = await bound.egress.services?.[0]?.resolve?.(
       request,
       binding,

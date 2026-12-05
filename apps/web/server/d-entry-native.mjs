@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   accountBrowserPresencePing,
   accountFramePrefix,
+  accountPortalDeadlineHeader,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
   DEntryPageMuxQuerySchema,
@@ -110,7 +111,12 @@ export function createDEntryNativeGateway({
                 workspaceId: UuidSchema.parse(selectors.workspaceId),
               }
             : undefined;
-          if (account && (Object.keys(selectors).length !== 3 || protocols))
+          const brandMedia = account && selectors.brandMedia === '1';
+          if (
+            account &&
+            (Object.keys(selectors).length !== (brandMedia ? 4 : 3) ||
+              protocols)
+          )
             throw Error('D_ENTRY_ACCOUNT_SELECTORS');
           const input = accountSelectors
             ? {
@@ -222,10 +228,16 @@ export function createDEntryNativeGateway({
               ...(input.warm && { warm: input.warm }),
             },
           ).toString();
+          if (brandMedia) target.searchParams.set('brandMedia', '1');
+          const portalDeadline =
+            account && response.headers.get(accountPortalDeadlineHeader);
           abort.signal.throwIfAborted();
           worker = connect(target, {
             headers: {
               authorization: `Bearer ${token}`,
+              ...(portalDeadline && {
+                [accountPortalDeadlineHeader]: portalDeadline,
+              }),
               ...(page &&
                 protocols?.includes(dEntryDirectoryProtocol) && {
                   [dEntryDirectoryProtocolHeader]: dEntryDirectoryProtocol,

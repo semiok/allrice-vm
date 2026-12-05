@@ -1,4 +1,5 @@
 import { check, idPattern, schedule } from './contracts.ts';
+import type { RestartObserver } from './owner.ts';
 
 export type ScheduleReceipt = {
   id: string;
@@ -23,6 +24,50 @@ export type ScheduleEvidence = {
   restarted?: ScheduleRead;
   failure?: string;
 };
+
+export function firstScheduleList(observe: RestartObserver) {
+  let dispatched = false;
+  let blocked = false;
+  return (trace: string) => {
+    if (dispatched) return;
+    let firstDispatch: number | undefined;
+    async function start(startedEpochMs: number) {
+      firstDispatch = startedEpochMs;
+      dispatched = true;
+      await observe('schedule/list', 'start', { trace, startedEpochMs });
+    }
+    return {
+      start,
+      async finish(
+        read: ScheduleRead | undefined,
+        failure: string | undefined,
+      ) {
+        // A settled or failed RPC can reach the browser binding before its
+        // batch dispatch mark, including when the context closes mid-batch.
+        if (firstDispatch === undefined && read)
+          await start(read.startedEpochMs);
+        if (firstDispatch === undefined) {
+          if (blocked) return;
+          blocked = true;
+        }
+        const reason =
+          read?.failure ??
+          (read?.count === 1
+            ? undefined
+            : (failure ?? 'schedule-read-observation-incomplete'));
+        await observe('schedule/list', reason ? 'error' : 'end', {
+          trace,
+          dispatched: firstDispatch !== undefined,
+          startedEpochMs: read?.startedEpochMs ?? firstDispatch,
+          endedEpochMs: read?.endedEpochMs ?? read?.failedEpochMs,
+          elapsedMs: read?.elapsedMs,
+          count: read?.count,
+          failure: reason,
+        });
+      },
+    };
+  };
+}
 
 export function concurrentScheduleReads(width: number, reads: ScheduleRead[]) {
   const latestStart = Math.max(...reads.map((read) => read.startedEpochMs));

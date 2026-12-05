@@ -1,6 +1,6 @@
+import { Badge } from '@allrice/ui/workbench';
 import { useEffect, useState } from 'react';
 import {
-  Button,
   Checkbox,
   Input,
   Tag,
@@ -12,6 +12,7 @@ import {
   type ReferenceRevision,
 } from '@allrice/contracts';
 import type { BrandMediaClient } from './employee-brand-media-files';
+import { BrandMediaButton as Button } from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
 type Page = Awaited<ReturnType<BrandMediaClient['enterpriseMaterials']>>;
@@ -174,9 +175,9 @@ export function BrandMediaSelectedReferences({
     <div className={css['dialog-tabs']} aria-label="已选参考资料">
       {selected.map((file) => (
         <span className={css['reference-chip']} key={file.revisionId}>
-          <Tag tone="info">
+          <Badge>
             {file.fileName} · v{file.revision}
-          </Tag>
+          </Badge>
           <Button
             size="sm"
             disabled={disabled}
@@ -225,7 +226,7 @@ export function BrandMediaSavedReference({
   }, [client, reference]);
   return (
     <span className={css['reference-chip']}>
-      <Tag tone="info">{name ?? '正在读取资料名称…'}</Tag>
+      <Badge>{name ?? '正在读取资料名称…'}</Badge>
       <Button
         size="sm"
         disabled={disabled}

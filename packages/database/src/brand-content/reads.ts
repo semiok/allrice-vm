@@ -43,6 +43,16 @@ function mapBrand(row: BrandRow) {
     updatedAt: row.updated_at.toISOString(),
   });
 }
+export function readBrandContentBrandRows(
+  tx: Parameters<typeof requireBrandContentScope>[0],
+  scope: Awaited<ReturnType<typeof requireBrandContentScope>>,
+) {
+  return tx<BrandRow[]>`select * from allrice_brand_content_brands
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+    order by updated_at desc,id desc limit 101`;
+}
+
 export async function listBrandContentBrands(
   context: RequestContext,
   raw: unknown,
@@ -65,12 +75,7 @@ export async function listBrandContentBrands(
         options.authority,
         false,
       );
-      const rows = await tx<
-        BrandRow[]
-      >`select * from allrice_brand_content_brands
-      where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
-        and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
-      order by updated_at desc,id desc limit 101`;
+      const rows = await readBrandContentBrandRows(tx, scope);
       if (options.authority === 'workflow' && !options.beforeCommit)
         fail('authority_denied');
       await options.beforeCommit?.(tx);
