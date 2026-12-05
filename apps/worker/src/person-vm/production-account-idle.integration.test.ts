@@ -657,6 +657,23 @@ suite('production account idle ownership', () => {
           }, relation);
         }
 
+        await underReadLock(async (blocked) => {
+          const caller = new AbortController();
+          const reason = Error('Dedicated observation cancelled');
+          const pending = PostgresPersonVmStore.withDedicatedReads(() =>
+            readOrdinaryVm(caller.signal),
+          ).catch((error: unknown) => error);
+          try {
+            const backend = await blockedBackend(blocked);
+            caller.abort(reason);
+            await expect(pending).resolves.toBe(reason);
+            await expectJoined(backend);
+          } finally {
+            caller.abort();
+            await pending;
+          }
+        });
+
         await underReadLock(async (_blocked, release) => {
           const read = readers.vm.read;
           let timeouts = 0;
@@ -769,12 +786,22 @@ suite('production account idle ownership', () => {
           { now: () => new Date(), ttlMs: 5_000 },
           async (lease) => {
             expect(lease.row).toMatchObject(binding);
+            expect(opened - beforeLease).toBe(1);
+            expect(
+              await vmStore.read(host.personId, lease.signal),
+            ).toMatchObject({
+              ...binding,
+              leaseOwner: lease.ownerToken,
+            });
+            expect(opened - beforeLease).toBe(2);
+            await vi.waitFor(() => expect(closed - beforeLeaseClose).toBe(1));
+            // The nested read joined and the original lease still owns its backend.
             await lease.guard();
           },
         );
         const leaseNewTcp = opened - beforeLease;
-        expect(leaseNewTcp).toBe(1);
-        await vi.waitFor(() => expect(closed - beforeLeaseClose).toBe(1));
+        expect(leaseNewTcp).toBe(2);
+        await vi.waitFor(() => expect(closed - beforeLeaseClose).toBe(2));
         console.info('Account workbench PostgreSQL TCP', {
           samples,
           documentNewTcp,

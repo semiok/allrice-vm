@@ -263,12 +263,14 @@ type ProofReadScope = {
   signal: AbortSignal | undefined;
 };
 const proofRead = new AsyncLocalStorage<
-  ProofReadScope | { dedicated: boolean }
+  ProofReadScope | { owners: readonly { active: boolean }[] }
 >();
 
 function usesDedicatedReads() {
   const scope = proofRead.getStore();
-  return scope && 'dedicated' in scope && scope.dedicated;
+  return (
+    scope && 'owners' in scope && scope.owners.some((owner) => owner.active)
+  );
 }
 
 /** Return a NEW, unopened, exclusive max:1 client on every call. The store owns
@@ -575,13 +577,17 @@ export class PostgresPersonVmStore implements PersonVmStore {
   /** A caller that owns a physical lease or a frozen sample must not wait on
    * the shared read queue, including for proofs made by a nested Guest RPC. */
   static async withDedicatedReads<T>(read: () => Promise<T>): Promise<T> {
-    if (usesDedicatedReads()) return read();
-    const scope = { dedicated: true };
+    const scope = proofRead.getStore();
+    const parents =
+      scope && 'owners' in scope
+        ? scope.owners.filter((owner) => owner.active)
+        : [];
+    const owner = { active: true };
     try {
-      return await proofRead.run(scope, read);
+      return await proofRead.run({ owners: [...parents, owner] }, read);
     } finally {
       // Observers started by an owned operation can outlive its lock.
-      scope.dedicated = false;
+      owner.active = false;
     }
   }
 
@@ -804,11 +810,20 @@ export class PostgresPersonVmStore implements PersonVmStore {
       return readers.read(shortRead, findLegacy, sql.options);
     }
 
+    const abort =
+      active &&
+      addAbortListener(active, () => {
+        void session.end({ abortPending: true }).catch(() => {});
+      });
     try {
       const row = await session.query(() => find(session.client));
       active?.throwIfAborted();
       return row;
+    } catch (error) {
+      active?.throwIfAborted();
+      throw error;
     } finally {
+      abort?.[Symbol.dispose]();
       await session.end();
     }
   }

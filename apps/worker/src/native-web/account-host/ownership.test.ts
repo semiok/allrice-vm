@@ -176,6 +176,38 @@ it('revokes the default Guest proof while its shared VM reader is waiting', asyn
   }
 });
 
+it('keeps a nested dedicated read owner active after its parent settles', async () => {
+  const personId = randomUUID();
+  const signal = new AbortController().signal;
+  const resume = deferred<void>();
+  let child!: Promise<void>;
+  await PostgresPersonVmStore.withDedicatedReads(async () => {
+    child = PostgresPersonVmStore.withDedicatedReads(async () => {
+      await resume.promise;
+      await PostgresPersonVmStore.withProofReadSignal(
+        personId,
+        signal,
+        async () => {
+          expect(
+            PostgresPersonVmStore.proofReadSignalFor(personId),
+          ).toBeUndefined();
+        },
+      );
+    });
+  });
+  resume.resolve();
+  await child;
+  await PostgresPersonVmStore.withProofReadSignal(
+    personId,
+    signal,
+    async () => {
+      expect(PostgresPersonVmStore.proofReadSignalFor(personId)?.aborted).toBe(
+        false,
+      );
+    },
+  );
+});
+
 it('cleans up just the old entry when its confirmed job join returns after replacement', async () => {
   const old = entry();
   const replacement = entry(old.host);
@@ -413,7 +445,13 @@ it('admits original finish receipts during retirement and fences writes and repl
   await expect(
     service.resolve(request('begin-a2-write'), old.host, signal),
   ).rejects.toBe(frozen);
-  expect(assertExact).toHaveBeenCalledExactlyOnceWith(old, signal, true);
+  expect(assertExact).toHaveBeenCalledExactlyOnceWith(
+    old,
+    signal,
+    true,
+    undefined,
+    { shortRead: true },
+  );
 
   old.job = { ...old.job!, jobId: randomUUID() };
   await expect(resolved.assertCurrent(signal)).rejects.toMatchObject({

@@ -176,7 +176,8 @@ export function createAccountHostNative(
         source: { kind: 'human', context },
       },
       signal,
-      apply,
+      (...args) =>
+        PostgresPersonVmStore.withDedicatedReads(() => apply(...args)),
       (run) => input.store.withWriter(entry.host, ({ tx }) => run(tx)),
     );
   }
@@ -301,7 +302,16 @@ export function createAccountHostNative(
       }),
       lifetime: owner.revoked,
       invoke: (command, args, signal) =>
-        call(entry, command, args, signal, owner),
+        call(
+          entry,
+          command,
+          args,
+          signal,
+          owner,
+          command === 'goal-close'
+            ? (active) => assertExact(entry, active, true)
+            : undefined,
+        ),
     }));
   }
 

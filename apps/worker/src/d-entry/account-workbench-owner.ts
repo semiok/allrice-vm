@@ -860,38 +860,42 @@ export function createStageAAccountWorkbenchOwner(input: {
                   control.host,
                   change,
                   signal,
-                  async (id, active, beforeNativeWrite) => {
-                    if ('title' in change) {
-                      // An explicit rename pins even an identical automatic title.
+                  (id, active, beforeNativeWrite) =>
+                    PostgresPersonVmStore.withDedicatedReads(async () => {
+                      if ('title' in change) {
+                        // An explicit rename pins even an identical automatic title.
+                        await beforeNativeWrite();
+                        await history.rename(id, change.title, active);
+                        const title = await history.readTitle(id, active);
+                        if (title === undefined)
+                          throw new DEntryNativeUnavailable();
+                        return { title };
+                      }
+                      const archived = await history.readArchived(id, active);
+                      if (archived === change.archived) return { archived };
                       await beforeNativeWrite();
-                      await history.rename(id, change.title, active);
-                      const title = await history.readTitle(id, active);
-                      if (title === undefined)
-                        throw new DEntryNativeUnavailable();
-                      return { title };
-                    }
-                    const archived = await history.readArchived(id, active);
-                    if (archived === change.archived) return { archived };
-                    await beforeNativeWrite();
-                    try {
-                      await history.archive(
-                        id,
-                        change.archived,
-                        'stopActivity' in change && !!change.stopActivity,
-                        active,
-                      );
-                    } catch (error) {
-                      const fault = nativeSessionActiveFailure.safeParse(error);
-                      if (
-                        change.archived &&
-                        !change.stopActivity &&
-                        fault.success
-                      )
-                        return { activity: fault.data.details.activity };
-                      throw error;
-                    }
-                    return { archived: await history.readArchived(id, active) };
-                  },
+                      try {
+                        await history.archive(
+                          id,
+                          change.archived,
+                          'stopActivity' in change && !!change.stopActivity,
+                          active,
+                        );
+                      } catch (error) {
+                        const fault =
+                          nativeSessionActiveFailure.safeParse(error);
+                        if (
+                          change.archived &&
+                          !change.stopActivity &&
+                          fault.success
+                        )
+                          return { activity: fault.data.details.activity };
+                        throw error;
+                      }
+                      return {
+                        archived: await history.readArchived(id, active),
+                      };
+                    }),
                 );
               } catch (error) {
                 if (

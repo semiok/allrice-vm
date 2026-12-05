@@ -704,7 +704,10 @@ export function createAccountHostLifecycle(
       if (!entry || !owner || !sameDEntryAccountHost(entry.host, host))
         throw unavailable();
       const current = async (active: AbortSignal) => {
-        if (!frozen) return assertExact(entry, active);
+        if (!frozen)
+          return assertExact(entry, active, false, undefined, {
+            shortRead: true,
+          });
         owner.revoked.throwIfAborted();
         const [vm, row] = await Promise.all([
           input.vmStore.read(host.personId),
