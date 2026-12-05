@@ -442,11 +442,15 @@ async function drainLeg(
               sample.a4?.state ?? '',
             )
           ) {
-            if (sample.a4?.state !== 'succeeded')
-              leg.failedAtMonoMs ??= monoMs();
+            // Other lanes may still be draining. Preserve this observation
+            // before a later browser failure can replace its cause.
+            recordTerminalFailure(leg);
             return true;
           }
-        } else if (attempt.endedMonoMs !== undefined) return true;
+        } else if (attempt.endedMonoMs !== undefined) {
+          recordTerminalFailure(leg);
+          return true;
+        }
       }
       await delay(65, undefined, { signal: stop });
     }
