@@ -60,7 +60,23 @@ export function useBrandMediaAiRuns(
   const version = useRef(0);
   const reading = useRef<Promise<void> | undefined>(undefined);
   const unconfirmed = useRef(new Set<string>());
+  const applied = useRef(new Set<string>());
   const request = useRef(false);
+  const reconcile = useCallback(
+    (receipts: readonly BrandMediaAiRun[]) => {
+      const changed: BrandMediaAiInput[] = [];
+      for (const run of receipts) {
+        if (unconfirmed.current.delete(run.input.requestId)) setActionError('');
+        if (run.state !== 'succeeded' && run.state !== 'conflict') continue;
+        const key = run.id + ':' + run.state;
+        if (applied.current.has(key)) continue;
+        applied.current.add(key);
+        changed.push(run.input);
+      }
+      if (changed.length) reload(changed);
+    },
+    [reload],
+  );
   const failure = useCallback(
     (cause: unknown) => {
       if (signal.aborted) return;
@@ -80,18 +96,7 @@ export function useBrandMediaAiRuns(
       try {
         const result = await client.aiRuns();
         if (signal.aborted || before !== version.current) return;
-        const changed: BrandMediaAiInput[] = [];
-        for (const run of result) {
-          const recovered = unconfirmed.current.delete(run.input.requestId);
-          const prior = currentRuns.current.find(({ id }) => id === run.id);
-          if (recovered) setActionError('');
-          if (
-            (run.state === 'succeeded' || run.state === 'conflict') &&
-            (recovered || prior?.state !== run.state)
-          )
-            changed.push(run.input);
-        }
-        if (changed.length) reload(changed);
+        reconcile(result);
         currentRuns.current = result;
         setRuns(result);
         setReadError('');
@@ -103,7 +108,7 @@ export function useBrandMediaAiRuns(
     })();
     reading.current = read;
     return read;
-  }, [client, failure, reload, signal]);
+  }, [client, failure, reconcile, signal]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -137,15 +142,13 @@ export function useBrandMediaAiRuns(
       const run = await action();
       signal.throwIfAborted();
       version.current += 1;
-      unconfirmed.current.delete(run.input.requestId);
       const result = [
         run,
         ...currentRuns.current.filter((prior) => prior.id !== run.id),
       ];
       currentRuns.current = result;
       setRuns(result);
-      if (run.state === 'succeeded' || run.state === 'conflict')
-        reload([run.input]);
+      reconcile([run]);
       return true;
     } catch (cause) {
       if (!signal.aborted) {
@@ -177,6 +180,7 @@ export function useBrandMediaAiRuns(
     runs,
     error: actionError || readError,
     refresh,
+    reconcile,
     start: (input: BrandMediaAiInput) =>
       change(() => write((current) => current.startAi(input)), input),
     cancel: (id: string) =>
@@ -188,6 +192,8 @@ export function useBrandMediaArticleReceipts(
   client: BrandMediaClient,
   signal: AbortSignal,
   articleId: string | undefined,
+  unavailable: () => void,
+  reconcile: (receipts: readonly BrandMediaAiRun[]) => void,
 ) {
   const [attempt, setAttempt] = useState(0);
   const request = useMemo(
@@ -208,6 +214,7 @@ export function useBrandMediaArticleReceipts(
       try {
         const runs = await client.aiArticleReceipts(id, active);
         if (active.aborted) return;
+        reconcile(runs);
         setReceipt({ request, runs });
         if (
           runs.some(
@@ -215,8 +222,10 @@ export function useBrandMediaArticleReceipts(
           )
         )
           timer = setTimeout(() => void read(id), 5_000);
-      } catch {
-        if (!active.aborted) setReceipt({ request });
+      } catch (cause) {
+        if (active.aborted) return;
+        if (cause instanceof EmployeePluginUnavailableError) unavailable();
+        else setReceipt({ request });
       }
     }
     void read(articleId);
@@ -224,7 +233,7 @@ export function useBrandMediaArticleReceipts(
       lifetime.abort();
       clearTimeout(timer);
     };
-  }, [request]);
+  }, [reconcile, request, unavailable]);
   const current = receipt?.request === request ? receipt : undefined;
   return {
     runs: current?.runs,
@@ -244,7 +253,7 @@ export function BrandMediaAiStatus({
 }: {
   run: BrandMediaAiRun;
   cancel: () => void;
-  retry: () => void;
+  retry?: () => void;
   open?: () => void;
 }) {
   const pending = brandMediaAiActive(run);
@@ -274,7 +283,7 @@ export function BrandMediaAiStatus({
             取消生成
           </Button>
         )}
-        {(run.state === 'failed' || run.state === 'cancelled') && (
+        {retry && (run.state === 'failed' || run.state === 'cancelled') && (
           <Button size="sm" variant="outline" onClick={retry}>
             重试
           </Button>

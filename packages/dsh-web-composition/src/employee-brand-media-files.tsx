@@ -65,15 +65,23 @@ type Asset = { label: string } & (
 
 export function useBrandMediaFileAccess(signal: AbortSignal) {
   const [epochs, setEpochs] = useState<Record<string, number>>({});
+  const observed = useRef(epochs);
   const key = ({ objectId, checksum }: FilePin) => objectId + ':' + checksum;
   return {
     epoch(file: FilePin) {
       return epochs[key(file)] ?? 0;
     },
-    retire(file: FilePin) {
+    verify(file: FilePin, epoch: number) {
+      signal.throwIfAborted();
+      if ((observed.current[key(file)] ?? 0) !== epoch)
+        throw Error('这份文件的读取已失效，请重试。');
+    },
+    retire(file: FilePin, expected: number) {
       if (signal.aborted) return;
       const id = key(file);
-      setEpochs((current) => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
+      if ((observed.current[id] ?? 0) !== expected) return;
+      observed.current = { ...observed.current, [id]: expected + 1 };
+      setEpochs(observed.current);
     },
   };
 }
@@ -184,7 +192,7 @@ export function BrandMediaFiles({
       source={source}
       signal={signal}
       epoch={'objectId' in file ? access.epoch(file) : 0}
-      retire={access.retire}
+      access={access}
     />
   );
   return (
@@ -269,7 +277,7 @@ function BrandMediaFileRow({
   scope,
   signal,
   epoch,
-  retire,
+  access,
 }: {
   file: Asset;
   client: BrandMediaClient;
@@ -277,7 +285,7 @@ function BrandMediaFileRow({
   scope: EmployeePluginPanel['scope'];
   signal: AbortSignal;
   epoch: number;
-  retire(file: FilePin): void;
+  access: ReturnType<typeof useBrandMediaFileAccess>;
 }) {
   const objectId = 'objectId' in file ? file.objectId : undefined;
   const checksum = 'checksum' in file ? file.checksum : undefined;
@@ -340,7 +348,9 @@ function BrandMediaFileRow({
         readSignal,
       );
     await client.fileInfo(file);
-    return client.previewFile(file.objectId, page, readSignal);
+    const value = await client.previewFile(file.objectId, page, readSignal);
+    access.verify(file, epoch);
+    return value;
   }
 
   async function perform(action: 'preview' | 'download') {
@@ -355,7 +365,8 @@ function BrandMediaFileRow({
           extension && ['xlsx', 'xls', 'csv', 'tsv'].includes(extension)
             ? { kind: 'download_only' as const, reason: '请下载查看表格原件。' }
             : await readFile();
-        signal.throwIfAborted();
+        if ('objectId' in file) access.verify(file, epoch);
+        else signal.throwIfAborted();
         setRecord({ epoch, preview: value });
         setOpen(true);
         return;
@@ -369,11 +380,12 @@ function BrandMediaFileRow({
           signal,
         );
       }
-      signal.throwIfAborted();
+      if ('objectId' in file) access.verify(file, epoch);
+      else signal.throwIfAborted();
       saveBrandMediaFile(blob, fileName);
     } catch (error) {
       if (!signal.aborted) {
-        if ('objectId' in file) retire(file);
+        if ('objectId' in file) access.retire(file, epoch);
         setOpen(false);
         setRecord(undefined);
         setError(error instanceof Error ? error.message : '无法读取这份文件。');
@@ -453,7 +465,7 @@ function BrandMediaFileRow({
                 fileName={name}
                 readPage={readFile}
                 onReadFailure={() => {
-                  if ('objectId' in file) retire(file);
+                  if ('objectId' in file) access.retire(file, epoch);
                   setRecord(undefined);
                   setOpen(false);
                   if (!signal.aborted)

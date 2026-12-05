@@ -357,6 +357,7 @@ function ArticleDetail({
   article,
   panel,
   client,
+  fileAccess: access,
   onBack,
   schedule,
   upload,
@@ -373,6 +374,7 @@ function ArticleDetail({
   article: BrandMediaArticle;
   panel: EmployeePluginPanel;
   client: ReturnType<typeof createEmployeeBrandMediaClient>;
+  fileAccess: ReturnType<typeof useBrandMediaFileAccess>;
   onBack: () => void;
   schedule: () => void;
   upload: (media: UploadKind, manualOnly?: boolean) => void;
@@ -386,7 +388,6 @@ function ArticleDetail({
   aiEnabled: boolean;
   aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
 }) {
-  const access = useBrandMediaFileAccess(panel.signal);
   const body = useBrandMediaAsset(
     client,
     article.body && access.epoch(article.body) === 0 ? article.body : null,
@@ -403,16 +404,17 @@ function ArticleDetail({
   const writable = article.publication.state !== 'published';
   async function copyBody() {
     if (!article.body) return;
+    const epoch = access.epoch(article.body);
     setCopied(false);
     setFileError('');
     let text: string;
     try {
       await client.fileInfo(article.body);
       text = await (await client.downloadFile(article.body.objectId)).text();
-      panel.signal.throwIfAborted();
+      access.verify(article.body, epoch);
     } catch {
       if (!panel.signal.aborted) {
-        access.retire(article.body);
+        access.retire(article.body, epoch);
         setFileError('无法读取稿件正文，请核对资料权限。');
       }
       return;
@@ -427,17 +429,20 @@ function ArticleDetail({
   async function downloadImages() {
     setDownloading(true);
     setFileError('');
-    let reading: BrandMediaArticle['images'][number]['file'] | undefined;
+    let reading:
+      | { file: BrandMediaArticle['images'][number]['file']; epoch: number }
+      | undefined;
     try {
       for (const { file } of article.images) {
-        reading = file;
+        const epoch = access.epoch(file);
+        reading = { file, epoch };
         const { fileName } = await client.fileInfo(file);
         const data = await client.downloadFile(file.objectId);
-        panel.signal.throwIfAborted();
+        access.verify(file, epoch);
         saveBrandMediaFile(data, fileName);
       }
     } catch {
-      if (reading) access.retire(reading);
+      if (reading) access.retire(reading.file, reading.epoch);
       if (!panel.signal.aborted) setFileError('部分配图未能下载，请重试。');
     } finally {
       setDownloading(false);
@@ -694,6 +699,10 @@ export function EmployeeBrandMediaWorkspace(props: WorkspaceProps) {
         : panel.signal,
     [panel.signal, panel.queries],
   );
+  const scopedPanel = useMemo(
+    () => (signal === panel.signal ? panel : { ...panel, signal }),
+    [panel, signal],
+  );
   const subscribe = useCallback(
     (listener: () => void) => {
       signal.addEventListener('abort', listener, { once: true });
@@ -710,6 +719,7 @@ export function EmployeeBrandMediaWorkspace(props: WorkspaceProps) {
     <BrandMediaWorkspaceContent
       key={workspaceLifetimes.get(signal)}
       {...props}
+      panel={scopedPanel}
     />
   );
 }
@@ -731,6 +741,7 @@ function BrandMediaWorkspaceContent({
       createBrandMediaReads(client, panel, { month: initialMonth, timezone }),
     [client, panel, initialMonth, timezone],
   );
+  const fileAccess = useBrandMediaFileAccess(panel.signal);
   const [tab, setTab] = useState<Tab>('calendar');
   const [month, setMonth] = useState(now);
   const [filter, setFilter] = useState<(typeof filters)[number]>('all');
@@ -786,6 +797,14 @@ function BrandMediaWorkspaceContent({
   const reload = useCallback(() => refresh(brandMediaReadGroups), [refresh]);
   const refreshAi = useCallback(
     (inputs: readonly BrandMediaAiInput[]) => {
+      setSavedTopic((topic) =>
+        topic &&
+        inputs.some(
+          (input) => input.operation === 'draft' && input.topicId === topic.id,
+        )
+          ? undefined
+          : topic,
+      );
       const groups = new Set<BrandMediaReadGroup>();
       for (const { operation } of inputs) {
         if (operation === 'topics' || operation === 'draft')
@@ -813,6 +832,8 @@ function BrandMediaWorkspaceContent({
     client,
     panel.signal,
     loginSessionId ? selected : undefined,
+    panel.returnToChat,
+    ai.reconcile,
   );
   const imageReceipts = [
     ai.runs.find(
@@ -876,11 +897,7 @@ function BrandMediaWorkspaceContent({
   // A confirmed write receipt lets the user proceed when unrelated old
   // references make the refreshed collection unavailable.
   const topics =
-    savedTopic &&
-    !cursor &&
-    !topicList?.items.some(({ id }) => id === savedTopic.id)
-      ? [savedTopic, ...(topicList?.items ?? [])]
-      : topicList?.items;
+    topicList?.items ?? (savedTopic && !cursor ? [savedTopic] : undefined);
 
   const resolveOperationFocus = useCallback((trigger: HTMLElement | null) => {
     const root = surface.current;
@@ -925,7 +942,7 @@ function BrandMediaWorkspaceContent({
         button.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
-  }, [operation, panel.signal, savedTopic, tab, topicList]);
+  }, [operation, panel.signal, savedTopic, tab]);
 
   function changeTab(next: Tab) {
     setTab(next);
@@ -1193,9 +1210,13 @@ function BrandMediaWorkspaceContent({
         openArticle(result.article.id);
       }
       if (result.kind === 'topic' && operation.kind === 'add-topic') {
+        await reads.invalidate(['topics']);
+        panel.signal.throwIfAborted();
+        panel.queries?.signal.throwIfAborted();
         pendingTopicFocus.current = result.topic.id;
         setSavedTopic(result.topic);
         setCursor(undefined);
+        setRevision((value) => ({ ...value, topics: value.topics + 1 }));
       }
       setNotice(
         operation.kind === 'add-topic'
@@ -1207,7 +1228,6 @@ function BrandMediaWorkspaceContent({
               : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
-      if (result.kind === 'topic') refresh(['topics']);
       if (result.kind === 'article')
         refresh(
           operation.kind === 'topic'
@@ -1373,13 +1393,18 @@ function BrandMediaWorkspaceContent({
   );
   function aiStatus(run: BrandMediaAiRun | undefined, inArticle = false) {
     if (!run) return null;
+    const canRetry =
+      run.input.operation !== 'image' || canGenerateImage(run.input.articleId);
     return (
       <BrandMediaAiStatus
         key={run.id}
         run={run}
         cancel={() => void ai.cancel(run.id)}
-        retry={() =>
-          void ai.start({ ...run.input, requestId: crypto.randomUUID() })
+        retry={
+          canRetry
+            ? () =>
+                void ai.start({ ...run.input, requestId: crypto.randomUUID() })
+            : undefined
         }
         open={
           !inArticle && run.articleId && run.input.operation === 'draft'
@@ -1639,6 +1664,7 @@ function BrandMediaWorkspaceContent({
               article={article}
               client={client}
               panel={panel}
+              fileAccess={fileAccess}
               aiEnabled={Boolean(loginSessionId)}
               aiRuns={latestAiRuns.filter(
                 (run) =>
