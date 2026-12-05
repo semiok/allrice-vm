@@ -481,7 +481,7 @@ async function draft(
     pairDigest: memoryPairDigest(pairs[i]!),
     hasDetails: row.details !== null,
   }));
-  const document = renderNativeMemoryIndexV2(pairs);
+  const document = renderNativeMemoryIndexV2(pairs, pins);
   const bytes = Buffer.byteLength(document, 'utf8');
   if (bound.current.module.kind !== 'builtin') return denied();
   return {

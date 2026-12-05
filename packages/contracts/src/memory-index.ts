@@ -87,6 +87,8 @@ const indexPolicyText = (tool: MemoryIndexReadTool) =>
 const omittedDetailMarker = '（有说明）';
 const inlineDetailPrefix = '\n  说明: ';
 const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+const detailRefSchema = z.string().regex(/^[0-9a-f]{32}$/);
+const detailRefSuffix = (ref: string) => ` ref:${detailRefSchema.parse(ref)}`;
 
 export function hasInlineMemoryIndexDetails(document: string) {
   // r1-exempt(own-text): Detects the renderer's inline field in frozen V2 text.
@@ -97,19 +99,24 @@ function canInlineDetail(details: string) {
   // Inline only one literal data line. Probe compatibility characters without
   // changing the authoritative text or allowing it to imitate index syntax.
   if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(details)) return false;
-  const normalized = details.normalize('NFKC');
+  const normalized = details
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+    .normalize('NFKC');
   // r1-exempt(display): Reserved markers send the detail through the existing read path.
   const containsMarker = /MEMORY_(?:INDEX|DETAIL)_V2|\(有说明\)/iu.test(
     normalized,
   );
   // r1-exempt(display): Ordinal and detail labels are reserved for index formatting.
-  const startsWithLabel = /^\s*(?:\[\s*\d+\s*\]|说明:)/u.test(normalized);
+  const startsWithLabel = /^\s*(?:\[\s*\d+\s*\]|说明:|ref[:=])/iu.test(
+    normalized,
+  );
   return !containsMarker && !startsWithLabel;
 }
 
 export function renderMemoryIndexV2(
   items: readonly (
-    PersonalMemoryPair | { summary: string; hasDetails: boolean }
+    | (PersonalMemoryPair & { detailRef?: string })
+    | { summary: string; hasDetails: boolean }
   )[],
   tool: MemoryIndexReadTool = 'workspace_memory_read',
 ) {
@@ -125,6 +132,7 @@ export function renderMemoryIndexV2(
     return {
       summary,
       details,
+      detailRef: summaryOnly ? undefined : item.detailRef,
       line: summary + (hasDetails ? omittedDetailMarker : ''),
     };
   });
@@ -158,19 +166,46 @@ export function renderMemoryIndexV2(
     inlineBytes += detailBytes;
     return inline;
   });
+  // Content takes precedence over optional revision references. Full indexes
+  // can omit a reference and still support an authoritative ordinal read.
+  entries.forEach(({ detailRef, details, line }, i) => {
+    // r1-exempt(own-text): Add a reference only to the renderer's own omitted entry.
+    if (!detailRef || details === null || lines[i] !== line) return;
+    const suffix = detailRefSuffix(detailRef);
+    const nextBytes = bytes + utf8Bytes(suffix);
+    if (nextBytes > memoryIndexPolicy.maximumInitialBytes) return;
+    lines[i] += suffix;
+    bytes = nextBytes;
+  });
   return start + lines.join('\n') + end;
 }
 
-/** The only v2 detail renderer. No inner JSON escaping or optional metadata:
- * 40*4 + 2000*4 + 68 fixed/ordinal bytes = 8228, below the 10000 limit. */
+export function hasMemoryIndexDetailRef(
+  document: string,
+  number: number,
+  summary: string,
+  ref: string,
+) {
+  const line = `[${number}] ${summary}${omittedDetailMarker}${detailRefSuffix(ref)}`;
+  // r1-exempt(own-text): Match the exact line previously rendered from the frozen pin.
+  return document.split('\n').includes(line);
+}
+
+/** V2 detail text uses no inner JSON escaping:
+ * 40*4 + 2000*4 + 68 fixed/ordinal bytes + up to 37 reference bytes, below 10000. */
 export function renderMemoryDetailV2(
   number: number,
   input: z.input<typeof PersonalMemoryPairSchema>,
+  detailRef?: string,
 ) {
   MemoryOrdinalInputSchema.parse({ number });
   const pair = PersonalMemoryPairSchema.parse(input);
   return (
-    `MEMORY_DETAIL_V2\nnumber=${number}\nsummary:\n` +
+    `MEMORY_DETAIL_V2\nnumber=${number}\n` +
+    (detailRef === undefined
+      ? ''
+      : `ref=${detailRefSchema.parse(detailRef)}\n`) +
+    'summary:\n' +
     pair.summary +
     '\ndetails:\n' +
     (pair.details ?? '') +

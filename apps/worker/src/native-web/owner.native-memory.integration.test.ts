@@ -35,6 +35,7 @@ import * as buildIdentity from '../../../../packages/database/src/service-build-
 import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import { memoryPairDigest } from '../../../../packages/database/src/workspace/employee-memory-primitives.ts';
 import {
+  correctManagedEmployeeMemory,
   createChatSession,
   promoteManagedEmployeeMemory,
 } from '../../../../packages/database/src/workspace/service.ts';
@@ -69,6 +70,7 @@ import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 
 const cli = process.env.ALLRICE_NATIVE_WEB_TEST_CLI;
 const recallCode = 'QA-MEMORY-WILLOW-61';
+const updatedRecallCode = 'QA-MEMORY-MAPLE-62';
 const casualPrompt = '今天 btc 大跌，我惨了';
 const candidate = {
   summary: 'Keep the isolated acceptance note',
@@ -1144,7 +1146,8 @@ it.skipIf(
         code: 'authorization_denied',
       });
       await db`update allrice_chat_sessions set archived_at=null where id=${primary.id}`;
-      await expect(confirm()).resolves.toMatchObject({ state: 'active' });
+      const promotedRecall = await confirm();
+      expect(promotedRecall).toMatchObject({ state: 'active' });
       await db`update person_virtual_machines set phase='running' where vm_id=${owner.binding.vmId}`;
       const recallThread = await createChatSession(
         context,
@@ -1215,28 +1218,40 @@ it.skipIf(
       );
       cleanup.push(() => codex.close());
       let upstreamCalls = 0;
+      let originalRef: string | undefined;
+      let updatedRef: string | undefined;
       const upstream = await responsesFixture({
         codex: true,
-        tools: (count) => count === 2,
+        tools: (count) => count === 2 || count === 5,
         toolCall: { name: 'mcp__allrice__memory_read', args: { number: 1 } },
         responseText: (count) =>
-          count === 1
-            ? 'That sounds rough.'
-            : count === 2
-              ? 'Reading the note.'
-              : recallCode,
+          [
+            'That sounds rough.',
+            'Reading the note.',
+            recallCode,
+            recallCode,
+            'Reading the updated note.',
+            updatedRecallCode,
+          ][count - 1]!,
         onRequestBody(body, encoding) {
           const wire = (
             encoding === 'zstd' ? zstdDecompressSync(body) : body
           ).toString();
           const request = JSON.parse(wire);
           expect(request).toMatchObject({ model: modelName });
-          expect(wire).toContain(`[1] ${candidate.summary}（有说明）`);
+          const ref = wire
+            .split(`[1] ${candidate.summary}（有说明） ref:`)[1]
+            ?.slice(0, 32);
+          expect(ref).toMatch(/^[0-9a-f]{32}$/);
           expect(wire).toContain(`  说明: ${confirmed.details}`);
           expect(wire).toContain(
             'only if marked, relevant now, unread in snapshot',
           );
           const count = ++upstreamCalls;
+          if (count === 1) originalRef = ref;
+          if (count === 5) updatedRef = ref;
+          expect(ref).toBe(count < 5 ? originalRef : updatedRef);
+          if (count >= 5) expect(ref).not.toBe(originalRef);
           if (count === 1) {
             expect(wire).toContain(casualPrompt);
             expect(request.tools).toEqual(
@@ -1253,15 +1268,19 @@ it.skipIf(
           if (count <= 2) {
             expect(wire).not.toContain(recallCode);
           } else {
+            const updated = count === 6;
             expect(request.input).toEqual(
               expect.arrayContaining([
                 expect.objectContaining({
                   type: 'function_call_output',
-                  output: expect.stringContaining(recallCode),
+                  output: expect.stringContaining(
+                    `ref=${updated ? updatedRef : originalRef}\nsummary:\n${candidate.summary}\ndetails:\nRecall code: ${updated ? updatedRecallCode : recallCode}`,
+                  ),
                 }),
               ]),
             );
           }
+          if (count < 6) expect(wire).not.toContain(updatedRecallCode);
         },
       });
       cleanup.push(() => upstream.close());
@@ -1540,6 +1559,29 @@ it.skipIf(
         await sendRecallThreadPrompt('What recall code did I confirm?'),
       ).toMatchObject({ toolReads: 1 });
       expect(upstream.requests).toHaveLength(3);
+      if (!recall.memory) throw Error('Missing original recall snapshot');
+      const originalRecall = recall.memory;
+      expect(
+        await sendRecallThreadPrompt('Repeat the confirmed code.'),
+      ).toMatchObject({ toolReads: 0 });
+      expect(upstream.requests).toHaveLength(4);
+      await correctManagedEmployeeMemory(context, f.workspace, pending!.id, {
+        instanceId: employee.id,
+        expectedRevision: promotedRecall.revision,
+        pairDigest: memoryPairDigest(candidate),
+        idempotencyKey: randomUUID(),
+        summary: candidate.summary,
+        details: `Recall code: ${updatedRecallCode}\nThis note replaces the earlier code.`,
+        reason: 'Correct the confirmed code',
+      });
+      expect(
+        (await publication.root(context, originalRecall, signal))
+          .memoryIndexDocument,
+      ).toContain(`[1] ${candidate.summary}（有说明） ref:${originalRef}`);
+      expect(
+        await sendRecallThreadPrompt('What is the confirmed code now?'),
+      ).toMatchObject({ toolReads: 1 });
+      expect(upstream.requests).toHaveLength(6);
       expect(recallBrandGrantReads).toBeGreaterThan(0);
       const transcript = recallScope.stream(
         {
@@ -1567,7 +1609,7 @@ it.skipIf(
                     content: expect.arrayContaining([
                       expect.objectContaining({
                         type: 'text',
-                        text: recallCode,
+                        text: updatedRecallCode,
                       }),
                     ]),
                   }),
@@ -1579,8 +1621,11 @@ it.skipIf(
       } finally {
         await transcript.close();
       }
-      expect(wireGrants).toBe(4);
+      expect(wireGrants).toBe(7);
       expect([...gateway.store.rows.values()]).toMatchObject([
+        { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
+        { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
+        { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
         { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
         { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
         { outcome: 'closed', httpStatus: 200, dispatchObserved: true },

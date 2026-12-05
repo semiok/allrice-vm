@@ -54,6 +54,7 @@ describe('native memory index content format, not an authorization', () => {
     const items = Array.from({ length: 100 }, () => ({
       summary,
       details: '安全短详情',
+      detailRef: 'a'.repeat(32),
     }));
     const document = renderNativeMemoryIndexV2(items);
     expect(
@@ -61,6 +62,7 @@ describe('native memory index content format, not an authorization', () => {
     ).toHaveLength(100);
     expect(document).toContain(`[100] ${summary}（有说明）`);
     expect(document).not.toContain('安全短详情');
+    expect(document).not.toContain(' ref:');
     expect(Buffer.byteLength(document, 'utf8')).toBeLessThanOrEqual(
       memoryIndexPolicy.maximumInitialBytes,
     );

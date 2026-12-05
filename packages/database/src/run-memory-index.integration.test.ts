@@ -770,10 +770,14 @@ suite(
     it('passes real DB→Broker→DSH output to the next synthetic provider request without innerJSON', async () => {
       const details = '\u0001'.repeat(1995) + '不得外发。';
       const f = await setup([{ summary: defaultPair.summary, details }]);
-      const output = renderMemoryDetailV2(1, {
-        summary: defaultPair.summary,
-        details,
-      });
+      const ref =
+        f.projection.employeeDocuments.memory.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      const output = renderMemoryDetailV2(
+        1,
+        { summary: defaultPair.summary, details },
+        ref,
+      );
       const calls: string[] = [];
       const invoked = new Set<string>();
       const h = await NativeHost.host({

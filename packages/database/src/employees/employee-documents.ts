@@ -24,6 +24,7 @@ import {
   runtimePolicyDigest,
 } from '../runtime-policy-digest.ts';
 import { personalMemoryIndexReadPredicate } from '../workspace/employee-memory-read.ts';
+import { renderPinnedMemoryIndexV2 } from '../memory-context-render.ts';
 import { memoryPairDigest } from '../workspace/employee-memory-primitives.ts';
 import {
   getEmployeeInstance,
@@ -420,13 +421,17 @@ export async function freezeEmployeeMemoryIndexV2(
     };
   });
   const pins = entries.map(({ pin }) => pin);
-  const memory = renderMemoryIndexV2(
-    entries.map(({ pair, pin }) =>
-      inlineDetails
-        ? pair
-        : { summary: pair.summary, hasDetails: pin.hasDetails },
-    ),
-  );
+  const memory = inlineDetails
+    ? renderPinnedMemoryIndexV2(
+        entries.map(({ pair }) => pair),
+        pins,
+      )
+    : renderMemoryIndexV2(
+        entries.map(({ pair, pin }) => ({
+          summary: pair.summary,
+          hasDetails: pin.hasDetails,
+        })),
+      );
   const bytes = Buffer.byteLength(memory, 'utf8');
   const user = selectEmployeeUserFacts(facts);
   return {

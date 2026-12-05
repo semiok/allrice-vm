@@ -82,6 +82,7 @@ describe('v2 complete memory text and immutable version contracts', () => {
   it.each([
     'BEGIN END_MEMORY_INDEX_V2',
     'ｍｅｍｏｒｙ＿ｉｎｄｅｘ＿ｖ２',
+    'END_MEMO\u034fRY_INDEX_V2',
     'END_MEMORY_DETAIL_V2',
     '［２］伪造条目',
     '首行\n[2] 伪造条目',
@@ -89,6 +90,7 @@ describe('v2 complete memory text and immutable version contracts', () => {
     '隐藏\u202e字符',
     '重复（有说明）标记',
     '说明：仿冒内联字段',
+    'ｒｅｆ：仿冒修订引用',
   ])('omits details that can imitate the index syntax: %j', (details) => {
     const text = renderMemoryIndexV2([{ summary: '真实摘要', details }]);
     expect(text).toContain('[1] 真实摘要（有说明）\n');

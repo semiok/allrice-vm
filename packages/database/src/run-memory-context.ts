@@ -12,8 +12,6 @@ import {
   MemoryOrdinalInputSchema,
   hasMemoryIndexReadTool,
   hasInlineMemoryIndexDetails,
-  renderMemoryDetailV2,
-  renderMemoryIndexV2,
   type MemoryIndexPin,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
@@ -28,6 +26,10 @@ import {
   type MemoryWorker,
 } from './memory-worker-authority.ts';
 import { runtimePolicyDigest } from './runtime-policy.ts';
+import {
+  renderPinnedMemoryDetailV2,
+  renderPinnedMemoryIndexV2,
+} from './memory-context-render.ts';
 
 export class MemoryContextError extends Error {
   constructor(
@@ -181,7 +183,7 @@ async function assertMemoryIndexCurrent(
     const pairs = state.pins.map((pin) =>
       requirePinnedPair(byId.get(pin.id), pin),
     );
-    if (renderMemoryIndexV2(pairs) !== projection.document)
+    if (renderPinnedMemoryIndexV2(pairs, state.pins) !== projection.document)
       return unavailable();
     return current;
   }
@@ -217,7 +219,11 @@ export async function readRunMemoryOrdinal(
       join allrice_memory_revisions r on r.memory_id=m.id and r.organization_id=m.organization_id
         and r.workspace_id=m.workspace_id and r.revision=${pin.revision}
       where m.id=${pin.id} and ${personalMemoryIndexReadPredicate(tx, current)}`;
-    const text = renderMemoryDetailV2(number, requirePinnedPair(row, pin));
+    const text = renderPinnedMemoryDetailV2(
+      pin,
+      requirePinnedPair(row, pin),
+      documents.data.memory,
+    );
     const bytes = Buffer.byteLength(text, 'utf8');
     if (
       state.toolReads >= state.limits.maximumToolReads ||

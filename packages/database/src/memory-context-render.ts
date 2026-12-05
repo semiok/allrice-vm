@@ -1,14 +1,59 @@
 import {
   PersonalMemorySummarySchema,
+  hasMemoryIndexDetailRef,
+  renderMemoryDetailV2,
   renderMemoryIndexV2,
+  type MemoryIndexPin,
   type PersonalMemoryPair,
 } from '@allrice/contracts';
+import { runtimePolicyDigest } from './runtime-policy-digest.ts';
+
+function detailRef(pin: MemoryIndexPin) {
+  // Derive an opaque revision reference. The ordinal can move and the raw
+  // record ID stays server-side.
+  return runtimePolicyDigest([
+    'memory-detail-v2',
+    pin.id,
+    pin.revision,
+    pin.pairDigest,
+  ]).slice(7, 39);
+}
+
+export function renderPinnedMemoryIndexV2(
+  pairs: readonly PersonalMemoryPair[],
+  pins: readonly MemoryIndexPin[],
+  tool?: Parameters<typeof renderMemoryIndexV2>[1],
+) {
+  return renderMemoryIndexV2(
+    pairs.map((pair, i) => ({ ...pair, detailRef: detailRef(pins[i]!) })),
+    tool,
+  );
+}
 
 /** DSH publishes the model-facing tool through the managed allrice connection. */
 export function renderNativeMemoryIndexV2(
   pairs: readonly PersonalMemoryPair[],
+  pins?: readonly MemoryIndexPin[],
 ) {
-  return renderMemoryIndexV2(pairs, 'mcp__allrice__memory_read');
+  const tool = 'mcp__allrice__memory_read';
+  return pins
+    ? renderPinnedMemoryIndexV2(pairs, pins, tool)
+    : renderMemoryIndexV2(pairs, tool);
+}
+
+export function renderPinnedMemoryDetailV2(
+  pin: MemoryIndexPin,
+  pair: PersonalMemoryPair,
+  document: string,
+) {
+  const ref = detailRef(pin);
+  return renderMemoryDetailV2(
+    pin.number,
+    pair,
+    hasMemoryIndexDetailRef(document, pin.number, pair.summary, ref)
+      ? ref
+      : undefined,
+  );
 }
 
 const legacyNativeIndexHeaders = [
@@ -20,8 +65,9 @@ const legacyNativeIndexHeaders = [
 export function matchesStoredNativeMemoryIndexV2(
   pairs: readonly PersonalMemoryPair[],
   document: string,
+  pins?: readonly MemoryIndexPin[],
 ) {
-  if (document === renderNativeMemoryIndexV2(pairs)) return true;
+  if (document === renderNativeMemoryIndexV2(pairs, pins)) return true;
   if (!pairs.length) return false;
   const entries = pairs
     .map(

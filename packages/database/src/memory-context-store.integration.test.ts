@@ -163,7 +163,7 @@ suite(
           pairDigest: memoryPairDigest(pair),
           hasDetails: pair.details !== null,
         }));
-        const document = renderNativeMemoryIndexV2(rows);
+        const document = renderNativeMemoryIndexV2(rows, pins);
         const bytes = Buffer.byteLength(document, 'utf8');
         return {
           origin: { ...this.origin },
@@ -462,7 +462,12 @@ suite(
           ({ pairDigest }) => pairDigest === memoryPairDigest(pair),
         );
         expect(pin?.hasDetails).toBe(true);
-        const text = renderMemoryDetailV2(pin!.number, pair);
+        const ref =
+          pair === omitted
+            ? issued.document.match(/ ref:([0-9a-f]{32})/)?.[1]
+            : undefined;
+        if (pair === omitted) expect(ref).toBeDefined();
+        const text = renderMemoryDetailV2(pin!.number, pair, ref);
         await expect(f.read(pin!.number)).resolves.toBe(text);
         spentBytes += Buffer.byteLength(text);
       }
@@ -797,7 +802,11 @@ suite(
         },
         live(),
       );
-      expect(await f.read(ordinal)).toBe(renderMemoryDetailV2(ordinal, pair));
+      const ref = issued.document.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      expect(await f.read(ordinal)).toBe(
+        renderMemoryDetailV2(ordinal, pair, ref),
+      );
       expect((await f.issue()).document).toBe(issued.document);
       const beforeWithdrawal = await f.stored();
       await port.withdraw(
@@ -913,7 +922,9 @@ suite(
       const pair = { summary: '预算😀', details: '原样中文\n😀' };
       const f = await setup([pair]);
       const issued = await f.issue();
-      const text = renderMemoryDetailV2(1, pair);
+      const ref = issued.document.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      const text = renderMemoryDetailV2(1, pair, ref);
       for (let i = 0; i < 11; i++)
         expect(
           await f.read(1, live(), i % 2 ? f.childSessionRef : f.rootSessionRef),
@@ -947,7 +958,9 @@ suite(
       const pair = { summary: '大说明', details: '😀'.repeat(2000) };
       const f = await setup([pair]);
       const issued = await f.issue();
-      const text = renderMemoryDetailV2(1, pair);
+      const ref = issued.document.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      const text = renderMemoryDetailV2(1, pair, ref);
       const bytes = Buffer.byteLength(text, 'utf8');
       const maximum = Math.floor(
         (memoryIndexPolicy.maximumRunBytes - issued.state.initial.bytes) /

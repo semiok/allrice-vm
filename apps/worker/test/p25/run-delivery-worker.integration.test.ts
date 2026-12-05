@@ -3025,7 +3025,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
       summary: '日报按财务模板',
       details: '\u0001'.repeat(1995) + '不得外发。',
     };
-    const text = renderMemoryDetailV2(1, pair);
+    let text: string;
     const f = await setup(
       async (request, count) => {
         const tools = request.tools!.map((tool) => tool.function.name);
@@ -3076,6 +3076,11 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
         await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${task.runId}`;
       expect(frozen!.prompt_snapshot.employeeDocuments.schemaVersion).toBe(2);
       expect(frozen!.prompt_snapshot.memories).toEqual([]);
+      const ref = (
+        frozen!.prompt_snapshot.employeeDocuments.memory as string
+      ).match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      text = renderMemoryDetailV2(1, pair, ref);
       expect(frozen!.memory_context_state.pins).toEqual([
         {
           number: 1,
