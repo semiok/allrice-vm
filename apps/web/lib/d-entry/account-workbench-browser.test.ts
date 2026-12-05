@@ -344,14 +344,20 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     openings,
     connectionId,
     result,
+    initialProjection: bootstrap.directory,
     projectOnStatus(roots: AccountBootstrap['directory']['roots']) {
       latestDirectory = directoryAt(latestDirectory.revision + 1, roots);
     },
     brandCalendar,
-    brand: (target = next, signal = new AbortController().signal) =>
+    brand: (
+      target = next,
+      signal = new AbortController().signal,
+      focused?: true,
+    ) =>
       workbench.openBrandMedia!(selection(target), {
         calendar: brandCalendar,
         signal,
+        focused,
       }),
     retainTeamHistory: workbench.retainTeamHistory!,
     writes,
@@ -861,11 +867,10 @@ describe('account workbench browser focus', () => {
       pending[0]!.acknowledge();
       await first;
       expect(history.pushState).not.toHaveBeenCalled();
-      await vi.waitFor(() =>
-        expect(workbench.queryReadAuthority?.().aborted).toBe(false),
-      );
+      expect(workbench.queryReadAuthority?.().aborted).toBe(true);
       const replacement = mux();
       publishMux(replacement, crypto.randomUUID());
+      expect(workbench.queryReadAuthority?.().aborted).toBe(false);
       const models = modelCatalog();
       await vi.waitFor(() => expect(pending).toHaveLength(2));
       const denied = vi.fn();
@@ -1111,8 +1116,11 @@ describe('BrandMedia account navigation', () => {
     expect(f.requests).toEqual([]);
     await f.publishDirectory([f.first, f.next]);
     expect(f.pending).toEqual([]);
-    f.publishMux(socket);
+    // The newer status projection is retained. The older private directory
+    // still authenticates the physical socket's first ticket.
+    f.publishMux(socket, f.connectionId, f.initialProjection);
     await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+    expect(f.workbench.getDirectory()?.roots[1]?.target).toEqual(f.next);
     f.pending[0]!.acknowledge(f.next.threadId, 2);
     await expect(pending).resolves.toBe(f.next.threadId);
     f.focus(f.next);
@@ -1134,6 +1142,25 @@ describe('BrandMedia account navigation', () => {
     expect(
       await source.read(f.brandCalendar, new AbortController().signal),
     ).toEqual(f.result());
+  });
+
+  it('keeps ordinary focus and its URL commit when the user cancels opening from a new selected view', async () => {
+    const f = fixture();
+    const selecting = f.commit(f.next);
+    const stop = new AbortController();
+    const cancelled = f.brand(f.next, stop.signal, true);
+    expect(f.openings).toHaveLength(0);
+    stop.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    expect(f.pending[0]?.signal.aborted).toBe(false);
+    const opened = f.brand(f.next, undefined, true);
+    f.pending[0]!.acknowledge();
+    await selecting;
+    await vi.waitFor(() => expect(f.openings).toHaveLength(1));
+    f.openings[0]!(Response.json(f.result()));
+    await opened;
+    expect(f.pending).toHaveLength(1);
+    expect(history.pushState).toHaveBeenCalledOnce();
   });
 
   it('uses one status read for an undisclosed exact root and never retries via select', async () => {
@@ -1166,15 +1193,17 @@ describe('BrandMedia account navigation', () => {
     const result = f.brand();
     const stale = expect(result).rejects.toMatchObject({ name: 'AbortError' });
     f.socket().close();
-    await vi.waitFor(() =>
-      expect(f.workbench.queryReadAuthority?.().aborted).toBe(false),
-    );
+    await expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+    const restoredByStatus = f.publishDirectory([f.first, f.next]);
+    await restoredByStatus;
+    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
     const replacement = f.mux();
-    const next = f.brand();
     f.publishMux(f.socket());
     expect(f.openings).toHaveLength(1);
+    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
     const connectionId = crypto.randomUUID();
     f.publishMux(replacement, connectionId);
+    const next = f.brand();
     await vi.waitFor(() => expect(f.openings).toHaveLength(2));
     expect(f.requests.at(-1)?.body.navigation).toEqual({
       connectionId,

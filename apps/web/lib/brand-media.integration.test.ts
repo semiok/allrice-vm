@@ -2276,6 +2276,7 @@ suite(
           calendar: {
             view: 'calendar',
             complete: true,
+            requiresSourceRecheck: true,
             items: [{ id: article.id, revision: article.revision + 1 }],
           },
         });

@@ -1,3 +1,4 @@
+import { brandMediaRelease } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { ReactElement } from 'react';
@@ -42,8 +43,10 @@ function observable<T>(initial: T) {
   };
 }
 
-function fixture() {
-  const moduleId = 'plugin-a';
+function fixture(
+  moduleId = 'plugin-a',
+  bootstrapBrandMedia?: EmployeePluginCarrierOwner['bootstrapBrandMedia'],
+) {
   const session = 'native-session' as PluginNativeSessionId;
   const scope: EmployeePluginScope = {
     organizationId: 'org-a',
@@ -119,6 +122,7 @@ function fixture() {
         : null;
     },
     readGrant: authorize,
+    bootstrapBrandMedia,
     subscribe: owner.subscribe,
   });
   const register = () => carrier.register(definition);
@@ -216,6 +220,41 @@ it('keeps the originating surface until grant and live observation are ready', a
   expect(f.ready()).toBe(true);
   expect(caller.signal.aborted).toBe(true);
   expect(f.panel().signal.aborted).toBe(false);
+});
+
+it('cancels grant observation when the seed loses its peer before SSE readiness', async () => {
+  const peer = new AbortController();
+  const f = fixture(
+    brandMediaRelease.moduleId,
+    async ({ scope }, calendar) => ({
+      root: {
+        ...scope,
+        vmId: 'vm-a',
+        nativeSessionId: 'native-session',
+        nativeWorkspaceId: 'native-workspace',
+      },
+      calendar,
+      signal: peer.signal,
+      read: async () => {
+        throw Error('Cancelled seed must never be read');
+      },
+    }),
+  );
+  const ready = Promise.withResolvers<void>();
+  f.observe.mockImplementationOnce((_target, waiting) => {
+    waiting.addEventListener('abort', () => ready.reject(waiting.reason), {
+      once: true,
+    });
+    return ready.promise;
+  });
+  const opened = f.carrier.open(f.moduleId);
+  const rejected = expect(opened).rejects.toBeDefined();
+  await vi.waitFor(() => expect(f.observe).toHaveBeenCalledOnce());
+  expect(f.observe.mock.calls[0]?.[1].aborted).toBe(false);
+  peer.abort();
+  expect(f.observe.mock.calls[0]?.[1].aborted).toBe(true);
+  await rejected;
+  expect(f.ready()).toBe(false);
 });
 
 it('preserves the existing native panel when a new module grant is denied', async () => {

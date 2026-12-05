@@ -101,7 +101,7 @@ function fixture(documentGeneration = 'document-1', useQueries = true) {
     return {
       client,
       fetcher,
-      reads: createBrandMediaReads(client, panel, date),
+      reads: createBrandMediaReads(client, panel),
       lifetime,
     };
   }
@@ -245,6 +245,48 @@ it.each([true, false])(
     expect(fetcher).toHaveBeenCalledTimes(complete ? 0 : 1);
     await reads.read({ ...calendar, month: '2027-01' }, reader);
     expect(fetcher).toHaveBeenCalledTimes(complete ? 1 : 2);
+  },
+);
+
+it.each([true, undefined, false])(
+  'checks current calendar ACLs before accepting a complete populated receipt with source-recheck %s',
+  async (requiresSourceRecheck) => {
+    const old = {
+      id: id(11),
+      topicId: id(12),
+      workspaceId: scope.workspaceId,
+      instanceId: scope.employeeInstanceId,
+      title: '最初获准的稿件',
+      revision: 1,
+      createdAt: '2026-12-04T00:00:00.000Z',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+      requirements: '',
+      body: null,
+      references: [],
+      images: [],
+      publication: {
+        state: 'scheduled' as const,
+        schedule: { plannedAt: '2026-12-15T10:00:00.000Z', timezone: 'UTC' },
+        links: null,
+      },
+    };
+    const { reads, fetcher } = fixture().start(scope, grant, {
+      root,
+      calendar: date,
+      signal: new AbortController().signal,
+      read: async () => ({
+        ...ready,
+        calendar: { ...ready.calendar, requiresSourceRecheck, items: [old] },
+      }),
+    });
+    const reader = new AbortController().signal;
+    await expect(reads.read(calendar, reader)).resolves.toEqual({
+      view: 'calendar',
+      items: requiresSourceRecheck === false ? [old] : [],
+    });
+    expect(fetcher).toHaveBeenCalledTimes(
+      requiresSourceRecheck === false ? 0 : 1,
+    );
   },
 );
 

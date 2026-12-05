@@ -27,6 +27,8 @@ import {
 } from './employee-brand-media-reads';
 import css from './employee-brand-media.module.css';
 
+const brandMediaBack = Symbol('Return from BrandMedia opening');
+
 export interface EmployeePluginCarrierOwner {
   readonly signal: AbortSignal;
   /** Resolve only an application-registered native address in the owner scope. */
@@ -269,16 +271,20 @@ export function bindEmployeePluginCarrier(
             Shell,
             onBack() {
               if (brandOpening !== use || signal.aborted) return;
-              flushSync(use.close);
-              if (
-                !ownerSignal.aborted &&
-                !brandOpening &&
-                !opening &&
-                getScope()?.signal === source?.signal &&
-                trigger instanceof HTMLElement &&
-                trigger.isConnected
-              )
-                trigger.focus({ preventScroll: true });
+              flushSync(() => controller.abort(brandMediaBack));
+              const focused = document.activeElement;
+              requestAnimationFrame(() => {
+                if (
+                  !ownerSignal.aborted &&
+                  !brandOpening &&
+                  !opening &&
+                  document.activeElement === focused &&
+                  getScope()?.signal === source?.signal &&
+                  trigger instanceof HTMLElement &&
+                  trigger.isConnected
+                )
+                  trigger.focus({ preventScroll: true });
+              });
             },
           });
         return use;
@@ -481,7 +487,7 @@ export function bindEmployeePluginCarrier(
               });
             }
             assertOpening();
-            const bootstrap =
+            const seed =
               options?.brandMediaBootstrap ??
               (switching &&
               moduleId === brandMediaModule.id &&
@@ -492,8 +498,20 @@ export function bindEmployeePluginCarrier(
                     openSignal,
                   )
                 : undefined);
-            // A failed bootstrap can arrive before the grant read completes.
-            if (bootstrap instanceof Promise) void bootstrap.catch(() => {});
+            const bootstrap = Promise.resolve(seed).then((openingSeed) => {
+              assertOpening();
+              if (openingSeed) {
+                openingSeed.signal.throwIfAborted();
+                openingSeed.signal.addEventListener('abort', interrupt, {
+                  once: true,
+                  signal,
+                });
+              }
+              return openingSeed;
+            });
+            // Bind the peer lifetime while grant confirmation and SSE are
+            // still in progress, including when the response loses its peer.
+            void bootstrap.catch(interrupt);
             const grantSnapshot = await owner.readGrant(
               scope,
               moduleId,
@@ -523,11 +541,6 @@ export function bindEmployeePluginCarrier(
             ]);
             assertOpening();
             if (brandMediaBootstrap) {
-              brandMediaBootstrap.signal.throwIfAborted();
-              brandMediaBootstrap.signal.addEventListener('abort', interrupt, {
-                once: true,
-                signal,
-              });
               await readBrandMediaOpening(
                 brandMediaBootstrap,
                 target,
@@ -628,6 +641,8 @@ export function bindEmployeePluginCarrier(
             previousUse?.abort.abort();
             if (active !== use || !current())
               throw new EmployeePluginUnavailableError();
+          } catch (error) {
+            if (localOpening?.signal.reason !== brandMediaBack) throw error;
           } finally {
             offOpening?.();
             localOpening?.close();

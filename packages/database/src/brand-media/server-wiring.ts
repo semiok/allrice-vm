@@ -1035,6 +1035,7 @@ export async function publishDEntryBrandMediaBootstrap(
                 items,
               }),
               complete: items.length < 12,
+              requiresSourceRecheck: objects.size > 0 || revisions.size > 0,
             },
             root,
           },

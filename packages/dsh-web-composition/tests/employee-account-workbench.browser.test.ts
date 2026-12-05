@@ -77,6 +77,7 @@ import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
   accountSelectReceiptSchema,
+  accountSelectSchema,
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import {
@@ -2723,7 +2724,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .addCookies([
               { name: 'allrice_session', value: token, url: origin },
             ]);
-          const originalWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
           vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://' + workerAddress);
           const revoked = new AbortController();
           const heldAppearance: {
@@ -7720,12 +7720,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       page,
                       brandShortcut,
                     );
+                    const recorded = {
+                      entry,
+                      ...sample,
+                      requests: [...requests],
+                    };
+                    timings.push(recorded);
+                    console.info(
+                      'BrandMedia H3 navigation sample:',
+                      JSON.stringify(recorded),
+                    );
+                    if (brandArtifacts)
+                      await writeFile(
+                        join(brandArtifacts, 'H3-NAVIGATION.json'),
+                        JSON.stringify(timings, null, 2),
+                      );
                     expect(requests).toEqual(['bootstrap']);
                     expect(sample.usableMs).toBeLessThanOrEqual(
                       entry === 'focused' ? 1_200 : 2_000,
                     );
                     expect(sample.shellMs).toBeLessThanOrEqual(200);
-                    timings.push({ entry, ...sample, requests: [...requests] });
                     if (entry === 'focused') expect(page.url()).toBe(before);
                     await page.waitForURL(
                       (url) =>
@@ -7747,11 +7761,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   samples: timings,
                 }),
               );
-              if (brandArtifacts)
-                await writeFile(
-                  join(brandArtifacts, 'H3-NAVIGATION.json'),
-                  JSON.stringify(timings, null, 2),
-                );
 
               await page.setViewportSize({ width: 390, height: 900 });
               await expandSidebar.waitFor();
@@ -8471,22 +8480,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 binding: { revision: binding.revision + 1 },
               });
             },
-          })
-            .catch(async (cause: unknown) => {
-              throw Error(
-                JSON.stringify({
-                  browser: browser?.version(),
-                  ui: await page.locator('body').ariaSnapshot(),
-                  exchanges,
-                  consoleErrors,
-                  errors,
-                }),
-                { cause },
-              );
-            })
-            .finally(() =>
-              vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', originalWorkerUrl),
+          }).catch(async (cause: unknown) => {
+            throw Error(
+              JSON.stringify({
+                browser: browser?.version(),
+                ui: await page.locator('body').ariaSnapshot(),
+                exchanges,
+                consoleErrors,
+                errors,
+              }),
+              { cause },
             );
+          });
           await aiRunner.close();
           brandAi = undefined;
           await enterprise.revoke();
@@ -9316,10 +9321,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await revokedSave.dispose();
           }
 
-          const selections: {
-            selection: { threadId?: string };
-            operationId?: string;
-          }[] = [];
+          const selections: z.infer<typeof accountSelectSchema>[] = [];
           const selectPath = '/api/v1/d-entry/account/select';
           const selectUrl = origin + selectPath;
           const isCreation = (request: PlaywrightRequest) =>
@@ -9632,14 +9634,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await closeTeamGuide();
           await composerTeamState(true).waitFor();
           await clickComposerAndWaitForSave(false);
+          const [creationIntent, recheckIntent] = selections;
+          const navigation = creationIntent?.navigation;
+          expect(navigation).toEqual({
+            connectionId: expect.any(String),
+            sequence: expect.any(Number),
+          });
+          expect(recheckIntent?.navigation).toEqual({
+            connectionId: navigation!.connectionId,
+            sequence: navigation!.sequence + 1,
+          });
           expect(selections).toEqual([
             {
               accountId: state.bootstrap.accountId,
+              navigation,
               selection: { workspaceId, employeeInstanceId },
               operationId: created.threadId,
             },
             {
               accountId: state.bootstrap.accountId,
+              navigation: recheckIntent?.navigation,
               selection: {
                 workspaceId,
                 employeeInstanceId,

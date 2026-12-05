@@ -150,9 +150,8 @@ export function createAccountWorkbenchBrowser(
   }
 
   function publishDirectory(snapshot: AccountDirectory) {
-    if (snapshot.revision < directoryRevision) return false;
     const previous = directoryRevision;
-    directoryRevision = snapshot.revision;
+    directoryRevision = Math.max(previous, snapshot.revision);
     try {
       return directory.publish(snapshot);
     } catch (error) {
@@ -297,11 +296,9 @@ export function createAccountWorkbenchBrowser(
       };
     }
     try {
-      if (await readDirectory(check.signal)) {
-        check.signal.throwIfAborted();
-        signal.throwIfAborted();
-        restoreVisibility?.();
-      }
+      // Status can expose account loss, but only the replacement mux can
+      // restore an interactive document with a current navigation ticket.
+      await readDirectory(check.signal);
     } catch {
       // A new admitted mux projection can restore visibility after a network loss.
     }
@@ -494,8 +491,18 @@ export function createAccountWorkbenchBrowser(
 
   const openBrandMedia: NonNullable<
     EmployeeAccountWorkbenchPort['openBrandMedia']
-  > = async (selection, { calendar, signal: caller }) => {
+  > = async (selection, { calendar, signal: caller, focused }) => {
     if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
+    if (focused) {
+      caller.throwIfAborted();
+      if (!sameSelection(catalogSelection, selection))
+        throw Error('Session unavailable');
+      if (catalogFocus || !hostOwns(selection))
+        await waitForCatalogFocus(syncCatalogSelection(selection), caller);
+      caller.throwIfAborted();
+      if (!sameSelection(catalogSelection, selection) || !hostOwns(selection))
+        throw Error('Session unavailable');
+    }
     const { active, authority, withTicket } = beginSelection(caller);
     const observed = observeSelection(selection, selection.threadId);
     try {
@@ -1226,21 +1233,23 @@ export function createAccountWorkbenchBrowser(
             const frame = accountFrameSchema.parse(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
-            if (frame.type === 'revoked') cancel('denied');
-            else if (publishDirectory(frame.directory)) {
-              const ticket = frame.brandMediaConnectionId;
-              if (
-                !ticket ||
-                (peer.connectionId && peer.connectionId !== ticket)
-              )
-                throw Error('Account connection unavailable');
-              if (peer.controller.signal.aborted || socket !== connecting)
-                return;
-              peer.connectionId = ticket;
-              peer.admit();
-              reconnectCheck?.abort();
-              restoreVisibility?.();
-            }
+            if (frame.type === 'revoked') return cancel('denied');
+            const ticket = frame.brandMediaConnectionId;
+            if (!ticket || (peer.connectionId && peer.connectionId !== ticket))
+              throw Error('Account connection unavailable');
+            // The directory can trail a newer HTTP projection. Its validated
+            // scope still attests to the ticket for this exact physical mux.
+            publishDirectory(frame.directory);
+            if (
+              signal.aborted ||
+              peer.controller.signal.aborted ||
+              socket !== connecting
+            )
+              return;
+            peer.connectionId = ticket;
+            peer.admit();
+            reconnectCheck?.abort();
+            restoreVisibility?.();
           } catch {
             cancel('denied');
           }

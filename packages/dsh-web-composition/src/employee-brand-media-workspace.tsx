@@ -759,9 +759,8 @@ function BrandMediaWorkspaceContent({
   const { month: initialMonth, timezone } = initialCalendar;
   const now = localDate(new Date(), timezone).slice(0, 7);
   const reads = useMemo(
-    () =>
-      createBrandMediaReads(client, panel, { month: initialMonth, timezone }),
-    [client, panel, initialMonth, timezone],
+    () => createBrandMediaReads(client, panel),
+    [client, panel],
   );
   const fileAccess = useBrandMediaFileAccess(panel.signal, panel.returnToChat);
   const [tab, setTab] = useState<Tab>('calendar');

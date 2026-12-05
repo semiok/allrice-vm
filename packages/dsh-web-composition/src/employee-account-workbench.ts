@@ -109,7 +109,11 @@ export interface EmployeeAccountWorkbenchPort {
   ): Promise<string>;
   openBrandMedia?(
     selection: DEntrySelectionInput,
-    options: { calendar: BrandMediaCalendar; signal: AbortSignal },
+    options: {
+      calendar: BrandMediaCalendar;
+      signal: AbortSignal;
+      focused?: true;
+    },
   ): Promise<BrandMediaOpeningSeed>;
   readDelegation?(
     id: string,
@@ -1025,6 +1029,7 @@ export function bindEmployeeAccountWorkbench(
             const seed = await port.openBrandMedia!(view.root.target, {
               calendar,
               signal,
+              focused: true,
             });
             signal.throwIfAborted();
             if (getSelected() !== view || seed.root !== view.root.target)

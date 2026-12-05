@@ -100,12 +100,9 @@ function viewParams(input: View): ResourceParams {
   }
 }
 
-export function createBrandMediaReads(
-  client: Client,
-  panel: BrandMediaPanel,
-  calendar: BrandMediaCalendar,
-) {
+export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
   const { grant, queries, brandMediaBootstrap } = panel;
+  const calendar = brandMediaBootstrap?.calendar;
   const signal = queries
     ? AbortSignal.any([panel.signal, queries.signal])
     : panel.signal;
@@ -193,15 +190,21 @@ export function createBrandMediaReads(
       return fetch(input.view, viewParams(input), reader, async (active) => {
         if (
           calendarSeed &&
+          calendar &&
           input.view === 'calendar' &&
           input.month === calendar.month &&
           input.timezone === calendar.timezone
         ) {
           calendarSeed = false;
           const {
-            calendar: { complete, ...result },
+            calendar: { complete, requiresSourceRecheck, ...result },
           } = await initial();
-          if (complete) return result;
+          if (
+            complete &&
+            (requiresSourceRecheck === false ||
+              (requiresSourceRecheck === undefined && !result.items.length))
+          )
+            return result;
         }
         return client.read(input, active);
       });

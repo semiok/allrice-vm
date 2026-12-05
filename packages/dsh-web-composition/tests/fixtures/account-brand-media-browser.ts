@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { Locator, Page } from 'playwright-core';
+import type { Locator, Page, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import {
   GET as readModules,
@@ -514,6 +514,51 @@ export async function exerciseAccountBrandMedia({
   await shelf.waitFor({ state: 'hidden' });
   const enabledDraft = await editor.innerHTML();
   expect(enabledDraft).toBe(before);
+  // Returning from the shelf's pending main-area shell is a user
+  // cancellation, not a denied grant. Restore the launcher after it unlocks.
+  const resume = Promise.withResolvers<void>();
+  const bootstrap = (url: URL) =>
+    url.pathname ===
+      `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace` &&
+    url.searchParams.get('operation') === 'bootstrap';
+  const hold = async (route: Route) => {
+    await resume.promise;
+    await route.fallback().catch(() => {});
+  };
+  await openShelf();
+  await page.route(bootstrap, hold);
+  const requested = page.waitForRequest(
+    (request) =>
+      request.method() === 'POST' && bootstrap(new URL(request.url())),
+  );
+  void requested.catch(() => {});
+  try {
+    await launch.click();
+    await requested;
+    const shell = page.locator(
+      '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
+    );
+    await shell.waitFor();
+    await capture('h3-waiting-shell');
+    await shell.getByRole('button', { name: '返回聊天' }).click();
+    await shell.waitFor({ state: 'hidden' });
+    await expect
+      .poll(() => launch.evaluate((node) => node === document.activeElement))
+      .toBe(true);
+    expect(
+      await shelf
+        .getByText('暂时无法打开品牌自媒体，请核对当前员工的权限。', {
+          exact: true,
+        })
+        .count(),
+    ).toBe(0);
+    expect(await workspace.count()).toBe(0);
+  } finally {
+    resume.resolve();
+    await page.unroute(bootstrap, hold);
+  }
+  await back.click();
+  expect(await editor.innerHTML()).toBe(before);
   await openFromCatalog(capture);
   const topicsTab = workspace.getByRole('tab', { name: '选题库' });
   const ai = workspace.getByRole('button', {
