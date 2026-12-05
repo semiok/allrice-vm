@@ -36,6 +36,7 @@ window.__ModuleLoader__.load({
       );
       ctx.effect(() => {
         const selections = [];
+        let replacementNavigation;
         const visibleInput = () => {
           const mounted = ctx.sidebarRight.mounted.getSnapshot();
           const binding = mounted && ctx.sessions.binding(mounted);
@@ -99,7 +100,10 @@ window.__ModuleLoader__.load({
             const reply = await ctx.remote.session.modelCatalog();
             return reply.ok;
           },
-          nextSelectionRpc(probeRpc = true) {
+          get replacementNavigationAborted() {
+            return replacementNavigation?.aborted;
+          },
+          nextSelectionRpc(probeRpc = true, replaceNativeNavigation = false) {
             const selection = ctx.get('allriceEmployeeAccountSelection');
             const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
             if (!selection || !port?.antCollab)
@@ -111,6 +115,8 @@ window.__ModuleLoader__.load({
                 if (!current || current.root.target.threadId === previous)
                   return;
                 off();
+                if (replaceNativeNavigation)
+                  replacementNavigation = ctx.layout.beginNavigation();
                 const { target } = current.root;
                 const result = {
                   threadId: target.threadId,

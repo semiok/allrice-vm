@@ -239,7 +239,11 @@ declare global {
       openTerminal(): void;
       cancelNavigation(): void;
       readModelCatalog(): Promise<boolean>;
-      nextSelectionRpc(probeRpc?: boolean): Promise<{
+      replacementNavigationAborted?: boolean;
+      nextSelectionRpc(
+        probeRpc?: boolean,
+        replaceNativeNavigation?: boolean,
+      ): Promise<{
         threadId: string;
         nativeSessionId: string;
         urlThreadId: string | null;
@@ -8022,7 +8026,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'before-receipt',
                 'after-receipt',
                 'new-native-navigation',
+                'selection-handoff',
               ] as const) {
+                const reentrant = stage === 'selection-handoff';
+                const superseded =
+                  reentrant || stage === 'new-native-navigation';
                 await clickSidebarSession(
                   /数据分析.*个工作/,
                   pendingB.threadId,
@@ -8055,12 +8063,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await page.route(bootstrapBrand, holdDispatchedBrand);
                 page.on('request', observeRestore);
                 try {
-                  await page.goBack();
-                  await waitForAccountFixture(
-                    'history has switched addresses to B',
-                    historyB.requested,
-                  );
+                  if (!superseded) {
+                    await page.goBack();
+                    await waitForAccountFixture(
+                      'history has switched addresses to B',
+                      historyB.requested,
+                    );
+                  }
                   await openDetails('数据分析');
+                  if (reentrant)
+                    await page.evaluate(() => {
+                      window.__a6SelectionRpc =
+                        window.__a6Observed!.nextSelectionRpc(false, true);
+                    });
                   await brandShortcut.click();
                   expect(
                     await waitForAccountFixture(
@@ -8068,22 +8083,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       dispatchedBrand.promise,
                     ),
                   ).toBe(200);
-                  expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-                    pendingB.threadId,
-                  );
-                  if (stage !== 'before-receipt') {
+                  if (!reentrant)
+                    expect(
+                      new URL(page.url()).searchParams.get('threadId'),
+                    ).toBe(superseded ? threadId : pendingB.threadId);
+                  if (reentrant) {
+                    expect(
+                      await page.evaluate(() => window.__a6SelectionRpc),
+                    ).toMatchObject({
+                      threadId: pendingB.threadId,
+                      urlThreadId: threadId,
+                    });
+                  } else if (stage !== 'before-receipt') {
                     await waitForAccountFixture(
                       'B mounted with a pending BrandMedia panel',
                       openingPanel.requested,
                     );
                     await waitForFocusedRoot(pendingB);
                   } else expect(await editor(roots[0]!).isVisible()).toBe(true);
-                  const superseded = stage === 'new-native-navigation';
-                  if (superseded)
+                  if (stage === 'new-native-navigation')
                     await page.evaluate(() =>
                       window.__a6Observed!.cancelNavigation(),
                     );
-                  else
+                  else if (!reentrant)
                     await brandOpening
                       .getByRole('button', { name: '返回聊天' })
                       .click();
@@ -8102,6 +8124,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .waitFor();
                     expect(restores).toHaveLength(0);
                   }
+                  if (reentrant)
+                    expect(
+                      await page.evaluate(
+                        () => window.__a6Observed!.replacementNavigationAborted,
+                      ),
+                    ).toBe(false);
                   expect(await brandWorkspace.isVisible()).toBe(false);
                   await closeDetails('数据分析');
                 } finally {

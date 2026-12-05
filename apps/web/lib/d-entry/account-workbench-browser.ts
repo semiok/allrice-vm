@@ -113,7 +113,12 @@ export function createAccountWorkbenchBrowser(
   let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let pendingAddress:
-    | { root: AccountWorkbenchRoot; replace: boolean; expectedHref?: string }
+    | {
+        root: AccountWorkbenchRoot;
+        replace: boolean;
+        expectedHref?: string;
+        recheckAfterReconnect?: true;
+      }
     | undefined;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
@@ -295,6 +300,7 @@ export function createAccountWorkbenchBrowser(
             hostRoot = undefined;
           }
           businessReads = new AbortController();
+          recheckRetainedAddress();
         }
         restoreVisibility = undefined;
       };
@@ -712,6 +718,45 @@ export function createAccountWorkbenchBrowser(
     publishSelectedAddress();
   }
 
+  function restoreSelectedAddress(
+    root: AccountWorkbenchRoot,
+    expectedHref: string,
+    recheckAfterReconnect = false,
+  ) {
+    if (pendingAddress?.root !== root && location.href === expectedHref) {
+      initialRestoration = false;
+      pendingAddress = {
+        root,
+        replace: true,
+        expectedHref,
+        ...(recheckAfterReconnect && { recheckAfterReconnect: true as const }),
+      };
+      if (recheckAfterReconnect) hostRoot = undefined;
+    }
+  }
+
+  function recheckRetainedAddress() {
+    const address = pendingAddress;
+    if (!address?.recheckAfterReconnect) return;
+    const admitted = AbortSignal.any([
+      signal,
+      businessReads.signal,
+      navigationPeer.controller.signal,
+    ]);
+    void (async () => {
+      while (openingThread)
+        await waitForAcknowledgement(openingThread, admitted);
+      if (
+        admitted.aborted ||
+        pendingAddress !== address ||
+        location.href !== address.expectedHref ||
+        knownRoot(catalogSelection) !== address.root
+      )
+        return;
+      await focusSelection(address.root.target);
+    })().catch(() => {});
+  }
+
   async function waitForAcknowledgement(
     acknowledged: Promise<void>,
     caller?: AbortSignal | null,
@@ -973,11 +1018,21 @@ export function createAccountWorkbenchBrowser(
       if (!root) return Promise.reject(Error('Session unavailable'));
       // An ordinary user selection may have mounted before its receipt. Keep
       // its original push/replace decision while the plugin is cancelled.
-      if (pendingAddress?.root !== root && location.href === expectedHref) {
-        initialRestoration = false;
-        pendingAddress = { root, replace: true, expectedHref };
-      }
+      restoreSelectedAddress(root, expectedHref);
       return focusSelection(root.target);
+    },
+    onSelectionRetained(selection, expectedHref, previousAuthority) {
+      if (signal.aborted || !sameSelection(selection, catalogSelection)) return;
+      const root = knownRoot(selection);
+      if (!root) return;
+      restoreSelectedAddress(root, expectedHref, previousAuthority?.aborted);
+      if (
+        businessReads.signal.aborted ||
+        navigationPeer.controller.signal.aborted
+      )
+        return;
+      if (pendingAddress?.recheckAfterReconnect) recheckRetainedAddress();
+      else publishSelectedAddress();
     },
     subscribeFocusFailure(listener) {
       focusFailures.add(listener);

@@ -110,7 +110,7 @@ export interface EmployeePluginCarrier {
       brandMediaBootstrap?: BrandMediaOpeningSeed;
       opening?: BrandMediaOpening;
       launcher?: HTMLElement;
-      onNavigation?(navigation: AbortSignal): void;
+      navigation?: AbortSignal;
     },
   ): Promise<void>;
 }
@@ -550,7 +550,9 @@ export function bindEmployeePluginCarrier(
             if (pending !== attempt || !current())
               throw new EmployeePluginUnavailableError();
             let navigation = bindingNavigation;
-            if (navigation) {
+            if (options?.navigation) {
+              navigation = { signal: options.navigation };
+            } else if (navigation) {
               // A reentrant open shares the signal DSH is already creating.
               await Promise.resolve();
             } else {
@@ -562,8 +564,8 @@ export function bindEmployeePluginCarrier(
                 bindingNavigation = undefined;
               }
             }
-            if (!navigation.signal) throw new EmployeePluginUnavailableError();
-            options?.onNavigation?.(navigation.signal);
+            if (!navigation.signal || navigation.signal.aborted)
+              throw new EmployeePluginUnavailableError();
             const switching =
               active?.registration !== registration || !active.current();
             if (

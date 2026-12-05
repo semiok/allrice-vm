@@ -155,6 +155,12 @@ export interface EmployeeAccountWorkbenchPort {
     selection: DEntrySelectionInput,
     expectedHref: string,
   ): Promise<void> | undefined;
+  /** Reconcile the already displayed root without starting a selection. */
+  onSelectionRetained?(
+    selection: DEntrySelectionInput,
+    expectedHref: string,
+    previousAuthority?: AbortSignal,
+  ): void;
   subscribeFocusFailure?(
     listener: (root: AccountWorkbenchRoot) => void,
   ): () => void;
@@ -460,12 +466,22 @@ export function bindEmployeeAccountWorkbench(
           : port.onSelectionFocused?.(target);
       }
 
+      function retainAddress(
+        target: DEntrySelectionInput,
+        address?: string,
+        previousAuthority?: AbortSignal,
+      ) {
+        if (address !== undefined)
+          port.onSelectionRetained?.(target, address, previousAuthority);
+      }
+
       function commit(
         root: AccountWorkbenchRoot,
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
         current: () => boolean,
         authorized?: () => boolean,
         restoreAddress?: string,
+        continueNavigation?: (navigation: AbortSignal) => void,
       ) {
         if (
           (source === 'plugin' || source === 'restore') &&
@@ -498,6 +514,10 @@ export function bindEmployeeAccountWorkbench(
                 ? port.onSelectionFocused?.(target)
                 : port.onSelectionCommitted?.(target, source !== 'user');
           observeFocus(root, acknowledgement);
+          // Opening the native session consumes its layout signal. Share the
+          // continuation before publishing the new selection to consumers.
+          if (current() && !signal.aborted && activeRoot() === root)
+            continueNavigation?.(native.layout.beginNavigation());
         };
         if (
           selected?.root.signal === root.signal &&
@@ -570,6 +590,7 @@ export function bindEmployeeAccountWorkbench(
           brandMedia?: {
             calendar: BrandMediaCalendar;
             accept(seed: BrandMediaOpeningSeed): void;
+            continueWith(navigation: AbortSignal): void;
           };
         } = {},
       ) {
@@ -654,11 +675,21 @@ export function bindEmployeeAccountWorkbench(
           // Restore the retained root only if a newer navigation hasn't won.
           const stillRetained = () =>
             !active.aborted &&
-            !retainedAuthority?.aborted &&
             request?.controller === current &&
             activeRoot() === retained;
           queueMicrotask(() => {
             if (!stillRetained()) return;
+            if (
+              retainedAuthority?.aborted ||
+              (source === 'restore' && restoreAddress !== undefined)
+            ) {
+              retainAddress(
+                retained.target,
+                restoreAddress,
+                retainedAuthority ?? caller,
+              );
+              return;
+            }
             observeFocus(
               retained,
               restoreFocus(retained.target, restoreAddress),
@@ -677,6 +708,7 @@ export function bindEmployeeAccountWorkbench(
               currentIntent,
               authorized,
               restoreAddress,
+              brandMedia?.continueWith,
             );
             // Consume the grant even if the native catalog went back to pending.
             refreshed = false;
@@ -913,17 +945,17 @@ export function bindEmployeeAccountWorkbench(
             ownsPreflight &&
             !authorized &&
             retainedBeforePreflight &&
-            !brandAuthority?.aborted &&
             (!preflight.signal.aborted || signal.aborted) &&
             orderBeforePreflight === selectionOrder &&
             getSelected() === retainedBeforePreflight &&
             native.layout.panelInfo.getSnapshot().activePanelId ===
               panelBeforePreflight
-          )
-            observeFocus(
-              retainedBeforePreflight.root,
-              restoreFocus(retainedBeforePreflight.root.target, restoreAddress),
-            );
+          ) {
+            const { root } = retainedBeforePreflight;
+            if (brandAuthority?.aborted)
+              retainAddress(root.target, restoreAddress, brandAuthority);
+            else observeFocus(root, restoreFocus(root.target, restoreAddress));
+          }
         }
 
         const matches = (entry: EmployeeAccountActiveRoot | null | undefined) =>
@@ -937,13 +969,13 @@ export function bindEmployeeAccountWorkbench(
           const ownsFocus = () =>
             order === selectionOrder &&
             !active.aborted &&
-            !brandAuthority?.aborted &&
             (!request || request.signal.aborted) &&
             getSelected() === focusedEmployee &&
             (brandMedia !== undefined ||
               port.isHostSelectionCurrent?.(focusedEmployee.root.target) ===
                 true);
-          const stillFocused = () => !signal.aborted && ownsFocus();
+          const stillFocused = () =>
+            !signal.aborted && !brandAuthority?.aborted && ownsFocus();
           if (stillFocused()) {
             if (
               !admission.current() &&
@@ -956,6 +988,7 @@ export function bindEmployeeAccountWorkbench(
             return {
               root: focusedEmployee,
               ...(brandMedia && {
+                brandMediaNavigation: navigation,
                 confirm() {
                   // History may have moved while the previous native view
                   // stayed mounted. Commit its address only after the open.
@@ -968,11 +1001,15 @@ export function bindEmployeeAccountWorkbench(
                       ),
                     );
                 },
-                restore() {
-                  if (ownsFocus())
+                restore(superseded = false) {
+                  if (!ownsFocus()) return;
+                  const { root } = focusedEmployee;
+                  if (superseded || brandAuthority?.aborted)
+                    retainAddress(root.target, restoreAddress, brandAuthority);
+                  else
                     observeFocus(
-                      focusedEmployee.root,
-                      restoreFocus(focusedEmployee.root.target, restoreAddress),
+                      root,
+                      restoreFocus(root.target, restoreAddress),
                     );
                 },
               }),
@@ -991,6 +1028,7 @@ export function bindEmployeeAccountWorkbench(
             (thread) => sessionEmployeeKey(thread) === employeeInstanceId,
           )?.id;
         let brandMediaBootstrap: BrandMediaOpeningSeed | undefined;
+        let brandMediaNavigation: AbortSignal | undefined;
         const pending = select(
           { workspaceId, employeeInstanceId, threadId },
           false,
@@ -1005,6 +1043,9 @@ export function bindEmployeeAccountWorkbench(
                 accept(seed) {
                   brandMediaBootstrap = seed;
                 },
+                continueWith(navigation) {
+                  brandMediaNavigation = navigation;
+                },
               },
             }),
           },
@@ -1014,25 +1055,25 @@ export function bindEmployeeAccountWorkbench(
         const next = getSelected();
         if (!next || !matches(next) || request?.controller !== choosing)
           return null;
-        const isCurrent = () =>
+        const ownsFocus = () =>
           !active.aborted &&
-          !brandAuthority?.aborted &&
           !(brandMedia && pluginPreflight) &&
           request?.controller === choosing &&
           getSelected() === next;
         const rememberSelection = (replace: boolean) => {
-          if (isCurrent())
+          if (!brandAuthority?.aborted && ownsFocus())
             observeFocus(
               next.root,
               port.onSelectionCommitted?.(next.root.target, replace),
             );
         };
-        const restore = () => {
-          if (
-            focused === next ||
-            !isCurrent() ||
-            native.layout.panelInfo.getSnapshot().activePanelId !== null
-          )
+        const restore = (superseded = false) => {
+          if (focused === next || !ownsFocus()) return;
+          if (superseded || brandAuthority?.aborted) {
+            retainAddress(next.root.target, restoreAddress, brandAuthority);
+            return;
+          }
+          if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
             return;
           // The acknowledged target stays open if the earlier root is gone.
           if (!focused || focused.root.signal.aborted) {
@@ -1050,7 +1091,7 @@ export function bindEmployeeAccountWorkbench(
             { workspaceId, employeeInstanceId, threadId },
             false,
             'restore',
-            undefined,
+            brandAuthority,
             { expectedRoot: focused.root, restoreAddress },
           );
         };
@@ -1059,6 +1100,7 @@ export function bindEmployeeAccountWorkbench(
             root: next,
             restore,
             brandMediaBootstrap,
+            brandMediaNavigation,
             confirm: admission
               ? () => {
                   if (!signal.aborted) rememberSelection(false);

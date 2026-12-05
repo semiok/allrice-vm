@@ -173,9 +173,12 @@ export function bindEmployeeDetailPlugins(
   ) => Promise<
     | {
         root: EmployeeAccountActiveRoot;
-        restore?: () => Promise<EmployeeAccountActiveRoot | null> | void;
+        restore?: (
+          superseded?: boolean,
+        ) => Promise<EmployeeAccountActiveRoot | null> | void;
         confirm?: () => void;
         brandMediaBootstrap?: BrandMediaOpeningSeed;
+        brandMediaNavigation?: AbortSignal;
       }
     | null
     | undefined
@@ -569,7 +572,10 @@ export function bindEmployeeDetailPlugins(
       setWorking(true);
       setError('');
       let restoreSelection:
-        (() => Promise<EmployeeAccountActiveRoot | null> | void) | undefined;
+        | ((
+            superseded?: boolean,
+          ) => Promise<EmployeeAccountActiveRoot | null> | void)
+        | undefined;
       try {
         const carrier =
           plugin.id === brand.id
@@ -633,8 +639,10 @@ export function bindEmployeeDetailPlugins(
             : undefined,
           openingBrand && { calendar: openingBrand.calendar },
         );
-        if (plugin.id === brand.id)
+        if (plugin.id === brand.id) {
           restoreSelection = selectedEmployee?.restore;
+          brandNavigation = selectedEmployee?.brandMediaNavigation;
+        }
         if (signal.aborted || selectedEmployee === undefined) return;
         const owns = selectedEmployee?.root;
         if (!owns || owns.signal.aborted || selection.getSnapshot() !== owns)
@@ -648,6 +656,7 @@ export function bindEmployeeDetailPlugins(
           setTeamRoot(owns);
         } else {
           if (!carrier) throw Error('Employee plugin carrier unavailable');
+          if (!brandNavigation || brandNavigation.aborted) return;
           await carrier.open(
             brand.id,
             () =>
@@ -658,9 +667,7 @@ export function bindEmployeeDetailPlugins(
             {
               opening: openingBrand,
               brandMediaBootstrap: selectedEmployee?.brandMediaBootstrap,
-              onNavigation(navigation) {
-                brandNavigation = navigation;
-              },
+              navigation: brandNavigation,
             },
           );
           if (!signal.aborted && selection.getSnapshot() === owns) {
@@ -673,9 +680,7 @@ export function bindEmployeeDetailPlugins(
         if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
       } finally {
         openingBrand?.close();
-        const restored = brandNavigation?.aborted
-          ? undefined
-          : restoreSelection?.();
+        const restored = restoreSelection?.(brandNavigation?.aborted);
         if (restored && openingBrand) {
           const input = new AbortController();
           const stopWaitingForFocus = () => input.abort();

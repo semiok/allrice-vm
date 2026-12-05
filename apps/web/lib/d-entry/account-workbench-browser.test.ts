@@ -1266,6 +1266,57 @@ describe('BrandMedia account navigation', () => {
     );
   });
 
+  it.each([false, true])(
+    'reconciles a retained BrandMedia conversation under a replacement mux (%s restoration in flight)',
+    async (restoring) => {
+      const f = fixture();
+      const opening = f.brand();
+      f.openings[0]!(Response.json(f.result()));
+      await opening;
+      f.focus(f.next);
+      const authority = f.workbench.brandMediaReadAuthority!();
+      const abandoned = restoring
+        ? expect(f.open(f.first, authority, false)).rejects.toMatchObject({
+            name: 'AbortError',
+          })
+        : undefined;
+      const initialRequests = restoring ? [f.first.threadId] : [];
+      f.socket().close(1006);
+      f.workbench.onSelectionRetained!(f.next, location.href, authority);
+      expect(f.pending.map(({ threadId }) => threadId)).toEqual(
+        initialRequests,
+      );
+      expect(history.replaceState).not.toHaveBeenCalled();
+
+      const replacement = f.mux();
+      f.publishMux(replacement, crypto.randomUUID());
+      await vi.waitFor(() =>
+        expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+          ...initialRequests,
+          f.next.threadId,
+        ]),
+      );
+      expect(history.replaceState).not.toHaveBeenCalled();
+      f.pending.at(-1)!.acknowledge();
+      await vi.waitFor(() =>
+        expect(history.replaceState).toHaveBeenCalledOnce(),
+      );
+      if (abandoned) {
+        f.pending[0]!.acknowledge();
+        await abandoned;
+      }
+      expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+      expect(history.pushState).not.toHaveBeenCalled();
+      expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(
+        undefined,
+        '',
+        expect.objectContaining({
+          search: expect.stringContaining(f.next.threadId),
+        }),
+      );
+    },
+  );
+
   it('uses one status read for an undisclosed exact root and never retries via select', async () => {
     const f = fixture(true, false);
     const plugin = f.brand();
