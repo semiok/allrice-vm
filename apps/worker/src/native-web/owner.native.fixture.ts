@@ -831,6 +831,7 @@ export async function setupNativeWebFixture(
                  return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent)) ?? { request };
                },
              }),
+             ...(antCollab && { pinTeamWritePreference: antCollab.pinWritePreference }),
              ...(subagents && { subagentChildEpoch: subagents.childEpoch }),
              ...(subagents && config.modelSelection && {
                async readModel(id, signal) {
