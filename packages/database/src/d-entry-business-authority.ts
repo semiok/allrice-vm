@@ -627,7 +627,11 @@ export async function withDEntryBusinessAuthority<T>(
     active.throwIfAborted();
     return value;
   }
-  if (source.kind !== 'delegation' && source.kind !== 'schedule')
+  if (
+    !liveAttempt &&
+    source.kind !== 'delegation' &&
+    source.kind !== 'schedule'
+  )
     return transaction(authorize);
 
   // A disconnected transaction releases its authority locks even while its

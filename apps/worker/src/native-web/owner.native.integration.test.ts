@@ -850,6 +850,7 @@ it
     'lost finish',
     'lost schedule receipt',
     'unjoined previous writer',
+    'legacy carrier without a receipt',
   ] as const)(
   'rechecks an adopted account model attempt on its original native carrier (%s)',
   { tags: [tag], timeout: 30_000 },
@@ -863,6 +864,8 @@ it
     let replaceProof: ((proof: string) => string) | undefined;
     let dropFinish = 0;
     let dropScheduleReceipt = false;
+    let hideWriteCarrierReceipt = false;
+    let createSchedule = outcome === 'lost schedule receipt';
     const lostScheduleReceipt = Error('Schedule receipt was lost');
     const scheduleReturned = latch();
     const releaseSchedule = latch();
@@ -877,6 +880,9 @@ it
           async (...args) => {
             const reply = await unary(...args);
             if (dropScheduleReceipt && args[0] === 'schedule/delete') {
+              expect(
+                serverResponseSchema.parse(JSON.parse(reply)).result,
+              ).toMatchObject({ ok: true, value: { deleted: true } });
               scheduleReturned.resolve();
               await releaseSchedule.promise;
               dropScheduleReceipt = false;
@@ -907,6 +913,8 @@ it
               purpose?: string;
               action?: string;
             };
+            if (hideWriteCarrierReceipt && body.action === 'open-write-carrier')
+              return null;
             if (body.action === 'finish-first-write' && dropFinish > 0) {
               dropFinish -= 1;
               throw Error('First write finish was lost');
@@ -946,10 +954,27 @@ it
           return;
         }
         expect(request.url).toBe('/v1/stream');
+        const schedule = createSchedule;
+        createSchedule = false;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         for (const frame of [
-          { type: 'text-delta', index: 0, text: 'Fixture reply.' },
-          { type: 'finish', reason: { kind: 'stop' } },
+          schedule
+            ? {
+                type: 'tool-call-delta',
+                index: 0,
+                id: randomUUID(),
+                name: 'schedule_create',
+                argumentsDelta: JSON.stringify({
+                  title: 'Original schedule for a lost receipt',
+                  prompt: 'Synthetic reminder',
+                  after_seconds: 600,
+                }),
+              }
+            : { type: 'text-delta', index: 0, text: 'Fixture reply.' },
+          {
+            type: 'finish',
+            reason: { kind: schedule ? 'tool-calls' : 'stop' },
+          },
         ])
           response.write(JSON.stringify(frame) + '\n');
         response.end();
@@ -1133,7 +1158,8 @@ it
       if (
         outcome === 'lost finish' ||
         outcome === 'lost schedule receipt' ||
-        outcome === 'unjoined previous writer'
+        outcome === 'unjoined previous writer' ||
+        outcome === 'legacy carrier without a receipt'
       ) {
         if (outcome === 'lost finish') {
           dropFinish = 2;
@@ -1141,8 +1167,20 @@ it
             'First write finish was lost',
           );
         } else if (outcome === 'lost schedule receipt') {
+          resume.resolve();
+          await expect(
+            waitForPromptFact(observer.settled, signal),
+          ).resolves.toBe('ended');
+          const catalog = await f.owner.readScheduleCatalog(
+            async (active) => active.throwIfAborted(),
+            signal,
+          );
+          const previous = catalog.find(
+            ({ sessionId: owner }) => owner === sessionId,
+          );
+          if (!previous) throw Error('Missing original native reminder');
+          const schedule = previous.id;
           dropScheduleReceipt = true;
-          const schedule = randomUUID();
           const beforeWrite = f.owner.scheduleWriteGuard(sessionId, [schedule]);
           expect(beforeWrite()).toBe(true);
           const edited = f.owner.runSchedule(
@@ -1169,6 +1207,8 @@ it
           await expect(edited).rejects.toThrow(DEntryScheduleJoinUnknown);
           expect(dropScheduleReceipt).toBe(false);
         } else {
+          hideWriteCarrierReceipt =
+            outcome === 'legacy carrier without a receipt';
           const scope = {
             ...f.scope,
             async launch(

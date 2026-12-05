@@ -43,7 +43,11 @@ export type ModelGatewayOptions = {
     binding: ModelCallBinding,
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
-    dispatch: (document: string, transaction?: Sql) => Promise<void>,
+    dispatch: (
+      document: string,
+      transaction?: Sql,
+      transactionSignal?: AbortSignal,
+    ) => Promise<void>,
   ): Promise<void>;
   prepareReferences?(
     binding: ModelCallBinding,

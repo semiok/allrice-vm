@@ -4414,12 +4414,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it.each(teamReturnRecoveryCases)(
     'coalesces team deliveries and recovers the pending return after %s',
-    verifyTeamReturnRevocation,
+    (revocation) => verifyTeamReturnRevocation(revocation),
+    25_000,
+  );
+
+  it(
+    'keeps Team return model dispatch independent and rejects revoked disclosure through the gateway',
+    () => verifyTeamReturnRevocation('switch-changed', true),
     25_000,
   );
 
   async function verifyTeamReturnRevocation(
     revocation: (typeof teamReturnRecoveryCases)[number],
+    verifyModelWrite = false,
   ) {
     const f = await setup({ thirdEmployee: 'Queue C' });
     await openModelGate();
@@ -4852,7 +4859,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const offered = acceptance(dispatched);
     const received = { ...offered, receiptId: offered.messageId };
     expect(await queue.accepted(host, dispatched, received)).toBe(true);
-    if (revocation === 'switch-changed') {
+    if (verifyModelWrite) {
       // The original A1 preset remains fixed when a user edits employee
       // details. The new model admission reads the current deployment.
       await db`update allrice_employee_instances set revision=revision+1
@@ -4945,7 +4952,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await gateway.close();
         await pool.end({ timeout: 0 });
       }
+      return;
+    }
 
+    if (revocation === 'switch-changed') {
       const history = {
         runId: lead.id,
         preferenceRevision: 1,
@@ -10186,6 +10196,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         };
         let waitForHistory: (() => Promise<void>) | undefined;
         let scheduleRemoved = false;
+        let pendingEdit = false;
         let historyReads = 0;
         const attempt = {
           kind: 'assistant' as const,
@@ -10226,6 +10237,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return waitForHistory
               ? catalog.map((row) => ({ ...row, lastDelivery: newerDelivery }))
               : catalog;
+          },
+          scheduleWriteGuard() {
+            return () => !pendingEdit;
           },
           async readScheduleDelivery() {
             historyReads += 1;
@@ -10345,6 +10359,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           removeSchedule(removed: boolean) {
             scheduleRemoved = removed;
           },
+          markScheduleEdit(pending: boolean) {
+            pendingEdit = pending;
+          },
           historyReads: () => historyReads,
         });
       }
@@ -10415,6 +10432,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(slow.historyReads()).toBe(2);
       slow.removeSchedule(false);
       slow.waitForHistory(undefined);
+      const editing = gatewayDeferred<number>();
+      const releaseEdit = deferred();
+      const edit = pool.begin(async (tx) => {
+        await lockAccountSchedule(
+          tx,
+          slow.call.vm,
+          slow.call.native.sessionId,
+          slow.scheduleId,
+          true,
+        );
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        slow.markScheduleEdit(true);
+        editing.resolve(row!.pid);
+        await releaseEdit.promise;
+      });
+      void edit.catch(() => {});
+      try {
+        const pid = await waitForPromptFact(editing.promise, active);
+        await db`select pg_terminate_backend(${pid})`;
+        await expect(edit).rejects.toMatchObject({
+          code: expect.stringMatching(/^(57P01|CONNECTION_CLOSED)$/),
+        });
+        // The Guest has yet to report the outcome even though PG released
+        // the edit lock. An otherwise valid catalog cannot authorize write.
+        await expect(
+          prepareSchedule(slow.call, active, () => dispatchSchedule()),
+        ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+        expect(writeSchedule).toHaveBeenCalledOnce();
+      } finally {
+        slow.markScheduleEdit(false);
+        releaseEdit.resolve();
+      }
       const atWire = deferred();
       const written = deferred();
       const fenced = prepareSchedule(slow.call, active, () =>

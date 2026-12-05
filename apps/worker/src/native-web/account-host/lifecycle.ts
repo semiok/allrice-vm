@@ -30,7 +30,10 @@ import type { DEntryAccountHostProcessPort } from '../account-host-supervisor.js
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import { readAccountRecoveryPrompt } from '../production-account-recovery.js';
 import { nativeWebLaunchOnGuest, prepareNativeWebLaunch } from '../launch.js';
-import { openNativeWebOwner } from '../owner.js';
+import {
+  NativeAccountWriteCarrierRetired,
+  openNativeWebOwner,
+} from '../owner.js';
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
 import {
   accountEmployeeToolPromptProof,
@@ -161,6 +164,10 @@ export function createAccountHostLifecycle(
       },
       cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
       lifetime: AbortSignal.any([input.lifetime, entry.stop.signal]),
+    }).catch((error: unknown) => {
+      if (error instanceof NativeAccountWriteCarrierRetired)
+        throw new AccountGuestProviderRetired();
+      throw error;
     });
     try {
       const evidence = await call(entry, 'prove', {}, active, owner);

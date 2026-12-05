@@ -475,16 +475,29 @@ export function createModelTurnHandler(
                             )
                           : sendWire(transaction);
                       };
-                      const send = (transaction?: Sql) =>
+                      const send = (
+                        transaction?: Sql,
+                        memorySignal?: AbortSignal,
+                      ) =>
                         references
                           ? references.withCurrent(
-                              active,
+                              memorySignal
+                                ? AbortSignal.any([active, memorySignal])
+                                : active,
                               authority,
                               (joined, referenceSignal) =>
-                                wire(joined ?? transaction, referenceSignal),
+                                wire(
+                                  joined ?? transaction,
+                                  referenceSignal && memorySignal
+                                    ? AbortSignal.any([
+                                        referenceSignal,
+                                        memorySignal,
+                                      ])
+                                    : (referenceSignal ?? memorySignal),
+                                ),
                               transaction,
                             )
-                          : wire(transaction);
+                          : wire(transaction, memorySignal);
                       if (trustedContext === undefined) return send(locked);
                       if (locked || !options.withTrustedContext)
                         throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -492,13 +505,13 @@ export function createModelTurnHandler(
                         binding,
                         active,
                         authority,
-                        (document, transaction) => {
+                        (document, transaction, memorySignal) => {
                           if (
                             document !== trustedContext ||
                             (references && !transaction)
                           )
                             throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                          return send(transaction);
+                          return send(transaction, memorySignal);
                         },
                       );
                     },

@@ -323,50 +323,62 @@ it.each(['different Guest', 'retired route'] as const)(
   },
 );
 
-it('compares even an empty confirmed memory index before the actual socket body', async () => {
-  const f = fixture();
-  delete f.entry.memoryEvidence;
-  let document = '';
-  const reads: string[] = [];
-  const withConfirmedMemory: NativeModelBusinessAdmission['withConfirmedMemory'] =
-    async (active, use) => {
-      active.throwIfAborted();
-      reads.push(document);
-      return use(document, {} as BusinessTransaction);
-    };
-  f.entry.business = { withConfirmedMemory } as NativeModelBusinessAdmission;
+it.each(['changed index', 'lost transaction'] as const)(
+  'protects the actual socket body with an empty confirmed memory index (%s)',
+  async (outcome) => {
+    const f = fixture();
+    delete f.entry.memoryEvidence;
+    let document = '';
+    const reads: string[] = [];
+    const disconnected = new AbortController();
+    const withConfirmedMemory: NativeModelBusinessAdmission['withConfirmedMemory'] =
+      async (active, use) => {
+        active.throwIfAborted();
+        reads.push(document);
+        return use(
+          document,
+          {} as BusinessTransaction,
+          AbortSignal.any([active, disconnected.signal]),
+        );
+      };
+    f.entry.business = { withConfirmedMemory } as NativeModelBusinessAdmission;
 
-  const upstream = await upstreamFixture();
-  cleanup.push(upstream.close);
-  const native = await nativeProviderFixture(upstream.url);
-  cleanup.push(native.close);
-  const transport = createOwnedModelTransport('confirmed-memory-fixture');
-  cleanup.push(transport.close);
-  const store = new FixtureStore();
-  store.beforeStart = async () => {
-    document = 'newly confirmed memory';
-  };
-  const gateway = await gatewayFixture({
-    nextBinding: () => f.call,
-    store,
-    provider: {
-      ...native.provider,
-      fetchOwned: transport.fetchOwned,
-      async assertDispatchCurrent(active) {
-        return { assertCurrent: () => active.throwIfAborted() };
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(native.close);
+    const transport = createOwnedModelTransport('confirmed-memory-fixture');
+    cleanup.push(transport.close);
+    const store = new FixtureStore();
+    store.beforeStart = async () => {
+      if (outcome === 'changed index') document = 'newly confirmed memory';
+      else disconnected.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
+    };
+    const gateway = await gatewayFixture({
+      nextBinding: () => f.call,
+      store,
+      provider: {
+        ...native.provider,
+        fetchOwned: transport.fetchOwned,
+        async assertDispatchCurrent(active) {
+          return { assertCurrent: () => active.throwIfAborted() };
+        },
       },
-    },
-    readTrustedContext: f.readMemoryIndex,
-    async withTrustedContext(call, active, authority, start) {
-      if (!authority) throw Error('Missing dispatch proof');
-      await f.readMemoryIndex(call, active, 'dispatch', { authority, start });
-    },
-  });
-  cleanup.push(gateway.close);
-  await gateway.collect();
-  expect(reads).toEqual(['', 'newly confirmed memory']);
-  expect(upstream.requests).toHaveLength(0);
-  expect([...store.rows.values()]).toMatchObject([
-    { dispatchObserved: false, httpStatus: null, outcome: 'failed' },
-  ]);
-});
+      readTrustedContext: f.readMemoryIndex,
+      async withTrustedContext(call, active, authority, start) {
+        if (!authority) throw Error('Missing dispatch proof');
+        await f.readMemoryIndex(call, active, 'dispatch', { authority, start });
+      },
+    });
+    cleanup.push(gateway.close);
+    await gateway.collect();
+    expect(reads).toEqual([
+      '',
+      outcome === 'changed index' ? 'newly confirmed memory' : '',
+    ]);
+    expect(upstream.requests).toHaveLength(0);
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, httpStatus: null, outcome: 'failed' },
+    ]);
+  },
+);

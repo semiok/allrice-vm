@@ -42,6 +42,7 @@ type MemoryDispatch = {
   start(
     document: string,
     transaction: ReturnType<typeof getDatabase>,
+    transactionSignal?: AbortSignal,
   ): Promise<void>;
 };
 type AdoptedMemoryCall = NativeTurnCall &
@@ -407,11 +408,12 @@ export function createTurnMemoryContext(dependencies: {
         if ((call.provider === 'openai-codex') !== !!codex) return reject();
         await entry.business.withConfirmedMemory(
           active,
-          async (document, tx) => {
+          async (document, tx, transactionSignal) => {
             if (document !== entry.confirmedMemoryDocument) return reject();
             await dispatch.start(
               document,
               tx as unknown as ReturnType<typeof getDatabase>,
+              transactionSignal,
             );
           },
           codex,

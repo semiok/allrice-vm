@@ -109,6 +109,13 @@ export class NativeRootJoinUnknown extends Error {
   }
 }
 
+/** The original account job exited because the wire lane could not be joined. */
+export class NativeAccountWriteCarrierRetired extends PersonVmError {
+  constructor() {
+    super('RUNTIME_NOT_READY');
+  }
+}
+
 type EditorEvidence<T> = (
   profile: DEntryFixedProfileSource,
   models: () => Promise<{ ok: true; value: ModelCatalog }>,
@@ -1473,8 +1480,8 @@ export async function openNativeWebOwner(input: {
           signal,
         ),
       );
-      if (joined === 'false') {
-        const error = new PersonVmError('RUNTIME_NOT_READY');
+      if (joined === 'false' || (joined === null && input.retainedAccountJob)) {
+        const error = new NativeAccountWriteCarrierRetired();
         fenceUnconfirmedAccountWrite(error);
         await joinUnconfirmedAccountWrite();
         throw error;

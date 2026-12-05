@@ -122,7 +122,11 @@ export type NativeModelBusinessAdmission = Readonly<{
   ): Promise<T>;
   withConfirmedMemory<T>(
     signal: AbortSignal,
-    use: (index: string, tx: BusinessTransaction) => Promise<T>,
+    use: (
+      index: string,
+      tx: BusinessTransaction,
+      active: AbortSignal,
+    ) => Promise<T>,
     codex?: ModelDispatchAuthority['codex'],
   ): Promise<T>;
 }>;
@@ -592,7 +596,7 @@ export function createProductionDEntryBusiness(input: {
                 }
               }
               if (codex) await lockNativeMemoryCodexDispatch(tx, codex);
-              return use(index, tx);
+              return use(index, tx, signal);
             },
           ),
       };

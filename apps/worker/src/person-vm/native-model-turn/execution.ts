@@ -1714,6 +1714,8 @@ export function createProductionNativeModelExecution(
                 call.native.sessionId,
                 ids,
               );
+              if (scheduleWriteCurrent?.() === false)
+                throw new AccountAuthorityLeaseBusy();
             }
             const observe = (checking: AbortSignal) => verify(checking, tx);
             await assertOwnerSchedule(
