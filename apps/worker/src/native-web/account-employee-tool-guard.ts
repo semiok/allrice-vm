@@ -2020,6 +2020,7 @@ export function installAccountEmployeeToolGuard(
       )
         throw Error(unavailable);
     }
+    options.brandMedia?.noteTeamProjection(original, projected.request);
     return {
       request: projected.request,
       finalize(final: GenerateOptions) {

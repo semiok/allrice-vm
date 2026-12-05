@@ -98,6 +98,10 @@ export function createAccountBrandMedia(
     write: boolean;
   }>();
   const aiApprovals = new WeakSet<AbortSignal>();
+  const beforeTeam = new WeakMap<
+    GenerateOptions,
+    GenerateOptions['messages']
+  >();
   const listening = new WeakMap<Agent, string>();
   const turns = new WeakMap<
     Agent,
@@ -221,6 +225,10 @@ export function createAccountBrandMedia(
 
   return {
     isAiRoot,
+    noteTeamProjection(input: GenerateOptions, projected: GenerateOptions) {
+      if (input.messages !== projected.messages)
+        beforeTeam.set(projected, input.messages);
+    },
     permitsTool(agent: Agent, name: string) {
       const kind = authority.rootKind?.(agent);
       // Only an admitted BrandMedia model call can produce a page action.
@@ -425,11 +433,14 @@ export function createAccountBrandMedia(
         if (hideVocational) vocationalBlocked.set(request.signal, proof.agent);
         else vocationalBlocked.delete(request.signal);
       }
+      // Team may have removed the only visible BrandMedia call. Use the
+      // pre-projection messages to decide whether to inspect the native log.
+      const historyInput = beforeTeam.get(request) ?? request.messages;
       const history =
         request.sessionId &&
         (automationInputId ||
           request.purpose === 'compaction' ||
-          request.messages.some(
+          historyInput.some(
             (message) =>
               hasBrandCall(message) ||
               ['compact-checkpoint', 'goal', 'schedule'].includes(

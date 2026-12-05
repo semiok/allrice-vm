@@ -302,8 +302,13 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     ).toBe(newGrant);
     grant = null;
     await brand.observe(a, signal);
-    const afterRevocation = await brand.prepare(
+    const projectedByTeam = { ...options, messages: [human] };
+    brand.noteTeamProjection(
       { ...options, messages: [priorCall, priorResult, priorReply, human] },
+      projectedByTeam,
+    );
+    const afterRevocation = await brand.prepare(
+      projectedByTeam,
       joinContextSections,
     );
     expect(afterRevocation.grant).toBeUndefined();
