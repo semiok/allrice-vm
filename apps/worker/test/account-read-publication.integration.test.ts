@@ -20,7 +20,6 @@ import {
   readDEntryDelegationTeam,
 } from '@allrice/database';
 import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
-import postgres from 'postgres';
 import {
   afterAll,
   beforeAll,
@@ -360,11 +359,19 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       'publishes one current result per path after %s',
       async (mode) => {
         const f = await setup();
-        const readDb = postgres(isolated.databaseUrl!, {
-          max: 4,
-          // Exercise a real serialization failure on exact-job reads too.
-          connection: { default_transaction_isolation: 'repeatable read' },
-        });
+        const readDb = database.createDedicatedDatabase(
+          {
+            options: {
+              ...f.db.options,
+              connection: {
+                ...f.db.options.connection,
+                // Exercise a real serialization failure on exact-job reads too.
+                default_transaction_isolation: 'repeatable read',
+              },
+            },
+          },
+          { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1_500 },
+        );
         useDatabase.mockReturnValue(readDb);
         const failures: string[] = [];
         let onConflict: (() => Promise<void>) | undefined;

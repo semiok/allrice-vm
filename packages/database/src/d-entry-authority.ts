@@ -81,7 +81,7 @@ export function createDEntryAuthorityFeed(
   client.on('end', () => lost(Error('D_ENTRY_AUTHORITY_DISCONNECTED')));
   client.on('notification', (message) => {
     if (message.channel === ticketFenceChannel) {
-      if (witness?.marker === message.payload) witness?.observed();
+      if (witness && witness.marker === message.payload) witness.observed();
       return;
     }
     const titleChanged = message.channel === dEntrySessionTitleChannel;
@@ -197,7 +197,7 @@ export function createDEntryAuthorityFeed(
                 await seen;
               } catch (error) {
                 lost(error);
-                throw error;
+                throw unavailable;
               }
               if (failed) throw unavailable;
               if (performance.now() >= expiresAt) {

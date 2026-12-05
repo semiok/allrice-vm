@@ -260,6 +260,7 @@ export async function withDEntryAccountReadPublication<T>(
         check,
         publish(write) {
           check();
+          if (published) throw Error('D_ENTRY_ACCOUNT_READ_ALREADY_PUBLISHED');
           published = true;
           write();
         },

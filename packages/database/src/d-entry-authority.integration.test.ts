@@ -17,7 +17,7 @@ async function withMarkerBarrier(
   const url = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
   assertRuntimeFixtureDatabase(url);
   const schema = 'commit_fence_' + randomUUID().replaceAll('-', '');
-  const db = postgres(url.toString(), { max: 4 });
+  const db = postgres(url.toString(), { max: 4, onnotice: () => {} });
   let feed: ReturnType<typeof createDEntryAuthorityFeed> | undefined;
   let unlock: (() => void) | undefined;
   let writer: Promise<unknown> | undefined;
