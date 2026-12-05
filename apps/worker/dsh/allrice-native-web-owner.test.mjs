@@ -1565,3 +1565,37 @@ it('gives ordinary subagents the authenticated root route or an explicit child p
   );
   expect(read).not.toHaveBeenCalled();
 });
+
+it('reads the current model again for a tool confirmation and propagates carrier denial', async () => {
+  const signal = new globalThis.AbortController().signal;
+  const root = { id: 'root', header: {} };
+  const agent = { session: root };
+  const initial = { provider: 'openai-codex', model: 'initial' };
+  const changed = {
+    provider: 'openai',
+    model: 'changed',
+    reasoningEffort: 'high',
+  };
+  const failure = Error('Account model carrier disconnected');
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(initial)
+    .mockResolvedValueOnce(changed)
+    .mockRejectedValueOnce(failure);
+  const request = managedModelRequest(
+    selectScopedModel,
+    [],
+    initial,
+    signal,
+    read,
+  );
+  const config = async () => ({ ...initial, reasoningEffort: 'medium' });
+  const call = (step) => request({ agent, signal, turn: 1, step }, config);
+
+  await expect(call(1)).resolves.toEqual(await config());
+  await expect(call(2)).resolves.toEqual(changed);
+  await expect(call(2)).rejects.toBe(failure);
+  expect(read.mock.calls).toEqual(
+    Array.from({ length: 3 }, () => [root.id, signal]),
+  );
+});

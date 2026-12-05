@@ -85,6 +85,33 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     unregister();
     expect(ctx.tools.get('update_goal', agent)).toBeUndefined();
 
+    const { managedModelPrompt } = await import(
+      new URL('../../dsh/allrice-native-web-owner.mjs', import.meta.url).href
+    );
+    const deniedRoute = Error('Account route revoked');
+    const readRoute = vi.fn(async () => {
+      throw deniedRoute;
+    });
+    const stopModel = ctx.on(
+      'system-prompt/assemble',
+      managedModelPrompt(
+        (...args: unknown[]) => args[2],
+        [],
+        { provider: 'openai-codex', model: 'fixture' },
+        signal,
+        readRoute,
+      ),
+      { global: true, prepend: true },
+    );
+    try {
+      native.emit('agent/inbox/claimed', { message, turn: 1 });
+      await expect(assemble()).rejects.toBe(deniedRoute);
+      expect(readRoute).toHaveBeenCalledOnce();
+      expect(ctx.tools.get('update_goal', agent)).toBeUndefined();
+    } finally {
+      stopModel();
+    }
+
     native.emit('agent/inbox/claimed', { message, turn: 1 });
     const assembly = await assemble();
     expect(assembly.tools.map(({ name }) => name).sort()).toEqual([

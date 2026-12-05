@@ -165,6 +165,73 @@ const accountReverse = {
   egressCapability: 'fixture',
 };
 
+it('keeps plain, exact peers and vocational reads separate at the same root and turn signal', async () => {
+  const lifetime = new AbortController().signal;
+  const signal = new AbortController().signal;
+  const id = 'native-session';
+  const peer = '0ab02cc2-4663-4d7e-90e6-477f958193a0';
+  const other = '8094952c-53f5-4b16-8c89-af4ded20902f';
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async (_url, request) => {
+      const { args } = JSON.parse(String(request?.body));
+      return Response.json({
+        binding: { nativeSessionId: id },
+        peerEmployeeIds: args.peers ?? [],
+        ...(args.vocational && { vocational: ['market_quote'] }),
+      });
+    });
+  try {
+    const read = (peers?: readonly string[], vocational?: true) =>
+      readAccountGuestSessionBinding(
+        accountReverse,
+        lifetime,
+        id,
+        signal,
+        peers,
+        vocational,
+      );
+    const result = await Promise.all([
+      read(),
+      read([]),
+      read([peer]),
+      read([other]),
+      read(undefined, true),
+      read([peer], true),
+    ]);
+    expect(
+      send.mock.calls.map(
+        ([, request]) => JSON.parse(String(request?.body)).args,
+      ),
+    ).toEqual([
+      { id },
+      { id, peers: [] },
+      { id, peers: [peer] },
+      { id, peers: [other] },
+      { id, vocational: true },
+      { id, peers: [peer], vocational: true },
+    ]);
+    expect(result.map((value) => value?.peerEmployeeIds)).toEqual([
+      [],
+      [],
+      [peer],
+      [other],
+      [],
+      [peer],
+    ]);
+    expect(result.map((value) => value?.tools)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      ['market_quote'],
+      ['market_quote'],
+    ]);
+  } finally {
+    send.mockRestore();
+  }
+});
+
 it('releases account read listeners and preserves the exact Guest or caller abort', async () => {
   const guest = new AbortController();
   const caller = new AbortController();
