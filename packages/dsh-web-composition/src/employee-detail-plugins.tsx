@@ -565,6 +565,7 @@ export function bindEmployeeDetailPlugins(
       const caller = AbortSignal.any([lifetime, attempt.controller.signal]);
       let signal = caller;
       let openingBrand: BrandMediaOpening | undefined;
+      let brandNavigation: AbortSignal | undefined;
       setWorking(true);
       setError('');
       let restoreSelection:
@@ -657,6 +658,9 @@ export function bindEmployeeDetailPlugins(
             {
               opening: openingBrand,
               brandMediaBootstrap: selectedEmployee?.brandMediaBootstrap,
+              onNavigation(navigation) {
+                brandNavigation = navigation;
+              },
             },
           );
           if (!signal.aborted && selection.getSnapshot() === owns) {
@@ -669,7 +673,9 @@ export function bindEmployeeDetailPlugins(
         if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
       } finally {
         openingBrand?.close();
-        const restored = restoreSelection?.();
+        const restored = brandNavigation?.aborted
+          ? undefined
+          : restoreSelection?.();
         if (restored && openingBrand) {
           const input = new AbortController();
           const stopWaitingForFocus = () => input.abort();

@@ -1016,6 +1016,8 @@ export function bindEmployeeAccountWorkbench(
           return null;
         const isCurrent = () =>
           !active.aborted &&
+          !brandAuthority?.aborted &&
+          !(brandMedia && pluginPreflight) &&
           request?.controller === choosing &&
           getSelected() === next;
         const rememberSelection = (replace: boolean) => {

@@ -113,7 +113,12 @@ export function createAccountWorkbenchBrowser(
   let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let pendingAddress:
-    | { root: AccountWorkbenchRoot; replace: boolean; expectedHref?: string }
+    | {
+        root: AccountWorkbenchRoot;
+        replace: boolean;
+        expectedHref?: string;
+        focus?: AbortSignal;
+      }
     | undefined;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
@@ -161,9 +166,15 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  function currentPendingAddress() {
+    if (pendingAddress?.focus?.aborted) pendingAddress = undefined;
+    return pendingAddress;
+  }
+
   function publishSelectedAddress() {
-    if (signal.aborted || !pendingAddress) return;
-    const { root, replace, expectedHref } = pendingAddress;
+    const address = currentPendingAddress();
+    if (signal.aborted || !address) return;
+    const { root, replace, expectedHref } = address;
     if (!sameSelection(root.target, catalogSelection) || hostRoot !== root)
       return;
     if (knownRoot(root.target) !== root) return;
@@ -669,12 +680,8 @@ export function createAccountWorkbenchBrowser(
           // The current navigation and its scoped reads share this rejection
           // until the user chooses a session again.
           catalogFocus.failed = true;
+          if (pendingAddress?.focus === stop.signal) pendingAddress = undefined;
           if (!(error instanceof DOMException && error.name === 'AbortError')) {
-            if (
-              pendingAddress &&
-              sameSelection(pendingAddress.root.target, selection)
-            )
-              pendingAddress = undefined;
             if (expected && expected === knownRoot(selection))
               focusFailures.forEach((listener) => listener(expected));
           }
@@ -698,7 +705,11 @@ export function createAccountWorkbenchBrowser(
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
     if (!hostOwns(selection) || catalogFocus) {
-      const confirmation = waitForCatalogFocus(syncCatalogSelection());
+      const focus = syncCatalogSelection();
+      const address = currentPendingAddress();
+      if (address && address.root === focus.expected && !address.focus)
+        address.focus = focus.stop.signal;
+      const confirmation = waitForCatalogFocus(focus);
       void confirmation.catch(() => {});
       return confirmation;
     }
@@ -966,7 +977,10 @@ export function createAccountWorkbenchBrowser(
       if (!root) return Promise.reject(Error('Session unavailable'));
       // An ordinary user selection may have mounted before its receipt. Keep
       // its original push/replace decision while the plugin is cancelled.
-      if (pendingAddress?.root !== root && location.href === expectedHref) {
+      if (
+        currentPendingAddress()?.root !== root &&
+        location.href === expectedHref
+      ) {
         initialRestoration = false;
         pendingAddress = { root, replace: true, expectedHref };
       }

@@ -7952,7 +7952,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       await closeDetails('数据分析');
                       await previousSelection.close();
                       await waitForFocusedRoot(pendingB);
-                      onlyOriginalHistory();
+                      expect(ordinary, outcome).toEqual([
+                        threadId,
+                        pendingB.threadId,
+                      ]);
+                      expect(selectOnHost).toHaveBeenCalledExactlyOnceWith(
+                        expect.objectContaining({
+                          threadId: pendingB.threadId,
+                        }),
+                      );
                     } finally {
                       await held.release();
                       await checks.close();
@@ -8010,7 +8018,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               // History already points at B when the BrandMedia intent
               // captures A. Return both before and after B's native mount.
-              for (const afterReceipt of [false, true]) {
+              for (const stage of [
+                'before-receipt',
+                'after-receipt',
+                'new-native-navigation',
+              ] as const) {
                 await clickSidebarSession(
                   /数据分析.*个工作/,
                   pendingB.threadId,
@@ -8025,13 +8037,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const openingPanel = await holdBrandPanelOpening(
                   pendingB.employeeInstanceId,
                 );
+                const restores: string[] = [];
+                const observeRestore = (request: PlaywrightRequest) => {
+                  if (
+                    request.method() === 'POST' &&
+                    request.url() === selectUrl &&
+                    request.postDataJSON().selection.threadId === threadId
+                  )
+                    restores.push(request.url());
+                };
                 const holdDispatchedBrand = async (route: Route) => {
                   const response = await route.fetch();
                   dispatchedBrand.resolve(response.status());
-                  if (!afterReceipt) await lateBrand.promise;
+                  if (stage === 'before-receipt') await lateBrand.promise;
                   await route.fulfill({ response }).catch(() => {});
                 };
                 await page.route(bootstrapBrand, holdDispatchedBrand);
+                page.on('request', observeRestore);
                 try {
                   await page.goBack();
                   await waitForAccountFixture(
@@ -8049,23 +8071,41 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                     pendingB.threadId,
                   );
-                  if (afterReceipt) {
+                  if (stage !== 'before-receipt') {
                     await waitForAccountFixture(
                       'B mounted with a pending BrandMedia panel',
                       openingPanel.requested,
                     );
                     await waitForFocusedRoot(pendingB);
                   } else expect(await editor(roots[0]!).isVisible()).toBe(true);
-                  await brandOpening
-                    .getByRole('button', { name: '返回聊天' })
-                    .click();
+                  const superseded = stage === 'new-native-navigation';
+                  if (superseded)
+                    await page.evaluate(() =>
+                      window.__a6Observed!.cancelNavigation(),
+                    );
+                  else
+                    await brandOpening
+                      .getByRole('button', { name: '返回聊天' })
+                      .click();
+                  await brandOpening.waitFor({ state: 'hidden' });
                   await page.waitForURL(
-                    (url) => url.searchParams.get('threadId') === threadId,
+                    (url) =>
+                      url.searchParams.get('threadId') ===
+                      (superseded ? pendingB.threadId : threadId),
                   );
-                  await waitForFocusedRoot(directory.roots[0]!);
+                  await waitForFocusedRoot(
+                    superseded ? pendingB : directory.roots[0]!,
+                  );
+                  if (superseded) {
+                    await brandShortcut
+                      .and(page.locator('[aria-disabled="false"]'))
+                      .waitFor();
+                    expect(restores).toHaveLength(0);
+                  }
                   expect(await brandWorkspace.isVisible()).toBe(false);
                   await closeDetails('数据分析');
                 } finally {
+                  page.off('request', observeRestore);
                   lateBrand.resolve();
                   await page.unroute(bootstrapBrand, holdDispatchedBrand);
                   await openingPanel.release();

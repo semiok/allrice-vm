@@ -110,6 +110,7 @@ export interface EmployeePluginCarrier {
       brandMediaBootstrap?: BrandMediaOpeningSeed;
       opening?: BrandMediaOpening;
       launcher?: HTMLElement;
+      onNavigation?(navigation: AbortSignal): void;
     },
   ): Promise<void>;
 }
@@ -562,6 +563,7 @@ export function bindEmployeePluginCarrier(
               }
             }
             if (!navigation.signal) throw new EmployeePluginUnavailableError();
+            options?.onNavigation?.(navigation.signal);
             const switching =
               active?.registration !== registration || !active.current();
             if (

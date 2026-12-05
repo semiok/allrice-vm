@@ -1231,6 +1231,41 @@ describe('BrandMedia account navigation', () => {
     },
   );
 
+  it('replaces the interrupted address instead of replaying a superseded ordinary push', async () => {
+    const f = fixture();
+    const ordinary = f.commit(f.next);
+    const ordinaryAborted = expect(ordinary).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    location.search = '?threadId=' + f.first.threadId;
+    const back = f.open(f.first, new AbortController().signal, false);
+    const backAborted = expect(back).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(f.pending[0]!.signal.aborted).toBe(true);
+    const restored = f.workbench.onSelectionRestored!(f.next, location.href);
+    expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+      f.next.threadId,
+      f.first.threadId,
+      f.next.threadId,
+    ]);
+    f.pending[0]!.acknowledge();
+    f.pending[1]!.acknowledge();
+    await Promise.all([ordinaryAborted, backAborted]);
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(history.replaceState).not.toHaveBeenCalled();
+    f.pending[2]!.acknowledge();
+    await restored;
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      '',
+      expect.objectContaining({
+        search: expect.stringContaining(f.next.threadId),
+      }),
+    );
+  });
+
   it('uses one status read for an undisclosed exact root and never retries via select', async () => {
     const f = fixture(true, false);
     const plugin = f.brand();
