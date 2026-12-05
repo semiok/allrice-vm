@@ -757,6 +757,7 @@ function BrandMediaWorkspaceContent({
     () => panel.brandMediaBootstrap?.calendar ?? brandMediaInitialCalendar(),
   );
   const { month: initialMonth, timezone } = initialCalendar;
+  const now = localDate(new Date(), timezone).slice(0, 7);
   const reads = useMemo(
     () =>
       createBrandMediaReads(client, panel, { month: initialMonth, timezone }),

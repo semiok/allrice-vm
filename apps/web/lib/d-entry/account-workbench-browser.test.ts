@@ -277,10 +277,13 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
   );
   const brandCalendar = { month: '2026-12', timezone: 'UTC' };
   const connectionId = crypto.randomUUID();
-  const mux = () =>
-    profileTransport.transport.createWebSocket(
+  function mux() {
+    const socket = profileTransport.transport.createWebSocket(
       'wss://example.test/api/remote.mux',
     );
+    if (!(socket instanceof WebSocket)) throw Error('Missing browser socket');
+    return socket;
+  }
   function publishMux(
     socket: WebSocket,
     id = connectionId,
@@ -341,6 +344,9 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     openings,
     connectionId,
     result,
+    projectOnStatus(roots: AccountBootstrap['directory']['roots']) {
+      latestDirectory = directoryAt(latestDirectory.revision + 1, roots);
+    },
     brandCalendar,
     brand: (target = next, signal = new AbortController().signal) =>
       workbench.openBrandMedia!(selection(target), {
@@ -1103,19 +1109,22 @@ describe('BrandMedia account navigation', () => {
     const socket = f.mux();
     expect(new URL(socket.url).searchParams.get('brandMedia')).toBe('1');
     expect(f.requests).toEqual([]);
+    await f.publishDirectory([f.first, f.next]);
+    expect(f.pending).toEqual([]);
     f.publishMux(socket);
     await vi.waitFor(() => expect(f.pending).toHaveLength(1));
-    f.pending[0]!.acknowledge();
+    f.pending[0]!.acknowledge(f.next.threadId, 2);
     await expect(pending).resolves.toBe(f.next.threadId);
     f.focus(f.next);
     active.abort();
     f.publishMux(socket);
     const plugin = f.brand();
-    expect(f.requests.map(({ body }) => body.navigation)).toEqual([
+    const navigation = f.requests.filter(({ body }) => body.navigation);
+    expect(navigation.map(({ body }) => body.navigation)).toEqual([
       { connectionId: f.connectionId, sequence: 1 },
       { connectionId: f.connectionId, sequence: 2 },
     ]);
-    expect(f.requests[1]?.headers.get('x-allrice-expected-session-id')).toBe(
+    expect(navigation[1]?.headers.get('x-allrice-expected-session-id')).toBe(
       f.workbench.loginSessionId,
     );
     f.openings[0]!(Response.json(f.result()));
@@ -1137,6 +1146,19 @@ describe('BrandMedia account navigation', () => {
       f.requests.map(({ path }) => path.split('?')[0]?.split('/').at(-1)),
     ).toEqual(['workspace', 'status']);
     expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(false);
+  });
+
+  it('recognizes a newly projected exact root solely from status, without selecting it again', async () => {
+    const f = fixture(true, false);
+    const plugin = f.brand();
+    f.projectOnStatus([f.first, f.next]);
+    f.openings[0]!(Response.json(f.result()));
+    const seed = await plugin;
+    expect(seed.root).toBe(f.workbench.getDirectory()?.roots[1]?.target);
+    expect(
+      f.requests.map(({ path }) => path.split('?')[0]?.split('/').at(-1)),
+    ).toEqual(['workspace', 'status']);
+    expect(history.pushState).not.toHaveBeenCalled();
   });
 
   it('discards an old peer receipt and starts numbering again on the new peer', async () => {

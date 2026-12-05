@@ -4572,9 +4572,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await captureNewSessionGuide(page, browser.version(), 'apps');
           await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
           const brandExample = page.getByRole('dialog', { name: '品牌自媒体' });
+          const firstBrandBootstrap = page.waitForResponse(
+            (reply) =>
+              reply.request().method() === 'POST' &&
+              new URL(reply.url()).searchParams.get('operation') ===
+                'bootstrap',
+          );
+          void firstBrandBootstrap.catch(() => {});
           await brandExample
             .getByRole('button', { name: '打开品牌自媒体' })
             .click();
+          const firstBrandReply = await firstBrandBootstrap;
+          expect(firstBrandReply.status(), await firstBrandReply.text()).toBe(
+            200,
+          );
           const brandWorkspace = page.locator('[data-employee-brand-media]');
           const brandOpening = page.locator(
             '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
