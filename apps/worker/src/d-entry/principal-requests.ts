@@ -673,6 +673,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   nativeSessionId: string,
                   effect: 'read' | 'write',
                   active: AbortSignal,
+                  catalogLifetime?: AbortSignal,
                 ) => {
                   if (!pin) throw denied();
                   const resource = await resolveDEntryNativeResource({
@@ -680,6 +681,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                     owner: catalog.owner,
                     nativeSessionId,
                     signal: active,
+                    catalogLifetime,
                     root: deps.root,
                   });
                   if (
@@ -694,9 +696,13 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                 const readNativeRoot = async (
                   nativeSessionId: string,
                   active: AbortSignal,
+                  catalogLifetime = active,
                 ) => {
                   await assertCurrent(active);
-                  const sessions = await catalog.owner.readSessions(active);
+                  active.throwIfAborted();
+                  const sessions =
+                    await catalog.owner.readSessions(catalogLifetime);
+                  active.throwIfAborted();
                   if (!sessions.ok) throw denied();
                   const items = sessions.value.items;
                   const entries = new Map(
@@ -928,7 +934,8 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   },
                   async authorizeFollow(nativeSessionId, active) {
                     const checking = AbortSignal.any([lifetime, active]);
-                    // Drain dispatched catalog work before retiring this page.
+                    // Cancel permission checks with the opening and drain any
+                    // dispatched catalog read before retiring the page.
                     const recheck = await ownThreadWork(async () => {
                       checking.throwIfAborted();
                       // A native create/fork can keep the current page scope.
@@ -943,12 +950,18 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                         const root = await readNativeRoot(
                           nativeSessionId,
                           checking,
+                          lifetime,
                         );
                         registered = registeredRoots.get(root.sessionId);
                       }
                       const threadId = registered?.identity.threadId;
                       if (!registered || !threadId) {
-                        await authorize(nativeSessionId, 'read', checking);
+                        await authorize(
+                          nativeSessionId,
+                          'read',
+                          checking,
+                          lifetime,
+                        );
                         return;
                       }
                       const registeredPin = async (caller: AbortSignal) => {
@@ -968,6 +981,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                         nativeSessionId,
                         owner: catalog.owner,
                         signal: checking,
+                        catalogLifetime: lifetime,
                         root: (_context, _selection, options) =>
                           registeredPin(options?.signal ?? checking),
                       });

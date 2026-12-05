@@ -312,17 +312,19 @@ export async function fixture(
     roots.set(root.thread.id, root.rootNativeSessionId);
     registeredRoots.set(root.thread.id, root);
   };
-  const selectedRoot = vi.fn(async (_context: unknown, selection: unknown) => {
-    const root = await f.root();
-    const identity = selectionIdentity(selection);
-    return (
-      registeredRoots.get(identity.threadId!) ?? {
-        ...root,
-        identity,
-        rootNativeSessionId: roots.get(identity.threadId!)!,
-      }
-    );
-  });
+  const selectedRoot = vi.fn<DEntryHttpDependencies['root']>(
+    async (_context, selection) => {
+      const root = await f.root();
+      const identity = selectionIdentity(selection);
+      return (
+        registeredRoots.get(identity.threadId!) ?? {
+          ...root,
+          identity,
+          rootNativeSessionId: roots.get(identity.threadId!)!,
+        }
+      );
+    },
+  );
   let pinned = !newRoot;
   const prepareEditorRoot = vi.fn(async () => {
     pinned = true;
