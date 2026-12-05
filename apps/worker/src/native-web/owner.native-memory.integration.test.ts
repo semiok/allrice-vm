@@ -69,9 +69,10 @@ import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 
 const cli = process.env.ALLRICE_NATIVE_WEB_TEST_CLI;
 const recallCode = 'QA-MEMORY-WILLOW-61';
+const casualPrompt = '今天 btc 大跌，我惨了';
 const candidate = {
   summary: 'Keep the isolated acceptance note',
-  details: 'Recall code: ' + recallCode,
+  details: `Recall code: ${recallCode}\nThis is a confirmed acceptance note.`,
 };
 const confirmed = {
   summary: 'Previously confirmed for this employee',
@@ -455,7 +456,9 @@ it.skipIf(
         const issued = await publication.root(context, rootInput, signal);
         expect(firstStep).toBe(receipt.origin.originalExecutionId);
         indexDocument = issued.memoryIndexDocument;
-        expect(indexDocument).toContain(confirmed.summary);
+        expect(indexDocument).toContain(
+          `[1] ${confirmed.summary}\n  说明: ${confirmed.details}`,
+        );
         expect(
           await bindNativeMemoryExecutionRef(
             receipt,
@@ -1214,18 +1217,26 @@ it.skipIf(
       let upstreamCalls = 0;
       const upstream = await responsesFixture({
         codex: true,
-        tools: (count) => count === 1,
+        tools: (count) => count === 2,
         toolCall: { name: 'mcp__allrice__memory_read', args: { number: 1 } },
         responseText: (count) =>
-          count === 1 ? 'Reading the note.' : recallCode,
+          count === 1
+            ? 'That sounds rough.'
+            : count === 2
+              ? 'Reading the note.'
+              : recallCode,
         onRequestBody(body, encoding) {
           const wire = (
             encoding === 'zstd' ? zstdDecompressSync(body) : body
           ).toString();
           const request = JSON.parse(wire);
           expect(request).toMatchObject({ model: modelName });
-          expect(wire).toContain(candidate.summary);
-          if (++upstreamCalls === 1) {
+          expect(wire).toContain(`[1] ${candidate.summary}（有说明）`);
+          expect(wire).toContain(`  说明: ${confirmed.details}`);
+          expect(wire).toContain('only for marked, relevant now, unread here');
+          const count = ++upstreamCalls;
+          if (count === 1) expect(wire).toContain(casualPrompt);
+          if (count <= 2) {
             expect(wire).not.toContain(recallCode);
           } else {
             expect(request.input).toEqual(
@@ -1456,58 +1467,66 @@ it.skipIf(
         }
         response.end();
       };
-      const recallPrompt = {
-        threadId: recallThread.id,
-        sessionId: recallId,
-        runId: randomUUID(),
-        requestId: randomUUID(),
-        rootOriginDigest: recallPin.rootOriginDigest,
-        turn: deferredPromptFact<number>(),
-      };
-      recall.current = recallPrompt;
-      await expect(
-        recallScope.invoke(
-          {
-            endpoint: 'session/prompt',
-            scopeId: recallScopeId,
-            args: Native.methods['session/prompt']
-              .input({ strict: true })
-              .create()
-              .parse({
-                request: {
-                  sessionId: recallId,
-                  requestId: recallPrompt.requestId,
-                  content: [
-                    { type: 'text', text: 'What recall code did I confirm?' },
-                  ],
-                  mode: 'queue',
-                },
-              }),
-          },
+      async function sendRecallThreadPrompt(text: string) {
+        const prompt = {
+          threadId: recallThread.id,
+          sessionId: recallId,
+          runId: randomUUID(),
+          requestId: randomUUID(),
+          rootOriginDigest: recallPin.rootOriginDigest,
+          turn: deferredPromptFact<number>(),
+        };
+        recall.binding = undefined;
+        recall.memory = undefined;
+        recall.current = prompt;
+        await expect(
+          recallScope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId: recallScopeId,
+              args: Native.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId: recallId,
+                    requestId: prompt.requestId,
+                    content: [{ type: 'text', text }],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            signal,
+          ),
+        ).resolves.toMatchObject({ value: { accepted: true } });
+        const turn = await waitForPromptFact(
+          Promise.race([prompt.turn.promise, error.promise]),
           signal,
-        ),
-      ).resolves.toMatchObject({ value: { accepted: true } });
-      const recallTurn = await waitForPromptFact(
-        Promise.race([recallPrompt.turn.promise, error.promise]),
-        signal,
-      );
-      await expect(
-        owner.waitNativeTurnEnd(
-          context,
-          { kind: 'session', sessionId: recallId },
-          recallTurn,
-          signal,
-        ),
-      ).resolves.toMatchObject({ reason: 'completed' });
-      expect(upstream.requests).toHaveLength(2);
-      // The initial gateway check and one seal read reached the actual Guest.
-      // A wrapper that drops prepareSeal would add a third read here.
-      expect(sealReads).toEqual([2, 2]);
+        );
+        await expect(
+          owner.waitNativeTurnEnd(
+            context,
+            { kind: 'session', sessionId: recallId },
+            turn,
+            signal,
+          ),
+        ).resolves.toMatchObject({ reason: 'completed' });
+        // The gateway check and seal read each reach the actual Guest.
+        // A wrapper that drops prepareSeal adds a third read.
+        expect(sealReads).toEqual(upstream.requests.map(() => 2));
+        const [budget] = await db`
+          select state from allrice_employee_memory_contexts
+          where budget_ref=${prompt.runId}`;
+        return budget?.state;
+      }
+      const casualBudget = await sendRecallThreadPrompt(casualPrompt);
+      expect(casualBudget).toMatchObject({ toolReads: 0 });
+      expect(upstream.requests).toHaveLength(1);
+      expect(
+        await sendRecallThreadPrompt('What recall code did I confirm?'),
+      ).toMatchObject({ toolReads: 1 });
+      expect(upstream.requests).toHaveLength(3);
       expect(recallBrandGrantReads).toBeGreaterThan(0);
-      const [recallBudget] = await db`
-        select state from allrice_employee_memory_contexts
-        where budget_ref=${recallPrompt.runId}`;
-      expect(recallBudget?.state).toMatchObject({ toolReads: 1 });
       const transcript = recallScope.stream(
         {
           endpoint: 'session/follow',
@@ -1546,8 +1565,9 @@ it.skipIf(
       } finally {
         await transcript.close();
       }
-      expect(wireGrants).toBe(3);
+      expect(wireGrants).toBe(4);
       expect([...gateway.store.rows.values()]).toMatchObject([
+        { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
         { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
         { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
       ]);

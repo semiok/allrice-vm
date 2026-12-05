@@ -207,13 +207,9 @@ async function currentPairs(
       return unavailable();
     return parsed.data;
   });
-  const items = pairs.map((pair) => ({
-    summary: pair.summary,
-    hasDetails: pair.details !== null,
-  }));
   const matches = issuing
-    ? renderNativeMemoryIndexV2(items) === document
-    : matchesStoredNativeMemoryIndexV2(items, document);
+    ? renderNativeMemoryIndexV2(pairs) === document
+    : matchesStoredNativeMemoryIndexV2(pairs, document);
   if (!matches) return unavailable();
   return pairs;
 }

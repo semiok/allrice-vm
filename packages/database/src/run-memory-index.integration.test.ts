@@ -217,8 +217,8 @@ suite(
         JSON.parse(documents.persona.slice('# 人设\n'.length)).source,
       ).toEqual(saved!.execution_snapshot.persona.source);
       expect(Buffer.byteLength(documents.persona)).toBeLessThanOrEqual(16384);
-      expect(JSON.stringify(saved!.prompt_snapshot)).not.toContain(
-        defaultPair.details,
+      expect(documents.memory).toContain(
+        `[1] ${defaultPair.summary}\n  说明: ${defaultPair.details}`,
       );
       expect(saved!.memory_context_state.pins).toEqual([
         {
@@ -352,7 +352,9 @@ suite(
       const pair = { summary: '🧑'.repeat(40), details: '🧑'.repeat(2000) };
       const f = await setup(Array.from({ length: 100 }, () => pair));
       expect(f.projection.memoryContextStateV2.pins).toHaveLength(100);
-      expect(f.projection.memoryContextStateV2.initial.bytes).toBe(18303);
+      expect(
+        f.projection.memoryContextStateV2.initial.bytes,
+      ).toBeLessThanOrEqual(18_303);
       expect(f.projection.employeeDocuments.memory).toContain(
         `[100] ${pair.summary}（有说明）`,
       );

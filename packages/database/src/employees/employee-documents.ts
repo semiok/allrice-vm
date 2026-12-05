@@ -405,7 +405,7 @@ export async function freezeEmployeeMemoryIndexV2(
     if (pair.summary !== row.summary || pair.details !== row.details)
       throw Error('MEMORY_CONTEXT_UNAVAILABLE');
     return {
-      summary: pair.summary,
+      pair,
       pin: {
         number: i + 1,
         id: row.id,
@@ -415,13 +415,8 @@ export async function freezeEmployeeMemoryIndexV2(
       },
     };
   });
-  const pins = entries.map((entry) => entry.pin);
-  const memory = renderMemoryIndexV2(
-    entries.map((entry) => ({
-      summary: entry.summary,
-      hasDetails: entry.pin.hasDetails,
-    })),
-  );
+  const pins = entries.map(({ pin }) => pin);
+  const memory = renderMemoryIndexV2(entries.map(({ pair }) => pair));
   const bytes = Buffer.byteLength(memory, 'utf8');
   const user = selectEmployeeUserFacts(facts);
   return {

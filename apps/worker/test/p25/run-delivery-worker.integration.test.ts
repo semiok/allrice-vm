@@ -923,7 +923,9 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
           )
           .at(-1),
       );
-      expect(current).toContain(`[${pin.number}] ${pair.summary}（有说明）`);
+      expect(current).toContain(
+        `[${pin.number}] ${pair.summary}\\n  说明: ${pair.details}`,
+      );
       expect(current).toContain(
         JSON.stringify(frozen!.prompt_snapshot.employeeDocuments.persona).slice(
           1,
@@ -3303,10 +3305,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
             await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${confirmedReply.run!.id}`;
           expect(confirmed!.prompt_snapshot.memories).toEqual([]);
           expect(confirmed!.prompt_snapshot.employeeDocuments.memory).toContain(
-            `[1] ${content}（有说明）`,
-          );
-          expect(JSON.stringify(confirmed!.prompt_snapshot)).not.toContain(
-            memories[0]!.details,
+            `[1] ${content}\n  说明: ${memories[0]!.details}`,
           );
           expect(confirmed!.memory_context_state.pins).toEqual([
             expect.objectContaining({

@@ -225,8 +225,10 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
         .find((tool) => tool.name.endsWith('__memory_read'))?.name;
       expect(name).toBe('mcp__allrice__memory_read');
       expect(
-        renderNativeMemoryIndexV2([{ summary: '财务规则', hasDetails: true }]),
-      ).toContain(`with ${name}(number) before`);
+        renderNativeMemoryIndexV2([
+          { summary: '财务规则', details: '内容\n限制' },
+        ]),
+      ).toContain(`${name}(number) only for marked`);
       const result = await ctx.tools.execute({
         name: name!,
         arguments: { number: 1 },

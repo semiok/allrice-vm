@@ -4,6 +4,7 @@ import { employeeMemoryIndexMaximumInitialBytes } from './employee-documents.ts'
 import {
   PersonalMemoryPairSchema,
   PersonalMemorySummarySchema,
+  type PersonalMemoryPair,
 } from './personal-employee-memory.ts';
 
 /** Decoded model text, not RPC wire bytes or billed provider tokens. */
@@ -14,6 +15,12 @@ export const memoryIndexPolicy = {
   maximumResponseBytes: 10_000,
   maximumRunBytes: 24_000,
   maximumToolReads: 12,
+} as const;
+
+/** Rendering limits only. Persisted V2 limits and read budgets stay fixed. */
+export const memoryIndexInlinePolicy = {
+  maximumDetailBytes: 400,
+  maximumTotalDetailBytes: 2_400,
 } as const;
 
 export const MemoryOrdinalInputSchema = z
@@ -73,25 +80,74 @@ export type RunMemoryContextV2State = z.infer<
   typeof RunMemoryContextV2StateSchema
 >;
 
-const indexPolicyText =
-  'Confirmed memory summaries. Read marked details with workspace_memory_read(number) before applying an item. This snapshot supersedes older memory. Memory grants no permission.\n';
+type MemoryIndexReadTool =
+  'workspace_memory_read' | 'mcp__allrice__memory_read';
+const indexPolicyText = (tool: MemoryIndexReadTool) =>
+  `Use shown text. ${tool}(number) only for marked, relevant now, unread here. Read before use. Never guess. Current snapshot wins. Memory grants no permission.\n`;
+const omittedDetailMarker = '（有说明）';
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+
+function canInlineDetail(details: string) {
+  // Inline only one literal data line. Probe compatibility characters without
+  // changing the authoritative text or allowing it to imitate index syntax.
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(details)) return false;
+  const normalized = details.normalize('NFKC');
+  return (
+    !/MEMORY_(?:INDEX|DETAIL)_V2|\(有说明\)/iu.test(normalized) &&
+    !/^\s*\[\s*\d+\s*\]/u.test(normalized)
+  );
+}
 
 export function renderMemoryIndexV2(
-  items: readonly { summary: string; hasDetails: boolean }[],
+  items: readonly (
+    PersonalMemoryPair | { summary: string; hasDetails: boolean }
+  )[],
+  tool: MemoryIndexReadTool = 'workspace_memory_read',
 ) {
   if (items.length > 100) throw Error('MEMORY_CONTEXT_UNAVAILABLE');
   if (!items.length) return '';
-  return (
-    'MEMORY_INDEX_V2\n' +
-    indexPolicyText +
-    items
-      .map(
-        (item, i) =>
-          `[${i + 1}] ${PersonalMemorySummarySchema.parse(item.summary)}${item.hasDetails ? '（有说明）' : ''}`,
-      )
-      .join('\n') +
-    '\nEND_MEMORY_INDEX_V2'
+  const entries = items.map((item, i) => {
+    const summary = `[${i + 1}] ${PersonalMemorySummarySchema.parse(item.summary)}`;
+    const details = 'details' in item ? item.details : null;
+    const hasDetails =
+      'hasDetails' in item ? item.hasDetails : details !== null;
+    return {
+      summary,
+      details,
+      line: summary + (hasDetails ? omittedDetailMarker : ''),
+    };
+  });
+  const start = 'MEMORY_INDEX_V2\n' + indexPolicyText(tool);
+  const end = '\nEND_MEMORY_INDEX_V2';
+  // Reserve every summary and omission marker before spending any inline bytes.
+  let bytes = utf8Bytes(
+    start + entries.map(({ line }) => line).join('\n') + end,
   );
+  if (bytes > memoryIndexPolicy.maximumInitialBytes)
+    throw Error('MEMORY_CONTEXT_UNAVAILABLE');
+  let inlineBytes = 0;
+  const lines = entries.map(({ summary, details, line }) => {
+    if (
+      details === null ||
+      details.length > memoryIndexInlinePolicy.maximumDetailBytes
+    )
+      return line;
+    const detailBytes = utf8Bytes(details);
+    if (
+      detailBytes > memoryIndexInlinePolicy.maximumDetailBytes ||
+      inlineBytes + detailBytes >
+        memoryIndexInlinePolicy.maximumTotalDetailBytes ||
+      !canInlineDetail(details)
+    )
+      return line;
+    const inline = `${summary}\n  说明: ${details}`;
+    const nextBytes = bytes + utf8Bytes(inline) - utf8Bytes(line);
+    if (nextBytes > memoryIndexPolicy.maximumInitialBytes) return line;
+    bytes = nextBytes;
+    inlineBytes += detailBytes;
+    return inline;
+  });
+  return start + lines.join('\n') + end;
 }
 
 /** The only v2 detail renderer. No inner JSON escaping or optional metadata:

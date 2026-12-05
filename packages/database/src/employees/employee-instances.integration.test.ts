@@ -2043,11 +2043,8 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         2,
       );
       expect(restoredRun!.prompt_snapshot.employeeDocuments.memory).toContain(
-        `[1] ${pair!.summary}（有说明）`,
+        `[1] ${pair!.summary}\n  说明: ${input.text}`,
       );
-      expect(
-        restoredRun!.prompt_snapshot.employeeDocuments.memory,
-      ).not.toContain(input.text);
       expect(restoredRun!.memory_context_state.pins).toEqual([
         {
           number: 1,

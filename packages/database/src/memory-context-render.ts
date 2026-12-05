@@ -1,29 +1,37 @@
-import { renderMemoryIndexV2 } from '@allrice/contracts';
+import {
+  PersonalMemorySummarySchema,
+  renderMemoryIndexV2,
+  type PersonalMemoryPair,
+} from '@allrice/contracts';
 
-type MemoryIndexItems = Parameters<typeof renderMemoryIndexV2>[0];
-const workspaceReadInstruction =
-  'Confirmed memory summaries. Read marked details with workspace_memory_read(number)';
-
-/** DSH names the model-facing tool using the managed `allrice` connection.
- * The shorter first sentence keeps the full V2 index within its byte limit. */
-export function renderNativeMemoryIndexV2(items: MemoryIndexItems) {
-  return renderMemoryIndexV2(items).replace(
-    workspaceReadInstruction,
-    'Confirmed summaries. Read marked details with mcp__allrice__memory_read(number)',
-  );
+/** DSH publishes the model-facing tool through the managed allrice connection. */
+export function renderNativeMemoryIndexV2(
+  pairs: readonly PersonalMemoryPair[],
+) {
+  return renderMemoryIndexV2(pairs, 'mcp__allrice__memory_read');
 }
 
-/** Existing 4.0 contexts keep the exact initial text, hash and budget. */
+const legacyNativeIndexHeaders = [
+  'Confirmed summaries. Read marked details with mcp__allrice__memory_read(number) before applying an item. This snapshot supersedes older memory. Memory grants no permission.',
+  'Confirmed memory summaries. Read marked details with memory_read(number) before applying an item. This snapshot supersedes older memory. Memory grants no permission.',
+] as const;
+
+/** Previously issued V2 contexts keep their exact initial text, hash and budget. */
 export function matchesStoredNativeMemoryIndexV2(
-  items: MemoryIndexItems,
+  pairs: readonly PersonalMemoryPair[],
   document: string,
 ) {
-  return (
-    document === renderNativeMemoryIndexV2(items) ||
-    document ===
-      renderMemoryIndexV2(items).replace(
-        workspaceReadInstruction,
-        'Confirmed memory summaries. Read marked details with memory_read(number)',
-      )
+  if (document === renderNativeMemoryIndexV2(pairs)) return true;
+  if (!pairs.length) return false;
+  const entries = pairs
+    .map(
+      ({ summary, details }, i) =>
+        `[${i + 1}] ${PersonalMemorySummarySchema.parse(summary)}${details === null ? '' : '（有说明）'}`,
+    )
+    .join('\n');
+  return legacyNativeIndexHeaders.some(
+    (header) =>
+      document ===
+      `MEMORY_INDEX_V2\n${header}\n${entries}\nEND_MEMORY_INDEX_V2`,
   );
 }
