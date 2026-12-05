@@ -1143,6 +1143,8 @@ it
         } else if (outcome === 'lost schedule receipt') {
           dropScheduleReceipt = true;
           const schedule = randomUUID();
+          const beforeWrite = f.owner.scheduleWriteGuard(sessionId, [schedule]);
+          expect(beforeWrite()).toBe(true);
           const edited = f.owner.runSchedule(
             'schedule/delete',
             { request: { id: schedule, sessionId } },
@@ -1154,12 +1156,13 @@ it
               Promise.race([scheduleReturned.promise, edited]),
               signal,
             );
-            expect(f.owner.hasPendingScheduleWrite(sessionId, [schedule])).toBe(
-              true,
+            expect(beforeWrite()).toBe(false);
+            expect(f.owner.scheduleWriteGuard(sessionId, [schedule])()).toBe(
+              false,
             );
             expect(
-              f.owner.hasPendingScheduleWrite(sessionId, [randomUUID()]),
-            ).toBe(false);
+              f.owner.scheduleWriteGuard(sessionId, [randomUUID()])(),
+            ).toBe(true);
           } finally {
             releaseSchedule.resolve();
           }

@@ -385,7 +385,7 @@ export async function openNativeWebOwner(input: {
   let installedModelAdapter: string | undefined;
   const writeCarrier = randomUUID();
   let writeCarrierReady = false;
-  const pendingScheduleWrites = new Set<string>();
+  const scheduleWrites = new Map<string, { pending: boolean }>();
   let activityRevision = 0;
   // job/list is a visibility filter, with unowned Jobs visible to every
   // selector. This fresh selector creates no native Session.
@@ -1180,9 +1180,10 @@ export async function openNativeWebOwner(input: {
       .parse(inputArgs).request;
     const key = JSON.stringify([sessionId, id]);
     caller.throwIfAborted();
-    if (pendingScheduleWrites.has(key))
+    if (scheduleWrites.get(key)?.pending)
       throw new PersonVmError('LEASE_CONFLICT');
-    pendingScheduleWrites.add(key);
+    const write = { pending: true };
+    scheduleWrites.set(key, write);
     const mark = (action: string, checking: AbortSignal) =>
       transport.readManagedModelProof(
         JSON.stringify({
@@ -1227,7 +1228,7 @@ export async function openNativeWebOwner(input: {
         return uncertain(error);
       }
     } finally {
-      pendingScheduleWrites.delete(key);
+      write.pending = false;
     }
   }
   async function readOwnedSessions(
@@ -2180,11 +2181,14 @@ export async function openNativeWebOwner(input: {
             : result;
         });
       },
-      hasPendingScheduleWrite(sessionId: string, ids: Iterable<string>) {
-        for (const id of ids)
-          if (pendingScheduleWrites.has(JSON.stringify([sessionId, id])))
-            return true;
-        return false;
+      scheduleWriteGuard(sessionId: string, ids: Iterable<string>) {
+        const snapshot = [...ids].map((id) => {
+          const key = JSON.stringify([sessionId, id]);
+          return { key, write: scheduleWrites.get(key) };
+        });
+        if (snapshot.some(({ write }) => write?.pending)) return () => false;
+        return () =>
+          snapshot.every(({ key, write }) => scheduleWrites.get(key) === write);
       },
       /** The existing native index supplies the running Host's own graph.
        * The release publisher independently verifies its complete code graph and
