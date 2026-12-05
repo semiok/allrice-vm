@@ -198,8 +198,6 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       brand.execute(a, signal, signal, async () => read()),
     ).rejects.toThrow('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
     expect(await brand.observe(a, signal)).toBe(false);
-    expect(await brand.observe(a, signal, false)).toBe(false);
-    expect(brand.definition(a, wire, true)).toBeUndefined();
     expect(await ctx.skills.list({ scope: a })).toEqual([
       expect.objectContaining({ name: 'brand-media', source: 'custom' }),
     ]);
@@ -211,6 +209,8 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     );
     expect(() => brand.assertVocationalAllowed(b, signal)).not.toThrow();
     expect(read).toHaveBeenCalledOnce();
+    expect(await brand.observe(a, signal, false)).toBe(false);
+    expect(brand.definition(a, wire, true)).toBeUndefined();
     const originalGrant = 'sha256:' + 'a'.repeat(64);
     const newGrant = 'sha256:' + 'b'.repeat(64);
     const priorCall = createAssistantMessage({

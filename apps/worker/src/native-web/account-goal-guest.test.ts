@@ -415,7 +415,9 @@ it('binds the round to its durable message and live native assistant attempt', a
         async () => ({ kind: 'enter', messages: [reminder] }),
       ),
     ).resolves.toMatchObject({ kind: 'enter' });
-    session.append('user/message', reminder, { surfaceOp: 'append' });
+    const context = session.append('user/message', reminder, {
+      surfaceOp: 'append',
+    });
     const nativeAttemptId = LlmAttemptId('native-attempt-1');
     native.emit('agent/assistant-stream', {
       frame: {
@@ -429,7 +431,7 @@ it('binds the round to its durable message and live native assistant attempt', a
     const request = {
       id: agent.id,
       nativeAttemptId,
-      cursor: input.seq,
+      cursor: context.seq,
       turn: 1,
     };
     expect(
