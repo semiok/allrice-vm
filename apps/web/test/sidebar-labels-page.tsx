@@ -5,7 +5,6 @@ import type {
   Workspace,
   WorkspaceFile,
 } from '../app/chatflow/chatflow-types';
-import { BrandContentPanel } from '../app/chatflow/brand-content-panel';
 import { DeliverableVersionHistoryDialog } from '../app/chatflow/deliverable-version-history-dialog';
 import { EmployeeCreateDialog } from '../app/chatflow/employee-create-dialog';
 import { EmployeeSidebar } from '../app/chatflow/employee-sidebar';
@@ -26,8 +25,6 @@ window.fetch = (async (input: RequestInfo | URL) => {
   );
   if (url.pathname === '/api/v1/sessions')
     return Response.json({ sessions: [], nextCursor: null });
-  if (url.pathname.endsWith('/brand-content'))
-    return Response.json({ brands: [], board: null, packages: [], files: [] });
   return Response.json({ error: 'not served here' }, { status: 404 });
 }) as typeof fetch;
 
@@ -143,16 +140,6 @@ createRoot(document.getElementById('root')!).render(
         loading={false}
         versions={[]}
         onClose={noop}
-      />
-    )}
-    {dialog === 'brand' && (
-      <BrandContentPanel
-        workspaceId="work"
-        instanceId="content"
-        employeeName="内容员工"
-        headers={{}}
-        onClose={noop}
-        onOpenSession={noop}
       />
     )}
   </main>,

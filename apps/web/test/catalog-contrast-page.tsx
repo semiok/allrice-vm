@@ -1,6 +1,14 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { AutomationCatalogTask, WorkbenchFile } from '@allrice/contracts';
+import {
+  brandMediaRelease,
+  type AutomationCatalogTask,
+  type BrandMediaArticle,
+  type BrandMediaWorkspaceTopic,
+  type WorkbenchFile,
+} from '@allrice/contracts';
+import { EmployeeBrandMediaWorkspace } from '../../../packages/dsh-web-composition/src/employee-brand-media-workspace';
+import type { EmployeePluginPanel } from '../../../packages/dsh-web-composition/src/employee-plugin-carrier';
 import {
   AutomationTaskDetail,
   AutomationTaskList,
@@ -13,7 +21,6 @@ import {
   EmployeeProfileForm,
   defaultEmployeeProfileFormValues,
 } from '../app/chatflow/employee-profile-form';
-import { BrandContentPanel } from '../app/chatflow/brand-content-panel';
 import { PlatformReferenceLibrary } from '../app/runtime-console/platform-reference-library';
 import { AdminShell } from '../components/admin/admin-shell';
 import { LoginForm } from '../app/login/login-form';
@@ -38,6 +45,55 @@ const id = (n: number) =>
 const now = '2026-10-26T01:00:00.000Z';
 const workspaceId = id(2);
 const digest = `sha256:${'a'.repeat(64)}`;
+const brandMediaPanel: EmployeePluginPanel = {
+  scope: {
+    organizationId: id(1),
+    workspaceId,
+    personId: id(3),
+    employeeInstanceId: id(7),
+    threadId: id(5),
+  },
+  grant: {
+    revision: 1,
+    release: brandMediaRelease,
+    employee: { revision: 2, versionId: id(6) },
+  },
+  signal: new AbortController().signal,
+  returnToChat: noop,
+  async write() {
+    throw new Error('Unexpected BrandMedia write in the contrast fixture');
+  },
+};
+const brandMediaRecord = {
+  workspaceId,
+  instanceId: brandMediaPanel.scope.employeeInstanceId,
+  revision: 1,
+  createdAt: now,
+  updatedAt: now,
+  references: [],
+};
+const brandMediaTopic: BrandMediaWorkspaceTopic = {
+  ...brandMediaRecord,
+  id: id(91),
+  sourceRunId: null,
+  publicationPlatform: 'wechat',
+  candidate: {
+    title: '纸间小岛周末策划：从工作坊试用、材料搭配到首次创作的完整记录',
+    summary: '整理新手在工作坊里遇到的问题和纸张选择建议。',
+  },
+  direction: '写给初次参加的读者',
+};
+const brandMediaArticle: BrandMediaArticle = {
+  ...brandMediaRecord,
+  id: id(92),
+  topicId: brandMediaTopic.id,
+  title: '工作坊现场手记：第一次挑选材料并完成纸艺作品的经过与经验',
+  requirements: '',
+  body: null,
+  images: [],
+  publication: { state: 'draft', schedule: null, links: null },
+};
+const brandMediaPath = `/api/v1/d-entry/panels/${id(7)}/brand-media/workspace`;
 
 const task = (n: number, status: string): AutomationCatalogTask =>
   ({
@@ -170,9 +226,28 @@ window.fetch = async (input, init) => {
       : Response.json(options);
   if (path === `/api/v1/employee-instances/${id(7)}/content`)
     return Response.json(employeeDetailsFixture());
-  // No brand yet: the panel opens on the empty brand form.
-  if (path === `/api/v1/employee-instances/${id(7)}/brand-content`)
-    return Response.json({ brands: [], board: null, packages: [], files: [] });
+  if (path === `${brandMediaPath}/context`)
+    return Response.json({
+      brands: [{ id: id(93), name: '纸间小岛' }],
+      truncated: false,
+      publicationPlatforms: ['wechat'],
+    });
+  if (path === brandMediaPath) {
+    const view = url.searchParams.get('view');
+    if (view === 'calendar') return Response.json({ view, items: [] });
+    if (view === 'topics')
+      return Response.json({
+        view,
+        items: [brandMediaTopic],
+        nextCursor: null,
+      });
+    if (view === 'articles')
+      return Response.json({
+        view,
+        items: [brandMediaArticle],
+        nextCursor: null,
+      });
+  }
   return Response.json({ error: { message: '未知请求' } }, { status: 404 });
 };
 
@@ -244,22 +319,17 @@ const cases: Record<string, ReactNode> = {
     />
   ),
   forms: (
-    <>
-      <EmployeeProfileForm
-        mode="create"
-        initialValue={defaultEmployeeProfileFormValues}
-        onSubmit={noop}
-        onCancel={noop}
-      />
-      <BrandContentPanel
-        workspaceId={workspaceId}
-        instanceId={id(7)}
-        employeeName="Rice"
-        headers={{}}
-        onClose={noop}
-        onOpenSession={noop}
-      />
-    </>
+    <EmployeeProfileForm
+      mode="create"
+      initialValue={defaultEmployeeProfileFormValues}
+      onSubmit={noop}
+      onCancel={noop}
+    />
+  ),
+  brand: (
+    <div style={{ height: 'calc(100dvh - 32px)', minWidth: 0 }}>
+      <EmployeeBrandMediaWorkspace panel={brandMediaPanel} uploadRetry={{}} />
+    </div>
   ),
   // The admin console's own palette, with a field of its own and the platform
   // reference library, whose dialog is portaled to <body>.
@@ -306,8 +376,9 @@ cases['search-parity'] = (
 // The runtime's own switch; styles/base.css does the rest (color-scheme,
 // the dark canvas), as on a real page.
 applyTheme(params.get('theme') === 'dark' ? 'dark' : 'light');
+const FixtureSurface = params.get('case') === 'brand' ? 'div' : 'main';
 createRoot(document.getElementById('root')!).render(
-  <main
+  <FixtureSurface
     data-case={params.get('case')}
     style={
       {
@@ -321,5 +392,5 @@ createRoot(document.getElementById('root')!).render(
     }
   >
     {cases[params.get('case') ?? '']}
-  </main>,
+  </FixtureSurface>,
 );

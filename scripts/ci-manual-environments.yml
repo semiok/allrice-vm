@@ -132,7 +132,7 @@ files:
     - packages/dsh-web-composition/tests/employee-panels-native-placement.browser.test.ts
     - packages/dsh-web-composition/tests/employee-topbar.browser.test.ts
     - apps/web/app/chatflow/brand-media.browser.test.ts
-    - apps/web/app/chatflow/brand-content-panel.test.tsx
+    - apps/web/app/chatflow/catalog-contrast.browser.test.ts
     - scripts/test-proxy.browser.test.mjs
     - apps/web/server/project-preview.test.mjs
     - scripts/m1/smoke-reply.browser.test.mjs
@@ -197,8 +197,6 @@ files:
 extra:
   ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION:
     - apps/web/lib/d-entry/employee-panels-http.integration.test.ts
-  ALLRICE_RUN_BRAND_CONTENT_BROWSER:
-    - apps/web/app/chatflow/brand-content-panel.test.tsx
   ALLRICE_TEST_STATIC_BROWSER:
     - packages/browser-control/src/static-document.browser.test.ts
   ALLRICE_WORKBENCH_BROWSER_TEST:
