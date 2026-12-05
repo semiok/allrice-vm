@@ -442,10 +442,12 @@ export class PersonVmDiskPool {
     entry: DiskPoolRecord,
     fill: DiskPoolLock,
     signal: AbortSignal,
+    beforeAppend?: () => void,
   ) {
     return this.inventory(signal, async (lock) => {
       await fill.assertOwned();
       await lock.assertOwned();
+      beforeAppend?.();
       await this.ledger.append(slot, entry, lock.signal);
       return { ...slot, entry, revision: slot.revision + 1 };
     });
@@ -467,6 +469,12 @@ export class PersonVmDiskPool {
       { ...stock, state: 'retiring', reason },
       fill,
       fill.ownerSignal,
+      reason === 'source-changed'
+        ? () => {
+            signal.throwIfAborted();
+            if (this.foreground) throw new DiskPoolForegroundDeferred();
+          }
+        : undefined,
     );
     try {
       // A later owner cannot reissue a retiring slot whose actual deletion did
@@ -764,7 +772,9 @@ export class PersonVmDiskPool {
       async (fill) => {
         const active = fill.signal;
         const foregroundStarting = async () =>
-          this.foreground > 0 || (await fill.foregroundStarting());
+          this.foreground > 0 ||
+          (await fill.foregroundStarting()) ||
+          this.foreground > 0;
         const snapshot = await this.readStockLedger(
           active,
           retryPreflightErrors,
@@ -838,6 +848,7 @@ export class PersonVmDiskPool {
           )
             throw new DiskPoolBudgetExceeded(initial);
         } catch (error) {
+          if (error instanceof DiskPoolForegroundDeferred) return delayed();
           if (!(error instanceof DiskPoolBudgetExceeded)) throw error;
           this.capacityDeferred(error.capacity);
           return 'retry';

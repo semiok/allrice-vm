@@ -136,6 +136,7 @@ async function fixture() {
     diskRoot,
     keyRoot,
     attachments,
+    runner,
     disk,
     keys,
     adapter,
@@ -145,7 +146,7 @@ async function fixture() {
   };
 }
 
-it('matches ready stock inode proofs and rejects a cold image with the same reference', async () => {
+it('requires offline ready stock, exact receipts, and known anonymous files', async () => {
   const f = await fixture();
   const platform = f.adapter();
   const ref = randomUUID();
@@ -161,14 +162,29 @@ it('matches ready stock inode proofs and rejects a cold image with the same refe
   ];
   const verify = () =>
     MacosPersonVmDiskPool.verifyStockInventory(
-      { root: f.diskRoot, keyRoot: f.keyRoot, capacityGiB: 8 },
+      {
+        root: f.diskRoot,
+        keyRoot: f.keyRoot,
+        capacityGiB: 8,
+        runner: f.runner,
+      },
       slots,
       signal(),
     );
   const stockRoot = join(f.diskRoot, '.preprovision-images');
   const image = join(stockRoot, 'warm', ref + '.sparseimage');
+  const manifest = join(stockRoot, 'manifests', ref + '.json');
   const saved = join(f.root, 'original-image');
   await expect(verify()).resolves.toBe(true);
+  const mount = join(stockRoot, 'mounts', ref);
+  f.attachments.set(image, mount);
+  await expect(verify()).resolves.toBe(false);
+  expect(f.attachments.get(image)).toBe(mount);
+  f.attachments.delete(image);
+  const receipt = await fs.readFile(manifest);
+  await fs.writeFile(manifest, '');
+  await expect(verify()).resolves.toBe(false);
+  await fs.writeFile(manifest, receipt);
   await fs.rename(image, saved);
   await expect(verify()).resolves.toBe(false);
   await fs.writeFile(image, 'replacement', { flag: 'wx', mode: 0o600 });
@@ -186,6 +202,15 @@ it('matches ready stock inode proofs and rejects a cold image with the same refe
   await expect(verify()).resolves.toBe(false);
   expect(await fs.readFile(backup, 'utf8')).toBe('synthetic physical image');
   await fs.unlink(backup);
+  for (const file of [
+    manifest + '.bak',
+    join(f.keyRoot, '.preprovision-keys', ref + '.key.bak'),
+  ]) {
+    await fs.writeFile(file, 'synthetic backup', { flag: 'wx', mode: 0o600 });
+    await expect(verify()).resolves.toBe(false);
+    expect(await fs.readFile(file, 'utf8')).toBe('synthetic backup');
+    await fs.unlink(file);
+  }
   await expect(verify()).resolves.toBe(true);
 });
 

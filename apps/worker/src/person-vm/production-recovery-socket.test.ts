@@ -322,7 +322,7 @@ it.each(['authenticating', 'authorizing', 'pausing stock'] as const)(
   'charges the same inbound drain budget while %s',
   async (phase) => {
     const context = modelBinding().context;
-    const accepting = deferred();
+    const accepting = deferred<AbortSignal | undefined>();
     const authenticated = deferred<typeof context>();
     const authorizing = deferred();
     const authorized = deferred();
@@ -353,8 +353,8 @@ it.each(['authenticating', 'authorizing', 'pausing stock'] as const)(
       upgrade: {
         bootId: 'worker-boot',
         drainTimeoutMs: 120_000,
-        async authenticate() {
-          accepting.resolve();
+        async authenticate(_token, active) {
+          accepting.resolve(active);
           return authenticated.promise;
         },
         drain,
@@ -390,7 +390,8 @@ it.each(['authenticating', 'authorizing', 'pausing stock'] as const)(
           req.end();
         },
       );
-      await accepting.promise;
+      const authentication = await accepting.promise;
+      expect(authentication?.aborted).toBe(false);
       expect(timeout).toHaveBeenCalledExactlyOnceWith(120_000);
       if (phase !== 'authenticating') {
         authenticated.resolve(context);
@@ -402,6 +403,7 @@ it.each(['authenticating', 'authorizing', 'pausing stock'] as const)(
         expect(signal.aborted).toBe(false);
       }
       deadline.abort(expired);
+      expect(authentication?.reason).toBe(expired);
       await expect(result).resolves.toEqual({
         status: 409,
         body: JSON.stringify(

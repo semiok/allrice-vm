@@ -109,6 +109,46 @@ function checkedStockProof(value: string) {
     invalid();
   return proof;
 }
+async function matchesStockManifest(path: string, ref: string, image: Inode) {
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error: unknown) => {
+    if (!missing(error)) throw error;
+    return null;
+  });
+  if (!file) return false;
+  try {
+    const stat = await file.stat();
+    if (
+      !stat.isFile() ||
+      stat.uid !== process.getuid!() ||
+      (stat.mode & 0o7777) !== 0o600 ||
+      stat.nlink !== 1 ||
+      stat.size > 1024
+    )
+      return false;
+    const bytes = Buffer.alloc(1025);
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    if (bytesRead !== stat.size) return false;
+    let receipt: unknown;
+    try {
+      receipt = JSON.parse(bytes.toString('utf8', 0, bytesRead));
+    } catch {
+      return false;
+    }
+    if (!receipt || typeof receipt !== 'object') return false;
+    const record = receipt as Record<string, unknown>;
+    return (
+      record.version === 1 &&
+      record.vmId === ref &&
+      record.device === image.device &&
+      record.inode === image.inode
+    );
+  } finally {
+    await file.close();
+  }
+}
 async function identity(
   path: string,
   strict = true,
@@ -278,32 +318,43 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     slots: readonly DiskPoolSlot[],
     signal: AbortSignal,
   ) {
-    const { root, disk, keys } = stockStorage(options);
-    const known = new Set(
-      slots.flatMap(({ entry }) =>
-        entry?.state === 'ready' ||
-        entry?.state === 'claiming' ||
-        entry?.state === 'claim-quarantined'
-          ? [entry.ref]
-          : [],
-      ),
-    );
-    const warmRoot = await privatePersonVmDirectory(join(root, 'warm'));
-    if (warmRoot) {
-      const names = new Set(
-        [...known].map((ref) => basename(disk.poolFiles(warm(ref)).image)),
-      );
-      if ((await readdir(warmRoot)).some((name) => !names.has(name)))
+    const { root, keyRoot, disk, keys } = stockStorage(options);
+    const images = new Set<string>();
+    const manifests = new Set<string>();
+    const keyNames = new Set<string>();
+    for (const { entry } of slots) {
+      if (
+        entry?.state !== 'ready' &&
+        entry?.state !== 'claiming' &&
+        entry?.state !== 'claim-quarantined'
+      )
+        continue;
+      const { image, manifest } = disk.poolFiles(warm(entry.ref));
+      images.add(basename(image));
+      manifests.add(basename(manifest));
+      keyNames.add(basename(keys.filePath(entry.ref)));
+    }
+    for (const [path, expected] of [
+      [join(root, 'warm'), images],
+      [join(root, 'cold'), new Set<string>()],
+      [join(root, 'manifests'), manifests],
+      [keyRoot, keyNames],
+    ] as const) {
+      signal.throwIfAborted();
+      const directory = await privatePersonVmDirectory(path);
+      if (
+        directory &&
+        (await readdir(directory, { withFileTypes: true })).some(
+          (entry) => !entry.isFile() || !expected.has(entry.name),
+        )
+      )
         return false;
     }
-    const coldRoot = await privatePersonVmDirectory(join(root, 'cold'));
-    if (coldRoot && (await readdir(coldRoot)).length !== 0) return false;
-    const observed = await disk.listFormalDiskIds(signal);
-    if (observed.some((ref) => !known.has(ref))) return false;
     for (const { entry } of slots) {
       if (entry?.state !== 'ready') continue;
       signal.throwIfAborted();
-      const { image, manifest } = disk.poolFiles(warm(entry.ref));
+      const stock = warm(entry.ref);
+      const { image, manifest } = disk.poolFiles(stock);
       const proof = checkedStockProof(entry.proof);
       const present = await identity(image);
       const key = await identity(keys.filePath(entry.ref));
@@ -314,9 +365,20 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
         !key ||
         key.links !== 1n ||
         !sameInode(key, proof.key) ||
-        !(await identity(manifest))
+        !(await matchesStockManifest(manifest, entry.ref, proof.image))
       )
         return false;
+      try {
+        await disk.verifyOffline(stock, signal);
+      } catch (cause) {
+        signal.throwIfAborted();
+        if (
+          cause instanceof PersonVmError &&
+          cause.code === 'CLEANUP_INCOMPLETE'
+        )
+          return false;
+        throw cause;
+      }
     }
     signal.throwIfAborted();
     return true;

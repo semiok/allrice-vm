@@ -33,7 +33,10 @@ export async function openProductionRecoverySocket(input: {
   pending(): boolean;
   upgrade?: {
     bootId: string;
-    authenticate(token: string): Promise<RequestContext | null>;
+    authenticate(
+      token: string,
+      signal?: AbortSignal,
+    ): Promise<RequestContext | null>;
     drainTimeoutMs?: number;
     drain(
       context: RequestContext,
@@ -111,7 +114,10 @@ export async function openProductionRecoverySocket(input: {
     const onAuthorized = () => waitingForAuth?.[Symbol.dispose]();
     const work = (async () => {
       const context = token
-        ? await ((shutdown ?? upgrade)?.authenticate(token) ??
+        ? await (shutdown?.authenticate(token) ??
+            (deadline
+              ? upgrade?.authenticate(token, active)
+              : upgrade?.authenticate(token)) ??
             input.authenticate(token))
         : null;
       active.throwIfAborted();

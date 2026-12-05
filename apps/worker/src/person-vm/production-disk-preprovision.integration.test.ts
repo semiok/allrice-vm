@@ -308,8 +308,15 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       targetReadyDisks: 2,
       cleanupTimeoutMs: poll.timeout,
     };
-    const createPool = (observe = vi.fn()) =>
-      new PersonVmDiskPool(root, locks, observe, options);
+    const createPool = (
+      observe = vi.fn(),
+      targetReadyDisks = options.targetReadyDisks,
+      poolLocks = locks,
+    ) =>
+      new PersonVmDiskPool(root, poolLocks, observe, {
+        ...options,
+        targetReadyDisks,
+      });
     const readInventory = async (slots: readonly DiskPoolSlot[]) => {
       const ready = new Set(
         slots.flatMap(({ entry }) =>
@@ -392,6 +399,59 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       await expect(restarted.refill(signal)).resolves.toBe('continue');
       expect((await ledger.read(signal)).slots[0]).toEqual(ready);
       expect(files.size).toBe(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps ready stock when pause races election of a surplus disk for retirement', async () => {
+    const { root, signal, locks, files, createPool, readInventory, ledger } =
+      await stockPoolFixture();
+    const readyPool = createPool();
+    const election = deferred();
+    const resumeElection = deferred();
+    const gatedLocks: typeof locks = {
+      withLock(kind, wait, work) {
+        return locks.withLock(kind, wait, (lock) =>
+          work(
+            kind === 'fill'
+              ? {
+                  ...lock,
+                  async assertOwned() {
+                    await lock.assertOwned();
+                    election.resolve();
+                    await resumeElection.promise;
+                  },
+                }
+              : lock,
+          ),
+        );
+      },
+    };
+    try {
+      await expect(readyPool.refill(signal)).resolves.toBe('continue');
+      await expect(readyPool.refill(signal)).resolves.toBe('continue');
+      const before = (await ledger.read(signal)).slots;
+      const pool = createPool(vi.fn(), 1, gatedLocks);
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (wait) => pool.refill(wait, { lane: 'account' }),
+        inForeground: (work) => pool.inForeground(work),
+        checkRefillSettled: (wait) =>
+          pool.checkRefillSettled(wait, readInventory),
+        observe: vi.fn(),
+      });
+      try {
+        await election.promise;
+        const paused = owner.pause(signal);
+        resumeElection.resolve();
+        await paused;
+        expect((await ledger.read(signal)).slots).toEqual(before);
+        expect(files.size).toBe(2);
+      } finally {
+        resumeElection.resolve();
+        await owner.close();
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
