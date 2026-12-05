@@ -175,7 +175,7 @@ export const reviewedUnresolvedCalls: readonly {
   {
     target: 'packages/database/src/d-entry-authority.ts observed',
     reason:
-      'The private commit witness resolves the promise for its matching notification. The driver LISTEN and marker SQL continue through the normal audit.',
+      'The private commit witness resolves the promise for its matching notification. Manual review of the four driver LISTEN statements and SELECT pg_notify found zero explicit row locks. Review changes to the callback or these driver statements.',
   },
   {
     target: 'packages/database/src/d-entry-authority.ts close',
