@@ -157,6 +157,10 @@ export function createAccountHostTaskRuntime(
       entry.host,
       true,
     );
+    const assertRecoveryHostCurrent = (
+      active: AbortSignal,
+      tx: EmployeeInboxTransaction,
+    ) => assertExact(entry, active, true, undefined, { transaction: tx });
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     async function readCheckpoint(
       binding: DEntryEmployeeSessionBinding,
@@ -794,10 +798,7 @@ export function createAccountHostTaskRuntime(
               signal,
               owner,
               tx
-                ? (active) =>
-                    assertExact(entry, active, true, undefined, {
-                      transaction: tx,
-                    })
+                ? (active) => assertRecoveryHostCurrent(active, tx)
                 : undefined,
               markOffered,
             ),
@@ -868,6 +869,7 @@ export function createAccountHostTaskRuntime(
           input.store,
           readStoredTeamPreference(entry, owner),
         ),
+        assertRecoveryHostCurrent,
       },
       businessProof: {
         async assertSource() {

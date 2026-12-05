@@ -887,13 +887,11 @@ it
         const unary = transport.readUnaryReply.bind(transport);
         vi.spyOn(transport, 'readUnaryReply').mockImplementation(
           async (...args) => {
+            if (args[0] === 'schedule/update') scheduleUpdates++;
             const reply = await unary(...args);
-            if (args[0] === 'schedule/update') {
-              scheduleUpdates++;
-              if (holdScheduleUpdate) {
-                updateReturned.resolve();
-                await releaseUpdate.promise;
-              }
+            if (args[0] === 'schedule/update' && holdScheduleUpdate) {
+              updateReturned.resolve();
+              await releaseUpdate.promise;
             }
             if (dropScheduleReceipt && args[0] === 'schedule/delete') {
               expect(
@@ -936,8 +934,14 @@ it
               throw Error('First write finish was lost');
             }
             const proof = await read(...args);
-            if (body.action === 'begin-schedule-write' && proof === 'true')
-              cancelScheduleBeforeOffer?.abort();
+            if (
+              body.action === 'begin-schedule-write' &&
+              proof === 'true' &&
+              cancelScheduleBeforeOffer
+            ) {
+              cancelScheduleBeforeOffer.abort();
+              expect(args[1].aborted).toBe(false);
+            }
             if (body.purpose !== 'assistant' || body.action !== undefined)
               return proof;
             wire.proofs++;

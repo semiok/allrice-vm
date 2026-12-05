@@ -224,6 +224,10 @@ export function createEmployeeTaskDispatcher(input: {
   sessionNative: DEntryEmployeeSessionNativePort;
   scheduleAuthority: DEntryTaskScheduleAuthority;
   recoveryAuthority: DEntryTaskRecoveryAuthority;
+  assertRecoveryHostCurrent?(
+    active: AbortSignal,
+    tx: EmployeeInboxTransaction,
+  ): Promise<void>;
   nativeInbox: DEntryTaskNativeInbox;
   readOrigin?(
     task: DEntryTaskClaim,
@@ -391,7 +395,12 @@ export function createEmployeeTaskDispatcher(input: {
       withCurrent(async (active) => active.throwIfAborted()),
     );
     return withCurrent(async (active, tx) => {
-      await gate.assertPreset(binding, active);
+      const assertCurrent = input.assertRecoveryHostCurrent;
+      if (tx && assertCurrent)
+        await gate.assertPreset(binding, active, (checking) =>
+          assertCurrent(checking, tx),
+        );
+      else await gate.assertPreset(binding, active);
       active.throwIfAborted();
       return tx ? send(active, undefined, tx) : send(active);
     });

@@ -966,11 +966,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const sibling = await modelInbox(blocked, blocked.b);
     const other = await modelInbox(foreign, foreign.a);
     return async () => {
-      const [siblingGateway, otherGateway] = await Promise.all([
-        openModelInboxGateway(sibling),
-        openModelInboxGateway(other),
-      ]);
+      const peers: Awaited<ReturnType<typeof openModelInboxGateway>>[] = [];
       try {
+        const siblingGateway = await openModelInboxGateway(sibling);
+        peers.push(siblingGateway);
+        const otherGateway = await openModelInboxGateway(other);
+        peers.push(otherGateway);
         await Promise.all([
           siblingGateway.run(),
           otherGateway.run(),
@@ -979,7 +980,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(siblingGateway.body.length).toBeGreaterThan(0);
         expect(otherGateway.body.length).toBeGreaterThan(0);
       } finally {
-        await Promise.all([siblingGateway.close(), otherGateway.close()]);
+        await Promise.all(peers.map((peer) => peer.close()));
       }
     };
   }
@@ -1068,8 +1069,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       statementTimeoutMs: 1500,
     });
     const gateway = await openModelInboxGateway(team);
+    const getDatabase = vi.mocked(database.getDatabase);
     try {
       const concurrent = await independentFirstWrites(f, pool);
+      getDatabase.mockReturnValue(pool);
       const acquire = team.pin.getMockImplementation()!;
       await whileGuestIsSlow(async (block) => {
         team.pin.mockImplementationOnce(async (...args) => {
@@ -1102,6 +1105,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(team.follow.mock.calls.some((args) => args[5])).toBe(false);
       expect(gateway.body).toHaveLength(delivered);
     } finally {
+      getDatabase.mockReturnValue(db);
       await gateway.close();
       await pool.end({ timeout: 0 });
     }

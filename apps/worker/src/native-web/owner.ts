@@ -866,6 +866,7 @@ export async function openNativeWebOwner(input: {
     active: AbortSignal,
     expected?: { managedId: string; recipient: string },
   ) {
+    const canFenceWrite = attempt.kind !== 'session-title';
     const proof = await transport.readManagedModelProof(
       JSON.stringify({
         adapterId,
@@ -879,7 +880,7 @@ export async function openNativeWebOwner(input: {
         }),
         cursor: attempt.cursor,
         turn: attempt.turn,
-        ...(attempt.kind !== 'session-title' && { firstWriteFence: true }),
+        ...(canFenceWrite && { firstWriteFence: true }),
       }),
       active,
     );
@@ -931,7 +932,7 @@ export async function openNativeWebOwner(input: {
           (Object.hasOwn(value, 'goal') ? 1 : 0) +
           (Object.hasOwn(value, 'firstWriteFence') ? 1 : 0) ||
       (Object.hasOwn(value, 'firstWriteFence') &&
-        (attempt.kind !== 'assistant' || value.firstWriteFence !== true)) ||
+        (!canFenceWrite || value.firstWriteFence !== true)) ||
       !Number.isSafeInteger(value.sourceTurn) ||
       (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
       typeof value.rootSessionId !== 'string' ||
@@ -1232,7 +1233,11 @@ export async function openNativeWebOwner(input: {
       if (writeCarrierReady) {
         const entered = await mark(
           'begin-schedule-write',
-          AbortSignal.any([deadline, caller]),
+          AbortSignal.any([
+            carrier.signal,
+            deadline,
+            AbortSignal.timeout(2_500),
+          ]),
         ).catch(uncertain);
         if (entered !== 'true') throw new PersonVmError('LEASE_LOST');
       }

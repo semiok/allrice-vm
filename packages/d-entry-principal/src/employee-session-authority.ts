@@ -91,13 +91,21 @@ export function createDEntryEmployeeSessionGate(
   async function inspect(
     binding: DEntryEmployeeSessionBinding,
     signal: AbortSignal,
+    assertCurrent?: (active: AbortSignal) => Promise<void>,
   ) {
     signal.throwIfAborted();
-    const observed = await native.inspect(
-      binding.nativeSessionId,
-      binding.nativeWorkspaceId,
-      signal,
-    );
+    const observed = assertCurrent
+      ? await native.inspect(
+          binding.nativeSessionId,
+          binding.nativeWorkspaceId,
+          signal,
+          assertCurrent,
+        )
+      : await native.inspect(
+          binding.nativeSessionId,
+          binding.nativeWorkspaceId,
+          signal,
+        );
     signal.throwIfAborted();
     assertPlacement(binding, observed);
     return observed;
@@ -161,8 +169,11 @@ export function createDEntryEmployeeSessionGate(
     async assertPreset(
       binding: DEntryEmployeeSessionBinding,
       signal: AbortSignal,
+      assertCurrent?: (active: AbortSignal) => Promise<void>,
     ) {
-      if (!presetMatches(binding, await inspect(binding, signal)))
+      if (
+        !presetMatches(binding, await inspect(binding, signal, assertCurrent))
+      )
         return deny();
     },
 
