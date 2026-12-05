@@ -23,6 +23,7 @@ export type WorkerEvent = {
   nativeCallKey?: string;
   referenceKey?: string;
   referenceAttemptKey?: string;
+  referenceRequestKey?: string;
   kind?: string;
   checkpoint?: string;
   code?: string;
@@ -37,6 +38,8 @@ export type WorkerEvent = {
   queued?: boolean;
   outcome?: string;
   durationMs?: number;
+  gcKind?: number;
+  gcFlags?: number;
   ok?: boolean;
   enqueuedMonoMs?: number;
   startedMonoMs?: number;
@@ -167,12 +170,18 @@ export function postgresAttribution(
   });
 }
 
-type GuestEvent = {
-  stage: 'guest.stream_fetch' | 'guest.frame';
-  kind?: 'text-delta' | 'tool-call-delta' | 'finish';
-  referenceKey: string;
-  atGuestMonoMs: number;
-};
+type GuestEvent =
+  | {
+      stage: 'guest.stream_fetch' | 'guest.frame';
+      kind?: 'text-delta' | 'tool-call-delta' | 'finish';
+      referenceKey: string;
+      atGuestMonoMs: number;
+    }
+  | {
+      stage: 'guest.reference_send' | 'guest.reference_recv';
+      referenceRequestKey: string;
+      atGuestMonoMs: number;
+    };
 
 export function guestEvents(output: string): GuestEvent[] {
   check(!output || output.endsWith('\n'), 'guest-trace-truncated');
@@ -182,9 +191,28 @@ export function guestEvents(output: string): GuestEvent[] {
     .map((line) => {
       const row = JSON.parse(line) as GuestEvent;
       check(
-        /^[0-9a-f]{24}$/u.test(row.referenceKey) &&
-          Number.isFinite(row.atGuestMonoMs) &&
-          row.atGuestMonoMs >= 0 &&
+        row && Number.isFinite(row.atGuestMonoMs) && row.atGuestMonoMs >= 0,
+        'guest-trace-invalid',
+      );
+      if (
+        row.stage === 'guest.reference_send' ||
+        row.stage === 'guest.reference_recv'
+      ) {
+        check(
+          typeof row.referenceRequestKey === 'string' &&
+            /^[0-9a-f]{24}$/u.test(row.referenceRequestKey),
+          'guest-trace-invalid',
+        );
+        return {
+          stage: row.stage,
+          referenceRequestKey: row.referenceRequestKey,
+          atGuestMonoMs: row.atGuestMonoMs,
+        };
+      }
+      check(
+        'referenceKey' in row &&
+          typeof row.referenceKey === 'string' &&
+          /^[0-9a-f]{24}$/u.test(row.referenceKey) &&
           ((row.stage === 'guest.stream_fetch' && row.kind === undefined) ||
             (row.stage === 'guest.frame' &&
               ['text-delta', 'tool-call-delta', 'finish'].includes(
@@ -249,6 +277,34 @@ function one<T>(items: T[], where: (item: T) => boolean): T | undefined {
 
 function difference(start?: number, end?: number) {
   if (start !== undefined && end !== undefined) return end - start;
+}
+
+/** Both directions constrain the same Guest-to-Host monotonic offset.
+ * Host issue precedes the response headers observed by Guest. */
+export function referenceClockBounds(
+  ack: number | undefined,
+  entered: number,
+  issued: number,
+  guestSend: number,
+  guestRecv: number,
+) {
+  if (
+    ![entered, issued, guestSend, guestRecv].every(Number.isFinite) ||
+    issued < entered ||
+    guestRecv < guestSend
+  )
+    return;
+  const lower = issued - guestRecv;
+  const upper = entered - guestSend;
+  if (lower > upper) return;
+  return {
+    guestToHostOffsetMs: { lower, upper },
+    ackToGuestSendMs:
+      ack === undefined
+        ? undefined
+        : { lower: guestSend + lower - ack, upper: guestSend + upper - ack },
+    guestSendToHostEnterMs: { lower: 0, upper: upper - lower },
+  };
 }
 
 /** A constrained offset from Guest monotonic to Host monotonic. One-way
@@ -319,12 +375,21 @@ export function segmentedTraces(
     worker.filter((event) => !event.nativeCallKey),
     (event) => event.referenceKey,
   );
-  const byReference = index(guest, (event) => event.referenceKey);
+  const byReference = index(guest, (event) =>
+    'referenceKey' in event ? event.referenceKey : undefined,
+  );
+  const byReferenceRequest = index(guest, (event) =>
+    'referenceRequestKey' in event ? event.referenceRequestKey : undefined,
+  );
   const ackByRequest = index(
     wire.filter((event) => event.stage === 'guest.inbox.accepted'),
     (event) => event.requestId,
   );
   const loops = worker.filter((event) => event.stage === 'worker.event_loop');
+  const gcByWorker = index(
+    worker.filter((event) => event.stage === 'worker.gc'),
+    (event) => event.workerPid,
+  );
   const seals = index(
     worker.filter(({ stage }) => stage === 'gateway.seal_branch'),
     (event) => event.nativeCallKey,
@@ -379,6 +444,63 @@ export function segmentedTraces(
     const bound = byRequest(scopedRequest).filter(
       (event) => event.stage === 'worker.native_call_bound',
     );
+    const referenceAttempts = bound.map((call) => {
+      const events = attempts(call.referenceAttemptKey).filter(
+        (event) => event.workerPid === call.workerPid,
+      );
+      const enter = one(
+        events,
+        (event) => event.stage === 'host.reference_enter',
+      );
+      const selected = one(
+        events,
+        (event) => event.stage === 'worker.reference_selected',
+      );
+      const issued = one(
+        events,
+        (event) =>
+          event.stage === 'worker.reference_issued' &&
+          event.nativeCallKey === call.nativeCallKey,
+      );
+      const referenceRequestKey = selected?.referenceRequestKey;
+      const guestRequest = byReferenceRequest(referenceRequestKey);
+      const guestSend = one(
+        guestRequest,
+        (event) => event.stage === 'guest.reference_send',
+      )?.atGuestMonoMs;
+      const guestRecv = one(
+        guestRequest,
+        (event) => event.stage === 'guest.reference_recv',
+      )?.atGuestMonoMs;
+      const entered = enter?.atMonoMs;
+      const selectedAt = selected?.atMonoMs;
+      const issuedAt = issued?.atMonoMs;
+      const clockBounds =
+        entered !== undefined &&
+        selectedAt !== undefined &&
+        issuedAt !== undefined &&
+        entered <= selectedAt &&
+        selectedAt <= issuedAt &&
+        guestSend !== undefined &&
+        guestRecv !== undefined
+          ? referenceClockBounds(ack, entered, issuedAt, guestSend, guestRecv)
+          : undefined;
+      return {
+        referenceRequestKey,
+        referenceAttemptKey: call.referenceAttemptKey,
+        nativeCallKey: call.nativeCallKey,
+        referenceKey: issued?.referenceKey,
+        guestSendMonoMs: guestSend,
+        guestRecvMonoMs: guestRecv,
+        hostEnterMonoMs: entered,
+        selectionMonoMs: selectedAt,
+        issuedMonoMs: issuedAt,
+        ackToSelectionMs: difference(ack, selectedAt),
+        hostEnterToSelectionMs: difference(entered, selectedAt),
+        guestRoundTripMs: difference(guestSend, guestRecv),
+        clockBounds,
+      };
+    });
     const unissued = byRoot(scopedSession).filter(
       (event) =>
         event.stage === 'worker.failure' &&
@@ -530,6 +652,12 @@ export function segmentedTraces(
           call,
           (event) => event.stage === 'worker.terminal_join',
         );
+        const reference = one(
+          referenceAttempts,
+          (attempt) =>
+            attempt.nativeCallKey === bind?.nativeCallKey &&
+            attempt.referenceKey === issued?.referenceKey,
+        );
         const textResponse = Boolean(provider && id === textWire?.id);
         const toolReceiptMs = sample.schedule?.receiptBound
           ? sample.schedule.receipt?.elapsedMs
@@ -612,6 +740,7 @@ export function segmentedTraces(
             (!textResponse || terminal !== undefined) &&
             (engine === 'native-dsh' ||
               (bind &&
+                reference?.clockBounds &&
                 workerFetch &&
                 workerFrame &&
                 guestFrame &&
@@ -645,6 +774,7 @@ export function segmentedTraces(
       ackMonoMs: ack,
       clickToAckMs: difference(origin, ack),
       acceptedAttempts: sample.provider.length,
+      referenceAttempts,
       timelines,
       failures,
       gatewayTiming: [...stages]
@@ -682,6 +812,17 @@ export function segmentedTraces(
           loopEnd !== undefined &&
           event.windowStart < loopEnd &&
           event.atMonoMs > origin,
+      ),
+      workerGc: [...workerPids].flatMap((pid) =>
+        gcByWorker(pid).filter(
+          ({ startedMonoMs, durationMs }) =>
+            origin !== undefined &&
+            loopEnd !== undefined &&
+            startedMonoMs !== undefined &&
+            durationMs !== undefined &&
+            startedMonoMs < loopEnd &&
+            startedMonoMs + durationMs > origin,
+        ),
       ),
     };
   });
@@ -759,6 +900,31 @@ export function traceSummary(
     ['EOF → 浏览器原生终帧', (row) => row.eofToNativeTerminalBrowserMs],
   ];
   const gatewayTiming = measured.flatMap((row) => row.gatewayTiming);
+  const referenceAttempts = measured.flatMap((row) => row.referenceAttempts);
+  type ReferenceAttempt = (typeof referenceAttempts)[number];
+  const referenceMetrics: [
+    string,
+    (attempt: ReferenceAttempt) => number | undefined,
+  ][] = [
+    ['ACK → selection', (attempt) => attempt.ackToSelectionMs],
+    [
+      'ACK → Guest 发起请求下界',
+      (attempt) => attempt.clockBounds?.ackToGuestSendMs?.lower,
+    ],
+    [
+      'ACK → Guest 发起请求上界',
+      (attempt) => attempt.clockBounds?.ackToGuestSendMs?.upper,
+    ],
+    [
+      'Guest 发起 → Host 收到请求头上界',
+      (attempt) => attempt.clockBounds?.guestSendToHostEnterMs.upper,
+    ],
+    [
+      'Host 收到请求头 → selection',
+      (attempt) => attempt.hostEnterToSelectionMs,
+    ],
+    ['Guest 发起 → 收到响应头', (attempt) => attempt.guestRoundTripMs],
+  ];
   const gatewayGroups = index(
     gatewayTiming,
     (event) => (event.sealBranch ?? 'unobserved') + ' | ' + event.kind,
@@ -789,6 +955,31 @@ export function traceSummary(
     '表中聚合测量样本。定时工具调用和确认调用各占一条原始 wire，最后一条关联浏览器原生终帧。逐笔时标和失败检查点见 trace-segments.jsonl。',
     '',
     'Guest 使用独立单调时钟。转发段使用相同 reference 的发送和接收顺序给出上下界。Worker 事件循环窗口与测量重叠时列出，窗口统计由同一 Worker 共享。PG 锁日志仅按唯一 backend PID 与 SQL 在途区间归属，歧义单列。',
+    '',
+    '## Guest 引用请求',
+    '',
+    'Host 入口和 selection 走同一单调时钟。Guest 的发送与响应头回执为两个时钟提供因果上下界。两段跨时钟区间共用同一个偏移，逐笔闭合核对见 trace-segments.jsonl。',
+    '',
+    '| 分段 | AllRice N · P50 / P95（ms） |',
+    '| --- | --- |',
+    ...referenceMetrics.map(([label, read]) => {
+      const stats = distribution(
+        referenceAttempts.flatMap((attempt) => read(attempt) ?? []),
+      );
+      return (
+        '| ' +
+        label +
+        ' | ' +
+        stats.n +
+        ' · ' +
+        fmt(stats.p50) +
+        ' / ' +
+        fmt(stats.p95) +
+        ' |'
+      );
+    }),
+    '',
+    '隔离 M1 的进程外抓栈、内存和 PG 快照见 stall-watchdog.jsonl。Worker 恢复后可用同一单调时钟上的 worker.gc 记录核对是否有 GC 与停顿重叠。',
     '',
     '## Wave-2b Gateway 时延',
     '',

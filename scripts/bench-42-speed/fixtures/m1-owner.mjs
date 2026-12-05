@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { constants } from 'node:fs';
 import {
+  appendFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -12,10 +14,12 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BenchError, check, failureCode } from '../contracts.ts';
 import { syntheticCodexCredentials } from '../native-dsh.ts';
@@ -24,6 +28,355 @@ import { runtimeIdentity } from '../runtime-identity.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
 import { fixtureTraceSealed } from '../trace-writer.mjs';
 import { resolveServiceBuildSource } from '../../dev-release/prepare-identity-root.mjs';
+
+const watchdogHeartbeat = 'worker-heartbeat.sock';
+const watchdogDeadlineMs = 2000;
+const monoMs = () => Number(process.hrtime.bigint()) / 1_000_000;
+
+export function heartbeatOverdue(last, now, sampled) {
+  return (
+    last !== undefined && last !== sampled && now - last >= watchdogDeadlineMs
+  );
+}
+
+export function watchdogDatabase(database, runId) {
+  const url = new URL(database);
+  check(
+    /^[0-9a-f]{32}$/u.test(runId) &&
+      url.protocol === 'postgres:' &&
+      url.hostname === '127.0.0.1' &&
+      !!url.port &&
+      url.pathname === '/bench42_' + runId &&
+      url.username === 'qa_bench_' + runId.slice(0, 16) &&
+      /^[0-9a-f]{64}$/u.test(url.password) &&
+      !url.search &&
+      !url.hash,
+    'm1-watchdog-database-identity',
+  );
+  return url.href;
+}
+
+async function watchdogPostgres(database, signal) {
+  const requireDb = createRequire(
+    new URL('../../../packages/database/package.json', import.meta.url),
+  );
+  const sql = requireDb('postgres')(database, {
+    max: 1,
+    connect_timeout: 1,
+    connection: {
+      application_name: 'bench-observer',
+      statement_timeout: '1000',
+      default_transaction_read_only: 'on',
+    },
+  });
+  const stop = globalThis.AbortSignal.any([
+    signal,
+    globalThis.AbortSignal.timeout(2000),
+  ]);
+  const interrupted = Promise.withResolvers();
+  const abort = addAbortListener(stop, () => interrupted.reject(stop.reason));
+  try {
+    return await Promise.race([
+      interrupted.promise,
+      sql`
+        select pid, application_name, state, wait_event_type, wait_event,
+               pg_blocking_pids(pid) as blockers,
+               extract(epoch from (clock_timestamp() - xact_start)) * 1000 as "xactAgeMs",
+               extract(epoch from (clock_timestamp() - query_start)) * 1000 as "queryAgeMs",
+               coalesce('pg:' || query_id::text, 'shape:' || md5(trim(
+                 regexp_replace(regexp_replace(query,
+                   $shape$(\\$(?:[a-zA-Z_][a-zA-Z_0-9]*)?\\$).*?\\1|'(?:''|[^'])*'|--[^\\r\\n]*|/\\*.*?\\*/|(?<![a-zA-Z_0-9$])[-+]?[0-9]+(?:\\.[0-9]+)?(?:[eE][-+]?[0-9]+)?(?![a-zA-Z_0-9])$shape$,
+                   '?', 'g'), '[[:space:]]+', ' ', 'g')
+               ))) as "queryId",
+               coalesce(substring(lower(ltrim(query)) from
+                 '^(select|begin|commit|rollback|insert|update|delete|listen|set)\\M'), 'other')
+               || ':' || case
+                 when query ~* '\\mperson_virtual_machines\\M' then 'person_virtual_machines'
+                 when query ~* '\\mallrice_d_entry_account_hosts\\M' then 'account_hosts'
+                 else 'other'
+               end || case
+                 when query ~* '\\mfor[[:space:]]+(no[[:space:]]+key[[:space:]]+)?update\\M' then ':for-update'
+                 when query ~* '\\mfor[[:space:]]+(key[[:space:]]+)?share\\M' then ':for-share'
+                 else ''
+               end as "sqlTag"
+        from pg_stat_activity
+        where datname = current_database() and backend_type = 'client backend'
+          and pid <> pg_backend_pid() and application_name <> 'bench-observer'
+        order by pid
+      `,
+    ]);
+  } finally {
+    abort[Symbol.dispose]();
+    await sql.end({ timeout: 0 });
+  }
+}
+
+async function watchWorker({ workerPid, root, evidence, runId }) {
+  process.umask(0o077);
+  check(
+    process.platform === 'darwin' &&
+      process.connected &&
+      Number.isSafeInteger(workerPid) &&
+      workerPid > 1 &&
+      /^\/(?:private\/)?tmp\/ar42\.[a-zA-Z0-9]+$/u.test(root),
+    'm1-watchdog-isolation',
+  );
+  const database = watchdogDatabase(process.env.DATABASE_URL, runId);
+  const entry = fileURLToPath(new URL('m1-worker-entry.mjs', import.meta.url));
+  const controller = new globalThis.AbortController();
+  const signal = controller.signal;
+  const stop = () => controller.abort();
+  for (const event of ['SIGTERM', 'SIGINT', 'disconnect'])
+    process.once(event, stop);
+  const emit = (event) =>
+    appendFile(
+      join(evidence, 'stall-watchdog.jsonl'),
+      JSON.stringify({ runId, workerPid, watchdogPid: process.pid, ...event }) +
+        '\n',
+      { mode: 0o600 },
+    );
+  const command = async (path, args, timeout = 3000) =>
+    (await exec(path, args, { signal, timeout, maxBuffer: 64 * 1024 })).stdout;
+  const processState = async () => {
+    const raw = await command('/bin/ps', [
+      '-ww',
+      '-p',
+      String(workerPid),
+      '-o',
+      'ppid=,state=,%cpu=,rss=,lstart=,command=',
+    ]);
+    const [, parent, state, cpu, rss, identity, args] =
+      /^\s*(\d+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s+(.{24})\s+(.+)$/u.exec(
+        raw.trimEnd(),
+      ) ?? [];
+    check(
+      Number(parent) === process.ppid && args?.split(' ').includes(entry),
+      'm1-watchdog-worker-identity',
+    );
+    return { state, cpuPercent: Number(cpu), rssKiB: Number(rss), identity };
+  };
+  const identity = (await processState()).identity;
+  let heartbeat;
+  let heartbeatSocket;
+  let sampled;
+  let sequence = 0;
+  let coverageGaps = 0;
+  let disconnectedAfter;
+  let gapReceipts = Promise.resolve();
+  let ownerBoundaryMonoMs;
+  let active;
+  let failed;
+  const fail = (error) => {
+    failed ??= error;
+    stop();
+  };
+  const noteDisconnected = (checked) => {
+    if (
+      ownerBoundaryMonoMs !== undefined ||
+      heartbeatSocket ||
+      !heartbeatOverdue(heartbeat, checked, disconnectedAfter)
+    )
+      return;
+    const lastHeartbeatMonoMs = heartbeat;
+    disconnectedAfter = lastHeartbeatMonoMs;
+    coverageGaps++;
+    gapReceipts = gapReceipts
+      .then(() =>
+        emit({
+          stage: 'watchdog.heartbeat_disconnected',
+          lastHeartbeatMonoMs,
+          detectedMonoMs: checked,
+        }),
+      )
+      .catch(fail);
+  };
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.setEncoding('utf8');
+    let line = '';
+    socket.on('error', () => socket.destroy());
+    socket.once('close', () => {
+      sockets.delete(socket);
+      if (heartbeatSocket === socket) heartbeatSocket = undefined;
+    });
+    socket.on('data', (chunk) => {
+      line += chunk;
+      if (line.length > 1024) return socket.destroy();
+      const messages = line.split('\n');
+      line = messages.pop();
+      for (const message of messages) {
+        const [, pid, stamp] = /^(\d+) (\d+(?:\.\d+)?)$/u.exec(message) ?? [];
+        const at = Number(stamp);
+        if (
+          Number(pid) === workerPid &&
+          Number.isFinite(at) &&
+          (heartbeat === undefined || at > heartbeat) &&
+          at <= monoMs()
+        ) {
+          noteDisconnected(monoMs());
+          heartbeat = at;
+          heartbeatSocket = socket;
+        }
+      }
+    });
+  });
+  const observation = async (work) => {
+    const atMonoMs = monoMs();
+    try {
+      const value = await work();
+      return { atMonoMs, completedMonoMs: monoMs(), value };
+    } catch (error) {
+      return {
+        atMonoMs,
+        completedMonoMs: monoMs(),
+        failure: failureCode(error),
+      };
+    }
+  };
+  const capture = async (lastHeartbeatMonoMs, detectedMonoMs, channel) => {
+    const sample = 'stall-worker-' + ++sequence + '.sample.txt';
+    const workerState = observation(processState);
+    const [stack, memoryPressure, vmStat, pg, worker] = await Promise.all([
+      observation(async () => {
+        const state = await workerState;
+        check(
+          state.value?.identity === identity,
+          'm1-watchdog-worker-replaced',
+        );
+        await command(
+          '/usr/bin/sample',
+          [String(workerPid), '1', '10', '-file', join(evidence, sample)],
+          6000,
+        );
+        return sample;
+      }),
+      observation(() => command('/usr/bin/memory_pressure', ['-Q'])),
+      observation(() => command('/usr/bin/vm_stat', [])),
+      observation(() => watchdogPostgres(database, signal)),
+      workerState,
+      emit({
+        stage: 'stall.detected',
+        sequence,
+        channel,
+        lastHeartbeatMonoMs,
+        detectedMonoMs,
+      }),
+    ]);
+    // A native stack is available even when the V8 GC callback cannot run.
+    const gc = await observation(async () => {
+      check(stack.value, 'm1-watchdog-stack-unavailable');
+      const stacks = await readFile(join(evidence, stack.value), 'utf8');
+      const matchingFrames = (
+        stacks.match(
+          /\bv8::(?:internal::)?(?:Heap::CollectGarbage|MarkCompactCollector::|ScavengerCollector::|IncrementalMarking::|ConcurrentMarking::)/gu,
+        ) ?? []
+      ).length;
+      return {
+        source: 'macos-native-stack',
+        outcome: matchingFrames ? 'gc-frame-observed' : 'no-gc-frame-observed',
+        matchingFrames,
+        sampledThroughMonoMs: stack.completedMonoMs,
+      };
+    });
+    await emit({
+      stage: 'stall.captured',
+      sequence,
+      channel,
+      lastHeartbeatMonoMs,
+      detectedMonoMs,
+      completedMonoMs: monoMs(),
+      worker,
+      stack,
+      gc,
+      memoryPressure,
+      vmStat,
+      pg,
+    });
+  };
+  const observeHeartbeat = (checked, finishing = false) => {
+    noteDisconnected(checked);
+    if (
+      ownerBoundaryMonoMs !== undefined ||
+      (active && !finishing) ||
+      !heartbeatOverdue(heartbeat, checked, sampled)
+    )
+      return;
+    const expired = heartbeat;
+    sampled = expired;
+    const channel = heartbeatSocket ? 'connected' : 'disconnected';
+    const pending = Promise.resolve(active)
+      .then(() => {
+        signal.throwIfAborted();
+        return capture(expired, checked, channel);
+      })
+      .catch(fail)
+      .finally(() => {
+        if (active === pending) active = undefined;
+      });
+    active = pending;
+  };
+  process.on('message', (message) => {
+    const id = message?.benchTraceBarrier;
+    if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/u.test(id)) return;
+    const respond = (ok) => {
+      if (process.connected)
+        process.send({ benchTraceBarrier: id, ok }, () => {});
+    };
+    if (signal.aborted || ownerBoundaryMonoMs !== undefined) {
+      respond(false);
+      return;
+    }
+    const checked = monoMs();
+    // Handle the deadline at the exact boundary as well as on timer ticks.
+    // A different overdue heartbeat can queue behind the in-flight sample.
+    observeHeartbeat(checked, true);
+    ownerBoundaryMonoMs = checked;
+    void Promise.all([active, gapReceipts]).then(() =>
+      respond(!signal.aborted),
+    );
+  });
+  try {
+    await new Promise((resolve, reject) =>
+      server
+        .once('error', reject)
+        .listen(join(root, watchdogHeartbeat), resolve),
+    );
+    while (heartbeat === undefined) {
+      signal.throwIfAborted();
+      await delay(50, undefined, { signal });
+    }
+    await emit({
+      stage: 'watchdog.ready',
+      atMonoMs: monoMs(),
+      deadlineMs: watchdogDeadlineMs,
+      firstHeartbeatMonoMs: heartbeat,
+    });
+    while (!signal.aborted) {
+      observeHeartbeat(monoMs());
+      await delay(200, undefined, { signal }).catch((error) => {
+        if (!signal.aborted) throw error;
+      });
+    }
+  } finally {
+    stop();
+    for (const socket of sockets) socket.destroy();
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    await Promise.all([active, gapReceipts]);
+    await emit({
+      stage: 'watchdog.closed',
+      atMonoMs: monoMs(),
+      lastHeartbeatMonoMs: heartbeat,
+      ownerBoundaryMonoMs,
+      captures: sequence,
+      coverageGaps,
+    });
+    if (process.connected) process.disconnect();
+  }
+  if (failed) throw failed;
+  check(ownerBoundaryMonoMs !== undefined, 'm1-watchdog-unexpected-stop');
+  check(coverageGaps === 0, 'm1-watchdog-heartbeat-gap');
+}
 
 async function verifiedGuest(checkout, native, signal) {
   const { publicImageCacheBytes } = await import(
@@ -280,6 +633,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     account,
     web,
     worker,
+    watchdog,
     origin,
     config,
     socketRoot,
@@ -617,11 +971,60 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           [fixture('m1-worker-entry.mjs')],
           {
             cwd: checkout,
-            env: { ...env, ...wire },
+            env: { ...env, ...wire, ALLRICE_BENCH_WATCHDOG: '1' },
             logPath: join(root, 'worker.log'),
             traceIpc: true,
           },
         );
+        const watchdogScope = globalThis.AbortSignal.any([
+          active,
+          globalThis.AbortSignal.timeout(15_000),
+        ]);
+        watchdog = await launch(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            fixture('m1-owner.mjs'),
+            '--stall-watchdog',
+            String(worker.pid),
+            input.root,
+            input.evidence,
+            input.runId,
+          ],
+          {
+            cwd: checkout,
+            env: { ...isolated, DATABASE_URL: input.databaseUrl },
+            logPath: join(input.evidence, 'stall-watchdog.log'),
+            processGroup: true,
+            traceIpc: true,
+          },
+        );
+        await stage('m1-watchdog-ready', async () => {
+          while (watchdog.alive()) {
+            watchdogScope.throwIfAborted();
+            const records = await readFile(
+              join(input.evidence, 'stall-watchdog.jsonl'),
+              'utf8',
+            ).catch((error) => {
+              if (error.code !== 'ENOENT') throw error;
+            });
+            if (records?.includes('\n')) {
+              const proof = JSON.parse(records.split('\n', 1)[0]);
+              check(
+                proof.stage === 'watchdog.ready' &&
+                  proof.runId === input.runId &&
+                  proof.workerPid === worker.pid &&
+                  proof.watchdogPid === watchdog.pid &&
+                  Number.isFinite(proof.firstHeartbeatMonoMs),
+                'm1-watchdog-heartbeat-unconfirmed',
+              );
+              return;
+            }
+            await delay(50, undefined, { signal: watchdogScope });
+          }
+          throw Error('BENCH_M1_WATCHDOG_EXITED');
+        });
         web = await launch(
           process.execPath,
           [
@@ -905,49 +1308,75 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     },
     async close(signal) {
       let workerStop;
+      let watchdogStop;
       try {
         try {
           await web?.close();
         } finally {
-          if (worker) {
-            let traceSeal = 'not-ready';
-            try {
-              // Measure and the restart observations have ended. Seal the
-              // trace before SIGTERM, which the product may defer on purpose.
-              if (workerReady && worker.signal('SIGUSR2')) {
-                const active = globalThis.AbortSignal.any([
-                  signal,
-                  globalThis.AbortSignal.timeout(10_000),
-                ]);
-                const path = join(input.root, 'worker-trace-receipt.json');
-                while (worker.alive()) {
-                  active.throwIfAborted();
-                  const ready = await readFile(path, 'utf8').catch((error) => {
-                    if (error.code === 'ENOENT') return undefined;
-                    throw error;
-                  });
-                  if (ready) {
-                    const receipt = JSON.parse(ready);
-                    check(
-                      fixtureTraceSealed(receipt, input.runId, worker.pid),
-                      'm1-worker-trace-seal-unconfirmed',
-                    );
-                    traceSeal = 'sealed';
-                    break;
-                  }
-                  await delay(50, undefined, { signal: active });
-                }
+          try {
+            if (watchdog) {
+              let boundaryFailure;
+              try {
+                // Confirm that the observer survived through the end of the
+                // measurement, and give an in-flight capture time to drain.
+                await watchdog.traceBarrier(
+                  randomUUID(),
+                  globalThis.AbortSignal.any([
+                    signal,
+                    globalThis.AbortSignal.timeout(15_000),
+                  ]),
+                );
+              } catch (error) {
+                boundaryFailure = failureCode(error);
               }
-            } catch (error) {
-              traceSeal = failureCode(error);
-            } finally {
-              const exited = await worker.close(75_000);
-              workerStop = {
-                pid: worker.pid,
-                traceSeal,
-                exitCode: exited.code,
-                exitSignal: exited.signal,
+              watchdogStop = {
+                ...(await watchdog.close(10_000)),
+                boundaryFailure,
               };
+            }
+          } finally {
+            if (worker) {
+              let traceSeal = 'not-ready';
+              try {
+                // Measure and the restart observations have ended. Seal the
+                // trace before SIGTERM, which the product may defer on purpose.
+                if (workerReady && worker.signal('SIGUSR2')) {
+                  const active = globalThis.AbortSignal.any([
+                    signal,
+                    globalThis.AbortSignal.timeout(10_000),
+                  ]);
+                  const path = join(input.root, 'worker-trace-receipt.json');
+                  while (worker.alive()) {
+                    active.throwIfAborted();
+                    const ready = await readFile(path, 'utf8').catch(
+                      (error) => {
+                        if (error.code === 'ENOENT') return undefined;
+                        throw error;
+                      },
+                    );
+                    if (ready) {
+                      const receipt = JSON.parse(ready);
+                      check(
+                        fixtureTraceSealed(receipt, input.runId, worker.pid),
+                        'm1-worker-trace-seal-unconfirmed',
+                      );
+                      traceSeal = 'sealed';
+                      break;
+                    }
+                    await delay(50, undefined, { signal: active });
+                  }
+                }
+              } catch (error) {
+                traceSeal = failureCode(error);
+              } finally {
+                const exited = await worker.close(75_000);
+                workerStop = {
+                  pid: worker.pid,
+                  traceSeal,
+                  exitCode: exited.code,
+                  exitSignal: exited.signal,
+                };
+              }
             }
           }
         }
@@ -997,6 +1426,17 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           JSON.stringify(workerStop) + '\n',
           { flag: 'wx', mode: 0o600 },
         );
+      if (watchdogStop) {
+        await writeFile(
+          join(input.evidence, 'm1-watchdog-stop.json'),
+          JSON.stringify({ pid: watchdog.pid, ...watchdogStop }) + '\n',
+          { flag: 'wx', mode: 0o600 },
+        );
+        check(
+          watchdogStop.code === 0 && !watchdogStop.boundaryFailure,
+          'm1-watchdog-stop-unconfirmed',
+        );
+      }
       return {
         runId: input.runId,
         released: true,
@@ -1005,4 +1445,12 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
       };
     },
   };
+}
+
+if (
+  process.argv[1] === fileURLToPath(import.meta.url) &&
+  process.argv[2] === '--stall-watchdog'
+) {
+  const [, , , pid, root, evidence, runId] = process.argv;
+  await watchWorker({ workerPid: Number(pid), root, evidence, runId });
 }
