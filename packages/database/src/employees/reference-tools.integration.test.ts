@@ -152,11 +152,23 @@ suite('R3 actual-read receipts and private Run authority', () => {
         })
       ).modelContent,
     );
-    expect(next.citation.referenceLabel).toBe('R2');
-    expect(await receipts(run)).toHaveLength(2);
-    expect((await receipts(run))[1]!.origin).toEqual({
-      kind: 'tool',
-      toolName: 'workspace.reference.read',
+    const recorded = await receipts(run);
+    expect(recorded).toHaveLength(2);
+    const directContent = text.slice(0, 100);
+    expect(next).toMatchObject({
+      ...saved.pin,
+      content: directContent,
+      citation: { id: recorded[1]!.receiptId, referenceLabel: 'R2' },
+    });
+    expect(recorded[1]).toMatchObject({
+      origin: { kind: 'tool', toolName: 'workspace.reference.read' },
+      runId: run.scope.runId,
+      generationId: run.runtime.generationId,
+      jobId: run.worker.jobId,
+      workerId: run.worker.workerId,
+      citation: { reference: saved.pin, locator: { start: 0, end: 100 } },
+      contentChecksum:
+        'sha256:' + createHash('sha256').update(directContent).digest('hex'),
     });
     expect(JSON.stringify([found, reread, next])).not.toContain('file:');
     expect(reread.fileName).toBe('差旅规定.txt');

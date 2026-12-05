@@ -75,17 +75,17 @@ CallToolResultSchema 保原生 text/image/resource/structuredContent，不替业
 
 显式 3.x MCP service、三个数据库适配工厂及其两个类型已退役。当前 4.0 MCP 服务沿用 SDK 注册、受管调用和现权复核。`createBusinessRuntimeCaller`、`employee-memory-port` 导出与历史 3.x Run 的业务原语继续对各自调用方提供原合同。
 
-| 业务原语                       | 权威记录                                                                          |
-| ------------------------------ | --------------------------------------------------------------------------------- |
-| `executeEmployeeReferenceTool` | 精确资料版本、正文、摘要及校验和，引用回执带 Run、世代、Job、Worker 归因。        |
-| `readRunMemoryOrdinal`         | 已签发 ordinal、记忆版本、当前作用域和实际 UTF-8 支出。                           |
-| `publishWorkbenchArtifact`     | 不可变字节、版本与发布回执；捕获的 worker/job/leaseToken/attempt 由发布事务复核。 |
+| 业务原语                       | 权威记录                                                                   |
+| ------------------------------ | -------------------------------------------------------------------------- |
+| `executeEmployeeReferenceTool` | 精确资料版本、正文、摘要及校验和，引用回执带 Run、世代、Job、Worker 归因。 |
+| `readRunMemoryOrdinal`         | 已签发 ordinal、记忆版本、当前作用域和实际 UTF-8 支出。                    |
+| `publishWorkbenchArtifact`     | 不可变字节、版本、发布回执及当前 Run/Job 权限。                            |
 
 公开 schema 继续使用 `@allrice/contracts` 的版本约定。4.0 server 拒绝走 3.x 适配协议，原生绑定使用自己的执行世代。历史 Run 的资料回执、记忆 V2 已签发 pin 与预算、成果发布权限由上表中的业务原语校验。
 
-成果发布事务在首次写入和提交前复核 `expectedExecution`，由 `FOR SHARE` 串行化租约轮换。持锁期间租约到期会回滚版本和审计并清理新对象。同 Run、call 和请求摘要的提交回执仍可在运行取消后按现权对账。换摘要会发生幂等冲突，撤权会拒绝回读。
+成果发布事务在首次写入和提交前复核当前 Run、Job 和租约。调用方传入 `expectedExecution` 时，还逐项比对 Job、Worker、token 和 attempt。由 `FOR SHARE` 串行化租约轮换，持锁期间租约到期会回滚版本和审计并清理新对象。同 Run、call 和请求摘要的提交回执仍可在运行取消后按现权对账。换摘要会发生幂等冲突，撤权会拒绝回读。
 
-业务错误保留现有 code/message/retryable，通过原生 isError 返回：DataAccessError 映射既有 ApiErrorSchema 对应码；MemoryContextError、ReferenceRuntimeError、EmployeeRuntimeContentError、ArtifactReviewError 沿现有具名工具错误投影；ReferenceSelectionUnavailableError 沿 ReferenceSelectionErrorSchema，ID 限本次输入。已确认 publication rollback 才映射 TOOL_PUBLICATION_ROLLED_BACK/retryable；未知 SQL/transport 错误不暴露 stack/SQL，也不伪造失败效果或自动重试。
+MCP server 保留业务回调返回的 `CallToolResult`。抛出的错误通过 `ApiErrorSchema` 或 `ReferenceSelectionErrorSchema` 校验后以原生 `isError` 返回，资料选择错误的 ID 限本次输入；其余业务异常返回脱敏的 `InternalError`。普通 Run 的 `tool-broker/handlers/delivery.ts` 将允许重试的 `ArtifactPublicationRollbackError` 映射为 `TOOL_PUBLICATION_ROLLED_BACK`，由工具代理提供该转换。
 
 ## 取消、关闭、恢复与占位
 

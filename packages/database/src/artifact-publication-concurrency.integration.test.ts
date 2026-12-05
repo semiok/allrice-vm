@@ -161,10 +161,14 @@ suite(
       };
     }
 
-    async function settleCanceled(f: Awaited<ReturnType<typeof setup>>) {
+    async function settleCanceled(
+      f: Awaited<ReturnType<typeof setup>>,
+      leaseToken = f.worker.leaseToken,
+    ) {
       // The actual terminal transaction must reject a late successful handler.
       await completeJob({
         ...f.worker,
+        leaseToken,
         result: { text: 'synthetic late success, never an accepted outcome' },
       });
       const [run] =
@@ -1115,87 +1119,100 @@ suite(
       expect(await f.storage.exists(artifact.object)).toBe(true);
     });
 
-    it('delivery.publication-recovery.v1: lost commit response preserves actual bytes and same callId recovers once, including after cancellation', async () => {
-      const f = await setup();
-      const input = {
-        ...f.input,
-        expectedExecution: await captureExecution(f),
-      };
-      let loseReply = true;
-      const observed = new Proxy(fixture.db, {
-        get(target, key) {
-          if (key !== 'begin') return Reflect.get(target, key, target);
-          return async (body: (tx: TransactionSql) => Promise<unknown>) => {
-            const committed = await target.begin(body);
-            if (loseReply) {
-              loseReply = false;
-              throw Object.assign(
-                Error('synthetic reply lost after actual commit'),
-                { code: 'ECONNRESET' },
-              );
-            }
-            return committed;
-          };
-        },
-      });
-      const storage = {
-        put: vi.fn(f.storage.put.bind(f.storage)),
-        get: f.storage.get.bind(f.storage),
-        exists: f.storage.exists.bind(f.storage),
-        delete: vi.fn(f.storage.delete.bind(f.storage)),
-      };
-      await expect(
-        publishWorkbenchArtifact(input, storage, observed),
-      ).rejects.toMatchObject({ code: 'ECONNRESET' });
-      expect(storage.delete).not.toHaveBeenCalled();
-      const artifact = await publishWorkbenchArtifact(input, storage, observed);
-      expect(storage.put).toHaveBeenCalledTimes(1);
-      expect(
-        Buffer.from(await readArtifactBytes(storage, artifact.object)),
-      ).toEqual(f.input.bytes);
-      expect(
-        await fixture.db`select version_id from allrice_workbench_artifacts where run_id=${f.rootRunId}`,
-      ).toHaveLength(1);
-      await expect(
-        publishWorkbenchArtifact(
-          {
-            ...input,
-            bytes: Buffer.from('different bytes with the same identity'),
+    it.each([false, true])(
+      'delivery.publication-recovery.v1: lost commit response preserves bytes and recovers once after cancellation (captured execution: %s)',
+      async (capture) => {
+        const f = await setup();
+        const execution = capture ? await captureExecution(f) : undefined;
+        const input = execution
+          ? { ...f.input, expectedExecution: execution }
+          : f.input;
+        const changed = {
+          ...input,
+          bytes: Buffer.from('different bytes with the same identity'),
+        };
+        let loseReply = true;
+        const observed = new Proxy(fixture.db, {
+          get(target, key) {
+            if (key !== 'begin') return Reflect.get(target, key, target);
+            return async (body: (tx: TransactionSql) => Promise<unknown>) => {
+              const committed = await target.begin(body);
+              if (loseReply) {
+                loseReply = false;
+                throw Object.assign(
+                  Error('synthetic reply lost after actual commit'),
+                  { code: 'ECONNRESET' },
+                );
+              }
+              return committed;
+            };
           },
+        });
+        const storage = {
+          put: vi.fn(f.storage.put.bind(f.storage)),
+          get: f.storage.get.bind(f.storage),
+          exists: f.storage.exists.bind(f.storage),
+          delete: vi.fn(f.storage.delete.bind(f.storage)),
+        };
+        await expect(
+          publishWorkbenchArtifact(input, storage, observed),
+        ).rejects.toMatchObject({ code: 'ECONNRESET' });
+        expect(storage.delete).not.toHaveBeenCalled();
+        const artifact = await publishWorkbenchArtifact(
+          input,
           storage,
           observed,
-        ),
-      ).rejects.toMatchObject({ code: 'idempotency_conflict' });
-      await cancelRun(f.requestContext, f.workspace, f.rootRunId, {
-        reason: 'isolated cancellation after confirmed commit',
-      });
-      await settleCanceled(f);
-      const committed = await publicationEffects(f);
-      const recovered = await publishWorkbenchArtifact(
-        input,
-        storage,
-        observed,
-      );
-      expect(recovered.id).toBe(artifact.id);
-      expect(recovered.object.checksum).toBe(artifact.object.checksum);
-      await expect(
-        publishWorkbenchArtifact(
-          { ...input, callId: randomUUID() },
+        );
+        expect(storage.put).toHaveBeenCalledTimes(1);
+        expect(
+          Buffer.from(await readArtifactBytes(storage, artifact.object)),
+        ).toEqual(f.input.bytes);
+        expect(
+          await fixture.db`select version_id from allrice_workbench_artifacts where run_id=${f.rootRunId}`,
+        ).toHaveLength(1);
+        await expect(
+          publishWorkbenchArtifact(changed, storage, observed),
+        ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+        let currentLease = f.worker.leaseToken;
+        if (execution) {
+          currentLease = randomUUID();
+          await fixture.db`update allrice_jobs set lease_token=${currentLease}, attempt=attempt+1
+          where id=${execution.jobId}`;
+        }
+        await cancelRun(f.requestContext, f.workspace, f.rootRunId, {
+          reason: 'isolated cancellation after confirmed commit',
+        });
+        await settleCanceled(f, currentLease);
+        const committed = await publicationEffects(f);
+        const recovered = await publishWorkbenchArtifact(
+          input,
           storage,
           observed,
-        ),
-      ).rejects.toMatchObject({ code: 'run_unavailable' });
-      await fixture.db`update allrice_memberships set active=false where id=${f.membership}`;
-      await expect(
-        publishWorkbenchArtifact(input, storage, observed),
-      ).rejects.toMatchObject({ code: 'identity_denied' });
-      expect(await publicationEffects(f)).toEqual(committed);
-      expect(storage.put).toHaveBeenCalledTimes(1);
-      expect(storage.delete).not.toHaveBeenCalled();
-      expect(
-        await fixture.db`select id from allrice_deliverable_versions where object_id=${artifact.object.id}`,
-      ).toHaveLength(1);
-    });
+        );
+        expect(recovered.id).toBe(artifact.id);
+        expect(recovered.object.checksum).toBe(artifact.object.checksum);
+        await expect(
+          publishWorkbenchArtifact(changed, storage, observed),
+        ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+        await expect(
+          publishWorkbenchArtifact(
+            { ...input, callId: randomUUID() },
+            storage,
+            observed,
+          ),
+        ).rejects.toMatchObject({ code: 'run_unavailable' });
+        await fixture.db`update allrice_memberships set active=false where id=${f.membership}`;
+        await expect(
+          publishWorkbenchArtifact(input, storage, observed),
+        ).rejects.toMatchObject({ code: 'identity_denied' });
+        expect(await publicationEffects(f)).toEqual(committed);
+        expect(storage.put).toHaveBeenCalledTimes(1);
+        expect(storage.delete).not.toHaveBeenCalled();
+        expect(
+          await fixture.db`select id from allrice_deliverable_versions where object_id=${artifact.object.id}`,
+        ).toHaveLength(1);
+      },
+    );
 
     it.each([false, true])(
       'marks a SQL-aborted publication only after cleanup is confirmed (cleanup fails=%s)',
