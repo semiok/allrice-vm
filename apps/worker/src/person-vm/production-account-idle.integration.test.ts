@@ -465,31 +465,28 @@ suite('production account idle ownership', () => {
         await db`update person_virtual_machines
           set lease_epoch=${host.leaseEpoch} where person_id=${host.personId}`;
 
-        for (const { table, probes } of [
-          {
-            table: 'person_virtual_machines',
-            probes: [
-              ['document VM', checkDocument],
-              ['runtime VM', checkControl],
-            ],
-          },
-          {
-            table: 'allrice_d_entry_account_hosts',
-            probes: [
-              [
-                'carrier Host',
-                (active: AbortSignal) =>
-                  nativeDocument.assertCurrent(context, active),
-              ],
-              ['document Host', checkDocument],
-              [
-                'Guest get Host',
-                (active: AbortSignal) =>
-                  control.get(host, jobId, active, { shortRead: true }),
-              ],
-            ],
-          },
+        const vmTable = 'person_virtual_machines';
+        const hostTable = 'allrice_d_entry_account_hosts';
+        for (const [table, label, check] of [
+          [vmTable, 'document VM', checkDocument],
+          [vmTable, 'runtime VM', checkControl],
+          [
+            hostTable,
+            'carrier Host',
+            (active: AbortSignal) =>
+              nativeDocument.assertCurrent(context, active),
+          ],
+          [hostTable, 'document Host', checkDocument],
+          [
+            hostTable,
+            'Guest get Host',
+            (active: AbortSignal) =>
+              control.get(host, jobId, active, { shortRead: true }),
+          ],
         ] as const) {
+          // After a cancelled backend, establish a healthy reader before
+          // holding the next lock. A queued checkout is not a SQL lock wait.
+          await check(signal);
           const locked = deferred<number>();
           const release = deferred();
           const blocker = db.begin(async (tx) => {
@@ -501,47 +498,45 @@ suite('production account idle ownership', () => {
             await release.promise;
           });
           void blocker.catch(locked.reject);
-          const checks: Promise<unknown>[] = [];
+          const caller = new AbortController();
+          const cancelled = Error('workbench read cancelled');
+          let result: Promise<unknown> | undefined;
           try {
             const blockerPid = await locked.promise;
             const waiting = () => db`select pid from pg_stat_activity
               where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
-            for (const [label, check] of probes) {
-              const caller = new AbortController();
-              const cancelled = Error('workbench read cancelled');
-              const closedBefore = closed;
-              let settled = false;
-              const result = check(caller.signal)
-                .catch((error: unknown) => error)
-                .finally(() => {
-                  settled = true;
-                });
-              checks.push(result);
-              try {
-                await vi.waitFor(
-                  async () => {
-                    if (settled)
-                      throw Error(label + ' settled before the SQL lock wait', {
-                        cause: await result,
-                      });
-                    expect(await waiting(), label).toHaveLength(1);
-                  },
-                  { interval: 10 },
-                );
-                caller.abort(cancelled);
-                await vi.waitFor(() => expect(settled).toBe(true));
-                await expect(result).resolves.toBe(cancelled);
-                await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
-                await vi.waitFor(async () =>
-                  expect(await waiting()).toHaveLength(0),
-                );
-              } finally {
-                caller.abort(cancelled);
-              }
-            }
+            const closedBefore = closed;
+            let settled = false;
+            result = check(caller.signal)
+              .catch((error: unknown) => error)
+              .finally(() => {
+                settled = true;
+              });
+            await vi.waitFor(
+              async () => {
+                if (settled)
+                  throw Error(label + ' settled before the SQL lock wait', {
+                    cause: await result,
+                  });
+                expect(await waiting(), label).toHaveLength(1);
+              },
+              { interval: 10 },
+            );
+            caller.abort(cancelled);
+            await vi.waitFor(() => expect(settled).toBe(true));
+            await expect(result).resolves.toBe(cancelled);
+            await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
+            await vi.waitFor(async () =>
+              expect(await waiting()).toHaveLength(0),
+            );
+            console.info(
+              'Workbench SQL reader cancelled before unlock:',
+              label,
+            );
           } finally {
+            caller.abort(cancelled);
             release.resolve();
-            await Promise.all([blocker, ...checks]);
+            await Promise.all([blocker, result]);
           }
         }
         expect(await checkControl(signal)).toBe(guest);
