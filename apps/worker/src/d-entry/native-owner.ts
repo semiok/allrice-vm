@@ -195,6 +195,8 @@ export async function resolveDEntryNativeResource(input: {
   nativeSessionId: string;
   owner: ResolvedDEntryNativeOwner;
   signal: AbortSignal;
+  /** Admitted follow openings drain dispatched native reads before retiring. */
+  catalogLifetime?: AbortSignal;
   root?: typeof getDEntryNativeRootPin;
   requireRunning?: boolean;
   requireLiveAgent?: boolean;
@@ -212,12 +214,17 @@ export async function resolveDEntryNativeResource(input: {
     employeeInstanceId: identity.employeeInstanceId,
     threadId: identity.threadId,
   };
-  const pin = await (input.root ?? getDEntryNativeRootPin)(context, selection);
+  const pin = await (input.root ?? getDEntryNativeRootPin)(context, selection, {
+    signal,
+  });
   if (!sameDEntryIdentity(pin.identity, identity)) return deny();
   if (pin.vmId !== owner.receipt.binding.vmId) return deny();
   await owner.assertCurrent(context, signal);
   signal.throwIfAborted();
-  const result = await owner.readSessions(signal);
+  const catalogSignal = input.catalogLifetime
+    ? AbortSignal.any([input.catalogLifetime, owner.revoked])
+    : signal;
+  const result = await owner.readSessions(catalogSignal);
   signal.throwIfAborted();
   if (!result.ok)
     throw new RemoteError(
@@ -253,6 +260,7 @@ export async function resolveDEntryNativeResource(input: {
   const after = await (input.root ?? getDEntryNativeRootPin)(
     context,
     selection,
+    { signal },
   );
   if (
     !sameDEntryIdentity(after.identity, identity) ||

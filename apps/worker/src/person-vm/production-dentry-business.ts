@@ -15,6 +15,8 @@ import {
   readDEntryBusinessReference,
   readDEntryEmployeeSessionOrigin,
   recordDEntryBusinessRunOrigin,
+  getDatabase,
+  withDatabaseShortRead,
   withDEntryBusinessAuthority,
   type DEntryBusinessAccessRequest,
   type DEntryBusinessRequest,
@@ -128,6 +130,16 @@ export function createProductionDEntryBusiness(input: {
 }) {
   const host = Object.freeze({ ...input.host });
   const gate = createDEntryEmployeeSessionGate(input.session);
+  function readOrigin(
+    address: Parameters<typeof readDEntryEmployeeSessionOrigin>[0],
+    signal: AbortSignal,
+  ) {
+    return withDatabaseShortRead(
+      signal,
+      (tx) => readDEntryEmployeeSessionOrigin(address, tx),
+      getDatabase(),
+    );
+  }
   async function withCurrent<T>(
     request: DEntryBusinessAccessRequest,
     signal: AbortSignal,
@@ -149,7 +161,7 @@ export function createProductionDEntryBusiness(input: {
     const active = AbortSignal.any([input.lifetime, signal]);
     await input.assertHostCurrent(active);
     active.throwIfAborted();
-    const before = await readDEntryEmployeeSessionOrigin(request.address);
+    const before = await readOrigin(request.address, active);
     if (!before) return deny();
     await gate.assertPreset(before.binding, active);
     if (request.source.kind === 'schedule-admission')
@@ -323,12 +335,15 @@ export function createProductionDEntryBusiness(input: {
       active.throwIfAborted();
       // Lookup during startup is a locator. The subsequent scheduled binding
       // establishes current readiness and authority before any model call.
-      const origin = await readDEntryEmployeeSessionOrigin({
-        organizationId: host.organizationId,
-        personId: host.personId,
-        vmId: host.vmId,
-        nativeSessionId,
-      });
+      const origin = await readOrigin(
+        {
+          organizationId: host.organizationId,
+          personId: host.personId,
+          vmId: host.vmId,
+          nativeSessionId,
+        },
+        active,
+      );
       active.throwIfAborted();
       return origin?.binding.parentNativeSessionId === null
         ? origin.binding.employeeInstanceId

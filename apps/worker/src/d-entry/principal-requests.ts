@@ -512,7 +512,13 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         throw denied();
       async function assertCurrent(caller: AbortSignal) {
         const next = await assertHost(caller);
-        if (pin && !sameRoot(await deps.root(next, input.selection), pin))
+        if (
+          pin &&
+          !sameRoot(
+            await deps.root(next, input.selection, { signal: caller }),
+            pin,
+          )
+        )
           throw denied();
         caller.throwIfAborted();
       }
@@ -667,6 +673,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   nativeSessionId: string,
                   effect: 'read' | 'write',
                   active: AbortSignal,
+                  catalogLifetime?: AbortSignal,
                 ) => {
                   if (!pin) throw denied();
                   const resource = await resolveDEntryNativeResource({
@@ -674,6 +681,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                     owner: catalog.owner,
                     nativeSessionId,
                     signal: active,
+                    catalogLifetime,
                     root: deps.root,
                   });
                   if (
@@ -688,9 +696,13 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                 const readNativeRoot = async (
                   nativeSessionId: string,
                   active: AbortSignal,
+                  catalogLifetime = active,
                 ) => {
                   await assertCurrent(active);
-                  const sessions = await catalog.owner.readSessions(active);
+                  active.throwIfAborted();
+                  const sessions =
+                    await catalog.owner.readSessions(catalogLifetime);
+                  active.throwIfAborted();
                   if (!sessions.ok) throw denied();
                   const items = sessions.value.items;
                   const entries = new Map(
@@ -921,9 +933,11 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       directoryChanges.forEach((notify) => notify());
                   },
                   async authorizeFollow(nativeSessionId, active) {
-                    // Drain dispatched catalog work before retiring this page.
+                    const checking = AbortSignal.any([lifetime, active]);
+                    // Cancel permission checks with the opening and drain any
+                    // dispatched catalog read before retiring the page.
                     const recheck = await ownThreadWork(async () => {
-                      active.throwIfAborted();
+                      checking.throwIfAborted();
                       // A native create/fork can keep the current page scope.
                       // Children must resolve through native ancestry to a
                       // durably registered root in that scope.
@@ -935,21 +949,28 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       ) {
                         const root = await readNativeRoot(
                           nativeSessionId,
+                          checking,
                           lifetime,
                         );
                         registered = registeredRoots.get(root.sessionId);
                       }
                       const threadId = registered?.identity.threadId;
                       if (!registered || !threadId) {
-                        await authorize(nativeSessionId, 'read', lifetime);
+                        await authorize(
+                          nativeSessionId,
+                          'read',
+                          checking,
+                          lifetime,
+                        );
                         return;
                       }
                       const registeredPin = async (caller: AbortSignal) => {
                         await assertCurrent(caller);
-                        const next = await deps.root(auth.context, {
-                          ...input.selection,
-                          threadId,
-                        });
+                        const next = await deps.root(
+                          auth.context,
+                          { ...input.selection, threadId },
+                          { signal: caller },
+                        );
                         if (!sameRoot(next, registered)) throw denied();
                         caller.throwIfAborted();
                         return next;
@@ -959,11 +980,13 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                         identity: registered.identity,
                         nativeSessionId,
                         owner: catalog.owner,
-                        signal: lifetime,
-                        root: () => registeredPin(lifetime),
+                        signal: checking,
+                        catalogLifetime: lifetime,
+                        root: (_context, _selection, options) =>
+                          registeredPin(options?.signal ?? checking),
                       });
                       return async () => {
-                        await registeredPin(active);
+                        await registeredPin(checking);
                       };
                     });
                     active.throwIfAborted();

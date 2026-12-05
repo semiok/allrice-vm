@@ -842,6 +842,250 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
+  'rechecks an adopted account model attempt on its original native carrier',
+  { tags: [tag], timeout: 30_000 },
+  async () => {
+    const signal = AbortSignal.timeout(25_000);
+    const capability = randomBytes(32).toString('base64url');
+    const started = deferred<string>();
+    const resume = latch();
+    const wire = { follows: 0, proofs: 0 };
+    const fallbackEvents: ('follow' | 'empty-proof')[] = [];
+    let replaceProof: ((proof: string) => string) | undefined;
+    const createTransport = NativeTransport.nativeWebTransport;
+    vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+      (...args) => {
+        const transport = createTransport(...args);
+        const open = transport.createWebSocket.bind(transport);
+        const read = transport.readManagedModelProof.bind(transport);
+        vi.spyOn(transport, 'createWebSocket').mockImplementation((url) => {
+          const socket = open(url);
+          const send = socket.send.bind(socket);
+          vi.spyOn(socket, 'send').mockImplementation((data) => {
+            const frame = JSON.parse(data) as {
+              type: string;
+              endpoint?: string;
+            };
+            if (frame.type === 'open' && frame.endpoint === 'session/follow') {
+              wire.follows++;
+              fallbackEvents.push('follow');
+            }
+            send(data);
+          });
+          return socket;
+        });
+        vi.spyOn(transport, 'readManagedModelProof').mockImplementation(
+          async (...args) => {
+            const body = JSON.parse(args[0]) as {
+              purpose?: string;
+              action?: string;
+            };
+            const proof = await read(...args);
+            if (body.purpose !== 'assistant' || body.action !== undefined)
+              return proof;
+            wire.proofs++;
+            if (proof === null) fallbackEvents.push('empty-proof');
+            const replace = replaceProof;
+            replaceProof = undefined;
+            return replace && proof ? replace(proof) : proof;
+          },
+        );
+        return transport;
+      },
+    );
+    const server = createServer((request, response) => {
+      void (async () => {
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        if (request.url?.startsWith('/v1/reference')) {
+          if (request.url === '/v1/reference') {
+            const submission = JSON.parse(
+              Buffer.concat(chunks).toString('utf8'),
+            ) as { recipient: string };
+            started.resolve(submission.recipient);
+            await resume.promise;
+          }
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              reference: randomBytes(32).toString('base64url'),
+            }),
+          );
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        for (const frame of [
+          { type: 'text-delta', index: 0, text: 'Fixture reply.' },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ])
+          response.write(JSON.stringify(frame) + '\n');
+        response.end();
+      })().catch((error: unknown) => {
+        started.reject(error);
+        response.destroy();
+      });
+    });
+    void started.promise.catch(() => {});
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+      },
+    );
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok) throw Error('Native account root unavailable');
+    const { sessionId } = root.value;
+    const address: SessionAddress = { kind: 'session', sessionId };
+    const principal = await openPromptScope(f, sessionId, signal);
+    const requestId = randomUUID();
+    const observer = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: principal.issue.scopeId,
+      },
+      f.owner.revoked,
+      false,
+      true,
+    );
+    try {
+      await waitForPromptFact(observer.ready, signal);
+      await expect(
+        principal.scope.invoke(
+          {
+            endpoint: 'session/prompt',
+            scopeId: principal.issue.scopeId,
+            args: NATIVE_REMOTE.methods['session/prompt']
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId,
+                  requestId,
+                  content: [
+                    { type: 'text', text: 'Check the original proof.' },
+                  ],
+                  mode: 'queue',
+                },
+              }),
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: { accepted: true } });
+
+      const recipient = await waitForPromptFact(started.promise, signal);
+      const native = await f.owner.readNativeAttemptFor(
+        f.context,
+        address,
+        signal,
+      );
+      expect(native).toMatchObject({
+        recipient,
+        observation: {
+          proofState: 'adopted',
+          human: { kind: 'ordinary-human-message' },
+        },
+      });
+      const before = { ...wire };
+      const guard = vi.fn(async (active: AbortSignal) =>
+        active.throwIfAborted(),
+      );
+      const prove = (context = f.context) =>
+        f.owner.readNativeAttemptFor(
+          context,
+          address,
+          signal,
+          'assistant',
+          guard,
+        );
+      await expect(prove()).resolves.toEqual(native);
+      expect(wire).toEqual({
+        follows: before.follows,
+        proofs: before.proofs + 1,
+      });
+      expect(guard).toHaveBeenCalledTimes(2);
+
+      replaceProof = (raw) =>
+        JSON.stringify({ ...JSON.parse(raw), id: randomUUID() });
+      await expect(prove()).resolves.toEqual(native);
+      expect(wire).toEqual({
+        follows: before.follows + 1,
+        proofs: before.proofs + 3,
+      });
+
+      replaceProof = (raw) => {
+        const proof = JSON.parse(raw) as { observation?: unknown };
+        delete proof.observation;
+        return JSON.stringify(proof);
+      };
+      await expect(prove()).resolves.toEqual(native);
+      expect(wire).toEqual({
+        follows: before.follows + 2,
+        proofs: before.proofs + 5,
+      });
+
+      const revoked = Error('Fixture Host authority lost after proof');
+      guard
+        .mockImplementationOnce(async () => {})
+        .mockRejectedValueOnce(revoked);
+      await expect(prove()).rejects.toBe(revoked);
+      expect(wire).toEqual({
+        follows: before.follows + 2,
+        proofs: before.proofs + 6,
+      });
+
+      const nextContext = { ...f.context, requestId: randomUUID() };
+      await expect(prove(nextContext)).resolves.toEqual(native);
+      expect(wire).toEqual({
+        follows: before.follows + 3,
+        proofs: before.proofs + 7,
+      });
+
+      resume.resolve();
+      await expect(waitForPromptFact(observer.settled, signal)).resolves.toBe(
+        'ended',
+      );
+      const beforeFallback = fallbackEvents.length;
+      await expect(prove(nextContext)).resolves.toBeNull();
+      expect(fallbackEvents.slice(beforeFallback)).toEqual([
+        'empty-proof',
+        'follow',
+      ]);
+      expect(wire).toEqual({
+        follows: before.follows + 4,
+        proofs: before.proofs + 8,
+      });
+      await expect(prove(nextContext)).resolves.toBeNull();
+      expect(wire).toEqual({
+        follows: before.follows + 5,
+        proofs: before.proofs + 8,
+      });
+    } finally {
+      resume.resolve();
+      await observer.close();
+      await principal.activity.close();
+    }
+  },
+);
+
+it.skipIf(!cli)(
   'forwards BrandMedia with managed search and the Goal profile, then revokes it in the same native session',
   { tags: [tag], timeout: 60_000 },
   async () => {
@@ -1595,16 +1839,19 @@ it.skipIf(!cli)(
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
-        if (request.url === '/fixture/brand-media-grant') {
-          request.resume();
-          response.writeHead(200, { 'content-type': 'application/json' });
-          response.end(JSON.stringify('sha256:' + 'a'.repeat(64)));
-          return;
-        }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         const input: Buffer[] = [];
         for await (const chunk of request) input.push(Buffer.from(chunk));
         const body = JSON.parse(Buffer.concat(input).toString());
+        if (request.url === '/v1/account-control') {
+          expect(body).toMatchObject({
+            command: 'read-brand-media-grant',
+            args: { id: expect.any(String) },
+          });
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ grant: 'sha256:' + 'a'.repeat(64) }));
+          return;
+        }
         if (request.url?.startsWith('/v1/reference')) {
           const reference = randomBytes(32).toString('base64url');
           if (request.url === '/v1/reference') {

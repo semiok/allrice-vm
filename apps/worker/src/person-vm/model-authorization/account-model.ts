@@ -25,6 +25,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   withDEntryBusinessAuthority,
+  withDatabaseShortRead,
   type DEntryBusinessRequest,
   type DEntryTaskScheduleTurn,
 } from '@allrice/database';
@@ -43,7 +44,10 @@ import {
   type ModelCallBinding,
   type ModelDispatchRetryBudget,
 } from '@allrice/model-gateway';
-import type { PersonVmBinding } from '@allrice/person-vm';
+import {
+  PostgresPersonVmStore,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { NativeModelAttemptKind } from '../../native-web/owner.js';
@@ -86,7 +90,6 @@ export function createProductionAccountModel(
   const queue = createDEntryTaskQueue(undefined, store, {
     requireCutover: true,
   });
-
   return async function authorize(
     binding: PersonVmBinding,
     wanted: {
@@ -101,6 +104,16 @@ export function createProductionAccountModel(
     caller: AbortSignal,
     markStage?: (stage: AccountModelAdmissionStage) => void,
   ) {
+    function readProof<T>(signal: AbortSignal, read: () => Promise<T>) {
+      return PostgresPersonVmStore.withProofReadSignal(
+        binding.personId,
+        signal,
+        read,
+      );
+    }
+    const currentModel = (signal: AbortSignal) =>
+      readProof(signal, () => owner.currentModel(binding, signal));
+
     markStage?.('account_host');
     const {
       key,
@@ -111,7 +124,7 @@ export function createProductionAccountModel(
       readAcceptedMessage,
       readAcceptedPrompt,
       readGoalAttempt,
-    } = await owner.currentModel(binding, caller);
+    } = await currentModel(caller);
     if (
       !sameDEntryAccountVm(key, binding) ||
       guest.modelAdapterId !== wanted.adapterId
@@ -119,22 +132,38 @@ export function createProductionAccountModel(
       return denied();
     const active = AbortSignal.any([caller, guest.revoked]);
     active.throwIfAborted();
+    const proofSessions: typeof sessions = {
+      ...sessions,
+      inspect(id, workspaceId, signal) {
+        return readProof(signal, () =>
+          sessions.inspect(id, workspaceId, signal),
+        );
+      },
+    };
     markStage?.('account_session');
-    const a1 = await readDEntryEmployeeSessionOrigin({
-      organizationId: key.organizationId,
-      personId: key.personId,
-      vmId: key.vmId,
-      nativeSessionId: wanted.sessionId,
-    });
-    if (!a1) return denied();
-    const session = a1.binding;
-    const parent = session.parentNativeSessionId;
-    const root = parent
-      ? await getDatabase().begin((tx) =>
-          readDEntryEmployeeSessionRoot(tx, session),
-        )
-      : a1;
-    if (!root || (parent && kind === 'session-title')) return denied();
+    const { session, parent, root } = await withDatabaseShortRead(
+      active,
+      async (tx) => {
+        const a1 = await readDEntryEmployeeSessionOrigin(
+          {
+            organizationId: key.organizationId,
+            personId: key.personId,
+            vmId: key.vmId,
+            nativeSessionId: wanted.sessionId,
+          },
+          tx,
+        );
+        if (!a1) return denied();
+        const session = a1.binding;
+        const parent = session.parentNativeSessionId;
+        const root = parent
+          ? await readDEntryEmployeeSessionRoot(tx, session)
+          : a1;
+        if (!root || (parent && kind === 'session-title')) return denied();
+        return { session, parent, root };
+      },
+      getDatabase(),
+    );
     const address: SessionAddress = parent
       ? {
           kind: 'subagent',
@@ -167,7 +196,7 @@ export function createProductionAccountModel(
         // with transactions waiting for a second connection to resolve it.
         await assertDEntryAccountHostWriter(tx, key, true);
       } else {
-        const now = await owner.currentModel(binding, signal);
+        const now = await currentModel(signal);
         if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
           return denied();
       }
@@ -283,7 +312,9 @@ export function createProductionAccountModel(
         nativeInstanceId: guest.nativeInstanceId,
       };
       const proved = DEntryGoalModelReceiptSchema.safeParse(
-        await readGoalAttempt(session.nativeSessionId, fact, active),
+        await readProof(active, () =>
+          readGoalAttempt(session.nativeSessionId, fact, active),
+        ),
       );
       if (!proved.success) return denied();
       const receipt = proved.data;
@@ -318,7 +349,7 @@ export function createProductionAccountModel(
     let scheduleTurn: DEntryTaskScheduleTurn | undefined;
     if (messages) {
       markStage?.('schedule_receipt');
-      await createDEntryEmployeeSessionGate(sessions).assertPreset(
+      await createDEntryEmployeeSessionGate(proofSessions).assertPreset(
         session,
         active,
       );
@@ -333,10 +364,12 @@ export function createProductionAccountModel(
       const evidence = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
       const accepted: DEntryTaskScheduleTurn['messages'][number][] = [];
       for (const message of messages) {
-        const native = await readAcceptedMessage(
-          session.nativeSessionId,
-          message.messageId,
-          evidence,
+        const native = await readProof(evidence, () =>
+          readAcceptedMessage(
+            session.nativeSessionId,
+            message.messageId,
+            evidence,
+          ),
         );
         if (
           !native ||
@@ -375,7 +408,9 @@ export function createProductionAccountModel(
     let acceptedCursor: number = attempt.cursor;
     if (parent && subagentEpoch) {
       const accepted =
-        prompted && (await readAcceptedPrompt?.(prompted, active));
+        prompted &&
+        readAcceptedPrompt &&
+        (await readProof(active, () => readAcceptedPrompt(prompted, active)));
       if (
         !accepted ||
         accepted.messageId !== messageId ||
@@ -456,73 +491,90 @@ export function createProductionAccountModel(
       return denied();
 
     markStage?.('account_authority');
-    const context = task.loginSessionId
-      ? await readCurrentWorkspaceWriteContext(
-          { ...selector, sessionId: task.loginSessionId },
-          session.workspaceId,
-        )
-      : selector;
-    source ??=
-      task.source === 'delegation'
-        ? {
-            kind: 'delegation',
-            issuer: DEntryDelegationOriginSchema.parse(task.input.delegation),
-            loginSessionId: context.sessionId,
-            executionId: task.id,
-          }
-        : { kind: 'human', context };
-    let runId =
-      goal?.runId ??
-      (rootRelay && attempt.delegated
-        ? scheduledRunId([task.id, session.nativeSessionId, attempt.sourceTurn])
-        : task.id);
-    if (parent && prompted) {
-      // The authenticated child carries the exact inherited native input.
-      // Only a persisted A5 parent Run that used that source may authorize it.
-      const parents = await getDatabase()<
-        { run_id: string }[]
-      >`select distinct e.run_id
-        from allrice_run_events e join allrice_d_entry_business_run_origins origin on origin.run_id=e.run_id
-        where e.organization_id=${key.organizationId} and e.workspace_id=${session.workspaceId}
-          and e.event_type='step.started' and e.payload->>'sessionId'=${parent}
-          and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
-          and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
-          and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
-          and (${parent !== root.binding.nativeSessionId} or e.run_id=${task.id})
-          and e.payload->'contributingRequestIds' ? ${prompted.requestId}
-          and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
-          and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
-      if (parents.length !== 1) return denied();
-      source = {
-        kind: 'child',
-        parentSessionId: parent,
-        parentRunId: parents[0]!.run_id,
-        inheritedRequestIds: [prompted.requestId],
-      };
-      runId = scheduledRunId([
-        task.id,
-        session.nativeSessionId,
-        attempt.sourceTurn,
-      ]);
-    } else if (!goal && task.attempt?.operation === 'resume') {
-      const [previous] =
-        await getDatabase()`select run_id from allrice_d_entry_business_run_origins where run_id=${task.id}`;
-      if (previous) source = { kind: 'resume', runId: task.id };
-    }
-    const request = { address: session, host: binding, source };
-    const employee = await getEmployeeInstance(
-      {
-        actor: selector.actor,
-        organizationId: selector.organizationId,
-        workspaceId: selector.workspaceId,
-        ...((source.kind === 'human' ||
-          source.kind === 'goal' ||
-          source.kind === 'delegation') && {
-          sessionId: context.sessionId,
-        }),
+    const acceptedTask = task;
+    const { context, origin, runId, employee } = await withDatabaseShortRead(
+      active,
+      async (tx) => {
+        const context = acceptedTask.loginSessionId
+          ? await readCurrentWorkspaceWriteContext(
+              { ...selector, sessionId: acceptedTask.loginSessionId },
+              session.workspaceId,
+              tx,
+            )
+          : selector;
+        let origin: DEntryBusinessRequest['source'] =
+          source ??
+          (acceptedTask.source === 'delegation'
+            ? {
+                kind: 'delegation',
+                issuer: DEntryDelegationOriginSchema.parse(
+                  acceptedTask.input.delegation,
+                ),
+                loginSessionId: context.sessionId,
+                executionId: acceptedTask.id,
+              }
+            : { kind: 'human', context });
+        let runId =
+          goal?.runId ??
+          (rootRelay && attempt.delegated
+            ? scheduledRunId([
+                acceptedTask.id,
+                session.nativeSessionId,
+                attempt.sourceTurn,
+              ])
+            : acceptedTask.id);
+        if (parent && prompted) {
+          // The authenticated child carries the exact inherited native input.
+          // Only a persisted A5 parent Run that used that source may authorize it.
+          const parents = await tx<
+            { run_id: string }[]
+          >`select distinct e.run_id
+            from allrice_run_events e join allrice_d_entry_business_run_origins origin on origin.run_id=e.run_id
+            where e.organization_id=${key.organizationId} and e.workspace_id=${session.workspaceId}
+              and e.event_type='step.started' and e.payload->>'sessionId'=${parent}
+              and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
+              and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
+              and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
+              and (${parent !== root.binding.nativeSessionId} or e.run_id=${acceptedTask.id})
+              and e.payload->'contributingRequestIds' ? ${prompted.requestId}
+              and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
+              and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
+          if (parents.length !== 1) return denied();
+          origin = {
+            kind: 'child',
+            parentSessionId: parent,
+            parentRunId: parents[0]!.run_id,
+            inheritedRequestIds: [prompted.requestId],
+          };
+          runId = scheduledRunId([
+            acceptedTask.id,
+            session.nativeSessionId,
+            attempt.sourceTurn,
+          ]);
+        } else if (!goal && acceptedTask.attempt?.operation === 'resume') {
+          const [previous] =
+            await tx`select run_id from allrice_d_entry_business_run_origins where run_id=${acceptedTask.id}`;
+          if (previous) origin = { kind: 'resume', runId: acceptedTask.id };
+        }
+        const employee = await getEmployeeInstance(
+          {
+            actor: selector.actor,
+            organizationId: selector.organizationId,
+            workspaceId: selector.workspaceId,
+            ...((origin.kind === 'human' ||
+              origin.kind === 'goal' ||
+              origin.kind === 'delegation') && {
+              sessionId: context.sessionId,
+            }),
+          },
+          session.employeeInstanceId,
+          tx,
+        );
+        return { context, origin, runId, employee };
       },
-      session.employeeInstanceId,
+      getDatabase(),
     );
+    const request = { address: session, host: binding, source: origin };
     const identity = {
       organizationId: session.organizationId,
       workspaceId: session.workspaceId,
@@ -586,56 +638,64 @@ export function createProductionAccountModel(
             ),
           );
       }
-      if (wanted.brandMediaGrant) {
-        const grant = tx
-          ? await readAccountBrandMediaGrant(tx, teamEmployee, true)
-          : await getDatabase().begin((read) =>
-              readAccountBrandMediaGrant(read, teamEmployee),
-            );
-        if (grant !== wanted.brandMediaGrant) return denied();
-        signal.throwIfAborted();
-      }
-      if (wanted.subagentGrantEpoch) {
-        signal.throwIfAborted();
-        // The transport may have slept since the last contended attempt.
-        subagentGrantRetry?.assertCurrent();
-        const grant = await (
-          tx
-            ? readSubagentPluginGrant(tx, teamEmployee, true)
-            : getDatabase().begin((read) =>
-                readSubagentPluginGrant(read, teamEmployee),
-              )
-        ).catch((error: unknown) => {
-          signal.throwIfAborted();
-          if (error instanceof SubagentPluginReadBusy) {
-            if (!subagentGrantRetry) {
-              const stop = new AbortController();
-              const unavailable = Error(
-                'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
-                {
-                  cause: error,
-                },
-              );
-              const expiresAt = performance.now() + 1_500;
-              subagentGrantRetry = {
-                signal: stop.signal,
-                assertCurrent() {
-                  if (performance.now() >= expiresAt) throw unavailable;
-                },
-              };
-              setTimeout(() => stop.abort(unavailable), 1_500).unref();
+      const readGrants = async (
+        sql: BusinessTransaction,
+        active: AbortSignal,
+      ) => {
+        if (wanted.brandMediaGrant) {
+          const grant = await readAccountBrandMediaGrant(
+            sql,
+            teamEmployee,
+            tx !== undefined,
+          );
+          if (grant !== wanted.brandMediaGrant) return denied();
+          active.throwIfAborted();
+        }
+        if (wanted.subagentGrantEpoch) {
+          active.throwIfAborted();
+          // The transport may have slept since the last contended attempt.
+          subagentGrantRetry?.assertCurrent();
+          const grant = await readSubagentPluginGrant(
+            sql,
+            teamEmployee,
+            tx !== undefined,
+          ).catch((error: unknown) => {
+            active.throwIfAborted();
+            if (error instanceof SubagentPluginReadBusy) {
+              if (!subagentGrantRetry) {
+                const stop = new AbortController();
+                const unavailable = Error(
+                  'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+                  { cause: error },
+                );
+                const expiresAt = performance.now() + 1_500;
+                subagentGrantRetry = {
+                  signal: stop.signal,
+                  assertCurrent() {
+                    if (performance.now() >= expiresAt) throw unavailable;
+                  },
+                };
+                setTimeout(() => stop.abort(unavailable), 1_500).unref();
+              }
+              registerModelDispatchRetryBudget(subagentGrantRetry);
+              subagentGrantRetry.assertCurrent();
+              throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
             }
-            registerModelDispatchRetryBudget(subagentGrantRetry);
-            subagentGrantRetry.assertCurrent();
-            throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
-          }
-          throw error;
-        });
-        signal.throwIfAborted();
-        if (grant !== wanted.subagentGrantEpoch) return denied();
-        subagentGrantRetry?.assertCurrent();
-      }
-      await assertTeamGrant(signal, tx);
+            throw error;
+          });
+          active.throwIfAborted();
+          if (grant !== wanted.subagentGrantEpoch) return denied();
+          subagentGrantRetry?.assertCurrent();
+        }
+        await assertTeamGrant(active, sql, tx);
+      };
+      if (tx) await readGrants(tx, signal);
+      else if (
+        wanted.brandMediaGrant ||
+        wanted.subagentGrantEpoch ||
+        wanted.teamGrantEpoch
+      )
+        await withDatabaseShortRead(signal, readGrants, getDatabase());
       if (teamReturnTask && tx) {
         try {
           await assertAccountTeamReturn(
@@ -682,14 +742,15 @@ export function createProductionAccountModel(
     }
     async function assertTeamGrant(
       signal: AbortSignal,
+      sql: BusinessTransaction,
       tx?: BusinessTransaction,
     ) {
       if (!wanted.teamGrantEpoch) return;
-      const grant = tx
-        ? await readTeamTaskPluginGrant(tx, teamEmployee, true)
-        : await getDatabase().begin((read) =>
-            readTeamTaskPluginGrant(read, teamEmployee),
-          );
+      const grant = await readTeamTaskPluginGrant(
+        sql,
+        teamEmployee,
+        tx !== undefined,
+      );
       if (grant !== wanted.teamGrantEpoch) return denied();
       if (tx) {
         if (!(await lockTeamTaskEmployee(tx, teamEmployee))) return denied();
@@ -735,7 +796,7 @@ export function createProductionAccountModel(
     const business = createProductionDEntryBusiness({
       host: binding,
       lifetime: guest.revoked,
-      session: sessions,
+      session: proofSessions,
       assertHostCurrent: assertAdmission,
       withHostWriter: (write) => store.withWriter(key, ({ tx }) => write(tx)),
       proof: {
@@ -828,7 +889,7 @@ export function createProductionAccountModel(
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&
-        source.kind === 'human' &&
+        origin.kind === 'human' &&
         !brandMediaAi &&
         !messages &&
         !rootRelay &&

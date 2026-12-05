@@ -246,6 +246,13 @@ export function readNativeModelAttempt(
   return null;
 }
 
+type ReusableNativeAttempt = {
+  key: string;
+  attempt: NonNullable<ReturnType<typeof readNativeModelAttempt>>;
+  managedId: string;
+  recipient: string;
+};
+
 /** Real public Node control owner for one already published native Web job.
  * This is not Runtime.ready, editor readiness, or a VM-wide activity producer. */
 export async function openNativeWebOwner(input: {
@@ -394,6 +401,9 @@ export async function openNativeWebOwner(input: {
     terminalDispatched: () => activityRevision++,
   });
   const operations = new Set<Promise<unknown>>();
+  // The account model owns this address for one request. The opening
+  // coordinates are released with that address.
+  const managedAttempts = new WeakMap<SessionAddress, ReusableNativeAttempt>();
   const accountPrompts = new Map<
     string,
     {
@@ -780,6 +790,174 @@ export async function openNativeWebOwner(input: {
         return result;
       }),
     );
+  }
+
+  async function readManagedAttempt(
+    adapterId: string,
+    address: SessionAddress,
+    attempt: NonNullable<ReturnType<typeof readNativeModelAttempt>>,
+    active: AbortSignal,
+    expected?: { managedId: string; recipient: string },
+  ) {
+    const proof = await transport.readManagedModelProof(
+      JSON.stringify({
+        adapterId,
+        sessionId:
+          address.kind === 'session'
+            ? address.sessionId
+            : address.childSessionId,
+        purpose: attempt.kind,
+        ...(attempt.kind !== 'session-title' && {
+          nativeAttemptId: attempt.id,
+        }),
+        cursor: attempt.cursor,
+        turn: attempt.turn,
+      }),
+      active,
+    );
+    if (!proof) return null;
+    const value = JSON.parse(proof) as {
+      id?: unknown;
+      recipient?: unknown;
+      sourceTurn?: unknown;
+      prompts?: unknown;
+      scheduled?: unknown;
+      goal?: unknown;
+      rootSessionId?: unknown;
+      delegated?: unknown;
+      inheritedPromptIndexes?: unknown;
+      teamRootRelay?: unknown;
+      teamChild?: unknown;
+      subagentGrantEpoch?: unknown;
+      observation?: unknown;
+    };
+    const id = UuidSchema.safeParse(value?.id);
+    if (
+      !id.success ||
+      typeof value.recipient !== 'string' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(value.recipient)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    // A different native call may have taken the session's slot. Its receipt
+    // cannot validate the opening frame of the previous call.
+    if (
+      expected &&
+      (id.data !== expected.managedId || value.recipient !== expected.recipient)
+    )
+      return null;
+    const prompts = nativePrompts.safeParse(value?.prompts);
+    const scheduled = scheduledMessages.optional().safeParse(value?.scheduled);
+    const goal = goalModelInput.optional().safeParse(value?.goal);
+    const inherited = z
+      .array(z.number().int().nonnegative())
+      .max(64)
+      .safeParse(value?.inheritedPromptIndexes);
+    if (
+      Object.keys(value).length !==
+        (Object.hasOwn(value, 'observation') ? 8 : 7) +
+          (Object.hasOwn(value, 'scheduled') ? 1 : 0) +
+          (Object.hasOwn(value, 'teamRootRelay') ? 1 : 0) +
+          (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
+          (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
+          (Object.hasOwn(value, 'goal') ? 1 : 0) ||
+      !Number.isSafeInteger(value.sourceTurn) ||
+      (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
+      typeof value.rootSessionId !== 'string' ||
+      !value.rootSessionId ||
+      value.rootSessionId.length > 256 ||
+      (address.kind === 'session' &&
+        value.rootSessionId !== address.sessionId) ||
+      typeof value.delegated !== 'boolean' ||
+      (address.kind === 'subagent' && !value.delegated) ||
+      !prompts.success ||
+      !scheduled.success ||
+      !goal.success ||
+      (goal.data &&
+        (scheduled.data !== undefined ||
+          prompts.data.length !== 0 ||
+          value.observation != null ||
+          goal.data.nativeTurn !== attempt.turn ||
+          goal.data.nativeTurnStartSequence >= goal.data.cursor ||
+          goal.data.cursor > attempt.cursor)) ||
+      (scheduled.data || goal.data
+        ? attempt.kind === 'session-title' ||
+          address.kind !== 'session' ||
+          value.delegated
+        : !prompts.data.length) ||
+      !inherited.success ||
+      (value.teamRootRelay !== undefined &&
+        (value.teamRootRelay !== true ||
+          address.kind !== 'session' ||
+          attempt.kind === 'session-title' ||
+          scheduled.data !== undefined ||
+          inherited.data.length === 0)) ||
+      (value.teamChild !== undefined &&
+        (value.teamChild !== true ||
+          address.kind !== 'subagent' ||
+          !value.delegated)) ||
+      (value.subagentGrantEpoch !== undefined &&
+        (!UuidSchema.safeParse(value.subagentGrantEpoch).success ||
+          value.teamChild !== undefined ||
+          value.teamRootRelay !== undefined ||
+          scheduled.data !== undefined ||
+          goal.data !== undefined ||
+          inherited.data.length === 0 ||
+          attempt.kind === 'session-title')) ||
+      (value.delegated && address.kind === 'session' && !inherited.data.length)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    const observation = NativeRequestObservationSchema.nullable().safeParse(
+      value.observation ?? null,
+    );
+    const references = new Set(inherited.data);
+    if (
+      references.size !== inherited.data.length ||
+      ((scheduled.data || goal.data) && inherited.data.length !== 0) ||
+      inherited.data.some((index) => index >= prompts.data.length) ||
+      prompts.data.some((prompt, index) => {
+        if (references.has(index))
+          return (
+            (prompt.sessionId === value.rootSessionId) ===
+            !!prompt.parentSessionId
+          );
+        return address.kind === 'session'
+          ? prompt.sessionId !== address.sessionId ||
+              prompt.parentSessionId !== undefined
+          : prompt.sessionId !== address.childSessionId ||
+              prompt.parentSessionId !== address.parentSessionId;
+      })
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    const witness = observation.success ? observation.data : null;
+    return {
+      managedId: id.data,
+      adopted:
+        !value.delegated &&
+        witness?.proofState === 'adopted' &&
+        witness.human !== null,
+      proof: {
+        ...attempt,
+        id: attempt.kind === 'assistant' || goal.data ? attempt.id : id.data,
+        ...(goal.data && {
+          goal: goal.data,
+          ...(attempt.kind === 'compaction' && { managedAttemptId: id.data }),
+        }),
+        recipient: value.recipient,
+        sourceTurn: value.sourceTurn as number,
+        rootSessionId: value.rootSessionId,
+        delegated: value.delegated,
+        inheritedPromptIndexes: inherited.data,
+        ...(value.teamRootRelay === true && { teamRootRelay: true }),
+        ...(value.teamChild === true && { teamChild: true }),
+        ...(typeof value.subagentGrantEpoch === 'string' && {
+          subagentGrantEpoch: value.subagentGrantEpoch,
+        }),
+        observation: witness,
+        promptIds: prompts.data.map(({ requestId }) => requestId),
+        prompts: prompts.data,
+        scheduled: scheduled.data,
+      },
+    };
   }
   async function readNativeTerminalIds(
     sessionId: string,
@@ -2038,14 +2216,50 @@ export async function openNativeWebOwner(input: {
           caller,
           AbortSignal.timeout(input.launch.auth.timeoutMs),
         ]);
+        const target = { ...address };
+        const adapterId = installedModelAdapter;
+        const key =
+          adapterId &&
+          input.account &&
+          kind === 'assistant' &&
+          target.kind === 'session'
+            ? JSON.stringify([
+                adapterId,
+                target.sessionId,
+                context.requestId,
+                context.organizationId,
+                context.workspaceId,
+                context.actor.type,
+                context.actor.id,
+              ])
+            : undefined;
+        const previous =
+          key === undefined ? undefined : managedAttempts.get(address);
+        let next: ReusableNativeAttempt | undefined;
         return readCurrent(current, assertCurrent, async (active) => {
+          if (adapterId && previous && previous.key === key) {
+            const result = await readManagedAttempt(
+              adapterId,
+              target,
+              previous.attempt,
+              active,
+              previous,
+            );
+            // Retained Guests without an exact adopted witness still need
+            // the live native opening frame. Never reuse the proof body.
+            if (result?.adopted) {
+              next = previous;
+              return result.proof;
+            }
+          }
+
           const protocol = TYPERT_REMOTE.methods['session/follow'];
           const { request } = protocol
             .input({ strict: true })
             .create()
             .parse({
               request: {
-                address,
+                address: target,
                 maxMessages: 32,
                 turnWindow: { minMessages: 1, minTurns: 1 },
                 assistantStream: true,
@@ -2062,7 +2276,7 @@ export async function openNativeWebOwner(input: {
               throw new PersonVmError('RUNTIME_NOT_READY');
             const attempt = readNativeModelAttempt(snapshot, kind);
             if (!attempt) return null;
-            if (!installedModelAdapter)
+            if (!adapterId)
               return {
                 ...attempt,
                 recipient: undefined,
@@ -2075,158 +2289,35 @@ export async function openNativeWebOwner(input: {
                 inheritedPromptIndexes: [] as number[],
                 observation: null,
               };
-            const proof = await transport.readManagedModelProof(
-              JSON.stringify({
-                adapterId: installedModelAdapter,
-                sessionId:
-                  address.kind === 'session'
-                    ? address.sessionId
-                    : address.childSessionId,
-                purpose: kind,
-                ...(kind !== 'session-title' && {
-                  nativeAttemptId: attempt.id,
-                }),
-                cursor: attempt.cursor,
-                turn: attempt.turn,
-              }),
+            const result = await readManagedAttempt(
+              adapterId,
+              target,
+              attempt,
               active,
             );
-            if (!proof) return null;
-            const value = JSON.parse(proof) as {
-              id?: unknown;
-              recipient?: unknown;
-              sourceTurn?: unknown;
-              prompts?: unknown;
-              scheduled?: unknown;
-              goal?: unknown;
-              rootSessionId?: unknown;
-              delegated?: unknown;
-              inheritedPromptIndexes?: unknown;
-              teamRootRelay?: unknown;
-              teamChild?: unknown;
-              subagentGrantEpoch?: unknown;
-              observation?: unknown;
-            };
-            const id = UuidSchema.safeParse(value?.id);
-            const prompts = nativePrompts.safeParse(value?.prompts);
-            const scheduled = scheduledMessages
-              .optional()
-              .safeParse(value?.scheduled);
-            const goal = goalModelInput.optional().safeParse(value?.goal);
-            const inherited = z
-              .array(z.number().int().nonnegative())
-              .max(64)
-              .safeParse(value?.inheritedPromptIndexes);
-            if (
-              !id.success ||
-              typeof value.recipient !== 'string' ||
-              !/^[A-Za-z0-9_-]{43}$/.test(value.recipient) ||
-              Object.keys(value).length !==
-                (Object.hasOwn(value, 'observation') ? 8 : 7) +
-                  (Object.hasOwn(value, 'scheduled') ? 1 : 0) +
-                  (Object.hasOwn(value, 'teamRootRelay') ? 1 : 0) +
-                  (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
-                  (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
-                  (Object.hasOwn(value, 'goal') ? 1 : 0) ||
-              !Number.isSafeInteger(value.sourceTurn) ||
-              (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
-              typeof value.rootSessionId !== 'string' ||
-              !value.rootSessionId ||
-              value.rootSessionId.length > 256 ||
-              (address.kind === 'session' &&
-                value.rootSessionId !== address.sessionId) ||
-              typeof value.delegated !== 'boolean' ||
-              (address.kind === 'subagent' && !value.delegated) ||
-              !prompts.success ||
-              !scheduled.success ||
-              !goal.success ||
-              (goal.data &&
-                (scheduled.data !== undefined ||
-                  prompts.data.length !== 0 ||
-                  value.observation != null ||
-                  goal.data.nativeTurn !== attempt.turn ||
-                  goal.data.nativeTurnStartSequence >= goal.data.cursor ||
-                  goal.data.cursor > attempt.cursor)) ||
-              (scheduled.data || goal.data
-                ? kind === 'session-title' ||
-                  address.kind !== 'session' ||
-                  value.delegated
-                : !prompts.data.length) ||
-              !inherited.success ||
-              (value.teamRootRelay !== undefined &&
-                (value.teamRootRelay !== true ||
-                  address.kind !== 'session' ||
-                  kind === 'session-title' ||
-                  scheduled.data !== undefined ||
-                  inherited.data.length === 0)) ||
-              (value.teamChild !== undefined &&
-                (value.teamChild !== true ||
-                  address.kind !== 'subagent' ||
-                  !value.delegated)) ||
-              (value.subagentGrantEpoch !== undefined &&
-                (!UuidSchema.safeParse(value.subagentGrantEpoch).success ||
-                  value.teamChild !== undefined ||
-                  value.teamRootRelay !== undefined ||
-                  scheduled.data !== undefined ||
-                  goal.data !== undefined ||
-                  inherited.data.length === 0 ||
-                  kind === 'session-title')) ||
-              (value.delegated &&
-                address.kind === 'session' &&
-                !inherited.data.length)
-            )
-              throw new PersonVmError('PROVIDER_FAILED');
-            const observation =
-              NativeRequestObservationSchema.nullable().safeParse(
-                value.observation ?? null,
-              );
-            const references = new Set(inherited.data);
-            if (
-              references.size !== inherited.data.length ||
-              ((scheduled.data || goal.data) && inherited.data.length !== 0) ||
-              inherited.data.some((index) => index >= prompts.data.length) ||
-              prompts.data.some((prompt, index) => {
-                if (references.has(index))
-                  return (
-                    (prompt.sessionId === value.rootSessionId) ===
-                    !!prompt.parentSessionId
-                  );
-                return address.kind === 'session'
-                  ? prompt.sessionId !== address.sessionId ||
-                      prompt.parentSessionId !== undefined
-                  : prompt.sessionId !== address.childSessionId ||
-                      prompt.parentSessionId !== address.parentSessionId;
-              })
-            )
-              throw new PersonVmError('PROVIDER_FAILED');
-            return {
-              ...attempt,
-              id: kind === 'assistant' || goal.data ? attempt.id : id.data,
-              ...(goal.data && {
-                goal: goal.data,
-                ...(kind === 'compaction' && { managedAttemptId: id.data }),
-              }),
-              recipient: value.recipient,
-              sourceTurn: value.sourceTurn as number,
-              rootSessionId: value.rootSessionId,
-              delegated: value.delegated,
-              inheritedPromptIndexes: inherited.data,
-              ...(value.teamRootRelay === true && { teamRootRelay: true }),
-              ...(value.teamChild === true && { teamChild: true }),
-              ...(typeof value.subagentGrantEpoch === 'string' && {
-                subagentGrantEpoch: value.subagentGrantEpoch,
-              }),
-              observation: observation.success ? observation.data : null,
-              promptIds: prompts.data.map(({ requestId }) => requestId),
-              prompts: prompts.data,
-              scheduled: scheduled.data,
-            };
+            if (key && result?.adopted) {
+              next = {
+                key,
+                attempt,
+                managedId: result.managedId,
+                recipient: result.proof.recipient,
+              };
+            }
+            return result?.proof ?? null;
           } finally {
             // Dispose this logical read on its original carrier. The
             // shared owner still owns actual socket close at retirement.
             follow.dispose();
             await frames.return?.();
           }
+        }).then((proof) => {
+          // Only publish an opening frame once the final Host guard passes.
+          // Concurrent reads still each obtain and authorize their own proof.
+          if (key !== undefined && managedAttempts.get(address) === previous) {
+            if (next) managedAttempts.set(address, next);
+            else if (previous) managedAttempts.delete(address);
+          }
+          return proof;
         });
       },
       waitNativeTurnEnd(

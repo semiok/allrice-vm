@@ -51,6 +51,13 @@ export {
   type PersonVmLeaseFencePort,
 } from './store.ts';
 export {
+  createDedicatedPostgresClient,
+  createPostgresShortReadPool,
+  postgresShortReadEndpointKeys,
+  type PostgresShortReadOptions,
+  type PostgresStartupFence,
+} from './postgres-short-read.ts';
+export {
   MicrosandboxPersonVm,
   type PersonVmNativePort,
 } from './microsandbox.ts';

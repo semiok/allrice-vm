@@ -15,7 +15,8 @@ import {
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import type { ISql, TransactionSql } from 'postgres';
-import { getDatabase } from './core/client.ts';
+import { PostgresPersonVmStore } from '@allrice/person-vm';
+import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import type { DEntryTaskExecutionTransition } from './d-entry-task-queue.ts';
@@ -598,10 +599,13 @@ export function createDEntryAccountHostStore(
 
   return {
     async read(personId: string) {
-      const [row] = await sql<
-        HostRow[]
-      >`select * from allrice_d_entry_account_hosts
-        where person_id=${personId}`;
+      const read = (reader: ISql) =>
+        reader<HostRow[]>`select * from allrice_d_entry_account_hosts
+          where person_id=${personId}`;
+      const active = PostgresPersonVmStore.proofReadSignalFor(personId);
+      const [row] = await (active
+        ? withDatabaseShortRead(active, async (tx) => read(tx), sql)
+        : read(sql));
       return row ? hostRecord(row) : null;
     },
     async reserve(vm: DEntryAccountVm) {

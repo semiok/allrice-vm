@@ -1,0 +1,1876 @@
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createConnection, createServer, Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  connect as connectTls,
+  createSecureContext,
+  TLSSocket,
+} from 'node:tls';
+import type { RequestContext } from '@allrice/contracts';
+import { PostgresPersonVmStore } from '@allrice/person-vm';
+import postgres, { type TransactionSql } from 'postgres';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createDEntryAccountHostStore } from '../d-entry-account-host.ts';
+import { readDEntryNativeExecution } from '../d-entry-native-execution.ts';
+import {
+  readCurrentWorkspaceWriteContext,
+  requireCurrentWorkspaceWriteAuthority,
+} from '../identity.ts';
+import { assertRuntimeFixtureDatabase } from '../runtime-fixture-database.ts';
+import {
+  closeDatabase,
+  createDedicatedDatabase,
+  getDatabase,
+  registerDatabaseCloseHook,
+  withDatabaseShortRead,
+} from './client.ts';
+
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+
+function fixtureUrl() {
+  const url = new URL(process.env.ALLRICE_TEST_DATABASE_URL ?? '');
+  assertRuntimeFixtureDatabase(url);
+  return url;
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
+async function unusedLoopbackPort() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const closed = once(server, 'close');
+  server.close();
+  await closed;
+  if (!address || typeof address === 'string') throw Error('Missing test port');
+  return address.port;
+}
+
+async function readOnlyProbe(tx: TransactionSql) {
+  const [row] = await tx`
+    select 1 as ready, current_setting('transaction_read_only') as mode
+  `;
+  return row;
+}
+
+function blackholePrimary(url: URL, primaryPort: number, onDial?: () => void) {
+  const dials: string[] = [];
+  const connect = Socket.prototype.connect;
+  const port = Number(url.port);
+  vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+    this: Socket,
+    ...args: unknown[]
+  ) {
+    const options = args[0];
+    if (
+      options &&
+      typeof options === 'object' &&
+      'port' in options &&
+      'host' in options
+    ) {
+      if (options.host === 'localhost' && options.port === primaryPort) {
+        // Suppress the connect and error events of only the fixture's primary.
+        dials.push(options.host);
+        onDial?.();
+        return this;
+      }
+      if (options.host === url.hostname && options.port === port)
+        dials.push(options.host);
+    }
+    return Reflect.apply(connect, this, args) as Socket;
+  });
+  vi.stubEnv(
+    'DATABASE_URL',
+    url.href.replace(`@${url.host}/`, `@localhost:${primaryPort},${url.host}/`),
+  );
+  return dials;
+}
+
+async function pauseStatement(
+  url: URL,
+  matches: (sql: string) => boolean = () => true,
+  {
+    keepUpstream = false,
+    forwardStatement = false,
+    holdStatement = false,
+    hideParameterStatus = false,
+  }: {
+    keepUpstream?: boolean;
+    forwardStatement?: boolean;
+    holdStatement?: boolean;
+    hideParameterStatus?: boolean;
+  } = {},
+) {
+  const first = deferred<string>();
+  const released = deferred();
+  const resume = deferred();
+  const accepted = vi.fn();
+  const sockets = new Set<Socket>();
+  let matched = false;
+  const server = createServer((client) => {
+    accepted();
+    let paused = false;
+    const upstream = createConnection({
+      host: url.hostname,
+      port: Number(url.port),
+    });
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    }
+    const closeUpstream = () => {
+      if (!paused || !keepUpstream) upstream.destroy();
+    };
+    client.on('error', closeUpstream);
+    upstream.on('error', () => client.destroy());
+    client.once('close', closeUpstream);
+    upstream.once('close', () => {
+      if (!paused) client.destroy();
+    });
+    const pause = (statement: string) => {
+      matched = true;
+      paused = true;
+      // Keep this hop silent even when PostgreSQL later reaps the upstream.
+      upstream.unpipe(client);
+      upstream.resume();
+      client.once('close', () => released.resolve());
+      first.resolve(statement);
+    };
+    if (hideParameterStatus && !matched) {
+      let replies = Buffer.alloc(0);
+      upstream.on('data', (data) => {
+        if (paused) return;
+        replies = Buffer.concat([replies, data]);
+        while (replies.length >= 5) {
+          const end = 1 + replies.readUInt32BE(1);
+          if (replies.length < end) return;
+          const frame = replies.subarray(0, end);
+          replies = replies.subarray(end);
+          if (!matched && frame[0] === 0x53) {
+            pause('ParameterStatus');
+            return;
+          }
+          client.write(frame);
+        }
+      });
+    } else upstream.pipe(client);
+
+    let frames = Buffer.alloc(0);
+    let startup = true;
+    client.on('data', (data) => {
+      if (paused && !forwardStatement && !holdStatement) return;
+      frames = Buffer.concat([frames, data]);
+      if (paused && holdStatement) return;
+      // Forward authentication and queries until the matching SQL statement.
+      for (;;) {
+        const header = startup ? 0 : 1;
+        if (frames.length < header + 4) return;
+        const end = header + frames.readUInt32BE(header);
+        if (frames.length < end) return;
+        const frame = frames.subarray(0, end);
+        frames = frames.subarray(end);
+        const kind = startup ? 0 : frame[0];
+        startup = false;
+        if (kind === 0x51 || kind === 0x50) {
+          const start = kind === 0x51 ? 5 : frame.indexOf(0, 5) + 1;
+          const statement = frame.toString(
+            'utf8',
+            start,
+            frame.indexOf(0, start),
+          );
+          if (!matched && matches(statement)) {
+            pause(statement);
+            if (holdStatement) {
+              frames = Buffer.concat([frame, frames]);
+              void resume.promise.then(() => {
+                if (!upstream.destroyed) upstream.write(frames);
+              });
+            }
+            if (!forwardStatement) return;
+          }
+        }
+        upstream.write(frame);
+      }
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string')
+    throw Error('Missing proxy port');
+  const endpoint = new URL(url);
+  endpoint.port = String(address.port);
+  return {
+    endpoint,
+    accepted,
+    statement: first.promise,
+    released: released.promise,
+    forwardHeldStatement: () => resume.resolve(),
+    async close() {
+      const closed = once(server, 'close');
+      server.close();
+      for (const socket of sockets) socket.destroy();
+      await closed;
+    },
+  };
+}
+
+async function tlsPostgresProxy(
+  url: URL,
+  material: { key: Buffer; cert: Buffer },
+) {
+  const context = createSecureContext(material);
+  const handoff = vi.fn();
+  const accepted = vi.fn();
+  const sockets = new Set<Socket>();
+  const server = createServer((raw) => {
+    accepted();
+    sockets.add(raw);
+    raw.once('close', () => sockets.delete(raw));
+    raw.on('error', () => raw.destroy());
+    raw.once('data', (request) => {
+      if (request.length !== 8 || request.readInt32BE(4) !== 80877103) {
+        raw.destroy();
+        return;
+      }
+      raw.write('S');
+      const tlsSocket = new TLSSocket(raw, {
+        isServer: true,
+        secureContext: context,
+      });
+      const upstream = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+      });
+      tlsSocket.on('error', () => upstream.destroy());
+      upstream.on('error', () => tlsSocket.destroy());
+      tlsSocket.once('close', () => upstream.destroy());
+      upstream.once('close', () => tlsSocket.destroy());
+      tlsSocket.once('data', handoff);
+      tlsSocket.pipe(upstream).pipe(tlsSocket);
+    });
+  });
+  server.listen(0, url.hostname);
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw Error('Missing TLS port');
+  return {
+    port: address.port,
+    accepted,
+    handoff,
+    async close() {
+      const closed = once(server, 'close');
+      server.close();
+      for (const socket of sockets) socket.destroy();
+      await closed;
+    },
+  };
+}
+
+suite('short reads on real PostgreSQL', () => {
+  afterEach(async () => {
+    try {
+      await closeDatabase();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('reaches the healthy endpoint during a checkout with a silent primary', async () => {
+    const url = fixtureUrl();
+    const dials = blackholePrimary(url, await unusedLoopbackPort());
+    await expect(
+      withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+    ).resolves.toEqual({ ready: 1, mode: 'on' });
+    expect(dials).toEqual(['localhost', url.hostname]);
+  }, 12_000);
+
+  it.each([
+    ['disable', false],
+    ['prefer', false],
+    ['prefer', true],
+  ] as const)(
+    'reaches the healthy endpoint after a silent startup with sslmode=%s and TLS reply=%s',
+    async (sslmode, respondWithTls) => {
+      const url = fixtureUrl();
+      const accepted = vi.fn();
+      const clientHello = vi.fn();
+      const sockets = new Set<Socket>();
+      const socketErrors: NodeJS.ErrnoException[] = [];
+      const server = createServer((socket) => {
+        accepted();
+        sockets.add(socket);
+        socket.on('error', (error) => socketErrors.push(error));
+        socket.once('close', () => sockets.delete(socket));
+        if (respondWithTls)
+          socket.once('data', () => {
+            socket.once('data', (message) => clientHello(message[0]));
+            socket.write('S');
+          });
+      });
+      server.listen(0, url.hostname);
+      await once(server, 'listening');
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string')
+          throw Error('Missing silent endpoint');
+        url.searchParams.set('sslmode', sslmode);
+        vi.stubEnv(
+          'DATABASE_URL',
+          url.href.replace(
+            `@${url.host}/`,
+            `@${url.hostname}:${address.port},${url.host}/`,
+          ),
+        );
+        await expect(
+          withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+        ).resolves.toEqual({ ready: 1, mode: 'on' });
+        expect(accepted).toHaveBeenCalledOnce();
+        if (respondWithTls) expect(clientHello).toHaveBeenCalledWith(0x16);
+      } finally {
+        const closed = once(server, 'close');
+        server.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+      expect(
+        socketErrors.filter((error) => error.code !== 'ECONNRESET'),
+      ).toEqual([]);
+    },
+    12_000,
+  );
+
+  it('keeps the next endpoint when cancellation retires a cold checkout', async () => {
+    const url = fixtureUrl();
+    const primary = deferred();
+    const dials = blackholePrimary(url, await unusedLoopbackPort(), () =>
+      primary.resolve(),
+    );
+    const caller = new AbortController();
+    const cancelled = Error('quit during the primary dial');
+    const read = withDatabaseShortRead(caller.signal, readOnlyProbe);
+    const rejection = read.catch((error: unknown) => error);
+    await primary.promise;
+    caller.abort(cancelled);
+    await expect(rejection).resolves.toBe(cancelled);
+
+    // All four slots are exercised so the assertion also covers the slot
+    // returning asynchronously after the driver joins its cancelled dial.
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+      ),
+    );
+    expect(results).toEqual(Array(4).fill({ ready: 1, mode: 'on' }));
+    expect(dials.filter((host) => host === 'localhost')).toHaveLength(4);
+    expect(dials.filter((host) => host === url.hostname)).toHaveLength(4);
+  }, 12_000);
+
+  it('bounds retries and retains the dial error when every endpoint refuses', async () => {
+    const url = fixtureUrl();
+    const first = await unusedLoopbackPort();
+    const second = await unusedLoopbackPort();
+    vi.stubEnv(
+      'DATABASE_URL',
+      url.href.replace(
+        `@${url.host}/`,
+        `@${url.hostname}:${first},${url.hostname}:${second}/`,
+      ),
+    );
+    const connect = vi.spyOn(Socket.prototype, 'connect');
+    await expect(
+      withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+    ).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+    expect(connect.mock.calls.map(([options]) => options)).toEqual([
+      { host: url.hostname, port: first },
+      { host: url.hostname, port: second },
+      { host: url.hostname, port: first },
+      { host: url.hostname, port: second },
+    ]);
+  }, 12_000);
+
+  it('joins shutdown after authentication during the first owned SQL statement', async () => {
+    const url = fixtureUrl();
+    const proxy = await pauseStatement(url);
+    vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
+    const callback = vi.fn(readOnlyProbe);
+    const read = withDatabaseShortRead(new AbortController().signal, callback);
+    const outcome = read.catch((error: unknown) => error);
+    try {
+      const statement = await Promise.race([
+        proxy.statement,
+        outcome.then(() => {
+          throw Error('Reader stopped before issuing its first SQL statement');
+        }),
+      ]);
+      await closeDatabase();
+      expect(statement.toLowerCase()).toBe('begin read only');
+      await expect(outcome).resolves.toMatchObject({
+        message: 'DATABASE_SHORT_READS_CLOSED',
+      });
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      await proxy.close();
+    }
+
+    vi.stubEnv('DATABASE_URL', url.href);
+    await expect(
+      withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+    ).resolves.toEqual({ ready: 1, mode: 'on' });
+  }, 12_000);
+
+  it('encodes and decodes cold proof arrays without catalog discovery', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    const ids = [randomUUID(), randomUUID()];
+    const labels = ['x,y', 'quoted "value"', 'back\\slash', 'NULL', null];
+    await expect(
+      withDatabaseShortRead(
+        new AbortController().signal,
+        async (tx) =>
+          tx`select ${[7201, 7202]}::int4[] as ports,
+              ${ids}::uuid[] as employees, ${tx.array(ids, 2950)} as explicit,
+              ${labels}::text[] as models,
+              ${ids[1]!}::uuid = any(${ids}::uuid[]) as admitted`,
+      ),
+    ).resolves.toEqual([
+      {
+        ports: [7201, 7202],
+        employees: ids,
+        explicit: ids,
+        models: labels,
+        admitted: true,
+      },
+    ]);
+  });
+
+  it('opens a repeatable read-only snapshot for scheduled authority', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    await expect(
+      withDatabaseShortRead(
+        new AbortController().signal,
+        async (
+          tx,
+        ) => tx`select current_setting('transaction_isolation') as isolation,
+          current_setting('transaction_read_only') as mode`,
+        getDatabase(),
+        { repeatableRead: true },
+      ),
+    ).resolves.toEqual([{ isolation: 'repeatable read', mode: 'on' }]);
+  });
+
+  it('joins a cancelled server-role check after PostgreSQL startup', async () => {
+    const url = fixtureUrl();
+    const proxy = await pauseStatement(url, (sql) =>
+      sql.includes('pg_is_in_recovery'),
+    );
+    proxy.endpoint.searchParams.set('target_session_attrs', 'read-write');
+    vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
+    const caller = new AbortController();
+    const cancelled = Error('quit during the server-role check');
+    const callback = vi.fn(readOnlyProbe);
+    const read = withDatabaseShortRead(caller.signal, callback);
+    const outcome = read.catch((error: unknown) => error);
+    try {
+      const statement = await Promise.race([
+        proxy.statement,
+        outcome.then(() => {
+          throw Error('Reader stopped before proving the server role');
+        }),
+      ]);
+      caller.abort(cancelled);
+      await expect(outcome).resolves.toBe(cancelled);
+      await closeDatabase();
+      expect(statement).toContain('default_transaction_read_only');
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      await proxy.close();
+    }
+
+    url.searchParams.set('target_session_attrs', 'read-write');
+    vi.stubEnv('DATABASE_URL', url.href);
+    await expect(
+      withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+    ).resolves.toEqual({ ready: 1, mode: 'on' });
+  }, 12_000);
+
+  it('rejects a primary before running a standby-only reader callback', async () => {
+    const url = fixtureUrl();
+    url.searchParams.set('target_session_attrs', 'standby');
+    vi.stubEnv('DATABASE_URL', url.href);
+    const callback = vi.fn(readOnlyProbe);
+    await expect(
+      withDatabaseShortRead(new AbortController().signal, callback),
+    ).rejects.toMatchObject({ code: '08001' });
+    expect(callback).not.toHaveBeenCalled();
+  });
+
+  it('uses a healthy peer when the first endpoint rejects startup at its connection limit', async () => {
+    const url = fixtureUrl();
+    const body = Buffer.from('SFATAL\0C53300\0Mfixture connection limit\0\0');
+    const header = Buffer.alloc(5);
+    header[0] = 0x45;
+    header.writeInt32BE(body.length + 4, 1);
+    const server = createServer((socket) => {
+      socket.on('error', () => socket.destroy());
+      socket.once('data', () => socket.end(Buffer.concat([header, body])));
+    });
+    server.listen(0, url.hostname);
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw Error('Missing saturated endpoint');
+      vi.stubEnv(
+        'DATABASE_URL',
+        url.href.replace(
+          `@${url.host}/`,
+          `@${url.hostname}:${address.port},${url.host}/`,
+        ),
+      );
+      await expect(
+        withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+    } finally {
+      const closed = once(server, 'close');
+      server.close();
+      await closed;
+    }
+  });
+
+  it('uses the healthy TLS endpoint after a peer certificate fails verification', async () => {
+    const url = fixtureUrl();
+    const temp = await mkdtemp(join(tmpdir(), 'short-read-tls-'));
+    const material = async (name: string) => {
+      const key = join(temp, name + '.key');
+      const cert = join(temp, name + '.crt');
+      execFileSync(
+        '/usr/bin/openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'rsa:2048',
+          '-nodes',
+          '-days',
+          '1',
+          '-subj',
+          '/CN=localhost',
+          '-keyout',
+          key,
+          '-out',
+          cert,
+        ],
+        { stdio: 'ignore' },
+      );
+      return { key: await readFile(key), cert: await readFile(cert) };
+    };
+    try {
+      const trusted = await material('trusted');
+      const first = await tlsPostgresProxy(url, await material('unknown'));
+      try {
+        const healthy = await tlsPostgresProxy(url, trusted);
+        try {
+          const dsn = url.href.replace(
+            `@${url.host}/`,
+            `@localhost:${first.port},localhost:${healthy.port}/`,
+          );
+          const source = postgres(dsn, { ssl: { ca: trusted.cert }, max: 1 });
+          try {
+            await expect(
+              withDatabaseShortRead(
+                new AbortController().signal,
+                readOnlyProbe,
+                source,
+              ),
+            ).resolves.toEqual({ ready: 1, mode: 'on' });
+            expect(first.accepted).toHaveBeenCalledOnce();
+            expect(first.handoff).not.toHaveBeenCalled();
+            expect(healthy.handoff).toHaveBeenCalledOnce();
+            const custom = postgres(url.href, { max: 1 });
+            Reflect.set(custom.options, 'socket', async () => {
+              const raw = createConnection({
+                host: url.hostname,
+                port: healthy.port,
+              });
+              await once(raw, 'connect');
+              const reply = once(raw, 'data');
+              const request = Buffer.alloc(8);
+              request.writeInt32BE(8);
+              request.writeInt32BE(80877103, 4);
+              raw.write(request);
+              const [response] = await reply;
+              expect(response[0]).toBe(0x53);
+              const socket = connectTls({
+                socket: raw,
+                ca: trusted.cert,
+                servername: 'localhost',
+              });
+              await once(socket, 'secureConnect');
+              return socket;
+            });
+            try {
+              const signal = new AbortController().signal;
+              for (let attempt = 0; attempt < 2; attempt++)
+                await expect(
+                  withDatabaseShortRead(signal, readOnlyProbe, custom),
+                ).resolves.toEqual({ ready: 1, mode: 'on' });
+            } finally {
+              await custom.end({ timeout: 2 });
+            }
+          } finally {
+            await source.end({ timeout: 2 });
+          }
+        } finally {
+          await healthy.close();
+        }
+      } finally {
+        await first.close();
+      }
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  }, 12_000);
+
+  it('falls back to a primary when the preferred standby dial is silent', async () => {
+    const url = fixtureUrl();
+    const silentPort = await unusedLoopbackPort();
+    const dials = blackholePrimary(url, silentPort);
+    url.searchParams.set('target_session_attrs', 'prefer-standby');
+    vi.stubEnv(
+      'DATABASE_URL',
+      url.href.replace(
+        `@${url.host}/`,
+        `@${url.host},localhost:${silentPort}/`,
+      ),
+    );
+    await expect(
+      withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+    ).resolves.toEqual({ ready: 1, mode: 'on' });
+    expect(dials).toEqual([url.hostname, 'localhost', url.hostname]);
+  }, 12_000);
+
+  it('uses a known primary before retrying several silent standby endpoints', async () => {
+    const url = fixtureUrl();
+    const silentPort = await unusedLoopbackPort();
+    const dials = blackholePrimary(url, silentPort);
+    const silent = `localhost:${silentPort}`;
+    url.searchParams.set('target_session_attrs', 'prefer-standby');
+    vi.stubEnv(
+      'DATABASE_URL',
+      url.href.replace(
+        `@${url.host}/`,
+        `@${silent},${silent},${url.host},${silent}/`,
+      ),
+    );
+    await expect(
+      withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
+    ).resolves.toEqual({ ready: 1, mode: 'on' });
+    expect(dials).toEqual([
+      'localhost',
+      'localhost',
+      url.hostname,
+      'localhost',
+      url.hostname,
+    ]);
+  }, 12_000);
+
+  it('opens a replacement on the first call after a healthy reader rotates', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 1 });
+    url.searchParams.set('max_lifetime', '1');
+    vi.stubEnv('DATABASE_URL', url.href);
+    const signal = new AbortController().signal;
+    const pid = async (tx: TransactionSql) => {
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      return row?.pid;
+    };
+    try {
+      const initial = await withDatabaseShortRead(signal, pid);
+      expect(initial).toBeTypeOf('number');
+      await vi.waitFor(
+        async () => {
+          await expect(admin`select pid from pg_stat_activity
+            where pid = ${initial!}`).resolves.toHaveLength(0);
+        },
+        { timeout: 3_000 },
+      );
+      const replacement = await withDatabaseShortRead(signal, pid);
+      expect(replacement).toBeTypeOf('number');
+      expect(replacement).not.toBe(initial);
+    } finally {
+      await admin.end({ timeout: 2 });
+    }
+  });
+
+  it.each(['read-write', 'read-only'])(
+    'checks %s against wire values before applying injected result transforms',
+    async (role) => {
+      const url = fixtureUrl();
+      url.searchParams.set('target_session_attrs', role);
+      const source = postgres(url.href, {
+        connection: { default_transaction_read_only: true },
+        max: 1,
+        transform: {
+          column: postgres.camel.column,
+          row: {
+            from: (row: postgres.Row) => {
+              if (!('readValue' in row)) throw Error('Unexpected business row');
+              return { transformed: row };
+            },
+          },
+        },
+      });
+      const callback = vi.fn(
+        async (tx: TransactionSql) => tx`select 1 as read_value`,
+      );
+      try {
+        const read = withDatabaseShortRead(
+          new AbortController().signal,
+          callback,
+          source,
+        );
+        if (role === 'read-write') {
+          await expect(read).rejects.toMatchObject({ code: '08001' });
+          expect(callback).not.toHaveBeenCalled();
+        } else {
+          await expect(read).resolves.toEqual([
+            { transformed: { readValue: 1 } },
+          ]);
+          expect(callback).toHaveBeenCalledOnce();
+        }
+      } finally {
+        await source.end({ timeout: 2 });
+      }
+    },
+  );
+
+  it('cancels a queued read on a borrowed pool without interrupting its current borrower', async () => {
+    const onclose = vi.fn();
+    const source = postgres(fixtureUrl().href, { max: 1, onclose });
+    const cancelled = Error('quit while waiting for the borrowed connection');
+    const callback = vi.fn(readOnlyProbe);
+    try {
+      const held = await source.reserve();
+      try {
+        const [original] = await held`select pg_backend_pid() as pid`;
+        await expect(
+          withDatabaseShortRead(
+            new AbortController().signal,
+            readOnlyProbe,
+            source,
+          ),
+        ).resolves.toEqual({ ready: 1, mode: 'on' });
+        expect(onclose).not.toHaveBeenCalled();
+        const caller = new AbortController();
+        const read = withDatabaseShortRead(caller.signal, callback, source);
+        const outcome = read.catch((error: unknown) => error);
+        caller.abort(cancelled);
+
+        await expect(
+          Promise.race([outcome, delay(1_500, 'still queued', { ref: false })]),
+        ).resolves.toBe(cancelled);
+        expect(callback).not.toHaveBeenCalled();
+        await expect(held`select pg_backend_pid() as pid`).resolves.toEqual([
+          original,
+        ]);
+      } finally {
+        held.release();
+      }
+      await expect(
+        withDatabaseShortRead(
+          new AbortController().signal,
+          readOnlyProbe,
+          source,
+        ),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      await source.end({ timeout: 2 });
+    }
+  });
+
+  it.each(['caller cancellation', 'deadline'])(
+    'joins injected transaction setup after %s and preserves the original pool',
+    async (reason) => {
+      const proxy = await pauseStatement(fixtureUrl(), (sql) =>
+        sql.includes('set local statement_timeout'),
+      );
+      const source = postgres(proxy.endpoint.href, { max: 1 });
+      const caller = new AbortController();
+      const queuedCaller = new AbortController();
+      const cancelled = Error('quit during injected transaction setup');
+      const callback = vi.fn(readOnlyProbe);
+      try {
+        const [original] = await source`select pg_backend_pid() as pid`;
+        const read = withDatabaseShortRead(caller.signal, callback, source);
+        const outcome = read.catch((error: unknown) => error);
+        await Promise.race([
+          proxy.statement,
+          outcome.then(() => {
+            throw Error('Reader stopped before setting transaction limits');
+          }),
+        ]);
+        const queued = withDatabaseShortRead(
+          queuedCaller.signal,
+          callback,
+          source,
+        );
+        const queuedFailure = expect(queued).rejects.toBe(cancelled);
+        queuedCaller.abort(cancelled);
+        await queuedFailure;
+        await expect(source`select pg_backend_pid() as pid`).resolves.toEqual([
+          original,
+        ]);
+
+        if (reason === 'caller cancellation') {
+          caller.abort(cancelled);
+          await expect(
+            Promise.race([
+              outcome,
+              delay(1_500, 'still waiting', { ref: false }),
+            ]),
+          ).resolves.toBe(cancelled);
+        } else {
+          await expect(outcome).resolves.toMatchObject({
+            code: 'CONNECT_TIMEOUT',
+            message: 'DATABASE_SHORT_READ_DEADLINE',
+          });
+        }
+        await proxy.released;
+        expect(callback).not.toHaveBeenCalled();
+        await expect(
+          withDatabaseShortRead(
+            new AbortController().signal,
+            readOnlyProbe,
+            source,
+          ),
+        ).resolves.toEqual({ ready: 1, mode: 'on' });
+      } finally {
+        caller.abort(cancelled);
+        queuedCaller.abort(cancelled);
+        try {
+          await source.end({ timeout: 0 });
+        } finally {
+          await proxy.close();
+        }
+      }
+    },
+    12_000,
+  );
+
+  it('reuses a retained read port only after the same database is reopened', async () => {
+    const url = fixtureUrl();
+    vi.stubEnv('DATABASE_URL', url.href);
+    const dedicated = createDedicatedDatabase(getDatabase());
+    await dedicated.end({ timeout: 0 });
+    const read = dedicated.shortRead;
+    if (!read) throw Error('Missing separately owned read port');
+    const signal = new AbortController().signal;
+    await expect(read(signal, readOnlyProbe)).resolves.toEqual({
+      ready: 1,
+      mode: 'on',
+    });
+    await closeDatabase();
+    await expect(read(signal, readOnlyProbe)).rejects.toThrow(
+      'DATABASE_SHORT_READS_CLOSED',
+    );
+    getDatabase();
+    await expect(read(signal, readOnlyProbe)).resolves.toEqual({
+      ready: 1,
+      mode: 'on',
+    });
+    await closeDatabase();
+    url.searchParams.set('search_path', 'pg_catalog');
+    vi.stubEnv('DATABASE_URL', url.href);
+    getDatabase();
+    await expect(read(signal, readOnlyProbe)).rejects.toThrow(
+      'DATABASE_SHORT_READS_CLOSED',
+    );
+    await expect(withDatabaseShortRead(signal, readOnlyProbe)).resolves.toEqual(
+      {
+        ready: 1,
+        mode: 'on',
+      },
+    );
+  });
+
+  it('reopens the database after a close hook reports an error', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    const signal = new AbortController().signal;
+    const previous = getDatabase();
+    await expect(withDatabaseShortRead(signal, readOnlyProbe)).resolves.toEqual(
+      {
+        ready: 1,
+        mode: 'on',
+      },
+    );
+    const failure = Error('fixture close hook failed');
+    const unregister = registerDatabaseCloseHook(async () => {
+      throw failure;
+    });
+    try {
+      await expect(closeDatabase()).rejects.toBe(failure);
+    } finally {
+      unregister();
+    }
+    expect(getDatabase()).not.toBe(previous);
+    await expect(previous.shortRead!(signal, readOnlyProbe)).resolves.toEqual({
+      ready: 1,
+      mode: 'on',
+    });
+  });
+
+  it.each(['next checkout', 'database reopen'])(
+    'retains an unconfirmed COMMIT backend through %s',
+    async (path) => {
+      const url = fixtureUrl();
+      const proxy = await pauseStatement(
+        url,
+        (statement) => statement === 'commit',
+        { keepUpstream: true, forwardStatement: true },
+      );
+      const admin = postgres(url.href, { max: 1 });
+      const source =
+        path === 'next checkout'
+          ? postgres(proxy.endpoint.href, { max: 1 })
+          : undefined;
+      vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
+      const caller = new AbortController();
+      const reason = Error('quit with an unconfirmed COMMIT');
+      const backend = deferred<number>();
+      const reading = withDatabaseShortRead(
+        caller.signal,
+        async (tx) => {
+          const [row] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          backend.resolve(row!.pid);
+          await tx`select pg_sleep(2)`;
+        },
+        source,
+      ).catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          proxy.statement,
+          reading.then(() => {
+            throw Error('Reader stopped before COMMIT was intercepted');
+          }),
+        ]);
+        const pid = await backend.promise;
+        await vi.waitFor(async () => {
+          await expect(
+            admin`select xact_start, state from pg_stat_activity where pid = ${pid}`,
+          ).resolves.toEqual([{ xact_start: null, state: 'idle' }]);
+        });
+        caller.abort(reason);
+        await expect(reading).resolves.toBe(reason);
+        await proxy.released;
+        await expect(
+          admin`select pid from pg_stat_activity where pid = ${pid}`,
+        ).resolves.toHaveLength(1);
+
+        // In the retained process case the new pool must inherit the old
+        // capacity boundary even though the close has joined the client.
+        if (!source) await closeDatabase();
+        const checkReplacement = () =>
+          withDatabaseShortRead(
+            new AbortController().signal,
+            async (tx) => {
+              const rows = await tx<{ pid: number }[]>`
+                select pid from pg_stat_activity where pid = ${pid} or pid = pg_backend_pid()`;
+              expect(rows).toHaveLength(1);
+              expect(rows[0]!.pid).not.toBe(pid);
+              return readOnlyProbe(tx);
+            },
+            source,
+          );
+        if (source)
+          await expect(checkReplacement()).rejects.toMatchObject({
+            code: 'CONNECT_TIMEOUT',
+            message: 'DATABASE_SHORT_READ_DEADLINE',
+          });
+        await expect(checkReplacement()).resolves.toEqual({
+          ready: 1,
+          mode: 'on',
+        });
+      } finally {
+        caller.abort(reason);
+        await Promise.all([
+          source?.end({ timeout: 2 }),
+          admin.end({ timeout: 2 }),
+          proxy.close(),
+        ]);
+      }
+    },
+    12_000,
+  );
+
+  it('retires a live PostgreSQL query before readmission to the same slot', async () => {
+    const url = fixtureUrl();
+    const source = postgres(url.href, { max: 1 });
+    const caller = new AbortController();
+    const backend = deferred<number>();
+    const cancelled = Error('quit while PostgreSQL is running');
+    const read = withDatabaseShortRead(
+      caller.signal,
+      async (tx) => {
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        backend.resolve(row!.pid);
+        await tx`select pg_sleep(10)`;
+      },
+      source,
+    );
+    const outcome = read.catch((error: unknown) => error);
+    try {
+      const pid = await Promise.race([
+        backend.promise,
+        outcome.then(() => {
+          throw Error('Client stopped before running business SQL');
+        }),
+      ]);
+      await vi.waitFor(async () => {
+        const [row] =
+          await source`select wait_event from pg_stat_activity where pid = ${pid}`;
+        expect(row?.wait_event).toBe('PgSleep');
+      });
+      caller.abort(cancelled);
+      await expect(outcome).resolves.toBe(cancelled);
+      const replacement = vi.fn(readOnlyProbe);
+      const queued = withDatabaseShortRead(
+        new AbortController().signal,
+        replacement,
+        source,
+      );
+      void queued.catch(() => {});
+      await vi.waitFor(
+        async () => {
+          await expect(
+            source`select pid from pg_stat_activity where pid = ${pid}`,
+          ).resolves.toHaveLength(0);
+        },
+        { timeout: 1_500 },
+      );
+      expect(replacement).not.toHaveBeenCalled();
+      await expect(queued).resolves.toEqual({ ready: 1, mode: 'on' });
+    } finally {
+      caller.abort(cancelled);
+      await source.end({ timeout: 2 });
+    }
+  }, 9_000);
+
+  it('keeps the original writer pool available while a model Host row is blocked', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 2 });
+    const schema = 'host_short_read_' + randomUUID().replaceAll('-', '');
+    const source = postgres(url.href, {
+      max: 1,
+      connection: { search_path: schema, application_name: schema },
+    });
+    const host = createDEntryAccountHostStore(source);
+    const caller = new AbortController();
+    const personId = randomUUID();
+    const cancelled = Error('quit during a Host proof read');
+    try {
+      await admin`create schema ${admin(schema)}`;
+      await admin`create table ${admin(schema)}.allrice_d_entry_account_hosts (person_id uuid)`;
+      await admin.begin(async (tx) => {
+        await tx`lock table ${tx(schema)}.allrice_d_entry_account_hosts in access exclusive mode`;
+        const reading = PostgresPersonVmStore.withProofReadSignal(
+          personId,
+          caller.signal,
+          () => host.read(personId),
+        );
+        const outcome = reading.catch((error: unknown) => error);
+        await vi.waitFor(async () => {
+          const [row] = await admin`select wait_event_type from pg_stat_activity
+            where application_name = ${schema + '-short-read'}`;
+          expect(row?.wait_event_type).toBe('Lock');
+        });
+        await expect(source`select 1 as ready`).resolves.toEqual([
+          { ready: 1 },
+        ]);
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+      });
+    } finally {
+      caller.abort(cancelled);
+      try {
+        await source.end({ timeout: 2 });
+        await admin`drop schema if exists ${admin(schema)} cascade`;
+      } finally {
+        await admin.end({ timeout: 2 });
+      }
+    }
+  });
+
+  it('cancels a blocked login recheck without occupying the writer and denies a later revocation', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 2 });
+    const schema = 'login_read_' + randomUUID().replaceAll('-', '');
+    const source = postgres(url.href, {
+      max: 1,
+      connection: { search_path: schema, application_name: schema },
+    });
+    const workspaceId = randomUUID();
+    const context: RequestContext = {
+      actor: { type: 'user', id: randomUUID() },
+      organizationId: randomUUID(),
+      workspaceId,
+      sessionId: randomUUID(),
+      requestId: randomUUID(),
+      authenticatedAt: new Date().toISOString(),
+      memberships: [],
+    };
+    const caller = new AbortController();
+    const cancelled = Error('quit while checking live membership');
+    const verify = (tx: TransactionSql) =>
+      requireCurrentWorkspaceWriteAuthority(context, workspaceId, tx);
+    try {
+      await admin`create schema ${admin(schema)}`;
+      await source
+        .unsafe(
+          `
+        create table allrice_users (id uuid, status text);
+        create table allrice_organizations (id uuid, archived_at timestamptz);
+        create table allrice_workspaces (id uuid, organization_id uuid, archived_at timestamptz);
+        create table allrice_sessions (
+          id uuid, user_id uuid, created_at timestamptz,
+          revoked_at timestamptz, expires_at timestamptz
+        );
+        create table allrice_memberships (
+          id uuid, user_id uuid, organization_id uuid, workspace_id uuid, role text, active boolean
+        );
+      `,
+        )
+        .simple();
+      await source`insert into allrice_users values (${context.actor.id}, 'active')`;
+      await source`insert into allrice_organizations values (${context.organizationId}, null)`;
+      await source`insert into allrice_workspaces values (${workspaceId}, ${context.organizationId}, null)`;
+      await source`insert into allrice_sessions values (
+        ${context.sessionId}, ${context.actor.id}, now(), null, now() + interval '1 hour'
+      )`;
+      await source`insert into allrice_memberships values (
+        ${randomUUID()}, ${context.actor.id}, ${context.organizationId}, ${workspaceId}, 'member', true
+      )`;
+      const signal = new AbortController().signal;
+      await expect(
+        withDatabaseShortRead(
+          signal,
+          (tx) => readCurrentWorkspaceWriteContext(context, workspaceId, tx),
+          source,
+        ),
+      ).resolves.toMatchObject({
+        memberships: [{ active: true, role: 'member' }],
+      });
+      await admin.begin(async (tx) => {
+        await tx`lock table ${tx(schema)}.allrice_memberships in access exclusive mode`;
+        const read = withDatabaseShortRead(caller.signal, verify, source);
+        const outcome = read.catch((error: unknown) => error);
+        await vi.waitFor(async () => {
+          const [row] = await admin`select wait_event_type from pg_stat_activity
+            where application_name = ${schema + '-short-read'}`;
+          expect(row?.wait_event_type).toBe('Lock');
+        });
+        await expect(
+          source`select current_setting('transaction_read_only') as mode`,
+        ).resolves.toEqual([{ mode: 'off' }]);
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+      });
+      await source`update allrice_sessions set revoked_at = now() where id = ${context.sessionId}`;
+      await expect(
+        withDatabaseShortRead(signal, verify, source),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+    } finally {
+      caller.abort(cancelled);
+      try {
+        await source.end({ timeout: 2 });
+        await admin`drop schema if exists ${admin(schema)} cascade`;
+      } finally {
+        await admin.end({ timeout: 2 });
+      }
+    }
+  }, 10_000);
+
+  it('cancels the persisted Run proof while its event table is locked', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 2 });
+    const schema = 'run_read_' + randomUUID().replaceAll('-', '');
+    const caller = new AbortController();
+    const cancelled = Error('quit during persisted Run proof');
+    const context: RequestContext = {
+      actor: { type: 'user', id: randomUUID() },
+      organizationId: randomUUID(),
+      workspaceId: randomUUID(),
+      sessionId: randomUUID(),
+      requestId: randomUUID(),
+      authenticatedAt: new Date().toISOString(),
+      memberships: [],
+    };
+    url.searchParams.set('search_path', schema);
+    url.searchParams.set('application_name', schema);
+    vi.stubEnv('DATABASE_URL', url.href);
+    const writer = getDatabase();
+    try {
+      await admin`create schema ${admin(schema)}`;
+      await writer
+        .unsafe(
+          `
+        create table allrice_runs (
+          id uuid, state text, execution_spec jsonb, organization_id uuid,
+          workspace_id uuid, owner_id uuid
+        );
+        create table allrice_run_events (
+          id uuid, run_id uuid, event_type text, payload jsonb
+        );
+      `,
+        )
+        .simple();
+      await admin.begin(async (tx) => {
+        await tx`lock table ${tx(schema)}.allrice_run_events in access exclusive mode`;
+        const reading = readDEntryNativeExecution(
+          context,
+          { runId: randomUUID(), executionId: randomUUID() },
+          caller.signal,
+        );
+        const outcome = reading.catch((error: unknown) => error);
+        await vi.waitFor(async () => {
+          const [row] = await admin`select wait_event_type from pg_stat_activity
+            where application_name = ${schema + '-short-read'}`;
+          expect(row?.wait_event_type).toBe('Lock');
+        });
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+        await expect(writer`select 1 as ready`).resolves.toEqual([
+          { ready: 1 },
+        ]);
+      });
+    } finally {
+      caller.abort(cancelled);
+      try {
+        await closeDatabase();
+        await admin`drop schema if exists ${admin(schema)} cascade`;
+      } finally {
+        await admin.end({ timeout: 2 });
+      }
+    }
+  });
+
+  it('uses the current binding of a legacy factory within a single reader slot', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 1 });
+    const first = 'vm_short_read_' + randomUUID().replaceAll('-', '');
+    const next = first + '_next';
+    let schema = first;
+    const store = new PostgresPersonVmStore(() =>
+      postgres(url.href, { max: 1, connection: { search_path: schema } }),
+    );
+    const signal = new AbortController().signal;
+    try {
+      for (const name of [first, next]) {
+        await admin`create schema ${admin(name)}`;
+        await admin`create table ${admin(name)}.person_virtual_machines (
+          person_id uuid, gateway_ports integer[]
+        )`;
+      }
+      await expect(store.read(randomUUID(), signal)).resolves.toBeNull();
+      await admin`drop schema ${admin(first)} cascade`;
+      schema = next;
+      await expect(store.read(randomUUID(), signal)).resolves.toBeNull();
+    } finally {
+      try {
+        await admin`drop schema if exists ${admin(first)}, ${admin(next)} cascade`;
+      } finally {
+        await admin.end({ timeout: 2 });
+      }
+    }
+  });
+
+  it('keeps a cancelled delegated dial in its slot until its late socket closes', async () => {
+    const url = fixtureUrl();
+    const source = postgres(url.href, { max: 1 });
+    const entered = deferred<Socket>();
+    const handoff = deferred();
+    const dial = vi.fn(async () => {
+      const socket = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+      });
+      await once(socket, 'connect');
+      if (dial.mock.calls.length === 1) {
+        entered.resolve(socket);
+        await handoff.promise;
+      }
+      return socket;
+    });
+    Reflect.set(source.options, 'socket', dial);
+    const caller = new AbortController();
+    const cancelled = Error('quit while the delegated dial is in progress');
+    const first = withDatabaseShortRead(caller.signal, readOnlyProbe, source);
+    const outcome = first.catch((error: unknown) => error);
+    try {
+      const socket = await Promise.race([
+        entered.promise,
+        outcome.then(() => {
+          throw Error('The custom factory did not hand over its first dial');
+        }),
+      ]);
+      const closed = once(socket, 'close');
+      caller.abort(cancelled);
+      await expect(outcome).resolves.toBe(cancelled);
+      const next = withDatabaseShortRead(
+        new AbortController().signal,
+        readOnlyProbe,
+        source,
+      );
+      void next.catch(() => {});
+      await delay(50);
+      expect(dial).toHaveBeenCalledOnce();
+      handoff.resolve();
+      await closed;
+      await expect(next).resolves.toEqual({ ready: 1, mode: 'on' });
+      expect(dial).toHaveBeenCalledTimes(2);
+    } finally {
+      handoff.resolve();
+      caller.abort(cancelled);
+      await source.end({ timeout: 2 });
+    }
+  });
+
+  it('reaches a healthy backup after a slow delegated dial has settled', async () => {
+    const url = fixtureUrl();
+    const first = await unusedLoopbackPort();
+    const dsn = url.href.replace(
+      `@${url.host}/`,
+      `@localhost:${first},${url.host}/`,
+    );
+    const source = postgres(dsn, { max: 1 });
+    const dial = vi.fn(async (options: postgres.Sql['options']) => {
+      if (options.port[0] === first) {
+        await delay(1_900);
+        throw Object.assign(Error('delegated dial refused'), {
+          code: 'ECONNREFUSED',
+        });
+      }
+      const socket = createConnection({
+        host: options.host[0]!,
+        port: options.port[0]!,
+      });
+      await once(socket, 'connect');
+      return socket;
+    });
+    Reflect.set(source.options, 'socket', dial);
+    try {
+      await expect(
+        withDatabaseShortRead(
+          new AbortController().signal,
+          readOnlyProbe,
+          source,
+        ),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+      expect(dial.mock.calls.map(([options]) => options.port[0])).toEqual([
+        first,
+        Number(url.port),
+      ]);
+    } finally {
+      await source.end({ timeout: 2 });
+    }
+  });
+
+  it.each(['caller cancellation', 'endpoint timeout', 'backup with idle slot'])(
+    'reaps a backend left idle by a proxy after %s',
+    async (reason) => {
+      const url = fixtureUrl();
+      const application = 'short_read_' + randomUUID().replaceAll('-', '');
+      const proxy = await pauseStatement(
+        url,
+        (sql) => sql === 'begin read only',
+        {
+          keepUpstream: true,
+        },
+      );
+      const selected =
+        reason === 'caller cancellation'
+          ? proxy.endpoint.href
+          : proxy.endpoint.href.replace(
+              `@${proxy.endpoint.host}/`,
+              `@${proxy.endpoint.host},${url.host}/`,
+            );
+      const source = postgres(selected, {
+        max: reason === 'backup with idle slot' ? 2 : 1,
+        connection: { application_name: application },
+      });
+      const admin = postgres(url.href, { max: 1 });
+      const caller = new AbortController();
+      const cancelled = Error(
+        'quit at a proxy before BEGIN reaches the server',
+      );
+      const callback = vi.fn(readOnlyProbe);
+      const read = withDatabaseShortRead(caller.signal, callback, source);
+      const outcome = read.catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          proxy.statement,
+          outcome.then(() => {
+            throw Error('Reader stopped before BEGIN was intercepted');
+          }),
+        ]);
+        const active = () => admin`select pid from pg_stat_activity
+        where application_name = ${application + '-short-read'}`;
+        const [original] = await active();
+        expect(original?.pid).toBeTypeOf('number');
+        if (reason === 'caller cancellation') {
+          caller.abort(cancelled);
+          await expect(outcome).resolves.toBe(cancelled);
+        } else if (reason === 'endpoint timeout')
+          await expect(outcome).resolves.toMatchObject({
+            code: 'CONNECT_TIMEOUT',
+            message: 'DATABASE_SHORT_READ_ENDPOINT_TIMEOUT',
+          });
+        else await expect(outcome).resolves.toEqual({ ready: 1, mode: 'on' });
+        await proxy.released;
+        await expect(active()).resolves.toHaveLength(1);
+        const replace = () =>
+          withDatabaseShortRead(
+            new AbortController().signal,
+            readOnlyProbe,
+            source,
+          );
+        const blocked =
+          reason === 'endpoint timeout'
+            ? expect(replace()).rejects.toMatchObject({
+                code: 'CONNECT_TIMEOUT',
+                message: 'DATABASE_SHORT_READ_DEADLINE',
+              })
+            : undefined;
+        await vi.waitFor(
+          async () => {
+            await expect(active()).resolves.not.toContainEqual(original);
+          },
+          { timeout: 4_800 },
+        );
+        expect(callback).toHaveBeenCalledTimes(
+          reason === 'backup with idle slot' ? 1 : 0,
+        );
+        if (blocked) {
+          await blocked;
+          await expect(replace()).resolves.toEqual({ ready: 1, mode: 'on' });
+        }
+      } finally {
+        caller.abort(cancelled);
+        await Promise.all([
+          source.end({ timeout: 2 }),
+          admin.end({ timeout: 2 }),
+          proxy.close(),
+        ]);
+      }
+    },
+    14_000,
+  );
+
+  it.each(['startup acknowledgement', 'startup driver timeout', 'late BEGIN'])(
+    'keeps the upstream capacity charged after losing %s',
+    async (phase) => {
+      const url = fixtureUrl();
+      const app = 'short_read_' + randomUUID().replaceAll('-', '');
+      const late = phase === 'late BEGIN';
+      const proxy = await pauseStatement(
+        url,
+        (sql) => late && sql === 'begin read only',
+        { keepUpstream: true, holdStatement: late, hideParameterStatus: !late },
+      );
+      const source = postgres(proxy.endpoint.href, {
+        max: 1,
+        ...(phase === 'startup driver timeout' && { connect_timeout: 1 }),
+        connection: { application_name: app },
+      });
+      const admin = postgres(url.href, { max: 1 });
+      const caller = new AbortController();
+      const reason = Error('withdraw before receiving the first transaction');
+      const work = vi.fn(readOnlyProbe);
+      const outcome = withDatabaseShortRead(caller.signal, work, source).catch(
+        (error: unknown) => error,
+      );
+      try {
+        await Promise.race([
+          proxy.statement,
+          outcome.then(() => {
+            throw Error(
+              'Reader stopped before the fixture intercepted startup',
+            );
+          }),
+        ]);
+        const [old] = await admin<{ pid: number; state: string }[]>`
+          select pid, state from pg_stat_activity where application_name = ${app + '-short-read'}`;
+        expect(old?.state).toBe('idle');
+        const pid = old!.pid;
+        if (phase === 'startup driver timeout')
+          await expect(outcome).resolves.toMatchObject({
+            code: 'CONNECT_TIMEOUT',
+          });
+        else {
+          caller.abort(reason);
+          await expect(outcome).resolves.toBe(reason);
+        }
+        await proxy.released;
+        expect(work).not.toHaveBeenCalled();
+        const next = () =>
+          withDatabaseShortRead(
+            new AbortController().signal,
+            async (tx) => {
+              await expect(
+                tx`select pid from pg_stat_activity where pid = ${pid}`,
+              ).resolves.toHaveLength(0);
+              return readOnlyProbe(tx);
+            },
+            source,
+          );
+        const firstTry = next().catch((error: unknown) => error);
+        if (late) {
+          await delay(2_800);
+          proxy.forwardHeldStatement();
+          await vi.waitFor(async () => {
+            await expect(
+              admin`select state from pg_stat_activity where pid = ${pid}`,
+            ).resolves.toEqual([{ state: 'idle in transaction' }]);
+          });
+        }
+        await expect(firstTry).resolves.toMatchObject({
+          code: 'CONNECT_TIMEOUT',
+          message: 'DATABASE_SHORT_READ_DEADLINE',
+        });
+        expect(proxy.accepted).toHaveBeenCalledOnce();
+        if (late)
+          await expect(next()).resolves.toEqual({ ready: 1, mode: 'on' });
+      } finally {
+        caller.abort(reason);
+        await Promise.all([
+          source.end({ timeout: 2 }),
+          admin.end({ timeout: 2 }),
+          proxy.close(),
+        ]);
+      }
+    },
+    12_000,
+  );
+
+  it('preserves an unconfirmed startup slot on close and reopen', async () => {
+    const url = fixtureUrl();
+    const refused = `localhost:${await unusedLoopbackPort()}`;
+    const proxy = await pauseStatement(url, () => false, {
+      hideParameterStatus: true,
+      keepUpstream: true,
+    });
+    const endpoint = `LOCALHOST:${proxy.endpoint.port}`;
+    const dsn = (addresses: string[]) =>
+      proxy.endpoint.href.replace(
+        `@${proxy.endpoint.host}/`,
+        `@${addresses.join(',')}/`,
+      );
+    vi.stubEnv('DATABASE_URL', dsn([endpoint, refused]));
+    const caller = new AbortController();
+    const reason = Error('withdraw during startup');
+    const outcome = withDatabaseShortRead(caller.signal, readOnlyProbe).catch(
+      (error: unknown) => error,
+    );
+    const reopened = new AbortController();
+    const ready = deferred();
+    const release = deferred();
+    let readers = 0;
+    const jobs: Promise<unknown>[] = [];
+    try {
+      await proxy.statement;
+      caller.abort(reason);
+      await expect(outcome).resolves.toBe(reason);
+      await closeDatabase();
+      vi.stubEnv('DATABASE_URL', dsn([refused, endpoint.toLowerCase()]));
+      const work = vi.fn(async (tx: TransactionSql) => {
+        const result = await readOnlyProbe(tx);
+        if (++readers === 3) ready.resolve();
+        await release.promise;
+        return result;
+      });
+      for (let slot = 0; slot < 4; slot++)
+        jobs.push(
+          withDatabaseShortRead(reopened.signal, work).catch(
+            (error: unknown) => error,
+          ),
+        );
+      await ready.promise;
+      await delay(100);
+      expect(work).toHaveBeenCalledTimes(3);
+      expect(proxy.accepted).toHaveBeenCalledTimes(4);
+    } finally {
+      caller.abort(reason);
+      reopened.abort(reason);
+      release.resolve();
+      await Promise.allSettled(jobs);
+      await proxy.close();
+    }
+  }, 12_000);
+
+  it('retries a recovered startup endpoint when its alternate refuses TCP', async () => {
+    const url = fixtureUrl();
+    const backup = await unusedLoopbackPort();
+    const proxy = await pauseStatement(url, () => false, {
+      hideParameterStatus: true,
+      keepUpstream: true,
+    });
+    const source = postgres(
+      proxy.endpoint.href.replace(
+        `@${proxy.endpoint.host}/`,
+        `@${proxy.endpoint.host},localhost:${backup}/`,
+      ),
+      { max: 4 },
+    );
+    try {
+      await expect(
+        withDatabaseShortRead(
+          new AbortController().signal,
+          readOnlyProbe,
+          source,
+        ),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+      expect(proxy.accepted).toHaveBeenCalledTimes(2);
+    } finally {
+      await Promise.all([proxy.close(), source.end({ timeout: 2 })]);
+    }
+  }, 10_000);
+
+  it('uses its verified primary before retrying silent standbys after a cold startup loss', async () => {
+    const url = fixtureUrl();
+    const ports = await Promise.all(
+      Array.from({ length: 3 }, unusedLoopbackPort),
+    );
+    const proxy = await pauseStatement(url, () => false, {
+      hideParameterStatus: true,
+      keepUpstream: true,
+    });
+    const base = new URL(proxy.endpoint.href);
+    base.searchParams.set('target_session_attrs', 'prefer-standby');
+    const standbys = ports.map((port) => `localhost:${port}`).join(',');
+    const source = postgres(
+      base.href.replace(`@${base.host}/`, `@${base.host},${standbys}/`),
+      { max: 4 },
+    );
+    const dial = Socket.prototype.connect;
+    vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const first = args[0];
+      if (
+        first &&
+        typeof first === 'object' &&
+        'host' in first &&
+        first.host === 'localhost' &&
+        'port' in first &&
+        typeof first.port === 'number' &&
+        ports.includes(first.port)
+      )
+        return this;
+      return Reflect.apply(dial, this, args) as Socket;
+    });
+    const caller = new AbortController();
+    const reason = Error('withdraw before the primary startup is acknowledged');
+    const abandoned = withDatabaseShortRead(
+      caller.signal,
+      readOnlyProbe,
+      source,
+    ).catch((error: unknown) => error);
+    try {
+      await proxy.statement;
+      caller.abort(reason);
+      await expect(abandoned).resolves.toBe(reason);
+      await expect(
+        withDatabaseShortRead(
+          new AbortController().signal,
+          readOnlyProbe,
+          source,
+        ),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+    } finally {
+      caller.abort(reason);
+      await Promise.all([source.end({ timeout: 2 }), proxy.close()]);
+    }
+  }, 10_000);
+
+  it('expires an aborted transaction while its ROLLBACK is still held', async () => {
+    const url = fixtureUrl();
+    const proxy = await pauseStatement(url, (sql) => sql === 'rollback', {
+      keepUpstream: true,
+      holdStatement: true,
+    });
+    const source = postgres(proxy.endpoint.href, { max: 1 });
+    const admin = postgres(url.href, { max: 1 });
+    const caller = new AbortController();
+    const reason = Error('withdraw with ROLLBACK held');
+    const backend = deferred<number>();
+    const reading = withDatabaseShortRead(
+      caller.signal,
+      async (tx) => {
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        backend.resolve(row!.pid);
+        await tx`select 1 / 0`;
+      },
+      source,
+    ).catch((error: unknown) => error);
+    try {
+      await Promise.race([
+        proxy.statement,
+        reading.then(() => {
+          throw Error('Driver stopped before ROLLBACK');
+        }),
+      ]);
+      const pid = await backend.promise;
+      caller.abort(reason);
+      await expect(reading).resolves.toBe(reason);
+      await proxy.released;
+      await vi.waitFor(
+        async () => {
+          await expect(
+            admin`select pid from pg_stat_activity where pid = ${pid}`,
+          ).resolves.toHaveLength(0);
+        },
+        { timeout: 2_000 },
+      );
+      proxy.forwardHeldStatement();
+    } finally {
+      caller.abort(reason);
+      await Promise.all([
+        source.end({ timeout: 2 }),
+        admin.end({ timeout: 2 }),
+        proxy.close(),
+      ]);
+    }
+  }, 8_000);
+
+  it('cancels a legacy VM store read while PostgreSQL holds a table lock', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 2 });
+    const schema = 'short_read_' + randomUUID().replaceAll('-', '');
+    const application = schema + '-short-read';
+    const caller = new AbortController();
+    const cancelled = Error('quit during a locked VM lookup');
+    const store = new PostgresPersonVmStore(() =>
+      postgres(url.href, {
+        max: 1,
+        connection: { search_path: schema, application_name: schema },
+      }),
+    );
+    try {
+      await admin`create schema ${admin(schema)}`;
+      await admin`create table ${admin(schema)}.person_virtual_machines (
+        person_id uuid, gateway_ports integer[]
+      )`;
+      const lock = await admin.reserve();
+      try {
+        await lock`begin`;
+        await lock`lock table ${lock(schema)}.person_virtual_machines in access exclusive mode`;
+        const read = store.read(randomUUID(), caller.signal);
+        const outcome = read.catch((error: unknown) => error);
+        await vi.waitFor(async () => {
+          const [row] = await admin`select wait_event_type from pg_stat_activity
+            where application_name = ${application}`;
+          expect(row?.wait_event_type).toBe('Lock');
+        });
+        caller.abort(cancelled);
+        await expect(
+          Promise.race([
+            outcome,
+            delay(1_500, 'still blocked', { ref: false }),
+          ]),
+        ).resolves.toBe(cancelled);
+      } finally {
+        caller.abort(cancelled);
+        try {
+          await lock`rollback`;
+        } finally {
+          lock.release();
+        }
+      }
+      await vi.waitFor(async () => {
+        await expect(admin`select pid from pg_stat_activity
+          where application_name = ${application}`).resolves.toHaveLength(0);
+      });
+    } finally {
+      try {
+        await admin`drop schema if exists ${admin(schema)} cascade`;
+      } finally {
+        await admin.end({ timeout: 2 });
+      }
+    }
+  });
+
+  it.each([false, true])(
+    'joins legacy reader with custom socket=%s while BEGIN is silent',
+    async (custom) => {
+      const proxy = await pauseStatement(
+        fixtureUrl(),
+        (sql) => sql === 'begin read only',
+      );
+      const store = new PostgresPersonVmStore(() => {
+        const sql = postgres(proxy.endpoint.href, { max: 1 });
+        if (custom)
+          Reflect.set(sql.options, 'socket', async () => {
+            const socket = createConnection({
+              host: proxy.endpoint.hostname,
+              port: Number(proxy.endpoint.port),
+            });
+            await once(socket, 'connect');
+            return socket;
+          });
+        return sql;
+      });
+      const caller = new AbortController();
+      const cancelled = Error('quit before BEGIN acknowledgement');
+      const waiting = new AbortController();
+      const outcome = store
+        .read(randomUUID(), caller.signal)
+        .catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          proxy.statement,
+          outcome.then(() => {
+            throw Error('Legacy reader stopped before BEGIN');
+          }),
+        ]);
+        const other = store
+          .read(randomUUID(), waiting.signal)
+          .catch((error: unknown) => error);
+        await delay(50);
+        expect(proxy.accepted).toHaveBeenCalledOnce();
+        waiting.abort(cancelled);
+        await expect(other).resolves.toBe(cancelled);
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+        await expect(
+          Promise.race([
+            proxy.released.then(() => 'retired'),
+            delay(1_500, 'still connected', { ref: false }),
+          ]),
+        ).resolves.toBe('retired');
+      } finally {
+        caller.abort(cancelled);
+        waiting.abort(cancelled);
+        await proxy.close();
+      }
+    },
+  );
+});

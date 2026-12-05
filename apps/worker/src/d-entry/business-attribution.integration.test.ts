@@ -35,6 +35,7 @@ import {
   dEntryReleasePolicyKey,
   dEntryGoalRoundFromModelReceipt,
   dEntryGoalRunId,
+  getDEntryNativeRootPin,
   getRunForRead,
   assertDEntryNativeDeliveryRun,
   findDEntryNativeDelivery,
@@ -46,6 +47,7 @@ import {
   publishDEntryNativeRunTerminal,
   preparePersonNativeWebRoster,
   recordDEntryA2Write,
+  withDatabaseShortRead,
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
 } from '@allrice/database';
@@ -58,8 +60,12 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
+import { resolveAccountModelRoute } from '../native-web/account-model-selection.js';
 import { createStageAAccountRuntime } from '../native-web/account-runtime.js';
-import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
+import {
+  createProductionStageAAccountControl,
+  readCurrentAccountGuestSessionOrigin,
+} from '../native-web/production-account-control.js';
 import { accountGuestProviderProof } from '../native-web/account-terminal-provider.js';
 import { accountEmployeeToolPromptProof } from '../native-web/account-employee-tool-guard.js';
 import * as nativeWeb from '../native-web/owner.js';
@@ -319,6 +325,174 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       session,
     };
   }
+
+  it.each([
+    ['persisted Run dispatch', 'allrice_d_entry_employee_presets'],
+    ['guest receipt', 'allrice_d_entry_employee_presets'],
+    ['legacy root pin', 'allrice_chat_sessions'],
+    ['account model selection', 'allrice_d_entry_account_model_selections'],
+  ] as const)(
+    'cancels a locked authority lookup for %s without waiting for the writer',
+    async (path, relation) => {
+      const f = await setup();
+      const request = f.request(f.a.address);
+      const call = f.call(f.a);
+      await f.issue(request, call);
+      const host = { ...f.host, generation: randomUUID() };
+      const { workspaceId, employeeInstanceId, threadId, nativeSessionId } =
+        f.a.address;
+      const target = { workspaceId, employeeInstanceId, threadId };
+      const legacy = path === 'legacy root pin';
+      if (legacy) {
+        const birth = {
+          schemaVersion: 1,
+          identity: {
+            ...target,
+            organizationId: host.organizationId,
+            personId: host.personId,
+            employeeRevision: f.a.employee.revision,
+            employeeVersionId: f.a.employee.source.employeeVersionId,
+          },
+          host: {
+            binding: f.host,
+            bindingRef: randomUUID(),
+            rosterDigest: 'sha256:' + 'a'.repeat(64),
+          },
+          operationId: randomUUID(),
+          releaseRevision: 'fixture-release',
+        };
+        await f.db.begin(async (tx) => {
+          await tx`update allrice_chat_sessions set d_entry_native_root_claim =
+            ${tx.json(birth)} where id = ${threadId}`;
+          await tx`update allrice_chat_sessions set d_entry_native_root =
+            ${tx.json({ ...birth, nativeSessionId })} where id = ${threadId}`;
+        });
+      }
+      const caller = new AbortController();
+      const reason = Error('model origin proof revoked');
+      const option = { connectionId: randomUUID() };
+      const lookup = (active: AbortSignal) => {
+        if (legacy)
+          return getDEntryNativeRootPin(f.context, target, { signal: active });
+        if (path === 'guest receipt')
+          return readCurrentAccountGuestSessionOrigin(
+            host,
+            nativeSessionId,
+            active,
+          );
+        if (path === 'account model selection')
+          return withDatabaseShortRead(
+            active,
+            (tx) =>
+              resolveAccountModelRoute(
+                f.a.address,
+                option,
+                { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+                false,
+                tx,
+              ),
+            f.db,
+          );
+        return f.business.assertModelCall(request, call, active);
+      };
+      try {
+        await f.db.begin(async (writer) => {
+          await writer`lock table ${writer(relation)} in access exclusive mode`;
+          const reading = lookup(caller.signal);
+          const outcome = reading.catch((error: unknown) => error);
+          const appName = String(f.db.options.connection.application_name);
+          let pid: number | undefined;
+          await vi.waitFor(async () => {
+            const [row] = await f.db<
+              { pid: number; application_name: string }[]
+            >`
+              select pid, application_name from pg_stat_activity
+              where application_name in (${appName}, ${appName + '-short-read'})
+                and wait_event_type = 'Lock'
+                and position(${relation} in query) > 0`;
+            expect(row?.application_name).toBe(appName + '-short-read');
+            pid = row?.pid;
+          });
+          caller.abort(reason);
+          await expect(
+            Promise.race([
+              outcome,
+              delay(1_500, 'still blocked', { ref: false }),
+            ]),
+          ).resolves.toBe(reason);
+          await vi.waitFor(async () => {
+            const rows =
+              await f.db`select pid from pg_stat_activity where pid = ${pid!}`;
+            expect(rows).toHaveLength(0);
+          });
+        });
+      } finally {
+        caller.abort(reason);
+      }
+      await expect(lookup(signal)).resolves.toEqual(
+        legacy
+          ? expect.objectContaining({ rootNativeSessionId: nativeSessionId })
+          : path === 'guest receipt'
+            ? expect.objectContaining({ binding: f.a.address })
+            : path === 'account model selection'
+              ? null
+              : undefined,
+      );
+    },
+    15_000,
+  );
+
+  it('returns all four short-read slots while the denial audits wait for their writer', async () => {
+    const f = await setup();
+    const other = await createRunAuthorityFixture(f.db, { configure: false });
+    const { workspaceId, threadId, employeeInstanceId } = f.a.address;
+    await f.db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+      values (${f.host.organizationId},${workspaceId},${other.user},'member')`;
+    const login = await createSession(other.user);
+    const context = await authenticateSession(login.token, {
+      organizationId: f.host.organizationId,
+      workspaceId,
+    });
+    if (!context) throw Error('fixture_audit_caller_login');
+    const attempts: Promise<unknown>[] = [];
+    try {
+      await f.db.begin(async (writer) => {
+        await writer`lock table allrice_audit_events in access exclusive mode`;
+        for (let index = 0; index < 4; index++)
+          attempts.push(
+            getDEntryNativeRootPin(
+              { ...context, requestId: randomUUID() },
+              { workspaceId, threadId, employeeInstanceId },
+              { signal },
+            ).catch((error: unknown) => error),
+          );
+        const application = String(f.db.options.connection.application_name);
+        await vi.waitFor(async () => {
+          const [row] =
+            await f.db`select count(*)::int as n from pg_stat_activity
+            where application_name = ${application} and wait_event_type = 'Lock'
+              and position('insert into allrice_audit_events' in query) > 0`;
+          expect(row?.n).toBe(4);
+        });
+        await expect(
+          withDatabaseShortRead(
+            AbortSignal.timeout(1_500),
+            async (tx) => tx`select 1 as ready`,
+            f.db,
+          ),
+        ).resolves.toEqual([{ ready: 1 }]);
+      });
+    } finally {
+      await Promise.allSettled(attempts);
+    }
+    for (const result of await Promise.all(attempts))
+      expect(result).toMatchObject({ code: 'authorization_denied' });
+    await expect(f.db`select count(*)::int as n from allrice_audit_events
+      where actor_id=${other.user} and resource_id=${threadId}
+        and action='session.read' and decision='denied'`).resolves.toEqual([
+      { n: 4 },
+    ]);
+  }, 12_000);
 
   it('issues A5 for the real A4 Goal receipt and keeps stable per-round Runs', async () => {
     const f = await setup();
