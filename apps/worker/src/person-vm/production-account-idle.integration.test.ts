@@ -177,7 +177,19 @@ suite('production account idle ownership', () => {
         h,
         vmContext(context.organizationId, context.actor.id),
       );
-      const accounts = createDEntryAccountHostStore(trusted);
+      const cutover = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      const activation = 'b'.repeat(64);
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, activation, async () => activation);
+      const accounts = createDEntryAccountHostStore(trusted, undefined, {
+        requireCutover: true,
+      });
       const { record } = await accounts.reserve(binding);
       const host = record.key;
       const jobId = randomUUID();
@@ -293,7 +305,7 @@ suite('production account idle ownership', () => {
           launchPreparedAccountGuest: unexpected,
           inspectAccountGuestJob: unexpected,
         },
-        vmStore: readers.vm,
+        vmStore,
         disk: { inspect: unexpected },
         resolveLaunchProfile: () => {
           throw Error('Unexpected launch profile');
@@ -302,6 +314,7 @@ suite('production account idle ownership', () => {
         control,
         lifetime: signal,
         accountStore: readers.account,
+        requireCutover: true,
       });
 
       const current = createProductionPersonVmAuthority(signal);
