@@ -1,5 +1,6 @@
 import { encodeEmployeeFileMention } from '@allrice/contracts';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
@@ -8,10 +9,11 @@ import { zstdDecompressSync } from 'node:zlib';
 import {
   createDshGatewayProvider,
   MODEL_GATEWAY_CONTRACT_VERSION,
+  ModelGatewayError,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
-import type { SessionId } from '@deepseek-ai/dsh-session';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import * as client from '../../../../packages/database/src/core/client.ts';
@@ -43,6 +45,12 @@ import {
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { responsesFixture } from '../../../../packages/model-gateway/src/revision.fixture.js';
 import { createProductionCodexRuntime } from '../person-vm/production-codex-runtime.js';
+import { createTurnMemoryContext } from '../person-vm/native-model-turn/memory-context.js';
+import type {
+  NativeTurnCall,
+  PromptOwner,
+  ToolReceipts,
+} from '../person-vm/native-model-turn/types.js';
 import {
   bindNativeMemoryExecutionRef,
   nativeAdoptedTextProofVersion,
@@ -1251,6 +1259,61 @@ it.skipIf(
       });
       let wireGrants = 0;
       let firstWriter: number | undefined;
+      const recallCalls = new Map<string, NativeTurnCall>();
+      const recallTools: ToolReceipts = new WeakMap();
+      const attemptReads = new Map<string, number>();
+      const sealReads: number[] = [];
+      const timing = channel('allrice:model-gateway:timing');
+      const collectSealReads = (message: unknown) => {
+        const event = message as { nativeCallId: string; stage: string };
+        if (
+          event.stage === 'seal-reader' &&
+          recallCalls.has(event.nativeCallId)
+        )
+          sealReads.push(attemptReads.get(event.nativeCallId) ?? 0);
+      };
+      timing.subscribe(collectSealReads);
+      cleanup.push(async () => {
+        timing.unsubscribe(collectSealReads);
+      });
+      async function readAuthorizedCall(
+        binding: ModelCallBinding,
+        active: AbortSignal,
+      ) {
+        const current = recallCalls.get(binding.native.callId);
+        if (
+          !current ||
+          JSON.stringify(current.call) !== JSON.stringify(binding)
+        )
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        active.throwIfAborted();
+        owner.revoked.throwIfAborted();
+        attemptReads.set(
+          binding.native.callId,
+          (attemptReads.get(binding.native.callId) ?? 0) + 1,
+        );
+        const attempt = await owner.readNativeAttemptFor(
+          binding.context,
+          { kind: 'session', sessionId: SessionId(binding.native.sessionId) },
+          active,
+        );
+        if (
+          !attempt?.recipient ||
+          attempt.id !== binding.native.attemptId ||
+          attempt.cursor !== binding.native.attemptCursor ||
+          attempt.turn !== binding.native.attemptTurn
+        )
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        return { owner, attempt: { ...attempt, recipient: attempt.recipient } };
+      }
+      const { readMemoryIndex } = createTurnMemoryContext({
+        memory: selected,
+        calls: recallCalls,
+        toolRequests: recallTools,
+        run: async (active, work) => work(active),
+        vocational: undefined,
+        readAuthorizedCall,
+      });
       const gateway = await gatewayFixture({
         provider: createDshGatewayProvider(
           codex.llm,
@@ -1264,14 +1327,18 @@ it.skipIf(
           return recall.binding;
         },
         authority: {
-          async assertCall(_binding, active) {
-            active.throwIfAborted();
+          async assertCall(binding, active) {
+            await readAuthorizedCall(binding, active);
           },
-          openDelivery: () => ({
-            signal,
-            canDispatch: () => wireGrants !== 1,
-            async close() {},
-          }),
+          openDelivery(binding) {
+            const current = recallCalls.get(binding.native.callId)?.delivery;
+            if (!current) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+            return {
+              signal: current,
+              canDispatch: () => wireGrants !== 1,
+              async close() {},
+            };
+          },
           async assertDeliveryObserved(_binding, active) {
             active.throwIfAborted();
           },
@@ -1282,11 +1349,7 @@ it.skipIf(
             throw Error('Unexpected fixture reconciliation');
           },
         },
-        async readTrustedContext(_binding, active) {
-          if (!recall.memory) throw Error('Missing recall context');
-          return (await publication.root(context, recall.memory, active))
-            .memoryIndexDocument;
-        },
+        readTrustedContext: readMemoryIndex,
         async withTrustedContext(_binding, active, authority, dispatch) {
           if (!recall.memory || !authority?.codex)
             throw Error('Missing recall authority');
@@ -1317,6 +1380,58 @@ it.skipIf(
       });
       cleanup.push(() => gateway.close());
       recall.forward = async (body, response) => {
+        const binding = recall.binding;
+        const receipt =
+          binding && attempts.get(binding.native.attemptId!)?.receipt;
+        const human = receipt?.request.human;
+        if (!binding || !receipt || !human)
+          throw Error('Missing original memory receipt for the owned call');
+        const author: PromptOwner = {
+          identity: recallIdentity,
+          context,
+          binding: binding.vm,
+          revoked: owner.revoked,
+          runId: receipt.run.runId,
+          requestId: human.occurrence.requestId,
+          scopeId: human.occurrence.scopeId,
+          root: binding.native.rootSessionId,
+          sessionId: binding.native.sessionId,
+          adapterId: binding.native.profile,
+          authorityKey: context.requestId,
+          async assertObserved(active) {
+            active.throwIfAborted();
+            owner.revoked.throwIfAborted();
+          },
+          assertObservedNow: () => owner.revoked.throwIfAborted(),
+          async assertCurrent(active) {
+            active.throwIfAborted();
+            owner.revoked.throwIfAborted();
+          },
+          async assertClaimed() {
+            throw Error('Unexpected new prompt claim');
+          },
+        };
+        const delivery = AbortSignal.any([signal, owner.revoked]);
+        const memoryEvidence = { ...receipt, firstIssue: false };
+        recallCalls.set(binding.native.callId, {
+          call: binding,
+          scope: author,
+          revoke() {},
+          revokedAt: delivery,
+          redeemed: true,
+          route: delivery,
+          delivery,
+          account: { guest: owner } as unknown as NativeTurnCall['account'],
+          memoryEvidence,
+          memoryAuthor: author,
+          delegated: false,
+          prompts: [human.occurrence],
+          inheritedPromptIndexes: [],
+        });
+        recallTools.set(
+          author,
+          new Map([[receipt.request.nativeAttemptId, memoryEvidence]]),
+        );
         const result = await fetchLocal(gateway.url + '/v1/stream', {
           method: 'POST',
           body: body.toString(),
@@ -1385,6 +1500,9 @@ it.skipIf(
         ),
       ).resolves.toMatchObject({ reason: 'completed' });
       expect(upstream.requests).toHaveLength(2);
+      // The initial gateway check and one seal read reached the actual Guest.
+      // A wrapper that drops prepareSeal would add a third read here.
+      expect(sealReads).toEqual([2, 2]);
       expect(recallBrandGrantReads).toBeGreaterThan(0);
       const [recallBudget] = await db`
         select state from allrice_employee_memory_contexts

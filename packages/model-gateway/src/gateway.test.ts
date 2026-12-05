@@ -1,6 +1,7 @@
 import type { Sql } from 'postgres';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { request, ServerResponse } from 'node:http';
 import { zstdCompressSync } from 'node:zlib';
@@ -14,10 +15,17 @@ import {
   resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
-import { ModelGatewayError } from './contract.ts';
+import {
+  ModelGatewayError,
+  MODEL_GATEWAY_CONTRACT_VERSION,
+} from './contract.ts';
 import { runGatewayAdmission } from './admission.ts';
 import { createDshGatewayProvider } from './dsh-provider.ts';
-import type { GatewayProvider, ModelGatewayAuthority } from './contract.ts';
+import type {
+  GatewayProvider,
+  ModelCallBinding,
+  ModelGatewayAuthority,
+} from './contract.ts';
 import {
   registerModelDispatchRetryBudget,
   withGatewayAuthTransaction,
@@ -596,6 +604,136 @@ it('hashes the same trusted context that reaches the provider, and refuses stale
   expect(sent).toHaveBeenCalledTimes(1);
   expect(store.calls.size).toBe(1);
 });
+
+it.each(['owned', 'generic'] as const)(
+  'checks for revocation after the %s memory reader and measures every seal phase',
+  async (mode) => {
+    const binding = modelBinding();
+    const delivery = new AbortController();
+    const store = new FixtureStore();
+    let authorized = true;
+    const read = vi.fn(async () => {
+      authorized = false;
+      return 'synthetic index';
+    });
+    const prepareSeal = vi.fn(
+      async (
+        actual: ModelCallBinding,
+        signal: AbortSignal,
+        owner: AbortSignal,
+      ) => {
+        expect(actual).toEqual(binding);
+        expect(owner).toBe(delivery.signal);
+        signal.throwIfAborted();
+        return read;
+      },
+    );
+    const legacy = vi.fn(async () => read());
+    const assertCall = vi.fn(
+      async (_call: ModelCallBinding, signal: AbortSignal) => {
+        signal.throwIfAborted();
+        if (!authorized) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      },
+    );
+    const f = await gatewayFixture({
+      nextBinding: () => binding,
+      store,
+      readTrustedContext: Object.assign(legacy, { prepareSeal }),
+      authority: {
+        assertCall,
+        ...(mode === 'owned' && {
+          openDelivery: () => ({ signal: delivery.signal, async close() {} }),
+        }),
+        async authorizeUsage() {
+          throw Error('Unexpected usage query');
+        },
+        async confirmOwnerStopped() {
+          throw Error('Unexpected reconciliation');
+        },
+      },
+      provider: {
+        classify: () => null,
+        stream() {
+          throw Error('Unexpected provider dispatch');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const diagnostics = channel('allrice:model-gateway:timing');
+    const timings: unknown[] = [];
+    const record = (message: unknown) => timings.push(message);
+    diagnostics.subscribe(record);
+    try {
+      await f.collect();
+    } finally {
+      diagnostics.unsubscribe(record);
+    }
+    expect(read).toHaveBeenCalledOnce();
+    expect(prepareSeal).toHaveBeenCalledTimes(mode === 'owned' ? 1 : 0);
+    expect(legacy).toHaveBeenCalledTimes(mode === 'generic' ? 1 : 0);
+    expect(assertCall).toHaveBeenCalledTimes(mode === 'owned' ? 2 : 3);
+    expect(timings).toEqual(
+      ['pre', 'reader', 'post'].map((phase) => ({
+        nativeCallId: binding.native.callId,
+        stage: 'seal-' + phase,
+        durationMs: expect.any(Number),
+        ok: phase !== 'post',
+      })),
+    );
+    expect(store.calls.size).toBe(0);
+    expect(store.rows.size).toBe(0);
+  },
+);
+
+it.each([
+  ['authorization_denied', 403, 'AUTHORIZATION_DENIED'],
+  ['55P03', 503, 'PROVIDER_FAILED'],
+] as const)(
+  'reports seal authority failure %s without opening an upstream attempt',
+  async (code, status, fault) => {
+    const failure = Object.assign(Error('private fixture text'), { code });
+    const assertCall = vi.fn(async () => {});
+    assertCall.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    const stream = vi.fn(() => {
+      throw Error('Unexpected provider dispatch');
+    });
+    const reader = vi.fn(async () => 'unreachable memory index');
+    const f = await gatewayFixture({
+      readTrustedContext: reader,
+      authority: {
+        assertCall,
+        async authorizeUsage() {
+          throw Error('Unexpected usage query');
+        },
+        async confirmOwnerStopped() {
+          throw Error('Unexpected reconciliation');
+        },
+      },
+      provider: { classify: () => null, stream },
+    });
+    cleanup.push(f.close);
+    const response = await fetch(f.url + '/v1/stream', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-allrice-model-contract': String(MODEL_GATEWAY_CONTRACT_VERSION),
+      },
+      body: JSON.stringify({ messages: f.input().messages }),
+    });
+    expect(response.status).toBe(status);
+    const body = await response.text();
+    expect(JSON.parse(body)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: fault } },
+    });
+    expect(body).not.toContain(failure.message);
+    expect(reader).not.toHaveBeenCalled();
+    expect(f.store.calls.size).toBe(0);
+    expect(f.store.rows.size).toBe(0);
+    expect(stream).not.toHaveBeenCalled();
+  },
+);
+
 it.each([
   ['capacity', 'sealed memory index'],
   ['route', 'sealed memory index'],
@@ -2177,6 +2315,7 @@ it.each([
           stage,
           code: '40001',
           errorName: 'PostgresError',
+          ...(stage === 'memory-context' && { sealPhase: 'reader' }),
           nativeCallId: binding.native.callId,
         },
       );
@@ -2228,6 +2367,7 @@ it.each([
           stage: 'memory-context',
           code,
           errorName,
+          sealPhase: 'reader',
           nativeCallId: binding.native.callId,
         },
       );
