@@ -191,11 +191,20 @@ describe('v2 complete memory text and immutable version contracts', () => {
       toolReads: 0,
     };
     expect(RunMemoryContextV2StateSchema.safeParse(state).success).toBe(true);
+    expect(
+      RunMemoryContextV2StateSchema.safeParse({
+        ...state,
+        toolReads: 2,
+        readOrdinals: [1, 1],
+      }).success,
+    ).toBe(true);
     for (const bad of [
       { ...state, pins: [pin, pin] },
       { ...state, pins: [{ ...pin, number: 2 }] },
       { ...state, spentBytes: 99 },
       { ...state, toolReads: 13 },
+      { ...state, toolReads: 2, readOrdinals: [1] },
+      { ...state, toolReads: 1, readOrdinals: [2] },
       { ...state, limits: { ...memoryIndexPolicy, maximumRunBytes: 50000 } },
       {
         ...state,

@@ -200,17 +200,22 @@ async function assertMemoryIndexCurrent(
       );
     });
     if (
+      disclosure.size > 0 &&
       renderPinnedMemoryIndexV2(pairs, state.pins, undefined, disclosure) !==
-      projection.document
+        projection.document
     )
       return unavailable();
-    // The ledger counts reads without storing per-ordinal receipts. Once the
-    // run has read, recheck sources for any legacy detail it could retain.
+    // A historical counter without receipts cannot identify a specific read.
+    // The frozen document digest still verifies those historical bytes.
+    const retainedOrdinals = state.readOrdinals && new Set(state.readOrdinals);
     for (const pin of state.pins) {
       const emitted = disclosure.has(pin.number);
       const origin = byId.get(pin.id)!;
       const retained =
-        state.toolReads > 0 && pin.hasDetails && !origin.native_source;
+        state.toolReads > 0 &&
+        pin.hasDetails &&
+        (!retainedOrdinals || retainedOrdinals.has(pin.number)) &&
+        !origin.native_source;
       if (
         (emitted || retained) &&
         !(await canDiscloseLegacyRunMemory(sql, current, origin))
@@ -272,10 +277,13 @@ export async function readRunMemoryOrdinal(
       state.spentBytes + bytes > state.limits.maximumRunBytes
     )
       throw new MemoryContextError('MEMORY_CONTEXT_BUDGET_EXHAUSTED');
+    const readOrdinals =
+      state.readOrdinals ?? (state.toolReads === 0 ? [] : undefined);
     await save(tx, auth.scope.runId, {
       ...state,
       spentBytes: state.spentBytes + bytes,
       toolReads: state.toolReads + 1,
+      ...(readOrdinals && { readOrdinals: [...readOrdinals, number] }),
     });
     return text;
   });

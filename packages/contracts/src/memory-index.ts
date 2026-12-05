@@ -73,9 +73,21 @@ export const RunMemoryContextV2StateSchema = z
       ),
     spentBytes: z.number().int().min(0).max(24_000),
     toolReads: z.number().int().min(0).max(12),
+    // Legacy Runs can revalidate exactly the successful reads they retain.
+    // Existing rows may have a counter without these receipts.
+    readOrdinals: z
+      .array(MemoryOrdinalInputSchema.shape.number)
+      .max(12)
+      .optional(),
   })
   .strict()
-  .refine((state) => state.spentBytes >= state.initial.bytes);
+  .refine((state) => state.spentBytes >= state.initial.bytes)
+  .refine(
+    (state) =>
+      !state.readOrdinals ||
+      (state.readOrdinals.length === state.toolReads &&
+        state.readOrdinals.every((number) => number <= state.pins.length)),
+  );
 export type RunMemoryContextV2State = z.infer<
   typeof RunMemoryContextV2StateSchema
 >;

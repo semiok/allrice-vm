@@ -3115,6 +3115,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
       expect(current!.memory_context_state).toEqual({
         ...frozen!.memory_context_state,
         toolReads: 1,
+        readOrdinals: [1],
         spentBytes:
           frozen!.memory_context_state.initial.bytes + Buffer.byteLength(text),
       });
