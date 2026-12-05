@@ -625,72 +625,84 @@ suite(
       expect(await state(damaged.rootRunId)).toEqual(before);
     });
 
-    it('checks the current file source at freeze, preparation and provider admission', async () => {
-      const f = await setup();
-      const { organizationId, workspaceId, ownerId } = f.auth.scope;
-      const owner = await authenticateSession(
-        (await createSession(ownerId)).token,
-        { organizationId, workspaceId },
-      );
-      if (!owner) throw Error('Missing fixture owner');
-      const fileId = randomUUID();
-      await createStorageMetadata(owner, {
-        id: fileId,
-        workspaceId,
-        category: 'uploads',
-        mediaType: 'text/plain',
-        sizeBytes: 1,
-        checksum: `sha256:${'f'.repeat(64)}`,
-        visibility: 'private',
-        retentionUntil: null,
-        immutable: false,
-      });
-      await markStorageReady(owner, fileId);
-      await fixture.db`update allrice_memories set source_type='file', source_id=${fileId}
-        where id=${f.projection.memoryContextStateV2.pins[0]!.id}`;
-      const freeze = () =>
-        freezeEmployeeMemoryIndexV2(
-          fixture.db,
-          {
-            organizationId,
-            workspaceId,
-            ownerId,
-            employeeId: f.employee,
-            instanceId: f.assignment,
-          },
-          {},
-          { inlineDetails: true },
+    it.each(['inline', 'unreferenced read'] as const)(
+      'checks the current file source at freeze, preparation and provider admission for %s',
+      async (mode) => {
+        const f = await setup([defaultPair], true, mode === 'inline');
+        const { organizationId, workspaceId, ownerId } = f.auth.scope;
+        const owner = await authenticateSession(
+          (await createSession(ownerId)).token,
+          { organizationId, workspaceId },
         );
-      const document = f.projection.employeeDocuments.memory;
-      expect((await freeze()).employeeDocuments.memory).toBe(document);
-      await expect(prepareRunMemoryContext(f.auth, document)).resolves.toEqual(
-        [],
-      );
-      await expect(
-        assertRunMemoryContextCurrent(f.auth.scope, document),
-      ).resolves.toBeUndefined();
-      await fixture.db`update allrice_storage_objects
+        if (!owner) throw Error('Missing fixture owner');
+        const fileId = randomUUID();
+        await createStorageMetadata(owner, {
+          id: fileId,
+          workspaceId,
+          category: 'uploads',
+          mediaType: 'text/plain',
+          sizeBytes: 1,
+          checksum: `sha256:${'f'.repeat(64)}`,
+          visibility: 'private',
+          retentionUntil: null,
+          immutable: false,
+        });
+        await markStorageReady(owner, fileId);
+        await fixture.db`update allrice_memories set source_type='file', source_id=${fileId}
+        where id=${f.projection.memoryContextStateV2.pins[0]!.id}`;
+        const freeze = () =>
+          freezeEmployeeMemoryIndexV2(
+            fixture.db,
+            {
+              organizationId,
+              workspaceId,
+              ownerId,
+              employeeId: f.employee,
+              instanceId: f.assignment,
+            },
+            {},
+            { inlineDetails: true },
+          );
+        const document = f.projection.employeeDocuments.memory;
+        expect((await freeze()).employeeDocuments.memory).toContain(
+          defaultPair.details,
+        );
+        await expect(
+          prepareRunMemoryContext(f.auth, document),
+        ).resolves.toEqual([]);
+        await expect(
+          assertRunMemoryContextCurrent(f.auth.scope, document),
+        ).resolves.toBeUndefined();
+        if (mode === 'unreferenced read') {
+          expect(document).not.toContain(' ref:');
+          const text = await readRunMemoryOrdinal(f.auth, { number: 1 });
+          expect(text).toBe(renderMemoryDetailV2(1, defaultPair));
+        }
+        await fixture.db`update allrice_storage_objects
         set created_at=clock_timestamp()-interval '2 minutes',
           retention_until=clock_timestamp()-interval '1 minute' where id=${fileId}`;
-      const fresh = await freeze();
-      expect(fresh.employeeDocuments.memory).toContain(
-        `[1] ${defaultPair.summary}（有说明）\n`,
-      );
-      expect(fresh.employeeDocuments.memory).not.toContain(defaultPair.details);
-      expect(fresh.memoryContextStateV2.pins).toEqual(
-        f.projection.memoryContextStateV2.pins,
-      );
-      const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
-      await expect(
-        prepareRunMemoryContext(f.auth, document),
-      ).rejects.toMatchObject(refused);
-      await expect(
-        assertRunMemoryContextCurrent(f.auth.scope, document),
-      ).rejects.toMatchObject(refused);
-      await expect(
-        readRunMemoryOrdinal(f.auth, { number: 1 }),
-      ).rejects.toMatchObject(refused);
-    });
+        const fresh = await freeze();
+        expect(fresh.employeeDocuments.memory).toContain(
+          `[1] ${defaultPair.summary}（有说明）\n`,
+        );
+        expect(fresh.employeeDocuments.memory).not.toContain(
+          defaultPair.details,
+        );
+        expect(fresh.memoryContextStateV2.pins).toEqual(
+          f.projection.memoryContextStateV2.pins,
+        );
+        const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
+        await expect(
+          prepareRunMemoryContext(f.auth, document),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          assertRunMemoryContextCurrent(f.auth.scope, document),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          readRunMemoryOrdinal(f.auth, { number: 1 }),
+        ).rejects.toMatchObject(refused);
+      },
+    );
 
     it.each(['grant', 'revision'] as const)(
       'fails closed before sending an omitted-detail ref if the %s fails revalidation',

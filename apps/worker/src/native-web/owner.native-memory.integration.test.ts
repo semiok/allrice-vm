@@ -1270,7 +1270,7 @@ it.skipIf(
             )?.description;
             expect(description).toContain('only if its header ref matches');
             expect(description).toContain(
-              'Without a ref, reuse only a read from this Run.',
+              'Without a ref, reuse only a read from this Run whose header number matches the current item.',
             );
           }
           if (count <= 2) {

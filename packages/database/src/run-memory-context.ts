@@ -62,6 +62,17 @@ export type RunMemoryAuthority = {
   worker: MemoryWorker;
 };
 
+async function lockMemoryRunPrincipal(tx: Tx, scope: MemoryRunScope) {
+  const who = {
+    actor: { type: 'user' as const, id: scope.ownerId },
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+  };
+  if (!(await readContentPrincipal(who, tx, true))) return unavailable();
+  await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`employee-content:${who.organizationId}`},0))`;
+  return who;
+}
+
 /** Reuse the existing access transaction/lease guard. Serialize on the Run row
  * before reading accounting; no independent scheduler, lock service or ledger. */
 async function withRun<T>(
@@ -71,13 +82,7 @@ async function withRun<T>(
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     await tx`set local statement_timeout='5s'`;
     await assertMemoryWorker(tx, auth.scope, auth.worker, true);
-    const who = {
-      actor: { type: 'user' as const, id: auth.scope.ownerId },
-      organizationId: auth.scope.organizationId,
-      workspaceId: auth.scope.workspaceId,
-    };
-    if (!(await readContentPrincipal(who, tx, true))) return unavailable();
-    await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`employee-content:${who.organizationId}`},0))`;
+    const who = await lockMemoryRunPrincipal(tx, auth.scope);
     const [row] =
       await tx`select er.memory_context_state,er.employee_assignment_id,s.employee_instance_id,
         er.execution_snapshot->'capabilitySnapshot' capability_snapshot,
@@ -166,7 +171,7 @@ async function assertMemoryIndexCurrent(
   const current = await memoryScopeForRun(sql, scope);
   if (!current) return unavailable();
   const disclosure = memoryIndexDisclosureOrdinals(projection?.document ?? '');
-  if (projection && disclosure.size) {
+  if (projection && (disclosure.size > 0 || state.toolReads > 0)) {
     // A revision reference permits reuse, so it needs the same authority
     // proof as an inline detail. Ordinary edits keep the issued revision.
     if (
@@ -184,7 +189,8 @@ async function assertMemoryIndexCurrent(
       join allrice_memory_revisions r on r.memory_id=m.id
         and r.organization_id=m.organization_id and r.workspace_id=m.workspace_id
         and r.revision=p.revision
-      where ${personalMemoryIndexReadPredicate(sql, current)}`;
+      where ${personalMemoryIndexReadPredicate(sql, current)}
+      order by m.id for share of m,r`;
     const byId = new Map(pinned.map((row) => [row.id, row]));
     const pairs = state.pins.map((pin) => {
       const row = byId.get(pin.id);
@@ -198,10 +204,17 @@ async function assertMemoryIndexCurrent(
       projection.document
     )
       return unavailable();
-    for (const number of disclosure) {
-      const pin = state.pins[number - 1];
-      const origin = pin && byId.get(pin.id);
-      if (!origin || !(await canDiscloseLegacyRunMemory(sql, current, origin)))
+    // The ledger counts reads without storing per-ordinal receipts. Once the
+    // run has read, recheck sources for any legacy detail it could retain.
+    for (const pin of state.pins) {
+      const emitted = disclosure.has(pin.number);
+      const origin = byId.get(pin.id)!;
+      const retained =
+        state.toolReads > 0 && pin.hasDetails && !origin.native_source;
+      if (
+        (emitted || retained) &&
+        !(await canDiscloseLegacyRunMemory(sql, current, origin))
+      )
         return unavailable();
     }
     return current;
@@ -239,7 +252,13 @@ export async function readRunMemoryOrdinal(
       join allrice_memory_revisions r on r.memory_id=m.id and r.organization_id=m.organization_id
         and r.workspace_id=m.workspace_id and r.revision=${pin.revision}
       where m.id=${pin.id} and ${personalMemoryIndexReadPredicate(tx, current)}`;
-    if (!row || !(await canDiscloseLegacyRunMemory(tx, current, row)))
+    // Native-origin records keep the existing explicit ordinal path in a
+    // legacy Run. Their automatically disclosed content requires the native gate.
+    if (
+      !row ||
+      (!row.native_source &&
+        !(await canDiscloseLegacyRunMemory(tx, current, row)))
+    )
       return unavailable();
     const text = renderPinnedMemoryDetailV2(
       pin,
@@ -263,26 +282,34 @@ export async function readRunMemoryOrdinal(
 }
 
 /** Read-only companion to the existing live Run/lease admission. An ordinary
- * edit keeps its issued revision; loss of current eligibility stops the Run.
- * No read locks, new allowance, history rewrite or silent snapshot replacement. */
+ * edit keeps its issued revision. Hold source locks through authorization of
+ * the entire document and any detail results retained in the Run. */
 export async function assertRunMemoryContextCurrent(
   scope: MemoryRunScope,
   expectedDocument?: string,
 ) {
-  const sql = getDatabase();
-  const instanceId = await memoryInstanceForRun(sql, scope);
-  if (!instanceId) return unavailable();
-  const [run] = await sql`select memory_context_state,
-    execution_snapshot->'capabilitySnapshot' capability_snapshot,
-    prompt_snapshot->'employeeDocuments'->>'memory' document from allrice_employee_runs
-    where run_id=${scope.runId} and organization_id=${scope.organizationId}
-      and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and session_id=${scope.sessionId}`;
-  const state = parseState(run?.memory_context_state);
-  const document = expectedDocument ?? run?.document;
-  if (typeof document !== 'string') return unavailable();
-  assertFrozenDocument(document, state);
-  await assertMemoryIndexCurrent(sql, scope, state, {
-    document,
-    capabilitySnapshot: run?.capability_snapshot,
-  });
+  await employeeAccessTransaction(
+    getDatabase(),
+    async (tx) => {
+      await tx`set local lock_timeout = '2000ms'`;
+      await tx`set local statement_timeout = '5000ms'`;
+      await lockMemoryRunPrincipal(tx, scope);
+      const instanceId = await memoryInstanceForRun(tx, scope);
+      if (!instanceId) return unavailable();
+      const [run] = await tx`select memory_context_state,
+      execution_snapshot->'capabilitySnapshot' capability_snapshot,
+      prompt_snapshot->'employeeDocuments'->>'memory' document from allrice_employee_runs
+      where run_id=${scope.runId} and organization_id=${scope.organizationId}
+        and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and session_id=${scope.sessionId}`;
+      const state = parseState(run?.memory_context_state);
+      const document = expectedDocument ?? run?.document;
+      if (typeof document !== 'string') return unavailable();
+      assertFrozenDocument(document, state);
+      await assertMemoryIndexCurrent(tx, scope, state, {
+        document,
+        capabilitySnapshot: run?.capability_snapshot,
+      });
+    },
+    { retryLockBusy: () => false },
+  );
 }
