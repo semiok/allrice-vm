@@ -14,7 +14,6 @@ import {
   EmployeeDocumentsV2Schema,
   RunMemoryContextV2StateSchema,
   memoryIndexPolicy,
-  renderMemoryIndexV2,
   type EmployeeUserFacts,
   type EmployeePersonaTask,
 } from '@allrice/contracts';
@@ -24,6 +23,12 @@ import {
   runtimePolicyDigest,
 } from '../runtime-policy-digest.ts';
 import { personalMemoryIndexReadPredicate } from '../workspace/employee-memory-read.ts';
+import { renderPinnedMemoryIndexV2 } from '../memory-context-render.ts';
+import {
+  canDiscloseLegacyRunMemory,
+  nativeMemoryMetadataKey,
+  type LegacyMemoryDisclosureOrigin,
+} from '../memory-native-source.ts';
 import { memoryPairDigest } from '../workspace/employee-memory-primitives.ts';
 import {
   getEmployeeInstance,
@@ -372,14 +377,18 @@ export async function assertFrozenEmployeePersona(
     throw Error('employee_persona_snapshot_invalid');
 }
 
-/** New ordinary Run projection. Details stay in memories/revisions, never in
- * prompt snapshots or the ledger. The queue persists this one projection. */
+/** Freeze the ordinary Run's document and pins. Only a Run with the existing
+ * ordinal-read grant can put bounded details into its document. */
 export async function freezeEmployeeMemoryIndexV2(
   sql: ReturnType<typeof getDatabase> | TransactionSql,
   scope: Parameters<typeof personalMemoryIndexReadPredicate>[1],
   facts: EmployeeUserFacts,
-  personaInput?: { instance: EmployeeInstanceSnapshot; employeeId: string },
+  options: {
+    persona?: { instance: EmployeeInstanceSnapshot; employeeId: string };
+    inlineDetails?: boolean;
+  } = {},
 ) {
+  const { persona: personaInput, inlineDetails } = options;
   const persona = personaInput
     ? await freezeRunPersona(
         sql,
@@ -388,13 +397,14 @@ export async function freezeEmployeeMemoryIndexV2(
       )
     : undefined;
   const rows = await sql<
-    {
+    (LegacyMemoryDisclosureOrigin & {
       id: string;
       revision: number;
       summary: string | null;
       details: string | null;
-    }[]
-  >`select m.id,m.revision,m.summary,m.details from allrice_memories m
+    })[]
+  >`select m.id,m.revision,m.summary,m.details,m.source_type,m.source_id,
+    m.metadata ? ${nativeMemoryMetadataKey} native_source from allrice_memories m
     where ${personalMemoryIndexReadPredicate(sql, scope)}
     order by m.updated_at desc,m.id desc`;
   const entries = rows.map((row, i) => {
@@ -405,7 +415,7 @@ export async function freezeEmployeeMemoryIndexV2(
     if (pair.summary !== row.summary || pair.details !== row.details)
       throw Error('MEMORY_CONTEXT_UNAVAILABLE');
     return {
-      summary: pair.summary,
+      pair,
       pin: {
         number: i + 1,
         id: row.id,
@@ -415,12 +425,21 @@ export async function freezeEmployeeMemoryIndexV2(
       },
     };
   });
-  const pins = entries.map((entry) => entry.pin);
-  const memory = renderMemoryIndexV2(
-    entries.map((entry) => ({
-      summary: entry.summary,
-      hasDetails: entry.pin.hasDetails,
-    })),
+  const pins = entries.map(({ pin }) => pin);
+  const disclosureOrdinals = new Set<number>();
+  if (inlineDetails) {
+    for (const [i, row] of rows.entries())
+      if (
+        row.details !== null &&
+        (await canDiscloseLegacyRunMemory(sql, scope, row))
+      )
+        disclosureOrdinals.add(i + 1);
+  }
+  const memory = renderPinnedMemoryIndexV2(
+    entries.map(({ pair }) => pair),
+    pins,
+    undefined,
+    disclosureOrdinals,
   );
   const bytes = Buffer.byteLength(memory, 'utf8');
   const user = selectEmployeeUserFacts(facts);

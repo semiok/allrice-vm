@@ -1683,7 +1683,10 @@ export async function executeEmployeeRun({
                     userMessageId,
                     documents: true,
                   });
-                  await assertRunMemoryContextCurrent(contentScope);
+                  await assertRunMemoryContextCurrent(
+                    contentScope,
+                    routedKernel.employeeDocuments.memory,
+                  );
                 }
                 return authority;
               },

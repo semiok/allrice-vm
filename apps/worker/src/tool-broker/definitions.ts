@@ -270,7 +270,7 @@ export const riceToolDefinitions = [
   {
     name: 'workspace.memory.read',
     description:
-      '按本任务已确认记忆索引编号读取完整说明；开展适用行为前读取标有说明的条目。共用本任务字节/次数预算，无法完整返回时整体拒绝，不分段或循环重试。记忆不授予资源权限。',
+      '仅在标记条目与当前请求直接相关且尚未读取当前说明时，按当前索引编号读取。已显示的正文直接使用。已读说明的回执头 ref 与当前条目一致时可复用，无 ref 时回执必须来自当前任务且回执头 number 匹配当前条目。当前快照优先，使用省略说明前先读完整正文，不猜测。共用任务字节和次数预算，整体返回或拒绝，不分段或重试。记忆不授予资源权限。',
     inputSchema: {
       type: 'object',
       properties: { number: { type: 'integer', minimum: 1, maximum: 100 } },

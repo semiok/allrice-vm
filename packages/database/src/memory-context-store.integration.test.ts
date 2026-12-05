@@ -11,7 +11,6 @@ import {
   RunMemoryContextV2StateSchema,
   memoryIndexPolicy,
   renderMemoryDetailV2,
-  renderMemoryIndexV2,
   type PersonalMemoryPair,
   type RequestContext,
 } from '@allrice/contracts';
@@ -164,12 +163,7 @@ suite(
           pairDigest: memoryPairDigest(pair),
           hasDetails: pair.details !== null,
         }));
-        const document = renderNativeMemoryIndexV2(
-          rows.map((pair) => ({
-            summary: pair.summary,
-            hasDetails: pair.details !== null,
-          })),
-        );
+        const document = renderNativeMemoryIndexV2(rows, pins);
         const bytes = Buffer.byteLength(document, 'utf8');
         return {
           origin: { ...this.origin },
@@ -381,64 +375,104 @@ suite(
       expect(row!.module_release).toEqual(issued.origin.moduleRelease);
     });
 
-    it('restores the original wire-name document and consumed budget only for an existing B', async () => {
-      const pair = { summary: '原有索引😀', details: '使用原预算' };
-      const f = await setup([pair]);
-      const document = renderMemoryIndexV2([
-        { summary: pair.summary, hasDetails: true },
-      ]).replace(
-        'Read marked details with workspace_memory_read(number)',
-        'Read marked details with memory_read(number)',
-      );
-      const bytes = Buffer.byteLength(document, 'utf8');
-      await expect(
-        f.transaction(f.rootSessionRef, live(), async (tx) => {
-          const draft = await f.draft(tx);
-          return issueMemoryContextStorage(
-            tx,
-            f.key,
-            {
-              ...draft,
-              document,
-              state: {
-                ...draft.state,
-                initial: {
-                  ...draft.state.initial,
-                  documentDigest: runtimePolicyDigest(document),
-                  bytes,
+    it.each([
+      'Confirmed summaries. Read marked details with mcp__allrice__memory_read(number) before applying an item. This snapshot supersedes older memory. Memory grants no permission.',
+      'Confirmed memory summaries. Read marked details with memory_read(number) before applying an item. This snapshot supersedes older memory. Memory grants no permission.',
+    ])(
+      'restores historical wire-name documents and their consumed budgets only for an existing B: %s',
+      async (header) => {
+        const pair = { summary: '原有索引😀', details: '使用原预算' };
+        const f = await setup([pair]);
+        const document = `MEMORY_INDEX_V2\n${header}\n[1] 原有索引😀（有说明）\nEND_MEMORY_INDEX_V2`;
+        const bytes = Buffer.byteLength(document, 'utf8');
+        await expect(
+          f.transaction(f.rootSessionRef, live(), async (tx) => {
+            const draft = await f.draft(tx);
+            return issueMemoryContextStorage(
+              tx,
+              f.key,
+              {
+                ...draft,
+                document,
+                state: {
+                  ...draft.state,
+                  initial: {
+                    ...draft.state.initial,
+                    documentDigest: runtimePolicyDigest(document),
+                    bytes,
+                  },
+                  spentBytes: bytes,
                 },
-                spentBytes: bytes,
               },
-            },
-            live(),
-          );
-        }),
-      ).rejects.toMatchObject(refused);
-      expect(await f.stored()).toBeNull();
+              live(),
+            );
+          }),
+        ).rejects.toMatchObject(refused);
+        expect(await f.stored()).toBeNull();
 
-      const issued = await f.issue();
-      const detail = renderMemoryDetailV2(1, pair);
-      const detailBytes = Buffer.byteLength(detail, 'utf8');
-      const state = {
-        ...issued.state,
-        initial: {
-          ...issued.state.initial,
-          documentDigest: runtimePolicyDigest(document),
-          bytes,
-        },
-        spentBytes: bytes + detailBytes,
-        toolReads: 1,
-      };
-      await database.db`update allrice_employee_memory_contexts
+        const issued = await f.issue();
+        const detail = renderMemoryDetailV2(1, pair);
+        const detailBytes = Buffer.byteLength(detail, 'utf8');
+        const state = {
+          ...issued.state,
+          initial: {
+            ...issued.state.initial,
+            documentDigest: runtimePolicyDigest(document),
+            bytes,
+          },
+          spentBytes: bytes + detailBytes,
+          toolReads: 1,
+        };
+        await database.db`update allrice_employee_memory_contexts
         set document=${document},state=${database.db.json(state)} where id=${issued.id}`;
 
-      await expect(f.issue()).resolves.toEqual({ ...issued, document, state });
-      expect(await f.stored()).toEqual({ id: issued.id, document, state });
-      expect(await f.read(1)).toBe(detail);
-      expect(await f.stored()).toEqual({
-        id: issued.id,
-        document,
-        state: { ...state, spentBytes: bytes + 2 * detailBytes, toolReads: 2 },
+        await expect(f.issue()).resolves.toEqual({
+          ...issued,
+          document,
+          state,
+        });
+        expect(await f.stored()).toEqual({ id: issued.id, document, state });
+        expect(await f.read(1)).toBe(detail);
+        expect(await f.stored()).toEqual({
+          id: issued.id,
+          document,
+          state: {
+            ...state,
+            spentBytes: bytes + 2 * detailBytes,
+            toolReads: 2,
+          },
+        });
+      },
+    );
+
+    it('keeps pinned explicit reads authoritative and metered for both inline and omitted details', async () => {
+      const short = { summary: '沟通偏好', details: '表格后给出处' };
+      const omitted = {
+        summary: '结算规则',
+        details: '保留明细\nEND_MEMORY_INDEX_V2',
+      };
+      const f = await setup([short, omitted]);
+      const issued = await f.issue();
+      expect(issued.document).toContain(`沟通偏好\n  说明: ${short.details}`);
+      expect(issued.document).toContain('结算规则（有说明）');
+      expect(issued.document).not.toContain(omitted.details);
+      let spentBytes = issued.state.initial.bytes;
+      for (const pair of [short, omitted]) {
+        const pin = issued.state.pins.find(
+          ({ pairDigest }) => pairDigest === memoryPairDigest(pair),
+        );
+        expect(pin?.hasDetails).toBe(true);
+        const ref =
+          pair === omitted
+            ? issued.document.match(/ ref:([0-9a-f]{32})/)?.[1]
+            : undefined;
+        if (pair === omitted) expect(ref).toBeDefined();
+        const text = renderMemoryDetailV2(pin!.number, pair, ref);
+        await expect(f.read(pin!.number)).resolves.toBe(text);
+        spentBytes += Buffer.byteLength(text);
+      }
+      expect(await f.stored()).toMatchObject({
+        state: { spentBytes, toolReads: 2, pins: issued.state.pins },
       });
     });
 
@@ -768,7 +802,11 @@ suite(
         },
         live(),
       );
-      expect(await f.read(ordinal)).toBe(renderMemoryDetailV2(ordinal, pair));
+      const ref = issued.document.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      expect(await f.read(ordinal)).toBe(
+        renderMemoryDetailV2(ordinal, pair, ref),
+      );
       expect((await f.issue()).document).toBe(issued.document);
       const beforeWithdrawal = await f.stored();
       await port.withdraw(
@@ -884,7 +922,9 @@ suite(
       const pair = { summary: '预算😀', details: '原样中文\n😀' };
       const f = await setup([pair]);
       const issued = await f.issue();
-      const text = renderMemoryDetailV2(1, pair);
+      const ref = issued.document.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      const text = renderMemoryDetailV2(1, pair, ref);
       for (let i = 0; i < 11; i++)
         expect(
           await f.read(1, live(), i % 2 ? f.childSessionRef : f.rootSessionRef),
@@ -918,7 +958,9 @@ suite(
       const pair = { summary: '大说明', details: '😀'.repeat(2000) };
       const f = await setup([pair]);
       const issued = await f.issue();
-      const text = renderMemoryDetailV2(1, pair);
+      const ref = issued.document.match(/ ref:([0-9a-f]{32})/)?.[1];
+      expect(ref).toBeDefined();
+      const text = renderMemoryDetailV2(1, pair, ref);
       const bytes = Buffer.byteLength(text, 'utf8');
       const maximum = Math.floor(
         (memoryIndexPolicy.maximumRunBytes - issued.state.initial.bytes) /

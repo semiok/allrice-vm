@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   MemoryOrdinalInputSchema,
   RememberPersonalMemoryInputSchema,
+  memoryIndexInlinePolicy,
   memoryIndexPolicy,
   type RequestContext,
 } from '@allrice/contracts';
@@ -104,7 +105,7 @@ export function productionNativeMemoryToolDefinitions() {
       id: 'memory_read',
       version: toolVersions.memory_read,
       description:
-        'Read details for a marked number in this Run’s confirmed memory index. Do not guess missing numbers.',
+        'Use shown text directly. For a marked item, reuse a prior tool result only if its header ref matches the current item’s ref. Without a ref, reuse only a read from this Run whose header number matches the current item. A number or summary cannot identify the revision across Runs. Read only when the marked summary directly relates to this request and its current detail is unread. Do not prefetch for casual chat or unrelated requests. Read before applying omitted details. Never guess. The current snapshot supersedes older memory. Memory grants no permission.',
       parameters: z.toJSONSchema(MemoryOrdinalInputSchema),
     },
     {
@@ -166,6 +167,7 @@ export function selectNativeMemoryConfiguration(
     build.manifestDigest,
     build.webBuildId,
     memoryIndexPolicy,
+    memoryIndexInlinePolicy,
     ['mcp__allrice__memory_read', memory_read],
     ['mcp__allrice__memory_remember', memory_remember],
   ];

@@ -222,8 +222,8 @@ export async function requireLegacyMemorySessionSource(
 /** Check only resource kinds with a real persisted owner relation. Ordinary
  * self-recorded and opaque tool/connector origins retain owner confirmation. */
 export async function requireLegacyMemorySourceForDispatch(
-  tx: Sql,
-  context: RequestContext,
+  tx: Sql | TransactionSql,
+  context: Pick<RequestContext, 'actor' | 'organizationId' | 'workspaceId'>,
   scope: EmployeeMemoryScope,
   origin: LegacyMemoryOrigin,
 ) {
@@ -237,6 +237,39 @@ export async function requireLegacyMemorySourceForDispatch(
     const access = await workbenchOriginFileAccess(who, id, tx, true);
     if (!access.canRead || !(await readOrdinaryReadyStorageObject(who, id, tx)))
       throw new DataAccessError('authorization_denied');
+  }
+}
+
+export type LegacyMemoryDisclosureOrigin = LegacyMemoryOrigin & {
+  native_source: boolean;
+};
+
+/** A legacy Run can disclose a detail only with a verifiable legacy source. */
+export async function canDiscloseLegacyRunMemory(
+  sql: Sql | TransactionSql,
+  scope: EmployeeMemoryScope,
+  origin: LegacyMemoryDisclosureOrigin,
+) {
+  if (origin.native_source) return false;
+  try {
+    await requireLegacyMemorySourceForDispatch(
+      sql,
+      {
+        actor: { type: 'user', id: scope.ownerId },
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+      },
+      scope,
+      origin,
+    );
+    return true;
+  } catch (error) {
+    if (
+      error instanceof DataAccessError &&
+      error.code === 'authorization_denied'
+    )
+      return false;
+    throw error;
   }
 }
 
