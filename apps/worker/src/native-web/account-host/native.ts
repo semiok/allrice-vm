@@ -142,7 +142,7 @@ export function createAccountHostNative(
       () => {
         if (options?.transaction)
           return input.store.read(personId, options.transaction);
-        if (dedicated && input.store.readDedicated)
+        if (options?.shortRead && dedicated && input.store.readDedicated)
           return input.store.readDedicated(personId, signal);
         return options?.shortRead
           ? withShortProof(entry, signal, readHost)
@@ -202,26 +202,32 @@ export function createAccountHostNative(
     args: object,
     signal: AbortSignal,
     owner: NativeWebOwner,
-    assertCurrent = (checking: AbortSignal) =>
-      withShortProof(entry, checking, (active) =>
-        assertExact(entry, active, true),
-      ),
+    assertCurrent?: (active: AbortSignal) => Promise<void>,
     beforeSend?: () => void,
   ): Promise<unknown> {
-    const send = () =>
-      owner.readAccountControl(
-        entry.secret,
-        JSON.stringify({ generation: entry.host.generation, command, args }),
-        assertCurrent,
-        AbortSignal.any([signal, owner.revoked]),
-        beforeSend,
-      );
     const recovering =
       command === 'recover-delegation-inbox' ||
       command === 'read-resume' ||
       command === 'resume' ||
       command === 'discard-team-return' ||
       command === 'goal-close';
+    const check =
+      assertCurrent ??
+      (recovering
+        ? (active: AbortSignal) =>
+            assertExact(entry, active, true, undefined, { shortRead: true })
+        : (checking: AbortSignal) =>
+            withShortProof(entry, checking, (active) =>
+              assertExact(entry, active, true),
+            ));
+    const send = () =>
+      owner.readAccountControl(
+        entry.secret,
+        JSON.stringify({ generation: entry.host.generation, command, args }),
+        check,
+        AbortSignal.any([signal, owner.revoked]),
+        beforeSend,
+      );
     const raw = await (recovering
       ? PostgresPersonVmStore.withDedicatedReads(send)
       : send());
