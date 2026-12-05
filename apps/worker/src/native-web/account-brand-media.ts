@@ -429,8 +429,10 @@ export function createAccountBrandMedia(
         request.sessionId &&
         (automationInputId ||
           request.purpose === 'compaction' ||
-          request.messages.some(
-            ({ source }) => source?.kind === 'compact-checkpoint',
+          request.messages.some(({ source }) =>
+            ['compact-checkpoint', 'goal', 'schedule'].includes(
+              source?.kind ?? '',
+            ),
           )) &&
         ctx.get('sessions')?.get(request.sessionId)?.snapshotEvents();
       return {

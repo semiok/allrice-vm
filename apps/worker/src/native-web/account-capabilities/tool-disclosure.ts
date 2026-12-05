@@ -34,6 +34,7 @@ export function readAccountToolDisclosure(
   const hidden = new Set<string>();
   const restrictedSequences = new Set<number>();
   const calls = new Map<string, boolean>();
+  const toolResults = new Map<number, boolean>();
   const repeated = new Map<string, boolean>();
   let afterRestrictedCall: boolean = false;
   let firstInput = true;
@@ -106,7 +107,19 @@ export function readAccountToolDisclosure(
       }
       case 'tool/result': {
         const { id, toolCallId } = event.data.message;
-        if (calls.get(toolCallId) ?? afterRestrictedCall) hide(id, event.seq);
+        const source = event.sourceEventSeqs?.[0];
+        const previous =
+          source !== undefined &&
+          typeof event.surfaceOp === 'object' &&
+          event.surfaceOp.op === 'replace' &&
+          event.surfaceOp.startSeq === source &&
+          event.surfaceOp.endSeq === source
+            ? toolResults.get(source)
+            : undefined;
+        const restricted =
+          previous ?? calls.get(toolCallId) ?? afterRestrictedCall;
+        toolResults.set(event.seq, restricted);
+        if (restricted) hide(id, event.seq);
         break;
       }
     }

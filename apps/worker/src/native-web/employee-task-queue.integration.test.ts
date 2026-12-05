@@ -7127,6 +7127,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const stepsByRun = new Map<string, number>();
       const scheduleListIds = new Map<string, string>();
       let echoRunId: string | undefined;
+      let followScheduleRunId: string | undefined;
       const diagnostics: Error[] = [];
       const accountReads: { command: string; id: string; vocational?: true }[] =
         [];
@@ -7376,6 +7377,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   type: 'finish',
                   reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
                 };
+                return;
+              }
+              if (call.execution.runId === followScheduleRunId && step) {
+                const previous = assistantCalls.findLast(
+                  ({ native }) => native.scheduledOnly,
+                );
+                if (!previous) throw Error('Missing earlier automation result');
+                expect(input.messages).toContainEqual(
+                  expect.objectContaining({
+                    role: 'tool',
+                    toolCallId: scheduleListIds.get(previous.execution.runId),
+                    isError: false,
+                  }),
+                );
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: 'Reminder delivered.',
+                };
+                yield { type: 'finish', reason: { kind: 'stop' } };
                 return;
               }
               const human = !call.native.scheduledOnly && step > 0;
@@ -8442,6 +8463,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             active,
           ),
         ).resolves.toMatchObject({ value: { deleted: true } });
+        const followRequestId = randomUUID();
+        const follow = {
+          request: {
+            ...input.request,
+            requestId: followRequestId,
+            content: [{ type: 'text', text: '上一次提醒的结果是什么？' }],
+          },
+        };
+        const followTask = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: followRequestId, input: follow },
+          active,
+        );
+        followScheduleRunId = followTask.id;
+        await submitPrompt(followTask.id, session, followRequestId, follow);
+        if (diagnostics.length)
+          throw new AggregateError(diagnostics, 'Schedule follow-up failed');
+        await finishRun(followTask.id);
+        expect(stepsByRun.get(followTask.id)).toBe(1);
         const aiInput: BrandMediaAiInput = {
           operation: 'topics',
           direction: '生成一条隔离测试选题',
@@ -8551,7 +8592,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(humanSteps + echoSteps + 6);
+        expect(assistantCalls).toHaveLength(humanSteps + echoSteps + 7);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue

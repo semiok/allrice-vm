@@ -15,8 +15,10 @@ import {
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm';
 import { createScope } from '@deepseek-ai/dsh-scope';
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
-import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import SessionStore, {
+  SessionId,
+  type SessionSeq,
+} from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt, {
   joinContextSections,
@@ -340,7 +342,7 @@ it('withholds later calls and results derived from a revoked brand read', () => 
   expect(output.messages).toEqual([initial, next, ordinary, ordinaryResult]);
 });
 
-it('withholds old BrandMedia-derived reminders and preserves the current automation reminder', () => {
+it('withholds BrandMedia-derived history through native compaction and pruning', async () => {
   function assistant(name: string, text: string) {
     return createAssistantMessage({
       source: { provider: 'openai', model: 'placeholder' },
@@ -417,56 +419,142 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
   );
   expect(output.messages).toEqual([goal, currentCall, currentReminder]);
 
-  const events = [
-    { type: 'turn/start', data: { turn: 1 } },
-    { type: 'assistant/message', data: { message: priorRead } },
-    { type: 'assistant/message', data: { message: priorTodo } },
-    { type: 'assistant/message', data: { message: priorReply } },
-    {
-      type: 'user/message',
-      data: checkpoint,
-      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 },
-      sourceEventSeqs: [0, 4, 1, 2, 3],
-    },
-    { type: 'turn/start', data: { turn: 2 } },
-    { type: 'user/message', data: goal },
-    { type: 'user/message', data: priorReminder },
-    { type: 'assistant/message', data: { message: currentCall } },
-    { type: 'user/message', data: currentReminder },
-    {
-      type: 'user/message',
-      data: ordinaryCheckpoint,
-      surfaceOp: { op: 'replace', startSeq: 6, endSeq: 8 },
-      sourceEventSeqs: [5, 9, 6, 8],
-    },
-  ].map((event, index) => ({
-    ...event,
-    seq: SessionSeq(index),
-    time: index,
-  })) as SessionEvent[];
-  const disclosure = readAccountToolDisclosure(events, (name) => name === wire);
-  expect(
-    projectAccountBrandMediaRequest(
+  const ctx = new Context();
+  await ctx.plugin(SessionStore);
+  try {
+    const session = ctx.sessions.create(
+      SessionId('protected-tool-history'),
+      {},
+    );
+    const append = { surfaceOp: 'append' } as const;
+    const addAssistant = (
+      message: ReturnType<typeof createAssistantMessage>,
+      turn: number,
+      step: number,
+    ) =>
+      session.append(
+        'assistant/message',
+        { message, turn, step, stream: [] },
+        append,
+      );
+    const addResult = (
+      name: string,
+      text: string,
+      turn: number,
+      step: number,
+    ) =>
+      session.append(
+        'tool/result',
+        {
+          turn,
+          step,
+          message: createToolResultMessage({
+            callId: name as ToolCallId,
+            isError: false,
+            content: [{ type: 'text', text }],
+          }),
+        },
+        append,
+      );
+    function compact(
+      message: ReturnType<typeof createUserMessage>,
+      compactionId: ReturnType<typeof CompactionId>,
+      turn: number,
+      shadowedSeqs: SessionSeq[],
+    ) {
+      const start = shadowedSeqs[0]!;
+      const end = shadowedSeqs.at(-1)!;
+      const opened = session.append('compaction/start', { compactionId, turn });
+      const summary = session.append('compaction/summary', {
+        compactionId,
+        summary: [...message.content],
+        shadowedRange: { start, end },
+        shadowedSeqs,
+        shadowedTokenCount: 1,
+        provider: 'openai',
+        model: 'placeholder',
+      });
+      session.append('user/message', message, {
+        surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
+        sourceEventSeqs: [opened.seq, summary.seq, ...shadowedSeqs],
+      });
+      session.append('compaction/end', { compactionId, turn });
+    }
+
+    session.append('turn/start', { turn: 1 });
+    const publicCall = assistant('public_tool', 'Public material');
+    addAssistant(publicCall, 1, 1);
+    const publicResult = addResult('public_tool', 'Long public result', 1, 1);
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 2 });
+    const brand = addAssistant(priorRead, 2, 1);
+    const read = addResult(wire, secret, 2, 1);
+    addAssistant(priorTodo, 2, 2);
+    addResult('todo_write', secret, 2, 2);
+    addAssistant(priorReply, 2, 3);
+    compact(checkpoint, CompactionId('brand'), 2, [brand.seq, read.seq]);
+    session.append('compaction/prune', {
+      shadowedRange: { start: publicResult.seq, end: publicResult.seq },
+      shadowedSeqs: [publicResult.seq],
+      shadowedTokenCount: 1,
+    });
+    const pruned = {
+      ...publicResult.data.message,
+      content: [{ type: 'text' as const, text: 'Pruned public result' }],
+    };
+    session.append(
+      'tool/result',
+      { ...publicResult.data, message: pruned },
       {
-        ...request,
-        messages: [
-          checkpoint,
-          priorReply,
-          goal,
-          priorReminder,
-          currentCall,
-          currentReminder,
-          ordinaryCheckpoint,
-        ],
+        surfaceOp: {
+          op: 'replace',
+          startSeq: publicResult.seq,
+          endSeq: publicResult.seq,
+        },
+        sourceEventSeqs: [publicResult.seq],
       },
-      false,
-      joinContextSections,
-      accountBrandMediaDescriptor,
-      -1,
-      false,
-      { disclosure },
-    ).messages,
-  ).toEqual([goal, currentCall, currentReminder, ordinaryCheckpoint]);
+    );
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 3 });
+    session.append('user/message', goal, append);
+    session.append('user/message', priorReminder, append);
+    const current = addAssistant(currentCall, 3, 1);
+    const currentResult = addResult('get_goal', 'Current outcome', 3, 1);
+    session.append('user/message', currentReminder, append);
+    compact(ordinaryCheckpoint, CompactionId('ordinary'), 3, [
+      current.seq,
+      currentResult.seq,
+    ]);
+    const disclosure = readAccountToolDisclosure(
+      session.snapshotEvents(),
+      (name) => name === wire,
+    );
+    expect(
+      projectAccountBrandMediaRequest(
+        {
+          ...request,
+          messages: [
+            publicCall,
+            pruned,
+            checkpoint,
+            priorReply,
+            goal,
+            priorReminder,
+            ordinaryCheckpoint,
+            currentReminder,
+          ],
+        },
+        false,
+        joinContextSections,
+        accountBrandMediaDescriptor,
+        -1,
+        false,
+        { disclosure },
+      ).messages,
+    ).toEqual([publicCall, pruned, goal, ordinaryCheckpoint, currentReminder]);
+  } finally {
+    await ctx.fiber.dispose();
+  }
 });
 
 it('keeps ordinary history and other skills while stripping native BrandMedia replay', () => {
