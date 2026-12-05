@@ -2013,7 +2013,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const direct = nativePromptOccurrence(session, message, turn);
       // An undefined slot has seen no claim. Any competing input closes it.
       state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;
-      if (message.source?.kind === 'schedule') state.brandMediaBlocked = true;
+      if (message.source?.kind === 'schedule') {
+        state.brandMediaBlocked = true;
+        state.automatedInput = 'schedule';
+      } else if (message.source?.kind === 'goal') {
+        state.automatedInput ??= 'goal';
+      }
       if (readScheduledMessage(message)) {
         state.firstInput ??= 'schedule';
       } else if (nativeOriginInput(message.source)) {
@@ -2165,6 +2170,14 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     // cursor become available only after assembly, before model dispatch.
     return phase === 'assembly' ? state.stop.signal : antOrigin(id);
   }
+  function toolTurn(id) {
+    const agent = liveAgent(id);
+    const state = agent && turns.get(original(agent.session));
+    return (
+      state?.automatedInput ??
+      (state?.firstInput === 'prompt' ? 'human' : 'other')
+    );
+  }
   function antChildren(lead) {
     return [...activations.values()]
       .filter(({ team, parent }) => team && parent.id === lead)
@@ -2235,6 +2248,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     searchOrigin,
     antOrigin,
     brandMediaOrigin,
+    toolTurn,
     antBusy,
     antChildren,
     drainAntChildren,
@@ -2648,6 +2662,7 @@ export function applyNativeWebOwner(
               delegations.antChildren,
               delegations.drainAntChildren,
               delegations.brandMediaOrigin,
+              delegations.toolTurn,
             );
           if (removeAntProof) scope.effect(() => removeAntProof);
           let openSearch;

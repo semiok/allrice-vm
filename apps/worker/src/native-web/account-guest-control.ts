@@ -25,6 +25,7 @@ import {
   createAccountSubagentAuthority,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
+  type AccountToolTurn,
 } from './account-employee-tool-guard.js';
 import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
 import { createStageAAccountGuest } from './account-guest-runtime.js';
@@ -431,6 +432,7 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   let readAntOrigin: NativeHumanOrigin | undefined;
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
+  let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   const delegationTool = createAccountGuestDelegationTool(
@@ -555,6 +557,7 @@ export async function apply(ctx: Context, config: Configuration) {
     await installAccountEmployeeTools(ctx, {
       antCollab: ant,
       brandMedia,
+      readToolTurn: (id) => readToolTurn?.(id) ?? 'other',
       joinContextSections,
       goalDefinition: goal?.toolDefinition,
       vocational: vocational.registration,
@@ -1412,15 +1415,18 @@ export async function apply(ctx: Context, config: Configuration) {
       _children: unknown,
       _drain: unknown,
       brandMediaOrigin: NonNullable<typeof readBrandMediaOrigin>,
+      toolTurn: NonNullable<typeof readToolTurn>,
     ) {
       readAntOrigin = read;
       readAntBusy = busy;
       readBrandMediaOrigin = brandMediaOrigin;
+      readToolTurn = toolTurn;
       return () => {
         if (readAntOrigin === read) {
           readAntOrigin = undefined;
           readAntBusy = undefined;
           readBrandMediaOrigin = undefined;
+          readToolTurn = undefined;
         }
       };
     },

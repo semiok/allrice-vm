@@ -86,6 +86,54 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
+export type AccountToolTurn = 'human' | 'schedule' | 'goal' | 'other';
+
+function isAutomatedToolTurn(turn: AccountToolTurn | undefined) {
+  return turn === 'schedule' || turn === 'goal';
+}
+
+function requiresHumanAccountInput(name: string) {
+  return (
+    name === 'mcp__allrice__memory_read' ||
+    name === 'mcp__allrice__memory_remember' ||
+    name.startsWith('mcp__allrice__vocational_')
+  );
+}
+
+function withoutHumanAccountTools(request: GenerateOptions): GenerateOptions {
+  const keep = ({ name }: { name: string }) => !requiresHumanAccountInput(name);
+  const emptyUpdates = new Set<string>();
+  const messages = request.messages.flatMap((message) => {
+    if (message.role !== 'developer' || message.source.kind !== 'tool-registry')
+      return [message];
+    const content = message.content.filter(
+      (block) =>
+        (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
+        !requiresHumanAccountInput(block.toolName),
+    );
+    if (content.length === message.content.length) return [message];
+    if (!content.length) emptyUpdates.add(message.id);
+    return content.length ? [{ ...message, content }] : [];
+  });
+  const history = request.toolHistory;
+  return {
+    ...request,
+    messages,
+    ...(request.tools && { tools: request.tools.filter(keep) }),
+    ...(history && {
+      toolHistory: {
+        tools: history.tools.filter(keep),
+        updates: history.updates
+          .filter(({ messageId }) => !emptyUpdates.has(messageId))
+          .map((update) => ({
+            ...update,
+            additions: update.additions.filter(keep),
+          })),
+      },
+    }),
+  };
+}
+
 export const accountEmployeeToolPromptProof =
   'account-employee-tool-prompt-v13';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
@@ -804,6 +852,7 @@ export function installAccountEmployeeToolGuard(
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
     brandMedia?: ReturnType<typeof createAccountBrandMedia>;
+    readToolTurn?(sessionId: string): AccountToolTurn;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
@@ -852,6 +901,12 @@ export function installAccountEmployeeToolGuard(
   function approved(agent: ToolExecution['agent'], name: string) {
     if (!options || !agent) return null;
     if (options.brandMedia && !options.brandMedia.permitsTool(agent, name))
+      return null;
+    if (
+      requiresHumanAccountInput(name) &&
+      options.readToolTurn &&
+      options.readToolTurn(agent.id) !== 'human'
+    )
       return null;
     if (requiresRootAgent(name) && options.delegationDepthOf(agent) > 0)
       return null;
@@ -1034,18 +1089,24 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
+      const turn = agent && options.readToolTurn?.(agent.id);
+      const automated =
+        isAutomatedToolTurn(turn) || (agent && goalRound(agent));
       const before = agent && options.antCollab?.definitions(agent);
       if (
         agent &&
-        !goalRound(agent) &&
-        (await options.brandMedia?.observe(agent, signal))
+        (await options.brandMedia?.observe(agent, signal, !automated))
       )
         return ctx.systemPrompt.assemble(context);
       const active = signal ?? options.lifetime;
+      const special =
+        automated || (agent && options.brandMedia?.isAiRoot(agent));
+      const humanTools =
+        !special && (!options.readToolTurn || turn === 'human');
       if (
         agent &&
         scope === agent &&
-        !goalRound(agent) &&
+        humanTools &&
         options.delegationDepthOf(agent) === 0
       ) {
         // A lost optional projection hides its tools. The native core and
@@ -1055,7 +1116,7 @@ export function installAccountEmployeeToolGuard(
           return false;
         });
       }
-      if (agent && usesToolLease(agent)) {
+      if (agent && !special && usesToolLease(agent)) {
         await options.waitForToolLease?.(agent, active);
         const mounted = options.antCollab?.definitions(agent);
         if (mounted && mounted !== before)
@@ -1065,7 +1126,7 @@ export function installAccountEmployeeToolGuard(
       // holds a tool snapshot. Reassemble once after the mount is published.
       if (
         agent &&
-        !goalRound(agent) &&
+        !special &&
         !usesToolLease(agent) &&
         (await options.antCollab?.restoreAfterReadFailure(
           agent,
@@ -1085,7 +1146,7 @@ export function installAccountEmployeeToolGuard(
         subagents &&
         signal &&
         scope === agent &&
-        !goalRound(agent) &&
+        !special &&
         (!delegated || childEpoch)
           ? useLease
             ? subagentLease &&
@@ -1120,16 +1181,16 @@ export function installAccountEmployeeToolGuard(
           });
         else subagentAssemblies.delete(signal);
       }
-      const live = goalRound(agent)
-        ? undefined
-        : await teamDisclosure(agent, active);
+      const live = special ? undefined : await teamDisclosure(agent, active);
       const grant = useLease || before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
       const known = new Set(prompt.tools.map(({ name }) => name));
       const additions =
-        scope === agent && !goalRound(agent) && !delegated
+        scope === agent && !special && !delegated
           ? [
-              ...(options.vocational?.definitions(agent) ?? []),
+              ...(humanTools
+                ? (options.vocational?.definitions(agent) ?? [])
+                : []),
               ...(useLease && team ? team.values() : []),
             ]
               .filter(({ name }) => !known.has(name))
@@ -1160,16 +1221,30 @@ export function installAccountEmployeeToolGuard(
         }),
         tools: [...prompt.tools, ...additions].filter((schema) => {
           if (delegated && requiresRootAgent(schema.name)) return false;
+          if (
+            options.brandMedia &&
+            !options.brandMedia.permitsTool(agent, schema.name)
+          )
+            return false;
+          if (!humanTools && requiresHumanAccountInput(schema.name))
+            return false;
           const managed = admitted.get(schema.name);
           const vocational =
-            scope === agent && !goalRound(agent) && !delegated
+            scope === agent && humanTools && !delegated
               ? options.vocational?.definition(agent, schema.name)
               : undefined;
           const ant = team?.get(schema.name);
           const subagent = subagentEpoch
             ? ordinarySubagentDefinition(agent, schema.name)
             : undefined;
-          const brand = options.brandMedia?.definition(agent, schema.name);
+          // The adapter still removes the reader from the outbound request.
+          // Retain its registered schema in the native scheduled transcript
+          // so a timer firing does not look like a plugin uninstall.
+          const brand = options.brandMedia?.definition(
+            agent,
+            schema.name,
+            turn === 'schedule',
+          );
           const goal =
             scope === agent
               ? options.goalDefinition?.(agent, schema.name)
@@ -1560,11 +1635,24 @@ export function installAccountEmployeeToolGuard(
     nativeSubagent?: SubagentModelOrigin,
   ) {
     const join = options.joinContextSections;
-    if (!join || (!options.antCollab && !options.subagents)) return;
+    const agent = request.sessionId
+      ? ctx.get('agents')?.get(request.sessionId)
+      : undefined;
+    const turn = request.sessionId && options.readToolTurn?.(request.sessionId);
+    const special =
+      isAutomatedToolTurn(turn || undefined) ||
+      (agent && (goalRound(agent) || options.brandMedia?.isAiRoot(agent)));
+    const strip =
+      special ||
+      (options.readToolTurn && (turn !== 'human' || request.purpose));
+    const original = request;
+    if (strip) request = withoutHumanAccountTools(request);
+    if (!join || (!options.antCollab && !options.subagents))
+      return request === original ? undefined : { request };
     if (request.signal && !request.purpose)
       subagentDispatches.delete(request.signal);
     const dispatch =
-      !request.purpose && request.signal
+      !special && !request.purpose && request.signal
         ? dispatches.get(request.signal)
         : undefined;
     if (dispatch && dispatch.agent.id !== request.sessionId)
@@ -1590,20 +1678,16 @@ export function installAccountEmployeeToolGuard(
           : undefined;
     }
     const signal = request.signal ?? options.lifetime;
-    const agent =
-      request.sessionId && (readTeamHistory || request.purpose === 'compaction')
-        ? ctx.agents?.get(request.sessionId)
-        : undefined;
     const session = agent?.session;
     let history =
       readTeamHistory && request.sessionId
         ? await readTeamHistory(request.sessionId, session, signal)
         : undefined;
     const compactionAgent =
-      request.purpose === 'compaction' ? agent : undefined;
+      !special && request.purpose === 'compaction' ? agent : undefined;
     const parentId = agent?.session.header.parentSession;
     const parent =
-      history?.hasHistory && parentId && nativeSubagent?.epoch
+      !special && history?.hasHistory && parentId && nativeSubagent?.epoch
         ? ctx.agents.get(parentId)
         : undefined;
     // An ordinary native fork can replay the root's history, under the
@@ -1652,9 +1736,11 @@ export function installAccountEmployeeToolGuard(
     if (dispatchProof && dispatchProof.agent.id !== request.sessionId)
       throw Error(unavailable);
     const subagentAssembly =
-      request.signal && subagentAssemblies.get(request.signal);
+      !special && request.signal
+        ? subagentAssemblies.get(request.signal)
+        : undefined;
     const subagents = options.subagents?.authority;
-    const requiredSubagentEpoch = nativeSubagent?.epoch;
+    const requiredSubagentEpoch = special ? undefined : nativeSubagent?.epoch;
     let subagentEpoch =
       requiredSubagentEpoch ??
       (nativeSubagent?.tools ? subagentAssembly?.epoch : undefined);
@@ -1735,6 +1821,7 @@ export function installAccountEmployeeToolGuard(
           })
         : [];
     const historySubagentLease =
+      !special &&
       history?.hasHistory &&
       agent &&
       usesToolLease(agent) &&
@@ -1748,7 +1835,7 @@ export function installAccountEmployeeToolGuard(
         ? (historySubagentLease.epoch ?? undefined)
         : undefined;
     const currentTeamReturn =
-      request.purpose !== 'session-title' && agent
+      !special && request.purpose !== 'session-title' && agent
         ? options.teamReturnHistory?.(agent)
         : undefined;
     let restoreNotice:
@@ -2044,6 +2131,7 @@ export async function installAccountEmployeeTools(
   input: {
     modules: AccountEmployeeToolModules;
     webSearchEnabled?: boolean;
+    readToolTurn?(sessionId: string): AccountToolTurn;
     joinContextSections?: typeof joinContextSections;
     vocational?: VocationalRegistration;
     readToolLease?: ReadAccountToolLease;
@@ -2078,6 +2166,7 @@ export async function installAccountEmployeeTools(
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
+    readToolTurn: input.readToolTurn,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,
     vocational: input.vocational,

@@ -7222,7 +7222,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               expect(input.tools).toEqual(
                 expect.arrayContaining([
                   expect.objectContaining({ name: 'schedule_create' }),
-                  expect.objectContaining({ name: 'mcp__allrice__memory_read' }),
+                  expect.objectContaining({
+                    name: 'mcp__allrice__memory_read',
+                  }),
                   expect.objectContaining({
                     name: 'mcp__allrice__memory_remember',
                   }),
@@ -7833,8 +7835,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await expect
             .poll(
               async () => {
-                const messageId = (await readSchedule())?.lastDelivery?.messageId;
-                return messageId !== undefined && messageId !== previousDelivery;
+                const messageId = (await readSchedule())?.lastDelivery
+                  ?.messageId;
+                return (
+                  messageId !== undefined && messageId !== previousDelivery
+                );
               },
               { timeout: 70_000 },
             )
@@ -7854,7 +7859,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             .not.toBeNull();
           if (diagnostics.length)
             throw new AggregateError(diagnostics, 'Scheduled reference failed');
-          expect(await readScheduled()).toMatchObject({ terminal: 'succeeded' });
+          expect(await readScheduled()).toMatchObject({
+            terminal: 'succeeded',
+          });
           expect(assistantCalls).toHaveLength(2 + count);
           const call = assistantCalls.at(-1)!;
           expect(call).toMatchObject({

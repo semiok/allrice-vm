@@ -212,6 +212,7 @@ export function createAccountBrandMedia(
   }
 
   return {
+    isAiRoot,
     permitsTool(agent: Agent, name: string) {
       const kind = authority.rootKind?.(agent);
       // Only an admitted BrandMedia model call can produce a page action.
@@ -219,12 +220,17 @@ export function createAccountBrandMedia(
       if (kind === 'brand-media') return name === writeTool?.name;
       return name !== writeTool?.name;
     },
-    definition(agent: Agent, name: string) {
-      if (!listening.has(agent)) return;
-      if (name === writeTool?.name) return writers.get(agent);
-      if (name === readTool.name && !isAiRoot(agent)) return mounted.get(agent);
+    definition(agent: Agent, name: string, retainReader = false) {
+      if (name === writeTool?.name && listening.has(agent))
+        return writers.get(agent);
+      if (
+        name === readTool.name &&
+        !isAiRoot(agent) &&
+        (retainReader || listening.has(agent))
+      )
+        return mounted.get(agent);
     },
-    async observe(agent: Agent, signal?: AbortSignal) {
+    async observe(agent: Agent, signal?: AbortSignal, readGrant = true) {
       if (signal) {
         assembled.delete(signal);
         permitted.delete(signal);
@@ -233,7 +239,9 @@ export function createAccountBrandMedia(
       const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
       const previous = listening.get(agent);
       listening.delete(agent);
-      const grant = await authority.grant(agent, active, 'assembly');
+      const grant = readGrant
+        ? await authority.grant(agent, active, 'assembly')
+        : null;
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
       if (signal) assembled.set(signal, { agent, grant });
