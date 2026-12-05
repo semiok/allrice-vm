@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -10,9 +11,20 @@ import { setTimeout } from 'node:timers/promises';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
-import { closeServer, deferred, listen } from './gateway.fixture.ts';
+import {
+  closeServer,
+  deferred,
+  FixtureStore,
+  listen,
+  modelBinding,
+} from './gateway.fixture.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
-import { runWithOwnedNativeFetch } from './transport.ts';
+import { observeNativeClose } from './native-close.ts';
+import {
+  createMeteredTransport,
+  installScopedFetch,
+  runWithOwnedNativeFetch,
+} from './transport.ts';
 
 const fixture = vi.hoisted(() => ({
   lookup: undefined as Net.LookupFunction | undefined,
@@ -50,7 +62,12 @@ it('writes the request only after its guard admits it and releases the guard bef
   const endpoint = new URL(await listen(server));
   const signal = AbortSignal.timeout(4_000);
   const refusal = Error('Grant revoked');
-  const post = () => fetch(endpoint, { method: 'POST', body: 'search-query' });
+  const post = () =>
+    fetch(endpoint, {
+      method: 'POST',
+      body: 'search-query',
+      headers: { 'content-length': String(Buffer.byteLength('search-query')) },
+    });
   try {
     const denied = await runWithOwnedNativeFetch(
       endpoint,
@@ -190,6 +207,7 @@ it('completes validated TLS after the first of two candidate addresses fails', a
   const certPath = join(dir, 'fixture-cert.pem');
   const trusted = getCACertificates();
   const owner = createOwnedModelTransport('multi-address-fixture');
+  const wrongName = createOwnedModelTransport('invalid-name-fixture', 1);
   const failures: string[] = [];
   let server: ReturnType<typeof createHttpsServer> | undefined;
   try {
@@ -243,13 +261,52 @@ it('completes validated TLS after the first of two candidate addresses fails', a
     await expect(
       owner.fetchOwned(fetch, new Request(endpoint), {}),
     ).rejects.toMatchObject({
+      cause: { code: 'UND_ERR_MAX_ORIGINS_REACHED' },
+    });
+    await expect(
+      wrongName.fetchOwned(fetch, new Request(endpoint), {}),
+    ).rejects.toMatchObject({
       cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' },
     });
+    await promisify(execFile)('openssl', [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:P-256',
+      '-nodes',
+      '-subj',
+      '/CN=other.localhost',
+      '-addext',
+      'subjectAltName=DNS:other.localhost',
+      '-days',
+      '1',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+    ]);
+    const [correctedKey, correctedCertificate] = await Promise.all([
+      readFile(keyPath, 'utf8'),
+      readFile(certPath, 'utf8'),
+    ]);
+    server.setSecureContext({ key: correctedKey, cert: correctedCertificate });
+    setDefaultCACertificates([...trusted, cert, correctedCertificate]);
+    await expect(
+      (
+        await wrongName.fetchOwned(
+          fetch,
+          new Request(endpoint, { signal: AbortSignal.timeout(1_000) }),
+          {},
+        )
+      ).text(),
+    ).resolves.toBe('TLS ready');
   } finally {
     fixture.lookup = undefined;
     fixture.onConnect = undefined;
     setDefaultCACertificates(trusted);
-    await owner.close();
+    await Promise.all([owner.close(), wrongName.close()]);
     if (server?.listening) await closeServer(server);
     await rm(dir, { force: true, recursive: true });
   }
@@ -349,6 +406,742 @@ it.each(['abort', 'oversize'])(
       expect(await operation).toMatchObject({ ok: false });
       await peerClosed.promise;
     } finally {
+      await closeServer(server);
+    }
+  },
+);
+
+function streamPost(
+  owner: ReturnType<typeof createOwnedModelTransport>,
+  origin: string,
+  path: string,
+  signal = AbortSignal.timeout(3_000),
+) {
+  const init: RequestInit & { duplex: 'half' } = {
+    method: 'POST',
+    redirect: 'manual',
+    duplex: 'half',
+    body: new Blob(['{}']).stream(),
+    signal,
+  };
+  return owner.fetchOwned(fetch, new Request(origin + path, init), {});
+}
+
+function meteredPost(
+  owner: ReturnType<typeof createOwnedModelTransport>,
+  endpoint: string,
+  checkpoints: Pick<
+    Parameters<typeof createMeteredTransport>[0],
+    'withContextCurrent' | 'canDispatchModel'
+  > = {},
+) {
+  const store = new FixtureStore();
+  const borrowing = deferred();
+  const meter = createMeteredTransport({
+    binding: modelBinding(),
+    callId: endpoint,
+    ownerId: 'fixture',
+    store,
+    signal: AbortSignal.timeout(4_000),
+    ...checkpoints,
+    async assertCurrent() {},
+    async activate() {},
+    provider: {
+      classify: () => ({ kind: 'model', protocol: 'openai-chat-completions' }),
+      async *stream() {},
+      requireTransportProof: true,
+      fetchOwned(...args) {
+        const sending = owner.fetchOwned(...args);
+        borrowing.resolve();
+        return sending;
+      },
+    },
+  });
+  return {
+    store,
+    borrowing: borrowing.promise,
+    post: (signal?: AbortSignal) =>
+      meter.run(() =>
+        fetch(endpoint, {
+          method: 'POST',
+          body: '{}',
+          headers: { 'content-type': 'application/json' },
+          signal,
+        }),
+      ),
+    drain: meter.drain,
+  };
+}
+
+it.each(['open source', 'buffered tail'] as const)(
+  'holds full-upload authority until TCP closes after an early 413 (%s)',
+  async (mode) => {
+    const bytes: string[] = [];
+    const server = createServer((request, response) => {
+      request.on('data', (part: Buffer) => {
+        bytes.push(part.toString());
+        if (bytes.length === 1)
+          response.writeHead(413, { 'content-length': 0 }).end();
+      });
+    });
+    const endpoint = new URL(await listen(server));
+    let clientClosed = false;
+    let releaseFirstWrite: (() => void) | undefined;
+    const issuedTail = vi.fn();
+    fixture.onConnect = (socket) => {
+      socket.once('close', () => {
+        clientClosed = true;
+      });
+      if (mode !== 'buffered tail') return;
+      const writev = socket._writev!;
+      socket._writev = function (chunks, done) {
+        const body = Buffer.concat(
+          chunks.map(({ chunk }) => Buffer.from(chunk)),
+        ).toString();
+        if (body.includes('tail queued')) issuedTail();
+        writev.call(this, chunks, (error) => {
+          if (error || !body.includes('first')) return done(error);
+          // Put the first bytes on TCP but keep its write callback outstanding.
+          releaseFirstWrite = () => {
+            releaseFirstWrite = undefined;
+            done();
+          };
+        });
+      };
+    };
+    const entered = vi.fn();
+    try {
+      const result = await runWithOwnedNativeFetch(
+        endpoint,
+        64,
+        AbortSignal.timeout(3_000),
+        () =>
+          fetch(endpoint, {
+            method: 'POST',
+            duplex: 'half',
+            body: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(Buffer.from('first'));
+                if (mode === 'buffered tail') {
+                  controller.enqueue(Buffer.from('tail queued'));
+                  controller.close();
+                }
+              },
+            }),
+          } as RequestInit & { duplex: 'half' }),
+        async (active, write) => {
+          entered();
+          try {
+            await write(active);
+          } finally {
+            expect(clientClosed).toBe(true);
+          }
+        },
+      );
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: 'UNSUPPORTED_UPSTREAM' },
+      });
+      expect(entered).toHaveBeenCalledTimes(1);
+      if (mode === 'buffered tail')
+        expect(releaseFirstWrite).toBeTypeOf('function');
+      releaseFirstWrite?.();
+      expect(issuedTail).not.toHaveBeenCalled();
+      expect(bytes).toEqual(['first']);
+    } finally {
+      releaseFirstWrite?.();
+      fixture.onConnect = undefined;
+      await closeServer(server);
+    }
+  },
+);
+
+it('closes a completed response with an unconfirmed upload before the lane serves another request', async () => {
+  const requests: Net.Socket[] = [];
+  const server = createServer((request, response) => {
+    requests.push(request.socket);
+    request.resume();
+    request.once('end', () => response.end('complete'));
+  });
+  const origin = await listen(server);
+  const owner = createOwnedModelTransport('late-complete-write', 1);
+  const release = installScopedFetch();
+  const writeCallbacks = deferred();
+  let delayed = 0;
+  let allowed = true;
+  let firstSocketClosed = false;
+  const wire = observeNativeClose(() => {
+    if (!allowed) throw new Error('the previous request grant ended');
+  }, true);
+  fixture.onConnect = (socket) => {
+    if (allowed)
+      socket.once('close', () => {
+        firstSocketClosed = true;
+      });
+    const write = socket.write;
+    socket.write = (...args: unknown[]) => {
+      const done = args.at(-1);
+      if (allowed && typeof done === 'function') {
+        delayed++;
+        args[args.length - 1] = (error?: Error | null) => {
+          void writeCallbacks.promise.then(() => done(error));
+        };
+      }
+      return Reflect.apply(write, socket, args);
+    };
+  };
+  try {
+    const first = await wire.run(() => streamPost(owner, origin, '/first'));
+    expect(await first.text()).toBe('complete');
+    expect(delayed).toBeGreaterThan(0);
+    allowed = false;
+    expect(await (await streamPost(owner, origin, '/next')).text()).toBe(
+      'complete',
+    );
+    expect(firstSocketClosed).toBe(true);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).not.toBe(requests[0]);
+    writeCallbacks.resolve();
+    await wire.bodyCompleted;
+  } finally {
+    fixture.onConnect = undefined;
+    writeCallbacks.resolve();
+    wire.dispose();
+    release();
+    try {
+      await owner.close();
+    } finally {
+      await closeServer(server);
+    }
+  }
+});
+
+it.each(['skipped', 'denied'] as const)(
+  'rejects a full-upload receipt and joins TCP when the chunk terminator is %s',
+  async (fault) => {
+    const server = createServer((incoming) => incoming.resume());
+    const endpoint = await listen(server);
+    const owner = createOwnedModelTransport('terminator-rejected', 1);
+    const release = installScopedFetch();
+    let socket: Net.Socket | undefined;
+    let clientClosed = false;
+    let allowed = true;
+    const firstWriteConfirmed = deferred();
+    const payload = Buffer.from('first payload');
+    fixture.onConnect = (client) => {
+      socket = client;
+      client.once('close', () => {
+        clientClosed = true;
+      });
+      const write = client.write;
+      client.write = (...args: unknown[]) => {
+        const chunk = args[0];
+        const done = args.at(-1);
+        if (
+          ArrayBuffer.isView(chunk) &&
+          chunk.byteLength === payload.length &&
+          typeof done === 'function'
+        ) {
+          args[args.length - 1] = (error?: Error | null) => {
+            done(error);
+            if (!error) firstWriteConfirmed.resolve();
+          };
+        }
+        return Reflect.apply(write, client, args);
+      };
+    };
+    const wire = observeNativeClose(() => {
+      if (!allowed) throw new Error('Final write denied');
+    }, true);
+    const bodySent = channel('undici:request:bodySent');
+    const stopTerminator = vi.fn(() => {
+      if (fault === 'skipped') socket!.destroy();
+      else allowed = false;
+    });
+    bodySent.subscribe(stopTerminator);
+    try {
+      let endUpload!: () => void;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload);
+          endUpload = () => controller.close();
+        },
+      });
+      const init: RequestInit & { duplex: 'half' } = {
+        method: 'POST',
+        body,
+        duplex: 'half',
+        signal: AbortSignal.timeout(3_000),
+      };
+      const request = new Request(endpoint, init);
+      const pending = wire.run(() => owner.fetchOwned(fetch, request, {}));
+      void pending.catch(() => {});
+      // Make the previous write genuinely successful before Undici tries to end the body.
+      await Promise.race([firstWriteConfirmed.promise, pending]);
+      endUpload();
+      await expect(wire.bodyCompleted).rejects.toThrow();
+      await wire.abortRequestWrites();
+      expect(clientClosed).toBe(true);
+      expect(stopTerminator).toHaveBeenCalledTimes(1);
+      expect(wire.wroteBody).toBe(true);
+      await expect(pending).rejects.toThrow();
+    } finally {
+      fixture.onConnect = undefined;
+      bodySent.unsubscribe(stopTerminator);
+      wire.dispose();
+      release();
+      try {
+        await owner.close();
+      } finally {
+        await closeServer(server);
+      }
+    }
+  },
+);
+
+it.each(['cancel at sendHeaders', 'idle socket reset'] as const)(
+  'records a known zero-byte failure and recovers on the next POST (%s)',
+  async (fault) => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url!);
+      request.resume();
+      request.once('end', () => response.end('complete'));
+    });
+    const origin = await listen(server);
+    const owner = createOwnedModelTransport('model-zero-write', 1);
+    const restore = installScopedFetch();
+    const call = meteredPost(owner, origin + '/refused');
+    const stop = new AbortController();
+    let first: Net.Socket | undefined;
+    fixture.onConnect = (socket) => {
+      first ??= socket;
+    };
+    const failAt = channel(
+      fault === 'idle socket reset'
+        ? 'undici:request:create'
+        : 'undici:client:sendHeaders',
+    );
+    const injected = vi.fn(() => {
+      if (fault === 'idle socket reset') {
+        first!.destroy(
+          Object.assign(new Error('idle peer reset'), { code: 'ECONNRESET' }),
+        );
+      } else {
+        stop.abort();
+      }
+    });
+    try {
+      await (await streamPost(owner, origin, '/warm')).text();
+      failAt.subscribe(injected);
+      try {
+        await expect(call.post(stop.signal)).rejects.toThrow();
+      } finally {
+        failAt.unsubscribe(injected);
+      }
+      expect(injected).toHaveBeenCalledTimes(1);
+      expect(requests).toEqual(['/warm']);
+      expect([...call.store.rows.values()]).toMatchObject([
+        {
+          dispatchObserved: false,
+          outcome: fault === 'idle socket reset' ? 'failed' : 'canceled',
+          httpStatus: null,
+        },
+      ]);
+      await expect(
+        (await streamPost(owner, origin, '/replacement')).text(),
+      ).resolves.toBe('complete');
+      expect(requests).toEqual(['/warm', '/replacement']);
+    } finally {
+      fixture.onConnect = undefined;
+      stop.abort();
+      try {
+        await owner.close();
+        await call.drain();
+      } finally {
+        restore();
+        await closeServer(server);
+      }
+    }
+  },
+);
+
+it('keeps the first-write observer of a queued POST and settles a canceled waiter without dispatch', async () => {
+  const finishFirst = deferred();
+  const requests: { path: string; socket: Net.Socket }[] = [];
+  const server = createServer((request, response) => {
+    request.resume();
+    request.once('end', () => {
+      requests.push({ path: request.url!, socket: request.socket });
+      if (request.url === '/held') {
+        response.write('open');
+        void finishFirst.promise.then(() => response.end(' finished'));
+      } else response.end('completed');
+    });
+  });
+  const origin = await listen(server);
+  const owner = createOwnedModelTransport('model-queue', 1);
+  const release = installScopedFetch();
+  const held = meteredPost(owner, origin + '/held');
+  const canceled = meteredPost(owner, origin + '/canceled');
+  const write = vi.fn();
+  const guarded = meteredPost(owner, origin + '/guarded', {
+    async withContextCurrent(signal, _authority, dispatch) {
+      signal.throwIfAborted();
+      await dispatch(undefined, write);
+    },
+  });
+  const stop = new AbortController();
+  try {
+    const first = await held.post();
+    const second = canceled.post(stop.signal);
+    void second.catch(() => {});
+    await canceled.borrowing;
+    const third = guarded.post();
+    void third.catch(() => {});
+    await guarded.borrowing;
+    stop.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    expect([...canceled.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'canceled', httpStatus: null },
+    ]);
+    expect(
+      [...canceled.store.slots.values()].map((slots) => slots.size),
+    ).toEqual([0]);
+    expect(requests.map(({ path }) => path)).toEqual(['/held']);
+    expect(write).not.toHaveBeenCalled();
+    finishFirst.resolve();
+    await expect(first.text()).resolves.toBe('open finished');
+    await expect((await third).text()).resolves.toBe('completed');
+    expect(write).toHaveBeenCalled();
+    expect([...guarded.store.rows.values()]).toMatchObject([
+      { dispatchObserved: true, outcome: 'closed', httpStatus: 200 },
+    ]);
+    expect(requests.map(({ path }) => path)).toEqual(['/held', '/guarded']);
+    expect(requests[1]!.socket).toBe(requests[0]!.socket);
+  } finally {
+    finishFirst.resolve();
+    stop.abort();
+    try {
+      await owner.close();
+      await Promise.all([held.drain(), canceled.drain(), guarded.drain()]);
+    } finally {
+      release();
+      await closeServer(server);
+    }
+  }
+});
+
+async function tlsHandshakeFixture(onHello: (index: number) => void) {
+  const peers: Net.Socket[] = [];
+  const server = createTcpServer((socket) => {
+    const index = peers.push(socket);
+    socket.on('error', () => {});
+    socket.once('data', () => onHello(index));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string')
+    throw Error('fixture_listener_missing');
+  return {
+    endpoint: `https://127.0.0.1:${address.port}`,
+    peers,
+    async close() {
+      for (const socket of peers) socket.destroy();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    },
+  };
+}
+
+it.each([false, true])(
+  'joins the pre-TLS TCP before releasing a canceled metered slot (guarded=%s)',
+  async (guarded) => {
+    const hello = deferred();
+    const peerClosed = deferred();
+    const server = await tlsHandshakeFixture(() => hello.resolve());
+    const owner = createOwnedModelTransport('model-tls-cancel', 1);
+    const release = installScopedFetch();
+    const stop = new AbortController();
+    const guard = vi.fn(async () => {
+      throw new Error('No HTTP request should reach the first-write guard');
+    });
+    const call = meteredPost(owner, server.endpoint, {
+      withContextCurrent: guarded ? guard : undefined,
+    });
+    let closed = false;
+    fixture.onConnect = (socket) =>
+      socket.once('close', () => {
+        closed = true;
+      });
+    const finishAttempt = call.store.finishAttempt.bind(call.store);
+    vi.spyOn(call.store, 'finishAttempt').mockImplementation(
+      async (receipt) => {
+        expect(closed).toBe(true);
+        await finishAttempt(receipt);
+      },
+    );
+    try {
+      const request = call.post(stop.signal);
+      void request.catch(() => {});
+      await Promise.race([hello.promise, request]);
+      server.peers[0]!.once('close', () => peerClosed.resolve());
+      stop.abort();
+      await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+      await peerClosed.promise;
+      expect(guard).not.toHaveBeenCalled();
+      expect(await owner.confirmClosed()).toBe(false);
+      expect([...call.store.rows.values()]).toMatchObject([
+        { dispatchObserved: false, outcome: 'canceled', httpStatus: null },
+      ]);
+      expect([...call.store.slots.values()].map((slots) => slots.size)).toEqual(
+        [0],
+      );
+    } finally {
+      fixture.onConnect = undefined;
+      stop.abort();
+      try {
+        await owner.close();
+        await call.drain();
+      } finally {
+        release();
+        await server.close();
+      }
+    }
+  },
+);
+
+it('cancels a proven zero-byte reconnect before the connector is ready', async () => {
+  const received = vi.fn();
+  const server = createServer((_request, response) => {
+    received();
+    response.end('unexpected');
+  });
+  const endpoint = await listen(server);
+  const owner = createOwnedModelTransport('model-reconnect', 1);
+  const release = installScopedFetch();
+  const stop = new AbortController();
+  const reconnect = deferred();
+  let connections = 0;
+  let connectionsClosed = 0;
+  let current = true;
+  fixture.onConnect = (socket) => {
+    socket.once('close', () => connectionsClosed++);
+    if (++connections !== 2) return;
+    const emit = socket.emit;
+    socket.emit = function (event: string | symbol, ...args: unknown[]) {
+      if (event !== 'connect')
+        return Reflect.apply(emit, this, [event, ...args]);
+      // TCP has connected. Hold the connector callback before HTTP can write.
+      reconnect.resolve();
+      return true;
+    };
+  };
+  const call = meteredPost(owner, endpoint, {
+    canDispatchModel: () => current,
+    async withContextCurrent(_signal, _authority, dispatch) {
+      let checks = 0;
+      await dispatch(undefined, () => {
+        if (++checks === 2) current = false;
+      });
+    },
+  });
+  const finish = call.store.finishAttempt.bind(call.store);
+  vi.spyOn(call.store, 'finishAttempt').mockImplementation(async (receipt) => {
+    expect(connectionsClosed).toBe(2);
+    await finish(receipt);
+  });
+  try {
+    const pending = call.post(stop.signal);
+    void pending.catch(() => {});
+    await Promise.race([reconnect.promise, pending]);
+    stop.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(received).not.toHaveBeenCalled();
+    expect(connections).toBe(2);
+    expect([...call.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'canceled', httpStatus: null },
+    ]);
+  } finally {
+    fixture.onConnect = undefined;
+    stop.abort();
+    try {
+      await owner.close();
+      await call.drain();
+    } finally {
+      release();
+      await closeServer(server);
+    }
+  }
+});
+
+it('retains the physical socket cap through handshake failure with queued fetches', async () => {
+  const firstHello = deferred();
+  const secondHello = deferred();
+  const server = await tlsHandshakeFixture((index) =>
+    (index === 1 ? firstHello : secondHello).resolve(),
+  );
+  const { endpoint, peers } = server;
+  const owner = createOwnedModelTransport('tls-budget', 1);
+  const sockets = new Set<Net.Socket>();
+  let peak = 0;
+  fixture.onConnect = (socket) => {
+    sockets.add(socket);
+    peak = Math.max(peak, sockets.size);
+    socket.once('close', () => sockets.delete(socket));
+  };
+  const stop = new AbortController();
+  try {
+    const first = streamPost(owner, endpoint, '/first');
+    void first.catch(() => {});
+    await firstHello.promise;
+    const second = streamPost(owner, endpoint, '/second', stop.signal);
+    void second.catch(() => {});
+    peers[0]!.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
+    await expect(first).rejects.toMatchObject({
+      cause: { code: 'ERR_SSL_WRONG_VERSION_NUMBER' },
+    });
+    await secondHello.promise;
+    const third = streamPost(owner, endpoint, '/third', stop.signal);
+    void third.catch(() => {});
+    expect(await Promise.race([third, setTimeout(30, 'queued')])).toBe(
+      'queued',
+    );
+    expect(peers).toHaveLength(2);
+    expect(peak).toBe(1);
+    stop.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(third).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sockets.size).toBe(0);
+  } finally {
+    fixture.onConnect = undefined;
+    stop.abort();
+    try {
+      await owner.close();
+    } finally {
+      await server.close();
+    }
+  }
+});
+
+it.each(['headers', 'stream'] as const)(
+  'aborts the reused POST during %s and leaves the next connection usable',
+  async (phase) => {
+    const requests: { path: string; socket: Net.Socket }[] = [];
+    const accepted = deferred();
+    const interruptedClosed = deferred();
+    const server = createServer((request, response) => {
+      request.resume();
+      request.once('end', () => {
+        const path = request.url!;
+        requests.push({ path, socket: request.socket });
+        if (path !== '/interrupted') {
+          response.end('completed');
+          return;
+        }
+        request.socket.once('close', () => interruptedClosed.resolve());
+        if (phase === 'stream') {
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.write('data: open\n\n');
+        }
+        accepted.resolve();
+      });
+    });
+    const origin = await listen(server);
+    const owner = createOwnedModelTransport('model-cancel', 1);
+    const abort = new AbortController();
+    try {
+      await expect(
+        (await streamPost(owner, origin, '/warm')).text(),
+      ).resolves.toBe('completed');
+      const pending = streamPost(owner, origin, '/interrupted', abort.signal);
+      void pending.catch(() => {});
+      await accepted.promise;
+      if (phase === 'headers') {
+        abort.abort();
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      } else {
+        const reader = (await pending).body!.getReader();
+        expect((await reader.read()).done).toBe(false);
+        abort.abort();
+        await expect(reader.read()).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        reader.releaseLock();
+      }
+      await interruptedClosed.promise;
+      for (const path of ['/replacement', '/reused'])
+        await expect(
+          (await streamPost(owner, origin, path)).text(),
+        ).resolves.toBe('completed');
+      expect(requests.map(({ path }) => path)).toEqual([
+        '/warm',
+        '/interrupted',
+        '/replacement',
+        '/reused',
+      ]);
+      expect(requests[1]!.socket).toBe(requests[0]!.socket);
+      expect(requests[2]!.socket).not.toBe(requests[0]!.socket);
+      expect(requests[3]!.socket).toBe(requests[2]!.socket);
+    } finally {
+      abort.abort();
+      await owner.close();
+      await closeServer(server);
+    }
+  },
+);
+
+it.each(['reset at headers', 'premature EOF'] as const)(
+  'fails a metered-style one-shot POST exactly once on %s',
+  async (failure) => {
+    const received: { path: string; socket: Net.Socket }[] = [];
+    const cut = deferred();
+    const server = createServer((request, response) => {
+      request.resume();
+      request.once('end', () => {
+        const path = request.url!;
+        received.push({ path, socket: request.socket });
+        if (path !== '/fault') response.end('completed');
+        else if (failure === 'reset at headers')
+          request.socket.resetAndDestroy();
+        else {
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.write('data: partial\n\n');
+          void cut.promise.then(() => request.socket.destroy());
+        }
+      });
+    });
+    const origin = await listen(server);
+    const owner = createOwnedModelTransport('model-disconnect', 1);
+    try {
+      await (await streamPost(owner, origin, '/warm')).text();
+      const pending = streamPost(owner, origin, '/fault');
+      if (failure === 'reset at headers')
+        await expect(pending).rejects.toThrow();
+      else {
+        const reader = (await pending).body!.getReader();
+        const partial = await reader.read();
+        expect(Buffer.from(partial.value!).toString()).toBe(
+          'data: partial\n\n',
+        );
+        cut.resolve();
+        await expect(reader.read()).rejects.toThrow();
+        reader.releaseLock();
+      }
+      await expect(
+        (await streamPost(owner, origin, '/next')).text(),
+      ).resolves.toBe('completed');
+      expect(received.map(({ path }) => path)).toEqual([
+        '/warm',
+        '/fault',
+        '/next',
+      ]);
+      expect(received[1]!.socket).toBe(received[0]!.socket);
+      expect(received[2]!.socket).not.toBe(received[0]!.socket);
+    } finally {
+      cut.resolve();
+      await owner.close();
       await closeServer(server);
     }
   },

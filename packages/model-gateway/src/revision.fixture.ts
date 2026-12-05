@@ -319,6 +319,7 @@ export async function responsesFixture(
     provider: native.provider,
     binding: { ...modelBinding(), ...native.route },
     url,
+    server,
     requests,
     get active() {
       return active;
