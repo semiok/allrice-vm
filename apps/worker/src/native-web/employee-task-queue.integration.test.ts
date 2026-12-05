@@ -7123,10 +7123,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const cleanup: (() => Promise<void>)[] = [];
       const roots: string[] = [];
       const assistantCalls: ModelCallBinding[] = [];
+      const compactionCalls: ModelCallBinding[] = [];
       const scheduledTools: string[][] = [];
       const stepsByRun = new Map<string, number>();
       const scheduleListIds = new Map<string, string>();
       let summaryRunId: string | undefined;
+      let backgroundRunId: string | undefined;
       let echoRunId: string | undefined;
       let followScheduleRunId: string | undefined;
       const diagnostics: Error[] = [];
@@ -7148,6 +7150,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         summary: '隔离员工已确认的测试记忆',
         details: 'exact body of the isolated employee memory',
       };
+      const publicReport = 'Report reference AR-7138';
+      const compactedSummary = `${publicReport}. Memory index excerpt: ${remembered.summary}`;
       const build = {
         sourceSha: 'a'.repeat(40),
         sourceTree: 'b'.repeat(40),
@@ -7303,6 +7307,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               });
               expect(response.status).toBe(200);
               await response.text();
+              if (call.native.attemptKind === 'compaction') {
+                expect(input.purpose).toBe('compaction');
+                expect(JSON.stringify(input.messages)).toContain(publicReport);
+                expect(JSON.stringify(input.messages)).toContain(
+                  remembered.summary,
+                );
+                compactionCalls.push(call);
+                yield { type: 'text-delta', index: 0, text: compactedSummary };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+                return;
+              }
               let step = 0;
               if (call.native.attemptKind === 'assistant') {
                 assistantCalls.push(call);
@@ -7361,7 +7376,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 yield {
                   type: 'text-delta',
                   index: 0,
-                  text: remembered.summary,
+                  text: `${remembered.summary}\n${publicReport}`,
+                };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+                return;
+              }
+              if (call.execution.runId === backgroundRunId && step) {
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: 'Background read.',
                 };
                 yield { type: 'finish', reason: { kind: 'stop' } };
                 return;
@@ -7428,6 +7452,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 return;
               }
               const human = !call.native.scheduledOnly && step > 0;
+              if (human && step === 1) {
+                expect(input.messages).toContainEqual(
+                  expect.objectContaining({
+                    role: 'user',
+                    source: expect.objectContaining({
+                      kind: 'compact-checkpoint',
+                    }),
+                    content: expect.arrayContaining([
+                      expect.objectContaining({ text: compactedSummary }),
+                    ]),
+                  }),
+                );
+              }
               const memoryRead = human && step === 4;
               const marketRead = human && step === 5;
               const read = human && step === 6;
@@ -7627,30 +7664,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ({ path }) => path === request.url,
           );
           if (service?.resolve) {
-            if (request.url === '/v1/reference' && armed) {
-              const observed = await native.readNativeAttemptFor(
-                context,
-                {
-                  kind: 'session',
-                  sessionId: SessionId(armed.nativeSessionId),
-                },
-                active,
-              );
-              const human = observed?.observation?.human;
-              if (!human || human.occurrence.requestId !== armed.requestId)
-                throw Error('Missing actual human model observation');
+            if (
+              armed &&
+              (request.url === '/v1/reference' ||
+                request.url === '/v1/reference/compaction')
+            ) {
+              const pending = armed;
               const inbox = await readInbox(
-                armed.nativeSessionId,
+                pending.nativeSessionId,
                 {
                   source: 'prompt',
-                  requestId: armed.requestId,
-                  messageId: human.occurrence.messageId,
+                  requestId: pending.requestId,
+                  scopeId: pending.attempt!.attemptId,
                 },
                 active,
               );
-              if (!inbox) throw Error('Missing durable human splice');
+              if (!inbox) throw Error('Missing native acceptance receipt');
               expect(
-                await queue.accepted(host, armed, {
+                await queue.accepted(host, pending, {
                   ...inbox,
                   receiptId: inbox.messageId,
                 }),
@@ -7831,6 +7862,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               provider: model.provider,
               id: model.model,
               name: model.model,
+              defaultMaxTokens: 512,
+              context: { contextWindow: 50_000 },
             },
           },
         );
@@ -8163,6 +8196,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               scopeId,
               requestId,
               sessionId: SessionId(target.nativeSessionId),
+              ...(target.threadId !== brandRoot.binding?.threadId && {
+                allowPreStepCompaction: true as const,
+              }),
             },
             active,
             true,
@@ -8195,12 +8231,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             content: [{ type: 'text', text: '请每分钟提醒我一次。' }],
           },
         };
+        // Two sizeable native inputs cross the route's threshold. The newer
+        // input remains verbatim so the older answer must enter the summary.
+        const background = ' Batch A52 reports observation value 37.'.repeat(
+          2400,
+        );
         const summaryRequestId = randomUUID();
         const summaryInput = {
           request: {
             ...input.request,
             requestId: summaryRequestId,
-            content: [{ type: 'text', text: '请说出记忆索引里的第一条摘要。' }],
+            content: [
+              {
+                type: 'text',
+                text: '结合背景说出第一条记忆摘要。' + background,
+              },
+            ],
           },
         };
         const summaryTask = await queue.enqueuePrompt(
@@ -8224,6 +8270,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await finishRun(summaryTask.id);
         expect(stepsByRun.get(summaryTask.id)).toBe(1);
 
+        const backgroundRequestId = randomUUID();
+        const backgroundInput = {
+          request: {
+            ...input.request,
+            requestId: backgroundRequestId,
+            content: [
+              { type: 'text', text: '继续读第二份背景。' + background },
+            ],
+          },
+        };
+        const backgroundTask = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: backgroundRequestId, input: backgroundInput },
+          active,
+        );
+        backgroundRunId = backgroundTask.id;
+        await submitPrompt(
+          backgroundTask.id,
+          session,
+          backgroundRequestId,
+          backgroundInput,
+        );
+        await finishRun(backgroundTask.id);
+        expect(compactionCalls).toHaveLength(0);
+
         const task = await queue.enqueuePrompt(
           context,
           session,
@@ -8238,7 +8310,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
         if (diagnostics.length)
           throw new AggregateError(diagnostics, 'Human reference failed');
-        expect(assistantCalls).toHaveLength(1 + humanSteps);
+        expect(compactionCalls).toEqual([
+          expect.objectContaining({
+            execution: expect.objectContaining({ runId: task.id }),
+            native: expect.objectContaining({
+              attemptKind: 'compaction',
+              sessionId: session.nativeSessionId,
+            }),
+          }),
+        ]);
+        expect(assistantCalls).toHaveLength(2 + humanSteps);
         async function finishRun(id: string) {
           const journalOwner = {
             ...host,
@@ -8406,7 +8487,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             terminal: 'succeeded',
           });
           expect(assistantCalls).toHaveLength(
-            1 + humanSteps + echoSteps + 2 * count,
+            2 + humanSteps + echoSteps + 2 * count,
           );
           const call = assistantCalls.at(-1)!;
           expect(call).toMatchObject({

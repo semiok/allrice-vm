@@ -465,35 +465,34 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
       compactionId: ReturnType<typeof CompactionId>,
       turn: number,
       shadowedSeqs: SessionSeq[],
-      projected = false,
+      source: 'model' | 'static',
     ) {
       const start = shadowedSeqs[0]!;
       const end = shadowedSeqs.at(-1)!;
       const opened = session.append('compaction/start', { compactionId, turn });
-      if (projected) {
-        appendPluginRecord(session, accountHistoryRecord, {
-          phase: 'compaction',
-          anchor: opened.seq,
-          claims: {},
-          protectedKinds: ['brand-media'],
-        });
-      }
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'compaction',
+        anchor: opened.seq,
+        claims: {},
+        protectedKinds: ['brand-media'],
+      });
       const data = {
         compactionId,
         summary: [...message.content],
+        rawOutput: [...message.content],
         shadowedRange: { start, end },
         shadowedSeqs,
         shadowedTokenCount: 1,
         provider: 'openai',
         model: 'placeholder',
       };
-      const summary = projected
-        ? session.append('compaction/summary', {
-            ...data,
-            rawOutput: [...message.content],
-            llmStreamCall: true,
-          })
-        : session.append('compaction/summary', data);
+      const summary =
+        source === 'model'
+          ? session.append('compaction/summary', {
+              ...data,
+              llmStreamCall: true,
+            })
+          : session.append('compaction/summary', data);
       session.append('user/message', message, {
         surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
         sourceEventSeqs: [opened.seq, summary.seq, ...shadowedSeqs],
@@ -524,7 +523,13 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
     addAssistant(priorTodo, 2, 2);
     addResult('todo_write', secret, 2, 2);
     addAssistant(priorReply, 2, 3);
-    compact(checkpoint, CompactionId('brand'), 2, [brand.seq, read.seq]);
+    compact(
+      checkpoint,
+      CompactionId('brand'),
+      2,
+      [brand.seq, read.seq],
+      'static',
+    );
     session.append('compaction/prune', {
       shadowedRange: { start: publicResult.seq, end: publicResult.seq },
       shadowedSeqs: [publicResult.seq],
@@ -558,7 +563,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
       CompactionId('ordinary'),
       3,
       [reminderEvent.seq, current.seq, currentResult.seq],
-      true,
+      'model',
     );
     expect(
       readAccountToolDisclosure(

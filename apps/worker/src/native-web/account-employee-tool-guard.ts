@@ -1705,9 +1705,12 @@ export function installAccountEmployeeToolGuard(
     const special =
       isAutomatedToolTurn(turn) ||
       (agent && (goalRound(agent) || options.brandMedia?.isAiRoot(agent)));
+    // A verified human compacts their own conversation. An automated replay
+    // will still check the resulting checkpoint's original source events.
     const strip =
       special ||
-      (options.readToolTurn && (turn !== 'human' || request.purpose));
+      (options.readToolTurn &&
+        (turn !== 'human' || request.purpose === 'session-title'));
     const original = request;
     const signal = request.signal ?? options.lifetime;
     const protectedHistory =
@@ -2171,9 +2174,11 @@ export function installAccountEmployeeToolGuard(
             if (!session || !history || request.purpose === 'session-title')
               return;
             const protectedKinds: DisclosureKind[] = [];
-            if (protectedHistory && request.purpose === 'compaction') {
-              protectedKinds.push('human-tools');
-              if (protectGoalHistory) protectedKinds.push('goal');
+            if (request.purpose === 'compaction') {
+              if (protectedHistory) {
+                protectedKinds.push('human-tools');
+                if (protectGoalHistory) protectedKinds.push('goal');
+              }
               if (projectedBrandCompactions.has(final))
                 protectedKinds.push('brand-media');
             }
