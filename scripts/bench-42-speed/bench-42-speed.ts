@@ -270,7 +270,10 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
     }
   } catch (error) {
     const failure = failureCode(error);
-    const failedAtMonoMs = monoMs();
+    const attempt = measurement.attempt;
+    const failedAtMonoMs =
+      (attempt.error === failure ? attempt.errorAtMonoMs : undefined) ??
+      monoMs();
     const finalRead = AbortSignal.any([stop, AbortSignal.timeout(2_000)]);
     await measurement.marks(finalRead).catch(() => {});
     sample.browser = measurement.snapshot() ?? sample.browser;
@@ -294,12 +297,18 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
 
 function recordTerminalFailure(leg: Leg) {
   const { sample } = leg;
-  const nativeError = leg.measurement?.attempt.error;
+  const attempt = leg.measurement?.attempt;
+  const nativeError = attempt?.error;
   const taskState = sample.a4?.state;
   if (nativeError || taskState === 'failed' || taskState === 'cancelled') {
+    const observed =
+      (nativeError ? attempt?.errorAtMonoMs : undefined) ?? monoMs();
     sample.status = 'failed';
-    sample.failure ??= nativeError ?? 'a4-' + taskState;
-    leg.failedAtMonoMs ??= monoMs();
+    if (!sample.failure || observed < (leg.failedAtMonoMs ?? -Infinity)) {
+      sample.failure = nativeError ?? 'a4-' + taskState;
+      leg.failedAtMonoMs = observed;
+    }
+    leg.failedAtMonoMs ??= observed;
   }
 }
 

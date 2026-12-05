@@ -299,6 +299,7 @@ type Attempt = {
   endedEpochMs?: number;
   turn?: number;
   error?: string;
+  errorAtMonoMs?: number;
   assistant: boolean;
   schedule?: {
     delaySeconds: number;
@@ -307,6 +308,12 @@ type Attempt = {
     epochMs?: number;
   };
 };
+
+function recordAttemptError(run: Attempt, code: string) {
+  if (run.error !== undefined) return;
+  run.error = code;
+  run.errorAtMonoMs = monoMs();
+}
 
 function watchWire(
   page: Page,
@@ -413,7 +420,8 @@ function watchWire(
           data.source.rpcId === run.requestId
         ) {
           const turn = data.turn ?? stream.started;
-          if (!Number.isSafeInteger(turn)) run.error = 'unbound-native-turn';
+          if (!Number.isSafeInteger(turn))
+            recordAttemptError(run, 'unbound-native-turn');
           else run.turn = turn;
         }
         if (run.turn === undefined || data.turn !== run.turn) continue;
@@ -424,7 +432,7 @@ function watchWire(
             !/^[\w-]{1,128}(?:\|[\w-]{1,128})?$/u.test(data.callId ?? '') ||
             run.schedule.callId
           )
-            run.error = 'unexpected-tool-call';
+            recordAttemptError(run, 'unexpected-tool-call');
           else run.schedule.callId = data.callId;
         }
         if (event.type === 'tool/result' && run.schedule?.callId) {
@@ -441,7 +449,7 @@ function watchWire(
             run.schedule.receipt ||
             epochOffsetMs === undefined
           )
-            run.error = 'schedule-tool-receipt-unconfirmed';
+            recordAttemptError(run, 'schedule-tool-receipt-unconfirmed');
           else {
             run.schedule.receipt = receipt;
             run.schedule.epochMs = epochOffsetMs + timestamp * 1000;
@@ -456,7 +464,7 @@ function watchWire(
         }
         if (event.type === 'turn/end') {
           if (data.reason?.kind !== 'completed' || !run.assistant)
-            run.error = 'native-turn-unconfirmed';
+            recordAttemptError(run, 'native-turn-unconfirmed');
           run.endedMonoMs = monoMs();
           if (epochOffsetMs !== undefined)
             run.endedEpochMs = epochOffsetMs + timestamp * 1000;
@@ -526,7 +534,7 @@ function watchWire(
       !frame?.rpcId
     ) {
       onUnexpectedPrompt();
-      if (run) run.error ??= 'browser-prompt-scope-mismatch';
+      if (run) recordAttemptError(run, 'browser-prompt-scope-mismatch');
       return;
     }
     run.request = request;
@@ -538,7 +546,7 @@ function watchWire(
       prompt.content[0].text !== run.prompt
     ) {
       onUnexpectedPrompt();
-      run.error = 'browser-prompt-scope-mismatch';
+      recordAttemptError(run, 'browser-prompt-scope-mismatch');
     }
   });
   page.on('response', (response: BrowserResponse) => {
@@ -557,17 +565,17 @@ function watchWire(
           payload.result?.ok !== true ||
           payload.result.value?.accepted !== true
         )
-          run.error = 'native-ack-unconfirmed';
+          recordAttemptError(run, 'native-ack-unconfirmed');
         else run.ackConfirmed = true;
       },
       () => {
-        run.error = 'native-ack-unreadable';
+        recordAttemptError(run, 'native-ack-unreadable');
       },
     );
   });
   page.on('requestfailed', (request) => {
     if (active && active.request === request)
-      active.error = 'native-prompt-disconnected';
+      recordAttemptError(active, 'native-prompt-disconnected');
   });
   return {
     ready: (session: string) => (followed.get(session) ?? 0) > 0,
