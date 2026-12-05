@@ -674,14 +674,24 @@ suite(
       expect(await state(damaged.rootRunId)).toEqual(before);
     });
 
-    it.each(['inline', 'unreferenced read', 'unread source'] as const)(
+    it.each([
+      'inline',
+      'unreferenced read',
+      'unread source',
+      'historical unread source',
+    ] as const)(
       'checks the current file source at freeze, preparation and provider admission for %s',
       async (mode) => {
         const other = { summary: '本人沟通习惯', details: '中文解释要简洁' };
+        const historical = mode === 'historical unread source';
+        const unread = historical || mode === 'unread source';
+        const filePair = historical
+          ? { ...defaultPair, details: '源'.repeat(401) }
+          : defaultPair;
         const f = await setup(
-          mode === 'unread source' ? [defaultPair, other] : [defaultPair],
+          unread ? [filePair, other] : [filePair],
           true,
-          mode === 'inline',
+          historical ? 'historical' : mode === 'inline',
         );
         const [fileMemory] = await fixture.db<{ id: string }[]>`
           select id from allrice_memories where owner_id=${f.auth.scope.ownerId}
@@ -723,8 +733,11 @@ suite(
             { inlineDetails: true },
           );
         const document = f.projection.employeeDocuments.memory;
-        expect((await freeze()).employeeDocuments.memory).toContain(
-          defaultPair.details,
+        const ready = await freeze();
+        expect(ready.employeeDocuments.memory).toContain(
+          historical
+            ? `[${filePin.number}] ${filePair.summary}（有说明） ref:`
+            : filePair.details,
         );
         await expect(
           prepareRunMemoryContext(f.auth, document),
@@ -746,21 +759,32 @@ suite(
         expect(fresh.employeeDocuments.memory).toContain(
           `[${filePin.number}] ${defaultPair.summary}（有说明）\n`,
         );
-        expect(fresh.employeeDocuments.memory).not.toContain(
-          defaultPair.details,
-        );
+        expect(fresh.employeeDocuments.memory).not.toContain(filePair.details);
         expect(fresh.memoryContextStateV2.pins).toEqual(
           f.projection.memoryContextStateV2.pins,
         );
         const refused = { code: 'MEMORY_CONTEXT_UNAVAILABLE' };
-        if (mode === 'unread source') {
+        if (unread) {
           const otherPin = pins.find(({ id }) => id !== filePin.id)!;
-          await expect(
-            readRunMemoryOrdinal(f.auth, { number: otherPin.number }),
-          ).resolves.toBe(renderMemoryDetailV2(otherPin.number, other));
-          expect((await state(f.rootRunId)).readOrdinals).toEqual([
-            otherPin.number,
-          ]);
+          const read = renderMemoryDetailV2(otherPin.number, other);
+          if (historical) {
+            expect(
+              Buffer.byteLength(renderMemoryDetailV2(filePin.number, filePair)),
+            ).toBeGreaterThan(Buffer.byteLength(read));
+            await changeState(f.rootRunId, (ledger) => ({
+              ...ledger,
+              toolReads: 1,
+              spentBytes: ledger.initial.bytes + Buffer.byteLength(read),
+            }));
+            expect((await state(f.rootRunId)).readOrdinals).toBeUndefined();
+          } else {
+            await expect(
+              readRunMemoryOrdinal(f.auth, { number: otherPin.number }),
+            ).resolves.toBe(read);
+            expect((await state(f.rootRunId)).readOrdinals).toEqual([
+              otherPin.number,
+            ]);
+          }
           await expect(
             prepareRunMemoryContext(f.auth, document),
           ).resolves.toEqual([]);

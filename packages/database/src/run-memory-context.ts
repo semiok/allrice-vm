@@ -12,6 +12,7 @@ import {
   MemoryOrdinalInputSchema,
   hasMemoryIndexReadTool,
   memoryIndexDisclosureOrdinals,
+  renderMemoryDetailV2,
   type MemoryIndexPin,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
@@ -206,16 +207,22 @@ async function assertMemoryIndexCurrent(
     )
       return unavailable();
     // A historical counter without receipts cannot identify a specific read.
-    // The frozen document digest still verifies those historical bytes.
+    // A result larger than the whole historical spend cannot have been read.
     const retainedOrdinals = state.readOrdinals && new Set(state.readOrdinals);
+    const readBytes = state.spentBytes - state.initial.bytes;
     for (const pin of state.pins) {
       const emitted = disclosure.has(pin.number);
       const origin = byId.get(pin.id)!;
       const retained =
         state.toolReads > 0 &&
         pin.hasDetails &&
-        (!retainedOrdinals || retainedOrdinals.has(pin.number)) &&
-        !origin.native_source;
+        !origin.native_source &&
+        (retainedOrdinals
+          ? retainedOrdinals.has(pin.number)
+          : Buffer.byteLength(
+              renderMemoryDetailV2(pin.number, pairs[pin.number - 1]!),
+              'utf8',
+            ) <= readBytes);
       if (
         (emitted || retained) &&
         !(await canDiscloseLegacyRunMemory(sql, current, origin))
