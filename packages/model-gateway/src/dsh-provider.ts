@@ -76,6 +76,7 @@ export function createDshGatewayProvider(
   assertDispatchCurrent?: GatewayProvider['assertDispatchCurrent'],
   scopeStream?: DshGatewayStreamScope,
   confirmTransportClosed?: GatewayProvider['confirmTransportClosed'],
+  readModelInfo?: (signal: AbortSignal) => Promise<LlmResolvedModelInfo>,
 ): GatewayProvider {
   return {
     classify: route.classify,
@@ -102,19 +103,28 @@ export function createDshGatewayProvider(
         route.transport !== 'sse'
       )
         throw new ModelGatewayError('BINDING_INVALID');
-      // rc.2 maintenance may leave effort unset or choose a title-specific
-      // effort. Its owned route still uses the employee's allowed effort.
-      const effort =
-        binding.accountModelSelection?.reasoningEffort ?? input.reasoningEffort;
+      const kind = binding.native.attemptKind;
+      const maintenance =
+        (kind === 'compaction' || kind === 'session-title') &&
+        kind === input.purpose &&
+        readModelInfo;
       let prepared;
       try {
+        const selectedEffort =
+          binding.accountModelSelection?.reasoningEffort ??
+          input.reasoningEffort;
+        // Keep the sealed account selection for authorization. Only the
+        // proven native maintenance attempt gets this per-request control.
+        const effort = maintenance
+          ? (await maintenance(signal)).reasoning?.efforts[0]?.id
+          : selectedEffort === undefined
+            ? undefined
+            : ReasoningEffortId(selectedEffort);
         prepared = await llm.prepareCall(
           {
             provider: route.provider,
             model: route.model,
-            ...(effort === undefined
-              ? {}
-              : { reasoningEffort: ReasoningEffortId(effort) }),
+            ...(effort === undefined ? {} : { reasoningEffort: effort }),
             ...(input.temperature === undefined
               ? {}
               : { temperature: input.temperature }),
@@ -146,6 +156,9 @@ export function createDshGatewayProvider(
               }
             : {}),
           ...prepared.config,
+          ...(maintenance && {
+            reasoningEffort: prepared.config.reasoningEffort,
+          }),
           signal,
           sessionId: binding.native.sessionId as GenerateOptions['sessionId'],
         });

@@ -164,6 +164,7 @@ export function observeNativePrompt(
     parentSessionId?: string;
     scopeId: string;
     requestId: string;
+    allowPreStepCompaction?: true;
   },
   signal: AbortSignal,
   setupTimeoutMs: number,

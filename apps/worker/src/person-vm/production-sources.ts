@@ -496,9 +496,9 @@ export function createProductionPersonVmSources(
             route: modelRuntime.route,
             transport: modelRuntime.transport,
             scopeStream: modelRuntime.scopeStream,
+            selectProvider: routing.provider,
             ...(routing.scoped
               ? {
-                  selectProvider: routing.provider,
                   closeTransport: routing.close,
                   confirmTransportStopped: routing.confirmTransportStopped,
                 }

@@ -166,7 +166,9 @@ export async function createProductionOpenAiRuntime(
                         accountOpenAiSolHighModelInfo.context.contextWindow,
                       maxTokens: accountOpenAiSolHighModelInfo.defaultMaxTokens,
                       input: [...accountOpenAiSolHighModelInfo.inputModalities],
-                      reasoningEfforts: { high: 'high' },
+                      // The account picker still grants high for assistant
+                      // turns. Native maintenance can use this same route at low.
+                      reasoningEfforts: { low: 'low', high: 'high' },
                     }
                   : {}),
               },
