@@ -478,7 +478,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
           protectedKinds: ['brand-media'],
         });
       }
-      const summary = session.append('compaction/summary', {
+      const data = {
         compactionId,
         summary: [...message.content],
         shadowedRange: { start, end },
@@ -486,11 +486,14 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
         shadowedTokenCount: 1,
         provider: 'openai',
         model: 'placeholder',
-        ...(projected && {
-          rawOutput: [...message.content],
-          llmStreamCall: true as const,
-        }),
-      });
+      };
+      const summary = projected
+        ? session.append('compaction/summary', {
+            ...data,
+            rawOutput: [...message.content],
+            llmStreamCall: true,
+          })
+        : session.append('compaction/summary', data);
       session.append('user/message', message, {
         surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
         sourceEventSeqs: [opened.seq, summary.seq, ...shadowedSeqs],
