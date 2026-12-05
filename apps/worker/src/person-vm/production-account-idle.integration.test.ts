@@ -505,13 +505,12 @@ suite('production account idle ownership', () => {
           code: 'AUTHORIZATION_DENIED',
         });
 
-        // Hold the second physical read, after runningControl reached get().
+        // Hold get()'s physical read. runningControl uses the raw VM store.
         const getChecked = deferred();
         const returnRow = deferred();
         const read = readers.vm.read;
         const reads = vi
           .spyOn(readers.vm, 'read')
-          .mockImplementationOnce(read)
           .mockImplementationOnce(async (personId, active) => {
             const row = await read(personId, active);
             getChecked.resolve();
