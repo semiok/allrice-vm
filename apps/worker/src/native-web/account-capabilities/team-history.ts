@@ -17,8 +17,8 @@ import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import { isAccountAntCollabTool } from '../account-ant-collab.js';
 import { isSubagentTool } from './registry.js';
 import {
-  accountDisclosurePolicy,
   accountHistoryRecord,
+  type accountDisclosurePolicy,
   type DisclosureKind,
 } from './tool-disclosure.js';
 import type {
