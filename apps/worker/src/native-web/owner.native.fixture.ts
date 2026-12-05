@@ -545,6 +545,13 @@ export async function setupNativeWebFixture(
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];
        export async function apply(ctx, config) {
+         if (${isolated.onScheduleDiagnostic !== undefined}) {
+           ctx.logger.exporter({ levels: { default: 2 }, export({ type, args }) {
+             const [warning] = args;
+             if (type === 'warn' && typeof warning === 'string' && warning.startsWith('schedule: '))
+               process.stderr.write(warning + '\\n');
+           } });
+         }
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
            // Stage the upload through the real rc.2 service on the isolated
            // CLI. This fixture does not publish into a Linux /work volume.
@@ -1121,13 +1128,7 @@ export async function setupNativeWebFixture(
             DO_NOT_TRACK: '1',
             NPM_CONFIG_OFFLINE: 'true',
           },
-          stdio: [
-            'ignore',
-            captureStartup || isolated?.onScheduleDiagnostic
-              ? 'pipe'
-              : 'ignore',
-            'pipe',
-          ],
+          stdio: ['ignore', captureStartup ? 'pipe' : 'ignore', 'pipe'],
         },
       );
       if (child.stderr) {
@@ -1160,12 +1161,12 @@ export async function setupNativeWebFixture(
           report(safe ? message : '<invalid auth diagnostic>');
         });
       }
-      if (child.stdout) {
+      if (child.stdout && captureStartup) {
         createInterface({ input: child.stdout }).on('line', (line) => {
-          const visible = stripVTControlCharacters(line);
-          reportScheduleDiagnostic(visible);
-          if (captureStartup && vocationalStartup.length < 40)
-            vocationalStartup.push(visible.slice(0, 300));
+          if (vocationalStartup.length < 40)
+            vocationalStartup.push(
+              stripVTControlCharacters(line).slice(0, 300),
+            );
         });
       }
       exited = new Promise<{ exitCode: number; timedOut: boolean }>(

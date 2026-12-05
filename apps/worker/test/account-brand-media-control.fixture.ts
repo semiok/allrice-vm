@@ -209,8 +209,8 @@ export async function openBrandMediaControlFixture(
     },
   });
   let receipt: PersonVmEgressReceipt | undefined;
-  async function close() {
-    lifetime.abort();
+  async function close(reason?: unknown) {
+    lifetime.abort(reason);
     try {
       if (receipt)
         await gateway.revoke(receipt, 'stop', AbortSignal.timeout(5_000));

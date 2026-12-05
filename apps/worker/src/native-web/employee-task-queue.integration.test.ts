@@ -7149,6 +7149,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const context = f.context;
       const host = f.initial;
       const stop = new AbortController();
+      const shutdown = new Error('Native schedule fixture is closing');
       const active = AbortSignal.any([
         stop.signal,
         AbortSignal.timeout(100_000),
@@ -7193,6 +7194,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let followScheduleRunId: string | undefined;
       const diagnostics: Error[] = [];
       const scheduleWarnings: string[] = [];
+      function recordDiagnostic(message: string, cause: unknown) {
+        const seen = new Set<Error>();
+        for (
+          let error = cause;
+          error instanceof Error && !seen.has(error);
+          error = error.cause
+        ) {
+          if (error === shutdown) return;
+          seen.add(error);
+        }
+        diagnostics.push(new Error(message, { cause }));
+      }
       const accountReads: { command: string; id: string; vocational?: true }[] =
         [];
       const brandRoot: { binding?: DEntryEmployeeSessionBinding } = {};
@@ -7309,8 +7322,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           return installedModel
             .readMemoryIndex(...args)
             .catch((cause: unknown) => {
-              diagnostics.push(
-                new Error('Seal the isolated native memory context', { cause }),
+              recordDiagnostic(
+                'Seal the isolated native memory context',
+                cause,
               );
               throw cause;
             });
@@ -7321,10 +7335,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           return installedModel
             .withMemoryIndex(...args)
             .catch((cause: unknown) => {
-              diagnostics.push(
-                new Error('Dispatch with the isolated native memory context', {
-                  cause,
-                }),
+              recordDiagnostic(
+                'Dispatch with the isolated native memory context',
+                cause,
               );
               throw cause;
             });
@@ -7646,9 +7659,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 },
               };
             } catch (cause) {
-              diagnostics.push(
-                new Error('Isolated provider stream', { cause }),
-              );
+              recordDiagnostic('Isolated provider stream', cause);
               throw cause;
             }
           },
@@ -7838,16 +7849,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await egress.authority.allow(call.context, vm, 'model', active);
           await gateway.handle(request, response, call, active);
         })().catch((error: unknown) => {
-          if (stop.signal.aborted && error === stop.signal.reason) {
+          const command = accountCommand ? ` (${accountCommand})` : '';
+          recordDiagnostic(
+            `Isolated native endpoint ${request.url}${command}`,
+            error,
+          );
+          if (stop.signal.aborted) {
             response.destroy();
             return;
           }
-          const command = accountCommand ? ` (${accountCommand})` : '';
-          diagnostics.push(
-            new Error(`Isolated native endpoint ${request.url}${command}`, {
-              cause: error,
-            }),
-          );
           if (!response.headersSent) response.writeHead(403).end();
           else response.destroy();
         });
@@ -8047,7 +8057,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           native.nativeInstanceId,
           { reusePhysicalReads: true },
         );
-        cleanup.push(() => brandRelay.close());
+        cleanup.push(() => brandRelay.close(shutdown));
         const brandSelection = {
           workspaceId: session.workspaceId,
           instanceId: session.employeeInstanceId,
@@ -8598,8 +8608,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 warning.startsWith('schedule: dispatch stopped:'),
             );
             throw new AggregateError(
-              [cause, ...warnings.map((warning) => new Error(warning))],
-              `Native reminder ${scheduled!.id} did not deliver at ${due}. Last catalog: ${JSON.stringify(observed)}`,
+              [
+                new Error(
+                  `Native reminder ${scheduled!.id} did not deliver at ${due}. Last catalog: ${JSON.stringify(observed)}`,
+                  { cause },
+                ),
+                ...warnings.map((warning) => new Error(warning)),
+              ],
+              'Native schedule delivery did not settle',
             );
           }
           delivered = observed!;
@@ -8900,7 +8916,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       } catch (error) {
         failures.push(error);
       }
-      stop.abort();
+      stop.abort(shutdown);
       for (const close of cleanup.reverse()) {
         try {
           await close();
