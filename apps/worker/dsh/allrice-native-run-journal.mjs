@@ -15,6 +15,9 @@ export function isNativeRuntimeContext(source, event) {
   return (
     source?.kind === 'runtime-context' ||
     source?.kind === 'time-context' ||
+    (source?.kind === 'model-selection' &&
+      source.form === 'notice' &&
+      typeof source.summary === 'string') ||
     (source?.kind === 'skill-catalog' &&
       source.form === 'catalog' &&
       Array.isArray(source.entries) &&

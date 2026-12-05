@@ -10,6 +10,7 @@ import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import {
+  projectedBrandCompactions,
   readAccountToolDisclosure,
   type AccountToolDisclosure,
 } from './account-capabilities/tool-disclosure.js';
@@ -434,27 +435,31 @@ export function createAccountBrandMedia(
               source?.kind ?? '',
             ),
           )) &&
-        ctx.get('agents')?.get(request.sessionId)?.session.snapshotEvents();
+        (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
+          ?.events;
+      const projected = projectAccountBrandMediaRequest(
+        request,
+        Boolean(admitted),
+        join,
+        descriptor,
+        currentInput,
+        hideVocational,
+        {
+          automationInputId,
+          disclosure: history
+            ? readAccountToolDisclosure(
+                history,
+                (name, args) =>
+                  toolNames.includes(name) ||
+                  isBrandSkillCall(name, args, skillName),
+              )
+            : undefined,
+        },
+      );
+      if (history && request.purpose === 'compaction')
+        projectedBrandCompactions.add(projected);
       return {
-        request: projectAccountBrandMediaRequest(
-          request,
-          Boolean(admitted),
-          join,
-          descriptor,
-          currentInput,
-          hideVocational,
-          {
-            automationInputId,
-            disclosure: history
-              ? readAccountToolDisclosure(
-                  history,
-                  (name, args) =>
-                    toolNames.includes(name) ||
-                    isBrandSkillCall(name, args, skillName),
-                )
-              : undefined,
-          },
-        ),
+        request: projected,
         ...(admitted && { grant: admitted.grant }),
       };
     },

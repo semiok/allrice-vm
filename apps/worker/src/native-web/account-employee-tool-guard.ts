@@ -53,8 +53,10 @@ import {
 } from './account-capabilities/registry.js';
 import type { ReadAccountToolLease } from './account-capabilities/team-lease.js';
 import {
+  projectedBrandCompactions,
   readAccountToolDisclosure,
   type AccountToolDisclosure,
+  type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
 import {
   accountSubagentGrantRevoked,
@@ -1698,6 +1700,8 @@ export function installAccountEmployeeToolGuard(
     const turn = request.sessionId
       ? options.readToolTurn?.(request.sessionId)
       : undefined;
+    const protectGoalHistory =
+      turn === 'goal' || Boolean(agent && goalRound(agent));
     const special =
       isAutomatedToolTurn(turn) ||
       (agent && (goalRound(agent) || options.brandMedia?.isAiRoot(agent)));
@@ -1705,12 +1709,22 @@ export function installAccountEmployeeToolGuard(
       special ||
       (options.readToolTurn && (turn !== 'human' || request.purpose));
     const original = request;
+    const signal = request.signal ?? options.lifetime;
+    const protectedHistory =
+      strip &&
+      request.sessionId &&
+      request.purpose !== 'session-title' &&
+      (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
+        ?.events;
     if (strip) {
-      const history = agent?.session.snapshotEvents();
       request = withoutHumanAccountTools(
         request,
-        history
-          ? readAccountToolDisclosure(history, requiresHumanAccountInput, true)
+        protectedHistory
+          ? readAccountToolDisclosure(
+              protectedHistory,
+              requiresHumanAccountInput,
+              protectGoalHistory ? 'goal' : 'human-tools',
+            )
           : undefined,
       );
     }
@@ -1744,7 +1758,6 @@ export function installAccountEmployeeToolGuard(
           ? { ...active, lease: undefined }
           : undefined;
     }
-    const signal = request.signal ?? options.lifetime;
     const session = agent?.session;
     let history =
       readTeamHistory && request.sessionId
@@ -2157,6 +2170,13 @@ export function installAccountEmployeeToolGuard(
             }
             if (!session || !history || request.purpose === 'session-title')
               return;
+            const protectedKinds: DisclosureKind[] = [];
+            if (protectedHistory && request.purpose === 'compaction') {
+              protectedKinds.push('human-tools');
+              if (protectGoalHistory) protectedKinds.push('goal');
+              if (projectedBrandCompactions.has(final))
+                protectedKinds.push('brand-media');
+            }
             const teamTools =
               active && finalTeam?.length
                 ? {
@@ -2176,7 +2196,8 @@ export function installAccountEmployeeToolGuard(
               !admittedHistory?.teamEpoch &&
               !admittedHistory?.subagentEpoch &&
               !teamTools &&
-              !subagentTools
+              !subagentTools &&
+              !protectedKinds.length
             )
               return;
             const record = history.prove(
@@ -2185,7 +2206,13 @@ export function installAccountEmployeeToolGuard(
               teamTools,
               subagentTools,
             );
-            if (record) options.appendAccountHistory?.(session, record);
+            if (record)
+              options.appendAccountHistory?.(
+                session,
+                record.phase === 'compaction' && protectedKinds.length
+                  ? { ...record, protectedKinds }
+                  : record,
+              );
           },
         };
       },

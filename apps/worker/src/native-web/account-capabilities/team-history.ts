@@ -16,6 +16,10 @@ import type {} from '@deepseek-ai/dsh-user-questions';
 import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import { isAccountAntCollabTool } from '../account-ant-collab.js';
 import { isSubagentTool } from './registry.js';
+import {
+  accountHistoryRecord,
+  type DisclosureKind,
+} from './tool-disclosure.js';
 import type {
   AccountTeamToolHistory,
   TeamReturnNotice,
@@ -40,7 +44,7 @@ export type TeamHistoryReturnProof = TeamHistoryReturn & { teamEpoch: string };
 // remains available to its owner.
 export type AccountHistorySource = AccountHistoryClaims | false | undefined;
 const teamMetaKey = 'allriceAccountTeamSource';
-export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
+export { accountHistoryRecord };
 
 export const accountTeamToolHistory = new AsyncLocalStorage<{
   agent: Agent;
@@ -82,6 +86,7 @@ export type AccountHistoryRecord =
       claims: AccountHistoryClaims;
       teamTools?: OfferedTools;
       subagentTools?: OfferedTools;
+      protectedKinds?: readonly DisclosureKind[];
     }
   | {
       phase: 'relay';

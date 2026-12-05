@@ -1,11 +1,16 @@
 import type {} from '@deepseek-ai/dsh-compaction/types';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 
 export type AccountToolDisclosure = Readonly<{
   boundaries: ReadonlySet<string>;
   hidden: ReadonlySet<string>;
 }>;
+
+export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
+export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
+export const projectedBrandCompactions = new WeakSet<GenerateOptions>();
 
 export function isNativeCompactionRecord(
   event: Extract<SessionEvent, { type: 'user/message' }>,
@@ -28,7 +33,7 @@ export function isNativeCompactionRecord(
 export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
   restricts: (name: string, args: string) => boolean,
-  carryIntoHumanTurns = false,
+  kind: DisclosureKind = 'brand-media',
 ): AccountToolDisclosure {
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
@@ -36,24 +41,89 @@ export function readAccountToolDisclosure(
   const calls = new Map<string, boolean>();
   const toolResults = new Map<number, boolean>();
   const repeated = new Map<string, boolean>();
+  const safeSummaries = new Map<
+    number,
+    { anchor: number; compactionId: string }
+  >();
+  let compacting:
+    { anchor: number; compactionId: string; projected: boolean } | undefined;
   let afterRestrictedCall: boolean = false;
   let firstInput = true;
+  let humanInput = false;
+  let memoryOffered = false;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
     restrictedSequences.add(sequence);
   };
 
   for (const event of events) {
+    const pluginEvent = event as {
+      type: string;
+      ignorable?: true;
+      data: unknown;
+    };
+    if (
+      compacting &&
+      pluginEvent.type === accountHistoryRecord &&
+      pluginEvent.ignorable &&
+      pluginEvent.data &&
+      typeof pluginEvent.data === 'object'
+    ) {
+      const { phase, anchor, protectedKinds } = pluginEvent.data as Record<
+        string,
+        unknown
+      >;
+      if (
+        phase === 'compaction' &&
+        anchor === compacting.anchor &&
+        Array.isArray(protectedKinds) &&
+        protectedKinds.includes(kind)
+      )
+        compacting.projected = true;
+    }
     switch (event.type) {
       case 'turn/start':
         firstInput = true;
         afterRestrictedCall = false;
+        humanInput = false;
         calls.clear();
+        break;
+      case 'request/header':
+        memoryOffered = Boolean(
+          event.data.header.tools?.some(
+            ({ name }) =>
+              name === 'mcp__allrice__memory_read' ||
+              name === 'mcp__allrice__memory_remember',
+          ),
+        );
+        break;
+      case 'compaction/start':
+        compacting = {
+          anchor: event.seq,
+          compactionId: event.data.compactionId,
+          projected: false,
+        };
+        break;
+      case 'compaction/summary':
+        if (
+          compacting?.projected &&
+          event.data.compactionId === compacting.compactionId &&
+          event.data.llmStreamCall === true
+        )
+          safeSummaries.set(event.seq, compacting);
+        break;
+      case 'compaction/end':
+        compacting = undefined;
         break;
       case 'user/message': {
         const { id, source } = event.data;
         if (source.kind === 'user') {
-          if (firstInput && carryIntoHumanTurns && restrictedSequences.size)
+          if (firstInput) humanInput = true;
+          if (
+            firstInput &&
+            (kind === 'goal' ||
+              (kind === 'human-tools' && restrictedSequences.size))
+          )
             afterRestrictedCall = true;
           firstInput = false;
         } else if (['schedule', 'goal'].includes(source.kind)) {
@@ -67,9 +137,17 @@ export function readAccountToolDisclosure(
           // rc.2 cites the compaction, the summary and the replaced nodes.
           // Older checkpoints without the replaced nodes cannot prove scope.
           const sources = event.sourceEventSeqs;
+          const summary =
+            sources?.[1] === undefined
+              ? undefined
+              : safeSummaries.get(sources[1]);
           if (
             isNativeCompactionRecord(event) && sources
-              ? sources.some((seq) => restrictedSequences.has(seq))
+              ? !(
+                  summary &&
+                  summary.anchor === sources[0] &&
+                  summary.compactionId === source.compactionId
+                ) && sources.some((seq) => restrictedSequences.has(seq))
               : restrictedSequences.size > 0
           )
             hide(id, event.seq);
@@ -89,7 +167,9 @@ export function readAccountToolDisclosure(
       }
       case 'assistant/message': {
         const { id, content } = event.data.message;
-        const derived: boolean = afterRestrictedCall;
+        const derived: boolean =
+          afterRestrictedCall ||
+          (kind === 'human-tools' && humanInput && memoryOffered);
         if (derived) hide(id, event.seq);
         calls.clear();
         let restricted = false;

@@ -7126,6 +7126,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const scheduledTools: string[][] = [];
       const stepsByRun = new Map<string, number>();
       const scheduleListIds = new Map<string, string>();
+      let summaryRunId: string | undefined;
       let echoRunId: string | undefined;
       let followScheduleRunId: string | undefined;
       const diagnostics: Error[] = [];
@@ -7142,7 +7143,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         summary: '只在具备品牌读取授权的真人轮出现。',
       };
       const humanSteps = 9;
-      const echoSteps = 2;
+      const echoSteps = 3;
       const remembered = {
         summary: '隔离员工已确认的测试记忆',
         details: 'exact body of the isolated employee memory',
@@ -7290,6 +7291,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 expect(JSON.stringify(input.messages)).not.toContain(
                   remembered.details,
                 );
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  remembered.summary,
+                );
               }
               const response = await fetch(origin + '/fixture-upstream', {
                 method: 'POST',
@@ -7352,11 +7356,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 };
                 return;
               }
+              if (call.execution.runId === summaryRunId && step) {
+                expect(input.system).toContain(remembered.summary);
+                yield {
+                  type: 'text-delta',
+                  index: 0,
+                  text: remembered.summary,
+                };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+                return;
+              }
               if (call.execution.runId === echoRunId && step) {
                 expect(JSON.stringify(input.messages)).toContain(
                   remembered.details,
                 );
                 if (step === 1) {
+                  yield {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: ToolCallId(randomUUID()),
+                    name: 'workspace_brand_media_read',
+                    argumentsDelta: '{"view":"topics"}',
+                  };
+                } else if (step === 2) {
+                  expect(JSON.stringify(input.messages)).toContain(
+                    historicalTopic.title,
+                  );
                   yield {
                     type: 'tool-call-delta',
                     index: 0,
@@ -7375,7 +7400,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 }
                 yield {
                   type: 'finish',
-                  reason: { kind: step === 1 ? 'tool-calls' : 'stop' },
+                  reason: { kind: step < echoSteps ? 'tool-calls' : 'stop' },
                 };
                 return;
               }
@@ -7384,6 +7409,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   ({ native }) => native.scheduledOnly,
                 );
                 if (!previous) throw Error('Missing earlier automation result');
+                expect(JSON.stringify(input.messages)).not.toContain(
+                  historicalTopic.title,
+                );
                 expect(input.messages).toContainEqual(
                   expect.objectContaining({
                     role: 'tool',
@@ -8167,6 +8195,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             content: [{ type: 'text', text: '请每分钟提醒我一次。' }],
           },
         };
+        const summaryRequestId = randomUUID();
+        const summaryInput = {
+          request: {
+            ...input.request,
+            requestId: summaryRequestId,
+            content: [{ type: 'text', text: '请说出记忆索引里的第一条摘要。' }],
+          },
+        };
+        const summaryTask = await queue.enqueuePrompt(
+          context,
+          session,
+          { requestId: summaryRequestId, input: summaryInput },
+          active,
+        );
+        summaryRunId = summaryTask.id;
+        await submitPrompt(
+          summaryTask.id,
+          session,
+          summaryRequestId,
+          summaryInput,
+        );
+        if (diagnostics.length)
+          throw new AggregateError(
+            diagnostics,
+            'Trusted summary reference failed',
+          );
+        await finishRun(summaryTask.id);
+        expect(stepsByRun.get(summaryTask.id)).toBe(1);
+
         const task = await queue.enqueuePrompt(
           context,
           session,
@@ -8181,7 +8238,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
         if (diagnostics.length)
           throw new AggregateError(diagnostics, 'Human reference failed');
-        expect(assistantCalls).toHaveLength(humanSteps);
+        expect(assistantCalls).toHaveLength(1 + humanSteps);
         async function finishRun(id: string) {
           const journalOwner = {
             ...host,
@@ -8349,7 +8406,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             terminal: 'succeeded',
           });
           expect(assistantCalls).toHaveLength(
-            humanSteps + echoSteps + 2 * count,
+            1 + humanSteps + echoSteps + 2 * count,
           );
           const call = assistantCalls.at(-1)!;
           expect(call).toMatchObject({
@@ -8592,7 +8649,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(humanSteps + echoSteps + 7);
+        expect(assistantCalls).toHaveLength(1 + humanSteps + echoSteps + 7);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue

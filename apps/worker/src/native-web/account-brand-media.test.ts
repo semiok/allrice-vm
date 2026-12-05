@@ -16,6 +16,7 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
+  appendPluginRecord,
   SessionId,
   type SessionSeq,
 } from '@deepseek-ai/dsh-session';
@@ -26,7 +27,10 @@ import SystemPrompt, {
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
-import { readAccountToolDisclosure } from './account-capabilities/tool-disclosure.js';
+import {
+  accountHistoryRecord,
+  readAccountToolDisclosure,
+} from './account-capabilities/tool-disclosure.js';
 import {
   createAccountBrandMedia,
   projectAccountBrandMediaRequest,
@@ -461,10 +465,19 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
       compactionId: ReturnType<typeof CompactionId>,
       turn: number,
       shadowedSeqs: SessionSeq[],
+      projected = false,
     ) {
       const start = shadowedSeqs[0]!;
       const end = shadowedSeqs.at(-1)!;
       const opened = session.append('compaction/start', { compactionId, turn });
+      if (projected) {
+        appendPluginRecord(session, accountHistoryRecord, {
+          phase: 'compaction',
+          anchor: opened.seq,
+          claims: {},
+          protectedKinds: ['brand-media'],
+        });
+      }
       const summary = session.append('compaction/summary', {
         compactionId,
         summary: [...message.content],
@@ -473,6 +486,10 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
         shadowedTokenCount: 1,
         provider: 'openai',
         model: 'placeholder',
+        ...(projected && {
+          rawOutput: [...message.content],
+          llmStreamCall: true as const,
+        }),
       });
       session.append('user/message', message, {
         surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
@@ -482,6 +499,18 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
     }
 
     session.append('turn/start', { turn: 1 });
+    const human = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'Please describe the memory index.' }],
+    });
+    session.append('user/message', human, append);
+    const memorySummary = createAssistantMessage({
+      source: { provider: 'openai', model: 'placeholder' },
+      content: [
+        { type: 'text', text: 'Private summary from the supplied index' },
+      ],
+    });
+    addAssistant(memorySummary, 1, 1);
     const publicCall = assistant('public_tool', 'Public material');
     addAssistant(publicCall, 1, 1);
     const publicResult = addResult('public_tool', 'Long public result', 1, 1);
@@ -517,14 +546,24 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
     session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
     session.append('turn/start', { turn: 3 });
     session.append('user/message', goal, append);
-    session.append('user/message', priorReminder, append);
+    const reminderEvent = session.append('user/message', priorReminder, append);
     const current = addAssistant(currentCall, 3, 1);
     const currentResult = addResult('get_goal', 'Current outcome', 3, 1);
     session.append('user/message', currentReminder, append);
-    compact(ordinaryCheckpoint, CompactionId('ordinary'), 3, [
-      current.seq,
-      currentResult.seq,
-    ]);
+    compact(
+      ordinaryCheckpoint,
+      CompactionId('ordinary'),
+      3,
+      [reminderEvent.seq, current.seq, currentResult.seq],
+      true,
+    );
+    expect(
+      readAccountToolDisclosure(
+        session.snapshotEvents(),
+        () => false,
+        'goal',
+      ).hidden.has(memorySummary.id),
+    ).toBe(true);
     const disclosure = readAccountToolDisclosure(
       session.snapshotEvents(),
       (name) => name === wire,

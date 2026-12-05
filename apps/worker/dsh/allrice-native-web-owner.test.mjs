@@ -106,6 +106,14 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
     id: 'native-checkpoint',
     source: { kind: 'compact-checkpoint', compactionId: 'original-compaction' },
   };
+  const selection = {
+    id: 'new-model-notice',
+    source: {
+      kind: 'model-selection',
+      form: 'notice',
+      summary: 'Previous model → New model',
+    },
+  };
   function attempt(...messages) {
     const events = [
       { type: 'turn/start', data: { turn: 1 } },
@@ -151,6 +159,10 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
     expect.objectContaining({ messageId: schedule.id }),
   ]);
   expect(attempt(second, checkpoint, repeat)?.goal?.messageId).toBe(second.id);
+  expect(attempt(userPrompt('human'), schedule, selection)).toMatchObject({
+    prompts: [expect.objectContaining({ requestId: 'human' })],
+    scheduled: [expect.objectContaining({ messageId: schedule.id })],
+  });
   expect(attempt(schedule, { ...checkpoint })).toBeNull();
   expect(attempt(catalog, repeat)).toEqual({
     turn: 2,
