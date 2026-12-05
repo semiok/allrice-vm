@@ -120,7 +120,7 @@ export async function assertAccountTeamReturn(
   await tx`set local statement_timeout = '1500ms'`;
   if (!(await lockTeamTaskEmployee(tx, binding)))
     throw new NativePromptReprepare();
-  await assertDEntryA2WriteOpen(tx, binding);
+  await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true, signal });
   if ((await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch)
     throw new AccountTeamReturnRevoked();
   const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);

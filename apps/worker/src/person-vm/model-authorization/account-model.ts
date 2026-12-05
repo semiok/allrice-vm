@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
+import { z } from 'zod';
 import {
   DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
@@ -26,6 +27,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readDEntryLoginDispatchDeadline,
+  readPersonVmWakeRoster,
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
   type DEntryBusinessRequest,
@@ -85,6 +87,10 @@ function denied(): never {
 }
 
 const modules = createApplicationBuiltinModuleAuthority('worker');
+const enabledTeamPreference = z.looseObject({
+  enabled: z.literal(true),
+  revision: z.int().nonnegative(),
+});
 
 /** Model ingress uses native attempt/recipient proof and the account's A1/A3/A4
  * evidence before passing the same immutable source to A5 and the gateway. */
@@ -94,6 +100,7 @@ export function createProductionAccountModel(
   const firstWrite = new AsyncLocalStorage<{
     attempt: object;
     signal: AbortSignal;
+    teamPreferenceRevision?: number;
   }>();
   const store = createDEntryAccountHostStore(undefined, undefined, {
     requireCutover: true,
@@ -632,12 +639,29 @@ export function createProductionAccountModel(
       }
       return readAttempt(context, signal, tx);
     }
-    function withTeamFirstWrite(
+    async function withTeamFirstWrite(
       signal: AbortSignal,
       write: () => Promise<void>,
     ) {
+      await prepareTeamReturn(signal);
       if (!guest.withNativeAssistantFirstWrite || kind !== 'assistant')
         return write();
+      let teamPreferenceRevision: number | undefined;
+      if (wanted.teamGrantEpoch) {
+        // Guests without the quick preference check need the original live
+        // opening proof under the employee fence.
+        if (!readTeamReturnPreference?.checkReady) return write();
+        const preparing = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+        const raw = await readTeamReturnPreference(
+          teamEmployee.nativeSessionId,
+          wanted.teamGrantEpoch,
+          preparing,
+        );
+        preparing.throwIfAborted();
+        const preference = enabledTeamPreference.safeParse(raw);
+        if (!preference.success) return denied();
+        teamPreferenceRevision = preference.data.revision;
+      }
       return guest.withNativeAssistantFirstWrite(
         address,
         attempt!,
@@ -647,7 +671,10 @@ export function createProductionAccountModel(
           const scope = new AbortController();
           const active = AbortSignal.any([fenced, scope.signal]);
           try {
-            await firstWrite.run({ attempt: attempt!, signal: active }, write);
+            await firstWrite.run(
+              { attempt: attempt!, signal: active, teamPreferenceRevision },
+              write,
+            );
           } finally {
             scope.abort();
           }
@@ -832,7 +859,17 @@ export function createProductionAccountModel(
         retrying = true;
         await getDatabase().begin(async (tx) => {
           await boundBusinessFirstWrite(tx);
-          const assertCurrent = await lockAdmission(signal, tx);
+          const { workspaceId, employeeInstanceId, preset } = teamEmployee;
+          if (
+            !(await readPersonVmWakeRoster(
+              tx,
+              binding,
+              [{ workspaceId, employeeInstanceId, ...preset }],
+              'dispatch',
+            ))
+          )
+            return denied();
+          const assertCurrent = await lockAdmission(signal, tx, false);
           const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
               and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
@@ -864,20 +901,42 @@ export function createProductionAccountModel(
       if (grant !== wanted.teamGrantEpoch) return denied();
       if (tx) {
         if (!(await lockTeamTaskEmployee(tx, teamEmployee))) return denied();
-        // The toggle holds the exclusive side through the native shutdown.
-        // Revalidate the exact recipient after taking the shared side.
-        const current = await recheckAttempt(
-          context,
-          AbortSignal.any([signal, AbortSignal.timeout(1_000)]),
-          tx,
-        );
+        const pinned = firstWrite.getStore();
         if (
-          current?.id !== attempt?.id ||
-          current?.recipient !== wanted.recipient
-        )
-          return denied();
+          pinned?.attempt === attempt &&
+          readTeamReturnPreference?.checkReady
+        ) {
+          const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+          const raw = await readTeamReturnPreference.checkReady(
+            teamEmployee.nativeSessionId,
+            wanted.teamGrantEpoch,
+            checking,
+          );
+          checking.throwIfAborted();
+          if (raw === null) throw new AccountAuthorityLeaseBusy();
+          const preference = enabledTeamPreference.safeParse(raw);
+          if (
+            !preference.success ||
+            preference.data.revision !== pinned.teamPreferenceRevision
+          )
+            return denied();
+        }
+        await assertFirstWriteRecipient(signal, tx);
       }
       signal.throwIfAborted();
+    }
+    async function assertFirstWriteRecipient(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+    ) {
+      const checking = AbortSignal.any([signal, AbortSignal.timeout(1_000)]);
+      const current = await recheckAttempt(context, checking, tx);
+      checking.throwIfAborted();
+      if (
+        current?.id !== attempt?.id ||
+        current?.recipient !== wanted.recipient
+      )
+        return denied();
     }
     async function assertTeamHistory(
       signal: AbortSignal,
@@ -932,10 +991,25 @@ export function createProductionAccountModel(
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertTask(active, tx);
     }
-    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
+    async function lockPluginModelDispatch(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+    ) {
+      const assertCurrent = await assertPluginGrants(signal, tx);
+      if (teamReturnTask && !wanted.teamGrantEpoch)
+        await assertFirstWriteRecipient(signal, tx);
+      return assertCurrent;
+    }
+    async function lockAdmission(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+      modelWrite = true,
+    ) {
       const active = AbortSignal.any([signal, guest.revoked]);
       await lockVocationalAdmission(active, tx);
-      return assertPluginGrants(active, tx);
+      return modelWrite
+        ? lockPluginModelDispatch(active, tx)
+        : assertPluginGrants(active, tx);
     }
     const business = createProductionDEntryBusiness({
       host: binding,
@@ -1034,12 +1108,11 @@ export function createProductionAccountModel(
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
         wanted.subagentGrantEpoch
-          ? assertPluginGrants
+          ? lockPluginModelDispatch
           : undefined,
       withTeamReturnDelivery: teamReturnTask
         ? withTeamReturnDelivery
         : undefined,
-      prepareTeamReturn: teamReturnTask ? prepareTeamReturn : undefined,
       withTeamFirstWrite:
         wanted.teamGrantEpoch || messages || teamReturnTask
           ? withTeamFirstWrite

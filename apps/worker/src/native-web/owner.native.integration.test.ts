@@ -841,7 +841,7 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli).each(['completion', 'cancellation'] as const)(
+it.skipIf(!cli).each(['completion', 'cancellation', 'lost finish'] as const)(
   'rechecks an adopted account model attempt on its original native carrier (%s)',
   { tags: [tag], timeout: 30_000 },
   async (outcome) => {
@@ -852,6 +852,7 @@ it.skipIf(!cli).each(['completion', 'cancellation'] as const)(
     const wire = { follows: 0, proofs: 0 };
     const fallbackEvents: ('follow' | 'empty-proof')[] = [];
     let replaceProof: ((proof: string) => string) | undefined;
+    let dropFinish = 0;
     const createTransport = NativeTransport.nativeWebTransport;
     vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
       (...args) => {
@@ -880,6 +881,10 @@ it.skipIf(!cli).each(['completion', 'cancellation'] as const)(
               purpose?: string;
               action?: string;
             };
+            if (body.action === 'finish-first-write' && dropFinish > 0) {
+              dropFinish -= 1;
+              throw Error('First write finish was lost');
+            }
             const proof = await read(...args);
             if (body.purpose !== 'assistant' || body.action !== undefined)
               return proof;
@@ -1015,7 +1020,9 @@ it.skipIf(!cli).each(['completion', 'cancellation'] as const)(
       await expect(pin(protectedWrite, { ...native })).rejects.toMatchObject({
         code: 'AUTHORIZATION_DENIED',
       });
+      dropFinish = 1;
       await pin(protectedWrite);
+      expect(dropFinish).toBe(0);
       expect(protectedWrite).toHaveBeenCalledOnce();
       expect(wire).toEqual(originalWire);
       replaceProof = (raw) => {
@@ -1097,6 +1104,24 @@ it.skipIf(!cli).each(['completion', 'cancellation'] as const)(
         proofs: before.proofs + 7,
       });
 
+      if (outcome === 'lost finish') {
+        dropFinish = 2;
+        await expect(pin(protectedWrite)).rejects.toThrow(
+          'First write finish was lost',
+        );
+        expect(f.owner.revoked.aborted).toBe(true);
+        resume.resolve();
+        await waitForPromptFact(
+          new Promise<void>((resolve) => {
+            const exited = f.owner.jobExited;
+            if (exited.aborted) resolve();
+            else
+              exited.addEventListener('abort', () => resolve(), { once: true });
+          }),
+          signal,
+        );
+        return;
+      }
       if (outcome === 'cancellation') {
         let settled = false;
         void observer.settled.then(
@@ -1157,8 +1182,15 @@ it.skipIf(!cli).each(['completion', 'cancellation'] as const)(
       });
     } finally {
       resume.resolve();
-      await observer.close();
-      await principal.activity.close();
+      if (outcome === 'lost finish' && f.owner.revoked.aborted) {
+        await Promise.allSettled([
+          observer.close(),
+          principal.activity.close(),
+        ]);
+      } else {
+        await observer.close();
+        await principal.activity.close();
+      }
     }
   },
 );

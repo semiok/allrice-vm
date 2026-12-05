@@ -16,6 +16,7 @@ import {
 import type { PersonVmBinding } from '@allrice/person-vm';
 import { createProductionCodexRuntime } from '../production-codex-runtime.js';
 import type { ReadProductionModelImage } from '../production-model-images.js';
+import type { BusinessTransaction } from '../production-dentry-business.js';
 import {
   accountOpenAiSolHighModelInfo,
   createProductionOpenAiRuntime,
@@ -363,7 +364,11 @@ export async function createProductionModelRouting(
         if (!matches(call)) throw new ModelGatewayError('BINDING_INVALID');
         return providers.get(authorisedRuntime(call).route)!;
       },
-      async assertCurrent(call: ModelCallBinding, signal: AbortSignal) {
+      async assertCurrent(
+        call: ModelCallBinding,
+        signal: AbortSignal,
+        transaction?: BusinessTransaction,
+      ) {
         if (!matches(call)) throw new ModelGatewayError('BINDING_INVALID');
         const selected = call.accountModelSelection;
         const runtime = authorisedRuntime(call);
@@ -375,7 +380,9 @@ export async function createProductionModelRouting(
         )
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
         signal.throwIfAborted();
-        return runtime.assertCurrent(signal);
+        return 'connectionId' in runtime
+          ? runtime.assertCurrent(signal, transaction)
+          : runtime.assertCurrent(signal);
       },
       async guestCatalog(binding: VmOwner, signal: AbortSignal) {
         const active = AbortSignal.any([signal, lifetime, watchStop.signal]);

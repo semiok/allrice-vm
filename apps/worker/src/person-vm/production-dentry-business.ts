@@ -58,16 +58,27 @@ export async function withAccountModelDispatchTransaction(
   scheduled: boolean,
   signal: AbortSignal,
   transaction: AccountDispatchTransaction,
-  dispatch: (transaction: AccountDispatchTransaction) => Promise<void>,
+  dispatch: (
+    transaction: AccountDispatchTransaction,
+    active: AbortSignal,
+  ) => Promise<void>,
 ) {
   signal.throwIfAborted();
-  if (!transaction && scheduled) {
+  if (transaction || !scheduled) return dispatch(transaction, signal);
+  const disconnected = new AbortController();
+  const active = AbortSignal.any([signal, disconnected.signal]);
+  let writer: Promise<void> | undefined;
+  try {
     await getDatabase().begin((tx) => {
-      signal.throwIfAborted();
-      return dispatch(tx);
+      active.throwIfAborted();
+      return (writer = dispatch(tx, active));
     });
-  } else {
-    await dispatch(transaction);
+  } catch (error) {
+    // postgres can report loss of the pinned connection while its callback
+    // is still joining the provider socket.
+    disconnected.abort(error);
+    await Promise.allSettled([writer]);
+    throw error;
   }
 }
 

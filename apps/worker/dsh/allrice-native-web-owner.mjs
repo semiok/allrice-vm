@@ -2925,6 +2925,13 @@ export function applyNativeWebOwner(
                 value.purpose,
               ]);
               const found = modelCalls.get(modelCallKey);
+              if (
+                (value.action === 'begin-first-write' ||
+                  value.action === 'finish-first-write') &&
+                (typeof value.pin !== 'string' ||
+                  !/^[0-9a-f-]{36}$/.test(value.pin))
+              )
+                return new globalThis.Response(null, { status: 404 });
               if (value.action === 'finish-first-write') {
                 if (
                   found &&
@@ -2961,9 +2968,7 @@ export function applyNativeWebOwner(
                   value.recipient !== found.recipient ||
                   found.retiring ||
                   found.firstWrite ||
-                  found.finishedPins.has(value.pin) ||
-                  typeof value.pin !== 'string' ||
-                  !/^[0-9a-f-]{36}$/.test(value.pin)
+                  found.finishedPins.has(value.pin)
                 )
                   return new globalThis.Response(null, { status: 404 });
                 // Native cancellation retires this slot only after this

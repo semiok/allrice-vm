@@ -449,6 +449,8 @@ export async function openNativeWebOwner(input: {
   }
   let disconnected: Promise<void> | undefined;
   let carrierReleased: Promise<void> | undefined;
+  let unconfirmedAccountWrite = false;
+  let unconfirmedWriteStop: Promise<void> | undefined;
   const lost = (
     source:
       | 'websocket'
@@ -456,6 +458,7 @@ export async function openNativeWebOwner(input: {
       | 'native-observation'
       | 'native-exit'
       | 'binding-check'
+      | 'unconfirmed-native-write'
       | 'startup-deadline',
     reason: unknown = new PersonVmError('PROVIDER_FAILED'),
     details?: {
@@ -529,6 +532,31 @@ export async function openNativeWebOwner(input: {
     if (!audit) abortCarrier();
     void disconnected.catch(() => {});
   };
+  function joinUnconfirmedAccountWrite() {
+    if (unconfirmedWriteStop) return unconfirmedWriteStop;
+    const currentJob = job;
+    if (!currentJob) throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const stop = Promise.resolve().then(async () => {
+      if (nativeJobExited) return;
+      await currentJob.cancelAndWait(
+        AbortSignal.timeout(input.cleanupTimeoutMs),
+      );
+      nativeJobExited = true;
+    });
+    unconfirmedWriteStop = stop;
+    void stop.catch(() => {
+      if (unconfirmedWriteStop === stop) unconfirmedWriteStop = undefined;
+    });
+    return stop;
+  }
+  function fenceUnconfirmedAccountWrite(error: unknown) {
+    if (!input.account) return;
+    // A new carrier cannot adopt a Guest with an unjoined native mutation or
+    // a pinned provider write. Stop the exact job, never expire its proof.
+    unconfirmedAccountWrite = true;
+    lost('unconfirmed-native-write', error);
+    if (job) void joinUnconfirmedAccountWrite().catch(() => {});
+  }
   const transport = nativeWebTransport(
     input.launch.auth.origin,
     carrier.signal,
@@ -598,6 +626,7 @@ export async function openNativeWebOwner(input: {
           await Promise.allSettled([starting]);
           // No await between this private stop-fact check and first dispatch.
           if (job && !nativeStopConfirmed && !nativeJobExited) {
+            if (unconfirmedAccountWrite) return joinUnconfirmedAccountWrite();
             await job.cancelAndWait(
               AbortSignal.timeout(input.cleanupTimeoutMs),
             );
@@ -2061,6 +2090,7 @@ export async function openNativeWebOwner(input: {
                 input.cleanupTimeoutMs,
                 (signal) => read(AbortSignal.any([signal, deadline])),
               ).catch((error: unknown) => {
+                fenceUnconfirmedAccountWrite(error);
                 throw new DEntryScheduleJoinUnknown(error);
               })
             : await read(active);
@@ -2386,11 +2416,20 @@ export async function openNativeWebOwner(input: {
         const release = async () => {
           // Even when acquisition lost its reply, finish fences a late
           // arrival. The call cancellation must not cancel this cleanup.
-          const released = await statement(
-            'finish-first-write',
-            AbortSignal.any([signal, AbortSignal.timeout(2_500)]),
-          );
-          if (released !== 'true') throw new PersonVmError('RUNTIME_NOT_READY');
+          for (let attempt = 0; ; attempt++) {
+            try {
+              const released = await statement(
+                'finish-first-write',
+                AbortSignal.any([carrier.signal, AbortSignal.timeout(1_250)]),
+              );
+              if (released === 'true') return;
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            } catch (error) {
+              if (attempt === 0 && !carrier.signal.aborted) continue;
+              fenceUnconfirmedAccountWrite(error);
+              throw error;
+            }
+          }
         };
         await own(
           (async () => {
@@ -2659,6 +2698,12 @@ export async function openNativeWebOwner(input: {
        * known page terminal's local reservation after the control WS is lost.
        * No replacement owner is admitted until this caller returns. */
       async releaseLostAccountCarrier(current: PersonVmBinding) {
+        if (unconfirmedAccountWrite) {
+          if (!sameVmBinding(current, binding))
+            throw new PersonVmError('AUTHORIZATION_DENIED');
+          await joinUnconfirmedAccountWrite();
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        }
         await joinLostAccountCarrier(current);
         if (!principals.holdsTerminal()) return;
         const active = AbortSignal.any([

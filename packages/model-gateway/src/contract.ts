@@ -121,6 +121,7 @@ export interface ModelGatewayAuthority {
     dispatch: (
       transaction?: Sql,
       assertLoginCurrent?: () => void,
+      transactionSignal?: AbortSignal,
     ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;

@@ -1429,10 +1429,14 @@ export function createProductionNativeModelExecution(
             return reject();
         }
       }
-      const assertCallRoute = (call: ModelCallBinding, signal: AbortSignal) =>
+      const assertCallRoute = (
+        call: ModelCallBinding,
+        signal: AbortSignal,
+        transaction?: BusinessTransaction,
+      ) =>
         input.scoped
-          ? input.scoped.assertCurrent(call, signal)
-          : input.assertRouteCurrent(signal);
+          ? input.scoped.assertCurrent(call, signal, transaction)
+          : input.assertRouteCurrent(signal, transaction);
       async function readAuthorizedCall(
         call: ModelCallBinding,
         signal: AbortSignal,
@@ -1447,7 +1451,7 @@ export function createProductionNativeModelExecution(
             JSON.stringify(call) !== JSON.stringify(owned.call)
           )
             return reject();
-          await assertCallRoute(call, active);
+          await assertCallRoute(call, active, transaction);
           if (owned.persisted)
             await assertPersistedExecution(
               call,
@@ -1524,7 +1528,7 @@ export function createProductionNativeModelExecution(
             profile.owner.modelAdapterId !== call.native.profile
           )
             return reject();
-          const route = await assertCallRoute(call, active);
+          const route = await assertCallRoute(call, active, transaction);
           if (owned.scheduled && checkpoint !== 'before-wire') {
             const final = AbortSignal.any([active, route, profile.revoked]);
             await assertOwnerSchedule(
@@ -1566,9 +1570,7 @@ export function createProductionNativeModelExecution(
             if (
               !owned ||
               !account ||
-              (!owned.scheduled &&
-                !account.prepareTeamReturn &&
-                !account.withTeamFirstWrite)
+              (!owned.scheduled && !account.withTeamFirstWrite)
             )
               return send();
             if (
@@ -1586,7 +1588,6 @@ export function createProductionNativeModelExecution(
                 : []),
             ]);
             await account.assertAdmission(current);
-            await account.prepareTeamReturn?.(current);
             const write = () => {
               current.throwIfAborted();
               if (calls.get(call.native.callId) !== owned) return reject();

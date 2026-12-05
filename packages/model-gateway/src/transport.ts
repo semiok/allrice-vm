@@ -365,6 +365,7 @@ export function createMeteredTransport(options: {
     dispatch: (
       transaction?: Sql,
       assertLoginCurrent?: () => void,
+      transactionSignal?: AbortSignal,
     ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
@@ -890,13 +891,16 @@ export function createMeteredTransport(options: {
                   await withContext(
                     wireSignal,
                     authority,
-                    (transaction, assertLoginCurrent) => {
+                    (transaction, assertLoginCurrent, transactionSignal) => {
+                      const active = transactionSignal
+                        ? AbortSignal.any([wireSignal, transactionSignal])
+                        : wireSignal;
                       if (!scheduledWrite)
-                        return writeFirst(wireSignal, assertLoginCurrent);
+                        return writeFirst(active, assertLoginCurrent);
                       if (!options.withScheduledDispatch)
                         throw new ModelGatewayError('AUTHORIZATION_DENIED');
                       return options.withScheduledDispatch(
-                        wireSignal,
+                        active,
                         (active, assertScheduledCurrent) =>
                           writeFirst(
                             active,

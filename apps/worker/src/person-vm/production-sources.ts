@@ -249,6 +249,7 @@ export function createProductionPersonVmSources(
                   transaction: Parameters<
                     typeof withDEntryAccountFirstModelDispatch
                   >[4],
+                  active: AbortSignal,
                 ) => {
                   const write = (
                     tx: Parameters<
@@ -258,19 +259,22 @@ export function createProductionPersonVmSources(
                     withDEntryAccountFirstModelDispatch(
                       call.native.scheduledOnly ? undefined : call.context,
                       target,
-                      signal,
-                      (assertLoginCurrent) =>
-                        send(
-                          transaction as Parameters<typeof send>[0],
-                          assertLoginCurrent,
-                        ),
+                      active,
+                      (assertLoginCurrent) => {
+                        const borrowed = transaction as Parameters<
+                          typeof send
+                        >[0];
+                        if (active === signal)
+                          return send(borrowed, assertLoginCurrent);
+                        return send(borrowed, assertLoginCurrent, active);
+                      },
                       tx,
                       call.native.scheduledMessageIds
                         ? undefined
                         : transaction
                           ? execution.authority.teamModelDispatchGuard?.(
                               call,
-                              signal,
+                              active,
                             )
                           : (locked) => {
                               if (!execution.authority.lockAccountExecution)
@@ -279,7 +283,7 @@ export function createProductionPersonVmSources(
                                 );
                               return execution.authority.lockAccountExecution(
                                 call,
-                                signal,
+                                active,
                                 locked,
                               );
                             },
@@ -293,7 +297,7 @@ export function createProductionPersonVmSources(
                     return withDEntryAccountModelPoolDispatch(
                       target,
                       { ...call.accountModelSelection, model: call.model },
-                      signal,
+                      active,
                       write,
                       transaction,
                     );
@@ -312,7 +316,7 @@ export function createProductionPersonVmSources(
                         requestedEffort ??
                         accountModels.reasoningEffort,
                     },
-                    signal,
+                    active,
                     write,
                     transaction,
                   );
