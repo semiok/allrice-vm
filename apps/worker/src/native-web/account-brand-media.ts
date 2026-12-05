@@ -10,7 +10,7 @@ import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import {
-  projectedBrandCompactions,
+  projectedBrandRequests,
   readAccountToolDisclosure,
   type AccountToolDisclosure,
 } from './account-capabilities/tool-disclosure.js';
@@ -456,8 +456,7 @@ export function createAccountBrandMedia(
             : undefined,
         },
       );
-      if (history && request.purpose === 'compaction')
-        projectedBrandCompactions.add(projected);
+      if (history && !admitted) projectedBrandRequests.add(projected);
       return {
         request: projected,
         ...(admitted && { grant: admitted.grant }),
@@ -516,8 +515,11 @@ export function projectAccountBrandMediaRequest(
         const isBrandCall = (call: (typeof calls)[number]) =>
           toolNames.includes(call.name) ||
           isBrandSkillCall(call.name, call.arguments, skillName);
-        const afterBrandCall = brandHistory;
-        brandHistory ||= calls.some(isBrandCall);
+        const projected =
+          message.id && projection.disclosure?.projectedReplies.has(message.id);
+        const afterBrandCall = !projected && brandHistory;
+        brandHistory =
+          !projected && (afterBrandCall || calls.some(isBrandCall));
         if (allowHistory) return [message];
         const ordinary = calls.filter((call) => {
           // Any later model step can carry a prior result into a tool.

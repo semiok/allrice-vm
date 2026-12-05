@@ -11,8 +11,8 @@ export type AccountToolDisclosure = Readonly<{
 
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
-export const accountDisclosurePolicy = 1;
-export const projectedBrandCompactions = new WeakSet<GenerateOptions>();
+export const accountDisclosurePolicy = 2;
+export const projectedBrandRequests = new WeakSet<GenerateOptions>();
 
 export function isNativeCompactionRecord(
   event: Extract<SessionEvent, { type: 'user/message' }>,
@@ -55,9 +55,6 @@ export function readAccountToolDisclosure(
     | undefined;
   let afterRestrictedCall: boolean = false;
   let firstInput = true;
-  let humanInput = false;
-  let automation: 'schedule' | 'goal' | undefined;
-  let memoryOffered = false;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
     restrictedSequences.add(sequence);
@@ -77,27 +74,19 @@ export function readAccountToolDisclosure(
     ) {
       const { phase, anchor, protectedKinds, disclosurePolicy } =
         pluginEvent.data as Record<string, unknown>;
-      if (
+      const projected =
         disclosurePolicy === accountDisclosurePolicy &&
         Array.isArray(protectedKinds) &&
-        protectedKinds.includes(kind)
-      ) {
-        if (
-          phase === 'compaction' &&
-          compacting &&
-          anchor === compacting.anchor
-        )
-          compacting.projected = true;
-        if (phase === 'assistant' && step && anchor === step.anchor)
-          step.projected = true;
-      }
+        protectedKinds.includes(kind);
+      if (phase === 'compaction' && compacting && anchor === compacting.anchor)
+        compacting.projected = projected;
+      if (phase === 'assistant' && step && anchor === step.anchor)
+        step.projected = projected;
     }
     switch (event.type) {
       case 'turn/start':
         firstInput = true;
         afterRestrictedCall = false;
-        humanInput = false;
-        automation = undefined;
         step = undefined;
         calls.clear();
         break;
@@ -113,14 +102,8 @@ export function readAccountToolDisclosure(
       case 'turn/end':
         step = undefined;
         break;
-      case 'request/header':
-        memoryOffered = Boolean(
-          event.data.header.tools?.some(
-            ({ name }) =>
-              name === 'mcp__allrice__memory_read' ||
-              name === 'mcp__allrice__memory_remember',
-          ),
-        );
+      case 'assistant/attempt':
+        if (step) step.projected = false;
         break;
       case 'compaction/start':
         compacting = {
@@ -143,20 +126,11 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
-        if (source.kind === 'user') {
-          humanInput = true;
-          if (
-            kind === 'goal' ||
-            (firstInput && kind === 'human-tools' && restrictedSequences.size)
-          )
-            afterRestrictedCall = true;
-          firstInput = false;
-        } else if (inputKind === 'schedule' || inputKind === 'goal') {
-          automation = inputKind;
+        if (inputKind === 'schedule' || inputKind === 'goal') {
           if (firstInput) boundaries.add(id);
           firstInput = false;
         } else if (
-          ['agent-message', 'subagent-settled'].includes(source.kind)
+          ['user', 'agent-message', 'subagent-settled'].includes(inputKind)
         ) {
           firstInput = false;
         } else if (source.kind === 'compact-checkpoint') {
@@ -203,17 +177,10 @@ export function readAccountToolDisclosure(
           projectedReplies.add(id);
           proof.projected = false;
         }
-        // Older automation had access to earlier input. A real projected
-        // dispatch establishes that this reply did not receive that history.
+        // Older model calls can have received Host memory without a native
+        // tool call. Brand information can be repeated after its first read.
         const derived: boolean =
-          !proof &&
-          (afterRestrictedCall ||
-            (kind === 'human-tools' &&
-              humanInput &&
-              (memoryOffered || automation === 'schedule')) ||
-            (kind !== 'brand-media' &&
-              automation !== undefined &&
-              restrictedSequences.size > 0));
+          !proof && (kind !== 'brand-media' || restrictedSequences.size > 0);
         if (derived) hide(id, event.seq);
         calls.clear();
         let restricted = false;

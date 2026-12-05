@@ -557,14 +557,28 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
     session.append('turn/start', { turn: 3 });
     session.append('user/message', goal, append);
     const reminderEvent = session.append('user/message', priorReminder, append);
-    const current = addAssistant(currentCall, 3, 1);
-    const currentResult = addResult('get_goal', 'Current outcome', 3, 1);
+    const legacyBrandReply = createAssistantMessage({
+      source: { provider: 'openai', model: 'placeholder' },
+      content: [{ type: 'text', text: secret }],
+    });
+    const legacy = addAssistant(legacyBrandReply, 3, 1);
+    const step = session.append('step/start', { turn: 3, step: 2 });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: step.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      protectedKinds: ['brand-media'],
+    });
+    const current = addAssistant(currentCall, 3, 2);
+    const currentResult = addResult('get_goal', 'Current outcome', 3, 2);
     session.append('user/message', currentReminder, append);
+    session.append('step/end', { turn: 3, step: 2 });
     compact(
       ordinaryCheckpoint,
       CompactionId('ordinary'),
       3,
-      [reminderEvent.seq, current.seq, currentResult.seq],
+      [reminderEvent.seq, legacy.seq, current.seq, currentResult.seq],
       'model',
     );
     expect(
@@ -589,6 +603,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
             priorReply,
             goal,
             priorReminder,
+            legacyBrandReply,
             ordinaryCheckpoint,
             currentReminder,
           ],

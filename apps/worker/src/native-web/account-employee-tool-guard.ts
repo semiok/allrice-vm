@@ -54,7 +54,7 @@ import {
 import type { ReadAccountToolLease } from './account-capabilities/team-lease.js';
 import {
   accountDisclosurePolicy,
-  projectedBrandCompactions,
+  projectedBrandRequests,
   readAccountToolDisclosure,
   type AccountToolDisclosure,
   type DisclosureKind,
@@ -2185,11 +2185,10 @@ export function installAccountEmployeeToolGuard(
               protectedKinds.push('human-tools');
               if (protectGoalHistory) protectedKinds.push('goal');
             }
-            if (
-              request.purpose === 'compaction' &&
-              projectedBrandCompactions.has(final)
-            )
+            if (projectedBrandRequests.has(final))
               protectedKinds.push('brand-media');
+            const recordDisclosure =
+              protectedKinds.length > 0 || request.purpose === 'compaction';
             const teamTools =
               active && finalTeam?.length
                 ? {
@@ -2210,7 +2209,7 @@ export function installAccountEmployeeToolGuard(
               !admittedHistory?.subagentEpoch &&
               !teamTools &&
               !subagentTools &&
-              !protectedKinds.length
+              !recordDisclosure
             )
               return;
             const record = history.prove(
@@ -2222,7 +2221,7 @@ export function installAccountEmployeeToolGuard(
             if (record)
               options.appendAccountHistory?.(
                 session,
-                record.phase !== 'relay' && protectedKinds.length
+                record.phase !== 'relay' && recordDisclosure
                   ? {
                       ...record,
                       protectedKinds,

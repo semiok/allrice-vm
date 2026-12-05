@@ -223,17 +223,19 @@ it.each(['schedule', 'human'] as const)(
           content: [{ type: 'text', text: 'Scheduled check' }],
         });
       }
-      function acceptMixedInputs() {
+      function acceptMixedInputs(beforeSecond?: () => void) {
         const human = createUserMessage({
           source: { kind: 'user' },
           content: [{ type: 'text', text: 'Continue with the report' }],
         });
         const scheduled = reminder();
-        for (const input of first === 'schedule'
-          ? [scheduled, human]
-          : [human, scheduled]) {
-          session.append('user/message', input, append);
-        }
+        const [initial, next] =
+          first === 'schedule'
+            ? ([scheduled, human] as const)
+            : ([human, scheduled] as const);
+        session.append('user/message', initial, append);
+        beforeSecond?.();
+        session.append('user/message', next, append);
       }
       function projectedStep(
         turn: number,
@@ -257,11 +259,23 @@ it.each(['schedule', 'human'] as const)(
         source: { provider: 'openai', model: 'fixture' },
         content: [{ type: 'text', text: 'Independent automatic result' }],
       });
+      const legacyInitialReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          { type: 'text', text: 'First unsealed reply from Host context' },
+        ],
+      });
       session.append('turn/start', { turn: 1 });
-      acceptMixedInputs();
+      acceptMixedInputs(() => {
+        session.append(
+          'assistant/message',
+          { message: legacyInitialReply, turn: 1, step: 1, stream: [] },
+          append,
+        );
+      });
       const original = session.append(
         'assistant/message',
-        { message: reply, turn: 1, step: 1, stream: [] },
+        { message: reply, turn: 1, step: 2, stream: [] },
         append,
       );
       const compactionId = CompactionId('legacy-mixed');
@@ -318,7 +332,8 @@ it.each(['schedule', 'human'] as const)(
           { type: 'text', text: 'Follows the earlier memory-derived note' },
         ],
       });
-      session.append('step/start', { turn: 2, step: 1 });
+      projectedStep(2, 1, ['goal', 'human-tools']);
+      session.append('assistant/attempt', { turn: 2, step: 1, stream: [] });
       session.append(
         'assistant/message',
         { message: oldGoalReply, turn: 2, step: 1, stream: [] },
@@ -337,7 +352,14 @@ it.each(['schedule', 'human'] as const)(
       for (const kind of ['goal', 'human-tools'] as const) {
         expect(
           readAccountToolDisclosure(prior, () => false, kind).hidden,
-        ).toEqual(new Set([reply.id, checkpoint.id, oldGoalReply.id]));
+        ).toEqual(
+          new Set([
+            legacyInitialReply.id,
+            reply.id,
+            checkpoint.id,
+            oldGoalReply.id,
+          ]),
+        );
       }
       session.append('turn/start', { turn: 3 });
       acceptMixedInputs();
