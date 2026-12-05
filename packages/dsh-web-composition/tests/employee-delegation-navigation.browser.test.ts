@@ -721,8 +721,27 @@ async function assertTeamRestored(
   const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
   const menu = page.getByRole('dialog', { name: '智能体团队' });
   const show = async (name: string) => {
-    await trigger.click();
-    await menu.getByRole('button', { name: new RegExp('^' + name) }).click();
+    const before = reads.sources.length;
+    try {
+      await trigger.waitFor();
+      // This case tests the restored history and roster. The sidebar case
+      // exercises hover and pointer activation independently.
+      await trigger.press('Enter');
+      await menu.getByRole('button', { name: new RegExp('^' + name) }).click();
+    } catch (cause) {
+      throw Error(
+        JSON.stringify({
+          member: name,
+          expanded: await trigger.evaluateAll((buttons) =>
+            buttons.map((button) => button.getAttribute('aria-expanded')),
+          ),
+          menu: await menu.allTextContents(),
+          rosterReads: reads.sources.length - before,
+        }),
+        { cause },
+      );
+    }
+    await menu.waitFor({ state: 'hidden' });
   };
   const closeMenu = async () => {
     await trigger.press('Escape');
@@ -773,6 +792,10 @@ async function assertTeamRestored(
       first.threadId,
     );
     await expect.poll(() => editor.textContent()).toBe(draft);
+    await page.waitForFunction(
+      (id) => window.__delegationNavigation.isSessionOpen(id),
+      first.nativeSessionId,
+    );
   };
   await editor.fill(draft);
 
