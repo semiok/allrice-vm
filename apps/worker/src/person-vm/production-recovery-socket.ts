@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { chmod, mkdtemp, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -5,6 +6,7 @@ import { join } from 'node:path';
 import type { RequestContext } from '@allrice/contracts';
 import type { authenticateSession } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
+import { ProductionAccountDiskPoolPauseFailed } from './production-disk-preprovision.js';
 
 export type ProductionShutdownStatus = Readonly<{
   bootId: string;
@@ -16,16 +18,30 @@ export type ProductionShutdownStatus = Readonly<{
     | Readonly<{ state: 'deferred' | 'drain-failed'; reason: string }>
   );
 
+export function productionMaintenanceFailureCode(
+  error: unknown,
+  fallback: string,
+) {
+  if (error instanceof ProductionAccountDiskPoolPauseFailed)
+    return 'PREPROVISION_PAUSE';
+  return error instanceof PersonVmError ? error.code : fallback;
+}
+
 export async function openProductionRecoverySocket(input: {
   authenticate: typeof authenticateSession;
   recover(context: RequestContext, signal: AbortSignal): Promise<number>;
   pending(): boolean;
   upgrade?: {
     bootId: string;
-    authenticate(token: string): Promise<RequestContext | null>;
+    authenticate(
+      token: string,
+      signal?: AbortSignal,
+    ): Promise<RequestContext | null>;
+    drainTimeoutMs?: number;
     drain(
       context: RequestContext,
       signal: AbortSignal,
+      onAuthorized?: () => void,
     ): Promise<Readonly<{ stopped: number; expiresAt: string }>>;
     claimShutdown?(
       context: RequestContext,
@@ -71,8 +87,15 @@ export async function openProductionRecoverySocket(input: {
       request.headers.authorization?.match(/^Bearer ([^\s]+)$/)?.[1];
     const disconnected = new AbortController();
     response.once('close', () => disconnected.abort());
+    const deadline =
+      !claim && upgrade?.drainTimeoutMs !== undefined
+        ? AbortSignal.timeout(upgrade.drainTimeoutMs)
+        : undefined;
+    const active = deadline
+      ? AbortSignal.any([disconnected.signal, deadline])
+      : disconnected.signal;
     function writeStatus(status: number, value?: object) {
-      if (response.destroyed) return;
+      if (response.destroyed || response.writableEnded) return;
       response
         .writeHead(status, {
           'cache-control': 'no-store',
@@ -81,16 +104,27 @@ export async function openProductionRecoverySocket(input: {
         })
         .end(value && JSON.stringify(value));
     }
+    // Both authentication reads stay owned until they settle. Bound their
+    // reply and prevent a late result from starting maintenance.
+    const waitingForAuth =
+      deadline &&
+      addAbortListener(deadline, () =>
+        writeStatus(409, { code: 'DRAIN_AUTH_TIMEOUT' }),
+      );
+    const onAuthorized = () => waitingForAuth?.[Symbol.dispose]();
     const work = (async () => {
       const context = token
-        ? await ((shutdown ?? upgrade)?.authenticate(token) ??
+        ? await (shutdown?.authenticate(token) ??
+            (deadline
+              ? upgrade?.authenticate(token, active)
+              : upgrade?.authenticate(token)) ??
             input.authenticate(token))
         : null;
+      active.throwIfAborted();
       if (!context) {
         writeStatus(401);
         return;
       }
-      disconnected.signal.throwIfAborted();
       if (upgrade) {
         if (request.headers['x-allrice-worker-boot'] !== upgrade.bootId) {
           writeStatus(409, { code: 'WORKER_BOOT_MISMATCH' });
@@ -114,11 +148,16 @@ export async function openProductionRecoverySocket(input: {
             setImmediate(shutdown);
             return;
           }
-          const drained = await upgrade.drain(context, disconnected.signal);
+          const drained = deadline
+            ? await upgrade.drain(context, active, onAuthorized)
+            : await upgrade.drain(context, active);
+          deadline?.throwIfAborted();
           writeStatus(200, { ...drained, bootId: upgrade.bootId });
         } catch (error) {
-          const code =
-            error instanceof PersonVmError ? error.code : 'DRAIN_UNCONFIRMED';
+          const code = productionMaintenanceFailureCode(
+            error,
+            'DRAIN_UNCONFIRMED',
+          );
           console.warn('[MET-273] upgrade drain declined', {
             requestId: context.requestId,
             code,
@@ -134,7 +173,9 @@ export async function openProductionRecoverySocket(input: {
         const released = await input.recover(context, disconnected.signal);
         writeStatus(200, { released });
       }
-    })().catch(() => writeStatus(shutdown ? 403 : 409));
+    })()
+      .catch(() => writeStatus(shutdown ? 403 : 409))
+      .finally(onAuthorized);
     requests.add(work);
     function settled() {
       requests.delete(work);

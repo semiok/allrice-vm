@@ -54,6 +54,7 @@ import {
   type ManagedHostService,
 } from '@allrice/egress-gateway';
 import {
+  MacosPersonVmDiskPool,
   PersonVmError,
   PersonVmDiskPool,
   PersonVmService,
@@ -113,6 +114,7 @@ import {
   createProductionPersonVmAuthority,
 } from './production-authority.js';
 import {
+  ProductionAccountDiskPoolPauseFailed,
   startProductionAccountDiskPoolRefill,
   startProductionDiskPreprovision,
 } from './production-disk-preprovision.js';
@@ -249,6 +251,7 @@ const UPGRADE_WAIT_MS = 120_000;
 type UpgradeDrainReceipt = Readonly<{ stopped: number; expiresAt: string }>;
 
 export interface ProductionPersonVmHost {
+  readonly upgradeDrainTimeoutMs?: number;
   recoveryState(): 'host-ready' | 'wake-ready' | 'drain-required';
   prepareStopWithWake(
     request: PersonVmWakePreparation,
@@ -266,6 +269,7 @@ export interface ProductionPersonVmHost {
   drainForUpgrade(
     context: RequestContext,
     signal: AbortSignal,
+    onAuthorized?: () => void,
   ): Promise<UpgradeDrainReceipt>;
   close(): Promise<void>;
   modelOwnerMaintenancePending(): boolean;
@@ -1901,10 +1905,21 @@ export function createProductionPersonVmHost(input: {
         }
       }).catch(() => {}); // Host close aborts and joins the inventory loop.
       const { disk } = providers.configuration;
-      if (accountWorkbench && disk.preprovision?.enabled) {
+      if (accountWorkbench) {
+        const refillProofLocks = store.diskPoolLocks(diskRoot, {
+          cancelReadOnAbort: true,
+        });
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
-          refill: (signal) => diskPool.refill(signal),
+          refill: (signal) => diskPool.refill(signal, { lane: 'account' }),
+          inForeground: (work) => diskPool.inForeground(work),
+          checkRefillSettled: (signal) =>
+            diskPool.checkRefillSettled(
+              signal,
+              (slots, active) =>
+                MacosPersonVmDiskPool.verifyStockInventory(disk, slots, active),
+              refillProofLocks,
+            ),
           observe: (event) =>
             console.warn('[person-vm.account-disk-pool]', event),
         });
@@ -1928,6 +1943,14 @@ export function createProductionPersonVmHost(input: {
             console.warn('[person-vm.disk-preprovision]', event),
         });
       }
+      async function pauseAccountDiskPool(signal: AbortSignal) {
+        if (!accountDiskPool) return;
+        try {
+          await accountDiskPool.pause(signal);
+        } catch (cause) {
+          throw new ProductionAccountDiskPoolPauseFailed(cause);
+        }
+      }
       if (providers.configuration.native.readonlyDshRuntimeDisk) {
         const native = providers.native;
         void own(async () => {
@@ -1945,6 +1968,7 @@ export function createProductionPersonVmHost(input: {
         });
       }
       return Object.freeze({
+        ...(accountWorkbench && { upgradeDrainTimeoutMs: UPGRADE_WAIT_MS }),
         recoveryState: () =>
           upgradeDrainRequested
             ? 'drain-required'
@@ -1964,8 +1988,16 @@ export function createProductionPersonVmHost(input: {
             } as const;
           return scheduledWake.prepareStopWithWake(request, active);
         },
-        async drainForUpgrade(context: RequestContext, signal: AbortSignal) {
-          const active = AbortSignal.any([signal, lifetime]);
+        async drainForUpgrade(
+          context: RequestContext,
+          signal: AbortSignal,
+          onAuthorized?: () => void,
+        ) {
+          const active = AbortSignal.any([
+            signal,
+            lifetime,
+            ...(accountWorkbench ? [AbortSignal.timeout(UPGRADE_WAIT_MS)] : []),
+          ]);
           active.throwIfAborted();
           const authorize = async (current: AbortSignal) => {
             current.throwIfAborted();
@@ -1984,6 +2016,8 @@ export function createProductionPersonVmHost(input: {
             current.throwIfAborted();
           };
           await authorize(active);
+          active.throwIfAborted();
+          onAuthorized?.();
           if (upgradeDraining || shutdownChecking || gracefulStop)
             throw new PersonVmError('LEASE_CONFLICT');
           if (upgradeDrained) {
@@ -2026,15 +2060,14 @@ export function createProductionPersonVmHost(input: {
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(active);
             await scheduledWake?.pause(active);
-            await accountDiskPool?.pause(active);
+            await pauseAccountDiskPool(active);
             // Join an already claimed wake before fencing the next startup.
             // The new gate must not strand a claim staged in the next epoch.
             reopen = vm.fenceWorkerStartup();
             await assertNoCommittedWake(active);
-            const deadline = AbortSignal.any([
-              active,
-              AbortSignal.timeout(UPGRADE_WAIT_MS),
-            ]);
+            const deadline = accountWorkbench
+              ? active
+              : AbortSignal.any([active, AbortSignal.timeout(UPGRADE_WAIT_MS)]);
             let candidates = await store.listUpgradeCandidates(deadline);
             while (
               candidates.some(
@@ -2304,7 +2337,7 @@ export function createProductionPersonVmHost(input: {
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(signal);
             await scheduledWake?.pause(signal);
-            await accountDiskPool?.pause(signal);
+            await pauseAccountDiskPool(signal);
             signal.throwIfAborted();
             // The current wake may already own the next epoch. Let it join
             // before closing the startup path it still needs.

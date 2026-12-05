@@ -1281,6 +1281,32 @@ it('retires a full obsolete generation and refills all three slots with exact in
   expect(f.platform.binds[0]).toMatchObject({ source: currentSource });
 });
 
+it('keeps ready stock if pause begins after the retirement record is staged', async () => {
+  const f = await fixture();
+  await f.pool.refill(signal());
+  const before = (await f.ledger.read(signal())).slots;
+  const disks = [...f.platform.disks];
+  const rotated = f.newPool(true, 'new@digest/manifest');
+  const resume = gate();
+  let foreground: Promise<void> | undefined;
+  faults.afterLedgerFileSync = () => {
+    foreground ??= rotated.inForeground(() => resume.promise);
+  };
+  try {
+    await expect(rotated.refill(signal(), { lane: 'account' })).resolves.toBe(
+      'retry',
+    );
+    expect(foreground).toBeDefined();
+    expect((await f.ledger.read(signal())).slots).toEqual(before);
+    expect([...f.platform.disks]).toEqual(disks);
+    expect(f.platform.destroyed).toEqual([]);
+  } finally {
+    resume.release();
+    await foreground;
+    faults.afterLedgerFileSync = undefined;
+  }
+});
+
 it('finishes an elected idle retirement when shutdown arrives after its durable append', async () => {
   const f = await fixture();
   await f.pool.refill(signal());

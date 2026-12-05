@@ -60,6 +60,16 @@ function incomplete(cause?: unknown): never {
   throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
 }
 
+function stockInspectionError(cause: unknown, signal: AbortSignal): unknown {
+  if (cause instanceof PersonVmError && cause.code === 'CLEANUP_INCOMPLETE') {
+    // A read rejected before starting physical work can be retried after repair.
+    // Preserve the deadline and leave physical/SQL cleanup to its owner.
+    signal.throwIfAborted();
+    return new Error('Disk pool inventory could not be verified', { cause });
+  }
+  return cause;
+}
+
 /** A historical owner blocks a replacement before any new disk work starts. */
 export class DiskPoolPredecessorUnverified extends PersonVmError {
   constructor() {
@@ -85,6 +95,8 @@ const unsettledFill = (entry: DiskPoolRecord | null) =>
   entry?.state === 'filling' ||
   entry?.state === 'retiring' ||
   (entry?.state === 'quarantined' && entry.reason === 'cleanup-unconfirmed');
+const unsettledAccountStock = (entry: DiskPoolRecord | null) =>
+  entry?.state === 'quarantined' || unsettledFill(entry);
 
 /** Storage policy only. Call claim and person-specific reads under the existing
  * per-person lease. The inventory lane is always acquired after that lease.
@@ -353,8 +365,10 @@ export class PersonVmDiskPool {
   private async capacity(
     signal: AbortSignal,
     options: PersonVmDiskPoolOptions,
+    { retryPreflightErrors = false } = {},
   ) {
-    let { slots } = await this.ledger.read(signal);
+    const readLedger = () => this.readStockLedger(signal, retryPreflightErrors);
+    let { slots } = await readLedger();
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const inventory = slots.flatMap(({ entry }) =>
         !entry || vacant(entry)
@@ -370,14 +384,17 @@ export class PersonVmDiskPool {
             ],
       );
       let measured: DiskPoolCapacity | undefined;
-      let mismatch: unknown;
+      let mismatch: DiskPoolInventoryMismatch | undefined;
       try {
         measured = await options.platform.readCapacity(inventory, signal);
-      } catch (error) {
-        if (!(error instanceof DiskPoolInventoryMismatch)) throw error;
-        mismatch = error;
+      } catch (cause) {
+        if (!(cause instanceof DiskPoolInventoryMismatch))
+          throw retryPreflightErrors
+            ? stockInspectionError(cause, signal)
+            : cause;
+        mismatch = cause;
       }
-      const latest = (await this.ledger.read(signal)).slots;
+      const latest = (await readLedger()).slots;
       if (
         latest.every((slot, index) => slot.revision === slots[index]?.revision)
       ) {
@@ -385,8 +402,10 @@ export class PersonVmDiskPool {
           !measured ||
           measured.availableBytes < 0n ||
           measured.allocatedBytes < 0n
-        )
+        ) {
+          if (retryPreflightErrors && mismatch) throw mismatch;
           incomplete(mismatch);
+        }
         return measured;
       }
       slots = latest;
@@ -423,11 +442,12 @@ export class PersonVmDiskPool {
     entry: DiskPoolRecord,
     fill: DiskPoolLock,
     signal: AbortSignal,
+    beforeLink?: () => Promise<void>,
   ) {
     return this.inventory(signal, async (lock) => {
       await fill.assertOwned();
       await lock.assertOwned();
-      await this.ledger.append(slot, entry, lock.signal);
+      await this.ledger.append(slot, entry, lock.signal, beforeLink);
       return { ...slot, entry, revision: slot.revision + 1 };
     });
   }
@@ -448,6 +468,13 @@ export class PersonVmDiskPool {
       { ...stock, state: 'retiring', reason },
       fill,
       fill.ownerSignal,
+      reason === 'source-changed'
+        ? () => {
+            signal.throwIfAborted();
+            if (this.foreground) throw new DiskPoolForegroundDeferred();
+            return Promise.resolve();
+          }
+        : undefined,
     );
     try {
       // A later owner cannot reissue a retiring slot whose actual deletion did
@@ -476,6 +503,7 @@ export class PersonVmDiskPool {
     fill: DiskPoolLock,
     options: PersonVmDiskPoolOptions,
     foregroundStarting: () => Promise<boolean>,
+    retryPreflightErrors: boolean,
   ) {
     const entry = reservation.entry!;
     const active = fill.signal;
@@ -502,7 +530,9 @@ export class PersonVmDiskPool {
       active.throwIfAborted();
     };
     try {
-      const check = await this.capacity(active, options);
+      const check = await this.capacity(active, options, {
+        retryPreflightErrors,
+      });
       await checkpoint();
       if (check.availableBytes < minimumFreeBytes + reserveBytes)
         throw new DiskPoolBudgetExceeded(check);
@@ -683,9 +713,54 @@ export class PersonVmDiskPool {
     return 'continue' as const;
   }
 
-  async refill(signal: AbortSignal): Promise<DiskPoolRefill> {
+  private async readStockLedger(
+    signal: AbortSignal,
+    retryPreflightErrors: boolean,
+  ) {
+    try {
+      return await this.ledger.read(signal);
+    } catch (cause) {
+      throw retryPreflightErrors ? stockInspectionError(cause, signal) : cause;
+    }
+  }
+
+  /** Confirm the durable stock state after the local refill loop is paused. */
+  async checkRefillSettled(
+    signal: AbortSignal,
+    verifyInventory: (
+      slots: readonly DiskPoolSlot[],
+      signal: AbortSignal,
+    ) => Promise<boolean>,
+    locks = this.locks,
+  ) {
+    const settled = await locks.withLock('fill', signal, async (fill) => {
+      const { slots } = await this.readStockLedger(fill.signal, true);
+      if (slots.some(({ entry }) => unsettledAccountStock(entry))) return false;
+      const confirmed = await verifyInventory(slots, fill.signal).catch(
+        (cause: unknown) => {
+          throw stockInspectionError(cause, fill.signal);
+        },
+      );
+      if (!confirmed) return false;
+      // A concurrent claim can move the anonymous image while we read it.
+      const latest = (await this.readStockLedger(fill.signal, true)).slots;
+      await fill.assertOwned();
+      return latest.every(
+        (slot, index) => slot.revision === slots[index]?.revision,
+      );
+    });
+    return settled === true;
+  }
+
+  async refill(
+    signal: AbortSignal,
+    { lane = 'employee' }: { lane?: 'employee' | 'account' } = {},
+  ): Promise<DiskPoolRefill> {
     const options = this.options;
     if (!options) return 'settled';
+    const retryPreflightErrors = lane === 'account';
+    const unsettledStock =
+      lane === 'account' ? unsettledAccountStock : unsettledFill;
     const delayed = () => {
       this.observe({ event: 'foreground-deferred' });
       return 'retry' as const;
@@ -698,9 +773,14 @@ export class PersonVmDiskPool {
       async (fill) => {
         const active = fill.signal;
         const foregroundStarting = async () =>
-          this.foreground > 0 || (await fill.foregroundStarting());
-        const snapshot = await this.ledger.read(active);
-        if (snapshot.slots.some(({ entry }) => unsettledFill(entry))) {
+          this.foreground > 0 ||
+          (await fill.foregroundStarting()) ||
+          this.foreground > 0;
+        const snapshot = await this.readStockLedger(
+          active,
+          retryPreflightErrors,
+        );
+        if (snapshot.slots.some(({ entry }) => unsettledStock(entry))) {
           this.observe({ event: 'interrupted-fill' });
           return 'retry';
         }
@@ -712,7 +792,7 @@ export class PersonVmDiskPool {
         );
         const capacity =
           options.targetReadyDisks !== undefined && ready.length
-            ? await this.capacity(active, options)
+            ? await this.capacity(active, options, { retryPreflightErrors })
             : undefined;
         if (
           capacity &&
@@ -761,13 +841,15 @@ export class PersonVmDiskPool {
             if (excess || ready.length - 1 >= target) return 'continue';
           }
           const initial =
-            (!retire && capacity) || (await this.capacity(active, options));
+            (!retire && capacity) ||
+            (await this.capacity(active, options, { retryPreflightErrors }));
           if (
             initial.availableBytes <
             options.minimumFreeBytes + options.reserveBytes
           )
             throw new DiskPoolBudgetExceeded(initial);
         } catch (error) {
+          if (error instanceof DiskPoolForegroundDeferred) return delayed();
           if (!(error instanceof DiskPoolBudgetExceeded)) throw error;
           this.capacityDeferred(error.capacity);
           return 'retry';
@@ -779,9 +861,12 @@ export class PersonVmDiskPool {
           active,
           async (lock) => {
             if (this.foreground) return null;
-            const { slots } = await this.ledger.read(lock.signal);
+            const { slots } = await this.readStockLedger(
+              lock.signal,
+              retryPreflightErrors,
+            );
             if (this.foreground) return null;
-            if (slots.some(({ entry }) => unsettledFill(entry))) {
+            if (slots.some(({ entry }) => unsettledStock(entry))) {
               this.observe({ event: 'interrupted-fill' });
               return null;
             }
@@ -830,6 +915,7 @@ export class PersonVmDiskPool {
             fill,
             options,
             foregroundStarting,
+            retryPreflightErrors,
           );
         return this.foreground ? delayed() : 'retry';
       },

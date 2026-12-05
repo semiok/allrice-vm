@@ -68,11 +68,19 @@ function vmError<Code extends PersonVmError['code']>(
   return error instanceof PersonVmError && error.code === code;
 }
 
+export class ProductionAccountDiskPoolPauseFailed extends PersonVmError {
+  constructor(cause: unknown) {
+    super('CLEANUP_INCOMPLETE', { cause });
+  }
+}
+
 /** Stock for the first account open is anonymous. Refill needs no employee
  * roster, personal lease, or authority LISTEN connection. */
 export function startProductionAccountDiskPoolRefill(input: {
   lifetime: AbortSignal;
   refill(signal: AbortSignal): Promise<DiskPoolRefill>;
+  inForeground(work: () => Promise<DiskPoolRefill>): Promise<DiskPoolRefill>;
+  checkRefillSettled(signal: AbortSignal): Promise<boolean>;
   observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
 }) {
   const stop = new AbortController();
@@ -82,6 +90,26 @@ export function startProductionAccountDiskPoolRefill(input: {
   let wake: (() => void) | undefined;
   let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
+  let unverifiedProbe: AbortSignal | undefined;
+  let pendingPause: { task: Promise<void>; finished: AbortSignal } | undefined;
+  async function waitForPause(finished: AbortSignal, wait: AbortSignal) {
+    wait.throwIfAborted();
+    if (!finished.aborted) {
+      await new Promise<void>((resolve) => {
+        const done = addAbortListener(finished, finish);
+        const abort = addAbortListener(wait, finish);
+        function finish() {
+          done[Symbol.dispose]();
+          abort[Symbol.dispose]();
+          resolve();
+        }
+      });
+    }
+    wait.throwIfAborted();
+  }
+  function assertCleanupConfirmed() {
+    if (failedClose) throw failedClose.error;
+  }
   async function refill() {
     try {
       return await input.refill(signal);
@@ -122,8 +150,10 @@ export function startProductionAccountDiskPoolRefill(input: {
     wake?.();
   }
   const work = (async () => {
-    while (!signal.aborted) {
-      if (paused || !requested) {
+    while (!signal.aborted && !failedClose) {
+      // Reopening foreground work cannot reopen refill while a probe owns
+      // its SQL session or while the last stock observation is unconfirmed.
+      if (paused || pendingPause || unverifiedProbe || !requested) {
         await park();
         continue;
       }
@@ -146,33 +176,58 @@ export function startProductionAccountDiskPoolRefill(input: {
       wait.throwIfAborted();
       paused = true;
       wake?.();
-      if (failedClose) throw failedClose.error;
-      if (!current) return;
+      // Only the pending probe owns work. An expired retry stops listening
+      // without appending another operation behind that probe.
+      while (pendingPause) await waitForPause(pendingPause.finished, wait);
+      assertCleanupConfirmed();
+      signal.throwIfAborted();
       const refill = current;
-      await new Promise<void>((resolve, reject) => {
-        const abort = addAbortListener(wait, () => reject(wait.reason));
-        const finish = () => abort[Symbol.dispose]();
-        void refill.then(
-          () => {
-            finish();
-            resolve();
-          },
-          (error: unknown) => {
-            finish();
-            reject(error);
-          },
-        );
+      const finished = new AbortController();
+      unverifiedProbe = finished.signal;
+      const settling = (async () => {
+        // Yield at the same checkpoints as a first account open. Keep this
+        // request alive through detach and ledger settlement, even if the
+        // maintenance caller times out. Aborting APFS create after the key
+        // write could leave a disk without the receipt needed to retire it.
+        if (refill) await input.inForeground(() => refill);
+        wait.throwIfAborted();
+        assertCleanupConfirmed();
+        const settled = await input
+          .checkRefillSettled(wait)
+          .catch((error: unknown) => {
+            if (
+              vmError(error, 'CLEANUP_INCOMPLETE') &&
+              !(wait.aborted && error === wait.reason)
+            ) {
+              failedClose = { error };
+            }
+            throw error;
+          });
+        if (!settled) throw new PersonVmError('CLEANUP_INCOMPLETE');
+      })().finally(() => {
+        pendingPause = undefined;
+        finished.abort();
       });
+      pendingPause = { task: settling, finished: finished.signal };
+      void settling.catch(() => {});
+      await waitForPause(finished.signal, wait);
+      await settling;
       wait.throwIfAborted();
+      if (unverifiedProbe === finished.signal) {
+        unverifiedProbe = undefined;
+        wake?.();
+      }
     },
     requestRefill,
     resume() {
       paused = false;
       requestRefill();
     },
-    close() {
+    async close() {
       stop.abort();
-      return work;
+      const [refill] = await Promise.allSettled([work, pendingPause?.task]);
+      if (refill.status === 'rejected') throw refill.reason;
+      assertCleanupConfirmed();
     },
   };
 }

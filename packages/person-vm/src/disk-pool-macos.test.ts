@@ -136,6 +136,7 @@ async function fixture() {
     diskRoot,
     keyRoot,
     attachments,
+    runner,
     disk,
     keys,
     adapter,
@@ -144,6 +145,99 @@ async function fixture() {
     },
   };
 }
+
+it('requires offline ready stock, exact receipts, and known anonymous files', async () => {
+  const f = await fixture();
+  const platform = f.adapter();
+  const ref = randomUUID();
+  await platform.createEncryptedDisk(ref, signal());
+  const stock = { ref, source: platform.source };
+  const proof = await platform.inspectStock(stock, signal());
+  const slots = [
+    {
+      index: 0,
+      revision: 2,
+      entry: { ...stock, proof, state: 'ready' as const },
+    },
+  ];
+  const verify = () =>
+    MacosPersonVmDiskPool.verifyStockInventory(
+      {
+        root: f.diskRoot,
+        keyRoot: f.keyRoot,
+        capacityGiB: 8,
+        runner: f.runner,
+      },
+      slots,
+      signal(),
+    );
+  const stockRoot = join(f.diskRoot, '.preprovision-images');
+  const image = join(stockRoot, 'warm', ref + '.sparseimage');
+  const manifest = join(stockRoot, 'manifests', ref + '.json');
+  const saved = join(f.root, 'original-image');
+  await expect(verify()).resolves.toBe(true);
+  const mount = join(stockRoot, 'mounts', ref);
+  f.attachments.set(image, mount);
+  await expect(verify()).resolves.toBe(false);
+  expect(f.attachments.get(image)).toBe(mount);
+  f.attachments.delete(image);
+  const receipt = await fs.readFile(manifest);
+  await fs.writeFile(manifest, '');
+  await expect(verify()).resolves.toBe(false);
+  await fs.writeFile(
+    manifest,
+    JSON.stringify({
+      ...JSON.parse(receipt.toString('utf8')),
+      poolClaimId: randomUUID(),
+    }),
+  );
+  await expect(verify()).resolves.toBe(false);
+  await fs.writeFile(manifest, receipt);
+  await fs.chmod(stockRoot, 0o755);
+  try {
+    await expect(verify()).rejects.toMatchObject({
+      code: 'CLEANUP_INCOMPLETE',
+    });
+  } finally {
+    await fs.chmod(stockRoot, 0o700);
+  }
+  const key = join(f.keyRoot, '.preprovision-keys', ref + '.key');
+  const keyBytes = await fs.readFile(key);
+  try {
+    await fs.writeFile(key, Buffer.alloc(keyBytes.length));
+    await expect(verify()).resolves.toBe(false);
+  } finally {
+    await fs.writeFile(key, keyBytes);
+    keyBytes.fill(0);
+  }
+  await fs.rename(image, saved);
+  await expect(verify()).resolves.toBe(false);
+  await fs.writeFile(image, 'replacement', { flag: 'wx', mode: 0o600 });
+  await expect(verify()).resolves.toBe(false);
+  expect(await fs.readFile(image, 'utf8')).toBe('replacement');
+  await fs.unlink(image);
+  await fs.rename(saved, image);
+  const cold = join(stockRoot, 'cold', ref + '.sparseimage');
+  await fs.copyFile(image, cold);
+  await expect(verify()).resolves.toBe(false);
+  expect(await fs.readFile(cold, 'utf8')).toBe('synthetic physical image');
+  await fs.unlink(cold);
+  const backup = image + '.bak';
+  await fs.copyFile(image, backup);
+  await expect(verify()).resolves.toBe(false);
+  expect(await fs.readFile(backup, 'utf8')).toBe('synthetic physical image');
+  await fs.unlink(backup);
+  for (const file of [
+    manifest + '.bak',
+    join(f.keyRoot, '.preprovision-keys', ref + '.key.bak'),
+  ]) {
+    await fs.writeFile(file, 'synthetic backup', { flag: 'wx', mode: 0o600 });
+    await expect(verify()).resolves.toBe(false);
+    expect(await fs.readFile(file, 'utf8')).toBe('synthetic backup');
+    await fs.unlink(file);
+  }
+  await expect(verify()).resolves.toBe(true);
+});
 
 it('checks the foreground guard after platform preflight and before the first key or image write', async () => {
   const f = await fixture();
