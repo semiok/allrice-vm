@@ -157,18 +157,25 @@ export function bindEmployeePluginCarrier(
         const state = useSyncExternalStore(subscribeOpening, openingSnapshot);
         if (!state) return null;
         if (state.Shell && state.onBack) {
+          const dialog = state.dialog?.isConnected ? state.dialog : undefined;
+          const header = dialog?.querySelector(':scope > header');
+          // The source dialog's close action must keep its original hit area.
+          const insetBlockStart =
+            header && dialog
+              ? header.getBoundingClientRect().bottom -
+                dialog.getBoundingClientRect().top
+              : undefined;
           const content = createElement(
             'div',
             {
               className: css['opening-layer'],
-              'data-in-dialog': Boolean(state.dialog?.isConnected),
+              'data-in-dialog': Boolean(dialog),
               'data-allrice-plugin-pending': state.moduleId,
+              style: { insetBlockStart },
             },
             createElement(state.Shell, { onBack: state.onBack }),
           );
-          return state.dialog?.isConnected
-            ? createPortal(content, state.dialog)
-            : content;
+          return dialog ? createPortal(content, dialog) : content;
         }
         const content = createElement(
           'section',
