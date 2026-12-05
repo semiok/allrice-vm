@@ -8847,11 +8847,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
         const finalHistory = await transcript();
+        // The loaded Schedule plugin extends the native source discriminator.
         expect(
           finalHistory.flatMap((event) =>
             event.type === 'agent/inbox/spliced'
               ? event.data.inserted
-                  .filter(({ source }) => source.kind === 'schedule')
+                  .filter(({ source }) => String(source.kind) === 'schedule')
                   .map(({ id }) => id)
               : [],
           ),
@@ -8859,7 +8860,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(
           finalHistory.flatMap((event) =>
             event.type === 'user/message' &&
-            event.data.source.kind === 'schedule'
+            String(event.data.source.kind) === 'schedule'
               ? [event.data.id]
               : [],
           ),
