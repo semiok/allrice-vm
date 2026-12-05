@@ -1,13 +1,11 @@
 import {
-  BrandMediaWorkspaceContextSchema,
-  BrandMediaWorkspaceReadResultSchema,
-  DEntryAccountWorkbenchRootSchema,
-  DEntryIdentitySchema,
+  BrandMediaWorkspaceBootstrapResultSchema,
   sameDEntryIdentity,
+  type BrandMediaWorkspaceBootstrapInput,
+  type BrandMediaWorkspaceBootstrapResult,
   type DEntryAccountWorkbenchRoot,
 } from '@allrice/contracts';
 import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
-import { z } from 'zod';
 import type { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import {
@@ -17,7 +15,7 @@ import {
 
 type Client = ReturnType<typeof createEmployeeBrandMediaClient>;
 type View = Parameters<Client['read']>[0];
-type Calendar = Extract<View, { view: 'calendar' }>;
+type Calendar = BrandMediaWorkspaceBootstrapInput['calendar'];
 export type BrandMediaReadGroup = 'context' | View['view'];
 export const brandMediaReadGroups = [
   'context',
@@ -30,26 +28,13 @@ type ResourceParams = NonNullable<
   Parameters<WorkbenchQueryScope['fetch']>[0]['params']
 >;
 
-const bootstrap = z.strictObject({
-  identity: DEntryIdentitySchema,
-  bindingRevision: z.number().int().positive(),
-  root: DEntryAccountWorkbenchRootSchema,
-  context: BrandMediaWorkspaceContextSchema,
-  calendar: BrandMediaWorkspaceReadResultSchema.options[3].extend({
-    complete: z.boolean(),
-  }),
-});
-
 /** F0 owns this port. It can consume H3 on the already admitted account mux.
  * No account handle or provisional results are published to the workspace. */
 export type BrandMediaPanel = EmployeePluginPanel & {
   readonly queries?: WorkbenchQueryScope;
   readonly brandMediaBootstrap?: {
     readonly root: DEntryAccountWorkbenchRoot;
-    read(
-      calendar: Pick<Calendar, 'month' | 'timezone'>,
-      signal: AbortSignal,
-    ): Promise<unknown>;
+    read(calendar: Calendar, signal: AbortSignal): Promise<unknown>;
   };
 };
 
@@ -74,7 +59,7 @@ function viewParams(input: View): ResourceParams {
 export function createBrandMediaReads(
   client: Client,
   panel: BrandMediaPanel,
-  calendar: Pick<Calendar, 'month' | 'timezone'>,
+  calendar: Calendar,
 ) {
   const { scope, grant, queries, brandMediaBootstrap } = panel;
   const signal = queries
@@ -95,7 +80,7 @@ export function createBrandMediaReads(
     grant.employee?.versionId ?? null,
     grant.employee?.revision ?? null,
   ];
-  let first: Promise<z.infer<typeof bootstrap>> | undefined;
+  let first: Promise<BrandMediaWorkspaceBootstrapResult> | undefined;
   let contextSeed = Boolean(brandMediaBootstrap);
   let calendarSeed = Boolean(brandMediaBootstrap);
   signal.addEventListener(
@@ -113,7 +98,7 @@ export function createBrandMediaReads(
     const employee = grant.employee!;
     first ??= source.read(calendar, signal).then((value) => {
       signal.throwIfAborted();
-      const parsed = bootstrap.safeParse(value);
+      const parsed = BrandMediaWorkspaceBootstrapResultSchema.safeParse(value);
       if (!parsed.success) throw new EmployeePluginUnavailableError();
       const result = parsed.data;
       const expected = source.root;

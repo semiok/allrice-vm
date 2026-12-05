@@ -1,4 +1,7 @@
-import type { DEntryAccountWorkbenchRoot } from '@allrice/contracts';
+import type {
+  BrandMediaWorkspaceBootstrapResult,
+  DEntryAccountWorkbenchRoot,
+} from '@allrice/contracts';
 import { brandMediaRelease } from '@allrice/contracts';
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -32,7 +35,7 @@ const root: DEntryAccountWorkbenchRoot = {
 const date = { month: '2026-12', timezone: 'UTC' };
 const calendar = { view: 'calendar' as const, ...date };
 const draftList = { view: 'articles' as const, state: 'draft' as const };
-const context = {
+const context: BrandMediaWorkspaceBootstrapResult['context'] = {
   brands: [{ id: id(8), name: '纸间小岛' }],
   truncated: false,
   publicationPlatforms: ['wechat'],
@@ -47,7 +50,7 @@ const ready = {
   bindingRevision: grant.revision,
   context,
   calendar: { view: 'calendar', items: [], complete: true },
-};
+} satisfies BrandMediaWorkspaceBootstrapResult;
 
 const close: (() => void)[] = [];
 afterEach(() => {
