@@ -103,6 +103,7 @@ suite('production account idle ownership', () => {
     let opened = 0;
     let closed = 0;
     const clients = new Set<Socket>();
+    const upstreamClients = new Map<number, Socket>();
     const proxy = createTcpServer((client) => {
       clients.add(client);
       opened++;
@@ -110,6 +111,12 @@ suite('production account idle ownership', () => {
         Number(endpoint.port || 5432),
         endpoint.hostname,
       );
+      let upstreamPort: number | undefined;
+      upstream.once('connect', () => {
+        upstreamPort = upstream.localPort;
+        if (upstreamPort !== undefined)
+          upstreamClients.set(upstreamPort, client);
+      });
       const disconnect = () => {
         client.destroy();
         upstream.destroy();
@@ -121,7 +128,10 @@ suite('production account idle ownership', () => {
         closed++;
         upstream.destroy();
       });
-      upstream.once('close', () => client.destroy());
+      upstream.once('close', () => {
+        if (upstreamPort !== undefined) upstreamClients.delete(upstreamPort);
+        client.destroy();
+      });
       client.pipe(upstream).pipe(client);
     });
     try {
@@ -426,6 +436,17 @@ suite('production account idle ownership', () => {
         });
 
         const observedControl = vi.spyOn(control, 'get');
+        const readHost = readers.account.read;
+        const readScopes: boolean[] = [];
+        const observedHostReads = vi
+          .spyOn(readers.account, 'read')
+          .mockImplementation((personId) => {
+            const active = PostgresPersonVmStore.proofReadSignalFor(personId);
+            readScopes.push(
+              personId === host.personId && active?.aborted === false,
+            );
+            return readHost(personId);
+          });
         try {
           await expect(
             assembly.runningControl(host, signal, undefined, true),
@@ -436,7 +457,9 @@ suite('production account idle ownership', () => {
             signal,
             { shortRead: true },
           );
+          expect(readScopes).toEqual([true, true]);
         } finally {
+          observedHostReads.mockRestore();
           observedControl.mockRestore();
         }
 
@@ -500,32 +523,46 @@ suite('production account idle ownership', () => {
           void blocker.catch(locked.reject);
           const caller = new AbortController();
           const cancelled = Error('workbench read cancelled');
-          let result: Promise<unknown> | undefined;
+          let finished: Promise<void> | undefined;
           try {
             const blockerPid = await locked.promise;
-            const waiting = () => db`select pid from pg_stat_activity
+            const waiting = () => db<{ pid: number; client_port: number }[]>`
+              select pid, client_port from pg_stat_activity
               where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
-            const closedBefore = closed;
             let settled = false;
-            result = check(caller.signal)
-              .catch((error: unknown) => error)
-              .finally(() => {
+            let rejection: unknown;
+            const result = check(caller.signal);
+            finished = result.then(
+              () => {
                 settled = true;
-              });
-            await vi.waitFor(
+              },
+              (error: unknown) => {
+                rejection = error;
+                settled = true;
+              },
+            );
+            const reader = await vi.waitFor(
               async () => {
                 if (settled)
                   throw Error(label + ' settled before the SQL lock wait', {
-                    cause: await result,
+                    cause: rejection,
                   });
-                expect(await waiting(), label).toHaveLength(1);
+                const waiters = await waiting();
+                expect(waiters, label).toHaveLength(1);
+                const port = waiters[0]!.client_port;
+                const client = upstreamClients.get(port);
+                expect(client, label + ' reader socket').toBeDefined();
+                return { port, client: client! };
               },
               { interval: 10 },
             );
             caller.abort(cancelled);
             await vi.waitFor(() => expect(settled).toBe(true));
-            await expect(result).resolves.toBe(cancelled);
-            await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
+            await expect(result).rejects.toBe(cancelled);
+            await vi.waitFor(() => {
+              expect(clients.has(reader.client)).toBe(false);
+              expect(upstreamClients.has(reader.port)).toBe(false);
+            });
             await vi.waitFor(async () =>
               expect(await waiting()).toHaveLength(0),
             );
@@ -536,7 +573,7 @@ suite('production account idle ownership', () => {
           } finally {
             caller.abort(cancelled);
             release.resolve();
-            await Promise.all([blocker, result]);
+            await Promise.all([blocker, finished]);
           }
         }
         expect(await checkControl(signal)).toBe(guest);
