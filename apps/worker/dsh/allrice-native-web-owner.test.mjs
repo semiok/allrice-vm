@@ -93,6 +93,15 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
       summary: 'schedule_list × 3',
     },
   };
+  const catalog = {
+    id: 'replacement-skill-catalog',
+    source: {
+      kind: 'skill-catalog',
+      form: 'catalog',
+      entries: [],
+      update: true,
+    },
+  };
   function attempt(...messages) {
     const events = [
       { type: 'turn/start', data: { turn: 1 } },
@@ -127,10 +136,22 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
     },
   });
   expect(attempt(userPrompt('human'))?.goal).toBeUndefined();
-  expect(attempt(schedule, repeat)?.scheduled).toEqual([
+  expect(attempt(schedule, catalog, repeat)?.scheduled).toEqual([
     expect.objectContaining({ messageId: schedule.id }),
   ]);
   expect(attempt(second, repeat)?.goal?.messageId).toBe(second.id);
+  expect(attempt(catalog, repeat)).toEqual({
+    turn: 2,
+    prompts: [],
+    delegated: false,
+    inherited: [],
+  });
+  expect(
+    attempt(schedule, {
+      ...catalog,
+      source: { ...catalog.source, entries: null },
+    }),
+  ).toBeNull();
   expect(
     attempt(schedule, {
       ...repeat,

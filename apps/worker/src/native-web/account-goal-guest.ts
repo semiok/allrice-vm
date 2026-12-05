@@ -338,10 +338,19 @@ function contextInput(message: UserMessage) {
     kind: string;
     form?: string;
     summary?: string;
+    entries?: readonly { name: string; description: string }[];
   };
   return (
     source.kind === 'runtime-context' ||
     source.kind === 'time-context' ||
+    (source.kind === 'skill-catalog' &&
+      source.form === 'catalog' &&
+      Array.isArray(source.entries) &&
+      source.entries.every(
+        (entry) =>
+          typeof entry?.name === 'string' &&
+          typeof entry.description === 'string',
+      )) ||
     (source.kind === 'repeat-tool-reminder' &&
       source.form === 'notice' &&
       typeof source.summary === 'string')

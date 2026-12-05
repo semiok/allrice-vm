@@ -5,6 +5,7 @@ import type {
   ToolSchema,
   UserMessage,
 } from '@deepseek-ai/dsh-llm';
+import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
 import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
 import { readAccountRecoveryCut } from '../account-pending-recovery.js';
@@ -425,6 +426,9 @@ export function nativeDelegationIssuer(
       // same step. A direct message or a subagent input still ends this scan.
       if (
         (source.kind === 'model-selection' && source.form === 'notice') ||
+        (source.kind === 'repeat-tool-reminder' &&
+          source.form === 'notice' &&
+          typeof source.summary === 'string') ||
         [
           'runtime-context',
           'skill-catalog',

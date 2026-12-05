@@ -8,6 +8,7 @@ import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-tool-skill';
 import { expect, it, vi } from 'vitest';
 import { createAccountGoalGuestFixture as fixture } from '../../test/account-goal-guest.fixture.js';
 import type { installAccountGoalGuest } from './account-goal-guest.js';
@@ -408,13 +409,19 @@ it('binds the round to its durable message and live native assistant attempt', a
         summary: 'get_goal × 3',
       },
     });
+    const catalog = createUserMessage({
+      content: [{ type: 'text', text: 'Current skill catalog' }],
+      source: { kind: 'skill-catalog', form: 'catalog', entries: [] },
+    });
+    const messages = [catalog, reminder];
     await expect(
       native.waterfall(
         'agent/pre-step',
-        { messages: [reminder], turn: 1, step: 2, signal },
-        async () => ({ kind: 'enter', messages: [reminder] }),
+        { messages, turn: 1, step: 2, signal },
+        async () => ({ kind: 'enter', messages }),
       ),
     ).resolves.toMatchObject({ kind: 'enter' });
+    session.append('user/message', catalog, { surfaceOp: 'append' });
     const context = session.append('user/message', reminder, {
       surfaceOp: 'append',
     });
