@@ -397,6 +397,10 @@ export async function measureAccountBrandMediaOpen(
             if (readyPanel && paintedThread !== to.threadId)
               return reject(Error('BrandMedia painted the wrong conversation'));
             const root = current(to);
+            if (readyPanel && !root)
+              return reject(
+                Error('BrandMedia became usable before the Host confirmed it'),
+              );
             if (
               shellMs !== undefined &&
               paintedThread &&
