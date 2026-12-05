@@ -1575,9 +1575,12 @@ suite('short reads on real PostgreSQL', () => {
       hideParameterStatus: true,
       keepUpstream: true,
     });
-    const endpoint = proxy.endpoint.host;
+    const endpoint = `LOCALHOST:${proxy.endpoint.port}`;
     const dsn = (addresses: string[]) =>
-      proxy.endpoint.href.replace(`@${endpoint}/`, `@${addresses.join(',')}/`);
+      proxy.endpoint.href.replace(
+        `@${proxy.endpoint.host}/`,
+        `@${addresses.join(',')}/`,
+      );
     vi.stubEnv('DATABASE_URL', dsn([endpoint, refused]));
     const caller = new AbortController();
     const reason = Error('withdraw during startup');
@@ -1594,7 +1597,7 @@ suite('short reads on real PostgreSQL', () => {
       caller.abort(reason);
       await expect(outcome).resolves.toBe(reason);
       await closeDatabase();
-      vi.stubEnv('DATABASE_URL', dsn([refused, endpoint]));
+      vi.stubEnv('DATABASE_URL', dsn([refused, endpoint.toLowerCase()]));
       const work = vi.fn(async (tx: TransactionSql) => {
         const result = await readOnlyProbe(tx);
         if (++readers === 3) ready.resolve();
@@ -1645,6 +1648,64 @@ suite('short reads on real PostgreSQL', () => {
       expect(proxy.accepted).toHaveBeenCalledTimes(2);
     } finally {
       await Promise.all([proxy.close(), source.end({ timeout: 2 })]);
+    }
+  }, 10_000);
+
+  it('uses its verified primary before retrying silent standbys after a cold startup loss', async () => {
+    const url = fixtureUrl();
+    const ports = await Promise.all(
+      Array.from({ length: 3 }, unusedLoopbackPort),
+    );
+    const proxy = await pauseStatement(url, () => false, {
+      hideParameterStatus: true,
+      keepUpstream: true,
+    });
+    const base = new URL(proxy.endpoint.href);
+    base.searchParams.set('target_session_attrs', 'prefer-standby');
+    const standbys = ports.map((port) => `localhost:${port}`).join(',');
+    const source = postgres(
+      base.href.replace(`@${base.host}/`, `@${base.host},${standbys}/`),
+      { max: 4 },
+    );
+    const dial = Socket.prototype.connect;
+    vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const first = args[0];
+      if (
+        first &&
+        typeof first === 'object' &&
+        'host' in first &&
+        first.host === 'localhost' &&
+        'port' in first &&
+        typeof first.port === 'number' &&
+        ports.includes(first.port)
+      )
+        return this;
+      return Reflect.apply(dial, this, args) as Socket;
+    });
+    const caller = new AbortController();
+    const reason = Error('withdraw before the primary startup is acknowledged');
+    const abandoned = withDatabaseShortRead(
+      caller.signal,
+      readOnlyProbe,
+      source,
+    ).catch((error: unknown) => error);
+    try {
+      await proxy.statement;
+      caller.abort(reason);
+      await expect(abandoned).resolves.toBe(reason);
+      await expect(
+        withDatabaseShortRead(
+          new AbortController().signal,
+          readOnlyProbe,
+          source,
+        ),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+    } finally {
+      caller.abort(reason);
+      await Promise.all([source.end({ timeout: 2 }), proxy.close()]);
     }
   }, 10_000);
 

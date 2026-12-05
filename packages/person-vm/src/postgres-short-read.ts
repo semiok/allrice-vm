@@ -7,6 +7,7 @@ type Read<T> = (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>;
 export type PostgresShortReadOptions = { repeatableRead?: true };
 export type PostgresStartupFence = string;
 type ClientOptions = postgres.Sql['options'];
+type EndpointOptions = Pick<ClientOptions, 'host' | 'port' | 'path'>;
 type ClientHook = 'onclose' | 'onparameter';
 type DedicatedOptions = Omit<ClientOptions, ClientHook> &
   Partial<Pick<ClientOptions, ClientHook>>;
@@ -27,6 +28,13 @@ const idleTransactionTimeoutMs = 800;
 const idleSessionTimeoutMs = 4_000;
 const serverCloseMarginMs = 100;
 const shortReadQueueLimit = 32;
+
+export function postgresShortReadEndpointKeys(options: EndpointOptions) {
+  if (options.path) return [options.path];
+  return options.host.map((host, index) =>
+    JSON.stringify([host.toLowerCase(), options.port[index]]),
+  );
+}
 
 // postgres.js accepts its parsed options as input at runtime. The public
 // constructor type narrows the host/port fields to their unparsed forms.
@@ -396,12 +404,7 @@ export function createPostgresShortReadPool(
       options,
       endpoints,
       startupTimeout,
-      endpointKeys: Array.from(
-        { length: endpoints },
-        (_, index) =>
-          options.path ||
-          JSON.stringify([options.host[index], options.port[index]]),
-      ),
+      endpointKeys: postgresShortReadEndpointKeys(options),
       fencedEndpoints: new Set(previous),
     };
   }
@@ -485,6 +488,7 @@ export function createPostgresShortReadPool(
             config,
             request,
             tried,
+            attempt > endpoints ? primary : undefined,
           );
         } catch (error) {
           if (!(error instanceof ShortReadEndpointFailure)) throw error;
@@ -553,6 +557,7 @@ export function createPostgresShortReadPool(
     }: ReturnType<typeof endpointConfig>,
     request: PostgresShortReadOptions | undefined,
     tried: Set<number>,
+    preferredPrimary: number | undefined,
   ) {
     active.throwIfAborted();
     if (!slot.connection) {
@@ -561,9 +566,11 @@ export function createPostgresShortReadPool(
         (_, offset) => (slot.nextHost + offset) % endpoints,
       ).filter((candidate) => !tried.has(candidate));
       slot.nextHost =
-        candidates.find(
-          (candidate) => !fencedEndpoints.has(endpointKeys[candidate]!),
-        ) ??
+        (preferredPrimary !== undefined && candidates.includes(preferredPrimary)
+          ? preferredPrimary
+          : candidates.find(
+              (candidate) => !fencedEndpoints.has(endpointKeys[candidate]!),
+            )) ??
         candidates[0] ??
         slot.nextHost;
       slot.endpoint = slot.nextHost;

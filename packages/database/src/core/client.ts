@@ -4,6 +4,7 @@ import postgres from 'postgres';
 import {
   createDedicatedPostgresClient,
   createPostgresShortReadPool,
+  postgresShortReadEndpointKeys,
   type PersonVmSqlFactory,
   type PostgresShortReadOptions,
   type PostgresStartupFence,
@@ -136,13 +137,7 @@ export function getDatabase() {
     const binding = shortReadBinding(databaseUrl, database);
     // The driver exposes false for a TCP socket even though path is typed
     // as a string. Keep unrelated TCP endpoint sets independent.
-    const endpoints = new Set(
-      binding.path
-        ? [binding.path]
-        : binding.host.map((host, index) =>
-            JSON.stringify([host, binding.port[index]]),
-          ),
-    );
+    const endpoints = new Set(postgresShortReadEndpointKeys(database.options));
     const startupFences = unfinishedStartups.filter((fence) =>
       endpoints.has(fence),
     );
