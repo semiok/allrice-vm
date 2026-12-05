@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { chmod, mkdtemp, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -33,6 +34,7 @@ export async function openProductionRecoverySocket(input: {
   upgrade?: {
     bootId: string;
     authenticate(token: string): Promise<RequestContext | null>;
+    drainTimeoutMs?: number;
     drain(
       context: RequestContext,
       signal: AbortSignal,
@@ -81,8 +83,15 @@ export async function openProductionRecoverySocket(input: {
       request.headers.authorization?.match(/^Bearer ([^\s]+)$/)?.[1];
     const disconnected = new AbortController();
     response.once('close', () => disconnected.abort());
+    const deadline =
+      !claim && upgrade?.drainTimeoutMs !== undefined
+        ? AbortSignal.timeout(upgrade.drainTimeoutMs)
+        : undefined;
+    const active = deadline
+      ? AbortSignal.any([disconnected.signal, deadline])
+      : disconnected.signal;
     function writeStatus(status: number, value?: object) {
-      if (response.destroyed) return;
+      if (response.destroyed || response.writableEnded) return;
       response
         .writeHead(status, {
           'cache-control': 'no-store',
@@ -92,15 +101,27 @@ export async function openProductionRecoverySocket(input: {
         .end(value && JSON.stringify(value));
     }
     const work = (async () => {
-      const context = token
-        ? await ((shutdown ?? upgrade)?.authenticate(token) ??
-            input.authenticate(token))
-        : null;
+      // The authentication query owns its database read until it settles.
+      // Bound the reply and prevent a late result from starting maintenance.
+      const waitingForAuth =
+        deadline &&
+        addAbortListener(deadline, () =>
+          writeStatus(409, { code: 'DRAIN_AUTH_TIMEOUT' }),
+        );
+      let context: RequestContext | null;
+      try {
+        context = token
+          ? await ((shutdown ?? upgrade)?.authenticate(token) ??
+              input.authenticate(token))
+          : null;
+      } finally {
+        waitingForAuth?.[Symbol.dispose]();
+      }
+      active.throwIfAborted();
       if (!context) {
         writeStatus(401);
         return;
       }
-      disconnected.signal.throwIfAborted();
       if (upgrade) {
         if (request.headers['x-allrice-worker-boot'] !== upgrade.bootId) {
           writeStatus(409, { code: 'WORKER_BOOT_MISMATCH' });
@@ -124,7 +145,8 @@ export async function openProductionRecoverySocket(input: {
             setImmediate(shutdown);
             return;
           }
-          const drained = await upgrade.drain(context, disconnected.signal);
+          const drained = await upgrade.drain(context, active);
+          deadline?.throwIfAborted();
           writeStatus(200, { ...drained, bootId: upgrade.bootId });
         } catch (error) {
           const code = productionMaintenanceFailureCode(

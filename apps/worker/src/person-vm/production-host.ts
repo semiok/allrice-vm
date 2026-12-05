@@ -250,6 +250,7 @@ const UPGRADE_WAIT_MS = 120_000;
 type UpgradeDrainReceipt = Readonly<{ stopped: number; expiresAt: string }>;
 
 export interface ProductionPersonVmHost {
+  readonly upgradeDrainTimeoutMs?: number;
   recoveryState(): 'host-ready' | 'wake-ready' | 'drain-required';
   prepareStopWithWake(
     request: PersonVmWakePreparation,
@@ -1956,6 +1957,7 @@ export function createProductionPersonVmHost(input: {
         });
       }
       return Object.freeze({
+        ...(accountWorkbench && { upgradeDrainTimeoutMs: UPGRADE_WAIT_MS }),
         recoveryState: () =>
           upgradeDrainRequested
             ? 'drain-required'
