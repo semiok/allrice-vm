@@ -244,7 +244,9 @@ it.each([true, undefined] as const)(
     const withConfirmedMemory = vi.fn((): never => {
       throw Error('Unexpected confirmed memory read');
     });
-    f.entry.business = { withConfirmedMemory } as NativeModelBusinessAdmission;
+    f.entry.business = {
+      withConfirmedMemory,
+    } as unknown as NativeModelBusinessAdmission;
     const call = {
       ...f.call,
       native: {
