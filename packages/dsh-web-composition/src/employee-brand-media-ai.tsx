@@ -13,6 +13,20 @@ import css from './employee-brand-media.module.css';
 type ImageInput = Extract<BrandMediaAiInput, { operation: 'image' }>;
 export type BrandMediaAiChange = Pick<BrandMediaAiRun, 'input' | 'articleId'>;
 
+export function brandMediaAiArticle(run: BrandMediaAiRun) {
+  return (
+    run.articleId ??
+    ('articleId' in run.input ? run.input.articleId : undefined)
+  );
+}
+
+function articleReceiptFailure(cause: unknown) {
+  if (brandMediaSourceDenied(cause)) return cause;
+  // The legacy exact receipt and history routes can map source failure to 500.
+  if (cause instanceof EmployeeBrandMediaRequestError && cause.status === 500)
+    return new Error('暂时无法核验稿件权限，请重试。');
+}
+
 export function brandMediaAiActive(run: BrandMediaAiRun) {
   return (
     run.state === 'queued' ||
@@ -69,8 +83,24 @@ export function useBrandMediaAiRuns(
   const version = useRef(0);
   const reading = useRef<Promise<void> | undefined>(undefined);
   const unconfirmed = useRef(new Map<string, BrandMediaAiInput>());
+  const withdrawnArticles = useRef(new Set<string>());
   const applied = useRef(new Set<string>());
   const request = useRef(false);
+  const withoutWithdrawnDraft = useCallback((run: BrandMediaAiRun) => {
+    const articleId = brandMediaAiArticle(run);
+    return run.draft && articleId && withdrawnArticles.current.has(articleId)
+      ? { ...run, draft: undefined }
+      : run;
+  }, []);
+  const withdrawArticle = useCallback(
+    (id: string) => {
+      withdrawnArticles.current.add(id);
+      version.current += 1;
+      currentRuns.current = currentRuns.current.map(withoutWithdrawnDraft);
+      setRuns(currentRuns.current);
+    },
+    [withoutWithdrawnDraft],
+  );
   const forgetAttempt = useCallback((input: BrandMediaAiInput) => {
     if (!unconfirmed.current.delete(input.requestId)) return;
     setActionError('');
@@ -115,8 +145,9 @@ export function useBrandMediaAiRuns(
     const before = ++version.current;
     const read = (async () => {
       try {
-        const result = await client.aiRuns();
+        const received = await client.aiRuns();
         if (signal.aborted || before !== version.current) return;
+        const result = received.map(withoutWithdrawnDraft);
         reconcile(result);
         currentRuns.current = result;
         setRuns(result);
@@ -133,7 +164,15 @@ export function useBrandMediaAiRuns(
     })();
     reading.current = read;
     return read;
-  }, [client, failure, reconcile, signal]);
+  }, [client, failure, reconcile, signal, withoutWithdrawnDraft]);
+  const restoreArticle = useCallback(
+    (id: string) => {
+      if (!withdrawnArticles.current.delete(id)) return;
+      version.current += 1;
+      void (reading.current ?? Promise.resolve()).then(refresh);
+    },
+    [refresh],
+  );
 
   useEffect(() => {
     if (!enabled) return;
@@ -178,7 +217,7 @@ export function useBrandMediaAiRuns(
       signal.throwIfAborted();
       version.current += 1;
       const result = [
-        run,
+        withoutWithdrawnDraft(run),
         ...currentRuns.current.filter((prior) => prior.id !== run.id),
       ];
       currentRuns.current = result;
@@ -226,6 +265,8 @@ export function useBrandMediaAiRuns(
     error: actionError || readError,
     refresh,
     reconcile,
+    withdrawArticle,
+    restoreArticle,
     unknownImages,
     start: (input: BrandMediaAiInput) =>
       change(() => write((current) => current.startAi(input)), input),
@@ -272,8 +313,9 @@ export function useBrandMediaArticleReceipts(
           timer = setTimeout(() => void read(id), 5_000);
       } catch (cause) {
         if (active.aborted) return;
+        const failure = articleReceiptFailure(cause);
         if (cause instanceof EmployeePluginUnavailableError) unavailable();
-        else if (brandMediaSourceDenied(cause)) sourceDenied(cause);
+        else if (failure) sourceDenied(failure);
         else setReceipt({ request });
       }
     }
@@ -381,8 +423,9 @@ export function BrandMediaAiHistory({
     } catch (cause) {
       setHistory(undefined);
       setNext(undefined);
+      const failure = articleReceiptFailure(cause);
       if (cause instanceof EmployeePluginUnavailableError) unavailable();
-      else if (brandMediaSourceDenied(cause)) sourceDenied(cause);
+      else if (failure) sourceDenied(failure);
       else setError(true);
     } finally {
       setBusy(false);

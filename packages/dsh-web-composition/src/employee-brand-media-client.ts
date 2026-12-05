@@ -161,7 +161,10 @@ export function createEmployeeBrandMediaClient(
       result.selection.revisionId !== revision.revisionId ||
       !result.readCapabilities?.text
     )
-      throw Error('企业资料的版本或读取权限已变化，请重新选择。');
+      throw new EmployeeBrandMediaRequestError(
+        409,
+        '企业资料的版本或读取权限已变化，请重新选择。',
+      );
     return result.selection;
   }
 

@@ -35,6 +35,7 @@ import {
   BrandMediaAiHistory,
   BrandMediaAiStatus,
   brandMediaAiActive,
+  brandMediaAiArticle,
   useBrandMediaAiRuns,
   useBrandMediaArticleReceipts,
   type BrandMediaAiChange,
@@ -811,26 +812,6 @@ function BrandMediaWorkspaceContent({
     },
   );
   const [operation, setOperation] = useState<Operation>();
-  const denyArticle = useCallback(
-    (cause: unknown) => {
-      if (
-        !visibleArticle ||
-        activeArticle.current !== visibleArticle ||
-        articlePanel.signal.aborted
-      )
-        return;
-      visibleArticle.lifetime.abort();
-      setDeniedArticle({ view: visibleArticle, message: message(cause) });
-      setOperation((current) =>
-        current &&
-        'article' in current &&
-        current.article?.id === visibleArticle.id
-          ? undefined
-          : current,
-      );
-    },
-    [articlePanel.signal, visibleArticle],
-  );
   const [busy, setBusy] = useState(false);
   const [needsRevision, setNeedsRevision] = useState(false);
   const [error, setError] = useState('');
@@ -914,6 +895,30 @@ function BrandMediaWorkspaceContent({
         run(createEmployeeBrandMediaClient({ ...target, loginSessionId })),
       ),
   );
+  const { withdrawArticle, restoreArticle } = ai;
+  const denyArticle = useCallback(
+    (cause: unknown) => {
+      if (
+        !visibleArticle ||
+        activeArticle.current !== visibleArticle ||
+        articlePanel.signal.aborted
+      )
+        return;
+      visibleArticle.lifetime.abort();
+      // Retire this resource key before any retry can join an older request.
+      refresh(['article'], new Set([visibleArticle.id]));
+      withdrawArticle(visibleArticle.id);
+      setDeniedArticle({ view: visibleArticle, message: message(cause) });
+      setOperation((current) =>
+        current &&
+        'article' in current &&
+        current.article?.id === visibleArticle.id
+          ? undefined
+          : current,
+      );
+    },
+    [articlePanel.signal, refresh, visibleArticle, withdrawArticle],
+  );
   const observedImage = ai.runs.find(
     ({ input }) => input.operation === 'image' && input.articleId === selected,
   );
@@ -971,21 +976,31 @@ function BrandMediaWorkspaceContent({
       if (!selected) return null;
       const active = AbortSignal.any([signal, articlePanel.signal]);
       try {
-        return await reads.read(
+        const record = await reads.read(
           { view: 'article', articleId: selected },
           active,
         );
+        active.throwIfAborted();
+        restoreArticle(selected);
+        return record;
       } catch (cause) {
         if (!active.aborted && brandMediaSourceDenied(cause))
           denyArticle(cause);
         throw cause;
       }
     },
-    [reads, selected, revision.article, articlePanel.signal, denyArticle],
+    [
+      reads,
+      selected,
+      revision.article,
+      articlePanel.signal,
+      denyArticle,
+      restoreArticle,
+    ],
   );
   const context = useRead(loadContext, panel.returnToChat, panel.signal);
   const collection = useRead(loadCollection, panel.returnToChat, panel.signal);
-  const detail = useRead(loadArticle, panel.returnToChat, panel.signal);
+  const detail = useRead(loadArticle, panel.returnToChat, articlePanel.signal);
   const article =
     !articlePanel.signal.aborted && detail?.data?.view === 'article'
       ? detail.data.article
@@ -1150,7 +1165,7 @@ function BrandMediaWorkspaceContent({
 
   async function pinMaterials(
     active: typeof client,
-    owner: Operation,
+    owner: Extract<Operation, { kind: 'ai' | 'upload' }>,
     materials: ReferenceRevision[],
   ) {
     const settled = await Promise.allSettled(
@@ -1167,17 +1182,24 @@ function BrandMediaWorkspaceContent({
           denied.add(materials[index]!.revisionId);
       }
     });
-    if (denied.size && !panel.signal.aborted)
-      setOperation((current) =>
-        current === owner && 'materials' in current
-          ? {
-              ...current,
-              materials: current.materials?.filter(
-                ({ revisionId }) => !denied.has(revisionId),
-              ),
-            }
-          : current,
-      );
+    if (denied.size && !panel.signal.aborted) {
+      setOperation((current) => {
+        const sameRequest =
+          owner.kind === 'ai'
+            ? current?.kind === 'ai' &&
+              current.input.requestId === owner.input.requestId
+            : current?.kind === 'upload' &&
+              current.requestId === owner.requestId;
+        if (!sameRequest || !current || !('materials' in current))
+          return current;
+        return {
+          ...current,
+          materials: current.materials?.filter(
+            ({ revisionId }) => !denied.has(revisionId),
+          ),
+        };
+      });
+    }
     if (failed) throw failed.reason as unknown;
     return pins;
   }
@@ -1191,6 +1213,14 @@ function BrandMediaWorkspaceContent({
       invalid
     )
       return;
+    const submittedView =
+      'article' in operation && operation.article
+        ? activeArticle.current
+        : undefined;
+    const ownsView = () =>
+      !submittedView ||
+      (activeArticle.current === submittedView &&
+        !submittedView.lifetime.signal.aborted);
     inFlight.current = true;
     setBusy(true);
     setError('');
@@ -1230,10 +1260,10 @@ function BrandMediaWorkspaceContent({
         if (await startAi(input)) {
           if (submittedUpload && uploadRetry.pending === submittedUpload)
             delete uploadRetry.pending;
-          setOperation(undefined);
+          if (ownsView()) setOperation(undefined);
         }
       } catch (error) {
-        if (!panel.signal.aborted) setError(message(error));
+        if (!panel.signal.aborted && ownsView()) setError(message(error));
       } finally {
         inFlight.current = false;
         if (!panel.signal.aborted) setBusy(false);
@@ -1349,6 +1379,13 @@ function BrandMediaWorkspaceContent({
         delete uploadRetry.pending;
       panel.signal.throwIfAborted();
       if (result.kind === 'article') {
+        refresh(
+          operation.kind === 'topic'
+            ? ['topics', 'articles', 'article', 'calendar']
+            : ['articles', 'article', 'calendar'],
+          new Set([result.article.id]),
+        );
+        if (!ownsView()) return;
         setSavedTopic(undefined);
         openArticle(result.article.id);
       }
@@ -1371,24 +1408,20 @@ function BrandMediaWorkspaceContent({
               : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
-      if (result.kind === 'article')
-        refresh(
-          operation.kind === 'topic'
-            ? ['topics', 'articles', 'article', 'calendar']
-            : ['articles', 'article', 'calendar'],
-        );
     } catch (error) {
       if (!panel.signal.aborted) {
-        setError(message(error));
+        if (ownsView()) setError(message(error));
         if (
           error instanceof EmployeeBrandMediaRequestError &&
           error.status === 409
         ) {
-          if (operation.kind !== 'add-topic') setNeedsRevision(true);
+          if (operation.kind !== 'add-topic' && ownsView())
+            setNeedsRevision(true);
           refresh(
             operation.kind === 'topic'
               ? ['topics']
               : ['article', 'articles', 'calendar'],
+            submittedView ? new Set([submittedView.id]) : undefined,
           );
         }
       }
@@ -1559,11 +1592,14 @@ function BrandMediaWorkspaceContent({
   );
   function aiStatus(run: BrandMediaAiRun | undefined, inArticle = false) {
     if (!run) return null;
+    const writable = article && article.publication.state !== 'published';
     const canRetry =
-      run.input.operation !== 'image' ||
-      (article &&
-        canGenerateImage(run.input.articleId) &&
-        imageRun?.id === run.id);
+      run.input.operation === 'image'
+        ? writable &&
+          canGenerateImage(run.input.articleId) &&
+          imageRun?.id === run.id
+        : run.input.operation !== 'rewrite' ||
+          (writable && article.id === run.input.articleId);
     return (
       <BrandMediaAiStatus
         key={run.id}
@@ -1877,10 +1913,7 @@ function BrandMediaWorkspaceContent({
               sourceDenied={denyArticle}
               aiEnabled={Boolean(loginSessionId)}
               aiRuns={latestAiRuns.filter(
-                (run) =>
-                  run.articleId === article.id ||
-                  ('articleId' in run.input &&
-                    run.input.articleId === article.id),
+                (run) => brandMediaAiArticle(run) === article.id,
               )}
               aiStatus={(run) => aiStatus(run, true)}
               articleReceipts={articleReceipts}
@@ -2145,6 +2178,7 @@ function BrandMediaWorkspaceContent({
                     <>
                       <BrandMediaTabs
                         label="AI 参考资料来源"
+                        disabled={busy}
                         value={operation.referenceSource}
                         onChange={(referenceSource) =>
                           setOperation({ ...operation, referenceSource })
@@ -2298,6 +2332,7 @@ function BrandMediaWorkspaceContent({
               {operation.media === 'reference' && (
                 <BrandMediaTabs
                   label="参考资料来源"
+                  disabled={busy}
                   value={operation.referenceSource ?? 'enterprise'}
                   onChange={(referenceSource) =>
                     setOperation({ ...operation, referenceSource })

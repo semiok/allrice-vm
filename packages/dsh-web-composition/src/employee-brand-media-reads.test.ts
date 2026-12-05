@@ -148,7 +148,7 @@ it('does not reuse revoked, previous-root, other-employee or other-document data
 });
 
 it.each([true, false])(
-  'retires only the article named by a write receipt, with query scope %s',
+  'retires one article without making its retry join the stale read, with query scope %s',
   async (useQueries) => {
     const { reads, fetcher } = fixture('document-1', useQueries).start();
     const signal = new AbortController().signal;
@@ -163,6 +163,8 @@ it.each([true, false])(
     await reads.invalidate(['article'], new Set([id(10)]));
     expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
     expect(fetcher.mock.calls[1]?.[1]?.signal?.aborted).toBe(false);
+    const retry = reads.read({ view: 'article', articleId: id(10) }, signal);
+    expect(callbacks).toHaveLength(3);
     const article = {
       id: id(11),
       topicId: id(12),
@@ -178,6 +180,9 @@ it.each([true, false])(
       images: [],
       publication: { state: 'draft', schedule: null, links: null },
     };
+    const updated = { ...article, id: id(10), revision: 2 };
+    callbacks[2]!(Response.json({ view: 'article', article: updated }));
+    await expect(retry).resolves.toEqual({ view: 'article', article: updated });
     callbacks[0]!(
       Response.json({ view: 'article', article: { ...article, id: id(10) } }),
     );
