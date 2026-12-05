@@ -1236,7 +1236,8 @@ suite(
                 const { bootstrap, first, colleagues } = fixture;
                 const target = fixture.colleague;
                 const selection = fixture.selection(target);
-                const connectionId = randomUUID();
+                let accountPeer:
+                  { connectionId: string; sequence: number } | undefined;
                 let serverThread = first.threadId;
                 let mismatchedRow = false;
                 const initial =
@@ -1258,12 +1259,17 @@ suite(
                       workspaceId: workspace.workspaceId,
                       brandMedia: '1',
                     });
+                    const peer = { connectionId: randomUUID(), sequence: 0 };
+                    accountPeer = peer;
+                    socket.onClose(() => {
+                      if (accountPeer === peer) accountPeer = undefined;
+                    });
                     socket.send(
                       accountFramePrefix +
                         JSON.stringify({
                           type: 'directory',
                           directory: initial.directory,
-                          brandMediaConnectionId: connectionId,
+                          brandMediaConnectionId: peer.connectionId,
                         }),
                     );
                   },
@@ -1314,9 +1320,11 @@ suite(
                   async (route) => {
                     const request = route.request().postDataJSON();
                     selects.push(request);
+                    const peer = accountPeer;
+                    if (!peer) throw Error('Account mux unavailable');
                     expect(request.navigation).toEqual({
-                      connectionId,
-                      sequence: selects.length,
+                      connectionId: peer.connectionId,
+                      sequence: ++peer.sequence,
                     });
                     await release.promise;
                     serverThread = request.selection.threadId;
@@ -1511,8 +1519,9 @@ suite(
                       window.__delegationNavigation.replacedSidebarSession(),
                     ),
                   ).toBe(true);
-                  expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-                    target.threadId,
+                  await page.waitForURL(
+                    (url) =>
+                      url.searchParams.get('threadId') === target.threadId,
                   );
                   expect(
                     await page
@@ -1634,6 +1643,7 @@ suite(
                     { cause: error },
                   );
                 }
+                const { connectionId } = accountPeer!;
                 expect(selects).toEqual([
                   {
                     accountId: bootstrap.accountId,
