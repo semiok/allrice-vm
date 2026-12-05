@@ -804,8 +804,11 @@ suite('short reads on real PostgreSQL', () => {
   it.each(['caller cancellation', 'deadline'])(
     'joins injected transaction setup after %s and preserves the original pool',
     async (reason) => {
-      const proxy = await pauseStatement(fixtureUrl(), (sql) =>
-        sql.includes('set local statement_timeout'),
+      const proxy = await pauseStatement(
+        fixtureUrl(),
+        (sql) =>
+          sql.includes('pg_catalog.set_config(') &&
+          sql.includes("'statement_timeout'"),
       );
       const source = postgres(proxy.endpoint.href, { max: 1 });
       const caller = new AbortController();
