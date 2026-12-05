@@ -687,9 +687,11 @@ export function createStageAAccountRuntime(input: {
     expected?: { host: DEntryAccountHostKey; jobId: string },
   ) {
     if (requireCutover) await assertDEntryCutoverOpen('account');
+    // Only a document rechecking its known Host and job borrows a reader.
+    const readOptions = expected ? { shortRead: true as const } : undefined;
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
-      await assertPhysical(binding, signal, { shortRead: true });
+      await assertPhysical(binding, signal, readOptions);
     } catch (error) {
       signal.throwIfAborted();
       if (
@@ -723,9 +725,7 @@ export function createStageAAccountRuntime(input: {
     )
       return unavailable();
     if (busy) throw busy;
-    const port = await exactControl(row.key, row.jobId, signal, {
-      shortRead: true,
-    });
+    const port = await exactControl(row.key, row.jobId, signal, readOptions);
     signal.throwIfAborted();
     return port && !port.revoked?.aborted ? port : unavailable();
   }

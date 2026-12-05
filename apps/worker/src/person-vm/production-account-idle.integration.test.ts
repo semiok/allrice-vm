@@ -371,23 +371,44 @@ suite('production account idle ownership', () => {
           controlNewTcp: 0,
         });
 
-        // The lifecycle caller and the frozen sample still own their sockets.
+        // Startup takeover uses runtime.activity while holding a physical lease.
+        // Its reads and the frozen sample still own their sockets.
         const beforeDedicated = opened;
         const beforeClose = closed;
-        await expect(control.get(host, jobId, signal)).resolves.toBe(guest);
-        expect(opened - beforeDedicated).toBe(1);
+        const activity = vi.spyOn(guest, 'activity').mockResolvedValueOnce({
+          binding,
+          observedAt: new Date().toISOString(),
+          state: 'known',
+          activeTurns: 0,
+          activeJobs: 0,
+          activeSubtasks: 1,
+          pendingApprovals: 0,
+        });
+        try {
+          await expect(
+            assembly.runtime.activity!(host, signal),
+          ).resolves.toMatchObject({
+            binding,
+            activeSubtasks: 1,
+          });
+        } finally {
+          activity.mockRestore();
+        }
+        const activityNewTcp = opened - beforeDedicated;
+        expect(activityNewTcp).toBe(2);
         await sampleAccountUpgrade(signal, async () => {
           await expect(
             readers.vm.read(host.personId, AbortSignal.abort()),
           ).resolves.toMatchObject(binding);
         });
-        const frozenNewTcp = opened - beforeDedicated - 1;
+        const frozenNewTcp = opened - beforeDedicated - activityNewTcp;
         expect(frozenNewTcp).toBe(1);
-        await vi.waitFor(() => expect(closed - beforeClose).toBe(2));
+        await vi.waitFor(() => expect(closed - beforeClose).toBe(3));
         console.info('Account workbench PostgreSQL TCP', {
           samples,
           documentNewTcp,
           controlNewTcp,
+          activityNewTcp,
           frozenNewTcp,
         });
 
