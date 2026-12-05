@@ -1,3 +1,4 @@
+import { Badge } from '@allrice/ui/workbench';
 import {
   useCallback,
   useEffect,
@@ -386,6 +387,9 @@ function ArticleDetail({
   const [receiptError, setReceiptError] = useState(false);
   const [receiptRetry, setReceiptRetry] = useState(0);
   const articleReceipts = receipts?.client === client ? receipts.runs : [];
+  const imageRun =
+    aiRuns.find(({ input }) => input.operation === 'image') ??
+    articleReceipts.find(({ input }) => input.operation === 'image');
   const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -471,12 +475,7 @@ function ArticleDetail({
             </Button>
           )}
           {writable && (
-            <Button
-              size="sm"
-              className={css.accent}
-              variant="primary"
-              onClick={schedule}
-            >
+            <Button size="sm" variant="primary" onClick={schedule}>
               排期
             </Button>
           )}
@@ -500,11 +499,12 @@ function ArticleDetail({
               size="sm"
               variant="outline"
               icon={<IconPlusOutlineRegular size={16} />}
-              disabled={aiRuns.some(
-                (run) =>
-                  run.input.operation === 'image' && brandMediaAiActive(run),
-              )}
-              onClick={aiEnabled ? addImage : () => upload('image')}
+              disabled={imageRun && brandMediaAiActive(imageRun)}
+              onClick={
+                aiEnabled && imageRun?.state !== 'uncertain'
+                  ? addImage
+                  : () => upload('image')
+              }
             >
               加配图
             </Button>
@@ -522,10 +522,7 @@ function ArticleDetail({
         </span>
       </div>
       {fileError && <BrandMediaReadError message={fileError} />}
-      {aiStatus(
-        aiRuns.find(({ input }) => input.operation === 'image') ??
-          articleReceipts.find(({ input }) => input.operation === 'image'),
-      )}
+      {aiStatus(imageRun)}
       <BrandMediaFiles article={article} client={client} panel={panel} />
       {writable && (
         <div className={css['reference-actions']}>
@@ -665,10 +662,16 @@ export function EmployeeBrandMediaOpening({ onBack }: { onBack(): void }) {
       data-employee-brand-media-opening
     >
       <BrandMediaHeader tab="calendar" onBack={onBack} />
-      <p className={css.empty} role="status">
-        <TextShimmer active>正在打开品牌自媒体…</TextShimmer>
-      </p>
+      <BrandMediaLoading />
     </main>
+  );
+}
+
+function BrandMediaLoading() {
+  return (
+    <p className={css.empty} role="status">
+      <TextShimmer active>正在打开品牌自媒体…</TextShimmer>
+    </p>
   );
 }
 
@@ -779,9 +782,15 @@ function BrandMediaWorkspaceContent({
     (runs: readonly BrandMediaAiRun[]) => {
       const groups = new Set<BrandMediaReadGroup>();
       for (const run of runs) {
-        if (run.state !== 'succeeded') continue;
-        if (run.input.operation === 'topics') groups.add('topics');
-        else
+        if (
+          run.state === 'succeeded' &&
+          (run.input.operation === 'topics' || run.input.operation === 'draft')
+        )
+          groups.add('topics');
+        if (
+          run.input.operation !== 'topics' &&
+          (run.state === 'succeeded' || run.state === 'conflict')
+        )
           for (const group of ['article', 'articles', 'calendar'] as const)
             groups.add(group);
       }
@@ -1146,7 +1155,11 @@ function BrandMediaWorkspaceContent({
       setOperation(undefined);
       if (result.kind === 'topic') refresh(['topics']);
       if (result.kind === 'article')
-        refresh(['articles', 'article', 'calendar']);
+        refresh(
+          operation.kind === 'topic'
+            ? ['topics', 'articles', 'article', 'calendar']
+            : ['articles', 'article', 'calendar'],
+        );
     } catch (error) {
       if (!panel.signal.aborted) {
         setError(message(error));
@@ -1263,7 +1276,6 @@ function BrandMediaWorkspaceContent({
         <Button
           size="sm"
           variant="primary"
-          className={css.accent}
           icon={<IconPlusOutlineRegular size={16} />}
           disabled={
             busy ||
@@ -1322,29 +1334,30 @@ function BrandMediaWorkspaceContent({
     );
   }
 
-  if (
+  const opening =
     !entered &&
     !context?.error &&
     !collection?.error &&
-    (!context?.data || !list)
-  )
-    return <EmployeeBrandMediaOpening onBack={() => panel.returnToChat()} />;
+    (!context?.data || !list);
 
   return (
     <main
       className={css.surface}
       aria-label="品牌自媒体工作区"
-      data-employee-brand-media
+      data-employee-brand-media={opening ? undefined : ''}
+      data-employee-brand-media-opening={opening ? '' : undefined}
       data-employee-brand-media-ready={context?.data && list ? '' : undefined}
     >
       <BrandMediaHeader
         tab={tab}
-        onTab={changeTab}
+        onTab={opening ? undefined : changeTab}
         onBack={() => panel.returnToChat()}
-        onHelp={() => openOperation({ kind: 'help' })}
+        onHelp={opening ? undefined : () => openOperation({ kind: 'help' })}
       />
+      {opening && <BrandMediaLoading />}
       <div
         className={css['scroll-area']}
+        hidden={opening}
         id={'brand-' + tab}
         role="tabpanel"
         aria-labelledby={'brand-' + tab + '-tab'}
@@ -1496,7 +1509,7 @@ function BrandMediaWorkspaceContent({
                     <Button
                       ref={filter === value ? activeFilter : undefined}
                       size="sm"
-                      variant={filter === value ? 'outline' : 'ghost'}
+                      variant={filter === value ? 'installed' : 'outline'}
                       aria-pressed={filter === value}
                       key={value}
                       onClick={() => {
@@ -1784,7 +1797,7 @@ function BrandMediaWorkspaceContent({
                   />
                   {operation.file && (
                     <span className={css['reference-chip']}>
-                      <Tag tone="info">{operation.file.name}</Tag>
+                      <Badge>{operation.file.name}</Badge>
                       <Button
                         size="sm"
                         disabled={busy}

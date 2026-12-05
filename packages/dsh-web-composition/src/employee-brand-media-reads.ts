@@ -84,6 +84,7 @@ export function createBrandMediaReads(
     string,
     { group: BrandMediaReadGroup; name: string; params: ResourceParams }
   >();
+  const uncachedReads = new Map<BrandMediaReadGroup, AbortController>();
   const authority = [
     grant.release.digest,
     grant.employee?.versionId ?? null,
@@ -96,6 +97,7 @@ export function createBrandMediaReads(
     'abort',
     () => {
       resourceKeys.clear();
+      uncachedReads.clear();
       first = undefined;
     },
     { once: true },
@@ -142,7 +144,17 @@ export function createBrandMediaReads(
   ) {
     const active = AbortSignal.any([signal, reader]);
     active.throwIfAborted();
-    if (!queries) return read(active);
+    if (!queries) {
+      let generation = uncachedReads.get(group);
+      if (!generation) {
+        generation = new AbortController();
+        uncachedReads.set(group, generation);
+      }
+      const current = AbortSignal.any([active, generation.signal]);
+      const value = await read(current);
+      current.throwIfAborted();
+      return value;
+    }
     const name = `brand-media.${group}`;
     const params = [...authority, ...args];
     resourceKeys.set(JSON.stringify([name, ...params]), {
@@ -189,7 +201,15 @@ export function createBrandMediaReads(
     async invalidate(groups: readonly BrandMediaReadGroup[]) {
       if (groups.includes('context')) contextSeed = false;
       if (groups.includes('calendar')) calendarSeed = false;
-      if (!queries || signal.aborted) return;
+      if (signal.aborted) return;
+      if (!queries) {
+        for (const group of groups) {
+          const generation = uncachedReads.get(group);
+          uncachedReads.delete(group);
+          generation?.abort();
+        }
+        return;
+      }
       const retire: Promise<void>[] = [];
       for (const [key, { group, name, params }] of resourceKeys) {
         if (!groups.includes(group)) continue;

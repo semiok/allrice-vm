@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { StatusNotice } from '@allrice/ui/workbench';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconDownloadOutlineRegular,
   TextShimmer,
@@ -71,7 +72,7 @@ export function BrandMediaReadError({
 }) {
   return (
     <div role="alert" className={css.error}>
-      <span>{message}</span>
+      <StatusNotice tone="danger">{message}</StatusNotice>
       {retry && (
         <Button size="sm" variant="outline" onClick={retry}>
           重试
@@ -244,6 +245,7 @@ function BrandMediaFileRow({
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
+  const previewTrigger = useRef<HTMLButtonElement>(null);
   const readName = useCallback(
     () =>
       objectId && checksum
@@ -344,6 +346,7 @@ function BrandMediaFileRow({
           </span>
           <Button
             size="sm"
+            ref={previewTrigger}
             disabled={pending}
             aria-label={`预览 ${name}`}
             onClick={() => void perform('preview')}
@@ -365,6 +368,7 @@ function BrandMediaFileRow({
       {open && preview && (
         <BrandMediaDialog
           size="wide"
+          returnFocus={previewTrigger.current}
           title="稿件预览"
           closeLabel="关闭稿件预览"
           onClose={() => setOpen(false)}

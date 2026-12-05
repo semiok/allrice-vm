@@ -252,7 +252,6 @@ export function BrandMediaAiHistory({
     <div className={css['ai-history']}>
       <Button
         size="sm"
-        variant="ghost"
         disabled={busy}
         onClick={() => {
           if (history) setHistory(undefined);

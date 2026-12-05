@@ -21,27 +21,26 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import css from './employee-brand-media.module.css';
 
 export function BrandMediaButton({
-  variant = 'ghost',
+  variant = 'outline',
   size,
   icon,
   className,
+  style,
   ...props
 }: Omit<ButtonProps, 'variant' | 'startIcon' | 'className'> & {
-  variant?: 'primary' | 'outline' | 'ghost';
+  variant?: 'primary' | 'outline' | 'installed';
   size?: 'sm';
   icon?: ReactNode;
   className?: string;
 }) {
+  // Sizing and appearance belong to the workbench control.
+  void style;
   return (
     <Button
       {...props}
       startIcon={icon}
-      variant={variant === 'primary' ? 'default' : 'outline'}
-      className={[
-        variant === 'ghost' && css['quiet-button'],
-        size === 'sm' && css['compact-button'],
-        className,
-      ]
+      variant={variant === 'primary' ? 'default' : variant}
+      className={[size === 'sm' && css['compact-button'], className]
         .filter(Boolean)
         .join(' ')}
     />
@@ -103,6 +102,7 @@ export function BrandMediaDialog({
   closeLabel,
   busy,
   size = 'confirm',
+  returnFocus,
   onClose,
   footer,
   children,
@@ -111,17 +111,20 @@ export function BrandMediaDialog({
   closeLabel: string;
   busy?: boolean;
   size?: 'confirm' | 'wide';
+  returnFocus?: HTMLElement | null;
   onClose(): void;
   footer: ReactNode;
   children: ReactNode;
 }) {
   const popup = useRef<HTMLDivElement>(null);
   const composition = useRef<ReturnType<typeof observeComposition>>(null);
-  const [trigger] = useState(() =>
-    typeof document !== 'undefined' &&
-    document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null,
+  const [trigger] = useState(
+    () =>
+      returnFocus ??
+      (typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null),
   );
   useEffect(() => {
     const observer = observeComposition(document);
@@ -164,6 +167,8 @@ export function BrandMediaDialog({
       <DialogContent
         ref={popup}
         size={size}
+        aria-modal="true"
+        finalFocus={() => (trigger?.isConnected ? trigger : false)}
         initialFocus={() =>
           popup.current?.querySelector<HTMLElement>(
             '[data-modal-autofocus]:not(:disabled)',

@@ -147,10 +147,14 @@ it('does not reuse revoked, previous-root, other-employee or other-document data
   expect(first.fetcher).toHaveBeenCalledOnce();
 });
 
-it.each(['switch', 'mutation'] as const)(
+it.each([
+  ['scope withdrawal', true],
+  ['write invalidation on the query scope', true],
+  ['write invalidation on the compatibility read', false],
+] as const)(
   'discards a late exact read after %s even if transport ignores abort',
-  async (reason) => {
-    const { reads, lifetime, fetcher } = fixture().start();
+  async (reason, scoped) => {
+    const { reads, lifetime, fetcher } = fixture('document-1', scoped).start();
     const reader = new AbortController().signal;
     let deliver!: (value: Response) => void;
     fetcher.mockImplementationOnce(
@@ -163,7 +167,7 @@ it.each(['switch', 'mutation'] as const)(
     const rejected = expect(stale).rejects.toBeDefined();
     const transport = fetcher.mock.calls[0]?.[1]?.signal;
     expect(transport?.aborted).toBe(false);
-    if (reason === 'switch') lifetime.abort();
+    if (reason === 'scope withdrawal') lifetime.abort();
     else await reads.invalidate(['calendar']);
     expect(transport?.aborted).toBe(true);
     deliver(Response.json({ view: 'calendar', items: [] }));
