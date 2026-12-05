@@ -14,7 +14,7 @@ import {
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm';
 import { createScope } from '@deepseek-ai/dsh-scope';
-import { SessionId } from '@deepseek-ai/dsh-session';
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt, {
@@ -374,6 +374,10 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
     content: [{ type: 'text', text: secret }],
     source: { kind: 'compact-checkpoint' },
   });
+  const ordinaryCheckpoint = createUserMessage({
+    content: [{ type: 'text', text: 'Older independent notes' }],
+    source: { kind: 'compact-checkpoint' },
+  });
   const goal = createUserMessage({
     content: [{ type: 'text', text: 'Current Goal' }],
     source: {
@@ -414,13 +418,28 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
     { type: 'assistant/message', data: { message: priorRead } },
     { type: 'assistant/message', data: { message: priorTodo } },
     { type: 'assistant/message', data: { message: priorReply } },
-    { type: 'user/message', data: checkpoint },
+    {
+      type: 'user/message',
+      data: checkpoint,
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 },
+      sourceEventSeqs: [0, 4, 1, 2, 3],
+    },
     { type: 'turn/start', data: { turn: 2 } },
     { type: 'user/message', data: goal },
     { type: 'user/message', data: priorReminder },
     { type: 'assistant/message', data: { message: currentCall } },
     { type: 'user/message', data: currentReminder },
-  ] as SessionEvent[];
+    {
+      type: 'user/message',
+      data: ordinaryCheckpoint,
+      surfaceOp: { op: 'replace', startSeq: 6, endSeq: 8 },
+      sourceEventSeqs: [5, 9, 6, 8],
+    },
+  ].map((event, index) => ({
+    ...event,
+    seq: SessionSeq(index),
+    time: index,
+  })) as SessionEvent[];
   const disclosure = readAccountToolDisclosure(events, (name) => name === wire);
   expect(
     projectAccountBrandMediaRequest(
@@ -433,6 +452,7 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
           priorReminder,
           currentCall,
           currentReminder,
+          ordinaryCheckpoint,
         ],
       },
       false,
@@ -442,7 +462,7 @@ it('withholds old BrandMedia-derived reminders and preserves the current automat
       false,
       { disclosure },
     ).messages,
-  ).toEqual([goal, currentCall, currentReminder]);
+  ).toEqual([goal, currentCall, currentReminder, ordinaryCheckpoint]);
 });
 
 it('keeps ordinary history and other skills while stripping native BrandMedia replay', () => {

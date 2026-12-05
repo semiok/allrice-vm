@@ -15,11 +15,15 @@ export function readAccountToolDisclosure(
 ): AccountToolDisclosure {
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
+  const restrictedSequences = new Set<number>();
   const calls = new Map<string, boolean>();
   const repeated = new Map<string, boolean>();
-  let afterRestrictedCall = false;
-  let hasRestrictedHistory = false;
+  let afterRestrictedCall: boolean = false;
   let firstInput = true;
+  const hide = (id: string, sequence: number) => {
+    hidden.add(id);
+    restrictedSequences.add(sequence);
+  };
 
   for (const event of events) {
     switch (event.type) {
@@ -40,9 +44,20 @@ export function readAccountToolDisclosure(
         ) {
           firstInput = false;
         } else if (source.kind === 'compact-checkpoint') {
-          // A native checkpoint can summarize earlier replies even when the
-          // visible branch lost their original tool-call edges.
-          if (hasRestrictedHistory) hidden.add(id);
+          // rc.2 cites the compaction, the summary and the replaced nodes.
+          // Older checkpoints without the replaced nodes cannot prove scope.
+          const sources = event.sourceEventSeqs;
+          const cited =
+            typeof event.surfaceOp === 'object' &&
+            event.surfaceOp.op === 'replace' &&
+            sources &&
+            sources.length > 2;
+          if (
+            cited
+              ? sources.some((seq) => restrictedSequences.has(seq))
+              : restrictedSequences.size > 0
+          )
+            hide(id, event.seq);
         } else if (
           source.kind === 'repeat-tool-reminder' &&
           source.form === 'notice' &&
@@ -53,15 +68,15 @@ export function readAccountToolDisclosure(
             afterRestrictedCall ||
             (separator >= 0 && repeated.get(source.summary.slice(0, separator)))
           )
-            hidden.add(id);
+            hide(id, event.seq);
         }
         break;
       }
       case 'assistant/message': {
         const { id, content } = event.data.message;
-        if (afterRestrictedCall) hidden.add(id);
+        if (afterRestrictedCall) hide(id, event.seq);
         calls.clear();
-        let restricted = afterRestrictedCall;
+        let restricted: boolean = afterRestrictedCall;
         for (const block of content) {
           if (block.type !== 'tool-call') continue;
           const privateCall =
@@ -71,12 +86,12 @@ export function readAccountToolDisclosure(
           repeated.set(block.name, privateCall);
         }
         afterRestrictedCall = restricted;
-        hasRestrictedHistory ||= restricted;
+        if (restricted) restrictedSequences.add(event.seq);
         break;
       }
       case 'tool/result': {
         const { id, toolCallId } = event.data.message;
-        if (calls.get(toolCallId) ?? afterRestrictedCall) hidden.add(id);
+        if (calls.get(toolCallId) ?? afterRestrictedCall) hide(id, event.seq);
         break;
       }
     }
