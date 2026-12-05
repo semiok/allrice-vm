@@ -75,11 +75,31 @@ export async function restartStep<T>(
   return value;
 }
 
+export async function joinRestart<Backend, Browser>(
+  backend: Promise<Backend>,
+  browser: Promise<Browser>,
+) {
+  const errors: unknown[] = [];
+  const preserve = <T>(work: Promise<T>) =>
+    work.catch((error: unknown) => {
+      errors.push(error);
+      throw error;
+    });
+  const [process, workbench] = await Promise.allSettled([
+    preserve(backend),
+    preserve(browser),
+  ]);
+  if (process.status === 'rejected' || workbench.status === 'rejected')
+    throw errors[0];
+  return { process: process.value, workbench: workbench.value };
+}
+
 export type Restart = {
   target: 'guest-dsh' | 'native-dsh';
   stoppedPid: number;
   startedPid: number;
-  elapsedMs: number;
+  startedAtMs: number;
+  backendElapsedMs: number;
   stoppedJobId?: string;
   startedJobId?: string;
   stoppedGeneration?: string;

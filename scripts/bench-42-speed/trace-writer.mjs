@@ -17,6 +17,7 @@ export function createTraceWriter({ root, runId, capacity = 8192 }) {
   let accepted = 0;
   let peakPending = 0;
   let batch = [];
+  let sealed = false;
   const fail = () => Atomics.store(state, 1, -1);
   writer.on('error', fail);
   writer.on('exit', () => {
@@ -32,7 +33,16 @@ export function createTraceWriter({ root, runId, capacity = 8192 }) {
   }
   const timer = setInterval(flush, 40).unref();
   return {
+    stats() {
+      const written = Atomics.load(state, 0);
+      return {
+        pending: accepted - written,
+        dropped: offered - accepted,
+        peakPending,
+      };
+    },
     record(event) {
+      if (sealed) return;
       const seq = ++offered;
       if (Atomics.load(state, 1) !== 0) return;
       const pending = accepted - Atomics.load(state, 0);
@@ -42,13 +52,17 @@ export function createTraceWriter({ root, runId, capacity = 8192 }) {
       peakPending = Math.max(peakPending, pending + 1);
       if (batch.length === 128) flush();
     },
-    finish() {
+    seal(boundary) {
+      if (sealed) return;
+      sealed = true;
       clearInterval(timer);
       if (Atomics.load(state, 1) !== 0) return;
       flush();
       writer.postMessage({
-        seal: { offered, accepted, peakPending, capacity },
+        seal: { boundary, offered, accepted, peakPending, capacity },
       });
+    },
+    joinOnExit() {
       // The production entry calls process.exit(). Only its exit handler
       // waits, after measurement. No filesystem work runs on this thread.
       Atomics.wait(state, 1, 0, 8000);
@@ -60,6 +74,9 @@ export function completeTrace(receipt, events, runId) {
   return (
     receipt?.runId === runId &&
     receipt.finished === true &&
+    ['fixture-stop', 'process-exit'].includes(receipt.boundary) &&
+    Number.isSafeInteger(receipt.writerThreadId) &&
+    receipt.writerThreadId > 0 &&
     receipt.written === events.length &&
     receipt.written === receipt.accepted &&
     receipt.accepted === receipt.offered &&

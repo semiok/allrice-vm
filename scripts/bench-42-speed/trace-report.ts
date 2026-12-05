@@ -30,7 +30,9 @@ export type WorkerEvent = {
   backendPid?: number;
   connectionId?: number;
   purpose?: string;
-  factoryStack?: string[];
+  factory?: string;
+  callerStack?: string[];
+  connectStack?: string[];
   reason?: string;
   queued?: boolean;
   outcome?: string;
@@ -46,7 +48,31 @@ export type WorkerEvent = {
   missedSamples?: number;
   missedWindows?: number;
   timerDriftMs?: number;
+  writer?: { pending: number; dropped: number; peakPending: number };
 };
+
+export async function readTraceEvents(
+  lines: AsyncIterable<string> | Iterable<string>,
+) {
+  const events: WorkerEvent[] = [];
+  for await (const line of lines) {
+    if (!line) continue;
+    try {
+      const event = JSON.parse(line) as WorkerEvent;
+      if (
+        !event ||
+        typeof event.stage !== 'string' ||
+        !Number.isFinite(event.atMonoMs)
+      )
+        return { events, invalid: true };
+      events.push(event);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return { events, invalid: true };
+    }
+  }
+  return { events, invalid: false };
+}
 
 export function postgresAttribution(
   worker: WorkerEvent[],
@@ -72,7 +98,8 @@ export function postgresAttribution(
       string,
       {
         purpose: string;
-        factoryStack: string[];
+        factory: string;
+        callerStack: string[];
         opened: number;
         closed: number;
         singleSql: number;
@@ -81,11 +108,15 @@ export function postgresAttribution(
     >();
     for (const event of measured) {
       const purpose = event.purpose ?? 'unattributed';
-      const factoryStack = event.factoryStack ?? [];
-      const id = JSON.stringify([purpose, factoryStack]);
+      const factory = event.factory ?? 'unobserved';
+      const callerStack = event.callerStack?.length
+        ? event.callerStack
+        : (event.connectStack ?? []);
+      const id = JSON.stringify([purpose, factory, callerStack]);
       const group = sources.get(id) ?? {
         purpose,
-        factoryStack,
+        factory,
+        callerStack,
         opened: 0,
         closed: 0,
         singleSql: 0,
@@ -111,6 +142,8 @@ export function postgresAttribution(
       fromMonoMs: window.fromMonoMs,
       toMonoMs: window.toMonoMs,
       pgLogPhysical: window.physical,
+      pgLogBefore: window.before,
+      pgLogOpened: window.opened,
       workerPhysical: measured.length,
       shortRead: {
         acquired: acquisitions.filter(({ outcome }) => outcome === 'ok').length,
@@ -793,27 +826,28 @@ export function traceSummary(
           '',
           '按测量窗口内新建连接排行。单次 SQL 只计已观测关闭且全生命周期恰有一次驱动 SQL 回执的连接。PG 服务端总数还含夹具及 Web 进程。',
           '',
-          '| 并发 / 宽度 | 用途 | 工厂调用栈 | Worker 新连 | 单次 SQL | 已观测关闭 |',
+          '| 并发 / 宽度 | 用途 | 工厂与调用栈 | Worker 新连 | 单次 SQL | 已观测关闭 |',
           '| --- | --- | --- | --- | --- | --- |',
           ...postgres
             .filter(({ phase }) => phase === 'measure')
             .flatMap((window) =>
-              window.sources.slice(0, 10).map(
-                (source) =>
-                  '| ' +
-                  [
-                    window.concurrency + ' / ' + window.width,
-                    source.purpose,
-                    source.factoryStack
-                      .slice(0, 4)
-                      .map((frame) => '`' + frame + '`')
-                      .join('<br>') || '—',
-                    source.opened,
-                    source.singleSql,
-                    source.closed,
-                  ].join(' | ') +
-                  ' |',
-              ),
+              window.sources
+                .slice(0, 10)
+                .map(
+                  (source) =>
+                    '| ' +
+                    [
+                      window.concurrency + ' / ' + window.width,
+                      source.purpose,
+                      [source.factory, ...source.callerStack.slice(0, 4)]
+                        .map((frame) => '`' + frame + '`')
+                        .join('<br>'),
+                      source.opened,
+                      source.singleSql,
+                      source.closed,
+                    ].join(' | ') +
+                    ' |',
+                ),
             ),
           '',
           '各窗口物理建连总数、完整排行、关闭原因与短读池排队和退役见 pg-attribution.json。',

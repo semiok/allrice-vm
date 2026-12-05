@@ -24,8 +24,10 @@ import {
   requestShape,
 } from './bench-42-provider-fixture.ts';
 import { connectionWindow, dispatchClaim } from './postgres.ts';
+import { joinRestart } from './owner.ts';
 import {
   concurrentScheduleReads,
+  firstScheduleList,
   scheduleProviderInput,
   scheduleReceipt,
   verifyScheduleList,
@@ -35,6 +37,7 @@ import {
   guestFrameBounds,
   pgLockEvents,
   postgresAttribution,
+  readTraceEvents,
   segmentedTraces,
   traceSummary,
 } from './trace-report.ts';
@@ -47,6 +50,69 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+it('preserves complete supervisor marks before a torn Worker trace write', async () => {
+  const mark = {
+    stage: 'supervisor.observe',
+    phase: 'start',
+    seq: 1,
+    atMonoMs: 2,
+    workerPid: 7,
+  };
+  expect(await readTraceEvents([JSON.stringify(mark), '{"stage":'])).toEqual({
+    events: [mark],
+    invalid: true,
+  });
+});
+
+it('records the first dispatched schedule list after an earlier attempt never sent the RPC', async () => {
+  const steps: unknown[] = [];
+  const witness = firstScheduleList(async (step, phase, fields) => {
+    steps.push({ step, phase, ...fields });
+  });
+  await witness('unavailable')?.finish(undefined, 'timeout');
+  await witness('another-preflight')?.finish(undefined, 'timeout');
+  const actual = witness('real-rpc');
+  await actual?.start(20);
+  await actual?.finish(
+    { startedEpochMs: 20, endedEpochMs: 21, elapsedMs: 1, count: 1 },
+    undefined,
+  );
+  expect(witness('after-first')).toBeUndefined();
+  expect(steps).toMatchObject([
+    {
+      step: 'schedule/list',
+      phase: 'error',
+      trace: 'unavailable',
+      dispatched: false,
+      failure: 'timeout',
+    },
+    {
+      step: 'schedule/list',
+      phase: 'start',
+      trace: 'real-rpc',
+      startedEpochMs: 20,
+    },
+    {
+      step: 'schedule/list',
+      phase: 'end',
+      trace: 'real-rpc',
+      dispatched: true,
+      count: 1,
+    },
+  ]);
+});
+
+it('joins both restart witnesses while preserving the first observed error', async () => {
+  const backend = Promise.withResolvers<{ job: string }>();
+  const workbench = Promise.withResolvers<never>();
+  const first = Error('browser failure');
+  const joined = joinRestart(backend.promise, workbench.promise);
+  workbench.reject(first);
+  await Promise.resolve();
+  backend.reject(Error('backend timeout'));
+  await expect(joined).rejects.toBe(first);
+});
 
 function run(engine: Sample['engine'], index: number, first: number): Sample {
   return {
@@ -1047,7 +1113,8 @@ it('attributes observed SQL by physical connection even when a backend PID is re
         connectionId: 1,
         backendPid: 7,
         purpose: 'account-host-default-proof',
-        factoryStack: ['packages/person-vm/dist/store.js:20:5'],
+        factory: 'createDedicatedPostgresClient',
+        callerStack: ['packages/person-vm/dist/store.js:20:5'],
       },
       {
         stage: 'pg.sql_ready',
@@ -1095,12 +1162,12 @@ it('attributes observed SQL by physical connection even when a backend PID is re
         phase: 'measure',
         concurrency: 1,
         width: 1,
-        before: 0,
+        before: 1,
         opened: 2,
         closed: 1,
-        after: 1,
-        physical: 2,
-        peak: 1,
+        after: 2,
+        physical: 3,
+        peak: 2,
         fromMonoMs: 99,
         toMonoMs: 175,
       },
@@ -1108,6 +1175,9 @@ it('attributes observed SQL by physical connection even when a backend PID is re
   );
   expect(rows[0]).toMatchObject({
     workerPhysical: 2,
+    pgLogBefore: 1,
+    pgLogOpened: 2,
+    pgLogPhysical: 3,
     sources: [
       {
         purpose: 'account-host-default-proof',
@@ -1259,6 +1329,20 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
       code: 'TIMEOUT',
     },
     event('worker.stream_fetch', 30),
+    { ...event('gateway.seal_branch', 31), kind: 'prepared' },
+    {
+      ...event('gateway.timing', 38),
+      kind: 'seal-reader',
+      durationMs: 7,
+      ok: true,
+    },
+    {
+      ...event('gateway.timing', 39),
+      nativeCallKey: 'unrelated',
+      kind: 'seal-reader',
+      durationMs: 1,
+      ok: true,
+    },
     { ...event('worker.first_frame', 120), kind: 'text-delta' },
     event('worker.terminal_join', 170),
   ];
@@ -1303,6 +1387,9 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
       .join(''),
   );
   const result = segmentedTraces([sample], wire, input, guest, [], clock);
+  expect(traceSummary(result, 'heavy')).toContain(
+    '| prepared | seal-reader | 1 / 1 | 7.000 / 7.000 |',
+  );
   expect(result.rows[0]?.failures).toMatchObject([
     { checkpoint: 'egress_authorization' },
   ]);

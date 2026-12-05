@@ -17,7 +17,7 @@ import { dirname, join, relative } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BenchError, check } from '../contracts.ts';
+import { BenchError, check, failureCode } from '../contracts.ts';
 import { syntheticCodexCredentials } from '../native-dsh.ts';
 import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
@@ -284,6 +284,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     socketRoot,
     checkout,
     runtime,
+    workerReady = false,
     registered = false,
     sealIncomplete = false;
   const captureRecovery = [];
@@ -647,6 +648,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             ready(origin + '/api/health/ready', web, active, () => true),
           ]),
         );
+        workerReady = true;
       };
       await startServices(signal);
     },
@@ -890,16 +892,61 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           stoppedPid: old.pid,
           startedPid: replacement.pid,
           exitCode: exit.exitCode,
-          elapsedMs: performance.now() - started,
+          startedAtMs: started,
+          backendElapsedMs: performance.now() - started,
         };
       };
     },
     async close(signal) {
+      let workerStop;
       try {
         try {
           await web?.close();
         } finally {
-          if (worker) await worker.close(75_000);
+          if (worker) {
+            let traceSeal = 'not-ready';
+            try {
+              // Measure and the restart observations have ended. Seal the
+              // trace before SIGTERM, which the product may defer on purpose.
+              if (workerReady && worker.signal('SIGUSR2')) {
+                const active = globalThis.AbortSignal.any([
+                  signal,
+                  globalThis.AbortSignal.timeout(10_000),
+                ]);
+                const path = join(input.root, 'worker-trace-receipt.json');
+                while (worker.alive()) {
+                  active.throwIfAborted();
+                  const ready = await readFile(path, 'utf8').catch((error) => {
+                    if (error.code === 'ENOENT') return undefined;
+                    throw error;
+                  });
+                  if (ready) {
+                    const receipt = JSON.parse(ready);
+                    check(
+                      receipt.runId === input.runId &&
+                        receipt.workerPid === worker.pid &&
+                        receipt.finished === true &&
+                        receipt.boundary === 'fixture-stop',
+                      'm1-worker-trace-seal-unconfirmed',
+                    );
+                    traceSeal = 'sealed';
+                    break;
+                  }
+                  await delay(50, undefined, { signal: active });
+                }
+              }
+            } catch (error) {
+              traceSeal = failureCode(error);
+            } finally {
+              const exited = await worker.close(75_000);
+              workerStop = {
+                pid: worker.pid,
+                traceSeal,
+                exitCode: exited.code,
+                exitSignal: exited.signal,
+              };
+            }
+          }
         }
         if (account) {
           const ids = JSON.parse(
@@ -941,6 +988,12 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         );
         throw error;
       }
+      if (workerStop)
+        await writeFile(
+          join(input.evidence, 'm1-worker-stop.json'),
+          JSON.stringify(workerStop) + '\n',
+          { flag: 'wx', mode: 0o600 },
+        );
       return { runId: input.runId, released: true };
     },
   };

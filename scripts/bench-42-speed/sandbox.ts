@@ -92,6 +92,7 @@ export async function launch(
   return {
     pid: child.pid,
     alive: () => alive,
+    signal: (signal: NodeJS.Signals) => alive && child.kill(signal),
     output: () => readFile(options.logPath, 'utf8'),
     async wait(signal: AbortSignal) {
       signal.throwIfAborted();

@@ -102,7 +102,9 @@ function executionSource(source) {
 
 export function gatewaySource(source) {
   if (source.includes('reader.prepareSeal(')) {
-    const branch = 'if (prepared) return prepared;';
+    const branch = /if \(prepared\)\s+return prepared;/u.exec(source)?.[0];
+    if (!branch)
+      throw Error('BENCH_TRACE_ANCHOR_CHANGED gateway-seal-prepared');
     source = replaceObservation(
       source,
       branch,
@@ -310,7 +312,10 @@ function postgresSource(source, connection) {
       ],
       [
         requested,
-        requested + '\n      observedDial = ' + use + '.pgDial(options);',
+        requested +
+          '\n      observedDial = ' +
+          use +
+          '.pgDial(options, query);',
         'connect-request',
       ],
       [
@@ -323,7 +328,7 @@ function postgresSource(source, connection) {
         backend +
           '\n    observedConnection = ' +
           use +
-          '.pgOpen(observedDial, backend.pid);',
+          '.pgOpen(options, observedDial, backend.pid);',
         'backend-key',
       ],
       [
@@ -432,6 +437,17 @@ function postgresSource(source, connection) {
 }
 
 function shortReadSource(source) {
+  const dedicated =
+    /return postgres\(\{[\s\S]+?serializers: \{ \.\.\.options.serializers \},\s*\}\);/u.exec(
+      source,
+    )?.[0];
+  if (!dedicated) throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-dedicated');
+  source = replaceObservation(
+    source,
+    dedicated,
+    'return ' + use + '.pgDedicated(' + dedicated.slice(7, -1) + ');',
+    'postgres-dedicated',
+  );
   const acquire = 'async function acquire(signal) {';
   const immediate = /if \(slot\)\s+return slot;/u.exec(source)?.[0];
   const full =
@@ -498,6 +514,12 @@ function shortReadSource(source) {
 }
 
 function supervisorSource(source) {
+  const fence =
+    /store.confirmStopped\(\{\s*kind: 'launch-fenced',[^}]+\}\)/u.exec(
+      source,
+    )?.[0];
+  if (!fence)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED supervisor-confirm-fence');
   for (const [call, step, subject] of [
     ['port.observe(current, signal)', 'observe', 'current.key'],
     ['port.observe(record, checking)', 'observe', 'record.key'],
@@ -512,8 +534,11 @@ function supervisorSource(source) {
       'confirmStopped',
       'result.proof.host',
     ],
+    [fence, 'confirmStopped', 'record.key'],
     ['port.canRelaunch(vm, checking)', 'canRelaunch', 'vm'],
     ['store.reserve(vm)', 'reserve', 'vm'],
+    ['port.launch(record.key, lifetime, firstAccount)', 'launch', 'record.key'],
+    ['port.launch(record.key, lifetime)', 'launch', 'record.key'],
     ['store.publishReady(key)', 'publishReady', 'key'],
   ])
     source = replaceObservation(
@@ -579,6 +604,22 @@ function sourceStack(checkout) {
     .slice(0, 8);
 }
 
+function queryStack(query, checkout) {
+  // postgres.js already captures the tagged template's call site. Read its
+  // stack only when that query opens a socket and admit only code locations.
+  if (!query?.tagged) return [];
+  return query.origin.split('\n').flatMap((line) => {
+    const start = line.lastIndexOf(checkout);
+    if (start < 0) return [];
+    const path = line.slice(start + checkout.length).replace(/\)$/u, '');
+    return /^(?:apps\/worker|packages\/[a-z0-9-]+)\/(?:src|dist)\/[a-z0-9_./-]+\.(?:ts|js):\d+:\d+$/iu.test(
+      path,
+    )
+      ? [path]
+      : [];
+  });
+}
+
 export function installWorkerTrace({ checkout, runId, root, probe }) {
   if (!/^[a-f0-9]{32}$/u.test(runId) || !['heavy', 'light'].includes(probe))
     throw Error('BENCH_TRACE_CONFIGURATION');
@@ -619,6 +660,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         p95Ms: loop.count ? loop.percentile(95) / 1e6 : undefined,
         maxMs: Math.max(loop.count ? loop.max / 1e6 : 0, timerDriftMs),
         count: loop.count,
+        writer: writer.stats(),
       },
       null,
     );
@@ -626,11 +668,20 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     windowStart += elapsedMs;
   };
   const loopTimer = setInterval(() => loopWindow(false), 1000).unref();
-  process.once('exit', () => {
+  let sealed = false;
+  const seal = (boundary) => {
+    if (sealed) return;
+    sealed = true;
     clearInterval(loopTimer);
     loopWindow(true);
     loop.disable();
-    writer.finish();
+    record('worker.trace_sealed', { boundary });
+    writer.seal(boundary);
+  };
+  process.once('SIGUSR2', () => seal('fixture-stop'));
+  process.once('exit', () => {
+    seal('process-exit');
+    writer.joinOnExit();
   });
   subscribe('allrice:model-gateway:timing', (event) => {
     if (
@@ -760,32 +811,45 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     },
     pgFactory(options) {
       factories.set(options, {
-        factoryStack: sourceStack(localRoot),
+        name: 'postgres',
         purpose: clock.getStore()?.pgPurpose,
       });
+    },
+    pgDedicated(sql) {
+      const factory = factories.get(sql.options);
+      if (factory) factory.name = 'createDedicatedPostgresClient';
+      return sql;
     },
     pgShortConnection(options) {
       const factory = factories.get(options);
       if (factory) factory.purpose = 'short-read-pool';
     },
-    pgDial(options) {
+    pgDial(options, query) {
       const factory = factories.get(options);
-      const factoryStack = factory?.factoryStack ?? [];
+      const callerStack = queryStack(query, localRoot);
       const connectStack = sourceStack(localRoot);
       const purpose =
         factory?.purpose ??
         clock.getStore()?.pgPurpose ??
-        (factoryStack.some((frame) =>
+        (callerStack.some((frame) =>
           /\/person-vm\/(?:src|dist)\/store\.(?:ts|js):/u.test(frame),
         )
           ? 'person-vm-store'
           : 'database-client');
-      return { factoryStack, connectStack, purpose, startedMonoMs: now() };
+      return {
+        factory: factory?.name,
+        callerStack,
+        connectStack,
+        purpose,
+        startedMonoMs: now(),
+      };
     },
-    pgOpen(dial, backendPid) {
-      const connectionId = ++physicalId;
-      record('pg.physical_open', { ...dial, connectionId, backendPid });
-      return { connectionId, backendPid };
+    pgOpen(options, dial, backendPid) {
+      const connection = { connectionId: ++physicalId, backendPid };
+      const factory = factories.get(options);
+      if (factory) factory.lastConnection = connection;
+      record('pg.physical_open', { ...dial, ...connection });
+      return connection;
     },
     pgClosed(connection, options, reason) {
       if (connection)
@@ -815,6 +879,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       const factory = factories.get(slot.connection.sql.options);
       if (factory) factory.retired = true;
       record('pg.short_read_retire', {
+        ...factory?.lastConnection,
         graceful,
         connected: slot.connection.connected,
         authenticated: slot.connection.authenticated,
@@ -857,6 +922,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         record('supervisor.' + step, {
           ...fields,
           phase: 'error',
+          code: identifier(error?.code),
           errorType: identifier(error?.name),
         });
         throw error;
