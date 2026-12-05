@@ -7080,6 +7080,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     async () => {
       const f = await setup({
         productionFence: true,
+        historicalEmployee: true,
       });
       await openModelGate();
       const { db } = isolated;
