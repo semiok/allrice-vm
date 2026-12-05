@@ -60,6 +60,7 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/team-history.js',
     'account-capabilities/team-lease-wire.js',
     'account-capabilities/team-lease.js',
+    'account-capabilities/tool-disclosure.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
