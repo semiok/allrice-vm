@@ -8729,7 +8729,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(1 + humanSteps + echoSteps + 7);
+        expect(assistantCalls).toHaveLength(2 + humanSteps + echoSteps + 7);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue
