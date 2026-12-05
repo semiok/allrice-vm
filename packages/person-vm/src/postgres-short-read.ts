@@ -73,9 +73,10 @@ function startupTimeoutMagnitude(value: string) {
     if (significant === '') return 0;
     // Remove leading zeros before applying the exponent. The separate
     // significand and exponent can overflow even when the value fits.
-    const prefix = significant.slice(0, 14);
-    // A nonzero discarded digit can break a tie at IEEE double precision.
-    const precision = /[1-9a-f]/i.test(significant.slice(14))
+    // Fifteen hex digits retain at least 57 significant bits even when
+    // the first digit is 1. Keep the rounding bit and any nonzero tail.
+    const prefix = significant.slice(0, 15);
+    const precision = /[1-9a-f]/i.test(significant.slice(15))
       ? prefix + '1'
       : prefix;
     const leading = digits.length - significant.length;
