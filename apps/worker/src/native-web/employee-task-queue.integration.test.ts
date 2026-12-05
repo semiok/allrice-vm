@@ -7114,6 +7114,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const roots: string[] = [];
       const assistantCalls: ModelCallBinding[] = [];
       const scheduledTools: string[][] = [];
+      const stepsByRun = new Map<string, number>();
       const diagnostics: unknown[] = [];
       const { skills } = await readOfficialSkillSources(
         active,
@@ -7213,11 +7214,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             });
             expect(response.status).toBe(200);
             await response.text();
-            const create =
-              call.native.attemptKind === 'assistant' &&
-              assistantCalls.length === 0;
-            if (call.native.attemptKind === 'assistant')
+            let step = 0;
+            if (call.native.attemptKind === 'assistant') {
               assistantCalls.push(call);
+              const run = call.execution.runId;
+              step = (stepsByRun.get(run) ?? 0) + 1;
+              stepsByRun.set(run, step);
+            }
+            const create = !call.native.scheduledOnly && step === 1;
+            const list = step === (call.native.scheduledOnly ? 1 : 2);
             if (create) {
               expect(input.tools).toEqual(
                 expect.arrayContaining([
@@ -7241,6 +7246,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   every_seconds: 60,
                 }),
               };
+            } else if (list) {
+              expect(input.tools?.map(({ name }) => name)).toContain(
+                'schedule_list',
+              );
+              // The native repeat-tool-reminder carries its chain over
+              // scheduled inbox messages. The third list produces a notice.
+              yield {
+                type: 'tool-call-delta',
+                index: 0,
+                id: ToolCallId(randomUUID()),
+                name: 'schedule_list',
+                argumentsDelta: '{}',
+              };
             } else {
               yield {
                 type: 'text-delta',
@@ -7250,7 +7268,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             }
             yield {
               type: 'finish',
-              reason: { kind: create ? 'tool-calls' : 'stop' },
+              reason: { kind: create || list ? 'tool-calls' : 'stop' },
             };
           },
         },
@@ -7691,7 +7709,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(observation.settled).resolves.toBe('ended');
         if (diagnostics.length)
           throw new AggregateError(diagnostics, 'Human reference failed');
-        expect(assistantCalls).toHaveLength(2);
+        expect(assistantCalls).toHaveLength(3);
         async function finishRun(id: string) {
           const journalOwner = {
             ...host,
@@ -7862,7 +7880,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(await readScheduled()).toMatchObject({
             terminal: 'succeeded',
           });
-          expect(assistantCalls).toHaveLength(2 + count);
+          expect(assistantCalls).toHaveLength(3 + 2 * count);
           const call = assistantCalls.at(-1)!;
           expect(call).toMatchObject({
             provider: model.provider,
@@ -7902,7 +7920,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               JSON.stringify(data).includes(reminder),
           ),
         ).toHaveLength(2);
-        expect(scheduledTools).toHaveLength(2);
+        expect(
+          events.some(
+            (event) =>
+              event.type === 'user/message' &&
+              event.data.source.kind === 'repeat-tool-reminder',
+          ),
+        ).toBe(true);
+        expect(scheduledTools).toHaveLength(4);
         for (const tools of scheduledTools) {
           expect(
             tools.filter(
@@ -7935,7 +7960,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(4);
+        expect(assistantCalls).toHaveLength(7);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue

@@ -522,10 +522,10 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
     };
     const origin = { tools: true };
     const admitted = await prepare(request, undefined, origin);
-    const proof = admitted?.finalize(admitted.request);
+    const proof = admitted?.finalize?.(admitted.request);
     expect(proof?.subagentGrantEpoch).toBe(epoch);
     expect(proof?.request.system).toContain(policy);
-    const clipped = admitted?.finalize({
+    const clipped = admitted?.finalize?.({
       ...admitted.request,
       tools: [],
       toolHistory: undefined,
@@ -539,8 +539,9 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
     );
     readGrant.mockRejectedValueOnce(timeout);
     const reduced = await prepare(request, undefined, origin);
+    expect(reduced?.finalize).toBeTypeOf('function');
     expect(
-      reduced?.finalize(reduced.request).subagentGrantEpoch,
+      reduced?.finalize?.(reduced.request).subagentGrantEpoch,
     ).toBeUndefined();
     expect(reduced?.request.tools).toEqual([]);
     await expect(
