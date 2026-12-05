@@ -321,7 +321,12 @@ export async function openBrandMediaControlFixture(
         | 'brand-media'
         | 'brand-media-ai',
       args: object,
+      caller?: AbortSignal,
     ) {
+      const active = caller
+        ? AbortSignal.any([caller, lifetime.signal])
+        : lifetime.signal;
+      active.throwIfAborted();
       const body = Buffer.from(
         JSON.stringify({ generation: host.generation, command, args }),
       );
@@ -333,12 +338,8 @@ export async function openBrandMediaControlFixture(
       request.push(null);
       const response = new ServerResponse(request);
       const end = vi.spyOn(response, 'end');
-      const resolved = await control.service.resolve(
-        request,
-        host,
-        lifetime.signal,
-      );
-      await resolved.dispatch(response, lifetime.signal);
+      const resolved = await control.service.resolve(request, host, active);
+      await resolved.dispatch(response, active);
       return {
         status: response.statusCode,
         body: JSON.parse(String(end.mock.calls[0]?.[0])) as unknown,

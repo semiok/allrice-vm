@@ -12,7 +12,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { performance as nodePerformance } from 'node:perf_hooks';
-import { Readable } from 'node:stream';
+import { addAbortSignal, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   BrandMediaAiInput,
@@ -7715,9 +7715,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         let accountCommand: string | undefined;
         const handling = (async () => {
           active.throwIfAborted();
+          addAbortSignal(active, request);
           if (request.url === '/fixture-upstream') {
+            const end = once(request, 'end', { signal: active });
             request.resume();
-            await once(request, 'end');
+            await end;
             response
               .writeHead(200, { 'content-type': 'text/event-stream' })
               .end(
@@ -7785,7 +7787,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }
           if (request.url === '/v1/account-control') {
             const chunks: Buffer[] = [];
-            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            for await (const chunk of request) {
+              chunks.push(Buffer.from(chunk));
+            }
             const { command, args } = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             );
@@ -7800,7 +7804,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               command === 'brand-media-ai' ||
               command === 'brand-media'
             ) {
-              const result = await brandRelay.request(command, args);
+              const result = await brandRelay.request(command, args, active);
               response
                 .writeHead(result.status, {
                   'content-type': 'application/json',
@@ -7868,6 +7872,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       let session: DEntryEmployeeSessionBinding;
       const failures: unknown[] = [];
+      const reported = new Set<unknown>();
+      function addFailure(error: unknown) {
+        if (reported.has(error)) return;
+        reported.add(error);
+        if (error instanceof AggregateError && error.errors.length) {
+          error.errors.forEach(addFailure);
+        } else {
+          failures.push(error);
+        }
+        if (
+          error instanceof Error &&
+          error.cause !== undefined &&
+          error.cause !== shutdown
+        ) {
+          addFailure(error.cause);
+        }
+      }
       try {
         // The suite injects a bare PG client. Give this scenario the retained
         // proof reader port the real Worker uses instead of a new dial per read.
@@ -8611,8 +8632,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               [
                 new Error(
                   `Native reminder ${scheduled!.id} did not deliver at ${due}. Last catalog: ${JSON.stringify(observed)}`,
-                  { cause },
                 ),
+                cause,
                 ...warnings.map((warning) => new Error(warning)),
               ],
               'Native schedule delivery did not settle',
@@ -8914,29 +8935,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           where person_id=${host.personId} and source='schedule'`,
         ).toEqual([{ count: 2 }]);
       } catch (error) {
-        failures.push(error);
+        addFailure(error);
       }
       stop.abort(shutdown);
+      // Direct relay requests share active. Drain them before retiring control.
+      await Promise.allSettled(handlers);
       for (const close of cleanup.reverse()) {
         try {
           await close();
         } catch (error) {
-          failures.push(error);
+          addFailure(error);
         }
       }
       for (const root of roots) {
         try {
           await rm(root, { recursive: true, force: true });
         } catch (error) {
-          failures.push(error);
+          addFailure(error);
         }
       }
-      const reported = new Set(
-        failures.flatMap((error) =>
-          error instanceof AggregateError ? error.errors : [error],
-        ),
-      );
-      failures.push(...diagnostics.filter((cause) => !reported.has(cause)));
+      diagnostics.forEach(addFailure);
       if (failures.length === 1) throw failures[0];
       if (failures.length)
         throw new AggregateError(failures, 'Native schedule fixture failed');
