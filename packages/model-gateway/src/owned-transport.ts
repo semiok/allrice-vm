@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { connect, type Socket } from 'node:net';
+import { isNativeError } from 'node:util/types';
 import { Client, buildConnector, errors, type Dispatcher } from 'undici';
 import {
   ModelGatewayError,
@@ -21,13 +22,6 @@ type Lane = {
   signal?: AbortSignal;
   settled?: Promise<void>;
 };
-
-function destroyConnection(lane: Lane) {
-  const connection = lane.connection;
-  connection?.secure?.destroy();
-  connection?.socket.destroy();
-  return connection?.closed ?? Promise.resolve();
-}
 
 /** One client per lane. Reserve that lane before native Fetch so Undici never
  * queues a second request in another request's diagnostics context. */
@@ -72,6 +66,16 @@ export function createOwnedModelTransport(
     else idle.push(lane);
   }
 
+  async function retire(lane: Lane, error: Error) {
+    const connection = lane.connection;
+    try {
+      await lane.client?.destroy(error);
+    } finally {
+      await connection?.closed;
+    }
+    lane.client = undefined;
+  }
+
   function createClient(target: string, lane: Lane) {
     return new Client(target, {
       allowH2: false,
@@ -82,7 +86,10 @@ export function createOwnedModelTransport(
         const signal = lane.signal;
         const start = () => {
           if (closing || !signal || signal.aborted || lane.signal !== signal) {
-            callback(new ModelGatewayError('ADMISSION_CLOSED'), null);
+            callback(
+              signal?.reason ?? new ModelGatewayError('ADMISSION_CLOSED'),
+              null,
+            );
             return;
           }
           const secure = options.protocol === 'https:';
@@ -97,24 +104,25 @@ export function createOwnedModelTransport(
             () => fail(new errors.ConnectTimeoutError()),
             10_000,
           ).unref();
+          const abort = addAbortListener(signal, () => fail(signal.reason));
           function settle(...result: Parameters<typeof callback>) {
             clearTimeout(timer);
+            abort[Symbol.dispose]();
             const complete = pending;
             pending = undefined;
-            if (complete) complete(...result);
-            else result[1]?.destroy();
+            complete?.(...result);
           }
           function fail(error: Error) {
-            if (!pending) return;
-            failure ??= error;
-            socket.destroy();
+            if (!pending || failure) return;
+            failure = error;
+            socket.destroy(error);
           }
           socket.on('error', fail);
           const connection: Connection = {
             socket,
             closed: new Promise<void>((resolve) => {
               socket.once('close', () => {
-                lane.connection = undefined;
+                if (lane.connection === connection) lane.connection = undefined;
                 try {
                   settle(
                     failure ?? new ModelGatewayError('ADMISSION_CLOSED'),
@@ -128,10 +136,7 @@ export function createOwnedModelTransport(
           };
           lane.connection = connection;
           socket.once('connect', () => {
-            if (signal.aborted) {
-              socket.destroy();
-              return;
-            }
+            if (signal.aborted || failure) return;
             if (!secure) {
               socket.setNoDelay(true).setKeepAlive(true, 60_000);
               settle(null, socket);
@@ -144,8 +149,16 @@ export function createOwnedModelTransport(
                 { ...options, httpSocket: socket },
                 (error, secureSocket) => {
                   if (error) fail(error);
-                  else if (failure || signal.aborted) secureSocket.destroy();
-                  else {
+                  else if (!pending || failure || signal.aborted) {
+                    // The TLS wrapper arrived after the provisional TCP socket
+                    // failed. Neither socket was handed off to the Client.
+                    secureSocket.once('error', () => {});
+                    secureSocket.destroy(
+                      failure ??
+                        signal.reason ??
+                        new ModelGatewayError('ADMISSION_CLOSED'),
+                    );
+                  } else {
                     connection.secure = secureSocket;
                     settle(null, secureSocket);
                   }
@@ -189,7 +202,8 @@ export function createOwnedModelTransport(
     authority: ModelDispatchAuthority | undefined,
   ) {
     const lane = await acquire(signal);
-    lane.signal = signal;
+    const cancellation = new AbortController();
+    lane.signal = cancellation.signal;
     let resolveSettled!: () => void;
     let rejectSettled!: (error: unknown) => void;
     const settled = new Promise<void>((resolve, reject) => {
@@ -197,42 +211,68 @@ export function createOwnedModelTransport(
       rejectSettled = reject;
     });
     void settled.catch(() => {});
-    const needsUploadJoin = observeOwnedModelDispatch(settled);
+    const needsUploadJoin = observeOwnedModelDispatch(settled, {
+      cancel,
+      get canceling() {
+        return cancellation.signal.aborted;
+      },
+    });
     lane.settled = settled;
     let submitted = false;
     let finished = false;
+    let cancelDispatched: ((error: Error) => void) | undefined;
+    let sentCancellation = false;
     const abort = addAbortListener(signal, () => {
-      if (!finished) void destroyConnection(lane);
+      // Fetch marks its response aborted before invoking onConnect's cancel.
+      // Give it that turn first to preserve the caller's stream abort reason.
+      if (cancelDispatched) queueMicrotask(() => cancel(signal.reason));
+      else cancel(signal.reason);
     });
-    function finish(failed: boolean) {
-      if (finished) return;
+    function cancel(reason: unknown) {
+      if (finished || cancellation.signal.aborted) return;
+      if (signal.aborted) reason = signal.reason;
+      const error =
+        reason instanceof Error || isNativeError(reason)
+          ? reason
+          : reason === undefined
+            ? new errors.RequestAbortedError()
+            : new Error('Model request canceled', { cause: reason });
+      // The connector listens only through handoff. Once dispatched, the
+      // Client must mark this request canceled and close its own connection.
+      cancellation.abort(error);
+      deliverCancellation();
+    }
+    function deliverCancellation() {
+      if (!cancelDispatched || sentCancellation || !cancellation.signal.aborted)
+        return;
+      sentCancellation = true;
+      cancelDispatched(cancellation.signal.reason);
+    }
+    function finish(error?: Error) {
+      if (finished) return false;
       finished = true;
       const connection = lane.connection;
-      if (failed) connection?.socket.destroy();
+      // Let the Client finish its terminal callback before retiring the lane.
       void Promise.resolve()
         .then(async () => {
+          // The native abort may already be closing its HTTP/1 connection.
+          if (connection?.secure?.destroyed || connection?.socket.destroyed)
+            await connection.closed;
           // Response EOF can arrive while Node still has request bytes buffered.
           // Retire this socket if a guarded full upload lacks write proof.
-          if (
-            failed ||
-            signal.aborted ||
-            connection?.secure?.destroyed ||
-            connection?.socket.destroyed ||
-            (submitted && needsUploadJoin?.())
-          )
-            await destroyConnection(lane);
-          // A failed Client may retain parser/queue state (e.g. TLS alt-name
-          // rejection). A later request starts with a clean Client in this lane.
-          if (failed) {
-            await lane.client?.destroy();
-            lane.client = undefined;
-          }
-          lane.signal = undefined;
-          lane.settled = undefined;
-          release(lane);
+          const failure = cancellation.signal.reason ?? error;
+          if (failure) await retire(lane, failure);
+          else if (submitted && needsUploadJoin?.())
+            await retire(lane, new Error('MODEL_REQUEST_BODY_UNCONFIRMED'));
         })
         .finally(() => abort[Symbol.dispose]())
-        .then(resolveSettled, rejectSettled);
+        .then(() => {
+          lane.signal = undefined;
+          lane.settled = undefined;
+          resolveSettled();
+          release(lane);
+        }, rejectSettled);
+      return true;
     }
     const dispatcher: Pick<Dispatcher, 'dispatch'> = {
       dispatch(options, handler) {
@@ -255,12 +295,18 @@ export function createOwnedModelTransport(
           return lane.client.dispatch(
             { ...options, idempotent: false },
             {
-              onConnect(cancel) {
+              onConnect(abortRequest) {
+                if (finished) return;
+                cancelDispatched = abortRequest;
+                if (cancellation.signal.aborted) {
+                  deliverCancellation();
+                  return;
+                }
                 try {
                   authority?.assertCurrent();
                 } catch (error) {
                   cancel(
-                    error instanceof Error
+                    error instanceof Error || isNativeError(error)
                       ? error
                       : new ModelGatewayError('AUTHORIZATION_DENIED'),
                   );
@@ -273,23 +319,15 @@ export function createOwnedModelTransport(
               onData: handler.onData?.bind(handler),
               onBodySent: handler.onBodySent?.bind(handler),
               onComplete(trailers) {
-                try {
-                  handler.onComplete?.(trailers);
-                } finally {
-                  finish(false);
-                }
+                if (finish()) handler.onComplete?.(trailers);
               },
               onError(error) {
-                try {
-                  handler.onError?.(error);
-                } finally {
-                  finish(true);
-                }
+                if (finish(error)) handler.onError?.(error);
               },
             },
           );
         } catch (error) {
-          finish(true);
+          finish(error instanceof Error ? error : new Error('Dispatch failed'));
           throw error;
         }
       },
@@ -298,11 +336,11 @@ export function createOwnedModelTransport(
       signal.throwIfAborted();
       const owned = { ...init, signal, dispatcher };
       const response = await fetch(request, owned);
-      if (!submitted) finish(false);
+      if (!submitted) finish();
       return response;
     } catch (error) {
-      if (!submitted) finish(false);
-      else if (!finished) void destroyConnection(lane);
+      if (!submitted) finish();
+      else cancel(error);
       // Fetch can reject before a TLS handshake has produced a native HTTP
       // socket. A refused or aborted fetch returns only after its lane joins.
       await settled;
@@ -314,12 +352,12 @@ export function createOwnedModelTransport(
     fetchOwned,
     close() {
       return (closing ??= Promise.resolve().then(async () => {
-        stop.abort(new ModelGatewayError('ADMISSION_CLOSED'));
+        const reason = new ModelGatewayError('ADMISSION_CLOSED');
+        stop.abort(reason);
         await Promise.all(
           lanes.map(async (lane) => {
-            await destroyConnection(lane);
-            await lane.client?.destroy();
             await lane.settled;
+            await retire(lane, reason);
           }),
         );
         evidence = `undici-owner-stopped:${ownerId}:${randomUUID()}`;
