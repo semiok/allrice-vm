@@ -840,40 +840,45 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         authority,
         effort,
         send,
+        transaction,
       ) => {
-        if (!pool) throw Error('Missing peer business pool');
-        return pool.begin(async (tx) => {
-          const [backend] = await tx<
-            { pid: number }[]
-          >`select pg_backend_pid() as pid`;
-          const borrowed = tx as unknown as NonNullable<
-            Parameters<typeof withRoute>[5]
-          >;
-          const guard = await execution.authority.lockAccountExecution!(
-            selected,
-            active,
-            borrowed,
-          );
-          await withRoute(
-            selected,
-            active,
-            authority,
-            effort,
-            (current, assertCurrent, lifetime) => {
-              expect(current).toBe(borrowed);
-              writerBackends.add(backend!.pid);
-              return send(
-                current,
-                () => {
-                  guard?.();
-                  assertCurrent?.();
-                },
-                lifetime,
-              );
-            },
-            borrowed,
-          );
-        });
+        expect(database.getDatabase()).toBe(pool);
+        expect(transaction).toBeUndefined();
+        return withAccountModelDispatchTransaction(
+          true,
+          active,
+          transaction,
+          async (borrowed, writer) => {
+            if (!borrowed) throw Error('Missing peer business transaction');
+            const [backend] = await borrowed<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            const guard = await execution.authority.lockAccountExecution!(
+              selected,
+              writer,
+              borrowed,
+            );
+            await withRoute(
+              selected,
+              writer,
+              authority,
+              effort,
+              (current, assertCurrent, lifetime) => {
+                expect(current).toBe(borrowed);
+                writerBackends.add(backend!.pid);
+                return send(
+                  current,
+                  () => {
+                    guard?.();
+                    assertCurrent?.();
+                  },
+                  lifetime ?? writer,
+                );
+              },
+              borrowed as Parameters<typeof withRoute>[5],
+            );
+          },
+        );
       };
       const gateway = await gatewayFixture({
         nextBinding: () => call,
