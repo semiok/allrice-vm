@@ -108,6 +108,12 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
   const a = employee('brand-a');
   const b = employee('brand-b');
   const resumed = employee('resumed-brand-a');
+  const cold = employee('cold-brand-a');
+  Object.defineProperty(cold, 'session', {
+    value: {
+      requestHeader: () => ({ tools: [accountBrandMediaDescriptor.readTool] }),
+    },
+  });
   a.ctx.get('skills')!.register({
     name: 'brand-media',
     description: 'Personal ZIP Skill',
@@ -181,11 +187,19 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect(() => brand.assertVocationalAllowed(a, signal)).toThrow(
       'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE',
     );
+    expect(await brand.observe(a, signal, false)).toBe(false);
+    expect(brand.definition(a, wire, true)).toBeDefined();
+    expect(brand.definition(a, wire)).toBeUndefined();
+    expect(await brand.observe(cold, signal, false)).toBe(true);
+    expect(brand.definition(cold, wire, true)).toBeDefined();
+    expect(brand.definition(cold, wire)).toBeUndefined();
     grant = null;
     await expect(
       brand.execute(a, signal, signal, async () => read()),
     ).rejects.toThrow('D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE');
     expect(await brand.observe(a, signal)).toBe(false);
+    expect(await brand.observe(a, signal, false)).toBe(false);
+    expect(brand.definition(a, wire, true)).toBeUndefined();
     expect(await ctx.skills.list({ scope: a })).toEqual([
       expect.objectContaining({ name: 'brand-media', source: 'custom' }),
     ]);

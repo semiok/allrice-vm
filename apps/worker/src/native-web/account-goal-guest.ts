@@ -334,8 +334,18 @@ function goalUuid(fields: readonly unknown[]) {
 }
 
 function contextInput(message: UserMessage) {
-  const kind: string = message.source.kind;
-  return kind === 'runtime-context' || kind === 'time-context';
+  const source = message.source as {
+    kind: string;
+    form?: string;
+    summary?: string;
+  };
+  return (
+    source.kind === 'runtime-context' ||
+    source.kind === 'time-context' ||
+    (source.kind === 'repeat-tool-reminder' &&
+      source.form === 'notice' &&
+      typeof source.summary === 'string')
+  );
 }
 
 function isWrapup(message: UserMessage) {

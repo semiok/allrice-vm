@@ -86,7 +86,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
-export type AccountToolTurn = 'human' | 'schedule' | 'goal' | 'other';
+export type AccountToolTurn = 'human' | 'schedule' | 'mixed' | 'goal' | 'other';
 
 function isAutomatedToolTurn(turn: AccountToolTurn | undefined) {
   return turn === 'schedule' || turn === 'goal';
@@ -103,18 +103,55 @@ function requiresHumanAccountInput(name: string) {
 function withoutHumanAccountTools(request: GenerateOptions): GenerateOptions {
   const keep = ({ name }: { name: string }) => !requiresHumanAccountInput(name);
   const emptyUpdates = new Set<string>();
-  const messages = request.messages.flatMap((message) => {
-    if (message.role !== 'developer' || message.source.kind !== 'tool-registry')
-      return [message];
-    const content = message.content.filter(
-      (block) =>
-        (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
-        !requiresHumanAccountInput(block.toolName),
-    );
-    if (content.length === message.content.length) return [message];
-    if (!content.length) emptyUpdates.add(message.id);
-    return content.length ? [{ ...message, content }] : [];
-  });
+  const removedCalls = new Set<string>();
+  const messages = request.messages.flatMap(
+    (message): GenerateOptions['messages'] => {
+      if (message.role === 'assistant') {
+        removedCalls.clear();
+        const content = message.content.filter((block) => {
+          if (block.type !== 'tool-call' || keep(block)) return true;
+          removedCalls.add(block.id);
+          return false;
+        });
+        if (!removedCalls.size) return [message];
+        const { provider, model } = message.source;
+        return content.length
+          ? [
+              {
+                ...message,
+                content,
+                source: { kind: 'model' as const, provider, model },
+              },
+            ]
+          : [];
+      }
+      if (message.role === 'tool' && removedCalls.has(message.toolCallId))
+        return [];
+      if (
+        message.role === 'user' &&
+        message.source.kind === 'repeat-tool-reminder' &&
+        message.source.form === 'notice' &&
+        typeof message.source.summary === 'string' &&
+        requiresHumanAccountInput(
+          message.source.summary.split(' × ', 1)[0] ?? '',
+        )
+      )
+        return [];
+      if (
+        message.role !== 'developer' ||
+        message.source.kind !== 'tool-registry'
+      )
+        return [message];
+      const content = message.content.filter(
+        (block) =>
+          (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
+          !requiresHumanAccountInput(block.toolName),
+      );
+      if (content.length === message.content.length) return [message];
+      if (!content.length) emptyUpdates.add(message.id);
+      return content.length ? [{ ...message, content }] : [];
+    },
+  );
   const history = request.toolHistory;
   return {
     ...request,
@@ -135,7 +172,7 @@ function withoutHumanAccountTools(request: GenerateOptions): GenerateOptions {
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v13';
+  'account-employee-tool-prompt-v14';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 /** An ordinary activation carries its original grant only for the lifetime
@@ -660,6 +697,7 @@ function projectTeamModelRequest(
   const latestContext = stockTeamActive
     ? request.messages.findLast(hasTeamIdentity)
     : undefined;
+  const showSubagentDepth = subagent.some(({ name }) => name === 'subagent');
   const removedUpdates = new Set<string>();
   const removedCalls = new Map<string, Set<string>>();
   let latestRemovedCalls: Set<string> | undefined;
@@ -767,14 +805,12 @@ function projectTeamModelRequest(
       message.source.form === 'snapshot'
     ) {
       const source = message.source;
-      if (
-        message === latestContext ||
-        !source.sections.some(({ name }) => name === 'team:identity')
-      )
-        return [message];
       const sections = source.sections.filter(
-        ({ name }) => name !== 'team:identity',
+        ({ name }) =>
+          (message === latestContext || name !== 'team:identity') &&
+          (showSubagentDepth || name !== 'tool:subagent:depth'),
       );
+      if (sections.length === source.sections.length) return [message];
       return sections.length
         ? [
             {
@@ -1092,10 +1128,11 @@ export function installAccountEmployeeToolGuard(
       const turn = agent && options.readToolTurn?.(agent.id);
       const automated =
         isAutomatedToolTurn(turn) || (agent && goalRound(agent));
+      const retainBrandReader = automated || turn === 'mixed';
       const before = agent && options.antCollab?.definitions(agent);
       if (
         agent &&
-        (await options.brandMedia?.observe(agent, signal, !automated))
+        (await options.brandMedia?.observe(agent, signal, !retainBrandReader))
       )
         return ctx.systemPrompt.assemble(context);
       const active = signal ?? options.lifetime;
@@ -1243,7 +1280,7 @@ export function installAccountEmployeeToolGuard(
           const brand = options.brandMedia?.definition(
             agent,
             schema.name,
-            turn === 'schedule',
+            Boolean(retainBrandReader),
           );
           const goal =
             scope === agent

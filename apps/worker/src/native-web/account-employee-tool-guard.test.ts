@@ -11,7 +11,13 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
-import { createSystemMessage } from '@deepseek-ai/dsh-llm';
+import {
+  createAssistantMessage,
+  createSystemMessage,
+  createToolResultMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
+import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
@@ -99,6 +105,68 @@ it('keeps the account guard isolated to its owning Cordis scope', async () => {
   } finally {
     await account.ctx.fiber.dispose();
     await legacy.ctx.fiber.dispose();
+  }
+});
+
+it('projects human-only tool bodies and their native reminder out of an automated request', async () => {
+  const { ctx } = await createToolRuntime();
+  const signal = new AbortController().signal;
+  const names = [
+    'mcp__allrice__memory_read',
+    'mcp__allrice__memory_remember',
+    'mcp__allrice__vocational_search',
+    'schedule_list',
+  ];
+  function call(name: string, id: string, text: string) {
+    const toolCallId = ToolCallId(id);
+    return [
+      createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'tool-call', name, id: toolCallId, arguments: '{}' }],
+      }),
+      createToolResultMessage({
+        callId: toolCallId,
+        isError: false,
+        content: [{ type: 'text', text }],
+      }),
+    ];
+  }
+  const publicResult = call(names[3]!, 'reused-id', 'isolated schedule');
+  const messages = [
+    ...call(names[0]!, 'reused-id', 'private memory'),
+    ...call(names[2]!, 'vocational-id', 'private vocational result'),
+    createUserMessage({
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: names[0]! + ' × 3',
+      },
+      content: [{ type: 'text', text: 'Do not repeat the memory lookup' }],
+    }),
+    ...publicResult,
+  ];
+  try {
+    const prepare = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      readToolTurn: () => 'schedule',
+      readCurrent: vi.fn(),
+      current: new AsyncLocalStorage(),
+      lifetime: signal,
+    });
+    const result = await prepare?.({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: randomUUID() as Agent['id'],
+      messages,
+      tools: names.map((name) => ({ name, description: name, parameters: {} })),
+    });
+    expect(result?.request.messages).toEqual(publicResult);
+    expect(result?.request.tools?.map(({ name }) => name)).toEqual([
+      'schedule_list',
+    ]);
+  } finally {
+    await ctx.fiber.dispose();
   }
 });
 
@@ -610,6 +678,7 @@ it.each([
   'account-employee-tool-prompt-v9',
   'account-employee-tool-prompt-v10',
   'account-employee-tool-prompt-v11',
+  'account-employee-tool-prompt-v13',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {

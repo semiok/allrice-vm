@@ -5,6 +5,7 @@ import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
@@ -399,13 +400,29 @@ it('binds the round to its durable message and live native assistant attempt', a
     const input = session.append('user/message', message, {
       surfaceOp: 'append',
     });
+    const reminder = createUserMessage({
+      content: [{ type: 'text', text: 'Repeated tool invocation' }],
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: 'get_goal × 3',
+      },
+    });
+    await expect(
+      native.waterfall(
+        'agent/pre-step',
+        { messages: [reminder], turn: 1, step: 2, signal },
+        async () => ({ kind: 'enter', messages: [reminder] }),
+      ),
+    ).resolves.toMatchObject({ kind: 'enter' });
+    session.append('user/message', reminder, { surfaceOp: 'append' });
     const nativeAttemptId = LlmAttemptId('native-attempt-1');
     native.emit('agent/assistant-stream', {
       frame: {
         type: 'start',
         attemptId: nativeAttemptId,
         turn: 1,
-        step: 1,
+        step: 2,
         revision: 1,
       },
     });

@@ -2019,8 +2019,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       } else if (message.source?.kind === 'goal') {
         state.automatedInput ??= 'goal';
       }
-      if (readScheduledMessage(message)) {
-        state.firstInput ??= 'schedule';
+      const schedule = readScheduledMessage(message);
+      if (schedule || message.source?.kind === 'goal') {
+        if (state.firstInput === undefined) {
+          state.firstInput = schedule ? 'schedule' : 'goal';
+          state.automationInputId = message.id;
+        }
       } else if (nativeOriginInput(message.source)) {
         state.firstInput ??= direct === null ? 'delegated' : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
@@ -2173,6 +2177,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   function toolTurn(id) {
     const agent = liveAgent(id);
     const state = agent && turns.get(original(agent.session));
+    if (state?.automatedInput === 'schedule' && state.directClaims.size)
+      return 'mixed';
     return (
       state?.automatedInput ??
       (state?.firstInput === 'prompt' ? 'human' : 'other')
@@ -2249,6 +2255,10 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     antOrigin,
     brandMediaOrigin,
     toolTurn,
+    automationInput(id) {
+      const agent = liveAgent(id);
+      return agent && turns.get(original(agent.session))?.automationInputId;
+    },
     antBusy,
     antChildren,
     drainAntChildren,
@@ -3169,7 +3179,14 @@ export function applyNativeWebOwner(
                   lifetime: signal,
                   resolveCallReference,
                   prepareBrandMediaModelRequest:
-                    account?.prepareBrandMediaModelRequest,
+                    account?.prepareBrandMediaModelRequest &&
+                    ((request) =>
+                      account.prepareBrandMediaModelRequest(
+                        request,
+                        !request.purpose && request.sessionId
+                          ? delegations.automationInput(request.sessionId)
+                          : undefined,
+                      )),
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? async (request) => {
                         const session = currentSession(request.sessionId);

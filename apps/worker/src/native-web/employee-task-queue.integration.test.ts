@@ -7118,6 +7118,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const assistantCalls: ModelCallBinding[] = [];
       const scheduledTools: string[][] = [];
       const stepsByRun = new Map<string, number>();
+      const scheduleListIds = new Map<string, string>();
       const diagnostics: Error[] = [];
       const accountReads: { command: string; id: string; vocational?: true }[] =
         [];
@@ -7126,6 +7127,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const candidate = {
         title: '隔离账号的原生选题',
         summary: '检查账号工具与自动轮次隔离。',
+      };
+      const historicalTopic = {
+        title: '真人授权读取的历史选题',
+        summary: '只在具备品牌读取授权的真人轮出现。',
       };
       const { skills } = await readOfficialSkillSources(
         active,
@@ -7219,8 +7224,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return { codex, assertCurrent: () => signal.throwIfAborted() };
           },
           async *stream(call, input, signal) {
-            if (call.native.scheduledOnly)
+            if (call.native.scheduledOnly) {
               scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
+              expect(JSON.stringify(input.messages)).not.toContain(
+                historicalTopic.title,
+              );
+            }
             const response = await fetch(origin + '/fixture-upstream', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
@@ -7237,6 +7246,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               stepsByRun.set(run, step);
             }
             if (call.native.brandMediaAi) {
+              expect(JSON.stringify(input.messages)).not.toContain(
+                'workspace_brand_media_read',
+              );
+              expect(JSON.stringify(input.messages)).not.toContain(
+                '已授权读取品牌自媒体记录',
+              );
               if (step === 1) {
                 expect(input.tools?.map(({ name }) => name)).toEqual([
                   brandMediaAiTool,
@@ -7259,9 +7274,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               };
               return;
             }
-            const create = !call.native.scheduledOnly && step === 1;
-            const list = step === (call.native.scheduledOnly ? 1 : 2);
-            if (create) {
+            const read = !call.native.scheduledOnly && step === 1;
+            const create = !call.native.scheduledOnly && step === 2;
+            const list = step === (call.native.scheduledOnly ? 1 : 3);
+            if (read) {
               expect(input.tools).toEqual(
                 expect.arrayContaining([
                   expect.objectContaining({ name: 'schedule_create' }),
@@ -7283,6 +7299,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 type: 'tool-call-delta',
                 index: 0,
                 id: ToolCallId(randomUUID()),
+                name: 'workspace_brand_media_read',
+                argumentsDelta: JSON.stringify({ view: 'topics' }),
+              };
+            } else if (create) {
+              expect(JSON.stringify(input.messages)).toContain(
+                historicalTopic.title,
+              );
+              yield {
+                type: 'tool-call-delta',
+                index: 0,
+                id: ToolCallId(randomUUID()),
                 name: 'schedule_create',
                 argumentsDelta: JSON.stringify({
                   title: 'Isolated recurring reminder',
@@ -7296,14 +7323,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               );
               // The native repeat-tool-reminder carries its chain over
               // scheduled inbox messages. The third list produces a notice.
+              const id = ToolCallId(randomUUID());
+              scheduleListIds.set(call.execution.runId, id);
               yield {
                 type: 'tool-call-delta',
                 index: 0,
-                id: ToolCallId(randomUUID()),
+                id,
                 name: 'schedule_list',
                 argumentsDelta: '{}',
               };
             } else {
+              if (call.native.scheduledOnly)
+                expect(input.messages).toContainEqual(
+                  expect.objectContaining({
+                    role: 'tool',
+                    toolCallId: scheduleListIds.get(call.execution.runId),
+                    isError: false,
+                  }),
+                );
               yield {
                 type: 'text-delta',
                 index: 0,
@@ -7312,7 +7349,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             }
             yield {
               type: 'finish',
-              reason: { kind: create || list ? 'tool-calls' : 'stop' },
+              reason: { kind: read || create || list ? 'tool-calls' : 'stop' },
             };
           },
         },
@@ -7624,6 +7661,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           bindingRevision: brand.revision,
           signal: active,
         };
+        await commandBrandMediaUser(
+          context,
+          {
+            ...brandSelection,
+            operation: 'topic.add',
+            sourceRunId: f.historicalRunId,
+            candidate: historicalTopic,
+            direction: '测试历史读取',
+            references: [],
+            requestId: randomUUID(),
+          },
+          db,
+          brandAccess,
+        );
         const current = createProductionPersonVmAuthority(
           fixture.lifetime.signal,
         );
@@ -7884,7 +7935,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
         if (diagnostics.length)
           throw new AggregateError(diagnostics, 'Human reference failed');
-        expect(assistantCalls).toHaveLength(3);
+        expect(assistantCalls).toHaveLength(4);
         async function finishRun(id: string) {
           const journalOwner = {
             ...host,
@@ -7966,6 +8017,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(humanResults).toEqual([
           expect.objectContaining({ isError: false }),
           expect.objectContaining({ isError: false }),
+          expect.objectContaining({ isError: false }),
         ]);
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
@@ -8009,7 +8061,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(await readScheduled()).toMatchObject({
             terminal: 'succeeded',
           });
-          expect(assistantCalls).toHaveLength(3 + 2 * count);
+          expect(assistantCalls).toHaveLength(4 + 2 * count);
           const call = assistantCalls.at(-1)!;
           expect(call).toMatchObject({
             provider: model.provider,
@@ -8165,16 +8217,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const aiSession = brandRoot.binding;
         if (!aiSession) throw Error('Missing distinct BrandMedia root');
         expect(aiSession.nativeSessionId).not.toBe(session.nativeSessionId);
-        const [pendingAi] = await db<{ input: unknown }[]>`
+        const [pendingAi] = await db<{ input: { request: unknown } }[]>`
           select input from allrice_d_entry_task_queue where id=${ai.id}
         `;
         if (!pendingAi) throw Error('Missing BrandMedia A4 input');
-        await submitPrompt(
-          ai.id,
-          aiSession,
-          aiInput.requestId,
-          pendingAi.input,
-        );
+        await submitPrompt(ai.id, aiSession, aiInput.requestId, {
+          request: pendingAi.input.request,
+        });
         if (diagnostics.length)
           throw new AggregateError(
             diagnostics,
@@ -8200,7 +8249,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             brandAccess,
           ),
         ).resolves.toMatchObject({
-          items: [expect.objectContaining({ candidate, sourceRunId: ai.id })],
+          items: expect.arrayContaining([
+            expect.objectContaining({ candidate, sourceRunId: ai.id }),
+            expect.objectContaining({ candidate: historicalTopic }),
+          ]),
         });
         // Observe beyond the deleted record's actual next scheduled time.
         await delay(
@@ -8211,7 +8263,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(9);
+        expect(assistantCalls).toHaveLength(10);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue

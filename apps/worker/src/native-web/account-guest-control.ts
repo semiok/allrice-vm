@@ -557,7 +557,12 @@ export async function apply(ctx: Context, config: Configuration) {
     await installAccountEmployeeTools(ctx, {
       antCollab: ant,
       brandMedia,
-      readToolTurn: (id) => readToolTurn?.(id) ?? 'other',
+      readToolTurn(id) {
+        const agent = ctx.agents.get(id as SessionId);
+        return agent && delegationFence.blocks(agent)
+          ? 'other'
+          : (readToolTurn?.(id) ?? 'other');
+      },
       joinContextSections,
       goalDefinition: goal?.toolDefinition,
       vocational: vocational.registration,
@@ -1405,8 +1410,10 @@ export async function apply(ctx: Context, config: Configuration) {
     subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
     ...(brandMedia && {
-      prepareBrandMediaModelRequest: (request: GenerateOptions) =>
-        brandMedia.prepare(request, joinContextSections),
+      prepareBrandMediaModelRequest: (
+        request: GenerateOptions,
+        automationInputId?: string,
+      ) => brandMedia.prepare(request, joinContextSections, automationInputId),
       brandMediaSearchGrant: brandMedia.searchGrant,
     }),
     setAntProof(

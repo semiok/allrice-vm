@@ -1633,6 +1633,7 @@ async function verifyNativeDelegationGrants(leased: boolean) {
     let subagentOnlyRoot: SessionId | undefined;
     let restrictedModelRoot: SessionId | undefined;
     let scheduledModelRoot: SessionId | undefined;
+    let mixedScheduledInput = false;
     let retryTransport = false;
     let receivingSettlement = false;
     let recordHistory = true;
@@ -1707,7 +1708,11 @@ async function verifyNativeDelegationGrants(leased: boolean) {
       antCollab: ant,
       joinContextSections,
       readToolTurn: (sessionId) =>
-        sessionId === scheduledModelRoot ? 'schedule' : 'human',
+        sessionId === scheduledModelRoot
+          ? mixedScheduledInput
+            ? 'mixed'
+            : 'schedule'
+          : 'human',
       vocational: vocational.registration,
       ...(leased && {
         appendAccountHistory(session, record) {
@@ -2058,6 +2063,21 @@ async function verifyNativeDelegationGrants(leased: boolean) {
         }
         expect(readTeamGrant).not.toHaveBeenCalled();
         expect(readSubagentGrant).not.toHaveBeenCalled();
+        scheduledModelRoot = owner.agent.id;
+        mixedScheduledInput = true;
+        try {
+          await sendInput(owner.agent);
+          expect(calls.at(-1)?.tools?.map(({ name }) => name)).toEqual([
+            DEntryDelegationToolName,
+          ]);
+          expect(readTeamGrant).toHaveBeenCalled();
+          expect(referenceGrants?.teamGrantEpoch).toBe(epoch);
+        } finally {
+          scheduledModelRoot = undefined;
+          mixedScheduledInput = false;
+          readTeamGrant.mockClear();
+          readSubagentGrant.mockClear();
+        }
         leaseAvailable = false;
         await send(owner.agent, [employeeSkillAuthorTool]);
         expect(readTeamGrant).not.toHaveBeenCalled();

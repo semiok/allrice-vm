@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -76,6 +77,7 @@ export function createAccountBrandMedia(
   const { readTool, writeTool, toolNames, skillName, skillContent } =
     descriptor;
   const mounted = new WeakMap<Agent, ToolDefinition>();
+  const readerPublished = new WeakMap<Agent, boolean>();
   const writers = new WeakMap<Agent, ToolDefinition>();
   const catalog = new WeakMap<Agent, SkillProviderControl>();
   const assembled = new WeakMap<
@@ -226,7 +228,7 @@ export function createAccountBrandMedia(
       if (
         name === readTool.name &&
         !isAiRoot(agent) &&
-        (retainReader || listening.has(agent))
+        ((retainReader && readerPublished.get(agent)) || listening.has(agent))
       )
         return mounted.get(agent);
     },
@@ -237,19 +239,36 @@ export function createAccountBrandMedia(
         aiApprovals.delete(signal);
       }
       const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+      active.throwIfAborted();
       const previous = listening.get(agent);
       listening.delete(agent);
-      const grant = readGrant
-        ? await authority.grant(agent, active, 'assembly')
-        : null;
+      if (!readGrant) {
+        if (previous) catalog.get(agent)?.invalidate();
+        if (readerPublished.has(agent) || isAiRoot(agent)) return false;
+        // On a cold automated turn, keep the last native header's matching
+        // reader schema for presentation. No execution grant is installed.
+        const retained = agent.session
+          .requestHeader()
+          ?.tools?.some(
+            (schema) =>
+              schema.name === readTool.name &&
+              schema.description === readTool.description &&
+              !schema.deferLoading &&
+              isDeepStrictEqual(schema.parameters, readTool.parameters),
+          );
+        readerPublished.set(agent, Boolean(retained));
+        return retained ? mount(agent) : false;
+      }
+      const grant = await authority.grant(agent, active, 'assembly');
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
       if (signal) assembled.set(signal, { agent, grant });
+      const aiRoot = isAiRoot(agent);
+      readerPublished.set(agent, Boolean(grant && !aiRoot));
       if (!grant) return false;
-      const changed = mount(agent);
-      const writer = mountWriter(agent);
+      const changed = aiRoot ? mountWriter(agent) : mount(agent);
       listening.set(agent, grant);
-      return changed || writer;
+      return changed;
     },
     requiresGrant(name: string, args: unknown) {
       return (
@@ -288,7 +307,11 @@ export function createAccountBrandMedia(
         next,
       );
     },
-    async prepare(request: GenerateOptions, join: typeof joinContextSections) {
+    async prepare(
+      request: GenerateOptions,
+      join: typeof joinContextSections,
+      automationInputId?: string,
+    ) {
       if (request.signal) {
         permitted.delete(request.signal);
         aiApprovals.delete(request.signal);
@@ -371,6 +394,7 @@ export function createAccountBrandMedia(
           descriptor,
           currentInput,
           true,
+          { hideReader: true },
         );
         return {
           request: {
@@ -404,6 +428,7 @@ export function createAccountBrandMedia(
           descriptor,
           currentInput,
           hideVocational,
+          { automationInputId },
         ),
         ...(admitted && { grant: admitted.grant }),
       };
@@ -418,10 +443,12 @@ export function projectAccountBrandMediaRequest(
   { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
   currentInput = -1,
   hideVocational = false,
+  projection: { automationInputId?: string; hideReader?: true } = {},
 ): GenerateOptions {
+  const showReader = allowed && !projection.hideReader;
   const keep = ({ name }: { name: string }) =>
     (!hideVocational || !isVocationalTool(name)) &&
-    (!toolNames.includes(name) || (allowed && name === readTool.name));
+    (!toolNames.includes(name) || (showReader && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
   let brandHistory = false;
@@ -429,7 +456,12 @@ export function projectAccountBrandMediaRequest(
     (message, index): GenerateOptions['messages'] => {
       const source = message.source;
       const allowHistory = allowed && index >= currentInput;
-      if (message.role === 'user' && source?.kind === 'user')
+      if (
+        message.role === 'user' &&
+        (source?.kind === 'user' ||
+          (message.id === projection.automationInputId &&
+            (source?.kind === 'schedule' || source?.kind === 'goal')))
+      )
         brandHistory = false;
       if (message.role === 'assistant') {
         // Native tool call IDs can repeat when a later assistant replies.
@@ -478,14 +510,14 @@ export function projectAccountBrandMediaRequest(
       if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
         return [];
       if (
-        !allowHistory &&
+        (!allowHistory || projection.hideReader) &&
         message.role === 'user' &&
         source?.kind === 'skill-invocation' &&
         source.name === skillName
       )
         return [];
       if (
-        !allowed &&
+        !showReader &&
         message.role === 'user' &&
         message.id !== undefined &&
         source?.kind === 'skill-catalog'
@@ -500,7 +532,7 @@ export function projectAccountBrandMediaRequest(
             },
           ];
       }
-      if (!allowed && message.role === 'user' && message.id !== undefined) {
+      if (!showReader && message.role === 'user' && message.id !== undefined) {
         const snapshot = readRuntimeContextSnapshot(source);
         if (snapshot) {
           const sections = snapshot.filter(({ name }) => name !== contextName);

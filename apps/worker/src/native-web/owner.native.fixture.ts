@@ -854,7 +854,8 @@ export async function setupNativeWebFixture(
                };
              },
              ...(brandMedia && {
-               prepareBrandMediaModelRequest: request => brandMedia.prepare(request, joinContextSections),
+               prepareBrandMediaModelRequest: (request, automationInputId) =>
+                 brandMedia.prepare(request, joinContextSections, automationInputId),
                brandMediaSearchGrant: brandMedia.searchGrant,
              }),
            });
