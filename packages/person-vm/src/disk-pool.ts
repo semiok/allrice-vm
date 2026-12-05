@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { PersonVmError } from './contract.ts';
 import {
   DiskPoolLedger,
   diskPoolSize,
+  missing,
   type DiskPoolRecord,
   type DiskPoolSlot,
 } from './disk-pool-ledger.ts';
@@ -18,6 +21,7 @@ import {
   type DiskPoolOwner,
   type DiskPoolPlatform,
 } from './disk-pool-platform.ts';
+import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 
 export type PersonVmDiskPoolOptions = Readonly<{
   platform: DiskPoolPlatform;
@@ -28,6 +32,10 @@ export type PersonVmDiskPoolOptions = Readonly<{
   cleanupTimeoutMs: number;
 }>;
 export type DiskPoolRefill = 'settled' | 'retry' | 'continue';
+type StockInventory = Readonly<{
+  refs: ReadonlySet<string>;
+  warmImages: ReadonlySet<string>;
+}>;
 type Claiming = DiskPoolClaim & { state: 'claiming' };
 type Bind = { slot: DiskPoolSlot; entry: Claiming };
 type ClaimGuard = Readonly<{
@@ -712,8 +720,43 @@ export class PersonVmDiskPool {
     }
   }
 
+  /** The anonymous APFS namespace is independent of refill configuration. */
+  static async readApfsStockInventory(
+    disk: Readonly<{ root: string; keyRoot: string; capacityGiB: number }>,
+    signal: AbortSignal,
+  ): Promise<StockInventory> {
+    const anonymous = new ApfsPersonVmDisk({
+      root: join(disk.root, '.preprovision-images'),
+      keys: new FilePersonVmKeyStore(join(disk.keyRoot, '.preprovision-keys')),
+      capacityGiB: disk.capacityGiB,
+    });
+    const refs = new Set(await anonymous.listFormalDiskIds(signal));
+    const warmImages = new Set<string>();
+    for (const ref of refs) {
+      signal.throwIfAborted();
+      const { image } = anonymous.poolFiles({ vmId: ref, tier: 'warm' });
+      const present = await lstat(image).catch((error: unknown) => {
+        if (!missing(error)) throw error;
+        return null;
+      });
+      if (!present) continue;
+      if (
+        !present.isFile() ||
+        present.uid !== process.getuid?.() ||
+        (present.mode & 0o7777) !== 0o600
+      )
+        incomplete();
+      warmImages.add(ref);
+    }
+    signal.throwIfAborted();
+    return { refs, warmImages };
+  }
+
   /** Confirm the durable stock state after the local refill loop is paused. */
-  async checkRefillSettled(signal: AbortSignal) {
+  async checkRefillSettled(
+    signal: AbortSignal,
+    readInventory: (signal: AbortSignal) => Promise<StockInventory>,
+  ) {
     const settled = await this.locks.withLock('fill', signal, async (fill) => {
       const { slots } = await this.readStockLedger(fill.signal, true);
       // A failed seed can leave an anonymous disk in quarantine even when
@@ -724,23 +767,28 @@ export class PersonVmDiskPool {
         )
       )
         return false;
-      // A parked refill has no current capacity observation. Check the
-      // existing anonymous image inventory before confirming the receipt.
-      if (this.options) {
-        const capacity = await this.capacity(fill.signal, this.options, {
-          retryPreflightErrors: true,
-        });
-        if (
-          slots.some(
-            ({ entry }) =>
-              entry?.state === 'ready' &&
-              !capacity.allocatedBytesByRef.has(entry.ref),
-          )
+      const inventory = await readInventory(fill.signal).catch(
+        (cause: unknown) => {
+          throw stockInspectionError(cause, fill.signal);
+        },
+      );
+      const known = new Set(
+        slots.flatMap(({ entry }) => (vacant(entry) ? [] : [entry!.ref])),
+      );
+      if (
+        [...inventory.refs].some((ref) => !known.has(ref)) ||
+        slots.some(
+          ({ entry }) =>
+            entry?.state === 'ready' && !inventory.warmImages.has(entry.ref),
         )
-          return false;
-      }
+      )
+        return false;
+      // A concurrent claim can move the anonymous image while we read it.
+      const latest = (await this.readStockLedger(fill.signal, true)).slots;
       await fill.assertOwned();
-      return true;
+      return latest.every(
+        (slot, index) => slot.revision === slots[index]?.revision,
+      );
     });
     return settled === true;
   }

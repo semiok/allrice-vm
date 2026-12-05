@@ -1910,7 +1910,10 @@ export function createProductionPersonVmHost(input: {
           refill: (signal) =>
             diskPool.refill(signal, { retryPreflightErrors: true }),
           inForeground: (work) => diskPool.inForeground(work),
-          checkRefillSettled: (signal) => diskPool.checkRefillSettled(signal),
+          checkRefillSettled: (signal) =>
+            diskPool.checkRefillSettled(signal, (active) =>
+              PersonVmDiskPool.readApfsStockInventory(disk, active),
+            ),
           observe: (event) =>
             console.warn('[person-vm.account-disk-pool]', event),
         });
