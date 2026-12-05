@@ -14,13 +14,18 @@ import {
   databaseErrorCode,
   DEntryAccountHostFenceError,
   getDatabase,
+  readDEntryEmployeeSessionOrigin,
   readDEntryTeamReturns,
+  requireCurrentWorkspaceWriteAuthority,
   subscribeDEntryTaskWakeups,
+  withDatabaseShortRead,
   type createDEntryAccountHostStore,
   type DEntryTeamReturn,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
+import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
 import { PersonVmError } from '@allrice/person-vm';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
@@ -32,6 +37,7 @@ import {
   accountTaskDatabaseUnavailable,
   createEmployeeTaskDispatcher,
 } from './employee-task-queue.js';
+import { nativePromptPreparationMs } from './employee-session-authority.js';
 import { waitForPromptFact } from './prompt-observation.js';
 
 const idleReconciliationMs = 5_000;
@@ -145,6 +151,7 @@ export function createAccountTaskRuntime(input: {
     disclosedMemberIds: string[];
     confirmPreference: (signal: AbortSignal) => Promise<boolean>;
   } | null>;
+  /** Recover the old preparation path when the exact Guest preset is absent. */
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -153,6 +160,9 @@ export function createAccountTaskRuntime(input: {
 }) {
   const closing = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const sessionGate = createDEntryEmployeeSessionGate(
+    input.ports.sessionNative,
+  );
   const queue = createDEntryTaskQueue(undefined, input.store, {
     requireCutover: true,
   });
@@ -532,6 +542,49 @@ export function createAccountTaskRuntime(input: {
     return { organizationId, personId, vmId, nativeSessionId: sessionId };
   }
 
+  async function authorizePromptEnqueue(
+    context: RequestContext,
+    target: ReturnType<typeof address>,
+    signal: AbortSignal,
+  ) {
+    const preparing = AbortSignal.any([
+      signal,
+      AbortSignal.timeout(nativePromptPreparationMs),
+    ]);
+    const origin = await withDatabaseShortRead(
+      preparing,
+      async (tx) => {
+        const found = await readDEntryEmployeeSessionOrigin(target, tx);
+        if (!found) return null;
+        if (found.binding.parentNativeSessionId !== null) throw denied();
+        await requireCurrentWorkspaceWriteAuthority(
+          context,
+          found.binding.workspaceId,
+          tx,
+        );
+        return found;
+      },
+      getDatabase(),
+    );
+    if (origin) {
+      try {
+        await sessionGate.assertPreset(origin.binding, preparing);
+        return origin.binding;
+      } catch (error) {
+        preparing.throwIfAborted();
+        if (
+          !(error instanceof ApiSessionNotFound) &&
+          !(
+            error instanceof Error &&
+            error.message === 'PRINCIPAL_EMPLOYEE_SESSION_DENIED'
+          )
+        )
+          throw error;
+      }
+    }
+    return input.authorizePrompt(context, target.nativeSessionId, preparing);
+  }
+
   return {
     done,
     revoked: lifetime,
@@ -621,16 +674,21 @@ export function createAccountTaskRuntime(input: {
         .object({ request: prompt })
         .parse(invocation.payload.args).request;
       const target = address(request.sessionId);
-      const binding = await input.authorizePrompt(
-        context,
-        request.sessionId,
-        active,
-      );
+      if (
+        !context.sessionId ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== target.personId ||
+        context.organizationId !== target.organizationId
+      )
+        throw denied();
+      const binding = await authorizePromptEnqueue(context, target, active);
       if (
         binding.organizationId !== target.organizationId ||
         binding.personId !== target.personId ||
         binding.vmId !== target.vmId ||
         binding.nativeSessionId !== target.nativeSessionId ||
+        (context.workspaceId !== null &&
+          context.workspaceId !== binding.workspaceId) ||
         binding.parentNativeSessionId !== null
       )
         throw denied();
@@ -643,6 +701,8 @@ export function createAccountTaskRuntime(input: {
         target,
         submitted,
         active,
+        undefined,
+        { host: input.host, binding },
       );
       // A detached HTTP wait leaves the durable ticket for the owner. An
       // early commit is covered by the first read, later commits by the feed.

@@ -16,6 +16,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { accountBrandMediaRoot } from '../brand-media/account-root.ts';
+import { readCurrentPersonVmWakeEmployee } from '../capabilities/person-vm-scheduled-wake.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
@@ -129,7 +130,7 @@ export function createIntakeMethods(
       requestId: string,
     ) => Promise<string | null>,
     signal: AbortSignal,
-    teamReturnHost?: DEntryTaskHost,
+    hostFence?: DEntryTaskHost,
   ) {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
@@ -187,10 +188,10 @@ export function createIntakeMethods(
 
       // Member, Session and quota contention precede the Host fence.
       // Do not wait on a Host writer already holding the usual lock order.
-      if (teamReturnHost) {
+      if (hostFence) {
         const { assertDEntryAccountHostWriter } =
           await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
+        await assertDEntryAccountHostWriter(tx, hostFence, false, true);
       }
       signal.throwIfAborted();
       const [inserted] = await tx<
@@ -273,12 +274,21 @@ export function createIntakeMethods(
         tx: TransactionSql,
         binding: DEntryEmployeeSessionBinding,
       ) => Promise<void>,
+      accountPrompt?: {
+        host: DEntryAccountHostKey;
+        binding: DEntryEmployeeSessionBinding;
+      },
     ) {
+      const accountHost = accountPrompt?.host;
       if (
         !context.sessionId ||
         context.actor.type !== 'user' ||
         context.actor.id !== address.personId ||
         context.organizationId !== address.organizationId ||
+        (accountHost &&
+          (accountHost.personId !== address.personId ||
+            accountHost.organizationId !== address.organizationId ||
+            accountHost.vmId !== address.vmId)) ||
         (input.input.brandMediaAi !== undefined) !==
           Boolean(authorizeBrandMedia)
       )
@@ -289,6 +299,8 @@ export function createIntakeMethods(
         'prompt',
         async (tx, binding) => {
           if (
+            (accountPrompt &&
+              !isDeepStrictEqual(accountPrompt.binding, binding)) ||
             (context.workspaceId &&
               context.workspaceId !== binding.workspaceId) ||
             !(
@@ -302,15 +314,32 @@ export function createIntakeMethods(
             return deny();
           const { getEmployeeInstance } =
             await import('../employees/employee-instances.ts');
-          await getEmployeeInstance(
+          const roster = accountHost
+            ? await readCurrentPersonVmWakeEmployee(
+                tx,
+                accountHost,
+                binding.employeeInstanceId,
+                'dispatch',
+              )
+            : undefined;
+          const employee = await getEmployeeInstance(
             { ...context, workspaceId: binding.workspaceId },
             binding.employeeInstanceId,
             tx,
           );
+          if (
+            accountHost &&
+            (!roster ||
+              roster.workspaceId !== binding.workspaceId ||
+              roster.employeeRevision !== employee.revision ||
+              roster.employeeVersionId !== employee.source.employeeVersionId)
+          )
+            return deny();
           await authorizeBrandMedia?.(tx, binding);
           return context.sessionId;
         },
         signal,
+        accountHost,
       );
     },
 
