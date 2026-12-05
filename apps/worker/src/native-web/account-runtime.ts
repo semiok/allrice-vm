@@ -199,10 +199,13 @@ export function createStageAAccountRuntime(input: {
   async function assertPhysical(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    freezeOwner?: string,
+    options?: { freezeOwner?: string | undefined; shortRead?: true },
   ) {
     signal.throwIfAborted();
-    const row = await input.vmStore.read(binding.personId);
+    const row = await input.vmStore.read(
+      binding.personId,
+      options?.shortRead ? signal : undefined,
+    );
     if (
       !row ||
       !row.instanceId ||
@@ -215,7 +218,7 @@ export function createStageAAccountRuntime(input: {
       !row.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
-    if (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) {
+    if (row.leaseOwner !== null && row.leaseOwner !== options?.freezeOwner) {
       if (
         row.egressReceipt &&
         row.leaseExpiresAt &&
@@ -281,7 +284,7 @@ export function createStageAAccountRuntime(input: {
     return {
       binding,
       signal,
-      assertCurrent: () => assertPhysical(binding, signal, freezeOwner),
+      assertCurrent: () => assertPhysical(binding, signal, { freezeOwner }),
     };
   }
 
@@ -684,7 +687,7 @@ export function createStageAAccountRuntime(input: {
     if (requireCutover) await assertDEntryCutoverOpen('account');
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
-      await assertPhysical(binding, signal);
+      await assertPhysical(binding, signal, { shortRead: true });
     } catch (error) {
       signal.throwIfAborted();
       if (

@@ -640,7 +640,7 @@ export function createAccountHostLifecycle(
           requestAttachment(entry, entry.job);
         return null;
       }
-      await assertExact(entry, signal, true);
+      await assertExact(entry, signal, true, undefined, { shortRead: true });
       return entry.guest;
     },
     async readIdleSample(host, signal, frozen) {

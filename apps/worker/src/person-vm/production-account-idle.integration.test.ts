@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import {
+  createConnection,
+  createServer as createTcpServer,
+  type AddressInfo,
+} from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   accountBrowserPresenceMs,
@@ -46,6 +50,15 @@ import {
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
+import { createAccountHostDocument } from '../native-web/account-host/document.js';
+import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
+import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
+import { createAccountHostNative } from '../native-web/account-host/native.js';
+import type {
+  AccountHostInput,
+  AccountHostUploads,
+  Entry,
+} from '../native-web/account-host/state.js';
 import {
   AccountWorkbenchHostLost,
   createStageAAccountRuntime,
@@ -57,7 +70,10 @@ import {
   stopAccountForUpgrade,
   withAccountUpgradeAuthority,
 } from './host-lifecycle/account-upgrade-drain.js';
-import { createAccountUpgradeReaders } from './host-lifecycle/account-upgrade-read.js';
+import {
+  createAccountUpgradeReaders,
+  sampleAccountUpgrade,
+} from './host-lifecycle/account-upgrade-read.js';
 import {
   AccountUpgradeVmStore,
   createAccountUpgradeLeaseFence,
@@ -71,6 +87,282 @@ const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
 suite('production account idle ownership', () => {
+  it('reuses warmed workbench VM reads without reusing their authority', async () => {
+    const fixture = await createRuntimeFixtureDatabase({
+      ownDatabase: true,
+      ownSchemaOnly: true,
+    });
+    const { db } = fixture;
+    const endpoint = new URL(fixture.databaseUrl!);
+    let opened = 0;
+    let closed = 0;
+    const proxy = createTcpServer((client) => {
+      opened++;
+      const upstream = createConnection(
+        Number(endpoint.port || 5432),
+        endpoint.hostname,
+      );
+      const disconnect = () => {
+        client.destroy();
+        upstream.destroy();
+      };
+      client.on('error', disconnect);
+      upstream.on('error', disconnect);
+      client.once('close', () => {
+        closed++;
+        upstream.destroy();
+      });
+      upstream.once('close', () => client.destroy());
+      client.pipe(upstream).pipe(client);
+    });
+    try {
+      proxy.listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
+      const url = new URL(endpoint);
+      url.hostname = '127.0.0.1';
+      url.port = String((proxy.address() as AddressInfo).port);
+      vi.stubEnv('DATABASE_URL', url.href);
+      const trusted = database.getDatabase();
+      const { context, task } = await runFixture(db);
+      const workspaceId = task.scope.workspaceId;
+      const vmStore = new AccountUpgradeVmStore(() =>
+        openAccountPhysicalSql(trusted),
+      );
+      const h = harness(vmStore);
+      h.advance(Date.now() - h.now().getTime());
+      const { binding } = await running(
+        h,
+        vmContext(context.organizationId, context.actor.id),
+      );
+      const accounts = createDEntryAccountHostStore(trusted);
+      const { record } = await accounts.reserve(binding);
+      const host = record.key;
+      const jobId = randomUUID();
+      await accounts.registerJob(host, jobId);
+      await accounts.publishReady(host);
+
+      const readers = createAccountUpgradeReaders(trusted, vmStore, accounts);
+      const stop = new AbortController();
+      const signal = stop.signal;
+      const unexpected = async () => {
+        throw Error('Unexpected Guest operation');
+      };
+      const job = {
+        binding: host,
+        jobId,
+        wait: unexpected,
+        cancelAndWait: unexpected,
+      };
+      const owner = { revoked: signal } as NonNullable<Entry['owner']>;
+      const entry: Entry = {
+        host,
+        stop,
+        secret: 'a'.repeat(64),
+        launch: {} as Entry['launch'],
+        web: {} as Entry['web'],
+        profiles: new Map(),
+        job,
+        owner,
+      };
+      const entries = new Map([[host.personId, entry]]);
+      const uploads: AccountHostUploads = new Map();
+      const input: AccountHostInput = {
+        native: { openAccountWebGuest: unexpected },
+        vmStore: readers.vm,
+        store: readers.account,
+        lifetime: signal,
+        readEgress: unexpected,
+        configuration: {
+          publicOrigin: 'http://localhost',
+          cliPath: '/test/dsh',
+          startupTimeoutMs: 1_000,
+          cleanupTimeoutMs: 1_000,
+          terminalEnabled: false,
+          nativeMemoryEnabled: false,
+        },
+        prepareGuestModelAdapter: unexpected,
+      };
+      const native = createAccountHostNative(input, entries);
+      const inbox = createAccountHostInbox(input, entries, native);
+      const guest = inbox.guestControl(entry, job, owner);
+      entry.guest = guest;
+      const { control } = createAccountHostLifecycle(
+        input,
+        entries,
+        uploads,
+        native,
+        inbox,
+      );
+      const openDocument = createAccountHostDocument(
+        input,
+        { entries, uploads },
+        native,
+        inbox,
+        control,
+      );
+      const assembly = createStageAAccountRuntime({
+        native: {
+          attestAccountGuest: unexpected,
+          launchPreparedAccountGuest: unexpected,
+          inspectAccountGuestJob: unexpected,
+        },
+        vmStore: readers.vm,
+        disk: { inspect: unexpected },
+        resolveLaunchProfile: () => {
+          throw Error('Unexpected launch profile');
+        },
+        memoryGuestPlan: unexpected,
+        control,
+        lifetime: signal,
+        accountStore: readers.account,
+      });
+
+      try {
+        const document = await openDocument({
+          host,
+          jobId,
+          context,
+          workspaceId,
+          signal,
+        });
+        const checkDocument = (active: AbortSignal) =>
+          document.assertCurrent(context, active);
+        const checkControl = (active: AbortSignal) =>
+          assembly.runningControl(host, active, { host, jobId });
+        await checkDocument(signal);
+        expect(await checkControl(signal)).toBe(guest);
+
+        const samples = 20;
+        const warmed = opened;
+        for (let i = 0; i < samples; i++) await checkDocument(signal);
+        const documentNewTcp = opened - warmed;
+        const beforeControl = opened;
+        for (let i = 0; i < samples; i++)
+          expect(await checkControl(signal)).toBe(guest);
+        const controlNewTcp = opened - beforeControl;
+        expect({ documentNewTcp, controlNewTcp }).toEqual({
+          documentNewTcp: 0,
+          controlNewTcp: 0,
+        });
+
+        // Positive control: an ordinary call without a lifecycle and a
+        // frozen call with one each open and close an exclusive connection.
+        const beforeDedicated = opened;
+        const beforeClose = closed;
+        await expect(readers.vm.read(host.personId)).resolves.toMatchObject(
+          binding,
+        );
+        expect(opened - beforeDedicated).toBe(1);
+        await sampleAccountUpgrade(signal, async () => {
+          await expect(
+            readers.vm.read(host.personId, AbortSignal.abort()),
+          ).resolves.toMatchObject(binding);
+        });
+        const frozenNewTcp = opened - beforeDedicated - 1;
+        expect(frozenNewTcp).toBe(1);
+        await vi.waitFor(() => expect(closed - beforeClose).toBe(2));
+        console.info('Account workbench PostgreSQL TCP', {
+          samples,
+          documentNewTcp,
+          controlNewTcp,
+          frozenNewTcp,
+        });
+
+        await db`update allrice_d_entry_account_hosts
+          set job_id=${randomUUID()} where person_id=${host.personId}`;
+        await expect(checkDocument(signal)).rejects.toMatchObject({
+          code: 'RUNTIME_NOT_READY',
+        });
+        await expect(checkControl(signal)).rejects.toBeInstanceOf(
+          AccountWorkbenchHostLost,
+        );
+        await db`update allrice_d_entry_account_hosts
+          set job_id=${jobId} where person_id=${host.personId}`;
+        await db`update person_virtual_machines
+          set lease_epoch=lease_epoch+1 where person_id=${host.personId}`;
+        await expect(checkDocument(signal)).rejects.toMatchObject({
+          code: 'LEASE_LOST',
+        });
+        await expect(checkControl(signal)).rejects.toBeInstanceOf(
+          AccountWorkbenchHostLost,
+        );
+        await db`update person_virtual_machines
+          set lease_epoch=${host.leaseEpoch} where person_id=${host.personId}`;
+
+        const locked = deferred<number>();
+        const release = deferred();
+        const blocker = db.begin(async (tx) => {
+          await tx`lock table person_virtual_machines in access exclusive mode`;
+          const [backend] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          locked.resolve(backend!.pid);
+          await release.promise;
+        });
+        void blocker.catch(locked.reject);
+        try {
+          const blockerPid = await locked.promise;
+          const waiting = () => db`select pid from pg_stat_activity
+            where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
+          for (const check of [checkDocument, checkControl]) {
+            const caller = new AbortController();
+            const cancelled = Error('workbench read cancelled');
+            const closedBefore = closed;
+            const result = check(caller.signal).catch(
+              (error: unknown) => error,
+            );
+            try {
+              await vi.waitFor(
+                async () => {
+                  expect(await waiting()).toHaveLength(1);
+                },
+                { interval: 10 },
+              );
+              caller.abort(cancelled);
+              await expect(result).resolves.toBe(cancelled);
+              await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
+              await vi.waitFor(async () =>
+                expect(await waiting()).toHaveLength(0),
+              );
+            } finally {
+              caller.abort(cancelled);
+              await result;
+            }
+          }
+        } finally {
+          release.resolve();
+          await blocker;
+        }
+        expect(await checkControl(signal)).toBe(guest);
+        const revoked = Error('account owner revoked');
+        stop.abort(revoked);
+        const beforeRevoked = opened;
+        await expect(checkDocument(vmSignal())).rejects.toBe(revoked);
+        await expect(checkControl(vmSignal())).rejects.toMatchObject({
+          code: 'RUNTIME_NOT_READY',
+        });
+        expect(opened).toBe(beforeRevoked);
+      } finally {
+        stop.abort();
+        await assembly.close();
+      }
+    } finally {
+      try {
+        await database.closeDatabase();
+      } finally {
+        vi.unstubAllEnvs();
+        const joined = once(proxy, 'close');
+        proxy.close();
+        await joined;
+        expect(await fixture.close()).toMatchObject({
+          isolatedDatabaseRemoved: true,
+          databaseClosed: true,
+          adminClosed: true,
+        });
+      }
+    }
+  }, 30_000);
+
   it.each([undefined, 300_000, 600_000])(
     'fences idle stop (%s ms)',
     checkIdle,
