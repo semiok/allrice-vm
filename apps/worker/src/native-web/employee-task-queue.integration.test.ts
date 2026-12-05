@@ -7093,6 +7093,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const context = f.context;
       const host = f.initial;
       const active = AbortSignal.timeout(230_000);
+      const { generation, ...vm } = host;
       const queue = createDEntryTaskQueue(db, f.hostStore);
       await queue.configureAccount(host.personId, 1);
       const identity = await requireEmployeePanelsAccess(
@@ -7466,7 +7467,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ): Promise<T> {
         const result = await native.readAccountControl(
           '3'.repeat(64),
-          JSON.stringify({ generation: host.generation, command, args }),
+          JSON.stringify({ generation, command, args }),
           (checking) => fixture.current(context, host, checking),
           signal,
         );
@@ -7548,14 +7549,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             }
             const resolved = await service.resolve(
               request,
-              host,
+              vm,
               active,
               () => {},
             );
             try {
               await egress.authority.allow(
                 resolved.context,
-                host,
+                vm,
                 'model-reference',
                 active,
               );
@@ -7621,12 +7622,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             throw Error('Unexpected isolated model operation');
           const call = await references.resolveCall(
             request.headers,
-            host,
+            vm,
             active,
           );
           installedModel.redeem(call, active);
           egress.bindModelCall(call, active);
-          await egress.authority.allow(call.context, host, 'model', active);
+          await egress.authority.allow(call.context, vm, 'model', active);
           await gateway.handle(request, response, call, active);
         })().catch((error: unknown) => {
           diagnostics.push(
