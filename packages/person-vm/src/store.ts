@@ -625,9 +625,22 @@ export class PostgresPersonVmStore implements PersonVmStore {
   static async readDedicatedSql<T>(
     options: postgres.Sql['options'],
     active: AbortSignal,
-    read: (sql: postgres.Sql) => Promise<T>,
+    read: (tx: postgres.TransactionSql) => Promise<T>,
   ) {
     active.throwIfAborted();
+    if (options.target_session_attrs) {
+      // The driver can also detach its startup role probe. Reuse the
+      // cancellable role check with a slot owned only by this read.
+      const reader = createPostgresShortReadPool(options, {
+        max: 1,
+        retain: false,
+      });
+      try {
+        return await reader.read(active, read);
+      } finally {
+        await reader.close();
+      }
+    }
     const sql = createDedicatedPostgresClient({
       ...options,
       // postgres.js can reject its internal type discovery outside the caller
@@ -645,9 +658,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
     });
     try {
       active.throwIfAborted();
-      const result = await session.query(() => read(sql));
+      const { value } = await session.query(() =>
+        sql.begin('read only', async (tx) => ({ value: await read(tx) })),
+      );
       active.throwIfAborted();
-      return result;
+      return value;
     } catch (error) {
       active.throwIfAborted();
       throw error;

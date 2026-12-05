@@ -103,16 +103,15 @@ export function createAccountUpgradeReaders(
       ) {
         const find = (sql: Sql) =>
           sql.begin('read only', async (tx) => ({ value: await check(tx) }));
-        const { value } = await read(
+        return read(
           () =>
             PostgresPersonVmStore.readDedicatedSql(
               database.options,
               signal,
-              find,
+              check,
             ),
-          find,
+          async (sql) => (await find(sql)).value,
         );
-        return value;
       },
     },
   };

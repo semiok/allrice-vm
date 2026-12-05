@@ -1285,7 +1285,8 @@ suite('short reads on real PostgreSQL', () => {
         await admin`create schema ${admin(name)}`;
         await admin`create table ${admin(name)}.person_virtual_machines (
           person_id uuid, gateway_ports integer[], last_activity_at timestamptz default now(),
-          stopped_at timestamptz, idle_since timestamptz, activity_observed_at timestamptz
+          lease_expires_at timestamptz, stopped_at timestamptz, idle_since timestamptz,
+          activity_observed_at timestamptz
         )`;
       }
       await expect(store.read(randomUUID(), signal)).resolves.toBeNull();
@@ -1827,36 +1828,49 @@ suite('short reads on real PostgreSQL', () => {
     }
   });
 
-  it('cancels a cold dedicated reader without starting type discovery', async () => {
-    const proxy = await pauseStatement(
-      fixtureUrl(),
-      (sql) => sql.includes('pg_catalog.pg_type') || sql === 'begin read only',
-    );
-    const source = postgres(proxy.endpoint.href, { max: 1 });
-    const caller = new AbortController();
-    const cancelled = Error('quit before the dedicated BEGIN acknowledgement');
-    const outcome = PostgresPersonVmStore.readDedicatedSql(
-      source.options,
-      caller.signal,
-      (sql) => sql.begin('read only', readOnlyProbe),
-    ).catch((error: unknown) => error);
-    try {
-      const firstStatement = await Promise.race([
-        proxy.statement,
-        outcome.then(() => {
-          throw Error('Dedicated reader stopped before its first statement');
-        }),
-      ]);
-      expect(firstStatement).toBe('begin read only');
-      caller.abort(cancelled);
-      await expect(outcome).resolves.toBe(cancelled);
-      await proxy.released;
-      expect(proxy.accepted).toHaveBeenCalledOnce();
-    } finally {
-      caller.abort(cancelled);
-      await Promise.all([outcome, source.end({ timeout: 0 }), proxy.close()]);
-    }
-  });
+  it.each([undefined, 'read-write'] as const)(
+    'cancels a cold dedicated reader without detached discovery (target %s)',
+    async (target) => {
+      const expected = target
+        ? 'select pg_catalog.pg_is_in_recovery()'
+        : 'begin read only';
+      const proxy = await pauseStatement(fixtureUrl(), (sql) =>
+        [expected, 'pg_catalog.pg_type', 'show transaction_read_only'].some(
+          (query) => sql.includes(query),
+        ),
+      );
+      const source = postgres(proxy.endpoint.href, {
+        max: 1,
+        target_session_attrs: target,
+      });
+      const caller = new AbortController();
+      const cancelled = Error('quit while starting the dedicated reader');
+      const read = vi.fn(readOnlyProbe);
+      const outcome = PostgresPersonVmStore.readDedicatedSql(
+        source.options,
+        caller.signal,
+        read,
+      ).catch((error: unknown) => error);
+      try {
+        const firstStatement = await Promise.race([
+          proxy.statement,
+          outcome.then(() => {
+            throw Error('Dedicated reader stopped before its expected query');
+          }),
+        ]);
+        expect(firstStatement).toContain(expected);
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+        await proxy.released;
+        expect(proxy.accepted).toHaveBeenCalledOnce();
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        caller.abort(cancelled);
+        await Promise.all([outcome, source.end({ timeout: 0 }), proxy.close()]);
+      }
+    },
+    12_000,
+  );
 
   it.each([false, true])(
     'joins legacy reader with custom socket=%s while BEGIN is silent',
