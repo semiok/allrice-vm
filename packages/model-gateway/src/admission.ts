@@ -4,20 +4,62 @@ import type { PersonVmAdmissionPermit } from '@allrice/person-vm';
 
 /** Consumer-local value, not a wire contract or a new person-vm API. */
 type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+type QueuedWork<T> = (
+  signal: AbortSignal,
+  activate: () => Promise<void>,
+) => Promise<Outcome<T>>;
+type ActiveWork<T> = (signal: AbortSignal) => Promise<Outcome<T>>;
+type RetainUnfinished = (permit: PersonVmAdmissionPermit) => void;
 
 /** Local Promise ownership only. Gate/permit/ACK/cursor authority stays in the
  * injected shared host. One activation owns the SAME real request, including
  * iterator shutdown, HTTP drain and the credential owner's complete transaction. */
-export async function runGatewayAdmission<T>(
+export function runGatewayAdmission<T>(
   admission: ModelGatewayAdmission,
   binding: ModelCallBinding,
   operationId: string,
   signal: AbortSignal,
-  operation: (
-    signal: AbortSignal,
-    activate: () => Promise<void>,
-  ) => Promise<Outcome<T>>,
-  unfinished?: (permit: PersonVmAdmissionPermit) => void,
+  operation: QueuedWork<T>,
+  unfinished?: RetainUnfinished,
+): Promise<T> {
+  return ownGatewayPermit(
+    admission,
+    binding,
+    operationId,
+    signal,
+    { queued: operation },
+    unfinished,
+  );
+}
+
+// References have no pre-dispatch wait to own. Admission still writes a
+// queued permit, and activate installs its own listener and reauthorizes it
+// before entering the callback.
+export function runGatewayReferenceAdmission<T>(
+  admission: ModelGatewayAdmission,
+  binding: ModelCallBinding,
+  operationId: string,
+  signal: AbortSignal,
+  operation: ActiveWork<T>,
+  unfinished?: RetainUnfinished,
+): Promise<T> {
+  return ownGatewayPermit(
+    admission,
+    binding,
+    operationId,
+    signal,
+    { active: operation },
+    unfinished,
+  );
+}
+
+async function ownGatewayPermit<T>(
+  admission: ModelGatewayAdmission,
+  binding: ModelCallBinding,
+  operationId: string,
+  signal: AbortSignal,
+  operation: { queued: QueuedWork<T> } | { active: ActiveWork<T> },
+  unfinished?: RetainUnfinished,
 ): Promise<T> {
   const { boundary } = admission;
   const permit = await boundary.admit(
@@ -44,54 +86,73 @@ export async function runGatewayAdmission<T>(
       signal.throwIfAborted();
       throw new ModelGatewayError('EXECUTION_REBIND_REQUIRED');
     }
-    await boundary.queued(
-      permit,
-      (queuedSignal) => {
-        const activeCancellation = new AbortController();
-        const active = (workSignal = AbortSignal.any([
-          signal,
-          permit.signal,
-          queuedSignal,
-          activeCancellation.signal,
-        ]));
-        let entered: Promise<void>;
-        const activate = () => {
-          if (!activation) {
-            let accept!: () => void;
-            let reject!: (error: unknown) => void;
-            entered = new Promise<void>((yes, no) => {
-              accept = yes;
-              reject = no;
-            });
-            activation = boundary.activate(
-              permit,
-              async (activeSignal) => {
-                const cancel = () =>
-                  activeCancellation.abort(activeSignal.reason);
-                activeSignal.addEventListener('abort', cancel, { once: true });
-                try {
-                  if (activeSignal.aborted) cancel();
-                  accept(); // The callback really entered; dispatch may proceed.
-                  return await work!;
-                } finally {
-                  activeSignal.removeEventListener('abort', cancel);
-                }
-              },
-              active,
-            );
-            // Reject a blocked dispatch if the host refuses activation. This
-            // handler also owns a rejection while the real work is unwinding.
-            void activation.catch(reject);
-          }
-          return entered;
-        };
-        // Defer invocation one microtask so activate always sees this exact
-        // real Promise. No synthetic never-settling work or completion signal.
-        work = Promise.resolve().then(() => operation(active, activate));
-        return work;
-      },
-      signal,
-    );
+    if ('active' in operation) {
+      activation = boundary.activate(
+        permit,
+        (activeSignal) => {
+          const current = (workSignal = AbortSignal.any([
+            signal,
+            permit.signal,
+            activeSignal,
+          ]));
+          work = Promise.resolve().then(() => operation.active(current));
+          return work;
+        },
+        signal,
+      );
+    } else {
+      const prepare = operation.queued;
+      await boundary.queued(
+        permit,
+        (queuedSignal) => {
+          const activeCancellation = new AbortController();
+          const active = (workSignal = AbortSignal.any([
+            signal,
+            permit.signal,
+            queuedSignal,
+            activeCancellation.signal,
+          ]));
+          let entered: Promise<void>;
+          const activate = () => {
+            if (!activation) {
+              let accept!: () => void;
+              let reject!: (error: unknown) => void;
+              entered = new Promise<void>((yes, no) => {
+                accept = yes;
+                reject = no;
+              });
+              activation = boundary.activate(
+                permit,
+                async (activeSignal) => {
+                  const cancel = () =>
+                    activeCancellation.abort(activeSignal.reason);
+                  activeSignal.addEventListener('abort', cancel, {
+                    once: true,
+                  });
+                  try {
+                    if (activeSignal.aborted) cancel();
+                    accept(); // The callback really entered; dispatch may proceed.
+                    return await work!;
+                  } finally {
+                    activeSignal.removeEventListener('abort', cancel);
+                  }
+                },
+                active,
+              );
+              // Reject a blocked dispatch if the host refuses activation. This
+              // handler also owns a rejection while the real work is unwinding.
+              void activation.catch(reject);
+            }
+            return entered;
+          };
+          // Defer invocation one microtask so activate always sees this exact
+          // real Promise. No synthetic never-settling work or completion signal.
+          work = Promise.resolve().then(() => prepare(active, activate));
+          return work;
+        },
+        signal,
+      );
+    }
     await activation;
   } catch (error) {
     failed = true;

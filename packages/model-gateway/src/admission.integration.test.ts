@@ -39,7 +39,10 @@ import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import { assertRuntimeFixtureDatabase } from '../../database/src/runtime-fixture-database.ts';
 // Existing test-only native/disk/readiness ports, never a substitute PG host.
 import { context, harness } from '../../person-vm/src/test-support.ts';
-import { runGatewayAdmission } from './admission.ts';
+import {
+  runGatewayAdmission,
+  runGatewayReferenceAdmission,
+} from './admission.ts';
 import {
   closeServer,
   deferred,
@@ -619,6 +622,85 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
   });
   afterAll(async () => {
     await admin?.end({ timeout: 0 });
+  });
+
+  it.each([true, false])(
+    'activates an already durable reference permit with current authority %s',
+    async (allowed) => {
+      const f = await setup();
+      const trace = traceBoundary(f.hostA);
+      let issued = 0;
+      const result = runGatewayReferenceAdmission(
+        {
+          participant: f.hostA.participant('gateway'),
+          boundary: {
+            ...trace.boundary,
+            queued() {
+              throw Error('Reference issuance has no queued work');
+            },
+            async activate(permit, operation, signal) {
+              expect(await f.peer.observe(f.binding, signal)).toMatchObject({
+                queued: 1,
+                active: 0,
+              });
+              f.ports.authorize(allowed);
+              return trace.boundary.activate(permit, operation, signal);
+            },
+          },
+        },
+        f.base,
+        'reference-' + randomUUID(),
+        caller.signal,
+        async (signal) => {
+          expect(await f.peer.observe(f.binding, signal)).toMatchObject({
+            queued: 0,
+            active: 1,
+          });
+          issued++;
+          return { ok: true, value: 'private-reference' };
+        },
+      );
+      if (allowed) await expect(result).resolves.toBe('private-reference');
+      else
+        await expect(result).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+      expect(issued).toBe(allowed ? 1 : 0);
+      expect(trace.finishCalls).toHaveLength(1);
+      expect(trace.finishErrors).toEqual([]);
+      expect(await f.peer.observe(f.binding, caller.signal)).toMatchObject({
+        queued: 0,
+        active: 0,
+      });
+    },
+  );
+
+  it('retains the reference permit when the active PG listener cannot confirm its join', async () => {
+    const f = await setup();
+    const trace = traceBoundary(f.hostA);
+    faults.selected.add('active');
+    const original = new Error('withdrawn before reference disclosure');
+    const retained: PersonVmAdmissionPermit[] = [];
+    const failure = (await runGatewayReferenceAdmission(
+      { boundary: trace.boundary, participant: f.hostA.participant('gateway') },
+      f.base,
+      'reference-unconfirmed-' + randomUUID(),
+      caller.signal,
+      async () => ({ ok: false, error: original }),
+      (permit) => retained.push(permit),
+    ).catch((error: unknown) => error)) as ModelGatewayError;
+    expect(failure.code).toBe('LEDGER_UNAVAILABLE');
+    expect((failure.cause as AggregateError).errors).toEqual([
+      original,
+      faults.errors.active,
+      expect.objectContaining({ code: 'CLEANUP_INCOMPLETE' }),
+    ]);
+    expect(trace.finishCalls).toEqual(retained);
+    expect(trace.finishErrors).toHaveLength(1);
+    expect(await f.peer.observe(f.binding, caller.signal)).toMatchObject({
+      active: 1,
+      queued: 0,
+    });
   });
 
   it.each([false, true])(

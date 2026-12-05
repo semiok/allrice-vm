@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { PersonVmAdmissionLease } from '@allrice/person-vm';
 import { runGatewayAdmission } from './admission.ts';
 import { ModelGatewayError } from './contract.ts';
-import { deferred, FixtureAdmission, modelBinding } from './gateway.fixture.ts';
+import {
+  deferred,
+  FixtureAdmission,
+  gatewayFixture,
+  modelBinding,
+} from './gateway.fixture.ts';
 
 const leaseFor = (binding = modelBinding()): PersonVmAdmissionLease => ({
   binding: binding.vm,
@@ -11,6 +16,54 @@ const leaseFor = (binding = modelBinding()): PersonVmAdmissionLease => ({
 });
 
 describe('gateway admission request ownership (synthetic host protocol)', () => {
+  it('joins permit release and refuses to return a reference if its VM was revoked during finish', async () => {
+    const finishing = deferred();
+    const release = deferred();
+    class DelayedFinish extends FixtureAdmission {
+      override async finish(permit: Parameters<FixtureAdmission['finish']>[0]) {
+        finishing.resolve();
+        await release.promise;
+        await super.finish(permit);
+      }
+    }
+    const admission = new DelayedFinish();
+    const f = await gatewayFixture({
+      admission,
+      provider: {
+        classify: () => null,
+        stream() {
+          throw Error('Reference issuance must not call the provider');
+        },
+      },
+    });
+    try {
+      let published = false;
+      const result = f.gateway.issueReference!(
+        f.binding,
+        new AbortController().signal,
+        async () => 'private-reference',
+      ).then((reference) => {
+        published = true;
+        return reference;
+      });
+      const rejected = expect(result).rejects.toThrow(
+        'model_gateway_binding_revoked',
+      );
+      await finishing.promise;
+      const drained = f.gateway.revoke(f.binding.vm);
+      expect(admission.records.size).toBe(1);
+      expect(published).toBe(false);
+      release.resolve();
+      await Promise.all([drained, rejected]);
+      expect(admission.records.size).toBe(0);
+      expect(admission.finishCalls).toHaveLength(1);
+      expect(published).toBe(false);
+    } finally {
+      release.resolve();
+      await f.close();
+    }
+  });
+
   it('freeze preserves an admitted waiter; cancel still joins its real child before finish', async () => {
     const admission = new FixtureAdmission();
     const binding = modelBinding();
