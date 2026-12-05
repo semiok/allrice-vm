@@ -128,7 +128,6 @@ import {
   describe,
   expect,
   it,
-  onTestFinished,
   type TestContext,
   vi,
 } from 'vitest';
@@ -359,12 +358,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
     selections.push({ organizationId: f.org, personId: f.user });
-    await db`insert into allrice_settings(scope_type,key,value)
-      values ('system',${dEntryReleasePolicyKey},${db.json({
-        revision: randomUUID(),
-        defaultGeneration: '3.x',
-        selections,
-      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    await db.begin(async (tx) => {
+      await tx`set local lock_timeout = '1s'`;
+      await tx`set local statement_timeout = '2s'`;
+      await tx`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${tx.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections,
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    });
     const login = await createSession(f.user);
     const context = await authenticateSession(login.token, {
       organizationId: f.org,
@@ -648,8 +651,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       teamGrantEpoch?: string;
       readTeamReturnPreference?: ReadTeamReturnPreference;
       accepted?: { requestId: string; receipt: DEntryTaskNativeAcceptance };
+      active?: AbortSignal;
     } = {},
   ) {
+    const active = options.active ?? signal;
+    active.throwIfAborted();
     const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
     const accepted = options.accepted;
     const requestId = randomUUID();
@@ -740,7 +746,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         teamGrantEpoch: options.teamGrantEpoch,
       },
       'assistant',
-      signal,
+      active,
     );
     return {
       admission,
@@ -1013,15 +1019,29 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   function joinTestWork<T>(
     test: TestContext,
-    operation: (active: AbortSignal) => Promise<T>,
+    operation: (
+      active: AbortSignal,
+      openGate: () => Promise<void>,
+    ) => Promise<T>,
   ) {
+    test.signal.throwIfAborted();
     const stop = new AbortController();
     const active = AbortSignal.any([test.signal, stop.signal]);
-    const pending = Promise.resolve().then(() => operation(active));
+    let releaseGate: (() => Promise<void>) | undefined;
+    // Finished hooks are LIFO. Keep gate disposal in its own hook so it
+    // still runs if joining the case itself hits the runner's hook deadline.
+    test.onTestFinished(async () => {
+      await releaseGate?.();
+    });
     test.onTestFinished(async () => {
       stop.abort();
       await Promise.allSettled([pending]);
     });
+    const pending = operation(active, () =>
+      openModelGate(test, (release) => {
+        releaseGate = release;
+      }),
+    );
     return pending;
   }
 
@@ -1033,6 +1053,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ) => Promise<void>,
     concurrent: (active: AbortSignal) => Promise<unknown>,
   ) {
+    caller.throwIfAborted();
     const entered = deferred();
     const release = deferred();
     const stop = new AbortController();
@@ -1050,6 +1071,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         Promise.race([entered.promise, premature]),
         AbortSignal.any([active, AbortSignal.timeout(8_000)]),
       );
+      active.throwIfAborted();
       // Start the contention window once the Guest has reached the barrier.
       // Keep it shorter than the production 2.5s cold preference deadline.
       const deadline = AbortSignal.any([active, AbortSignal.timeout(2_200)]);
@@ -1075,13 +1097,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   async function independentFirstWrites(
     blocked: Awaited<ReturnType<typeof setup>>,
+    foreign: Awaited<ReturnType<typeof setup>>,
     pool: typeof isolated.db,
     caller: AbortSignal,
   ) {
-    const foreign = await setup();
+    caller.throwIfAborted();
     await blocked.queue.configureAccount(blocked.initial.personId, 3);
-    const sibling = await modelInbox(blocked, blocked.b);
-    const other = await modelInbox(foreign, foreign.a);
+    const sibling = await modelInbox(blocked, blocked.b, { active: caller });
+    const other = await modelInbox(foreign, foreign.a, { active: caller });
     return async (
       scenario: (
         write: (active: AbortSignal) => Promise<void>,
@@ -1106,6 +1129,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         peers.push(otherGateway);
         // Reference issuance and server startup are fixture preparation.
         // Sending through the real shared-pool writer starts inside the barrier.
+        active.throwIfAborted();
         const preparation = peers.map((peer) => peer.prepare(active));
         operations.push(...preparation);
         await waitForPromptFact(
@@ -1174,11 +1198,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
-  it('lets other employees and accounts write while Team follow is slow and rechecks the recipient at first write', async (test) => {
-    const fixture = await setup();
-    await openModelGate();
-    await joinTestWork(test, (active) => verifyTeamFirstWrite(fixture, active));
-  }, 30_000);
+  it(
+    'lets other employees and accounts write while Team follow is slow and rechecks the recipient at first write',
+    (test) =>
+      joinTestWork(test, async (active, openGate) => {
+        const fixture = await setup();
+        active.throwIfAborted();
+        await openGate();
+        await verifyTeamFirstWrite(fixture, active);
+      }),
+    30_000,
+  );
 
   async function verifyTeamFirstWrite(
     f: Awaited<ReturnType<typeof setup>>,
@@ -1215,6 +1245,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       readTeamReturnPreference: Object.assign(readPreference, {
         checkReady: readPreference,
       }),
+      active: signal,
     });
     const pool = database.createDedicatedDatabase(db, {
       max: 1,
@@ -1224,7 +1255,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const gateway = await openModelInboxGateway(team);
     const getDatabase = vi.mocked(database.getDatabase);
     try {
-      const withPeers = await independentFirstWrites(f, pool, signal);
+      const foreign = await setup();
+      const withPeers = await independentFirstWrites(f, foreign, pool, signal);
+      signal.throwIfAborted();
       getDatabase.mockReturnValue(pool);
       const acquire = team.pin.getMockImplementation()!;
       await withPeers((write) =>
@@ -3725,7 +3758,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const f = await setup();
     const { context, a, initial: host } = f;
     const { db } = isolated;
-    await openModelGate();
+    await openModelGate(t);
     const employee = await requireEmployeePanelsAccess(
       context,
       { workspaceId: a.workspaceId, employeeInstanceId: a.employeeInstanceId },
@@ -3898,7 +3931,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }, 30_000);
 
-  it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async () => {
+  it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async (test) => {
     const f = await setup();
     const selection = {
       workspaceId: f.a.workspaceId,
@@ -3908,7 +3941,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       openDEntryAccountThread(f.context, selection, operationId, signal),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
-    await openModelGate();
+    await openModelGate(test);
     await expect(
       findExistingDEntryAccountThread(f.context, selection),
     ).resolves.toBe(f.a.threadId);
@@ -4206,9 +4239,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(deliver).toHaveBeenCalledOnce();
   });
 
-  it('uses A5 occurrence authority at schedule enqueue and again before the A4 native inbox write', async () => {
+  it('uses A5 occurrence authority at schedule enqueue and again before the A4 native inbox write', async (test) => {
     const f = await setup();
-    await openModelGate();
+    await openModelGate(test);
     const store = createDEntryAccountHostStore(isolated.db, undefined, {
       requireCutover: true,
     });
@@ -4332,7 +4365,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await runtime.close();
     }
   }, 30_000);
-  async function openModelGate() {
+  async function openModelGate(
+    test: TestContext,
+    register = (release: () => Promise<void>) => test.onTestFinished(release),
+  ) {
+    test.signal.throwIfAborted();
     const { db } = isolated;
     const gateDb = database.createDedicatedDatabase(db, {
       max: 1,
@@ -4346,13 +4383,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       fence: randomUUID(),
       plan: 'a'.repeat(64),
     };
-    const opening = Promise.resolve().then(async () => {
-      await gate.freeze(plan);
-      const receipt = 'b'.repeat(64);
-      await gate.openOnce(plan, receipt, async () => receipt);
-    });
     // A timed-out case must join its gate write before removing its row.
-    onTestFinished(async () => {
+    register(async () => {
       await Promise.allSettled([opening]);
       try {
         await gateDb`delete from allrice_settings where scope_type='system'
@@ -4361,12 +4393,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await gateDb.end({ timeout: 0 });
       }
     });
+    const opening = (async () => {
+      test.signal.throwIfAborted();
+      await gate.freeze(plan);
+      test.signal.throwIfAborted();
+      const receipt = 'b'.repeat(64);
+      await gate.openOnce(plan, receipt, async () => receipt);
+    })();
     await opening;
+    test.signal.throwIfAborted();
   }
 
-  it('joins a failed account observer before retirement without releasing either native attempt', async () => {
+  it('joins a failed account observer before retirement without releasing either native attempt', async (test) => {
     const f = await setup();
-    await openModelGate();
+    await openModelGate(test);
     await f.queue.configureAccount(f.initial.personId, 2);
     const accepted: DEntryTaskClaim[] = [];
     for (const binding of [f.a, f.b]) {
@@ -4435,9 +4475,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   });
 
-  it('locks the current employee model grant through the first upstream write', async () => {
+  it('locks the current employee model grant through the first upstream write', async (test) => {
     const f = await setup();
-    await openModelGate();
+    await openModelGate(test);
     const db = isolated.db;
     const {
       configuration: { connectionId },
@@ -4542,24 +4582,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'second-host-takeover',
   ] as const;
 
-  it.each(teamReturnRecoveryCases)(
+  it.for(teamReturnRecoveryCases)(
     'coalesces team deliveries and recovers the pending return after %s',
-    (revocation) => verifyTeamReturnRevocation(revocation),
-    25_000,
+    { timeout: 25_000 },
+    (revocation, test) =>
+      verifyTeamReturnRevocation(
+        revocation,
+        () => openModelGate(test),
+        test.signal,
+      ),
   );
 
   it(
     'keeps Team return model dispatch independent and rejects revoked disclosure through the gateway',
-    (test) => verifyTeamReturnRevocation('switch-changed', test),
+    (test) =>
+      joinTestWork(test, (active, openGate) =>
+        verifyTeamReturnRevocation('switch-changed', openGate, active, true),
+      ),
     25_000,
   );
 
   async function verifyTeamReturnRevocation(
     revocation: (typeof teamReturnRecoveryCases)[number],
-    modelTest?: TestContext,
+    openGate: () => Promise<void>,
+    signal: AbortSignal,
+    verifyModelWrite = false,
   ) {
     const f = await setup({ thirdEmployee: 'Queue C' });
-    await openModelGate();
+    await openGate();
     const { db } = isolated;
     const host = f.initial;
     const queue = createDEntryTaskQueue(db, f.hostStore);
@@ -4989,112 +5039,118 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const offered = acceptance(dispatched);
     const received = { ...offered, receiptId: offered.messageId };
     expect(await queue.accepted(host, dispatched, received)).toBe(true);
-    if (modelTest) {
-      await joinTestWork(modelTest, async (signal) => {
-        // The original A1 preset remains fixed when a user edits employee
-        // details. The new model admission reads the current deployment.
-        await db`update allrice_employee_instances set revision=revision+1
+    if (verifyModelWrite) {
+      // The original A1 preset remains fixed when a user edits employee
+      // details. The new model admission reads the current deployment.
+      await db`update allrice_employee_instances set revision=revision+1
         where id=${f.a.employeeInstanceId}`;
-        // A cold return preference may take longer than the writer deadline.
-        // Other employees still send, and the locked response sees any toggle
-        // committed after the pre-read instead of using its old value.
-        let currentRevision = 1;
-        let stall: (() => Promise<void>) | undefined;
-        const preference = Object.assign(
-          vi.fn(async () => {
-            const revision = currentRevision;
-            await stall?.();
-            return { enabled: true, revision };
-          }),
-          {
-            checkReady: vi.fn(async () => ({
-              enabled: true,
-              revision: currentRevision,
-            })),
-          },
+      // A cold return preference may take longer than the writer deadline.
+      // Other employees still send, and the locked response sees any toggle
+      // committed after the pre-read instead of using its old value.
+      let currentRevision = 1;
+      let stall: (() => Promise<void>) | undefined;
+      const preference = Object.assign(
+        vi.fn(async () => {
+          const revision = currentRevision;
+          await stall?.();
+          return { enabled: true, revision };
+        }),
+        {
+          checkReady: vi.fn(async () => ({
+            enabled: true,
+            revision: currentRevision,
+          })),
+        },
+      );
+      const model = await modelInbox(f, f.a, {
+        readTeamReturnPreference: preference,
+        accepted: { receipt: received, requestId: dispatched.requestId },
+        active: signal,
+      });
+      const returnRun = model.admission.execution.runId;
+      const pool = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 1500,
+      });
+      const getDatabase = vi.mocked(database.getDatabase);
+      const response = vi.fn(async () => {});
+      const gateway = await openModelInboxGateway(model, response);
+      const sendReturn = async (
+        block: () => Promise<void>,
+        active: AbortSignal,
+        revoked = false,
+      ) => {
+        stall = block;
+        return gateway.run(revoked, active);
+      };
+      try {
+        const foreign = await setup();
+        const withPeers = await independentFirstWrites(
+          f,
+          foreign,
+          pool,
+          signal,
         );
-        const model = await modelInbox(f, f.a, {
-          readTeamReturnPreference: preference,
-          accepted: { receipt: received, requestId: dispatched.requestId },
-        });
-        const returnRun = model.admission.execution.runId;
-        const pool = database.createDedicatedDatabase(db, {
-          max: 1,
-          lockTimeoutMs: 500,
-          statementTimeoutMs: 1500,
-        });
-        const getDatabase = vi.mocked(database.getDatabase);
-        const response = vi.fn(async () => {});
-        const gateway = await openModelInboxGateway(model, response);
-        const sendReturn = async (
-          block: () => Promise<void>,
-          active: AbortSignal,
-          revoked = false,
-        ) => {
-          stall = block;
-          return gateway.run(revoked, active);
-        };
-        try {
-          const withPeers = await independentFirstWrites(f, pool, signal);
-          getDatabase.mockReturnValue(pool);
-          await withPeers((write) =>
-            whileGuestIsSlow(
-              signal,
-              async (block, active) => {
-                expect(await sendReturn(block, active)).toContainEqual(
-                  expect.objectContaining({ type: 'text-delta' }),
-                );
-              },
-              write,
-            ),
-          );
-          expect(preference).toHaveBeenCalled();
-          const lastReady = preference.checkReady.mock.calls.length;
-          expect(lastReady).toBeGreaterThanOrEqual(2);
-          expect(response).toHaveBeenCalledOnce();
-          const delivered = gateway.body.length;
-          expect(delivered).toBeGreaterThan(0);
-          await whileGuestIsSlow(
+        signal.throwIfAborted();
+        getDatabase.mockReturnValue(pool);
+        await withPeers((write) =>
+          whileGuestIsSlow(
             signal,
             async (block, active) => {
-              await sendReturn(block, active, true);
+              expect(await sendReturn(block, active)).toContainEqual(
+                expect.objectContaining({ type: 'text-delta' }),
+              );
             },
-            (active) =>
-              withTeamTaskEmployeeMutation(f.a, active, async () => {
-                currentRevision += 1;
-              }),
-          );
-          expect(preference.checkReady.mock.calls.length).toBeGreaterThan(
-            lastReady,
-          );
-          expect(response).toHaveBeenCalledOnce();
-          expect(gateway.body).toHaveLength(delivered);
-          currentRevision = 1;
-          stall = undefined;
-          model.pin.mockImplementationOnce(
-            async (_address, _proof, _active, send) => send(),
-          );
-          const read = model.follow.getMockImplementation()!;
-          model.follow.mockImplementation((...args) =>
-            args[5] ? Promise.resolve(null) : read(...args),
-          );
-          await gateway.run(true, signal);
-          expect(model.follow.mock.calls.some((args) => args[5])).toBe(true);
-          expect(gateway.body).toHaveLength(delivered);
-          await db`update allrice_runs set state='canceled' where id=${returnRun}`;
-          await expect(
-            model.admission.withTeamReturnDelivery!(signal, response),
-          ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-          expect(response).toHaveBeenCalledOnce();
+            write,
+          ),
+        );
+        expect(preference).toHaveBeenCalled();
+        const lastReady = preference.checkReady.mock.calls.length;
+        expect(lastReady).toBeGreaterThanOrEqual(2);
+        expect(response).toHaveBeenCalledOnce();
+        const delivered = gateway.body.length;
+        expect(delivered).toBeGreaterThan(0);
+        await whileGuestIsSlow(
+          signal,
+          async (block, active) => {
+            await sendReturn(block, active, true);
+          },
+          (active) =>
+            withTeamTaskEmployeeMutation(f.a, active, async () => {
+              currentRevision += 1;
+            }),
+        );
+        expect(preference.checkReady.mock.calls.length).toBeGreaterThan(
+          lastReady,
+        );
+        expect(response).toHaveBeenCalledOnce();
+        expect(gateway.body).toHaveLength(delivered);
+        currentRevision = 1;
+        stall = undefined;
+        model.pin.mockImplementationOnce(
+          async (_address, _proof, _active, send) => send(),
+        );
+        const read = model.follow.getMockImplementation()!;
+        model.follow.mockImplementation((...args) =>
+          args[5] ? Promise.resolve(null) : read(...args),
+        );
+        await gateway.run(true, signal);
+        expect(model.follow.mock.calls.some((args) => args[5])).toBe(true);
+        expect(gateway.body).toHaveLength(delivered);
+        await db`update allrice_runs set state='canceled' where id=${returnRun}`;
+        await expect(
+          model.admission.withTeamReturnDelivery!(signal, response),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(response).toHaveBeenCalledOnce();
+      } finally {
+        try {
+          await gateway.close();
         } finally {
-          try {
-            await gateway.close();
-          } finally {
-            getDatabase.mockReturnValue(db);
-            await pool.end({ timeout: 0 });
-          }
+          getDatabase.mockReturnValue(db);
+          await pool.end({ timeout: 0 });
         }
-      });
+      }
       return;
     }
 
@@ -5376,6 +5432,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   async function verifyDelegationRecovery(
     recovery: (typeof delegationRecoveryCases)[number],
+    test: TestContext,
   ) {
     const pending =
       recovery === 'pending' ||
@@ -5389,7 +5446,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const f = await setup(
       recovery === 'terminal' ? { thirdEmployee: 'Queue C' } : {},
     );
-    await openModelGate();
+    await openModelGate(test);
     const { db } = isolated;
     const queue = createDEntryTaskQueue(db, f.hostStore);
     await queue.configureAccount(f.initial.personId, 1);
@@ -6336,15 +6393,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   }
 
-  it.each(delegationRecoveryCases)(
+  it.for(delegationRecoveryCases)(
     'queues a colleague at quota one and reconciles %s delegation receipts after Host takeover',
     verifyDelegationRecovery,
   );
   it(
     'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
     { timeout: 90_000 },
-    async () => {
-      await openModelGate();
+    async (test) => {
+      await openModelGate(test);
       const f = await setup({
         productionFence: true,
         historicalEmployee: true,
@@ -6650,8 +6707,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it('commits BrandMedia AI results only on the hidden accepted account Run', async () => {
-    await openModelGate();
+  it('commits BrandMedia AI results only on the hidden accepted account Run', async (test) => {
+    await openModelGate(test);
     const f = await setup({ productionFence: true, historicalEmployee: true });
     const { a: root, context, initial: host, queue } = f;
     const { db, storageRoot } = isolated;
@@ -7421,9 +7478,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }, 75_000);
 
-  it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
+  it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async (test) => {
     const f = await setup();
-    await openModelGate();
+    await openModelGate(test);
     const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
     const login = f.context;
     const task = await queue.enqueuePrompt(
@@ -7889,12 +7946,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   it(
     'executes native recurring reminders with managed capabilities and writes BrandMedia topics for the same employee',
     { timeout: 120_000 },
-    async () => {
+    async (test) => {
       const f = await setup({
         productionFence: true,
         historicalEmployee: true,
       });
-      await openModelGate();
+      await openModelGate(test);
       const { db } = isolated;
       const context = f.context;
       const host = f.initial;
@@ -9741,12 +9798,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it.each(['schedule', 'mixed'] as const)(
+  it.for(['schedule', 'mixed'] as const)(
     'admits every accepted schedule contributor on one A4 slot for a %s turn',
     { timeout: 30_000 },
-    async (mode) => {
+    async (mode, test) => {
       const f = await setup();
-      await openModelGate();
+      await openModelGate(test);
       const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
       await queue.configureAccount(f.initial.personId, 1);
       let teamGrantEpoch: string | undefined;
@@ -10407,16 +10464,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it('writes four scheduled turns without personal memory with all four business connections occupied', async (test) => {
-    await openModelGate();
-    await joinTestWork(test, verifyScheduledWriters);
-  }, 35_000);
+  it(
+    'writes four scheduled turns without personal memory with all four business connections occupied',
+    (test) =>
+      joinTestWork(test, async (active, openGate) => {
+        await openGate();
+        await verifyScheduledWriters(active);
+      }),
+    35_000,
+  );
 
   async function verifyScheduledWriters(caller: AbortSignal) {
     const { db } = isolated;
     const poolSize = 4;
     const accounts = [];
     for (let index = 0; index < poolSize; index++) {
+      caller.throwIfAborted();
       const f = await setup();
       await f.queue.configureAccount(f.initial.personId, 1);
       const summary = `Reminder preference ${index + 1}`;
@@ -10430,6 +10493,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         where i.id=${f.a.employeeInstanceId}`;
       accounts.push(f);
     }
+    caller.throwIfAborted();
+    const foreign = await setup();
+    caller.throwIfAborted();
 
     const pool = database.createDedicatedDatabase(db, {
       max: poolSize,
@@ -10459,8 +10525,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       transport: 'sse',
     } as const;
     const getDatabase = vi.mocked(database.getDatabase);
-    getDatabase.mockReturnValue(pool);
     try {
+      getDatabase.mockReturnValue(pool);
       const turns = [];
       for (const f of accounts) {
         const entry = {
@@ -10655,11 +10721,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       }
       const slow = turns[0]!;
+      getDatabase.mockReturnValue(db);
       const withPeers = await independentFirstWrites(
         slow.fixture,
+        foreign,
         pool,
         active,
       );
+      active.throwIfAborted();
+      getDatabase.mockReturnValue(pool);
       async function provePoolFree() {
         const entered = deferred();
         const release = deferred();
