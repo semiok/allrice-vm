@@ -137,7 +137,11 @@ type VmLeaseOptions = {
   ): void;
 };
 export interface PersonVmStore {
-  read(personId: string, signal?: AbortSignal): Promise<VmRecord | null>;
+  read(
+    personId: string,
+    signal?: AbortSignal,
+    transaction?: postgres.TransactionSql,
+  ): Promise<VmRecord | null>;
   auditStartupFailure?(
     row: VmRecord,
     event: VmAudit,
@@ -728,7 +732,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
       },
     };
   }
-  async read(personId: string, signal?: AbortSignal) {
+  async read(
+    personId: string,
+    signal?: AbortSignal,
+    transaction?: postgres.TransactionSql,
+  ) {
     const active = signal ?? PostgresPersonVmStore.proofReadSignalFor(personId);
     active?.throwIfAborted();
     const find = async (sql: postgres.Sql | postgres.TransactionSql) => {
@@ -736,6 +744,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
         await sql`select * from person_virtual_machines where person_id=${personId}`;
       return row ? fromRow(row) : null;
     };
+    if (transaction) {
+      const row = await find(transaction);
+      active?.throwIfAborted();
+      return row;
+    }
     const findLegacy = async (tx: postgres.TransactionSql) => {
       const [row] = await tx`
         select vm.*, to_jsonb(vm.gateway_ports) as gateway_ports

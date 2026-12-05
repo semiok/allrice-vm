@@ -137,33 +137,33 @@ export async function readDEntryNativeExecution(
   /** The account Host has already bound the persisted Run and A1 root in its
    * own authority. A caller cannot supply both kinds of root authority. */
   assertAccountOrigin?: (signal: AbortSignal) => Promise<void>,
+  transaction?: TransactionSql,
 ) {
   const { runId, executionId } = ids.parse(input);
   if (context.actor.type !== 'user' || !context.workspaceId)
     throw new DataAccessError('authorization_denied');
   const scope = { workspaceId: context.workspaceId, userId: context.actor.id };
   signal.throwIfAborted();
-  const query = () =>
-    withDatabaseShortRead(
-      signal,
-      async (tx) => {
-        const [row] =
-          await tx`select r.state, r.execution_spec as prompt, e.payload as attempt
+  async function read(tx: TransactionSql) {
+    const [row] =
+      await tx`select r.state, r.execution_spec as prompt, e.payload as attempt
       from allrice_runs r
       join allrice_run_events e on e.run_id=r.id and e.id=${executionId} and e.event_type='step.started'
       where r.id=${runId} and r.organization_id=${context.organizationId}
         and r.workspace_id=${scope.workspaceId} and r.owner_id=${scope.userId}
         and r.execution_spec->>'generation'='4.0'
         and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')`;
-        if (!row) throw new DataAccessError('not_found');
-        return {
-          state: String(row.state),
-          prompt: prompt.parse(row.prompt),
-          attempt: attempt.parse(row.attempt),
-        };
-      },
-      getDatabase(),
-    );
+    if (!row) throw new DataAccessError('not_found');
+    return {
+      state: String(row.state),
+      prompt: prompt.parse(row.prompt),
+      attempt: attempt.parse(row.attempt),
+    };
+  }
+  const query = () =>
+    transaction
+      ? read(transaction)
+      : withDatabaseShortRead(signal, read, getDatabase());
   const before = await query();
   if (
     before.prompt.source === 'dsh-native-goal' &&

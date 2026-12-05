@@ -760,6 +760,7 @@ export function createAccountHostLifecycle(
   const currentModel: ProductionAccountModelOwner['currentModel'] = async (
     binding,
     signal,
+    transaction,
   ) => {
     const entry = entries.get(binding.personId);
     if (!entry || !sameDEntryAccountVm(entry.host, binding)) throw denied();
@@ -768,6 +769,23 @@ export function createAccountHostLifecycle(
       signal,
       AbortSignal.timeout(20_000),
     ]);
+    if (transaction) {
+      await assertExact(entry, active, false, undefined, { transaction });
+      if (
+        !entry.model ||
+        !entry.guest ||
+        !entry.owner ||
+        entry.model.guest !== entry.owner ||
+        entry.failure ||
+        entry.owner.revoked.aborted
+      )
+        throw denied();
+      // Issuance already started the observer. This read must never create a
+      // replacement runtime under a first-write transaction.
+      if (!entry.tasks) throw denied();
+      entry.tasks.revoked.throwIfAborted();
+      return { ...entry.model, taskRuntimeRevoked: entry.tasks.revoked };
+    }
     for (;;) {
       await assertExact(entry, active, true);
       if (entry.failure || entry.owner?.revoked.aborted) throw denied();
@@ -778,8 +796,13 @@ export function createAccountHostLifecycle(
         await assertExact(entry, active);
         // A scheduled turn may reach the gateway without ever opening a
         // page. Its accepted task needs a live owner for terminal release.
-        taskRuntime(entry, guest, owner).revoked.throwIfAborted();
-        return entry.model;
+        const { revoked: taskRuntimeRevoked } = taskRuntime(
+          entry,
+          guest,
+          owner,
+        );
+        taskRuntimeRevoked.throwIfAborted();
+        return { ...entry.model, taskRuntimeRevoked };
       }
       await delay(25, undefined, { signal: active, ref: false });
     }

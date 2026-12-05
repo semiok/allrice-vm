@@ -1,5 +1,8 @@
 import { awaitAccountAuthorityRead } from '../../d-entry/account-stream-authority.js';
-import type { BusinessTransaction } from '../production-dentry-business.js';
+import {
+  boundBusinessFirstWrite,
+  type BusinessTransaction,
+} from '../production-dentry-business.js';
 import { createProductionAccountModel } from '../production-account-model.js';
 import { createProductionAccountSearchAuthority } from './account-search-authority.js';
 import { resolveAccountModelRoute } from '../../native-web/account-model-selection.js';
@@ -1441,6 +1444,7 @@ export function createProductionNativeModelExecution(
               owned.business,
               owned.account?.scheduleTurn,
               owned.account?.goal,
+              transaction,
             );
           const { resource, profile, attempt } = owned.account
             ? {
@@ -1460,9 +1464,7 @@ export function createProductionNativeModelExecution(
                 attempt: await owned.account.readAttempt(
                   call.context,
                   active,
-                  owned.account.lockPluginModelDispatch
-                    ? transaction
-                    : undefined,
+                  transaction,
                 ),
               }
             : owned.scope.scheduled
@@ -1524,16 +1526,14 @@ export function createProductionNativeModelExecution(
           }
           const account = owned.account;
           if (account?.loginSessionId) {
-            await withDatabaseShortRead(
-              active,
-              (tx) =>
-                requireCurrentWorkspaceWriteAuthority(
-                  account.context,
-                  account.identity.workspaceId,
-                  tx,
-                ),
-              getDatabase(),
-            );
+            const readLogin = (tx: BusinessTransaction) =>
+              requireCurrentWorkspaceWriteAuthority(
+                account.context,
+                account.identity.workspaceId,
+                tx,
+              );
+            if (transaction) await readLogin(transaction);
+            else await withDatabaseShortRead(active, readLogin, getDatabase());
           }
           active.throwIfAborted();
           return { owner: profile.owner, attempt, profile, owned, route };
@@ -1594,6 +1594,7 @@ export function createProductionNativeModelExecution(
             typeof transaction.savepoint === 'function'
               ? (transaction as unknown as BusinessTransaction)
               : undefined;
+          if (tx) await boundBusinessFirstWrite(tx);
           const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
           const { profile, owned, route } = await readAuthorizedCall(
             call,
@@ -1607,6 +1608,9 @@ export function createProductionNativeModelExecution(
             route,
             profile.revoked,
             owned.delivery,
+            ...(owned.account?.taskRuntimeRevoked
+              ? [owned.account.taskRuntimeRevoked]
+              : []),
             AbortSignal.timeout(5000),
           ]);
           const verify = async (

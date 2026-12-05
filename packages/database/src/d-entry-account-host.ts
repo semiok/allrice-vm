@@ -598,14 +598,16 @@ export function createDEntryAccountHostStore(
   }
 
   return {
-    async read(personId: string) {
+    async read(personId: string, transaction?: TransactionSql) {
       const read = (reader: ISql) =>
         reader<HostRow[]>`select * from allrice_d_entry_account_hosts
           where person_id=${personId}`;
       const active = PostgresPersonVmStore.proofReadSignalFor(personId);
-      const [row] = await (active
-        ? withDatabaseShortRead(active, async (tx) => read(tx), sql)
-        : read(sql));
+      const [row] = await (transaction
+        ? read(transaction)
+        : active
+          ? withDatabaseShortRead(active, async (tx) => read(tx), sql)
+          : read(sql));
       return row ? hostRecord(row) : null;
     },
     async reserve(vm: DEntryAccountVm) {
