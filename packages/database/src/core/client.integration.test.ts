@@ -1934,6 +1934,11 @@ suite('short reads on real PostgreSQL', () => {
   );
 
   it.each([
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
+    },
     { target: undefined, statement: 'begin read only', forwarded: false },
     { target: 'read-write', statement: 'begin read only', forwarded: false },
     { target: 'read-write', statement: 'begin read only', forwarded: true },
@@ -2008,6 +2013,72 @@ suite('short reads on real PostgreSQL', () => {
     },
     12_000,
   );
+
+  it('reaps a dedicated read behind a stalled rollback while preserving a stricter database timeout', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 1 });
+    const name = 'dedicated_read_' + randomUUID().replaceAll('-', '');
+    try {
+      await admin`create database ${admin(name)} template template0`;
+      await admin`alter database ${admin(name)} set transaction_timeout = '500ms'`;
+      url.pathname = '/' + name;
+      const proxy = await pauseStatement(url, (sql) => sql === 'rollback', {
+        keepUpstream: true,
+      });
+      const source = postgres(proxy.endpoint.href, {
+        target_session_attrs: 'read-write',
+        connection: { options: '-c idle_session_timeout=1.5s' },
+      });
+      const caller = new AbortController();
+      const cancelled = Error('withdraw while the proxy holds ROLLBACK');
+      const backend = deferred<number>();
+      const outcome = PostgresPersonVmStore.readDedicatedSql(
+        source.options,
+        caller.signal,
+        async (tx) => {
+          const [settings] = await tx`select pg_catalog.pg_backend_pid() as pid,
+            current_setting('transaction_timeout') as lifetime,
+            current_setting('idle_in_transaction_session_timeout') as idle_tx,
+            current_setting('idle_session_timeout') as idle_session`;
+          expect(settings).toMatchObject({
+            lifetime: '500ms',
+            idle_tx: '499ms',
+            idle_session: '1500ms',
+          });
+          backend.resolve(settings!.pid as number);
+          await tx`select 1 / 0`;
+        },
+      ).catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          proxy.statement,
+          outcome.then((error) => {
+            throw Error('Reader stopped before ROLLBACK', { cause: error });
+          }),
+        ]);
+        const pid = await backend.promise;
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+        await proxy.released;
+        await vi.waitFor(
+          async () => {
+            await expect(admin`select pid from pg_stat_activity
+            where datname = ${name} and pid = ${pid}`).resolves.toHaveLength(0);
+          },
+          { timeout: 2_000 },
+        );
+      } finally {
+        caller.abort(cancelled);
+        await Promise.all([outcome, source.end({ timeout: 0 }), proxy.close()]);
+      }
+    } finally {
+      try {
+        await admin`drop database if exists ${admin(name)} with (force)`;
+      } finally {
+        await admin.end({ timeout: 0 });
+      }
+    }
+  }, 12_000);
 
   it('tries each verified primary when a dedicated prefer-standby reader falls back', async () => {
     const url = fixtureUrl();

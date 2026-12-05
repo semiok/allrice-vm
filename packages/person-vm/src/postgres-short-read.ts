@@ -30,9 +30,60 @@ const serverLifetime = {
   idle_in_transaction_session_timeout: idleTransactionTimeoutMs,
   idle_session_timeout: idleSessionTimeoutMs,
 };
-const serverLifetimeDefaults = Object.entries(serverLifetime)
-  .map(([name, ms]) => `-c ${name}=${ms}`)
-  .join(' ');
+
+function idleTimeoutFromStartupOptions(options: string) {
+  // PostgreSQL startup options split on unescaped whitespace. Only inspect
+  // this one GUC; pass all options through to PostgreSQL unchanged.
+  const args = options
+    .match(/(?:\\[\s\S]|[^\\ \t\r\n\f\v])+/g)
+    ?.map((word) => word.replace(/\\([\s\S])/g, '$1'));
+  let idleTimeout: string | undefined;
+  if (!args) return idleTimeout;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    const setting =
+      arg === '-c'
+        ? args[++index]
+        : arg.startsWith('-c') || arg.startsWith('--')
+          ? arg.slice(2)
+          : undefined;
+    if (!setting) continue;
+    const equal = setting.indexOf('=');
+    if (
+      equal !== -1 &&
+      setting.slice(0, equal).replaceAll('-', '_').toLowerCase() ===
+        'idle_session_timeout'
+    )
+      idleTimeout = setting.slice(equal + 1);
+  }
+  return idleTimeout;
+}
+
+function startupIdleTimeout(connection: ClientOptions['connection']) {
+  const value =
+    connection.idle_session_timeout ||
+    idleTimeoutFromStartupOptions(String(connection.options ?? '')) ||
+    0;
+  const raw = String(value).trim();
+  const parts = raw.match(
+    /^([+-]?(?:0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))\s*(us|ms|s|min|h|d)?$/,
+  );
+  if (!parts) return value; // Let PostgreSQL reject an invalid startup value.
+  const [, amount, unit = 'ms'] = parts;
+  const factor = {
+    us: 0.001,
+    ms: 1,
+    s: 1000,
+    min: 60_000,
+    h: 3_600_000,
+    d: 86_400_000,
+  };
+  const number = /^[+]?0[0-7]+$/.test(amount!)
+    ? Number.parseInt(amount!, 8)
+    : Number(amount!.replace(/^\+/, ''));
+  const ms = number * factor[unit as keyof typeof factor];
+  return ms > 0.5 && ms < idleSessionTimeoutMs ? value : idleSessionTimeoutMs;
+}
 
 function endpointStartupBudget(endpoints: number) {
   return Math.max(1, Math.floor((shortReadTimeoutMs - 250) / (endpoints + 1)));
@@ -121,28 +172,41 @@ async function joinDialWhileActive(ending: Promise<void>, active: AbortSignal) {
   }
 }
 
-function capReadTimeouts(
+async function capReadTimeouts(
   sql: postgres.Sql | postgres.TransactionSql,
   local: boolean,
 ) {
   // PostgreSQL resolves connection options and role defaults before this query.
   // pg_settings reports these timeouts in milliseconds, with zero disabled.
-  return sql`
+  const settings = await sql`
+    with capped as materialized (
+      select settings.name,
+        least(coalesce(nullif(settings.setting::integer, 0), limits.ms), limits.ms) as ms
+      from pg_catalog.pg_settings as settings
+      join (values
+        ('lock_timeout', ${lockTimeoutMs}::integer),
+        ('statement_timeout', ${statementTimeoutMs}::integer),
+        ('transaction_timeout', ${transactionTimeoutMs}::integer),
+        ('idle_in_transaction_session_timeout', ${idleTransactionTimeoutMs}::integer),
+        ('idle_session_timeout', ${idleSessionTimeoutMs}::integer),
+        ('client_connection_check_interval', 100)
+      ) as limits(name, ms) on limits.name = settings.name
+    ), lifetime as (
+      select ms from capped where name = 'transaction_timeout' and ms > 1
+    )
     select pg_catalog.set_config(
-      settings.name,
-      least(coalesce(nullif(settings.setting::integer, 0), limits.ms), limits.ms)::text,
+      capped.name,
+      (case when capped.name = 'idle_in_transaction_session_timeout'
+        then least(capped.ms, lifetime.ms - 1)
+        else capped.ms end)::text,
       ${local}
     )
-    from pg_catalog.pg_settings as settings
-    join (values
-      ('lock_timeout', ${lockTimeoutMs}::integer),
-      ('statement_timeout', ${statementTimeoutMs}::integer),
-      ('transaction_timeout', ${transactionTimeoutMs}::integer),
-      ('idle_in_transaction_session_timeout', ${idleTransactionTimeoutMs}::integer),
-      ('idle_session_timeout', ${idleSessionTimeoutMs}::integer),
-      ('client_connection_check_interval', 100)
-    ) as limits(name, ms) on limits.name = settings.name
+    from capped cross join lifetime
   `.raw();
+  // PostgreSQL suppresses the idle-in-transaction timer at or above the
+  // transaction lifetime, even when a statement has aborted the transaction.
+  if (settings.length !== 6)
+    throw Error('DATABASE_SHORT_READ_TIMEOUTS_UNAVAILABLE');
 }
 
 function trackSocket(handle: Socket) {
@@ -217,25 +281,25 @@ function openShortReadConnection(
       transform.row.from = options.transform.row.from;
     }
   }
+  const connection = {
+    ...options.connection,
+    ...(!dedicated && serverLifetime),
+  };
+  // Protect an authenticated backend before the first SQL round trip. The
+  // startup protocol also accepts a configured PostgreSQL value with units.
+  if (dedicated)
+    Reflect.set(
+      connection,
+      'idle_session_timeout',
+      startupIdleTimeout(options.connection),
+    );
   const readerOptions = {
     ...options,
     // This socket factory owns endpoint rotation. A second host in the
     // driver's configuration would suppress a final socket factory error.
     host: [hostname],
     port: [serverPort],
-    connection: dedicated
-      ? {
-          ...options.connection,
-          // Supply defaults for startup before any SQL can be acknowledged.
-          // PostgreSQL applies explicit startup settings later in precedence.
-          options: `${serverLifetimeDefaults} ${options.connection.options ?? ''}`,
-        }
-      : {
-          ...options.connection,
-          // Reclaim an abandoned server transaction even if a network proxy
-          // acknowledged local close and retained its upstream connection.
-          ...serverLifetime,
-        },
+    connection,
     // Authority reads use scalars and JSON. postgres.js does not join its
     // internal array and server-role discovery when a cold reader is closed.
     fetch_types: false,
