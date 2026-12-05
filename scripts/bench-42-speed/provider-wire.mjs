@@ -83,8 +83,13 @@ function inputWitness(messages) {
 const socketWriters = new WeakMap();
 const providerCalls = new Map();
 const now = () => Number(process.hrtime.bigint()) / 1_000_000;
-const record = (event) =>
-  appendFileSync(config.log, JSON.stringify(event) + '\n', { mode: 0o600 });
+const trace = Symbol.for('allrice.bench-42.trace');
+const record = (event) => {
+  const worker = globalThis[trace];
+  if (worker) worker.wire(event);
+  else
+    appendFileSync(config.log, JSON.stringify(event) + '\n', { mode: 0o600 });
+};
 channel('undici:client:sendHeaders').subscribe(
   ({ request, headers, socket }) => {
     if (request.origin !== target.origin) return;

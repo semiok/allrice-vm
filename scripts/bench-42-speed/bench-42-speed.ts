@@ -59,21 +59,39 @@ import {
 } from './contracts.ts';
 import type { Engine, Options, Slot } from './contracts.ts';
 import { nativeDsh } from './native-dsh.ts';
-import { repository, wireEnvironment, wireLog } from './owner.ts';
-import type { ConfirmRestart, Owner, OwnerInput } from './owner.ts';
+import {
+  joinRestart,
+  repository,
+  restartJournal,
+  wireEnvironment,
+  wireLog,
+} from './owner.ts';
+import type {
+  ConfirmRestart,
+  Owner,
+  OwnerInput,
+  RestartObserver,
+} from './owner.ts';
 import { startPostgres } from './postgres.ts';
 import type { BenchPostgres } from './postgres.ts';
 import { exec } from './sandbox.ts';
 import { createM1AllRiceOwner } from './fixtures/m1-owner.mjs';
-import { concurrentScheduleReads } from './schedule.ts';
+import { concurrentScheduleReads, firstScheduleList } from './schedule.ts';
 import type { ScheduleRead } from './schedule.ts';
 import {
   guestEvents,
   pgLockEvents,
+  postgresAttribution,
+  readTraceEvents,
   segmentedTraces,
   traceSummary,
 } from './trace-report.ts';
 import type { ClockBridge, WireEvent, WorkerEvent } from './trace-report.ts';
+import {
+  completeTrace,
+  fixtureTraceSealed,
+  workerWireFile,
+} from './trace-writer.mjs';
 
 const help = [
   'bench-42-speed.ts --out <new absolute directory> [--engine paired|native-dsh|allrice]',
@@ -106,8 +124,25 @@ type ObservedFailure = Pick<
   failure?: string;
 };
 
+function firstLegFailure(legs: Leg[]) {
+  return legs
+    .filter(({ sample }) => sample.status !== 'ok')
+    .sort(
+      (a, b) => (a.failedAtMonoMs ?? Infinity) - (b.failedAtMonoMs ?? Infinity),
+    )[0];
+}
+
 async function wireEvents(root: string, engine: Engine) {
-  return jsonLines<WireEvent>(await optionalFile(wireLog(root, engine)));
+  const events = jsonLines<WireEvent>(
+    await optionalFile(wireLog(root, engine)),
+  );
+  if (engine === 'allrice') {
+    events.push(
+      ...jsonLines<WireEvent>(await optionalFile(join(root, workerWireFile))),
+    );
+    events.sort((a, b) => a.atMonoMs - b.atMonoMs);
+  }
+  return events;
 }
 
 function optionalFile(path: string) {
@@ -126,13 +161,10 @@ function jsonLines<T>(text: string) {
 }
 
 async function readWorkerTrace(path: string) {
-  const events: WorkerEvent[] = [];
   const stream = createReadStream(path, { encoding: 'utf8' });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
-    for await (const line of lines)
-      if (line) events.push(JSON.parse(line) as WorkerEvent);
-    return events;
+    return await readTraceEvents(lines);
   } finally {
     lines.close();
     stream.destroy();
@@ -238,7 +270,10 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
     }
   } catch (error) {
     const failure = failureCode(error);
-    const failedAtMonoMs = monoMs();
+    const attempt = measurement.attempt;
+    const failedAtMonoMs =
+      (attempt.error === failure ? attempt.errorAtMonoMs : undefined) ??
+      monoMs();
     const finalRead = AbortSignal.any([stop, AbortSignal.timeout(2_000)]);
     await measurement.marks(finalRead).catch(() => {});
     sample.browser = measurement.snapshot() ?? sample.browser;
@@ -257,6 +292,23 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   } finally {
     const id = measurement.attempt.requestId;
     if (id) sample.requestKey = keyOf(id);
+  }
+}
+
+function recordTerminalFailure(leg: Leg) {
+  const { sample } = leg;
+  const attempt = leg.measurement?.attempt;
+  const nativeError = attempt?.error;
+  const taskState = sample.a4?.state;
+  if (nativeError || taskState === 'failed' || taskState === 'cancelled') {
+    const observed =
+      (nativeError ? attempt?.errorAtMonoMs : undefined) ?? monoMs();
+    sample.status = 'failed';
+    if (!sample.failure || observed < (leg.failedAtMonoMs ?? -Infinity)) {
+      sample.failure = nativeError ?? 'a4-' + taskState;
+      leg.failedAtMonoMs = observed;
+    }
+    leg.failedAtMonoMs ??= observed;
   }
 }
 
@@ -294,19 +346,13 @@ function finalizeLeg(
           stage === 'guest.inbox.accepted' && id === requestId,
       )?.atMonoMs;
     }
-    const nativeError = leg.measurement?.attempt.error;
-    const taskState = sample.a4?.state;
     if (
       options.scenario === 'schedule-create' &&
       sample.browser?.foreground &&
       sample.browser.nativeTurnBound
     )
       sample.schedule = sample.browser.schedule;
-    if (nativeError || taskState === 'failed' || taskState === 'cancelled') {
-      sample.status = 'failed';
-      sample.failure ??= nativeError ?? 'a4-' + taskState;
-      leg.failedAtMonoMs ??= monoMs();
-    }
+    recordTerminalFailure(leg);
     const attempt = sample.provider[0];
     const scheduled = options.scenario === 'schedule-create';
     const evidence = sample.schedule;
@@ -405,11 +451,15 @@ async function drainLeg(
               sample.a4?.state ?? '',
             )
           ) {
-            if (sample.a4?.state !== 'succeeded')
-              leg.failedAtMonoMs ??= monoMs();
+            // Other lanes may still be draining. Preserve this observation
+            // before a later browser failure can replace its cause.
+            recordTerminalFailure(leg);
             return true;
           }
-        } else if (attempt.endedMonoMs !== undefined) return true;
+        } else if (attempt.endedMonoMs !== undefined) {
+          recordTerminalFailure(leg);
+          return true;
+        }
       }
       await delay(65, undefined, { signal: stop });
     }
@@ -569,7 +619,11 @@ async function run(options: Options, signal: AbortSignal) {
     rejected: ClientEvidence[] = [];
   const wireTrace: WireEvent[] = [];
   const clocks = new Map<string, ClockBridge>([['run', clockBridge()]]);
+  let pendingWireLegs: Leg[] | undefined;
+  let sealedWireEvents: WireEvent[] | undefined;
   let workerTrace: WorkerEvent[] = [];
+  let traceReceipt: unknown;
+  let traceSealPid: number | undefined;
   let guestTrace: ReturnType<typeof guestEvents> = [];
   let lockTrace: ReturnType<typeof pgLockEvents> = [];
   let guestTraceFailure: string | undefined;
@@ -579,9 +633,10 @@ async function run(options: Options, signal: AbortSignal) {
       !owner ||
       !candidate ||
       guestTraceCollected ||
-      !samples.some(
+      (!samples.some(
         (sample) => sample.engine === 'allrice' && sample.requestKey,
-      )
+      ) &&
+        !pendingWireLegs?.some(({ sample }) => sample.requestKey))
     )
       return;
     guestTraceCollected = true;
@@ -630,16 +685,21 @@ async function run(options: Options, signal: AbortSignal) {
     await save('first-failure.json', JSON.stringify(failure, null, 2) + '\n');
   };
   let phaseStart:
-    | { concurrency: number; width: number; phase: Slot['phase']; log: string }
+    | {
+        concurrency: number;
+        width: number;
+        phase: Slot['phase'];
+        log: string;
+        fromMonoMs: number;
+      }
     | undefined;
   const endPhase = async () => {
     if (!database || !phaseStart) return;
-    const { concurrency, width, phase, log } = phaseStart;
+    const { log, ...window } = phaseStart;
     pg.push({
-      concurrency,
-      width,
-      phase,
+      ...window,
       engine: 'allrice',
+      toMonoMs: monoMs(),
       ...database.connections(log, await database.logSnapshot()),
     });
     phaseStart = undefined;
@@ -793,11 +853,13 @@ async function run(options: Options, signal: AbortSignal) {
         });
       }
       if (database && !phaseStart) {
+        const log = await database.logSnapshot();
         phaseStart = {
           concurrency: batch.concurrency,
           width: batch.width,
           phase,
-          log: await database.logSnapshot(),
+          fromMonoMs: monoMs(),
+          log,
         };
       }
       for (const slot of batch.slots)
@@ -852,11 +914,45 @@ async function run(options: Options, signal: AbortSignal) {
           sample.browser = measurement?.snapshot() ?? sample.browser;
         const overlap =
           prepared && overlappingSubmissions(legs.map(({ sample }) => sample));
+        for (const leg of legs) {
+          const { sample } = leg;
+          // Native/A4 failures are already known even if wire capture stalls.
+          recordTerminalFailure(leg);
+          clocks.set(engine + ':' + sample.trace, clockBridge());
+          sample.concurrentSubmissions = overlap;
+          sample.providerDisconnectedMonoMs = droppedAt;
+        }
+        if (engine === 'allrice') {
+          try {
+            // Visibility of prior wire marks is confirmed after measurement.
+            await owner!.flushWire(
+              AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)]),
+            );
+          } catch (error) {
+            const failure =
+              failureCode(error) === 'timeout'
+                ? 'worker-wire-drain-timeout'
+                : 'worker-wire-drain-unconfirmed';
+            setupFailure ??= failure;
+            pendingWireLegs = legs;
+            const wireFailure = failureAt(
+              legs[0]!.sample,
+              'wire-drain',
+              failure,
+            );
+            const earlier = firstLegFailure(legs);
+            await saveFirst(
+              earlier ? failureAt(earlier.sample, 'creation') : wireFailure,
+            );
+            await save(
+              'first-wire-drain-failure.json',
+              JSON.stringify(wireFailure, null, 2) + '\n',
+            );
+            throw error;
+          }
+        }
         const events = await wireEvents(root, engine);
         for (const leg of legs) {
-          clocks.set(engine + ':' + leg.sample.trace, clockBridge());
-          leg.sample.concurrentSubmissions = overlap;
-          leg.sample.providerDisconnectedMonoMs = droppedAt;
           finalizeLeg(leg, provider, events, options);
           samples.push(leg.sample);
           if (leg.measurement && options.scenario === 'schedule-create')
@@ -869,14 +965,7 @@ async function run(options: Options, signal: AbortSignal) {
           'runs.jsonl',
           legs.map(({ sample }) => sample),
         );
-        const first =
-          !firstObservedFailure &&
-          legs
-            .filter(({ sample }) => sample.status !== 'ok')
-            .sort(
-              (a, b) =>
-                (a.failedAtMonoMs ?? Infinity) - (b.failedAtMonoMs ?? Infinity),
-            )[0];
+        const first = !firstObservedFailure && firstLegFailure(legs);
         if (first) await saveFirst(failureAt(first.sample, 'creation'));
         const firstFailurePage = first ? first.lane?.page : undefined;
         await append(
@@ -926,9 +1015,38 @@ async function run(options: Options, signal: AbortSignal) {
       for (const stage of ['reconnected', 'restarted'] as const) {
         const replay = new Map<Engine, Lane>();
         const unavailable = new Map<Engine, string>();
+        const journals = new Map(
+          (stage === 'restarted' ? readyOrder : []).map(
+            (engine) =>
+              [
+                engine,
+                restartJournal((step, phase, fields) =>
+                  append('schedule-restart-steps.jsonl', [
+                    {
+                      engine,
+                      step,
+                      phase,
+                      atMonoMs: monoMs(),
+                      atEpochMs: Date.now(),
+                      ...fields,
+                    },
+                  ]),
+                ),
+              ] as const,
+          ),
+        );
+        const observe = (engine: Engine): RestartObserver | undefined =>
+          journals.get(engine)?.observe;
+        const firstReads = new Map(
+          readyOrder.flatMap((engine) => {
+            const observer = observe(engine);
+            return observer
+              ? [[engine, firstScheduleList(observer)] as const]
+              : [];
+          }),
+        );
         const connect = async (
           engine: Engine,
-          confirm?: ConfirmRestart,
           opening = AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
         ) => {
           const started = performance.now();
@@ -941,18 +1059,40 @@ async function run(options: Options, signal: AbortSignal) {
             signal,
             onUnexpectedPrompt,
             opening,
+            observe(engine),
           );
           const readyAt = performance.now();
           replay.set(engine, lane);
           await append('schedule-joins.jsonl', [
             { engine, stage, elapsedMs: readyAt - started },
           ]);
-          if (confirm)
-            await append('schedule-restarts.jsonl', [
-              { engine, ...(await confirm(opening, readyAt)) },
-            ]);
-          return lane;
+          return { lane, readyAt };
         };
+        async function restart(engine: Engine, active: AbortSignal) {
+          const mark = observe(engine)!;
+          const confirm: ConfirmRestart =
+            engine === 'allrice'
+              ? await owner!.restart(active, mark)
+              : await stock!.restart(active);
+          const result = await joinRestart(
+            confirm(active).then(async (receipt) => {
+              await append('schedule-restart-backend.jsonl', [
+                { engine, ...receipt },
+              ]);
+              return receipt;
+            }),
+            connect(engine, active),
+            mark,
+          );
+          const { startedAtMs, ...proof } = result.process;
+          await append('schedule-restarts.jsonl', [
+            {
+              engine,
+              ...proof,
+              elapsedMs: result.workbench.readyAt - startedAtMs,
+            },
+          ]);
+        }
         try {
           for (const engine of readyOrder) {
             if (!scheduled.some((row) => row.sample.engine === engine))
@@ -962,15 +1102,15 @@ async function run(options: Options, signal: AbortSignal) {
               AbortSignal.timeout(240_000),
             ]);
             try {
-              const confirm =
-                stage === 'restarted'
-                  ? engine === 'allrice'
-                    ? await owner!.restart(active)
-                    : await stock!.restart(active)
-                  : undefined;
-              await connect(engine, confirm, active);
+              if (stage === 'restarted') await restart(engine, active);
+              else await connect(engine, active);
             } catch (error) {
-              unavailable.set(engine, failureCode(error));
+              const failure =
+                journals.get(engine)?.failure(error) ?? failureCode(error);
+              unavailable.set(engine, failure);
+              await observe(engine)?.('restart-join', 'error', {
+                failure,
+              });
             }
           }
           for (const batch of batches(options)) {
@@ -982,10 +1122,11 @@ async function run(options: Options, signal: AbortSignal) {
               signal.throwIfAborted();
               let lane = replay.get(engine);
               let failure = unavailable.get(engine);
+              const firstRead = firstReads.get(engine)?.(rows[0]!.sample.trace);
               if (!failure && lane?.page.isClosed()) {
                 await lane.close();
                 try {
-                  lane = await connect(engine);
+                  ({ lane } = await connect(engine));
                 } catch (error) {
                   lane = undefined;
                   failure = failureCode(error);
@@ -1003,6 +1144,7 @@ async function run(options: Options, signal: AbortSignal) {
                         : undefined,
                     })),
                     options.timeoutMs,
+                    firstRead?.start,
                   );
                   results = outcome.reads;
                   failure = outcome.interruption;
@@ -1011,6 +1153,7 @@ async function run(options: Options, signal: AbortSignal) {
                   failure = failureCode(error);
                 }
               }
+              await firstRead?.finish(results[0], failure);
               const concurrent = concurrentScheduleReads(
                 batch.width,
                 results.flatMap((read) => read ?? []),
@@ -1095,7 +1238,7 @@ async function run(options: Options, signal: AbortSignal) {
       }
     }
   } catch (error) {
-    setupFailure = failureCode(error);
+    setupFailure ??= failureCode(error);
   } finally {
     const dispose = async (name: string, close: () => Promise<unknown>) => {
       try {
@@ -1119,13 +1262,16 @@ async function run(options: Options, signal: AbortSignal) {
           receipt.runId === runId && receipt.released === true,
           'owner-release-unconfirmed',
         );
+        traceSealPid = receipt.traceSealPid;
       }
     });
     await dispose('provider', async () => provider?.close());
     await dispose('provider-write-evidence', async () => {
       if (!provider) return;
-      for (const engine of engines)
-        for (const event of await wireEvents(root, engine)) {
+      for (const engine of engines) {
+        const events = await wireEvents(root, engine);
+        if (engine === 'allrice' && pendingWireLegs) sealedWireEvents = events;
+        for (const event of events) {
           wireTrace.push({
             ...event,
             engine,
@@ -1143,6 +1289,7 @@ async function run(options: Options, signal: AbortSignal) {
           if (event.stage === 'provider.fetch_started') fetches.push(entry);
           if (event.stage === 'provider.fetch_rejected') rejected.push(entry);
         }
+      }
       await append('provider-writes.jsonl', writes);
       await append('provider-fetches.jsonl', fetches);
       await append('provider-rejections.jsonl', rejected);
@@ -1150,6 +1297,18 @@ async function run(options: Options, signal: AbortSignal) {
     });
     await dispose('trace-evidence', async () => {
       const original = join(root, 'worker-trace.jsonl');
+      const receipt = await optionalFile(
+        join(root, 'worker-trace-receipt.json'),
+      );
+      if (receipt) {
+        await save('trace-worker-receipt.json', receipt);
+        try {
+          traceReceipt = JSON.parse(receipt);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          setupFailure ??= 'worker-trace-receipt-invalid';
+        }
+      }
       const evidence = join(options.out, 'trace-worker.jsonl');
       const copied = await copyFile(
         original,
@@ -1162,7 +1321,16 @@ async function run(options: Options, signal: AbortSignal) {
           throw error;
         },
       );
-      if (copied) workerTrace = await readWorkerTrace(evidence);
+      if (copied) {
+        const trace = await readWorkerTrace(evidence);
+        workerTrace = trace.events;
+        if (trace.invalid) setupFailure ??= 'worker-trace-record-invalid';
+      }
+      if (options.scenario === 'schedule-create')
+        await append(
+          'schedule-restart-supervisor.jsonl',
+          workerTrace.filter((event) => event.stage.startsWith('supervisor.')),
+        );
       if (database && options.probe === 'heavy')
         lockTrace = pgLockEvents(
           await database.logSnapshot(),
@@ -1177,7 +1345,37 @@ async function run(options: Options, signal: AbortSignal) {
         rm(root, { force: true, recursive: true }),
       );
   }
+  const traceComplete =
+    completeTrace(traceReceipt, workerTrace, runId) &&
+    fixtureTraceSealed(traceReceipt, runId, traceSealPid);
+  if (candidate && !traceComplete)
+    setupFailure ??= 'worker-trace-writer-unconfirmed';
+  if (pendingWireLegs) {
+    for (const leg of pendingWireLegs) {
+      if (traceComplete && sealedWireEvents && provider)
+        finalizeLeg(leg, provider, sealedWireEvents, options);
+      else if (leg.sample.status === 'ok') {
+        leg.sample.status = 'failed';
+        leg.sample.failure = 'worker-wire-evidence-unconfirmed';
+      }
+      samples.push(leg.sample);
+    }
+    await append(
+      'runs.jsonl',
+      pendingWireLegs.map(({ sample }) => sample),
+    );
+    await append(
+      'spans.jsonl',
+      pendingWireLegs.flatMap((leg) => spans(leg, options.timeoutMs)),
+    );
+  }
   const result = report(options, samples, pg, cleanup.length === 0);
+  const attribution = postgresAttribution(workerTrace, pg);
+  if (options.probe === 'heavy' && candidate)
+    await save(
+      'pg-attribution.json',
+      JSON.stringify(attribution, null, 2) + '\n',
+    );
   const traces = segmentedTraces(
     samples,
     wireTrace,
@@ -1191,7 +1389,10 @@ async function run(options: Options, signal: AbortSignal) {
       (row) =>
         row.engine === 'allrice' &&
         row.status === 'ok' &&
-        (!row.workerLoopWindows.some((window) => (window.count ?? 0) > 0) ||
+        (!row.workerLoopWindows.some(
+          (window) =>
+            (window.count ?? 0) > 0 || (window.missedWindows ?? 0) > 0,
+        ) ||
           (options.probe === 'heavy' &&
             (!row.postgres.checkoutMs.n || !row.postgres.sqlRoundTripMs.n))),
     )
@@ -1217,7 +1418,7 @@ async function run(options: Options, signal: AbortSignal) {
   await append('trace-unbound-locks.jsonl', traces.unmappedLocks);
   await save(
     'trace-summary.md',
-    traceSummary(traces, options.probe, guestTraceFailure),
+    traceSummary(traces, options.probe, guestTraceFailure, attribution),
   );
   const providerConnections =
     provider && connectionSummary(provider.connections());
@@ -1240,6 +1441,13 @@ async function run(options: Options, signal: AbortSignal) {
     providerRequests,
     trace: {
       coverage: traces.coverage,
+      ...(candidate && {
+        writer: {
+          complete: traceComplete,
+          traceSealPid,
+          receipt: traceReceipt,
+        },
+      }),
       guestTraceFailure,
       unboundFailures: traces.unboundFailures.length,
       unboundLocks: traces.unmappedLocks.length,

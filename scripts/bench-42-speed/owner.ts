@@ -2,7 +2,7 @@ import { realpath, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page } from '../../apps/web/node_modules/playwright-core';
-import { check, loopbackOrigin } from './contracts.ts';
+import { check, failureCode, loopbackOrigin } from './contracts.ts';
 import type { Engine, Probe } from './contracts.ts';
 import type { ProviderFixture } from './bench-42-provider-fixture.ts';
 import type { RuntimeIdentity } from './runtime-identity.ts';
@@ -42,21 +42,88 @@ export type Owner = {
   };
   target(engine: Engine): Promise<Target>;
   collectGuestTrace(signal: AbortSignal): Promise<string>;
-  restart(signal: AbortSignal): Promise<ConfirmRestart>;
-  close(signal: AbortSignal): Promise<{ runId: string; released: true }>;
+  flushWire(signal: AbortSignal): Promise<void>;
+  restart(
+    signal: AbortSignal,
+    observe: RestartObserver,
+  ): Promise<ConfirmRestart>;
+  close(
+    signal: AbortSignal,
+  ): Promise<{ runId: string; released: true; traceSealPid?: number }>;
 };
 
-export type ConfirmRestart = (
-  signal: AbortSignal,
-  readyAtMs: number,
-) => Promise<Restart>;
+export type ConfirmRestart = (signal: AbortSignal) => Promise<Restart>;
+export type RestartObserver = (
+  step: string,
+  phase: 'start' | 'end' | 'error',
+  fields?: Record<string, string | number | boolean | undefined>,
+) => Promise<void>;
+
+export function restartJournal(append: RestartObserver) {
+  let firstFailure: string | undefined;
+  const observe: RestartObserver = (step, phase, fields) => {
+    if (phase === 'error' && typeof fields?.failure === 'string')
+      firstFailure ??= fields.failure;
+    return append(step, phase, fields);
+  };
+  return {
+    observe,
+    failure: (error: unknown) => firstFailure ?? failureCode(error),
+  };
+}
+
+export async function restartStep<T>(
+  observe: RestartObserver | undefined,
+  step: string,
+  work: () => Promise<T>,
+  evidence?: (value: T) => Parameters<RestartObserver>[2],
+) {
+  if (!observe) return work();
+  await observe(step, 'start');
+  let value: T;
+  try {
+    value = await work();
+  } catch (error) {
+    await observe(step, 'error', { failure: failureCode(error) });
+    throw error;
+  }
+  await observe(step, 'end', evidence?.(value));
+  return value;
+}
+
+export async function joinRestart<Backend, Browser>(
+  backend: Promise<Backend>,
+  browser: Promise<Browser>,
+  observe?: RestartObserver,
+) {
+  const errors: unknown[] = [];
+  const preserve = <T>(step: string, work: Promise<T>) =>
+    work.catch(async (error: unknown) => {
+      errors.push(error);
+      await observe?.(step, 'error', { failure: failureCode(error) });
+      throw error;
+    });
+  const [process, workbench] = await Promise.allSettled([
+    preserve('restart-backend-proof', backend),
+    preserve('restart-browser-proof', browser),
+  ]);
+  if (process.status === 'rejected' || workbench.status === 'rejected')
+    throw errors[0];
+  return { process: process.value, workbench: workbench.value };
+}
+
 export type Restart = {
   target: 'guest-dsh' | 'native-dsh';
   stoppedPid: number;
   startedPid: number;
-  elapsedMs: number;
+  startedAtMs: number;
+  backendElapsedMs: number;
   stoppedJobId?: string;
   startedJobId?: string;
+  stoppedGeneration?: string;
+  startedGeneration?: string;
+  vmId?: string;
+  runtimeBootId?: string;
   exitCode?: number;
 };
 
