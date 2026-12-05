@@ -15,6 +15,7 @@ import {
   type PersonVmStore,
 } from '@allrice/person-vm';
 import type { ProductionAccountModelOwner } from '../../person-vm/production-account-model.js';
+import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import type { StageAAccountGuestControl } from '../account-runtime.js';
 import type { createAccountTaskRuntime } from '../account-task-runtime.js';
 import type { createAccountGoalRuntime } from '../account-goal-runtime.js';
@@ -60,6 +61,7 @@ export type Entry = {
     discarded: Map<string, number>;
   };
   delegationResults?: Map<string, { messageId: string; result: string | null }>;
+  teamPreferenceWrites?: Set<{ readonly rootId: string }>;
   openingDelegationRoots?: Set<string>;
 };
 
@@ -67,10 +69,10 @@ export type AccountHostInput = {
   native: Pick<MicrosandboxPersonVm, 'openAccountWebGuest'>;
   vmStore: Pick<PersonVmStore, 'read'>;
   store: DEntryAccountHostStore & {
-    readDedicated?(
-      personId: string,
+    withDedicatedRead?<T>(
       signal: AbortSignal,
-    ): ReturnType<DEntryAccountHostStore['read']>;
+      read: (tx: BusinessTransaction) => Promise<T>,
+    ): Promise<T>;
   };
   lifetime: AbortSignal;
   readEgress(

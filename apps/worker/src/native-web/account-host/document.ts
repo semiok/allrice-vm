@@ -285,11 +285,23 @@ export function createAccountHostDocument(
           signal,
           readbackGrantEpoch,
           assertCurrent: () => assertCurrent(context, signal),
-          invoke: (command, args) => {
+          async invoke(command, args) {
             const send = () => call(entry, command, args, signal, owner);
-            return state || readbackGrantEpoch
-              ? PostgresPersonVmStore.withDedicatedReads(send)
-              : send();
+            if (command !== 'set-ant-collab')
+              return readbackGrantEpoch
+                ? PostgresPersonVmStore.withDedicatedReads(send)
+                : send();
+
+            // The matching grant check comes back over a new HTTP request.
+            // Keep it off the ordinary reader queue while the writer owns the lock.
+            const writes = (entry.teamPreferenceWrites ??= new Set());
+            const write = { rootId: args.id };
+            writes.add(write);
+            try {
+              return await PostgresPersonVmStore.withDedicatedReads(send);
+            } finally {
+              writes.delete(write);
+            }
           },
         });
       },

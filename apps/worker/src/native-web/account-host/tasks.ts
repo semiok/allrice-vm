@@ -24,7 +24,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   type DEntryTaskClaim,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 import { isCertainNativePromptRejection } from '../../d-entry/principal-control.js';
@@ -718,7 +718,13 @@ export function createAccountHostTaskRuntime(
           return noAcceptance(retryable);
         }
       },
-      observe: observeTask,
+      observe(task, signal) {
+        return task.state === 'recovering'
+          ? PostgresPersonVmStore.withDedicatedReads(() =>
+              observeTask(task, signal),
+            )
+          : observeTask(task, signal);
+      },
       async discardTeamReturn(task, checkpoint, signal) {
         const issuer = DEntryDelegationOriginSchema.parse(
           task.input.delegation,

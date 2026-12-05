@@ -327,6 +327,48 @@ it.each([
   },
 );
 
+it('keeps a reverse grant proof off the short-read queue during its Team preference write', async () => {
+  const current = entry();
+  const marker = { rootId: 'native-root' };
+  const writes = (current.teamPreferenceWrites = new Set([marker]));
+  const rejected = Error('stop after selecting the proof reader');
+  const dedicated: boolean[] = [];
+  const assertExact = vi.fn(async () => {
+    dedicated.push(PostgresPersonVmStore.usesDedicatedReads() === true);
+    throw rejected;
+  });
+  const service = createAccountHostReverseService(
+    new Map([[current.host.personId, current]]),
+    { assertExact },
+    vi.fn(),
+  );
+  const signal = new AbortController().signal;
+  async function grant(id: string) {
+    const request = new IncomingMessage(new Socket());
+    request.headers = { 'x-allrice-account-control': current.secret };
+    request.push(
+      JSON.stringify({
+        command: 'read-ant-collab-grant',
+        generation: current.host.generation,
+        args: { id },
+      }),
+    );
+    request.push(null);
+    try {
+      await expect(service.resolve(request, current.host, signal)).rejects.toBe(
+        rejected,
+      );
+    } finally {
+      request.socket.destroy();
+    }
+  }
+  await grant(marker.rootId);
+  await grant('other-root');
+  writes.delete(marker);
+  await grant(marker.rootId);
+  expect(dedicated).toEqual([true, false, false]);
+});
+
 it('rejects a pooled model proof when the Host is revoked while the read is pending', async () => {
   const current = entry();
   const proofStarted = deferred<AbortSignal>();
@@ -445,13 +487,7 @@ it('admits original finish receipts during retirement and fences writes and repl
   await expect(
     service.resolve(request('begin-a2-write'), old.host, signal),
   ).rejects.toBe(frozen);
-  expect(assertExact).toHaveBeenCalledExactlyOnceWith(
-    old,
-    signal,
-    true,
-    undefined,
-    { shortRead: true },
-  );
+  expect(assertExact).toHaveBeenCalledExactlyOnceWith(old, signal, true);
 
   old.job = { ...old.job!, jobId: randomUUID() };
   await expect(resolved.assertCurrent(signal)).rejects.toMatchObject({

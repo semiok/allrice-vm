@@ -130,7 +130,7 @@ export function createAccountHostLifecycle(
     active: AbortSignal,
   ) {
     const host = entry.host;
-    const exact = () => assertExact(entry, active, true);
+    const exact = () => native.assertOpening(entry, active);
     const owner = await openNativeWebOwner({
       account: true,
       retainedAccountJob: true,
@@ -177,7 +177,7 @@ export function createAccountHostLifecycle(
         {},
         active,
         owner,
-        (checking) => assertExact(entry, checking, true),
+        (checking) => native.assertOpening(entry, checking),
       );
       if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
         throw unavailable();
@@ -952,7 +952,7 @@ export function createAccountHostLifecycle(
     )
       return null;
     const ensure = (active: AbortSignal) =>
-      assertExact(entry, AbortSignal.any([active, owner.revoked]), true);
+      native.assertOpening(entry, AbortSignal.any([active, owner.revoked]));
     const teamBefore = await antActivity(
       entry,
       owner,

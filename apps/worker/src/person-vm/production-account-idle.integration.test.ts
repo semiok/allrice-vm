@@ -279,16 +279,23 @@ suite('production account idle ownership', () => {
           expect(envelope).toMatchObject({
             generation: host.generation,
           });
-          expect(['read-title', 'recover-delegation-inbox']).toContain(
-            envelope.command,
-          );
+          expect([
+            'read-title',
+            'read-inbox',
+            'recover-delegation-inbox',
+          ]).toContain(envelope.command);
           await assertCurrent(active);
           await assertCurrent(active);
           return { value: 'Current title' };
         },
+        async readNativeActivity(assertCurrent, active) {
+          await assertCurrent(active);
+          await assertCurrent(active);
+          return { complete: true, work: new Set(['subagent'] as const) };
+        },
       } satisfies Pick<
         NonNullable<Entry['owner']>,
-        'revoked' | 'readAccountControl'
+        'revoked' | 'readAccountControl' | 'readNativeActivity'
       > as NonNullable<Entry['owner']>;
       const entry: Entry = {
         host,
@@ -700,16 +707,19 @@ suite('production account idle ownership', () => {
         }
 
         await checkDefaultProof(signal);
-        for (const [table, check, connections] of [
+        const readTakeover = (active: AbortSignal) =>
+          assembly.runtime.activity!(host, active);
+        for (const [label, table, check] of [
           [
+            'default proof under a physical owner',
             'person_virtual_machines',
             (active: AbortSignal) =>
               PostgresPersonVmStore.withDedicatedReads(() =>
                 checkDefaultProof(active),
               ),
-            1,
           ],
           [
+            'delegation recovery',
             'allrice_d_entry_account_hosts',
             (active: AbortSignal) =>
               native.call(
@@ -719,8 +729,28 @@ suite('production account idle ownership', () => {
                 active,
                 owner,
               ),
-            2,
           ],
+          [
+            'retained Guest opening',
+            'allrice_d_entry_account_hosts',
+            (active: AbortSignal) => native.assertOpening(entry, active),
+          ],
+          [
+            'recovery inbox fallback',
+            'allrice_d_entry_account_hosts',
+            (active: AbortSignal) =>
+              PostgresPersonVmStore.withDedicatedReads(() =>
+                native.call(
+                  entry,
+                  'read-inbox',
+                  { id: root.nativeSessionId },
+                  active,
+                  owner,
+                ),
+              ),
+          ],
+          ['takeover VM', 'person_virtual_machines', readTakeover],
+          ['takeover Host', 'allrice_d_entry_account_hosts', readTakeover],
         ] as const) {
           await underReadLock(async (blocked) => {
             const caller = new AbortController();
@@ -731,13 +761,14 @@ suite('production account idle ownership', () => {
             );
             try {
               const backend = await blockedBackend(blocked);
-              expect(opened - beforeDedicatedProof).toBe(connections);
+              expect(opened - beforeDedicatedProof, label).toBe(1);
               caller.abort(reason);
               await expect(pending).resolves.toBe(reason);
               await expectJoined(backend);
               console.info('Dedicated Guest proof cancelled before unlock:', {
+                label,
                 table,
-                newTcp: connections,
+                newTcp: opened - beforeDedicatedProof,
               });
             } finally {
               caller.abort();
@@ -817,27 +848,14 @@ suite('production account idle ownership', () => {
         // Its reads and the frozen sample still own their sockets.
         const beforeDedicated = opened;
         const beforeClose = closed;
-        const activity = vi.spyOn(guest, 'activity').mockResolvedValueOnce({
+        await expect(readTakeover(signal)).resolves.toMatchObject({
           binding,
-          observedAt: new Date().toISOString(),
-          state: 'known',
-          activeTurns: 0,
-          activeJobs: 0,
           activeSubtasks: 1,
-          pendingApprovals: 0,
         });
-        try {
-          await expect(
-            assembly.runtime.activity!(host, signal),
-          ).resolves.toMatchObject({
-            binding,
-            activeSubtasks: 1,
-          });
-        } finally {
-          activity.mockRestore();
-        }
         const activityNewTcp = opened - beforeDedicated;
-        expect(activityNewTcp).toBe(2);
+        // One pair for lookup, one for control.get(), and two for the
+        // authenticated native activity read before and after the wire.
+        expect(activityNewTcp).toBe(4);
         await PostgresPersonVmStore.withProofReadSignal(
           host.personId,
           signal,
@@ -850,7 +868,7 @@ suite('production account idle ownership', () => {
         );
         const frozenNewTcp = opened - beforeDedicated - activityNewTcp;
         expect(frozenNewTcp).toBe(1);
-        await vi.waitFor(() => expect(closed - beforeClose).toBe(3));
+        await vi.waitFor(() => expect(closed - beforeClose).toBe(5));
         const beforeLease = opened;
         const beforeLeaseClose = closed;
         await vmStore.withLease(
