@@ -4,8 +4,19 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createP27CodexWorkerFixture } from '../../../../scripts/acceptance/runtime/p27-codex-worker-fixture.ts';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type TestContext,
+} from 'vitest';
+import {
+  createP27CodexWorkerFixture,
+  P27CodexWorkerFixtureError,
+} from '../../../../scripts/acceptance/runtime/p27-codex-worker-fixture.ts';
 import { executeEmployeeRun } from '../../src/jobs/employee-run.ts';
 import { DshHarnessAdapter } from '../../src/harness/dsh-adapter.ts';
 import { DshRuntimePool } from '../../src/harness/dsh/runtime-pool.ts';
@@ -56,7 +67,32 @@ integration(
   'ordinary Worker subscription projection, no model I/O',
   { timeout: 30_000 },
   () => {
-    beforeEach(() => {
+    let owner:
+      | {
+          task: TestContext['task'];
+          join?: () => Promise<void>;
+        }
+      | undefined;
+    function trackCase(
+      run: (mode: string, signal: AbortSignal) => Promise<void>,
+    ) {
+      return (mode: string, test: TestContext) => {
+        if (!owner || owner.task !== test.task)
+          throw Error('Subscription Worker fixture has no matching owner');
+        const done = run(mode, test.signal);
+        owner.join = () =>
+          done.catch((error: unknown) => {
+            // Vitest has already recorded a normal test failure. On a runner
+            // timeout the late failure is new evidence, including failed cleanup.
+            if (test.signal.aborted) throw error;
+          });
+        return done;
+      };
+    }
+    beforeEach((test) => {
+      if (owner)
+        throw Error('Previous subscription Worker fixture has not closed');
+      owner = { task: test.task };
       status.quota = undefined;
       vi.stubEnv('ALLRICE_ASSISTANTS_ENABLED', '0');
       vi.stubEnv('ALLRICE_RUNTIME_POLICY_ENABLED', '1');
@@ -74,11 +110,20 @@ integration(
         true,
       );
     });
-    afterEach(() => {
-      vi.restoreAllMocks();
-      vi.unstubAllEnvs();
-    });
-    it.each([
+    afterEach(async (test) => {
+      const current = owner;
+      if (!current || current.task !== test.task) return;
+      // The runner can time out while the test body is still joining its Worker
+      // or closing PG. Keep that ownership until the same execution settles.
+      try {
+        await current.join?.();
+      } finally {
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+        owner = undefined;
+      }
+    }, 60_000);
+    it.for([
       'complete',
       'progress_waiting',
       'progress_missing',
@@ -101,7 +146,7 @@ integration(
       'failed_foreign_usage',
     ])(
       'writes trustworthy subscription N/A and preserves admission for %s',
-      async (mode) => {
+      trackCase(async (mode, signal) => {
         const unknownUsage = ![
           'complete',
           'personal_profile_writable',
@@ -118,7 +163,7 @@ integration(
         );
         // Explicit test-only opt-in; the fixture still accepts only its exact
         // local/CI database URLs. Live Codex smoke callers retain the local pin.
-        const fixture = await createP27CodexWorkerFixture({
+        const opening = createP27CodexWorkerFixture({
           allowCiDatabase: true,
           syntheticImages: mode === 'image',
           imageGeneration: [
@@ -133,8 +178,76 @@ integration(
                 ? 'read_only'
                 : undefined,
         });
+        const execution = new AbortController();
+        let joined: Promise<void> | undefined;
         let cleanup: (() => Promise<void>) | undefined;
+        let closeFixture: (() => Promise<void>) | undefined;
+        const failures: unknown[] = [];
+        async function finish() {
+          execution.abort();
+          await joined;
+          const steps = [
+            ['execution isolation', cleanup],
+            ['PG fixture', closeFixture],
+            [
+              'temporary directory',
+              () => rm(temporary, { recursive: true, force: true }),
+            ],
+          ] as const;
+          for (const [step, run] of steps) {
+            const started = performance.now();
+            try {
+              await run?.();
+            } catch (cause) {
+              const proof =
+                cause instanceof P27CodexWorkerFixtureError
+                  ? cause.cleanup
+                  : undefined;
+              failures.push(
+                Error(
+                  `P27 cleanup ${step} failed after ${Math.round(performance.now() - started)} ms` +
+                    (proof
+                      ? ' ' +
+                        JSON.stringify({
+                          globalDatabaseClosed: proof.globalDatabaseClosed,
+                          globalCloseFailure: proof.globalCloseFailure,
+                          databaseEnvironmentRestored:
+                            proof.databaseEnvironmentRestored,
+                          schemaRemoved: proof.fixture?.schemaRemoved,
+                          storageRemoved: proof.fixture?.storageRemoved,
+                          databaseClosed: proof.fixture?.databaseClosed,
+                          adminClosed: proof.fixture?.adminClosed,
+                          failure: proof.fixture?.failure,
+                        })
+                      : ''),
+                  { cause },
+                ),
+              );
+            }
+          }
+          if (failures.length === 1) throw failures[0];
+          if (failures.length > 1)
+            throw new AggregateError(
+              failures,
+              'Subscription Worker test and cleanup failures',
+            );
+        }
         try {
+          const fixture = await opening;
+          closeFixture = async () => {
+            expect(await fixture.close()).toMatchObject({
+              globalDatabaseClosed: true,
+              databaseEnvironmentRestored: true,
+              fixture: {
+                schemaRemoved: true,
+                storageRemoved: true,
+                databaseClosed: true,
+                adminClosed: true,
+              },
+            });
+          };
+          const active = AbortSignal.any([signal, execution.signal]);
+          active.throwIfAborted();
           vi.stubEnv('ALLRICE_STORAGE_ROOT', join(temporary, 'storage'));
           const png =
             'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC';
@@ -636,10 +749,16 @@ integration(
           const pending = executeEmployeeRun({
             execution: task.execution,
             isolation,
-            signal: new AbortController().signal,
+            signal: active,
             onHarnessEvent: async () => {},
             workflowLease: task.workflowLease,
           });
+          // Observe settlement separately so every branch joins before closing
+          // the fixture, including branches that expect a rejected execution.
+          joined = pending.then(
+            () => {},
+            () => {},
+          );
           if (mode.startsWith('progress_')) {
             if (mode === 'progress_missing') {
               await expect(pending).rejects.toMatchObject({
@@ -733,21 +852,12 @@ integration(
           expect(() =>
             assertQuotaAvailable(quota, 'subscription'),
           ).not.toThrow();
+        } catch (error) {
+          failures.push(error);
         } finally {
-          await cleanup?.();
-          expect(await fixture.close()).toMatchObject({
-            globalDatabaseClosed: true,
-            databaseEnvironmentRestored: true,
-            fixture: {
-              schemaRemoved: true,
-              storageRemoved: true,
-              databaseClosed: true,
-              adminClosed: true,
-            },
-          });
-          await rm(temporary, { recursive: true, force: true });
+          await finish();
         }
-      },
+      }),
     );
   },
 );

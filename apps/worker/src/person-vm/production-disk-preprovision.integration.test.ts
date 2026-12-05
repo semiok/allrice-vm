@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   authenticateSession,
   createDEntryAuthorityFeed,
@@ -11,7 +12,15 @@ import {
   readPersonVmDiskPreparationRoster,
   readPersonVmDiskPreparationTarget,
 } from '@allrice/database';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import * as content from '../../../../packages/database/src/content-maintenance.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
@@ -147,6 +156,9 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
   let fixtureSchema: string;
   let personId: string;
   let employeeId: string;
+  let scannerClosing: Promise<void> | undefined;
+  let suiteClosing = false;
+  const scannerCleanups: Promise<void>[] = [];
 
   beforeAll(async () => {
     fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
@@ -199,8 +211,24 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     }
   }, 120_000);
 
+  beforeEach(() => {
+    if (scannerClosing)
+      throw Error('Previous disk scanner still owns the fixture');
+  });
+
   afterAll(async () => {
-    await fixture?.close();
+    suiteClosing = true;
+    const failures = (await Promise.allSettled(scannerCleanups)).flatMap(
+      (result) => (result.status === 'rejected' ? [result.reason] : []),
+    );
+    try {
+      if (!scannerClosing) await fixture?.close();
+    } catch (error) {
+      if (!failures.includes(error)) failures.push(error);
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(failures, 'Disk scanner suite cleanup failed');
   }, 30_000);
 
   async function backends(peer: Peer) {
@@ -217,11 +245,20 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         and pid=${peer.backendPid}`;
   }
   async function closed(peer: Peer) {
-    await expect
-      .poll(() => [peer.clientClosed, peer.upstreamClosed], poll)
-      .toEqual([true, true]);
+    // A fixture cleanup can outlive Vitest's test context.
+    await vi.waitFor(() => {
+      if (!peer.clientClosed || !peer.upstreamClosed)
+        throw Error(
+          `Disk scanner socket still open (clientClosed=${peer.clientClosed}, upstreamClosed=${peer.upstreamClosed})`,
+        );
+    }, poll);
     if (peer.backendPid !== undefined)
-      await expect.poll(() => backends(peer), poll).toEqual([]);
+      await vi.waitFor(async () => {
+        if ((await backends(peer)).length)
+          throw Error(
+            `Disk scanner PG backend ${peer.backendPid} still attached`,
+          );
+      }, poll);
   }
 
   async function terminate(peer: Peer, pid: number) {
@@ -237,30 +274,71 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     run: (input: {
       feed: Relay;
       reads: Relay;
-      owner: ReturnType<typeof startProductionDiskPreprovision>;
+      closeOwner: () => Promise<void>;
       openFeed: ReturnType<typeof vi.fn<ScannerInput['openFeed']>>;
       readRoster: ReturnType<typeof vi.fn<ScannerInput['readRoster']>>;
       prepared: ReturnType<typeof vi.fn<ScannerInput['port']['prepare']>>;
+      waitForSweep: (
+        generation: number,
+        requirePrepared: boolean,
+        witness?: () => boolean,
+      ) => Promise<Awaited<ReturnType<ScannerInput['readRoster']>>>;
       outcomes: string[];
       previousFeedClosed: boolean[];
       rosterReturnedAfterEof: boolean[];
       settledReadsAtFeedOpen: number[];
     }) => Promise<void>,
-    holdQualification = false,
+    options: {
+      holdQualification?: boolean;
+      releaseBlockedRead?: () => void;
+    } = {},
   ) {
-    const feed = await relay(databaseUrl, hold);
+    if (suiteClosing) throw Error('Disk scanner fixture is closing');
+    const closedScanner = deferred<void>();
+    void closedScanner.promise.catch(() => undefined);
+    scannerCleanups.push(closedScanner.promise);
+    scannerClosing = closedScanner.promise;
+    const releaseOwner = () => {
+      scannerClosing = undefined;
+      closedScanner.resolve();
+    };
+    const feed = await relay(databaseUrl, hold).catch((error: unknown) => {
+      releaseOwner();
+      throw error;
+    });
     const reads = await relay(
       databaseUrl,
-      holdQualification ? 'qualification' : null,
+      options.holdQualification ? 'qualification' : null,
     ).catch(async (error: unknown) => {
-      await feed.close();
+      try {
+        await feed.close();
+      } catch (closeError) {
+        const failure = new AggregateError(
+          [error, closeError],
+          'Disk scanner fixture could not close its first relay',
+        );
+        closedScanner.reject(failure);
+        throw failure;
+      }
+      releaseOwner();
       throw error;
     });
     vi.stubEnv('DATABASE_URL', reads.url.toString());
     const outcomes: string[] = [];
+    const observations: {
+      generation: number;
+      event: Parameters<ScannerInput['observe']>[0];
+    }[] = [];
+    const subscribed = new Set<number>();
+    const rosterReads = new Map<
+      number,
+      Awaited<ReturnType<ScannerInput['readRoster']>>
+    >();
+    const completedPreparation = new Set<number>();
     const previousFeedClosed: boolean[] = [];
     const settledReadsAtFeedOpen: number[] = [];
     const openFeed = vi.fn<ScannerInput['openFeed']>(() => {
+      const generation = openFeed.mock.calls.length;
       const prev = feed.peers.at(-1);
       if (prev)
         previousFeedClosed.push(prev.clientClosed && prev.upstreamClosed);
@@ -268,8 +346,8 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       const source = createDEntryAuthorityFeed(feed.url.toString());
       return {
         close: source.close,
-        subscribe({ changed, lost }, signal) {
-          return source.subscribe(
+        async subscribe({ changed, lost }, signal) {
+          const unsubscribe = await source.subscribe(
             {
               // PostgreSQL NOTIFY spans schemas. Keep other parallel fixtures
               // from waking this scanner without substituting the real feed.
@@ -280,25 +358,31 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
             },
             signal,
           );
+          subscribed.add(generation);
+          return unsubscribe;
         },
       };
     });
     const rosterReturnedAfterEof: boolean[] = [];
     const readRoster = vi.fn<ScannerInput['readRoster']>(async (signal) => {
+      const generation = openFeed.mock.calls.length;
       const roster = await readPersonVmDiskPreparationRoster(signal);
       const peer = reads.peers.at(-1);
       rosterReturnedAfterEof.push(
         Boolean(peer?.upstreamEnded || peer?.upstreamClosed),
       );
+      rosterReads.set(generation, roster);
       return roster;
     });
     const prepared = vi.fn<ScannerInput['port']['prepare']>(
       async (target, guard) => {
+        const generation = openFeed.mock.calls.length;
         expect(target).toMatchObject({
           personId,
           employeeInstanceId: employeeId,
         });
         await guard.assertCurrent();
+        completedPreparation.add(generation);
         return 'prepared';
       },
     );
@@ -321,17 +405,69 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       minimumFreeBytes: 70,
       reserveBytes: 20,
       port: { prepare: prepared },
-      observe: () => {},
+      observe(event) {
+        observations.push({ generation: openFeed.mock.calls.length, event });
+      },
     });
+    async function waitForSweep(
+      generation: number,
+      requirePrepared: boolean,
+      witness?: () => boolean,
+    ) {
+      // A replacement feed has a six-second startup budget of its own. Give
+      // the real LISTEN and the following SQL/qualification one shared bound.
+      const deadline = AbortSignal.timeout(12_000);
+      while (!deadline.aborted) {
+        const failure = observations.find(
+          ({ event, generation: observed }) =>
+            event === 'cleanup-incomplete' || observed >= generation,
+        );
+        if (failure)
+          throw Error(
+            `Preprovision generation ${failure.generation}: ${failure.event}`,
+          );
+        const roster = rosterReads.get(generation);
+        if (
+          subscribed.has(generation) &&
+          roster &&
+          (!requirePrepared || completedPreparation.has(generation)) &&
+          (witness?.() ?? true)
+        )
+          return roster;
+        await delay(25, undefined, { signal: deadline }).catch(
+          (error: unknown) => {
+            if (!deadline.aborted) throw error;
+          },
+        );
+      }
+      throw Error(
+        `Preprovision generation ${generation} deadline (LISTEN=${subscribed.has(generation)}, roster=${rosterReads.has(generation)}, prepared=${completedPreparation.has(generation)}, witness=${witness?.()})`,
+      );
+    }
+    let stop: Promise<void> | undefined;
+    let observedStop: Promise<void> | undefined;
+    function closeOwner() {
+      if (observedStop) return observedStop;
+      stop = owner.close();
+      const deadline = new AbortController();
+      observedStop = Promise.race([
+        stop,
+        delay(8_000, undefined, { signal: deadline.signal }).then(() => {
+          throw Error('Preprovision owner did not join its real sockets');
+        }),
+      ]).finally(() => deadline.abort());
+      return observedStop;
+    }
     const failures: unknown[] = [];
     try {
       await run({
         feed,
         reads,
-        owner,
+        closeOwner,
         openFeed,
         readRoster,
         prepared,
+        waitForSweep,
         outcomes,
         previousFeedClosed,
         rosterReturnedAfterEof,
@@ -341,18 +477,58 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       failures.push(error);
     }
     try {
-      const cleanup = await Promise.allSettled([
-        owner.close(),
+      await closeOwner();
+    } catch (error) {
+      if (!failures.includes(error)) failures.push(error);
+      // A broken close may still hold qualification behind our test lock.
+      options.releaseBlockedRead?.();
+    }
+    const cleanup = (async () => {
+      // After tearing down the relay, join the actual stop before letting any
+      // later case touch the shared PostgreSQL client and environment.
+      const [feedClosed, readsClosed, ownerStopped] = await Promise.allSettled([
         feed.close(),
         reads.close(),
+        stop,
       ]);
-      for (const result of cleanup)
-        if (result.status === 'rejected') failures.push(result.reason);
-      await client.closeDatabase();
-    } catch (error) {
-      failures.push(error);
-    } finally {
+      const verified = await Promise.allSettled([
+        ...[...feed.peers, ...reads.peers].map(closed),
+        client.closeDatabase(),
+      ]);
+      const errors = [feedClosed, readsClosed, ...verified].flatMap((result) =>
+        result.status === 'rejected' ? [result.reason] : [],
+      );
       vi.unstubAllEnvs();
+      if (!errors.length) scannerClosing = undefined;
+      if (ownerStopped.status === 'rejected')
+        errors.unshift(ownerStopped.reason);
+      if (errors.length === 1) throw errors[0];
+      if (errors.length)
+        throw new AggregateError(
+          errors,
+          'Disk scanner close was not confirmed',
+        );
+    })().then(
+      () => closedScanner.resolve(),
+      (error: unknown) => {
+        // The suite retains the original failure even if Vitest or one of
+        // the observation deadlines has already stopped waiting.
+        closedScanner.reject(error);
+        throw error;
+      },
+    );
+    const deadline = new AbortController();
+    try {
+      await Promise.race([
+        cleanup,
+        delay(10_000, undefined, { signal: deadline.signal }).then(() => {
+          throw Error('Preprovision socket cleanup still owns the fixture');
+        }),
+      ]);
+    } catch (error) {
+      if (!failures.includes(error)) failures.push(error);
+    } finally {
+      deadline.abort();
     }
     if (failures.length > 1)
       throw new AggregateError(
@@ -376,12 +552,8 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         await expect.poll(() => f.feed.peers.length, poll).toBe(1);
         const first = f.feed.peers[0]!;
         if (phase === 'idle') {
-          await expect
-            .poll(() => f.outcomes.length, poll)
-            .toBeGreaterThanOrEqual(3);
-          await expect
-            .poll(() => f.prepared.mock.results[0]?.value, poll)
-            .toBe('prepared');
+          expect(await f.waitForSweep(1, true)).toHaveProperty('page');
+          expect(f.outcomes.length).toBeGreaterThanOrEqual(3);
           await expect
             .poll(() => backends(first), poll)
             .toMatchObject([
@@ -398,26 +570,18 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
           expect(f.prepared).not.toHaveBeenCalled();
         }
         if (action === 'close') {
-          await f.owner.close();
+          await f.closeOwner();
           expect(f.openFeed).toHaveBeenCalledTimes(1);
         } else {
           first.upstream.destroy();
         }
         await closed(first);
         if (action === 'disconnect') {
-          const expectedSweeps = phase === 'idle' ? 2 : 1;
-          await expect
-            .poll(
-              () => f.readRoster.mock.results[expectedSweeps - 1]?.value,
-              poll,
-            )
-            .toHaveProperty('page');
-          if (phase !== 'idle')
-            await expect
-              .poll(() => f.prepared.mock.results[0]?.value, poll)
-              .toBe('prepared');
+          expect(await f.waitForSweep(2, phase !== 'idle')).toHaveProperty(
+            'page',
+          );
           expect(f.previousFeedClosed).toEqual([true]);
-          await f.owner.close();
+          await f.closeOwner();
           await closed(f.feed.peers[1]!);
         }
         expect(f.rosterReturnedAfterEof).toEqual(
@@ -426,7 +590,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         expect(await fixture.db`select 1 as ok`).toEqual([{ ok: 1 }]);
       });
     },
-    20_000,
+    35_000,
   );
 
   it('handles qualification cancellation in the same turn as opening the connection', async () => {
@@ -463,30 +627,30 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         await expect.poll(() => f.reads.peers[1]?.held, poll).toBe(true);
         expect(f.outcomes).toEqual([]);
         expect(f.prepared).not.toHaveBeenCalled();
-        await f.owner.close();
+        await f.closeOwner();
         expect(f.outcomes).toEqual(['rejected']);
         expect(f.openFeed).toHaveBeenCalledTimes(1);
         await Promise.all([...f.feed.peers, ...f.reads.peers].map(closed));
       },
-      true,
+      { holdQualification: true },
     );
   }, 20_000);
 
   it('does not resume a qualification transaction on a new socket after an idle disconnect', async () => {
-    const waiting = deferred<void>();
+    let reading = false;
     const resume = deferred<void>();
     const read = content.readContentPrincipal;
     const paused = vi
       .spyOn(content, 'readContentPrincipal')
       .mockImplementationOnce(async (...args) => {
-        waiting.resolve();
+        reading = true;
         await resume.promise;
         return read(...args);
       });
     try {
       await withScanner(null, async (f) => {
         try {
-          await waiting.promise;
+          await f.waitForSweep(1, false, () => reading);
           const peer = f.reads.peers[1]!;
           const [backend] = await backends(peer);
           expect(backend?.state).toBe('idle in transaction');
@@ -497,23 +661,21 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         } finally {
           resume.resolve();
         }
-        await expect
-          .poll(() => f.prepared.mock.results[0]?.value, poll)
-          .toBe('prepared');
+        expect(await f.waitForSweep(2, true)).toHaveProperty('page');
         expect(f.outcomes[0]).toBe('rejected');
         expect(f.settledReadsAtFeedOpen).toEqual([0, 1]);
         expect(f.previousFeedClosed).toEqual([true]);
         // The replacement starts with a new roster before qualification can
         // succeed again. The first callback and its transaction ended together.
         expect(f.readRoster).toHaveBeenCalledTimes(2);
-        await f.owner.close();
+        await f.closeOwner();
         await Promise.all([...f.feed.peers, ...f.reads.peers].map(closed));
       });
     } finally {
       resume.resolve();
       paused.mockRestore();
     }
-  }, 20_000);
+  }, 35_000);
 
   it.each(['disconnect', 'close'] as const)(
     'settles the blocked qualification transaction and sockets on %s',
@@ -527,56 +689,58 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       });
       try {
         await Promise.race([locked.promise, lock]);
-        await withScanner(null, async (f) => {
-          await expect.poll(() => f.reads.peers.length, poll).toBe(2);
-          const [roster, target] = f.reads.peers;
-          await closed(roster!); // A successful dedicated read does not stay idle.
-          const peer = target!;
-          let heldPid: number | undefined;
-          await expect
-            .poll(async () => {
-              const [backend] = await backends(peer);
-              if (
-                backend?.wait_event_type === 'Lock' &&
-                backend.query.includes('from person_virtual_machines')
-              )
-                heldPid = backend.pid;
-              return heldPid;
-            }, poll)
-            .toBeTypeOf('number');
-          expect(f.outcomes).toEqual([]);
-          expect(f.prepared).not.toHaveBeenCalled();
-          if (action === 'disconnect') {
-            await terminate(peer, heldPid!);
-          } else {
-            await f.owner.close();
-            // The relay sends EOF to the driver only after the PostgreSQL
-            // side ends. Returning after end(0) alone would fail this check.
-            expect(peer.upstreamEnded || peer.upstreamClosed).toBe(true);
-            expect(f.outcomes).toEqual(['rejected']);
-          }
-          await closed(peer);
-          await expect.poll(() => f.outcomes, poll).toEqual(['rejected']);
-          expect(f.prepared).not.toHaveBeenCalled();
-          if (action === 'disconnect') {
-            release.resolve();
-            await lock;
+        await withScanner(
+          null,
+          async (f) => {
+            await expect.poll(() => f.reads.peers.length, poll).toBe(2);
+            const [roster, target] = f.reads.peers;
+            await closed(roster!); // A successful dedicated read does not stay idle.
+            const peer = target!;
+            let heldPid: number | undefined;
             await expect
-              .poll(() => f.prepared.mock.results[0]?.value, poll)
-              .toBe('prepared');
-            expect(f.settledReadsAtFeedOpen).toEqual([0, 1]);
-            expect(f.previousFeedClosed).toEqual([true]);
-          } else {
-            expect(f.openFeed).toHaveBeenCalledTimes(1);
-          }
-          await f.owner.close();
-          await Promise.all([...f.feed.peers, ...f.reads.peers].map(closed));
-        });
+              .poll(async () => {
+                const [backend] = await backends(peer);
+                if (
+                  backend?.wait_event_type === 'Lock' &&
+                  backend.query.includes('from person_virtual_machines')
+                )
+                  heldPid = backend.pid;
+                return heldPid;
+              }, poll)
+              .toBeTypeOf('number');
+            expect(f.outcomes).toEqual([]);
+            expect(f.prepared).not.toHaveBeenCalled();
+            if (action === 'disconnect') {
+              await terminate(peer, heldPid!);
+            } else {
+              await f.closeOwner();
+              // The relay sends EOF to the driver only after the PostgreSQL
+              // side ends. Returning after end(0) alone would fail this check.
+              expect(peer.upstreamEnded || peer.upstreamClosed).toBe(true);
+              expect(f.outcomes).toEqual(['rejected']);
+            }
+            await closed(peer);
+            await expect.poll(() => f.outcomes, poll).toEqual(['rejected']);
+            expect(f.prepared).not.toHaveBeenCalled();
+            if (action === 'disconnect') {
+              release.resolve();
+              await lock;
+              expect(await f.waitForSweep(2, true)).toHaveProperty('page');
+              expect(f.settledReadsAtFeedOpen).toEqual([0, 1]);
+              expect(f.previousFeedClosed).toEqual([true]);
+            } else {
+              expect(f.openFeed).toHaveBeenCalledTimes(1);
+            }
+            await f.closeOwner();
+            await Promise.all([...f.feed.peers, ...f.reads.peers].map(closed));
+          },
+          { releaseBlockedRead: release.resolve },
+        );
       } finally {
         release.resolve();
         await lock;
       }
     },
-    20_000,
+    35_000,
   );
 });

@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   DEntryNativePrewarmAcceptedSchema,
@@ -484,7 +485,11 @@ suite(
         return DEntryNativePrewarmAcceptedSchema.parse(await response.json())
           .ticket.operationId;
       }
-      async function status(operationId: string, loginToken = login.token) {
+      async function status(
+        operationId: string,
+        loginToken = login.token,
+        active?: AbortSignal,
+      ) {
         const query = new URLSearchParams({
           organizationId: owner.organizationId,
           ...selection,
@@ -492,18 +497,48 @@ suite(
         });
         const response = await fetch(
           `${entry.origin}/internal/d-entry/native-prewarm/status?${query}`,
-          { headers: headers(loginToken) },
+          { headers: headers(loginToken), signal: active },
         );
         return { status: response.status, json: await response.json() };
       }
-      async function ready(operationId: string, loginToken = login.token) {
-        await vi.waitFor(async () => {
-          expect(await status(operationId, loginToken)).toEqual({
+      async function ready(
+        operationId: string,
+        loginToken = login.token,
+        timeout?: number,
+      ) {
+        // The test's HTTP budget includes the asynchronous publish step. Only
+        // a still-starting ticket can wait, under the original login and ID.
+        const deadline = AbortSignal.timeout(timeout ?? 1_000);
+        let stage = 'status';
+        let observed: Awaited<ReturnType<typeof status>> | undefined;
+        try {
+          observed = await status(operationId, loginToken, deadline);
+          while (
+            observed.status === 200 &&
+            observed.json?.state === 'starting'
+          ) {
+            await delay(50, undefined, { signal: deadline });
+            observed = await status(operationId, loginToken, deadline);
+          }
+          expect(observed).toEqual({
             status: 200,
             json: { state: 'ready' },
           });
-        });
-        return vm.resolve(owner, signal());
+          stage = 'binding';
+          return await vm.resolve(
+            owner,
+            timeout === undefined ? signal() : deadline,
+          );
+        } catch (error) {
+          if (deadline.aborted && (stage === 'status' || timeout !== undefined))
+            throw Error(
+              `Prewarm ${stage} deadline (last HTTP status: ${observed?.status ?? 'none'}, state: ${observed?.json?.state ?? 'none'})`,
+              {
+                cause: error,
+              },
+            );
+          throw error;
+        }
       }
       async function row() {
         const value = await store.read(personId);
@@ -815,24 +850,56 @@ suite(
       }
     });
 
-    it.each(['before', 'after'] as const)(
+    it.for(['before', 'after'] as const)(
       'starts an exact running request independently of a cold ticket parked %s create',
-      async (stage) => {
+      { timeout: 25_000 },
+      async (stage, test) => {
         const f = await prewarmDeletionTarget();
         try {
           const paused = f.pauseCreate(stage);
           const older = await f.openTicket();
-          await paused.entered.promise;
-          const independent = (await createSession(f.personId)).token;
-          const current = await f.openTicket(independent);
-          const binding = await f.ready(current, independent);
+          const entered = new AbortController();
+          try {
+            await Promise.race([
+              paused.entered.promise,
+              delay(5_000, undefined, {
+                signal: AbortSignal.any([test.signal, entered.signal]),
+              }).then(() => {
+                throw Error('Cold ticket did not enter VM create');
+              }),
+            ]);
+          } catch (cause) {
+            const last = await f
+              .status(older, undefined, AbortSignal.timeout(1_000))
+              .catch(() => undefined);
+            throw Error(
+              `Prewarm create was not reached (HTTP ${last?.status ?? 'none'}, state: ${last?.json?.state ?? 'none'})`,
+              { cause },
+            );
+          } finally {
+            entered.abort();
+          }
+          const independent = await createSession(f.personId);
+          const current = await f.openTicket(independent.token);
+          const binding = await f.ready(current, independent.token, 8_000);
+          expect(f.proof.mock.calls).toEqual([
+            [
+              expect.objectContaining({ sessionId: independent.id }),
+              f.identity,
+              expect.any(AbortSignal),
+              binding,
+              expect.any(Function),
+            ],
+          ]);
           const fresh = await f.open();
           if (fresh.status === 202) {
             const { ticket } = DEntryNativePrewarmAcceptedSchema.parse(
               await fresh.json(),
             );
             expect(ticket.operationId).not.toBe(older);
-            expect(await f.ready(ticket.operationId)).toEqual(binding);
+            expect(await f.ready(ticket.operationId, undefined, 8_000)).toEqual(
+              binding,
+            );
           } else {
             expect(fresh.status).toBe(200);
             expect(
@@ -852,7 +919,9 @@ suite(
           });
           // A claim and subsequent release would still advance this PG version.
           expect(await f.leaseRowVersion()).toEqual(healthy);
-          expect(await f.ready(current, independent)).toEqual(binding);
+          expect(await f.ready(current, independent.token, 8_000)).toEqual(
+            binding,
+          );
           expect(f.proof.mock.calls.map(([, , , binding]) => binding)).toEqual([
             binding,
             binding,

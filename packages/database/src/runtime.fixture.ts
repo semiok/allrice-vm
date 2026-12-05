@@ -28,6 +28,29 @@ export interface RuntimeFixtureCleanupProof {
   storageRemoved: boolean;
   databaseClosed: boolean;
   adminClosed: boolean;
+  isolatedDatabaseRemoved?: boolean;
+  failure?: {
+    stage:
+      | 'database-close'
+      | 'schema-drop'
+      | 'schema-absence'
+      | 'admin-close'
+      | 'storage-removal'
+      | 'isolated-database-drop';
+    sqlState?: string;
+  };
+}
+export function runtimeFixtureCleanupSqlState(error: unknown) {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? error.code
+      : undefined;
+  return typeof code === 'string' &&
+    ['55P03', '57014', '25P04', '40P01', '53300', '57P01', '08006'].includes(
+      code,
+    )
+    ? code
+    : undefined;
 }
 export class RuntimeFixtureInitializationError extends Error {
   constructor(
@@ -47,6 +70,8 @@ export async function createRuntimeFixtureDatabase(
   options: {
     // Fault-injection suites must never borrow a relation from CI's public DB.
     ownSchemaOnly?: true;
+    /** PostgreSQL advisory locks are database scoped and cross schema fences. */
+    ownDatabase?: true;
     signal?: AbortSignal;
     throughMigration?:
       | '0096_assistant_pricing.sql'
@@ -88,6 +113,10 @@ export async function createRuntimeFixtureDatabase(
   const { signal } = options;
   signal?.throwIfAborted();
   const schema = `p25_${randomUUID().replaceAll('-', '')}`;
+  const databaseName = options.ownDatabase
+    ? `allrice_a4_${randomUUID().replaceAll('-', '')}`
+    : undefined;
+  let databaseAdmin: ReturnType<typeof postgres> | undefined;
   let admin: ReturnType<typeof postgres> | undefined;
   let db: ReturnType<typeof postgres> | undefined;
   let storageRoot: string | undefined;
@@ -108,31 +137,66 @@ export async function createRuntimeFixtureDatabase(
         databaseClosed: !db,
         adminClosed: !admin,
       };
+      function recordFailure(
+        stage: NonNullable<RuntimeFixtureCleanupProof['failure']>['stage'],
+        error?: unknown,
+      ) {
+        const sqlState = runtimeFixtureCleanupSqlState(error);
+        proof.failure ??= { stage, ...(sqlState && { sqlState }) };
+      }
       signal?.removeEventListener('abort', cancelDatabase);
       try {
         await closeDatabase();
         proof.databaseClosed = true;
-      } catch {
-        /* Unconfirmed, not closed. */
+      } catch (error) {
+        recordFailure('database-close', error);
       }
       if (admin && /^p25_[a-f0-9]{32}$/.test(schema)) {
+        let stage: 'schema-drop' | 'schema-absence' = 'schema-drop';
         try {
           // The generated UUID is owned by this call, including an ambiguous
           // CREATE acknowledgement. Never target another schema or search_path.
           await admin.unsafe(`drop schema if exists "${schema}" cascade`);
+          stage = 'schema-absence';
           const [row] = await admin<
             { absent: boolean }[]
           >`select to_regnamespace(${schema}) is null as absent`;
           proof.schemaRemoved = row?.absent === true;
-        } catch {
-          /* Failed DROP/confirmation is an explicit unknown cleanup. */
+          if (!proof.schemaRemoved) recordFailure(stage);
+        } catch (error) {
+          recordFailure(stage, error);
         }
       }
       try {
         await admin?.end({ timeout: 5 });
         proof.adminClosed = true;
-      } catch {
-        /* Retain uncertainty. */
+      } catch (error) {
+        recordFailure('admin-close', error);
+      }
+      if (databaseName && databaseAdmin) {
+        proof.isolatedDatabaseRemoved = false;
+        try {
+          if (proof.databaseClosed && proof.adminClosed) {
+            await databaseAdmin.unsafe(
+              `drop database if exists "${databaseName}"`,
+            );
+            const [row] = await databaseAdmin<
+              { absent: boolean }[]
+            >`select not exists
+              (select 1 from pg_database where datname=${databaseName}) as absent`;
+            proof.isolatedDatabaseRemoved = row?.absent === true;
+            if (!proof.isolatedDatabaseRemoved)
+              recordFailure('isolated-database-drop');
+          }
+        } catch (error) {
+          recordFailure('isolated-database-drop', error);
+        }
+        try {
+          await databaseAdmin.end({ timeout: 5 });
+        } catch (error) {
+          proof.adminClosed = false;
+          recordFailure('admin-close', error);
+        }
       }
       if (storageRoot && proof.databaseClosed) {
         try {
@@ -150,7 +214,9 @@ export async function createRuntimeFixtureDatabase(
               throw error;
             },
           );
-        } catch {
+          if (!proof.storageRemoved) recordFailure('storage-removal');
+        } catch (error) {
+          recordFailure('storage-removal', error);
           proof.storageRemoved = false;
         }
       }
@@ -159,6 +225,18 @@ export async function createRuntimeFixtureDatabase(
       return proof;
     })());
   try {
+    if (databaseName) {
+      databaseAdmin = postgres(url.toString(), {
+        max: 1,
+        onnotice: () => {},
+        connect_timeout: 5,
+        connection: { application_name: schema, statement_timeout: 10_000 },
+      });
+      await databaseAdmin.unsafe(
+        `create database "${databaseName}" template template0`,
+      );
+      url.pathname = `/${databaseName}`;
+    }
     admin = postgres(url.toString(), {
       max: 1,
       onnotice: () => {},
@@ -228,13 +306,15 @@ export async function createRuntimeFixtureDatabase(
     return {
       db,
       storageRoot,
+      ...(options.ownDatabase && { databaseUrl: url.toString() }),
       async close() {
         const proof = await dispose();
         if (
           !proof.schemaRemoved ||
           !proof.storageRemoved ||
           !proof.databaseClosed ||
-          !proof.adminClosed
+          !proof.adminClosed ||
+          proof.isolatedDatabaseRemoved === false
         )
           throw new RuntimeFixtureCleanupError(proof);
         return proof;

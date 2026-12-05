@@ -1139,7 +1139,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           }
           const running = dispatch();
           void running.catch(() => {});
-          let result;
           try {
             const pid = await Promise.race([
               held.promise,
@@ -1147,19 +1146,26 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 throw Error('Missing Run lock holder');
               }),
             ]);
-            await vi.waitFor(async () => {
-              const [waiting] = await db`select pid from pg_stat_activity
-                where ${pid}=any(pg_blocking_pids(pid)) and query like '%select execution_spec from allrice_runs%'`;
-              expect(waiting).toBeDefined();
-            });
+            // The fixture keeps the exact Run row locked until its validation
+            // read is observed, including on a loaded PostgreSQL runner.
+            await expect
+              .poll(
+                () => db`select pid from pg_stat_activity
+                  where datname=current_database() and wait_event_type='Lock'
+                    and ${pid}=any(pg_blocking_pids(pid))
+                    and query like '%select execution_spec from allrice_runs%'`,
+                { timeout: 5_000, interval: 50 },
+              )
+              .toHaveLength(1);
           } finally {
             release.resolve();
-            await writer;
-            result = (await running) as {
-              reportId: string;
-              screenshotId: string;
-            };
+            await Promise.allSettled([writer, running]);
           }
+          await writer;
+          const result = (await running) as {
+            reportId: string;
+            screenshotId: string;
+          };
           expect(
             await readArtifactBrowserVerification(
               {
