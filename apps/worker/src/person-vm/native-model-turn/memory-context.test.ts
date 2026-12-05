@@ -241,8 +241,9 @@ it.each([true, undefined] as const)(
   async (scheduledOnly) => {
     const f = fixture();
     delete f.entry.memoryEvidence;
-    const withConfirmedMemory =
-      vi.fn<NativeModelBusinessAdmission['withConfirmedMemory']>();
+    const withConfirmedMemory = vi.fn((): never => {
+      throw Error('Unexpected confirmed memory read');
+    });
     f.entry.business = { withConfirmedMemory } as NativeModelBusinessAdmission;
     const call = {
       ...f.call,

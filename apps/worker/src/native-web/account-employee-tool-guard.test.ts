@@ -213,7 +213,7 @@ it.each(['schedule', 'human'] as const)(
             kind: 'schedule',
             form: 'notice',
             summary: 'Scheduled check',
-          } as ReturnType<typeof createUserMessage>['source'],
+          } as unknown as ReturnType<typeof createUserMessage>['source'],
           content: [{ type: 'text', text: 'Scheduled check' }],
         });
       }
