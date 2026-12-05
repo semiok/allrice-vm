@@ -292,6 +292,17 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   }
 }
 
+function recordTerminalFailure(leg: Leg) {
+  const { sample } = leg;
+  const nativeError = leg.measurement?.attempt.error;
+  const taskState = sample.a4?.state;
+  if (nativeError || taskState === 'failed' || taskState === 'cancelled') {
+    sample.status = 'failed';
+    sample.failure ??= nativeError ?? 'a4-' + taskState;
+    leg.failedAtMonoMs ??= monoMs();
+  }
+}
+
 function finalizeLeg(
   leg: Leg,
   provider: ProviderFixture,
@@ -326,19 +337,13 @@ function finalizeLeg(
           stage === 'guest.inbox.accepted' && id === requestId,
       )?.atMonoMs;
     }
-    const nativeError = leg.measurement?.attempt.error;
-    const taskState = sample.a4?.state;
     if (
       options.scenario === 'schedule-create' &&
       sample.browser?.foreground &&
       sample.browser.nativeTurnBound
     )
       sample.schedule = sample.browser.schedule;
-    if (nativeError || taskState === 'failed' || taskState === 'cancelled') {
-      sample.status = 'failed';
-      sample.failure ??= nativeError ?? 'a4-' + taskState;
-      leg.failedAtMonoMs ??= monoMs();
-    }
+    recordTerminalFailure(leg);
     const attempt = sample.provider[0];
     const scheduled = options.scenario === 'schedule-create';
     const evidence = sample.schedule;
@@ -896,7 +901,10 @@ async function run(options: Options, signal: AbortSignal) {
           sample.browser = measurement?.snapshot() ?? sample.browser;
         const overlap =
           prepared && overlappingSubmissions(legs.map(({ sample }) => sample));
-        for (const { sample } of legs) {
+        for (const leg of legs) {
+          const { sample } = leg;
+          // Native/A4 failures are already known even if wire capture stalls.
+          recordTerminalFailure(leg);
           clocks.set(engine + ':' + sample.trace, clockBridge());
           sample.concurrentSubmissions = overlap;
           sample.providerDisconnectedMonoMs = droppedAt;
