@@ -60,6 +60,16 @@ function incomplete(cause?: unknown): never {
   throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
 }
 
+function stockInspectionError(cause: unknown, signal: AbortSignal): unknown {
+  if (cause instanceof PersonVmError && cause.code === 'CLEANUP_INCOMPLETE') {
+    // A read rejected before any stock mutation can be retried after repair.
+    // Preserve the deadline and leave physical/SQL cleanup to its owner.
+    signal.throwIfAborted();
+    return new Error('Disk pool inventory could not be verified', { cause });
+  }
+  return cause;
+}
+
 /** A historical owner blocks a replacement before any new disk work starts. */
 export class DiskPoolPredecessorUnverified extends PersonVmError {
   constructor() {
@@ -353,9 +363,13 @@ export class PersonVmDiskPool {
   private async capacity(
     signal: AbortSignal,
     options: PersonVmDiskPoolOptions,
-    readLedger = (current: AbortSignal) => this.ledger.read(current),
+    beforeReservation = false,
   ) {
-    let { slots } = await readLedger(signal);
+    const readLedger = () =>
+      beforeReservation
+        ? this.readStockLedger(signal)
+        : this.ledger.read(signal);
+    let { slots } = await readLedger();
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const inventory = slots.flatMap(({ entry }) =>
         !entry || vacant(entry)
@@ -374,11 +388,12 @@ export class PersonVmDiskPool {
       let mismatch: unknown;
       try {
         measured = await options.platform.readCapacity(inventory, signal);
-      } catch (error) {
-        if (!(error instanceof DiskPoolInventoryMismatch)) throw error;
-        mismatch = error;
+      } catch (cause) {
+        if (!(cause instanceof DiskPoolInventoryMismatch))
+          throw beforeReservation ? stockInspectionError(cause, signal) : cause;
+        mismatch = cause;
       }
-      const latest = (await readLedger(signal)).slots;
+      const latest = (await readLedger()).slots;
       if (
         latest.every((slot, index) => slot.revision === slots[index]?.revision)
       ) {
@@ -688,16 +703,7 @@ export class PersonVmDiskPool {
     try {
       return await this.ledger.read(signal);
     } catch (cause) {
-      if (
-        !signal.aborted &&
-        cause instanceof PersonVmError &&
-        cause.code === 'CLEANUP_INCOMPLETE'
-      ) {
-        // Stock inspection can be retried. SQL release and physical cleanup
-        // are separately reported by the operations that own those resources.
-        throw new Error('Disk pool ledger could not be verified', { cause });
-      }
-      throw cause;
+      throw stockInspectionError(cause, signal);
     }
   }
 
@@ -731,9 +737,7 @@ export class PersonVmDiskPool {
         const active = fill.signal;
         const foregroundStarting = async () =>
           this.foreground > 0 || (await fill.foregroundStarting());
-        const readLedger = (current: AbortSignal) =>
-          this.readStockLedger(current);
-        const snapshot = await readLedger(active);
+        const snapshot = await this.readStockLedger(active);
         if (snapshot.slots.some(({ entry }) => unsettledFill(entry))) {
           this.observe({ event: 'interrupted-fill' });
           return 'retry';
@@ -746,7 +750,7 @@ export class PersonVmDiskPool {
         );
         const capacity =
           options.targetReadyDisks !== undefined && ready.length
-            ? await this.capacity(active, options, readLedger)
+            ? await this.capacity(active, options, true)
             : undefined;
         if (
           capacity &&
@@ -796,7 +800,7 @@ export class PersonVmDiskPool {
           }
           const initial =
             (!retire && capacity) ||
-            (await this.capacity(active, options, readLedger));
+            (await this.capacity(active, options, true));
           if (
             initial.availableBytes <
             options.minimumFreeBytes + options.reserveBytes
@@ -814,7 +818,7 @@ export class PersonVmDiskPool {
           active,
           async (lock) => {
             if (this.foreground) return null;
-            const { slots } = await readLedger(lock.signal);
+            const { slots } = await this.readStockLedger(lock.signal);
             if (this.foreground) return null;
             if (slots.some(({ entry }) => unsettledFill(entry))) {
               this.observe({ event: 'interrupted-fill' });

@@ -151,7 +151,7 @@ export function startProductionAccountDiskPoolRefill(input: {
     wake?.();
   }
   const work = (async () => {
-    while (!signal.aborted) {
+    while (!signal.aborted && !pauseCleanupFailure) {
       if (paused || !requested) {
         await park();
         continue;
@@ -193,8 +193,13 @@ export function startProductionAccountDiskPoolRefill(input: {
         const settled = await input
           .checkRefillSettled(wait)
           .catch((error: unknown) => {
-            if (vmError(error, 'CLEANUP_INCOMPLETE'))
+            if (
+              vmError(error, 'CLEANUP_INCOMPLETE') &&
+              !(wait.aborted && error === wait.reason)
+            ) {
               pauseCleanupFailure = { error };
+              wake?.();
+            }
             throw error;
           });
         if (!settled) throw new PersonVmError('CLEANUP_INCOMPLETE');

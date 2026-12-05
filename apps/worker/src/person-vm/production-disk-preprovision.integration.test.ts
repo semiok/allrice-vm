@@ -17,6 +17,7 @@ import {
   readPersonVmDiskPreparationTarget,
 } from '@allrice/database';
 import {
+  PersonVmError,
   PersonVmDiskPool,
   PostgresPersonVmStore,
   type PersonVmDiskPoolOptions,
@@ -35,6 +36,7 @@ import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.ts';
 import { DiskPoolLedger } from '../../../../packages/person-vm/src/disk-pool-ledger.ts';
+import { DiskPoolInventoryMismatch } from '../../../../packages/person-vm/src/disk-pool-platform.ts';
 import {
   startProductionAccountDiskPoolRefill,
   startProductionDiskPreprovision,
@@ -461,9 +463,41 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         observe,
       });
       const directory = join(root, '.preprovision-ledger');
+      const finishRead = deferred();
       try {
         await owner.pause(signal);
         await chmod(directory, 0o755);
+        const readRejected = deferred();
+        const realRead = DiskPoolLedger.prototype.read;
+        const read = vi
+          .spyOn(DiskPoolLedger.prototype, 'read')
+          .mockImplementationOnce(async function (
+            this: DiskPoolLedger,
+            active,
+          ) {
+            try {
+              return await realRead.call(this, active);
+            } catch (error) {
+              // Return the actual filesystem error after the caller's deadline.
+              readRejected.resolve();
+              await finishRead.promise;
+              throw error;
+            }
+          });
+        try {
+          const wait = new AbortController();
+          const deadline = new DOMException(
+            'Maintenance expired',
+            'TimeoutError',
+          );
+          const pause = owner.pause(wait.signal);
+          await readRejected.promise;
+          wait.abort(deadline);
+          await expect(pause).rejects.toBe(deadline);
+        } finally {
+          finishRead.resolve();
+          read.mockRestore();
+        }
         await expect(owner.pause(signal)).rejects.toMatchObject({
           cause: { code: 'CLEANUP_INCOMPLETE' },
         });
@@ -483,6 +517,61 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it.each(['repairable', 'untracked'] as const)(
+    'does not mutate ready stock when the pre-reservation capacity check finds %s inventory',
+    async (kind) => {
+      const { root, signal, platform, files, createPool, ledger } =
+        await stockPoolFixture();
+      const pool = createPool();
+      let owner:
+        ReturnType<typeof startProductionAccountDiskPoolRefill> | undefined;
+      try {
+        await expect(pool.refill(signal)).resolves.toBe('continue');
+        const { slots } = await ledger.read(signal);
+        const cause =
+          kind === 'repairable'
+            ? new PersonVmError('CLEANUP_INCOMPLETE')
+            : new DiskPoolInventoryMismatch();
+        platform.readCapacity.mockRejectedValueOnce(cause);
+        const observe = vi.fn();
+        owner = startProductionAccountDiskPoolRefill({
+          lifetime: signal,
+          refill: (signal) => pool.refill(signal),
+          inForeground: (work) => pool.inForeground(work),
+          checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
+          observe,
+        });
+        await vi.waitFor(
+          () =>
+            expect(observe).toHaveBeenCalledExactlyOnceWith(
+              kind === 'repairable' ? 'prepare-failed' : 'cleanup-incomplete',
+            ),
+          poll,
+        );
+        if (kind === 'repairable') {
+          await expect(owner.pause(signal)).resolves.toBeUndefined();
+        } else {
+          await expect(owner.pause(signal)).rejects.toMatchObject({
+            code: 'CLEANUP_INCOMPLETE',
+            cause,
+          });
+        }
+        expect(await ledger.read(signal)).toMatchObject({ slots });
+        expect([...files]).toEqual([slots[0]?.entry?.ref]);
+      } finally {
+        try {
+          if (kind === 'untracked' && owner)
+            await expect(owner.close()).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+            });
+          else await owner?.close();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
 
   async function backends(peer: Peer) {
     if (peer.backendPid === undefined) return [];

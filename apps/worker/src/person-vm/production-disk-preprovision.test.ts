@@ -234,6 +234,31 @@ it('joins the previous probe before a retry can confirm another maintenance paus
   }
 });
 
+it('does not start another stock refill after a probe reports unconfirmed SQL cleanup', async () => {
+  const failure = new PersonVmError('CLEANUP_INCOMPLETE');
+  const refill = vi.fn(async () => 'settled' as const);
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    inForeground,
+    checkRefillSettled: async () => {
+      throw failure;
+    },
+    observe: vi.fn(),
+  });
+  try {
+    const signal = new AbortController().signal;
+    await expect(owner.pause(signal)).rejects.toBe(failure);
+    owner.resume();
+    owner.requestRefill();
+    await turn();
+    expect(refill).toHaveBeenCalledOnce();
+    await expect(owner.pause(signal)).rejects.toBe(failure);
+  } finally {
+    await expect(owner.close()).rejects.toBe(failure);
+  }
+});
+
 it('surfaces both refill and verification cleanup failures on close after a timed-out pause', async () => {
   const checking = latch();
   const releaseCheck = latch();
