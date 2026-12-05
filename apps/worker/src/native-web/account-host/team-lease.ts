@@ -314,25 +314,29 @@ export async function streamAccountToolGrants(
           const delegated = await readActiveDelegationTask(tx, binding);
           check();
           const delegationActive = delegated !== undefined;
-          const team = await tx
-            .savepoint((read) => readTeamTaskPluginGrant(read, binding, true))
-            .catch(optionalProjection);
+          const project = <T>(read: (source: typeof tx) => Promise<T>) =>
+            tx
+              .savepoint((source) => {
+                check();
+                return read(source);
+              })
+              .catch(optionalProjection);
+          const team = await project((read) =>
+            readTeamTaskPluginGrant(read, binding, true),
+          );
           check();
           const subagent = delegationActive
             ? null
-            : await tx
-                .savepoint((read) =>
-                  readSubagentPluginGrant(read, binding, 'bounded', locked),
-                )
-                .catch(optionalProjection);
+            : await project((read) =>
+                readSubagentPluginGrant(read, binding, 'bounded', locked),
+              );
           check();
           // Cold clients recover legacy report origins in this opening
           // snapshot under the same Host pin used for their grants.
           const returnNotices = initialized
             ? undefined
-            : await tx
-                .savepoint(
-                  (read) => read<TeamReturnNotice[]>`
+            : await project(
+                (read) => read<TeamReturnNotice[]>`
                     select request_id as "requestId", native_message_id as "messageId"
                     from allrice_d_entry_task_queue
                     where person_id=${binding.personId} and organization_id=${binding.organizationId}
@@ -344,8 +348,8 @@ export async function streamAccountToolGrants(
                       and native_message_id is not null
                       and request_id ~ '^[a-f0-9]{64}$'
                     order by position desc limit ${accountTeamReturnNoticeLimit + 1}`,
-                )
-                .catch(optionalProjection);
+              );
+          check();
           // An observer that stops refreshing must not leave a usable
           // positive proof beyond its last active window.
           const expiresAt = Math.min(began + accountToolLeaseMs, activeUntil);

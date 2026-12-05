@@ -201,7 +201,7 @@ export async function assertDEntryAccountHostReader(
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  await assertDEntryCutoverAdmission(tx, 'account');
+  await assertDEntryCutoverAdmission(tx, 'account', signal);
   signal?.throwIfAborted();
   await lockAccountHostAuthority(tx, key, false, jobId, signal);
 }

@@ -60,9 +60,12 @@ function matches(
 export async function assertDEntryCutoverAdmission(
   tx: Sql | TransactionSql,
   lane: 'legacy' | 'account',
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const [lease] = await tx<{ locked: boolean }[]>`
     select pg_try_advisory_xact_lock_shared(${lockClass}::int,${lockObject}::int) locked`;
+  signal?.throwIfAborted();
   if (!lease?.locked) return deny();
   const current = await read(tx);
   if (lane === 'legacy' ? current !== null : current?.state !== 'new-open')

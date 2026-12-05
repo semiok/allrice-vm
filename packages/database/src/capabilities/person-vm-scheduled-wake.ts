@@ -182,7 +182,7 @@ async function readWakeRosterEntries(
     signal?.throwIfAborted();
     if (deployments.some(({ active }) => !active)) return null;
   }
-  const policy = await readDEntryReleasePolicy(tx, Boolean(lock));
+  const policy = await readDEntryReleasePolicy(tx, Boolean(lock), signal);
   signal?.throwIfAborted();
   if (!ids.length && !hasDEntryPersonRelease(policy, binding)) return null;
   const entries = rows
