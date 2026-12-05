@@ -133,6 +133,7 @@ export interface StageAAccountControlPort {
     host: DEntryAccountHostKey,
     jobId: string,
     signal: AbortSignal,
+    options?: { shortRead: true },
   ): Promise<StageAAccountGuestControl | null>;
   abandonUnlaunched?(host: DEntryAccountHostKey): void;
   retireAfterJobJoin?(
@@ -303,8 +304,9 @@ export function createStageAAccountRuntime(input: {
     host: DEntryAccountHostKey,
     jobId: string,
     signal: AbortSignal,
+    options?: { shortRead: true },
   ) {
-    const port = await input.control.get(host, jobId, signal);
+    const port = await input.control.get(host, jobId, signal, options);
     signal.throwIfAborted();
     return port &&
       sameDEntryAccountHost(port.host, host) &&
@@ -721,8 +723,11 @@ export function createStageAAccountRuntime(input: {
     )
       return unavailable();
     if (busy) throw busy;
-    const port = await exactControl(row.key, row.jobId, signal);
-    return port ?? unavailable();
+    const port = await exactControl(row.key, row.jobId, signal, {
+      shortRead: true,
+    });
+    signal.throwIfAborted();
+    return port && !port.revoked?.aborted ? port : unavailable();
   }
 
   const runtime: PersonVmRuntimePort = {

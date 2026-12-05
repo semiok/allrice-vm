@@ -141,6 +141,33 @@ suite('production account idle ownership', () => {
         workspaceId,
       });
       if (!context) throw Error('Missing fixture login');
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [
+            {
+              organizationId: context.organizationId,
+              personId: context.actor.id,
+            },
+          ],
+        })})`;
+      const employee = await createEmployeeInstance(context, {
+        workspaceId,
+        expectedOwnerId: context.actor.id,
+        requestId: randomUUID(),
+        profile: { name: 'Workbench read fixture' },
+      });
+      const employeeInstanceId = employee.id;
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId,
+          employeeInstanceId,
+          title: 'Workbench read fixture',
+        },
+        { executionGeneration: '4.0' },
+      );
       const vmStore = new AccountUpgradeVmStore(() =>
         openAccountPhysicalSql(trusted),
       );
@@ -156,31 +183,6 @@ suite('production account idle ownership', () => {
       const jobId = randomUUID();
       await accounts.registerJob(host, jobId);
       await accounts.publishReady(host);
-
-      await db`insert into allrice_settings(scope_type,key,value)
-        values ('system',${dEntryReleasePolicyKey},${db.json({
-          revision: randomUUID(),
-          defaultGeneration: '3.x',
-          selections: [
-            { organizationId: host.organizationId, personId: host.personId },
-          ],
-        })})`;
-      const employee = await createEmployeeInstance(context, {
-        workspaceId,
-        expectedOwnerId: host.personId,
-        requestId: randomUUID(),
-        profile: { name: 'Workbench read fixture' },
-      });
-      const employeeInstanceId = employee.id;
-      const thread = await createChatSession(
-        context,
-        {
-          workspaceId,
-          employeeInstanceId,
-          title: 'Workbench read fixture',
-        },
-        { executionGeneration: '4.0' },
-      );
       const selection = {
         workspaceId,
         employeeInstanceId,
@@ -276,7 +278,11 @@ suite('production account idle ownership', () => {
         input,
         { entries, uploads },
         native,
-        inbox,
+        // This read fixture does not dispatch tasks or start a PG LISTEN feed.
+        {
+          taskRuntime: () =>
+            ({ prompt: unexpected }) as ReturnType<typeof inbox.taskRuntime>,
+        },
         control,
       );
       const assembly = createStageAAccountRuntime({
@@ -363,13 +369,10 @@ suite('production account idle ownership', () => {
           controlNewTcp: 0,
         });
 
-        // Positive control: an ordinary call without a lifecycle and a
-        // frozen call with one each open and close an exclusive connection.
+        // The lifecycle caller and the frozen sample still own their sockets.
         const beforeDedicated = opened;
         const beforeClose = closed;
-        await expect(readers.vm.read(host.personId)).resolves.toMatchObject(
-          binding,
-        );
+        await expect(control.get(host, jobId, signal)).resolves.toBe(guest);
         expect(opened - beforeDedicated).toBe(1);
         await sampleAccountUpgrade(signal, async () => {
           await expect(
@@ -422,6 +425,7 @@ suite('production account idle ownership', () => {
           await release.promise;
         });
         void blocker.catch(locked.reject);
+        const checks: Promise<unknown>[] = [];
         try {
           const blockerPid = await locked.promise;
           const waiting = () => db`select pid from pg_stat_activity
@@ -430,9 +434,13 @@ suite('production account idle ownership', () => {
             const caller = new AbortController();
             const cancelled = Error('workbench read cancelled');
             const closedBefore = closed;
-            const result = check(caller.signal).catch(
-              (error: unknown) => error,
-            );
+            let settled = false;
+            const result = check(caller.signal)
+              .catch((error: unknown) => error)
+              .finally(() => {
+                settled = true;
+              });
+            checks.push(result);
             try {
               await vi.waitFor(
                 async () => {
@@ -441,6 +449,7 @@ suite('production account idle ownership', () => {
                 { interval: 10 },
               );
               caller.abort(cancelled);
+              await vi.waitFor(() => expect(settled).toBe(true));
               await expect(result).resolves.toBe(cancelled);
               await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
               await vi.waitFor(async () =>
@@ -448,12 +457,11 @@ suite('production account idle ownership', () => {
               );
             } finally {
               caller.abort(cancelled);
-              await result;
             }
           }
         } finally {
           release.resolve();
-          await blocker;
+          await Promise.all([blocker, ...checks]);
         }
         expect(await checkControl(signal)).toBe(guest);
         await revokeSession(login.token);
@@ -498,7 +506,31 @@ suite('production account idle ownership', () => {
           await checked;
           reads.mockRestore();
         }
+
+        const nextOwner = new AbortController();
+        entry.guest = { ...guest, revoked: nextOwner.signal };
+        const get = control.get;
+        const calls = vi
+          .spyOn(control, 'get')
+          .mockImplementationOnce(async (...args) => {
+            const port = await get(...args);
+            expect(port).toBe(entry.guest);
+            // Let exactControl accept the Guest before runningControl resumes.
+            queueMicrotask(() =>
+              queueMicrotask(() => nextOwner.abort(revoked)),
+            );
+            return port;
+          });
+        try {
+          await expect(checkControl(vmSignal())).rejects.toMatchObject({
+            code: 'RUNTIME_NOT_READY',
+          });
+          expect(nextOwner.signal.aborted).toBe(true);
+        } finally {
+          calls.mockRestore();
+        }
       } finally {
+        ownerRevoked.abort();
         stop.abort();
         await Promise.all([
           workbench.close(),

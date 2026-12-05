@@ -626,7 +626,7 @@ export function createAccountHostLifecycle(
           previousOwners.delete(host.personId);
       }
     },
-    async get(host, jobId, signal) {
+    async get(host, jobId, signal, options) {
       const entry = entries.get(host.personId);
       if (
         !entry ||
@@ -641,7 +641,7 @@ export function createAccountHostLifecycle(
           requestAttachment(entry, entry.job);
         return null;
       }
-      await assertExact(entry, signal, true, undefined, { shortRead: true });
+      await assertExact(entry, signal, true, undefined, options);
       return entry.guest === guest && !guest.revoked?.aborted ? guest : null;
     },
     async readIdleSample(host, signal, frozen) {
