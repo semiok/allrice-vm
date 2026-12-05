@@ -1643,7 +1643,8 @@ function BrandMediaWorkspaceContent({
         {inArticle &&
           article &&
           run.state === 'conflict' &&
-          run.draft &&
+          (run.input.operation === 'draft' ||
+            run.input.operation === 'rewrite') &&
           brandMediaAiArticle(run) === article.id && (
             <BrandMediaAiHistory
               articleId={article.id}
