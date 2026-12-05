@@ -5,8 +5,19 @@ import { createHash } from 'node:crypto';
 export const engines = ['native-dsh', 'allrice'] as const;
 export type Engine = (typeof engines)[number];
 export type Phase = 'warmup' | 'measure';
-export type Case = 'chat-short' | 'chat-normal';
+export type Case = 'chat-short' | 'chat-normal' | 'schedule-create';
 export type Heat = 'warm' | 'cold';
+export type Probe = 'heavy' | 'light';
+
+export const schedule = {
+  tool: 'schedule_create',
+  title: '复核样本清单',
+  prompt: '请复核这轮隔离测速的样本清单。',
+  delaySeconds: 7200,
+  userPrompt:
+    '请在两小时后提醒我复核这轮隔离测速的样本清单，标题为“复核样本清单”。',
+  reply: '已安排两小时后的提醒。',
+} as const;
 
 export class BenchError extends Error {
   constructor(readonly code: string) {
@@ -77,6 +88,7 @@ export function optionsFrom(args: string[]): {
   engine: Engine | 'paired';
   scenario: Case;
   heat: Heat;
+  probe: Probe;
   out: string;
   personVmTemplate?: string;
   browser?: string;
@@ -93,6 +105,7 @@ export function optionsFrom(args: string[]): {
       engine: { type: 'string', default: 'paired' },
       case: { type: 'string', default: 'chat-short' },
       heat: { type: 'string', default: 'warm' },
+      probe: { type: 'string', default: 'heavy' },
       runs: { type: 'string', default: '3' },
       warmup: { type: 'string', default: '1' },
       concurrency: { type: 'string', default: '1' },
@@ -104,17 +117,20 @@ export function optionsFrom(args: string[]): {
       'pg-bin': { type: 'string' },
     },
   });
-  const { engine, case: scenario, heat, out, browser } = values;
+  const { engine, case: scenario, heat, probe, out, browser } = values;
   const personVmTemplate = values['person-vm-template'];
   check(
     engine === 'paired' || engine === 'native-dsh' || engine === 'allrice',
     'invalid-engine',
   );
   check(
-    scenario === 'chat-short' || scenario === 'chat-normal',
+    scenario === 'chat-short' ||
+      scenario === 'chat-normal' ||
+      scenario === 'schedule-create',
     'invalid-case',
   );
   check(heat === 'warm' || heat === 'cold', 'invalid-heat');
+  check(probe === 'heavy' || probe === 'light', 'invalid-probe');
   check(
     out &&
       [out, personVmTemplate, browser, values['pg-bin']].every(
@@ -137,6 +153,7 @@ export function optionsFrom(args: string[]): {
     engine,
     scenario,
     heat,
+    probe,
     out,
     personVmTemplate,
     browser,
@@ -202,11 +219,37 @@ export function* batches(options: Options) {
   }
 }
 
-export function promptFor(scenario: Case, trace: string) {
+export function scheduleDelay(options: Options) {
+  // Include both engines, serial root preparation, observe/drain and two
+  // verification reads per sample. The reminder must outlive the test plan.
+  const legs =
+    (options.warmup + options.runs) *
+    options.concurrency.length *
+    (options.engine === 'paired' ? 2 : 1);
+  const seconds = 600 + legs * (180 + (options.timeoutMs / 1000) * 4);
+  return Math.max(schedule.delaySeconds, Math.ceil(seconds / 3600) * 3600);
+}
+
+const hours = (seconds: number) =>
+  seconds === schedule.delaySeconds ? '两' : String(seconds / 3600);
+export const scheduleReply = (seconds: number) =>
+  '已安排' + hours(seconds) + '小时后的提醒。';
+
+export function promptFor(
+  scenario: Case,
+  trace: string,
+  seconds = schedule.delaySeconds as number,
+) {
   check(tracePattern.test(trace), 'invalid-trace');
   const text =
-    scenario === 'chat-short'
-      ? '请用简短的一段话说明如何整理一次会议的纪要。'
-      : '请用三段话说明如何整理一次会议的纪要，覆盖议题、结论和负责人，并保留需要在下次会议核对的事项。';
+    scenario === 'schedule-create'
+      ? '请在' +
+        hours(seconds) +
+        '小时后提醒我复核这轮隔离测速的样本清单，标题为“' +
+        schedule.title +
+        '”。'
+      : scenario === 'chat-short'
+        ? '请用简短的一段话说明如何整理一次会议的纪要。'
+        : '请用三段话说明如何整理一次会议的纪要，覆盖议题、结论和负责人，并保留需要在下次会议核对的事项。';
   return 'B42-' + trace + ' ' + text;
 }
