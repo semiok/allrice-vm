@@ -679,6 +679,17 @@ export function createAccountAntCollab(
     };
   }
 
+  function checkReadyReturnPreference(
+    rootId: string,
+    epoch: string,
+    signal: AbortSignal,
+  ) {
+    AbortSignal.any([active.signal, signal]).throwIfAborted();
+    if (!store?.available() || isUnknown(epoch) || saving.has(epoch))
+      return null;
+    return returnPreference(rootId, epoch);
+  }
+
   async function readReturnPreference(
     rootId: string,
     epoch: string,
@@ -943,6 +954,7 @@ export function createAccountAntCollab(
   return {
     read,
     readReturnPreference,
+    checkReadyReturnPreference,
     allowsReturnHistory(agent: Agent, epoch: string, revision: number) {
       const root = rootOf(agent);
       return (

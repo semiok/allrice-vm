@@ -339,6 +339,10 @@ export function createMeteredTransport(options: {
   requireCompleteBody?: boolean;
   signal: AbortSignal;
   assertCurrent(signal: AbortSignal): Promise<void>;
+  withFirstWritePreparation?(
+    signal: AbortSignal,
+    send: () => Promise<void>,
+  ): Promise<void>;
   withScheduledDispatch?(
     signal: AbortSignal,
     dispatch: (
@@ -860,6 +864,52 @@ export function createMeteredTransport(options: {
                 dispatchRetryBudgets.run(observeRetryBudget, () =>
                   options.withContextCurrent!(...args),
                 );
+              const dispatchFirst = async () => {
+                if (goalWrite) {
+                  if (!options.withGoalFirstWrite)
+                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                  // Acquire A3/A4 before route and reference policy locks.
+                  await options.withGoalFirstWrite(
+                    wireSignal,
+                    (active, tx, assertLoginCurrent) =>
+                      withContext(
+                        active,
+                        authority,
+                        (_transaction, assertAccountLogin) =>
+                          writeFirst(active, () => {
+                            assertLoginCurrent();
+                            assertAccountLogin?.();
+                          }),
+                        tx,
+                      ),
+                  );
+                } else {
+                  await withContext(
+                    wireSignal,
+                    authority,
+                    (transaction, assertLoginCurrent) => {
+                      if (!scheduledWrite)
+                        return writeFirst(wireSignal, assertLoginCurrent);
+                      if (!options.withScheduledDispatch)
+                        throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                      return options.withScheduledDispatch(
+                        wireSignal,
+                        (active, assertScheduledCurrent) =>
+                          writeFirst(
+                            active,
+                            assertScheduledCurrent
+                              ? () => {
+                                  assertLoginCurrent?.();
+                                  assertScheduledCurrent();
+                                }
+                              : assertLoginCurrent,
+                          ),
+                        transaction,
+                      );
+                    },
+                  );
+                }
+              };
               for (let retried = false; ; retried = true) {
                 wireSignal.throwIfAborted();
                 retryBudget?.assertCurrent();
@@ -868,50 +918,12 @@ export function createMeteredTransport(options: {
                 // before dispatch. Each retry attaches only to its own proof.
                 if (observed) await waitForWire(observed, wireSignal);
                 try {
-                  if (goalWrite) {
-                    if (!options.withGoalFirstWrite)
-                      throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                    // Acquire A3/A4 before route and reference policy locks.
-                    await options.withGoalFirstWrite(
+                  if (options.withFirstWritePreparation)
+                    await options.withFirstWritePreparation(
                       wireSignal,
-                      (active, tx, assertLoginCurrent) =>
-                        withContext(
-                          active,
-                          authority,
-                          (_transaction, assertAccountLogin) =>
-                            writeFirst(active, () => {
-                              assertLoginCurrent();
-                              assertAccountLogin?.();
-                            }),
-                          tx,
-                        ),
+                      dispatchFirst,
                     );
-                  } else {
-                    await withContext(
-                      wireSignal,
-                      authority,
-                      (transaction, assertLoginCurrent) => {
-                        if (!scheduledWrite)
-                          return writeFirst(wireSignal, assertLoginCurrent);
-                        if (!options.withScheduledDispatch)
-                          throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                        return options.withScheduledDispatch(
-                          wireSignal,
-                          (active, assertScheduledCurrent) =>
-                            writeFirst(
-                              active,
-                              assertScheduledCurrent
-                                ? () => {
-                                    assertLoginCurrent?.();
-                                    assertScheduledCurrent();
-                                  }
-                                : assertLoginCurrent,
-                            ),
-                          transaction,
-                        );
-                      },
-                    );
-                  }
+                  else await dispatchFirst();
                   break;
                 } catch (error) {
                   // Join a fresh proof after the locked grant rolls back. Once

@@ -447,6 +447,7 @@ export function createAccountHostTaskRuntime(
                   binding,
                   task,
                   readTeamPreference,
+                  preparing,
                 )
               : undefined;
           stage = 'prompt-scope';

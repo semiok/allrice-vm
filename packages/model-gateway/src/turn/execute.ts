@@ -413,6 +413,15 @@ export function createModelTurnHandler(
               waitForModelDelivery: Boolean(ownedDelivery?.deliver),
               retryModelDelivery:
                 ownedDelivery?.retryBeforeDispatch?.bind(ownedDelivery),
+              withFirstWritePreparation: options.authority
+                .withFirstWritePreparation
+                ? (active, send) =>
+                    options.authority.withFirstWritePreparation!(
+                      binding,
+                      active,
+                      send,
+                    )
+                : undefined,
               withScheduledDispatch: options.authority.withScheduledDispatch
                 ? (active, dispatch, transaction) =>
                     options.authority.withScheduledDispatch!(

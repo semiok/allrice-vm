@@ -34,11 +34,14 @@ import {
   type EmployeeInboxTransaction,
 } from './employee-session-authority.js';
 
-export type ReadTeamReturnPreference = (
+type TeamReturnPreferenceRead = (
   nativeSessionId: string,
   grantEpoch: string,
   signal: AbortSignal,
 ) => Promise<unknown>;
+export type ReadTeamReturnPreference = TeamReturnPreferenceRead & {
+  checkReady?: TeamReturnPreferenceRead;
+};
 
 /** Only a committed authority change allows removing a native inbox item. */
 export class AccountTeamReturnRevoked extends DataAccessError {
@@ -77,6 +80,25 @@ export function teamReturnPreferenceMatches(raw: unknown, revision: number) {
   return matchesTeamReturnPreference(state, revision);
 }
 
+/** Reconcile cold or uncertain Guest storage outside the business writer.
+ * The returned value grants nothing. The employee fence checks it anew. */
+export async function warmAccountTeamReturnPreference(
+  binding: DEntryEmployeeSessionBinding,
+  task: DEntryTaskClaim,
+  signal: AbortSignal,
+  readPreference?: ReadTeamReturnPreference,
+) {
+  if (task.input.teamReturnToLead !== true || !readPreference?.checkReady)
+    return;
+  const { grantEpoch } = DEntryTeamReturnAuthorizationSchema.parse(
+    task.input.teamReturnAuthorization,
+  );
+  const preparing = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+  preparing.throwIfAborted();
+  await readPreference(binding.nativeSessionId, grantEpoch, preparing);
+  preparing.throwIfAborted();
+}
+
 /** Check the original preference under the caller's existing Host fence.
  * The same proof governs inbox delivery, native resume and the first model write. */
 export async function assertAccountTeamReturn(
@@ -99,17 +121,17 @@ export async function assertAccountTeamReturn(
   if (!(await lockTeamTaskEmployee(tx, binding)))
     throw new NativePromptReprepare();
   await assertDEntryA2WriteOpen(tx, binding);
-  if (
-    (await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch ||
-    !teamReturnPreferenceMatches(
-      await readPreference(
-        binding.nativeSessionId,
-        proof.grantEpoch,
-        AbortSignal.any([signal, AbortSignal.timeout(500)]),
-      ),
-      proof.preferenceRevision,
-    )
-  )
+  if ((await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch)
+    throw new AccountTeamReturnRevoked();
+  const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+  const preference = await (readPreference.checkReady ?? readPreference)(
+    binding.nativeSessionId,
+    proof.grantEpoch,
+    checking,
+  );
+  checking.throwIfAborted();
+  if (preference === null) throw new NativePromptReprepare();
+  if (!teamReturnPreferenceMatches(preference, proof.preferenceRevision))
     throw new AccountTeamReturnRevoked();
 
   const issuer = DEntryDelegationOriginSchema.parse(task.input.delegation);
@@ -441,7 +463,15 @@ export async function prepareAccountTeamReturn(
   binding: DEntryEmployeeSessionBinding,
   task: DEntryTaskClaim,
   readPreference: ReadTeamReturnPreference,
+  preparing?: AbortSignal,
 ) {
+  if (preparing)
+    await warmAccountTeamReturnPreference(
+      binding,
+      task,
+      preparing,
+      readPreference,
+    );
   const report = await withInboxAuthority((signal, tx) =>
     sealAccountTeamReturn(tx, host, binding, task, signal, readPreference),
   );

@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import {
   isRecurringScheduleRecord,
   renderRecurringReminderBatchFraming,
@@ -11,6 +13,7 @@ import type {
   NativeScheduledMessage,
   NativeWebOwner,
 } from '../native-web/owner.js';
+import { AccountAuthorityLeaseBusy } from './model-authorization/authority-read.js';
 
 function deny(): never {
   throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -23,7 +26,7 @@ export function checkScheduledDelivery(
   catalog: readonly ScheduleCatalogEntry[],
   sessionId: string,
   messages: readonly NativeScheduledMessage[],
-  history = new Map<string, ScheduleDeliveryRecord>(),
+  history: ReadonlyMap<string, ScheduleDeliveryRecord> = new Map(),
 ) {
   const tasks = new Map(catalog.map((entry) => [String(entry.id), entry]));
   if (tasks.size !== catalog.length || messages.length === 0) return deny();
@@ -68,17 +71,35 @@ export function checkScheduledDelivery(
   return !pending;
 }
 
+type ReadHistory = (
+  id: string,
+  messageId: string,
+  active: AbortSignal,
+) => Promise<ScheduleDeliveryRecord | undefined>;
+
+async function readDeliveryHistory(
+  messages: readonly NativeScheduledMessage[],
+  active: AbortSignal,
+  read: ReadHistory,
+) {
+  const history = new Map<string, ScheduleDeliveryRecord>();
+  for (const { messageId, scheduleIds } of messages)
+    for (const id of scheduleIds) {
+      const record = await read(id, messageId, active);
+      active.throwIfAborted();
+      if (record?.messageId === messageId)
+        history.set(JSON.stringify([id, messageId]), record);
+    }
+  return history;
+}
+
 export async function assertScheduledDelivery(
   read: (active: AbortSignal) => Promise<readonly ScheduleCatalogEntry[]>,
   sessionId: string,
   messages: readonly NativeScheduledMessage[],
   signal: AbortSignal,
   issuing: boolean,
-  readHistory?: (
-    id: string,
-    messageId: string,
-    active: AbortSignal,
-  ) => Promise<ScheduleDeliveryRecord | undefined>,
+  readHistory?: ReadHistory,
 ) {
   // Native followup adopts the message before the scheduler persists its
   // receipt. Bound just this readback wait, never replay the native message.
@@ -92,14 +113,7 @@ export async function assertScheduledDelivery(
     active.throwIfAborted();
     if (checkScheduledDelivery(catalog, sessionId, messages)) return;
     if (readHistory) {
-      const history = new Map<string, ScheduleDeliveryRecord>();
-      for (const { messageId, scheduleIds } of messages)
-        for (const id of scheduleIds) {
-          const record = await readHistory(id, messageId, active);
-          active.throwIfAborted();
-          if (record?.messageId === messageId)
-            history.set(JSON.stringify([id, messageId]), record);
-        }
+      const history = await readDeliveryHistory(messages, active, readHistory);
       if (history.size) {
         const current = await read(active);
         active.throwIfAborted();
@@ -111,14 +125,107 @@ export async function assertScheduledDelivery(
   }
 }
 
-export function assertOwnerSchedule(
-  owner: Pick<NativeWebOwner, 'readScheduleCatalog' | 'readScheduleDelivery'>,
+type ScheduleOwner = Pick<
+  NativeWebOwner,
+  'readScheduleCatalog' | 'readScheduleDelivery'
+>;
+
+function deliveryHeads(
+  catalog: readonly ScheduleCatalogEntry[],
+  messages: readonly NativeScheduledMessage[],
+) {
+  const ids = new Set(messages.flatMap(({ scheduleIds }) => scheduleIds));
+  return new Map(
+    catalog
+      .filter(({ id }) => ids.has(String(id)))
+      .map(({ id, lastDelivery }) => [String(id), lastDelivery]),
+  );
+}
+
+const preparedSchedule = new AsyncLocalStorage<{
+  owner: ScheduleOwner;
+  sessionId: string;
+  messages: readonly NativeScheduledMessage[];
+  history: ReadonlyMap<string, ScheduleDeliveryRecord>;
+  heads: ReturnType<typeof deliveryHeads>;
+  current: boolean;
+}>();
+
+/** History pages are immutable until an append can prune them. Keep only this
+ * write's exact receipts and require a fresh active catalog and unchanged heads
+ * when consuming history. Never carry a read scope into a retry. */
+export async function withPreparedOwnerSchedule(
+  owner: ScheduleOwner,
+  verify: (active: AbortSignal) => Promise<void>,
+  sessionId: string,
+  messages: readonly NativeScheduledMessage[],
+  signal: AbortSignal,
+  write: () => Promise<void>,
+) {
+  const reading = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+  const catalog = await owner.readScheduleCatalog(verify, reading);
+  const heads = deliveryHeads(catalog, messages);
+  const history = new Map<string, ScheduleDeliveryRecord>();
+  if (!checkScheduledDelivery(catalog, sessionId, messages)) {
+    const receipts = await readDeliveryHistory(
+      messages,
+      reading,
+      (id, messageId, active) =>
+        owner.readScheduleDelivery(sessionId, id, messageId, verify, active),
+    );
+    const current = await owner.readScheduleCatalog(verify, reading);
+    const live = checkScheduledDelivery(current, sessionId, messages);
+    if (!live) {
+      if (!isDeepStrictEqual(heads, deliveryHeads(current, messages)))
+        throw new AccountAuthorityLeaseBusy();
+      if (!checkScheduledDelivery(current, sessionId, messages, receipts))
+        return deny();
+      for (const [key, receipt] of receipts) history.set(key, receipt);
+    }
+  }
+  reading.throwIfAborted();
+  const scope = {
+    owner,
+    sessionId,
+    messages: structuredClone(messages),
+    history,
+    heads,
+    current: true,
+  };
+  try {
+    await preparedSchedule.run(scope, write);
+  } finally {
+    scope.current = false;
+  }
+}
+
+export async function assertOwnerSchedule(
+  owner: ScheduleOwner,
   verify: (active: AbortSignal) => Promise<void>,
   sessionId: string,
   messages: readonly NativeScheduledMessage[],
   signal: AbortSignal,
   issuing = false,
 ) {
+  const prepared = preparedSchedule.getStore();
+  if (!issuing && prepared?.current && prepared.owner === owner) {
+    if (
+      prepared.sessionId !== sessionId ||
+      !isDeepStrictEqual(prepared.messages, messages)
+    )
+      return deny();
+    const current = await owner.readScheduleCatalog(verify, signal);
+    signal.throwIfAborted();
+    if (checkScheduledDelivery(current, sessionId, messages)) return;
+    if (
+      !prepared.history.size ||
+      !isDeepStrictEqual(prepared.heads, deliveryHeads(current, messages))
+    )
+      throw new AccountAuthorityLeaseBusy();
+    if (checkScheduledDelivery(current, sessionId, messages, prepared.history))
+      return;
+    return deny();
+  }
   return assertScheduledDelivery(
     (active) => owner.readScheduleCatalog(verify, active),
     sessionId,

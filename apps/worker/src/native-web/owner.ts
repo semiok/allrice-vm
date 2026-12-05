@@ -406,6 +406,10 @@ export async function openNativeWebOwner(input: {
   // The account model owns this address for one request. The opening
   // coordinates are released with that address.
   const managedAttempts = new WeakMap<SessionAddress, ReusableNativeAttempt>();
+  const managedAssistantProofs = new WeakMap<
+    object,
+    Omit<ReusableNativeAttempt, 'key'> & { address: SessionAddress }
+  >();
   const accountPrompts = new Map<
     string,
     {
@@ -808,6 +812,7 @@ export async function openNativeWebOwner(input: {
     attempt: NonNullable<ReturnType<typeof readNativeModelAttempt>>,
     active: AbortSignal,
     expected?: { managedId: string; recipient: string },
+    exactAssistant = false,
   ) {
     const proof = await transport.readManagedModelProof(
       JSON.stringify({
@@ -822,6 +827,11 @@ export async function openNativeWebOwner(input: {
         }),
         cursor: attempt.cursor,
         turn: attempt.turn,
+        ...(exactAssistant &&
+          expected && {
+            managedAttemptId: expected.managedId,
+            recipient: expected.recipient,
+          }),
       }),
       active,
     );
@@ -840,6 +850,7 @@ export async function openNativeWebOwner(input: {
       teamChild?: unknown;
       subagentGrantEpoch?: unknown;
       observation?: unknown;
+      assistantCurrent?: unknown;
     };
     const id = UuidSchema.safeParse(value?.id);
     if (
@@ -869,7 +880,10 @@ export async function openNativeWebOwner(input: {
           (Object.hasOwn(value, 'teamRootRelay') ? 1 : 0) +
           (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
           (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
-          (Object.hasOwn(value, 'goal') ? 1 : 0) ||
+          (Object.hasOwn(value, 'goal') ? 1 : 0) +
+          (Object.hasOwn(value, 'assistantCurrent') ? 1 : 0) ||
+      (Object.hasOwn(value, 'assistantCurrent') &&
+        (!exactAssistant || value.assistantCurrent !== true)) ||
       !Number.isSafeInteger(value.sourceTurn) ||
       (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
       typeof value.rootSessionId !== 'string' ||
@@ -941,6 +955,7 @@ export async function openNativeWebOwner(input: {
     const witness = observation.success ? observation.data : null;
     return {
       managedId: id.data,
+      assistantCurrent: value.assistantCurrent === true,
       adopted:
         !value.delegated &&
         witness?.proofState === 'adopted' &&
@@ -2232,6 +2247,7 @@ export async function openNativeWebOwner(input: {
         const previous =
           key === undefined ? undefined : managedAttempts.get(address);
         let next: ReusableNativeAttempt | undefined;
+        let opening: Omit<ReusableNativeAttempt, 'key'> | undefined;
         return readCurrent(current, assertCurrent, async (active) => {
           if (adapterId && previous && previous.key === key) {
             const result = await readManagedAttempt(
@@ -2245,6 +2261,7 @@ export async function openNativeWebOwner(input: {
             // the live native opening frame. Never reuse the proof body.
             if (result?.adopted) {
               next = previous;
+              opening = previous;
               return result.proof;
             }
           }
@@ -2291,6 +2308,12 @@ export async function openNativeWebOwner(input: {
               attempt,
               active,
             );
+            if (result)
+              opening = {
+                attempt,
+                managedId: result.managedId,
+                recipient: result.proof.recipient,
+              };
             if (key && result?.adopted) {
               next = {
                 key,
@@ -2307,6 +2330,8 @@ export async function openNativeWebOwner(input: {
             await frames.return?.();
           }
         }).then((proof) => {
+          if (proof && opening && kind === 'assistant')
+            managedAssistantProofs.set(proof, { ...opening, address: target });
           // Only publish an opening frame once the final Host guard passes.
           // Concurrent reads still each obtain and authorize their own proof.
           if (key !== undefined && managedAttempts.get(address) === previous) {
@@ -2314,6 +2339,37 @@ export async function openNativeWebOwner(input: {
             else if (previous) managedAttempts.delete(address);
           }
           return proof;
+        });
+      },
+      /** Recheck the live managed call after an opening frame proved its
+       * native coordinates. The receipt is local to this owner and address. */
+      async recheckNativeAssistantAttempt(
+        address: SessionAddress,
+        proof: object,
+        signal: AbortSignal,
+        assertCurrent: (active: AbortSignal) => Promise<void>,
+      ) {
+        const opening = managedAssistantProofs.get(proof);
+        const adapterId = installedModelAdapter;
+        if (
+          !adapterId ||
+          !opening ||
+          !isDeepStrictEqual(address, opening.address)
+        )
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        return readCurrent(signal, assertCurrent, async (active) => {
+          const current = await readManagedAttempt(
+            adapterId,
+            opening.address,
+            opening.attempt,
+            active,
+            opening,
+            true,
+          );
+          if (!current) return null;
+          // A retained Guest predating the live check needs its original
+          // opening-frame read under the fence. An explicit refusal stays a refusal.
+          return current.assistantCurrent ? current.proof : undefined;
         });
       },
       waitNativeTurnEnd(

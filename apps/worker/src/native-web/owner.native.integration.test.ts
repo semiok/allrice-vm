@@ -1003,6 +1003,29 @@ it.skipIf(!cli)(
           human: { kind: 'ordinary-human-message' },
         },
       });
+      if (!native) throw Error('Missing native opening frame');
+      const recheck = (proof: object = native) =>
+        f.owner.recheckNativeAssistantAttempt(
+          address,
+          proof,
+          signal,
+          async (active) => active.throwIfAborted(),
+        );
+      const originalWire = { ...wire };
+      await expect(recheck({ ...native })).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      await expect(recheck()).resolves.toEqual(native);
+      expect(wire).toEqual({
+        follows: originalWire.follows,
+        proofs: originalWire.proofs + 1,
+      });
+      replaceProof = (raw) => {
+        const retained = JSON.parse(raw) as { assistantCurrent?: true };
+        delete retained.assistantCurrent;
+        return JSON.stringify(retained);
+      };
+      await expect(recheck()).resolves.toBeUndefined();
       const before = { ...wire };
       const guard = vi.fn(async (active: AbortSignal) =>
         active.throwIfAborted(),
@@ -1076,6 +1099,11 @@ it.skipIf(!cli)(
       expect(wire).toEqual({
         follows: before.follows + 5,
         proofs: before.proofs + 8,
+      });
+      await expect(recheck()).resolves.toBeNull();
+      expect(wire).toEqual({
+        follows: before.follows + 5,
+        proofs: before.proofs + 9,
       });
     } finally {
       resume.resolve();

@@ -191,6 +191,9 @@ export function createAccountHostNative(
     );
     const active = nativeSessionActiveFailure.safeParse(raw);
     if (active.success) throw active.data;
+    // A retained Guest can still serve the original exact preference read.
+    if (raw === null && command === 'read-ant-collab-return-ready')
+      return undefined;
     if (
       z.object({ code: z.literal('session/not-found') }).safeParse(raw).success
     )
@@ -199,26 +202,42 @@ export function createAccountHostNative(
   }
 
   function readStoredTeamPreference(entry: Entry, owner: NativeWebOwner) {
-    return (id: string, grantEpoch: string, signal: AbortSignal) =>
+    const assertPinned = async (active: AbortSignal) => {
+      // The caller pins the Host separately. Never borrow a second PG
+      // connection while its authority transaction is open.
+      active.throwIfAborted();
+      entry.stop.signal.throwIfAborted();
+      owner.revoked.throwIfAborted();
+      if (entries.get(entry.host.personId) !== entry || entry.owner !== owner)
+        throw unavailable();
+    };
+    const read = (id: string, grantEpoch: string, signal: AbortSignal) =>
       call(
         entry,
         'read-ant-collab-preference',
         { id, grantEpoch, storedOnly: true },
         signal,
         owner,
-        async (active) => {
-          // The caller either pins the Host in PG or separately rechecks it
-          // when enqueuing a return. Do not reenter the pool under that pin.
-          active.throwIfAborted();
-          entry.stop.signal.throwIfAborted();
-          owner.revoked.throwIfAborted();
-          if (
-            entries.get(entry.host.personId) !== entry ||
-            entry.owner !== owner
-          )
-            throw unavailable();
-        },
+        assertPinned,
       );
+    let supportsReady = true;
+    return Object.assign(read, {
+      async checkReady(id: string, grantEpoch: string, signal: AbortSignal) {
+        if (supportsReady) {
+          const current = await call(
+            entry,
+            'read-ant-collab-return-ready',
+            { id, grantEpoch },
+            signal,
+            owner,
+            assertPinned,
+          );
+          if (current !== undefined) return current;
+          supportsReady = false;
+        }
+        return read(id, grantEpoch, signal);
+      },
+    });
   }
 
   async function antActivity(

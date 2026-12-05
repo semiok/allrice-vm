@@ -83,6 +83,13 @@ export interface ModelGatewayAuthority {
   /** Current membership, managed VM epoch, employee release, root/child tree,
    * Run/call and exact route. Never authorize by parsing this shape alone. */
   assertCall(binding: ModelCallBinding, signal: AbortSignal): Promise<void>;
+  /** Prepare this exact send before opening context or first-write locks.
+   * The send still owns its final authorization and socket receipt. */
+  withFirstWritePreparation?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    send: () => Promise<void>,
+  ): Promise<void>;
   /** Holds scheduled authority only until the verified first upstream write. */
   withScheduledDispatch?(
     binding: ModelCallBinding,

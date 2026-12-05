@@ -432,7 +432,7 @@ function meteredPost(
   endpoint: string,
   checkpoints: Pick<
     Parameters<typeof createMeteredTransport>[0],
-    'withContextCurrent' | 'canDispatchModel'
+    'withContextCurrent' | 'canDispatchModel' | 'withFirstWritePreparation'
   > = {},
 ) {
   const store = new FixtureStore();
@@ -472,6 +472,70 @@ function meteredPost(
     drain: meter.drain,
   };
 }
+
+it.each(['allowed', 'revoked'] as const)(
+  'prepares the native first write before opening the writer and flushes no revoked body (%s)',
+  async (outcome) => {
+    const entered = deferred();
+    const resume = deferred();
+    const body: string[] = [];
+    const server = createServer((request, response) => {
+      request.on('data', (chunk: Buffer) => body.push(chunk.toString()));
+      request.once('end', () => response.end('ok'));
+    });
+    const endpoint = await listen(server);
+    const owner = createOwnedModelTransport('prepared-write', 1);
+    const release = installScopedFetch();
+    const denied = Error('fixture rejected before first byte');
+    let revoked = false;
+    const writer = vi.fn<
+      NonNullable<
+        Parameters<typeof createMeteredTransport>[0]['withContextCurrent']
+      >
+    >(async (_signal, _authority, dispatch) => {
+      if (revoked) throw denied;
+      await dispatch();
+    });
+    const call = meteredPost(owner, endpoint, {
+      withContextCurrent: writer,
+      async withFirstWritePreparation(signal, send) {
+        entered.resolve();
+        await resume.promise;
+        signal.throwIfAborted();
+        return send();
+      },
+    });
+    try {
+      const pending = call.post();
+      void pending.catch(() => {});
+      await Promise.race([entered.promise, pending]);
+      expect(writer).not.toHaveBeenCalled();
+      expect(body).toEqual([]);
+      revoked = outcome === 'revoked';
+      resume.resolve();
+      if (revoked) {
+        await expect(pending).rejects.toBe(denied);
+        expect(body).toEqual([]);
+        expect([...call.store.rows.values()]).toMatchObject([
+          { dispatchObserved: false },
+        ]);
+      } else {
+        await expect((await pending).text()).resolves.toBe('ok');
+        expect(body.join('')).toBe('{}');
+      }
+      expect(writer).toHaveBeenCalledOnce();
+    } finally {
+      resume.resolve();
+      try {
+        await owner.close();
+        await call.drain();
+      } finally {
+        release();
+        await closeServer(server);
+      }
+    }
+  },
+);
 
 it.each(['open source', 'buffered tail'] as const)(
   'holds full-upload authority until TCP closes after an early 413 (%s)',

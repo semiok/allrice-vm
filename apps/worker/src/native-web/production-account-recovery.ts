@@ -22,6 +22,7 @@ import type { DEntryTaskRecoveryAuthority } from './employee-task-queue.js';
 import {
   assertAccountTeamReturn,
   AccountTeamReturnRevoked,
+  warmAccountTeamReturnPreference,
   type ReadTeamReturnPreference,
 } from './account-team-return-authority.js';
 
@@ -193,6 +194,12 @@ export function createAccountRecoveryAuthority(
         ))
       )
         throw new AccountTeamReturnRevoked();
+      await warmAccountTeamReturnPreference(
+        binding,
+        task,
+        signal,
+        readTeamReturnPreference,
+      );
       return withDEntryBusinessAuthority(
         {
           address: binding,

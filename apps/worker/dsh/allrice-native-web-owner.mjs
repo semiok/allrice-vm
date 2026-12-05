@@ -2638,6 +2638,28 @@ export function applyNativeWebOwner(
         async (scope) => {
           if (!current()) return;
           const modelCalls = new Map();
+          // This listener runs in the same native owner as the call slot.
+          // A Worker-side stream notification cannot attest a live attempt.
+          const assistantOpenings = new WeakMap();
+          scope.on(
+            'agent/assistant-stream',
+            ({ agent, frame }) => {
+              const session = original(agent.session);
+              if (frame.type === 'start') {
+                assistantOpenings.set(session, {
+                  id: frame.attemptId,
+                  turn: frame.turn,
+                  cursor: session.seq - 1,
+                });
+              } else if (
+                frame.type === 'end' &&
+                assistantOpenings.get(session)?.id === frame.attemptId
+              ) {
+                assistantOpenings.delete(session);
+              }
+            },
+            { global: true },
+          );
           const account = ctx.get('allriceAccountGuestReady');
           const delivery = observeNativeDeliveries(scope, {
             root: account?.deliveryRoot ?? workdir,
@@ -2879,13 +2901,36 @@ export function applyNativeWebOwner(
                     })
                   : new globalThis.Response(null, { status: 404 });
               }
-              const found = modelCalls.get(
-                JSON.stringify([value.sessionId, value.purpose]),
-              );
+              const modelCallKey = JSON.stringify([
+                value.sessionId,
+                value.purpose,
+              ]);
+              const found = modelCalls.get(modelCallKey);
               if (!found || found.signal.aborted)
                 return new globalThis.Response(null, { status: 404 });
               const headers = { 'cache-control': 'no-store' };
               if (value.action === undefined) {
+                const exact =
+                  value.managedAttemptId !== undefined ||
+                  value.recipient !== undefined;
+                const assistantCurrent = () => {
+                  const opening = assistantOpenings.get(
+                    original(found.session),
+                  );
+                  return (
+                    value.purpose === 'assistant' &&
+                    opening?.id === value.nativeAttemptId &&
+                    opening?.turn === value.turn &&
+                    opening?.cursor === value.cursor
+                  );
+                };
+                if (
+                  exact &&
+                  (value.managedAttemptId !== found.id ||
+                    value.recipient !== found.recipient ||
+                    !assistantCurrent())
+                )
+                  return new globalThis.Response(null, { status: 404 });
                 const origin = await observePromptOrigins(
                   scope,
                   found.session,
@@ -2896,7 +2941,14 @@ export function applyNativeWebOwner(
                   globalThis.AbortSignal.any([found.signal, request.signal]),
                   promptFacts.canCompactBeforeStep,
                 );
-                if (!origin || !current())
+                if (
+                  !origin ||
+                  !current() ||
+                  found.signal.aborted ||
+                  modelCalls.get(modelCallKey) !== found ||
+                  currentSession(value.sessionId) !== original(found.session) ||
+                  (exact && !assistantCurrent())
+                )
                   return new globalThis.Response(null, { status: 404 });
                 const inherited = new Set(
                   origin.inherited.map((prompt) => JSON.stringify(prompt)),
@@ -2905,6 +2957,7 @@ export function applyNativeWebOwner(
                   {
                     id: found.id,
                     recipient: found.recipient,
+                    ...(exact && { assistantCurrent: true }),
                     rootSessionId: origin.rootSessionId,
                     sourceTurn: origin.turn,
                     prompts: origin.prompts,

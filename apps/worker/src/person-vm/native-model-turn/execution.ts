@@ -56,6 +56,7 @@ import type {
 import {
   assertOwnerSchedule,
   scheduledRunId,
+  withPreparedOwnerSchedule,
 } from '../production-scheduled-model.js';
 import {
   deferredPromptFact,
@@ -124,6 +125,9 @@ type Installed = Awaited<
   >;
   withScheduledDispatch: NonNullable<
     ModelGatewayAuthority['withScheduledDispatch']
+  >;
+  withFirstWritePreparation: NonNullable<
+    ModelGatewayAuthority['withFirstWritePreparation']
   >;
   withGoalDispatch: NonNullable<ModelGatewayAuthority['withGoalDispatch']>;
   deliverySignal(call: ModelCallBinding): AbortSignal;
@@ -194,6 +198,10 @@ export function createProductionNativeModelExecution(
       async assertCall(call, signal) {
         if (!installed) return reject();
         await installed.assertCall(call, signal);
+      },
+      async withFirstWritePreparation(call, signal, send) {
+        if (!installed) return reject();
+        return installed.withFirstWritePreparation(call, signal, send);
       },
       async withScheduledDispatch(call, signal, dispatch, transaction) {
         if (!installed) return reject();
@@ -1546,6 +1554,49 @@ export function createProductionNativeModelExecution(
         else await read();
       }
 
+      const withFirstWritePreparation: Installed['withFirstWritePreparation'] =
+        (call, signal, send) =>
+          run(signal, async (active) => {
+            const owned = calls.get(call.native.callId);
+            const account = owned?.account;
+            if (
+              !owned ||
+              !account ||
+              (!owned.scheduled && !account.prepareTeamReturn)
+            )
+              return send();
+            if (
+              !owned.delivery ||
+              !owned.persisted ||
+              JSON.stringify(call) !== JSON.stringify(owned.call)
+            )
+              return reject();
+            const current = AbortSignal.any([
+              active,
+              owned.delivery,
+              account.guest.revoked,
+              ...(account.taskRuntimeRevoked
+                ? [account.taskRuntimeRevoked]
+                : []),
+            ]);
+            await account.assertAdmission(current);
+            await account.prepareTeamReturn?.(current);
+            const write = () => {
+              current.throwIfAborted();
+              if (calls.get(call.native.callId) !== owned) return reject();
+              return send();
+            };
+            if (!owned.scheduled) return write();
+            await withPreparedOwnerSchedule(
+              account.guest,
+              (checking) => account.assertHostCurrent(checking),
+              call.native.sessionId,
+              owned.scheduled,
+              current,
+              write,
+            );
+          });
+
       const withGoalDispatch: Installed['withGoalDispatch'] = (
         call,
         signal,
@@ -2545,6 +2596,7 @@ export function createProductionNativeModelExecution(
           );
         },
         assertCall,
+        withFirstWritePreparation,
         withScheduledDispatch,
         withGoalDispatch,
         confirmStopped: input.confirmTransportStopped,

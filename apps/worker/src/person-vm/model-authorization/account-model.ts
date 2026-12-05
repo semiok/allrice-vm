@@ -69,6 +69,7 @@ import {
   assertAccountTeamReturn,
   lockAccountTeamHistory,
   readAccountTeamReturnModelText,
+  warmAccountTeamReturnPreference,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
 import type {
@@ -599,6 +600,27 @@ export function createProductionAccountModel(
     };
     const exactTaskId = task.id;
     const exactClaimId = task.claimId;
+    async function recheckAttempt(
+      context: RequestContext,
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      if (
+        tx &&
+        kind === 'assistant' &&
+        (wanted.teamGrantEpoch || messages) &&
+        guest.recheckNativeAssistantAttempt
+      ) {
+        const current = await guest.recheckNativeAssistantAttempt(
+          address,
+          attempt!,
+          signal,
+          (active) => assertHostCurrent(active, tx),
+        );
+        if (current !== undefined) return current;
+      }
+      return readAttempt(context, signal, tx);
+    }
     const brandMediaAi = task.input.brandMediaAi;
     if (
       brandMediaAi &&
@@ -618,6 +640,15 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
+    async function prepareTeamReturn(signal: AbortSignal) {
+      if (!teamReturnTask) return;
+      await warmAccountTeamReturnPreference(
+        teamEmployee,
+        teamReturnTask,
+        signal,
+        readTeamReturnPreference,
+      );
+    }
     let subagentGrantRetry: ModelDispatchRetryBudget | undefined;
     async function assertPluginGrants(
       signal: AbortSignal,
@@ -759,8 +790,11 @@ export function createProductionAccountModel(
       write: () => Promise<void>,
     ) {
       let written: Promise<void> | undefined;
+      let retrying = false;
       await awaitAccountAuthorityRead(signal, async () => {
         if (written) return denied();
+        if (retrying) await prepareTeamReturn(signal);
+        retrying = true;
         await getDatabase().begin(async (tx) => {
           const assertCurrent = await assertPluginGrants(signal, tx);
           signal.throwIfAborted();
@@ -789,7 +823,7 @@ export function createProductionAccountModel(
         if (!(await lockTeamTaskEmployee(tx, teamEmployee))) return denied();
         // The toggle holds the exclusive side through the native shutdown.
         // Revalidate the exact recipient after taking the shared side.
-        const current = await readAttempt(
+        const current = await recheckAttempt(
           context,
           AbortSignal.any([signal, AbortSignal.timeout(1_000)]),
           tx,
@@ -962,7 +996,8 @@ export function createProductionAccountModel(
       withTeamReturnDelivery: teamReturnTask
         ? withTeamReturnDelivery
         : undefined,
-      readAttempt,
+      prepareTeamReturn: teamReturnTask ? prepareTeamReturn : undefined,
+      readAttempt: recheckAttempt,
       memoryPrompt:
         kind === 'assistant' &&
         origin.kind === 'human' &&

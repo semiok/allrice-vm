@@ -87,6 +87,7 @@ import {
   withDEntryAccountFirstModelDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
+  type DEntryTaskNativeAcceptance,
   type DEntryGoalActivation,
   type DEntryTaskHostAuthority,
   type DEntryTaskExecutionTransition,
@@ -179,6 +180,7 @@ import {
   prepareAccountTeamReturn,
   readAccountTeamReturnModelText,
   teamReturnInstruction,
+  type ReadTeamReturnPreference,
 } from './account-team-return-authority.js';
 import { openBrandMediaControlFixture } from '../../test/account-brand-media-control.fixture.js';
 import { openBrandMediaNativeFixture } from '../../test/account-brand-media-native.fixture.js';
@@ -619,6 +621,250 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
   }
+
+  async function modelInbox(
+    f: Awaited<ReturnType<typeof setup>>,
+    binding: DEntryEmployeeSessionBinding,
+    options: {
+      teamGrantEpoch?: string;
+      readTeamReturnPreference?: ReadTeamReturnPreference;
+      accepted?: { requestId: string; receipt: DEntryTaskNativeAcceptance };
+    } = {},
+  ) {
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const accepted = options.accepted;
+    const requestId = randomUUID();
+    const task = accepted ? undefined : await f.prompt(binding, requestId);
+    const reserved = task ? await queue.reserve(f.initial) : undefined;
+    if (task && reserved?.id !== task.id) throw Error('Wrong fixture task');
+    const armed = reserved
+      ? (await queue.arm(f.initial, reserved, 'dispatch'))!
+      : undefined;
+    const receipt = accepted?.receipt ?? acceptance(armed!);
+    if (armed)
+      expect(await queue.accepted(f.initial, armed, receipt)).toBe(true);
+    const attempt = {
+      kind: 'assistant' as const,
+      id: randomUUID(),
+      turn: 1,
+      cursor: SessionSeq(receipt.cursor),
+      sourceTurn: 1,
+      rootSessionId: binding.nativeSessionId,
+      delegated: false,
+      inheritedPromptIndexes: [],
+      observation: null,
+      recipient: 'e'.repeat(43),
+      prompts: [
+        {
+          sessionId: binding.nativeSessionId,
+          messageId: receipt.messageId,
+          requestId: accepted?.requestId ?? requestId,
+          scopeId: randomUUID(),
+          turn: 1,
+        },
+      ],
+      promptIds: [],
+      scheduled: undefined,
+    };
+    let recipientLive = true;
+    const follow = vi.fn<AccountNativeModelGuest['readNativeAttemptFor']>(
+      async () => attempt,
+    );
+    const guest: AccountNativeModelGuest = {
+      nativeInstanceId: randomUUID(),
+      modelAdapterId: 'd'.repeat(64),
+      revoked: signal,
+      readNativeAttemptFor: follow,
+      async recheckNativeAssistantAttempt(address, opening, active, verify) {
+        expect(address).toEqual({
+          kind: 'session',
+          sessionId: binding.nativeSessionId,
+        });
+        expect(opening).toBe(attempt);
+        await verify(active);
+        return recipientLive ? attempt : null;
+      },
+      async readScheduleCatalog() {
+        return [];
+      },
+      async readScheduleDelivery() {
+        return undefined;
+      },
+      async readManagedModelImageFor() {
+        throw Error('No fixture image');
+      },
+    };
+    const authorize = createProductionAccountModel({
+      runJournalOwners: () => [],
+      async currentModel() {
+        return {
+          key: f.initial,
+          guest,
+          sessions: f.sessionNative,
+          readTeamReturnPreference: options.readTeamReturnPreference,
+          async readAcceptedMessage() {
+            return null;
+          },
+        };
+      },
+    });
+    const admission = await authorize(
+      f.initial,
+      {
+        sessionId: binding.nativeSessionId,
+        adapterId: guest.modelAdapterId!,
+        recipient: attempt.recipient,
+        teamGrantEpoch: options.teamGrantEpoch,
+      },
+      'assistant',
+      signal,
+    );
+    return {
+      admission,
+      follow,
+      retireRecipient() {
+        recipientLive = false;
+      },
+      async send(pool: typeof isolated.db, write: () => Promise<void>) {
+        await pool.begin((tx) =>
+          withDEntryAccountFirstModelDispatch(
+            admission.context,
+            binding,
+            signal,
+            async (assertCurrent) => {
+              assertCurrent?.();
+              await write();
+            },
+            tx,
+            () => admission.lockAdmission(signal, tx),
+          ),
+        );
+      },
+      async finish() {
+        if (armed)
+          expect(
+            await queue.terminal(
+              f.initial,
+              armed,
+              'succeeded',
+              receipt.receiptId,
+              receipt,
+            ),
+          ).toBe(true);
+      },
+    };
+  }
+
+  async function whileGuestIsSlow(
+    operation: (block: () => Promise<void>) => Promise<void>,
+    concurrent: () => Promise<unknown>,
+  ) {
+    const entered = deferred();
+    const release = deferred();
+    const started = performance.now();
+    const pending = operation(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    void pending.catch(() => {});
+    try {
+      const deadline = AbortSignal.timeout(2_400);
+      await waitForPromptFact(
+        Promise.race([
+          entered.promise,
+          pending.then(() => {
+            throw Error('Guest read did not reach barrier');
+          }),
+        ]),
+        deadline,
+      );
+      await waitForPromptFact(
+        Promise.all([
+          concurrent(),
+          delay(850, undefined, { signal: deadline }),
+        ]),
+        deadline,
+      );
+      expect(performance.now() - started).toBeGreaterThanOrEqual(800);
+    } finally {
+      release.resolve();
+    }
+    await pending;
+  }
+
+  async function independentFirstWrites(
+    blocked: Awaited<ReturnType<typeof setup>>,
+    pool: typeof isolated.db,
+  ) {
+    const foreign = await setup();
+    await blocked.queue.configureAccount(blocked.initial.personId, 3);
+    const sibling = await modelInbox(blocked, blocked.b);
+    const other = await modelInbox(foreign, foreign.a);
+    const write = vi.fn(async () => {});
+    return async () => {
+      await Promise.all([sibling.send(pool, write), other.send(pool, write)]);
+      expect(write).toHaveBeenCalledTimes(2);
+      await Promise.all([sibling.finish(), other.finish()]);
+    };
+  }
+
+  it('lets other employees and accounts write while Team follow is slow and rechecks the recipient at first write', async () => {
+    const f = await setup();
+    await openModelGate();
+    const { db } = isolated;
+    const employee = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const teamGrantEpoch = await db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, f.a),
+    );
+    if (!teamGrantEpoch) throw Error('Missing Team grant');
+    const team = await modelInbox(f, f.a, { teamGrantEpoch });
+    const pool = database.createDedicatedDatabase(db, {
+      max: 4,
+      lockTimeoutMs: 500,
+      statementTimeoutMs: 1500,
+    });
+    try {
+      const concurrent = await independentFirstWrites(f, pool);
+      const write = vi.fn(async () => {});
+      const read = team.follow.getMockImplementation()!;
+      await whileGuestIsSlow(async (block) => {
+        team.follow.mockImplementationOnce(async (...args) => {
+          await block();
+          return read(...args);
+        });
+        await team.admission.readAttempt(team.admission.context, signal);
+        await team.send(pool, write);
+      }, concurrent);
+      expect(team.follow).toHaveBeenCalledTimes(2);
+      expect(write).toHaveBeenCalledOnce();
+      team.retireRecipient();
+      await expect(team.send(pool, write)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      expect(team.follow).toHaveBeenCalledTimes(2);
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      await pool.end({ timeout: 0 });
+    }
+  }, 30_000);
 
   function goalRequest(requestId: string = randomUUID()) {
     return {
@@ -4345,6 +4591,61 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const received = { ...offered, receiptId: offered.messageId };
     expect(await queue.accepted(host, dispatched, received)).toBe(true);
     if (revocation === 'switch-changed') {
+      // A cold return preference may take longer than the writer deadline.
+      // Other employees still send, and the locked response sees any toggle
+      // committed after the pre-read instead of using its old value.
+      let currentRevision = 1;
+      let stall: (() => Promise<void>) | undefined;
+      const preference = Object.assign(
+        vi.fn(async () => {
+          const revision = currentRevision;
+          await stall?.();
+          return { enabled: true, revision };
+        }),
+        {
+          checkReady: vi.fn(async () => ({
+            enabled: true,
+            revision: currentRevision,
+          })),
+        },
+      );
+      const model = await modelInbox(f, f.a, {
+        readTeamReturnPreference: preference,
+        accepted: { receipt: received, requestId: dispatched.requestId },
+      });
+      const pool = database.createDedicatedDatabase(db, {
+        max: 4,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 1500,
+      });
+      const getDatabase = vi.mocked(database.getDatabase);
+      const response = vi.fn(async () => {});
+      const sendReturn = async (block: () => Promise<void>) => {
+        stall = block;
+        await model.admission.prepareTeamReturn!(signal);
+        await model.admission.withTeamReturnDelivery!(signal, response);
+      };
+      try {
+        const concurrent = await independentFirstWrites(f, pool);
+        getDatabase.mockReturnValue(pool);
+        await whileGuestIsSlow(sendReturn, concurrent);
+        expect(preference).toHaveBeenCalledOnce();
+        expect(preference.checkReady).toHaveBeenCalledOnce();
+        expect(response).toHaveBeenCalledOnce();
+        await expect(
+          whileGuestIsSlow(sendReturn, () =>
+            withTeamTaskEmployeeMutation(f.a, signal, async () => {
+              currentRevision += 1;
+            }),
+          ),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(preference.checkReady).toHaveBeenCalledTimes(2);
+        expect(response).toHaveBeenCalledOnce();
+      } finally {
+        getDatabase.mockReturnValue(db);
+        await pool.end({ timeout: 0 });
+      }
+
       const history = {
         runId: lead.id,
         preferenceRevision: 1,
@@ -9546,6 +9847,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const current = createProductionPersonVmAuthority(active);
         close.push(() => current.close());
         const { catalog, receipt, native } = scheduleModelMessage(f.a, 23, 1);
+        const savedDelivery = {
+          ...catalog[0]!.lastDelivery!,
+          prompt: catalog[0]!.prompt,
+        };
+        const newerDelivery = {
+          ...savedDelivery,
+          messageId: MessageId(randomUUID()),
+        };
+        let waitForHistory: (() => Promise<void>) | undefined;
+        let scheduleRemoved = false;
+        let historyReads = 0;
         const attempt = {
           kind: 'assistant' as const,
           id: randomUUID(),
@@ -9581,10 +9893,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             signal: AbortSignal,
           ) {
             await verify(signal);
-            return catalog;
+            if (scheduleRemoved) return [];
+            return waitForHistory
+              ? catalog.map((row) => ({ ...row, lastDelivery: newerDelivery }))
+              : catalog;
           },
           async readScheduleDelivery() {
-            return undefined;
+            historyReads += 1;
+            await waitForHistory?.();
+            return savedDelivery;
           },
           async readManagedModelImageFor() {
             throw Error('No image in the fixture');
@@ -9687,12 +10004,53 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           attached.readMemoryIndex!(call, active, 'seal'),
         ).resolves.toBeUndefined();
         turns.push({
+          fixture: f,
           execution,
           call,
           runtimeStop,
           carrierReads,
+          waitForHistory(block: (() => Promise<void>) | undefined) {
+            waitForHistory = block;
+          },
+          removeSchedule(removed: boolean) {
+            scheduleRemoved = removed;
+          },
+          historyReads: () => historyReads,
         });
       }
+      const slow = turns[0]!;
+      const otherWrites = await independentFirstWrites(slow.fixture, pool);
+      const writeSchedule = vi.fn(async () => {});
+      const dispatchSchedule = () =>
+        pool.begin((tx) =>
+          slow.execution.authority.withScheduledDispatch!(
+            slow.call,
+            active,
+            writeSchedule,
+            tx as unknown as Parameters<
+              NonNullable<typeof slow.execution.authority.withScheduledDispatch>
+            >[3],
+          ),
+        );
+      const prepareSchedule =
+        slow.execution.authority.withFirstWritePreparation!;
+      await whileGuestIsSlow(async (block) => {
+        slow.waitForHistory(block);
+        await prepareSchedule(slow.call, active, dispatchSchedule);
+      }, otherWrites);
+      expect(writeSchedule).toHaveBeenCalledOnce();
+      expect(slow.historyReads()).toBe(1);
+      await expect(
+        prepareSchedule(slow.call, active, () => {
+          slow.removeSchedule(true);
+          return dispatchSchedule();
+        }),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      expect(writeSchedule).toHaveBeenCalledOnce();
+      expect(slow.historyReads()).toBe(2);
+      slow.removeSchedule(false);
+      slow.waitForHistory(undefined);
+
       for (const { execution, call, carrierReads } of turns) {
         const scheduledDispatch = execution.authority.withScheduledDispatch!;
         writes.push(
