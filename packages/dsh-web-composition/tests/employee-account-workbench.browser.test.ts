@@ -8215,7 +8215,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     instanceId: employeeInstanceId,
                     release: brandMediaRelease,
                     requestId: randomUUID(),
-                    enabled: true,
                   },
                 },
               );
