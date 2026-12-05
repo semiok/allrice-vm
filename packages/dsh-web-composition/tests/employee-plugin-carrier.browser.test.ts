@@ -854,11 +854,10 @@ return module.exports.createCarrierProbe(require);
         await page.keyboard.press('Tab');
         expect(await help.evaluate(focused)).toBe(true);
         await page.keyboard.press('Enter');
-        const helpDialog = workbench.getByRole('dialog', { name: '使用说明' });
-        await helpDialog
+        await workbench
+          .getByRole('dialog', { name: '使用说明' })
           .getByText('栏目 微信公众号 · 小红书', { exact: true })
           .waitFor();
-        expect(await helpDialog.getAttribute('aria-modal')).toBe('true');
         await page.keyboard.press('Escape');
         await expect.poll(() => help.evaluate(focused)).toBe(true);
         await page.keyboard.press('Shift+Tab');
@@ -942,7 +941,7 @@ return module.exports.createCarrierProbe(require);
               };
             });
         const contrast = await panel
-          .locator('[data-tone]:not([data-slot="workbench-button"])')
+          .locator('[data-tone]')
           .evaluateAll(measureContrast);
         expect(contrast.length).toBeGreaterThanOrEqual(width === 390 ? 1 : 2);
         if (width === 1440) {

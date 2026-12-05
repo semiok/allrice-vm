@@ -40,11 +40,28 @@ export function BrandMediaButton({
       {...props}
       startIcon={icon}
       variant={variant === 'primary' ? 'default' : variant}
-      className={[size === 'sm' && css['compact-button'], className]
+      className={[
+        size === 'sm' && css['compact-button'],
+        variant === 'primary' && css['primary-button'],
+        className,
+      ]
         .filter(Boolean)
         .join(' ')}
     />
   );
+}
+
+export function useBrandMediaComposition() {
+  const composition = useRef<ReturnType<typeof observeComposition>>(null);
+  useEffect(() => {
+    const observer = observeComposition(document);
+    composition.current = observer;
+    return () => {
+      composition.current = null;
+      observer.dispose();
+    };
+  }, []);
+  return composition;
 }
 
 export function BrandMediaTabs<Value extends string>({
@@ -117,7 +134,7 @@ export function BrandMediaDialog({
   children: ReactNode;
 }) {
   const content = useRef<HTMLDivElement>(null);
-  const composition = useRef<ReturnType<typeof observeComposition>>(null);
+  const composition = useBrandMediaComposition();
   const [trigger] = useState(
     () =>
       returnFocus ??
@@ -127,10 +144,7 @@ export function BrandMediaDialog({
         : null),
   );
   useEffect(() => {
-    const observer = observeComposition(document);
-    composition.current = observer;
     return () => {
-      observer.dispose();
       queueMicrotask(() => {
         if (trigger?.isConnected && document.activeElement === document.body)
           trigger.focus({ preventScroll: true });

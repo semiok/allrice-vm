@@ -88,23 +88,34 @@ export function useBrandMediaAsset(
 ) {
   const objectId = file?.objectId;
   const checksum = file?.checksum;
-  const [body, setBody] = useState<{ objectId: string; text: string }>();
+  const key = file
+    ? `${file.objectId}:${file.versionId}:${file.checksum}`
+    : null;
+  const [body, setBody] = useState<{ key: string; text: string }>();
+  const reading = useRef<{ key: string; abort: AbortController }>(null);
   useEffect(() => {
-    if (!objectId || !checksum) return;
+    if (!key || !objectId || !checksum) return;
     const abort = new AbortController();
+    reading.current = { key, abort };
     void client
       .fileInfo({ objectId, checksum })
       .then(() => client.previewFile(objectId, undefined, abort.signal))
       .then((preview) => {
         if (!abort.signal.aborted && preview.kind === 'text')
-          setBody({ objectId, text: preview.text });
+          setBody({ key, text: preview.text });
       })
       .catch(() => {
         // The exact authorized preview remains available as a file action.
       });
     return () => abort.abort();
-  }, [client, objectId, checksum]);
-  return body?.objectId === objectId ? body?.text : undefined;
+  }, [client, key, objectId, checksum]);
+  return {
+    text: body?.key === key ? body?.text : undefined,
+    forget() {
+      if (reading.current?.key === key) reading.current.abort.abort();
+      setBody((current) => (current?.key === key ? undefined : current));
+    },
+  };
 }
 
 export function BrandMediaFiles({

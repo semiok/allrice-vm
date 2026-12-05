@@ -3,6 +3,7 @@ import { StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaAiInput, BrandMediaAiRun } from '@allrice/contracts';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 import type { BrandMediaClient } from './employee-brand-media-files';
+import { EmployeeBrandMediaRequestError } from './employee-brand-media-client';
 import { BrandMediaButton as Button } from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
@@ -47,7 +48,7 @@ export function useBrandMediaAiRuns(
   signal: AbortSignal,
   enabled: boolean,
   unavailable: () => void,
-  reload: (runs: readonly BrandMediaAiRun[]) => void,
+  reload: (inputs: readonly BrandMediaAiInput[]) => void,
   write: (
     operation: (client: BrandMediaClient) => Promise<BrandMediaAiRun>,
   ) => Promise<BrandMediaAiRun>,
@@ -57,7 +58,8 @@ export function useBrandMediaAiRuns(
   const [actionError, setActionError] = useState('');
   const currentRuns = useRef<BrandMediaAiRun[]>([]);
   const version = useRef(0);
-  const reading = useRef<AbortSignal | undefined>(undefined);
+  const reading = useRef<Promise<void> | undefined>(undefined);
+  const unconfirmed = useRef(new Set<string>());
   const request = useRef(false);
   const failure = useCallback(
     (cause: unknown) => {
@@ -70,32 +72,37 @@ export function useBrandMediaAiRuns(
     },
     [signal, unavailable],
   );
-  const refresh = useCallback(async () => {
-    if (signal.aborted || reading.current === signal) return;
-    reading.current = signal;
+  const refresh = useCallback(() => {
+    if (signal.aborted) return Promise.resolve();
+    if (reading.current) return reading.current;
     const before = ++version.current;
-    try {
-      const result = await client.aiRuns();
-      if (signal.aborted || before !== version.current) return;
-      const completed = result.filter(
-        (run) =>
-          !brandMediaAiActive(run) &&
-          currentRuns.current.some(
-            (prior) =>
-              prior.id === run.id &&
-              (brandMediaAiActive(prior) ||
-                (prior.state === 'uncertain' && run.state !== 'uncertain')),
-          ),
-      );
-      if (completed.length) reload(completed);
-      currentRuns.current = result;
-      setRuns(result);
-      setReadError('');
-    } catch (cause) {
-      if (before === version.current) failure(cause);
-    } finally {
-      if (reading.current === signal) reading.current = undefined;
-    }
+    const read = (async () => {
+      try {
+        const result = await client.aiRuns();
+        if (signal.aborted || before !== version.current) return;
+        const changed: BrandMediaAiInput[] = [];
+        for (const run of result) {
+          const recovered = unconfirmed.current.delete(run.input.requestId);
+          const prior = currentRuns.current.find(({ id }) => id === run.id);
+          if (recovered) setActionError('');
+          if (
+            (run.state === 'succeeded' || run.state === 'conflict') &&
+            (recovered || (prior && prior.state !== run.state))
+          )
+            changed.push(run.input);
+        }
+        if (changed.length) reload(changed);
+        currentRuns.current = result;
+        setRuns(result);
+        setReadError('');
+      } catch (cause) {
+        if (before === version.current) failure(cause);
+      } finally {
+        reading.current = undefined;
+      }
+    })();
+    reading.current = read;
+    return read;
   }, [client, failure, reload, signal]);
 
   useEffect(() => {
@@ -119,7 +126,10 @@ export function useBrandMediaAiRuns(
     return () => window.clearInterval(timer);
   }, [enabled, pending, uncertain, refresh]);
 
-  async function change(action: () => Promise<BrandMediaAiRun>) {
+  async function change(
+    action: () => Promise<BrandMediaAiRun>,
+    input?: BrandMediaAiInput,
+  ) {
     if (!enabled || request.current) return false;
     request.current = true;
     setActionError('');
@@ -127,16 +137,26 @@ export function useBrandMediaAiRuns(
       const run = await action();
       signal.throwIfAborted();
       version.current += 1;
+      unconfirmed.current.delete(run.input.requestId);
       const result = [
         run,
         ...currentRuns.current.filter((prior) => prior.id !== run.id),
       ];
       currentRuns.current = result;
       setRuns(result);
-      if (!brandMediaAiActive(run)) reload([run]);
+      if (run.state === 'succeeded' || run.state === 'conflict')
+        reload([run.input]);
       return true;
     } catch (cause) {
       if (!signal.aborted) {
+        if (input) {
+          if (
+            cause instanceof EmployeeBrandMediaRequestError &&
+            cause.status === 409
+          )
+            reload([input]);
+          else unconfirmed.current.add(input.requestId);
+        }
         setActionError(
           cause instanceof EmployeePluginUnavailableError
             ? '当前对话已切换，请重新打开品牌自媒体。'
@@ -145,7 +165,9 @@ export function useBrandMediaAiRuns(
               : '无法提交生成请求。',
         );
       }
-      void refresh();
+      // An already running GET may have started before the write. Read once
+      // from the server after it has settled.
+      void (reading.current ?? Promise.resolve()).then(refresh);
       return false;
     } finally {
       request.current = false;
@@ -156,7 +178,7 @@ export function useBrandMediaAiRuns(
     error: actionError || readError,
     refresh,
     start: (input: BrandMediaAiInput) =>
-      change(() => write((current) => current.startAi(input))),
+      change(() => write((current) => current.startAi(input)), input),
     cancel: (id: string) =>
       change(() => write((current) => current.cancelAi(id))),
   };

@@ -74,6 +74,12 @@
   padding-inline: var(--ar-space-2);
   font: var(--ar-font-caption);
 }
+.primary-button[data-variant='default'] {
+  background: var(--dsw-static-neutral-1000);
+}
+.primary-button[data-variant='default']:enabled:hover {
+  background: var(--dsw-static-neutral-900);
+}
 .help,
 .article-tools {
   margin-inline-start: auto;
