@@ -332,8 +332,12 @@ type PluginCardAction = keyof typeof pluginCardVariants;
 export async function measureAccountBrandMediaOpen(
   page: Page,
   trigger: Locator,
+  roots: {
+    from: { threadId: string; nativeSessionId: string };
+    to: { threadId: string; nativeSessionId: string };
+  },
 ) {
-  await trigger.evaluate((button) => {
+  await trigger.evaluate((button, { from, to }) => {
     type Sample = { shellMs: number; usableMs: number };
     const host = window as typeof window & {
       brandMediaOpenSample?: Promise<Sample>;
@@ -353,6 +357,25 @@ export async function measureAccountBrandMediaOpen(
                 getComputedStyle(node).visibility === 'visible'
               );
             });
+          const ready = '[data-employee-brand-media-ready] [role="tabpanel"]';
+          const current = ({ threadId, nativeSessionId }: typeof to) => {
+            const selection = window.__a6Observed?.inspect() as
+              { account?: string } | undefined;
+            const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+            const root = port
+              ?.getDirectory()
+              ?.roots.find(({ target }) => target.threadId === threadId);
+            return (
+              selection?.account === threadId &&
+              root?.target.nativeSessionId === nativeSessionId &&
+              !root.signal.aborted &&
+              port?.isHostSelectionCurrent?.(root.target) === true
+            );
+          };
+          if (!current(from) || visible(ready))
+            return reject(
+              Error('BrandMedia timing started from the wrong view'),
+            );
           const frame = () => {
             const elapsed = performance.now() - start;
             if (
@@ -361,10 +384,7 @@ export async function measureAccountBrandMediaOpen(
               )
             )
               shellMs ??= elapsed;
-            if (
-              shellMs !== undefined &&
-              visible('[data-employee-brand-media-ready] [role="tabpanel"]')
-            )
+            if (shellMs !== undefined && visible(ready) && current(to))
               return resolve({ shellMs, usableMs: elapsed });
             if (elapsed > 5_000)
               return reject(Error('BrandMedia did not become usable'));
@@ -376,7 +396,7 @@ export async function measureAccountBrandMediaOpen(
       );
     });
     void host.brandMediaOpenSample.catch(() => {});
-  });
+  }, roots);
   await trigger.click();
   return page.evaluate(
     () =>

@@ -20,6 +20,7 @@ import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal
 import {
   PersonVmError,
   PersonVmService,
+  PostgresPersonVmStore,
   type MicrosandboxPersonVm,
   type PersonVmActivity,
   type PersonVmBinding,
@@ -705,7 +706,14 @@ export function createStageAAccountRuntime(input: {
       if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
       busy = error;
     }
-    const row = await store.read(binding.personId);
+    const readHost = () => store.read(binding.personId);
+    const row = await (observe
+      ? PostgresPersonVmStore.withProofReadSignal(
+          binding.personId,
+          signal,
+          readHost,
+        )
+      : readHost());
     signal.throwIfAborted();
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');

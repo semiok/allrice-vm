@@ -144,8 +144,13 @@ import {
   serveAccountBrandMedia,
 } from './fixtures/account-brand-media-browser';
 import { openBrandMediaAiBrowserRunner } from './fixtures/account-brand-media-ai-browser';
+import { openBrandMediaBenchmarkOwner } from './fixtures/account-brand-media-benchmark';
 
-import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
+import {
+  brandMediaModule,
+  brandMediaRelease,
+  type BrandMediaWorkspaceBootstrapResult,
+} from '@allrice/contracts';
 import {
   employeePluginDirectoryChanged,
   employeePluginGrantChanged,
@@ -3286,6 +3291,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             fixtureHostThread = root.threadId;
             modelCarrier!.setSelection?.(root);
           };
+          let benchmarkDocument: DEntryAccountDocument | undefined;
+          let recordBenchmarkReceipt:
+            ((receipt: BrandMediaWorkspaceBootstrapResult) => void) | undefined;
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -3296,9 +3304,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             loginSessionId: state.loginSessionId,
             vmId,
             revoked: revoked.signal,
-            assertCurrent: async (_login, signal) => signal.throwIfAborted(),
+            async assertCurrent(next, signal, observe) {
+              if (benchmarkDocument)
+                return benchmarkDocument.assertCurrent(next, signal, observe);
+              signal.throwIfAborted();
+            },
             directory: async () => browserDirectory(),
-            async select(_login, { selection, operationId }, _signal, publish) {
+            async select(next, request, signal, publish) {
+              if (benchmarkDocument) {
+                return benchmarkDocument.select(
+                  next,
+                  request,
+                  signal,
+                  async (receipt, commit) => {
+                    const revision = directory.revision + 1;
+                    await publish!(
+                      {
+                        ...receipt,
+                        directory: { ...receipt.directory, revision },
+                      },
+                      () => {
+                        commit();
+                        directory.revision = revision;
+                      },
+                    );
+                  },
+                );
+              }
+              const { selection, operationId } = request;
               const target = directory.roots.find(
                 (root) =>
                   root.employeeInstanceId === selection.employeeInstanceId &&
@@ -3376,12 +3409,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await publish!(receipt, () => focusFixtureRoot(root));
               return receipt;
             },
-            async brandMediaBootstrap(
-              next,
-              { selection, calendar },
-              signal,
-              publish,
-            ) {
+            async brandMediaBootstrap(next, request, signal, publish) {
+              if (benchmarkDocument)
+                return benchmarkDocument.brandMediaBootstrap!(
+                  next,
+                  request,
+                  signal,
+                  (receipt, assertLive) => {
+                    publish(receipt, assertLive);
+                    recordBenchmarkReceipt?.(receipt);
+                  },
+                );
+              const { selection, calendar } = request;
               const target = directory.roots.find(
                 (root) =>
                   root.employeeInstanceId === selection.employeeInstanceId &&
@@ -8299,112 +8338,174 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               const timingEntries = ['focused', 'cross-employee'] as const;
               const rounds = brandMediaBenchmark ? 30 : 3;
+              const benchmark = brandMediaBenchmark
+                ? await openBrandMediaBenchmarkOwner({
+                    db,
+                    host: hostKey,
+                    jobId,
+                    context,
+                    initial: pendingB,
+                    roots: directory.roots,
+                    nativeSessions: guestSessions,
+                    signal: active,
+                    async openCarrier() {
+                      return {
+                        ...modelCarrier!,
+                        setSelection: focusFixtureRoot,
+                        async close() {},
+                      };
+                    },
+                  })
+                : undefined;
+              benchmarkDocument = benchmark?.document;
               const timings = [];
-              for (let round = 1; round <= rounds; round++) {
-                for (const entry of timingEntries) {
-                  if (entry === 'cross-employee') {
-                    await clickSidebarSession(/产品策划.*个工作/, threadId);
-                    await waitForFocusedRoot(directory.roots[0]!);
-                  } else await waitForFocusedRoot(pendingB);
-                  await openDetails('数据分析');
-                  await brandShortcut.waitFor();
-                  const before = page.url();
-                  const requests: string[] = [];
-                  const bootstrapStatuses: number[] = [];
-                  const onRequest = (request: PlaywrightRequest) => {
-                    const url = new URL(request.url());
-                    if (
-                      url.pathname.endsWith('/brand-media/workspace') &&
-                      url.searchParams.get('operation') === 'bootstrap'
-                    ) {
-                      requests.push(
-                        request.method() === 'POST' && bootstrapBrand(url)
-                          ? 'bootstrap'
-                          : 'unexpected-bootstrap',
-                      );
-                    } else if (request.url() === selectUrl)
-                      requests.push('select');
-                    else if (
-                      url.pathname.endsWith('/brand-media/workspace/context') ||
-                      url.searchParams.get('view') === 'calendar'
-                    )
-                      requests.push('legacy-read');
-                  };
-                  const onResponse = (response: PlaywrightResponse) => {
-                    if (bootstrapBrand(new URL(response.url())))
-                      bootstrapStatuses.push(response.status());
-                  };
-                  page.on('request', onRequest);
-                  page.on('response', onResponse);
-                  try {
-                    const sample = await measureAccountBrandMediaOpen(
-                      page,
-                      brandShortcut,
-                    );
-                    if (entry === 'focused') expect(page.url()).toBe(before);
-                    await page.waitForURL(
-                      (url) =>
-                        url.searchParams.get('threadId') === pendingB.threadId,
-                    );
-                    const recorded = {
-                      round,
-                      entry,
-                      ...sample,
-                      requests: [...requests],
-                      bootstrapStatuses: [...bootstrapStatuses],
-                    };
-                    timings.push(recorded);
-                    console.info(
-                      'BrandMedia H3 navigation sample:',
-                      JSON.stringify(recorded),
-                    );
-                    if (brandArtifacts)
-                      await writeFile(
-                        join(brandArtifacts, 'H3-NAVIGATION.json'),
-                        JSON.stringify(timings, null, 2),
-                      );
-                    expect(requests).toEqual(['bootstrap']);
-                    expect(bootstrapStatuses).toEqual([200]);
-                    if (!brandMediaBenchmark) {
-                      expect(sample.usableMs).toBeLessThanOrEqual(
-                        entry === 'focused' ? 1_200 : 2_000,
-                      );
-                      expect(sample.shellMs).toBeLessThanOrEqual(200);
+              try {
+                for (let round = 1; round <= rounds; round++) {
+                  for (const entry of timingEntries) {
+                    const source =
+                      entry === 'cross-employee'
+                        ? directory.roots[0]!
+                        : pendingB;
+                    if (entry === 'cross-employee') {
+                      await clickSidebarSession(/产品策划.*个工作/, threadId);
                     }
-                    await brandWorkspace
-                      .getByRole('button', { name: '返回聊天' })
-                      .click();
-                    await draft.waitFor();
-                  } finally {
-                    page.off('request', onRequest);
-                    page.off('response', onResponse);
+                    await waitForFocusedRoot(source);
+                    await openDetails('数据分析');
+                    await brandShortcut.waitFor();
+                    const before = page.url();
+                    const requests: string[] = [];
+                    const bootstrapStatuses: number[] = [];
+                    const targetRoot = {
+                      threadId: pendingB.threadId,
+                      nativeSessionId: pendingB.nativeSessionId,
+                    };
+                    const sourceRoot = {
+                      threadId: source.threadId,
+                      nativeSessionId: source.nativeSessionId,
+                    };
+                    const receipts: Array<{
+                      threadId: string;
+                      nativeSessionId: string;
+                      complete: boolean;
+                    }> = [];
+                    recordBenchmarkReceipt = (receipt) => {
+                      receipts.push({
+                        threadId: receipt.root.threadId,
+                        nativeSessionId: receipt.root.nativeSessionId,
+                        complete: receipt.calendar.complete,
+                      });
+                    };
+                    const onRequest = (request: PlaywrightRequest) => {
+                      const url = new URL(request.url());
+                      if (
+                        url.pathname.endsWith('/brand-media/workspace') &&
+                        url.searchParams.get('operation') === 'bootstrap'
+                      ) {
+                        requests.push(
+                          request.method() === 'POST' && bootstrapBrand(url)
+                            ? 'bootstrap'
+                            : 'unexpected-bootstrap',
+                        );
+                      } else if (request.url() === selectUrl)
+                        requests.push('select');
+                      else if (
+                        url.pathname.endsWith(
+                          '/brand-media/workspace/context',
+                        ) ||
+                        url.searchParams.get('view') === 'calendar'
+                      )
+                        requests.push('legacy-read');
+                    };
+                    const onResponse = (response: PlaywrightResponse) => {
+                      if (bootstrapBrand(new URL(response.url())))
+                        bootstrapStatuses.push(response.status());
+                    };
+                    page.on('request', onRequest);
+                    page.on('response', onResponse);
+                    try {
+                      const sample = await measureAccountBrandMediaOpen(
+                        page,
+                        brandShortcut,
+                        { from: sourceRoot, to: targetRoot },
+                      );
+                      if (entry === 'focused') expect(page.url()).toBe(before);
+                      await page.waitForURL(
+                        (url) =>
+                          url.searchParams.get('threadId') ===
+                          pendingB.threadId,
+                      );
+                      const recorded = {
+                        round,
+                        entry,
+                        ...sample,
+                        source: sourceRoot,
+                        painted: targetRoot,
+                        requests: [...requests],
+                        bootstrapStatuses: [...bootstrapStatuses],
+                        ownerReceipts: [...receipts],
+                      };
+                      timings.push(recorded);
+                      console.info(
+                        'BrandMedia H3 navigation sample:',
+                        JSON.stringify(recorded),
+                      );
+                      if (brandArtifacts)
+                        await writeFile(
+                          join(brandArtifacts, 'H3-NAVIGATION.json'),
+                          JSON.stringify(timings, null, 2),
+                        );
+                      expect(requests).toEqual(['bootstrap']);
+                      expect(bootstrapStatuses).toEqual([200]);
+                      if (benchmarkDocument)
+                        expect(receipts).toEqual([
+                          { ...targetRoot, complete: true },
+                        ]);
+                      if (!brandMediaBenchmark) {
+                        expect(sample.usableMs).toBeLessThanOrEqual(
+                          entry === 'focused' ? 1_200 : 2_000,
+                        );
+                        expect(sample.shellMs).toBeLessThanOrEqual(200);
+                      }
+                      await brandWorkspace
+                        .getByRole('button', { name: '返回聊天' })
+                        .click();
+                      await draft.waitFor();
+                    } finally {
+                      page.off('request', onRequest);
+                      page.off('response', onResponse);
+                      recordBenchmarkReceipt = undefined;
+                    }
                   }
                 }
-              }
-              console.info(
-                'BrandMedia H3 navigation timing:',
-                JSON.stringify({
-                  browser: browser.version(),
-                  samples: timings,
-                }),
-              );
-              if (brandMediaBenchmark) {
-                const percentile95 = (values: number[]) =>
-                  values.sort((left, right) => left - right)[
-                    Math.ceil(values.length * 0.95) - 1
-                  ]!;
-                for (const entry of timingEntries) {
-                  const samples = timings.filter(
-                    (sample) => sample.entry === entry,
-                  );
-                  expect(samples).toHaveLength(rounds);
-                  expect(
-                    percentile95(samples.map(({ shellMs }) => shellMs)),
-                  ).toBeLessThan(100);
-                  expect(
-                    percentile95(samples.map(({ usableMs }) => usableMs)),
-                  ).toBeLessThanOrEqual(entry === 'focused' ? 1_200 : 2_000);
+                console.info(
+                  'BrandMedia H3 navigation timing:',
+                  JSON.stringify({
+                    browser: browser.version(),
+                    samples: timings,
+                    owner: benchmarkDocument ? 'production' : 'fixture',
+                  }),
+                );
+                if (brandMediaBenchmark) {
+                  const percentile95 = (values: number[]) =>
+                    values.sort((left, right) => left - right)[
+                      Math.ceil(values.length * 0.95) - 1
+                    ]!;
+                  for (const entry of timingEntries) {
+                    const samples = timings.filter(
+                      (sample) => sample.entry === entry,
+                    );
+                    expect(samples).toHaveLength(rounds);
+                    expect(
+                      percentile95(samples.map(({ shellMs }) => shellMs)),
+                    ).toBeLessThan(100);
+                    expect(
+                      percentile95(samples.map(({ usableMs }) => usableMs)),
+                    ).toBeLessThanOrEqual(entry === 'focused' ? 1_200 : 2_000);
+                  }
                 }
+              } finally {
+                benchmarkDocument = undefined;
+                await benchmark?.close();
               }
 
               await page.setViewportSize({ width: 390, height: 900 });
