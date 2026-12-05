@@ -201,7 +201,11 @@ import {
   readAccountGuestTeamGrant,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
-import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  createPostgresShortReadPool,
+  PersonVmError,
+  PostgresPersonVmStore,
+} from '@allrice/person-vm';
 import { createAccountHostNative } from './account-host/native.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
 import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
@@ -7804,6 +7808,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             const target = await readCurrentAccountGuestSessionOrigin(
               host,
               args.id,
+              active,
             );
             if (!target) throw Error('Unknown native session');
             const value = await readAccountGuestSession({
@@ -7846,6 +7851,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let session: DEntryEmployeeSessionBinding;
       const failures: unknown[] = [];
       try {
+        // The suite injects a bare PG client. Give this scenario the retained
+        // proof reader port the real Worker uses instead of a new dial per read.
+        const proofs = createPostgresShortReadPool(db.options, {
+          max: 4,
+          retain: true,
+        });
+        const proofReader: NonNullable<
+          ReturnType<typeof database.getDatabase>['shortRead']
+        > = (signal, read, options) =>
+          proofs.read(signal, read, undefined, options);
+        Object.assign(db, { shortRead: proofReader });
+        cleanup.push(async () => {
+          Reflect.deleteProperty(db, 'shortRead');
+          await proofs.close();
+        });
         const seal = vi
           .spyOn(buildIdentity, 'readServiceBuildIdentity')
           .mockResolvedValue({
@@ -8068,7 +8088,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     messageId: string,
                     signal: AbortSignal,
                   ) {
-                    if (!(await readCurrentAccountGuestSessionOrigin(host, id)))
+                    if (
+                      !(await readCurrentAccountGuestSessionOrigin(
+                        host,
+                        id,
+                        signal,
+                      ))
+                    )
                       throw Error('Missing current account session origin');
                     return readInbox(
                       id,
