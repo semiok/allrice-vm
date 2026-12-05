@@ -4632,22 +4632,55 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await captureNewSessionGuide(page, browser.version(), 'apps');
           await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
           const brandExample = page.getByRole('dialog', { name: '品牌自媒体' });
-          const firstBrandBootstrap = page.waitForResponse(
-            (reply) =>
-              reply.request().method() === 'POST' &&
-              new URL(reply.url()).searchParams.get('operation') ===
-                'bootstrap',
-          );
-          void firstBrandBootstrap.catch(() => {});
-          await brandExample
-            .getByRole('button', { name: '打开品牌自媒体' })
-            .click();
-          const firstBrandReply = await firstBrandBootstrap;
-          expect(firstBrandReply.status()).toBe(200);
-          const brandWorkspace = page.locator('[data-employee-brand-media]');
+          const brandExampleAction = brandExample.getByRole('button', {
+            name: '打开品牌自媒体',
+          });
           const brandOpening = page.locator(
             '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
           );
+          const guideBootstrap = (url: URL) =>
+            url.pathname ===
+              `/api/v1/d-entry/panels/${employeeInstanceId}/brand-media/workspace` &&
+            url.searchParams.get('operation') === 'bootstrap';
+          const guideRequested = Promise.withResolvers<void>();
+          const releaseGuideBootstrap = Promise.withResolvers<void>();
+          const holdGuideBootstrap = async (route: Route) => {
+            guideRequested.resolve();
+            await releaseGuideBootstrap.promise;
+            await route.abort().catch(() => {});
+          };
+          await page.route(guideBootstrap, holdGuideBootstrap, { times: 1 });
+          try {
+            await brandExampleAction.click();
+            await waitForAccountFixture(
+              'BrandMedia bootstrap from the new session guide',
+              guideRequested.promise,
+            );
+            await brandOpening
+              .getByRole('button', { name: '返回聊天' })
+              .click();
+            await brandOpening.waitFor({ state: 'hidden' });
+            await expect
+              .poll(() =>
+                brandExampleAction.evaluate(
+                  (button) => button === document.activeElement,
+                ),
+              )
+              .toBe(true);
+          } finally {
+            releaseGuideBootstrap.resolve();
+            await page.unroute(guideBootstrap, holdGuideBootstrap);
+          }
+          const firstBrandBootstrap = page.waitForResponse(
+            (reply) =>
+              reply.request().method() === 'POST' &&
+              guideBootstrap(new URL(reply.url())),
+          );
+          void firstBrandBootstrap.catch(() => {});
+          await brandExampleAction.click();
+          const firstBrandReply = await firstBrandBootstrap;
+          expect(firstBrandReply.status()).toBe(200);
+          const brandWorkspace = page.locator('[data-employee-brand-media]');
           await brandWorkspace
             .getByRole('button', { name: '返回聊天' })
             .click();
