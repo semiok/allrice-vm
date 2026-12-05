@@ -263,7 +263,7 @@ it('does not start another stock refill after a probe reports unconfirmed SQL cl
   }
 });
 
-it('holds a requested refill until inventory is confirmed after a timed-out pause', async () => {
+it('requires a fresh inventory verification when a late probe finishes after the pause times out', async () => {
   const checking = latch();
   const releaseCheck = latch();
   const refilling = latch();
@@ -279,10 +279,9 @@ it('holds a requested refill until inventory is confirmed after a timed-out paus
     lifetime: new AbortController().signal,
     refill,
     inForeground,
-    async checkRefillSettled(signal) {
+    async checkRefillSettled() {
       checking.resolve();
       await releaseCheck.promise;
-      signal.throwIfAborted();
       return true;
     },
     observe: vi.fn(),

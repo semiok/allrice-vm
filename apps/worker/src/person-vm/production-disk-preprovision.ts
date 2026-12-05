@@ -90,7 +90,7 @@ export function startProductionAccountDiskPoolRefill(input: {
   let wake: (() => void) | undefined;
   let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
-  let inventoryUnverified = false;
+  let unverifiedProbe: AbortSignal | undefined;
   let pendingPause: { task: Promise<void>; finished: AbortSignal } | undefined;
   async function waitForPause(finished: AbortSignal, wait: AbortSignal) {
     wait.throwIfAborted();
@@ -153,7 +153,7 @@ export function startProductionAccountDiskPoolRefill(input: {
     while (!signal.aborted && !failedClose) {
       // Reopening foreground work cannot reopen refill while a probe owns
       // its SQL session or while the last stock observation is unconfirmed.
-      if (paused || pendingPause || inventoryUnverified || !requested) {
+      if (paused || pendingPause || unverifiedProbe || !requested) {
         await park();
         continue;
       }
@@ -182,8 +182,8 @@ export function startProductionAccountDiskPoolRefill(input: {
       assertCleanupConfirmed();
       signal.throwIfAborted();
       const refill = current;
-      inventoryUnverified = true;
       const finished = new AbortController();
+      unverifiedProbe = finished.signal;
       const settling = (async () => {
         // Yield at the same checkpoints as a first account open. Keep this
         // request alive through detach and ledger settlement, even if the
@@ -204,17 +204,19 @@ export function startProductionAccountDiskPoolRefill(input: {
             throw error;
           });
         if (!settled) throw new PersonVmError('CLEANUP_INCOMPLETE');
-        inventoryUnverified = false;
       })().finally(() => {
         pendingPause = undefined;
         finished.abort();
-        wake?.();
       });
       pendingPause = { task: settling, finished: finished.signal };
       void settling.catch(() => {});
       await waitForPause(finished.signal, wait);
       await settling;
       wait.throwIfAborted();
+      if (unverifiedProbe === finished.signal) {
+        unverifiedProbe = undefined;
+        wake?.();
+      }
     },
     requestRefill,
     resume() {
