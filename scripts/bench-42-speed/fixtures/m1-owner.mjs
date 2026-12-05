@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
   lstat,
@@ -17,11 +17,12 @@ import { dirname, join, relative } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BenchError, check } from '../contracts.ts';
+import { BenchError, check, failureCode } from '../contracts.ts';
 import { syntheticCodexCredentials } from '../native-dsh.ts';
-import { repository } from '../owner.ts';
+import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
+import { fixtureTraceSealed } from '../trace-writer.mjs';
 import { resolveServiceBuildSource } from '../../dev-release/prepare-identity-root.mjs';
 
 async function verifiedGuest(checkout, native, signal) {
@@ -284,6 +285,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     socketRoot,
     checkout,
     runtime,
+    workerReady = false,
     registered = false,
     sealIncomplete = false;
   const captureRecovery = [];
@@ -617,6 +619,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             cwd: checkout,
             env: { ...env, ...wire },
             logPath: join(root, 'worker.log'),
+            traceIpc: true,
           },
         );
         web = await launch(
@@ -647,6 +650,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             ready(origin + '/api/health/ready', web, active, () => true),
           ]),
         );
+        workerReady = true;
       };
       await startServices(signal);
     },
@@ -722,6 +726,10 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         },
       };
     },
+    async flushWire(signal) {
+      check(worker?.alive(), 'm1-worker-wire-barrier-unavailable');
+      await worker.traceBarrier(randomUUID(), signal);
+    },
     async collectGuestTrace(signal) {
       const ids = JSON.parse((await db('owned-identities', signal)).stdout);
       check(ids.length === 1, 'm1-guest-trace-identity-unconfirmed');
@@ -746,7 +754,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         ).stdout
       );
     },
-    async restart(signal) {
+    async restart(signal, observe) {
       const { readMicrosandboxJobInspection, readMicrosandboxJobExit } =
         await import(
           pathToFileURL(
@@ -755,16 +763,32 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         );
       const current = async (active) =>
         JSON.parse((await db('owned-job', active)).stdout);
-      const before = await current(signal);
       const validJob = (row) =>
         row &&
         /^[\w-]{1,160}$/u.test(row.jobId) &&
+        /^[0-9a-f-]{36}$/u.test(row.vmId) &&
         /^[0-9a-f-]{36}$/u.test(row.generation);
-      check(validJob(before), 'm1-restart-job-unconfirmed');
-      const guest = await ownedGuest(config, before.vmId, signal);
-      check(
-        guest && (await guest.inspect()) === 'running',
-        'm1-restart-guest-unconfirmed',
+      const before = await restartStep(
+        observe,
+        'old-job',
+        async () => {
+          const job = await current(signal);
+          check(validJob(job), 'm1-restart-job-unconfirmed');
+          return job;
+        },
+        (job) => job,
+      );
+      const guest = await restartStep(
+        observe,
+        'old-guest-inspect',
+        async () => {
+          const owned = await ownedGuest(config, before.vmId, signal);
+          check(
+            owned && (await owned.inspect()) === 'running',
+            'm1-restart-guest-unconfirmed',
+          );
+          return owned;
+        },
       );
       const inspect = async (target, jobId) =>
         readMicrosandboxJobInspection(
@@ -780,55 +804,152 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           ).stdout,
           jobId,
         );
-      const old = await inspect(guest, before.jobId);
-      check(old.state === 'running', 'm1-restart-job-unconfirmed');
-      // Retire the isolated native DSH process, keeping its VM and storage.
-      // Let the Worker reconcile the exact exited job and start its successor.
+      const jobEvidence = ({ pid, runtimeBootId }) => ({ pid, runtimeBootId });
+      const old = await restartStep(
+        observe,
+        'old-job-inspect',
+        async () => {
+          const job = await inspect(guest, before.jobId);
+          check(job.state === 'running', 'm1-restart-job-unconfirmed');
+          return job;
+        },
+        jobEvidence,
+      );
+      // Retire only the isolated DSH process. The same VM and disk stay up.
       const started = performance.now();
-      await guest.invoke('kill', guest.name, '--job', before.jobId);
-      const wait = await guest
-        .invoke('wait', guest.name, '--job', before.jobId, '--format', 'json')
-        .catch((error) => {
-          if (typeof error.code === 'number' && error.stdout)
-            return { stdout: error.stdout };
-          throw error;
-        });
-      const exit = readMicrosandboxJobExit(wait.stdout);
-      check(!exit.timedOut, 'm1-restart-job-join-unconfirmed');
-      return async (active, readyAtMs) => {
-        const after = await current(active);
-        check(
-          validJob(after) &&
-            after.vmId === before.vmId &&
-            after.jobId !== before.jobId &&
-            after.generation !== before.generation,
-          'm1-restart-successor-unconfirmed',
+      await restartStep(observe, 'kill', () =>
+        guest.invoke('kill', guest.name, '--job', before.jobId),
+      );
+      const exit = await restartStep(
+        observe,
+        'wait-exit',
+        async () => {
+          const waited = await guest
+            .invoke(
+              'wait',
+              guest.name,
+              '--job',
+              before.jobId,
+              '--format',
+              'json',
+            )
+            .catch((error) => {
+              if (typeof error.code === 'number' && error.stdout)
+                return { stdout: error.stdout };
+              throw error;
+            });
+          const exit = readMicrosandboxJobExit(waited.stdout);
+          check(!exit.timedOut, 'm1-restart-job-join-unconfirmed');
+          return exit;
+        },
+        ({ exitCode }) => ({ exitCode }),
+      );
+      return async (active) => {
+        const after = await restartStep(
+          observe,
+          'new-job',
+          async () => {
+            // Browser navigation can wake the workbench. Observe the PG
+            // successor in parallel so browser failures cannot hide it.
+            for (;;) {
+              active.throwIfAborted();
+              const row = await current(active);
+              if (row) {
+                check(
+                  validJob(row) && row.vmId === before.vmId,
+                  'm1-restart-guest-unconfirmed',
+                );
+                if (
+                  row.jobId !== before.jobId &&
+                  row.generation !== before.generation
+                )
+                  return row;
+              }
+              await delay(750, undefined, { signal: active });
+            }
+          },
+          (job) => job,
         );
-        const retained = await ownedGuest(config, after.vmId, active);
-        check(retained, 'm1-restart-guest-unconfirmed');
-        const replacement = await inspect(retained, after.jobId);
-        check(
-          replacement.state === 'running' &&
-            replacement.runtimeBootId === old.runtimeBootId,
-          'm1-restart-successor-unconfirmed',
+        const replacement = await restartStep(
+          observe,
+          'new-job-inspect',
+          async () => {
+            const retained = await ownedGuest(config, after.vmId, active);
+            check(retained, 'm1-restart-guest-unconfirmed');
+            const job = await inspect(retained, after.jobId);
+            await observe('new-job-boot', 'end', jobEvidence(job));
+            check(
+              job.state === 'running' &&
+                job.runtimeBootId === old.runtimeBootId,
+              'm1-restart-successor-unconfirmed',
+            );
+            return job;
+          },
+          jobEvidence,
         );
         return {
           target: 'guest-dsh',
           stoppedJobId: before.jobId,
           startedJobId: after.jobId,
+          stoppedGeneration: before.generation,
+          startedGeneration: after.generation,
+          vmId: after.vmId,
+          runtimeBootId: replacement.runtimeBootId,
           stoppedPid: old.pid,
           startedPid: replacement.pid,
           exitCode: exit.exitCode,
-          elapsedMs: readyAtMs - started,
+          startedAtMs: started,
+          backendElapsedMs: performance.now() - started,
         };
       };
     },
     async close(signal) {
+      let workerStop;
       try {
         try {
           await web?.close();
         } finally {
-          if (worker) await worker.close(75_000);
+          if (worker) {
+            let traceSeal = 'not-ready';
+            try {
+              // Measure and the restart observations have ended. Seal the
+              // trace before SIGTERM, which the product may defer on purpose.
+              if (workerReady && worker.signal('SIGUSR2')) {
+                const active = globalThis.AbortSignal.any([
+                  signal,
+                  globalThis.AbortSignal.timeout(10_000),
+                ]);
+                const path = join(input.root, 'worker-trace-receipt.json');
+                while (worker.alive()) {
+                  active.throwIfAborted();
+                  const ready = await readFile(path, 'utf8').catch((error) => {
+                    if (error.code === 'ENOENT') return undefined;
+                    throw error;
+                  });
+                  if (ready) {
+                    const receipt = JSON.parse(ready);
+                    check(
+                      fixtureTraceSealed(receipt, input.runId, worker.pid),
+                      'm1-worker-trace-seal-unconfirmed',
+                    );
+                    traceSeal = 'sealed';
+                    break;
+                  }
+                  await delay(50, undefined, { signal: active });
+                }
+              }
+            } catch (error) {
+              traceSeal = failureCode(error);
+            } finally {
+              const exited = await worker.close(75_000);
+              workerStop = {
+                pid: worker.pid,
+                traceSeal,
+                exitCode: exited.code,
+                exitSignal: exited.signal,
+              };
+            }
+          }
         }
         if (account) {
           const ids = JSON.parse(
@@ -870,7 +991,18 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         );
         throw error;
       }
-      return { runId: input.runId, released: true };
+      if (workerStop)
+        await writeFile(
+          join(input.evidence, 'm1-worker-stop.json'),
+          JSON.stringify(workerStop) + '\n',
+          { flag: 'wx', mode: 0o600 },
+        );
+      return {
+        runId: input.runId,
+        released: true,
+        traceSealPid:
+          workerStop?.traceSeal === 'sealed' ? workerStop.pid : undefined,
+      };
     },
   };
 }
