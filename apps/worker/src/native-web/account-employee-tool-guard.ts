@@ -27,6 +27,7 @@ import type {
   GenerateOptions,
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
+import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
@@ -129,7 +130,7 @@ function withoutHumanAccountTools(request: GenerateOptions): GenerateOptions {
         return [];
       if (
         message.role === 'user' &&
-        message.source.kind === 'repeat-tool-reminder' &&
+        message.source?.kind === 'repeat-tool-reminder' &&
         message.source.form === 'notice' &&
         typeof message.source.summary === 'string' &&
         requiresHumanAccountInput(
