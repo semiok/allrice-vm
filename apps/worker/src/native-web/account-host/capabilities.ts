@@ -6,6 +6,7 @@ import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
 import {
   DEntryDelegationOriginSchema,
   DEntryEmployeeSessionBindingSchema,
+  sameDEntryEmployeeSessionTarget,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -34,6 +35,7 @@ import {
   withDEntryBusinessAuthority,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
+import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
 import {
@@ -141,7 +143,7 @@ export function createAccountHostCapabilityHandler(
       const deliver = async () => {
         await waitForDEntryAccountRead(
           readWithCurrentHost(checking, (proof) =>
-            assertExact(entry, proof, true, job.jobId),
+            assertExact(entry, proof, true, job.jobId, { shortRead: true }),
           ),
           checking,
         );
@@ -217,7 +219,7 @@ export function createAccountHostCapabilityHandler(
         )
           return;
         if (error instanceof DEntryA2WriteFrozenError) {
-          active.throwIfAborted();
+          checking.throwIfAborted();
           sendAccountGuestWriteFrozen(response);
           return;
         }
@@ -243,7 +245,9 @@ export function createAccountHostCapabilityHandler(
       let projectionFailure: unknown;
       const projection = await readWithCurrentHost(active, async (checking) => {
         stage = 'exact-host';
-        await assertExact(entry, checking, true, job.jobId);
+        await assertExact(entry, checking, true, job.jobId, {
+          shortRead: true,
+        });
         stage = 'projection';
         const result = await readAccountGuestSession({
           session: origin.binding,
@@ -265,6 +269,8 @@ export function createAccountHostCapabilityHandler(
         logGuestReadFailure(stage, error, active);
         throw guestReadFailure(error);
       });
+      entry.stop.signal.throwIfAborted();
+      active.throwIfAborted();
       if (!projection) {
         sendAccountGuestWriteFrozen(response);
         return;
@@ -627,7 +633,15 @@ export function createAccountHostCapabilityHandler(
       response.writeHead(204).end();
       return;
     }
-    const latest = await currentOrigin(entry, id);
+    const selectingModel = body.command === 'read-model';
+    const checking = selectingModel
+      ? AbortSignal.any([active, entry.stop.signal])
+      : active;
+    const latest = await (selectingModel
+      ? awaitAccountVmShortRead(checking, () =>
+          currentOrigin(entry, id, checking),
+        )
+      : currentOrigin(entry, id));
     if (!latest) throw denied();
     let value = latest.binding;
     if (body.command === 'delegate') {
@@ -673,9 +687,17 @@ export function createAccountHostCapabilityHandler(
       }
       return;
     }
-    if (body.command === 'read-model') {
+    if (selectingModel) {
+      checking.throwIfAborted();
+      if (
+        !origin ||
+        !sameDEntryEmployeeSessionTarget(origin.binding, value) ||
+        origin.binding.parentNativeSessionId !== value.parentNativeSessionId
+      )
+        throw denied();
       const selected = await modelForRoot(entry, value);
-      await verify(active);
+      await verify(checking, true);
+      checking.throwIfAborted();
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify(selected));
       return;

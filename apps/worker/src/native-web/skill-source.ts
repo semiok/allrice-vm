@@ -22,22 +22,27 @@ import {
   type PrincipalSkillResult,
   type PrincipalSkillSummary,
 } from '@allrice/d-entry-principal/types';
-import {
-  PersonVmError,
-  type PersonVmBinding,
-  type PersonVmPort,
-} from '@allrice/person-vm';
+import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
 
 const unavailable = { kind: 'unavailable' } as const;
 type Skill = PrincipalSkillSummary & {
   content: string | (() => Promise<string>);
 };
 
+export interface NativeWebVmAuthority {
+  assertCurrentBinding(
+    context: RequestContext,
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    options?: { shortRead: true },
+  ): Promise<void>;
+}
+
 export function nativeWebSkillSource(
   original: RequestContext,
   issue: DEntryScopeIssue,
   binding: PersonVmBinding,
-  vm: Pick<PersonVmPort, 'assertCurrentBinding'>,
+  vm: NativeWebVmAuthority,
   account?: true,
 ) {
   const { identity } = issue;
@@ -61,7 +66,7 @@ export function nativeWebSkillSource(
     employeeInstanceId: identity.employeeInstanceId,
     ...(identity.threadId && { threadId: identity.threadId }),
   };
-  const requireCurrent = async (signal: AbortSignal) => {
+  const requireCurrent = async (signal: AbortSignal, borrowReader = false) => {
     signal.throwIfAborted();
     await requireCurrentWorkspaceWriteAuthority(original, identity.workspaceId);
     if (
@@ -71,7 +76,11 @@ export function nativeWebSkillSource(
       )
     )
       throw denied();
-    await vm.assertCurrentBinding(context, binding, signal);
+    if (account && borrowReader)
+      await vm.assertCurrentBinding(context, binding, signal, {
+        shortRead: true,
+      });
+    else await vm.assertCurrentBinding(context, binding, signal);
     signal.throwIfAborted();
   };
   async function platform(signal: AbortSignal, name?: string) {
@@ -253,7 +262,9 @@ export function nativeWebSkillSource(
     read: PrincipalSkillRead,
     signal: AbortSignal,
   ): Promise<PrincipalSkillResult> => {
-    await requireCurrent(signal);
+    // rc.2 can cache an incomplete catalog as successful after a transient
+    // read failure. Only the one-off body request borrows for its first proof.
+    await requireCurrent(signal, read.kind === 'body');
     const name = read.kind === 'body' ? read.name : undefined;
     const first = await readAll(signal);
     await requireCurrent(signal);
@@ -304,6 +315,8 @@ export function nativeWebSkillSource(
       changed: () => void,
       lost: (error: unknown) => void,
     ) {
+      // The scope owns one subscription for its lifetime. A transient
+      // short-read rejection must not permanently fail that registration.
       await requireCurrent(signal);
       return subscribeDEntrySkillChanges(
         identity,

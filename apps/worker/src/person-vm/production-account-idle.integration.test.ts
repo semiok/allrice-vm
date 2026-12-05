@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import {
   createConnection,
   createServer as createTcpServer,
   type AddressInfo,
-  type Socket,
+  Socket,
 } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -54,11 +54,13 @@ import {
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
 import { createStageAAccountWorkbenchOwner } from '../d-entry/account-workbench-owner.js';
+import { createAccountHostCapabilityHandler } from '../native-web/account-host/capabilities.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
 import { createAccountHostDocument } from '../native-web/account-host/document.js';
 import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
 import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
 import { createAccountHostNative } from '../native-web/account-host/native.js';
+import { createAccountHostReverseService } from '../native-web/account-host/reverse-envelope.js';
 import type {
   AccountHostInput,
   AccountHostUploads,
@@ -71,6 +73,8 @@ import {
 } from '../native-web/account-runtime.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import { createProductionPersonVmAuthority } from './production-authority.js';
+import { createProductionEgressAuthority } from './model-authorization/egress-authority.js';
+import { bindProductionAccountControl } from './production-sources.js';
 import {
   createAccountUpgradeActivity,
   stopAccountForUpgrade,
@@ -397,7 +401,10 @@ suite('production account idle ownership', () => {
 
         const samples = 20;
         const warmed = opened;
-        for (let i = 0; i < samples; i++) await checkDocument(signal);
+        for (let i = 0; i < samples; i++) {
+          await openDocument({ host, jobId, context, workspaceId, signal });
+          await checkDocument(signal);
+        }
         const documentNewTcp = opened - warmed;
         const beforeControl = opened;
         for (let i = 0; i < samples; i++)
@@ -406,6 +413,251 @@ suite('production account idle ownership', () => {
         expect({ documentNewTcp, controlNewTcp }).toEqual({
           documentNewTcp: 0,
           controlNewTcp: 0,
+        });
+
+        const reverse = createAccountHostReverseService(
+          entries,
+          native,
+          createAccountHostCapabilityHandler(
+            input,
+            { entries, uploads },
+            native,
+            unexpected,
+          ),
+        );
+        const egress = createProductionEgressAuthority({
+          startup: {
+            catalog() {
+              throw Error('Unexpected employee catalog access');
+            },
+          },
+          modelAuthority: { assertCall: unexpected },
+          modelRoute: () => false,
+          accountHost: true,
+          lifetime: signal,
+        });
+        const service = bindProductionAccountControl(reverse, current, egress);
+        const guestRead = async (
+          command: 'read-session' | 'read-model',
+          active: AbortSignal,
+          beforeDispatch?: () => Promise<unknown>,
+        ): Promise<unknown> => {
+          const request = new IncomingMessage(new Socket());
+          request.headers = { 'x-allrice-account-control': entry.secret };
+          request.push(
+            JSON.stringify({
+              command,
+              generation: host.generation,
+              args: { id: root.nativeSessionId },
+            }),
+          );
+          request.push(null);
+          const reply = new ServerResponse(request);
+          const body = vi.spyOn(reply, 'end');
+          try {
+            const authorization = await service.resolve!(request, host, active);
+            try {
+              await current.authority.authorize(
+                authorization.context,
+                'read',
+                active,
+              );
+              await egress.authority.allow(
+                authorization.context,
+                host,
+                service.id,
+                active,
+              );
+              await beforeDispatch?.();
+              await authorization.dispatch(reply, active);
+            } finally {
+              await authorization.close?.();
+            }
+            expect(reply.statusCode).toBe(200);
+            expect(body).toHaveBeenCalledOnce();
+            return JSON.parse(String(body.mock.calls[0]?.[0]));
+          } finally {
+            body.mockRestore();
+            request.socket.destroy();
+          }
+        };
+        const readSession = async (active: AbortSignal) => {
+          expect(await guestRead('read-session', active)).toMatchObject({
+            binding: root,
+            peerEmployeeIds: [],
+          });
+        };
+        await readSession(signal);
+        const beforeSession = opened;
+        for (let i = 0; i < 5; i++) await readSession(signal);
+        // Each projection keeps one dedicated final proof after reading its
+        // authorized data. Earlier physical proofs reuse the warmed reader.
+        expect(opened - beforeSession).toBe(5);
+
+        const readModel = (active: AbortSignal) =>
+          guestRead('read-model', active);
+        await expect(readModel(signal)).resolves.toBeNull();
+        const beforeModel = opened;
+        for (let i = 0; i < 5; i++)
+          await expect(readModel(signal)).resolves.toBeNull();
+        expect(opened - beforeModel).toBe(5);
+
+        try {
+          await expect(
+            guestRead(
+              'read-model',
+              signal,
+              () => db`
+              update allrice_chat_sessions set archived_at=now() where id=${thread.id}`,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+        } finally {
+          await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+        }
+
+        const underReadLock = async (
+          check: (
+            blocked: () => Promise<readonly { pid: number; started: string }[]>,
+            release: () => void,
+          ) => Promise<void>,
+          relation = 'person_virtual_machines',
+        ) => {
+          const locked = deferred<number>();
+          const release = deferred();
+          const blocker = db.begin(async (tx) => {
+            await tx`lock table ${tx(relation)} in access exclusive mode`;
+            const [backend] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            locked.resolve(backend!.pid);
+            await release.promise;
+          });
+          void blocker.catch(locked.reject);
+          try {
+            const blockerPid = await locked.promise;
+            await check(
+              () => db<{ pid: number; started: string }[]>`
+                select pid, backend_start::text as started from pg_stat_activity
+                where ${blockerPid}::int=any(pg_blocking_pids(pid))`,
+              () => release.resolve(),
+            );
+          } finally {
+            release.resolve();
+            await blocker;
+          }
+        };
+        const blockedBackend = (
+          blocked: () => Promise<readonly { pid: number; started: string }[]>,
+        ) =>
+          vi.waitFor(
+            async () => {
+              const waiting = await blocked();
+              expect(waiting).toHaveLength(1);
+              const backend = waiting[0]!;
+              const socket = backendClients.get(backend.pid);
+              expect(socket).toBeDefined();
+              return { ...backend, socket: socket! };
+            },
+            { interval: 10 },
+          );
+
+        const expectJoined = (
+          backend: Awaited<ReturnType<typeof blockedBackend>>,
+        ) =>
+          vi.waitFor(async () => {
+            expect(backend.socket.closed).toBe(true);
+            expect(
+              await db`select pid from pg_stat_activity
+              where pid=${backend.pid} and backend_start::text=${backend.started}`,
+            ).toHaveLength(0);
+          });
+        for (const relation of [
+          'person_virtual_machines',
+          'allrice_chat_sessions',
+        ]) {
+          const caller = new AbortController();
+          const cancelled = Error('Guest session read cancelled during SQL');
+          await underReadLock(async (blocked) => {
+            const pendingSession = readSession(caller.signal).catch(
+              (error: unknown) => error,
+            );
+            try {
+              const backend = await blockedBackend(blocked);
+              caller.abort(cancelled);
+              await expect(pendingSession).resolves.toBe(cancelled);
+              await expectJoined(backend);
+            } finally {
+              caller.abort();
+              await pendingSession;
+            }
+          }, relation);
+        }
+
+        await underReadLock(async (_blocked, release) => {
+          const read = readers.vm.read;
+          let timeouts = 0;
+          const observed = vi
+            .spyOn(readers.vm, 'read')
+            .mockImplementation(async (personId, active) => {
+              try {
+                return await read(personId, active);
+              } catch (error) {
+                if (
+                  error instanceof Error &&
+                  'code' in error &&
+                  error.code === '55P03'
+                ) {
+                  timeouts++;
+                  release();
+                }
+                throw error;
+              }
+            });
+          try {
+            await expect(
+              readModel(AbortSignal.timeout(3_000)),
+            ).resolves.toBeNull();
+            expect(timeouts).toBe(1);
+          } finally {
+            observed.mockRestore();
+          }
+        });
+
+        await underReadLock(async (blocked, release) => {
+          const pending = readModel(AbortSignal.timeout(3_000));
+          void pending.catch(() => {});
+          try {
+            await blockedBackend(blocked);
+            // Observe the first lock wait end before releasing the table.
+            await vi.waitFor(
+              async () => expect(await blocked()).toHaveLength(0),
+              {
+                interval: 10,
+              },
+            );
+            release();
+            await expect(pending).resolves.toBeNull();
+          } finally {
+            release();
+            await pending.catch(() => {});
+          }
+        }, 'allrice_chat_sessions');
+
+        await underReadLock(async (blocked) => {
+          const retiredGuest = new AbortController();
+          entry.guest = { ...guest, revoked: retiredGuest.signal };
+          const pending = control.get(host, jobId, signal, { shortRead: true });
+          void pending.catch(() => {});
+          try {
+            const backend = await blockedBackend(blocked);
+            retiredGuest.abort(Error('Guest owner retired'));
+            await expect(pending).resolves.toBeNull();
+            await expectJoined(backend);
+          } finally {
+            retiredGuest.abort();
+            entry.guest = guest;
+            await pending;
+          }
         });
 
         // Startup takeover uses runtime.activity while holding a physical lease.
@@ -487,6 +739,9 @@ suite('production account idle ownership', () => {
         await expect(checkControl(signal)).rejects.toBeInstanceOf(
           AccountWorkbenchHostLost,
         );
+        await expect(readSession(signal)).rejects.toMatchObject({
+          code: 'DENIED',
+        });
         await db`update allrice_d_entry_account_hosts
           set job_id=${jobId} where person_id=${host.personId}`;
         await db`update person_virtual_machines

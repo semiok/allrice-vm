@@ -8,6 +8,18 @@ import {
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { deferredPromptFact } from '../../native-web/prompt-observation.js';
+import { awaitAccountVmShortRead } from './authority-read.js';
+
+it('leaves a full short-read queue without adding a retry outside the pool', async () => {
+  const busy = Object.assign(Error('DATABASE_SHORT_READ_POOL_BUSY'), {
+    code: '53300',
+  });
+  const read = vi.fn().mockRejectedValueOnce(busy).mockResolvedValueOnce(true);
+  await expect(
+    awaitAccountVmShortRead(new AbortController().signal, read),
+  ).rejects.toBe(busy);
+  expect(read).toHaveBeenCalledOnce();
+});
 
 it('retires a failed dial, cancels a new handshake, and fences reads while closing', async () => {
   const owner = new AbortController();

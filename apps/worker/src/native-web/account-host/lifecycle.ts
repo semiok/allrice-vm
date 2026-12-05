@@ -24,6 +24,7 @@ import {
   readWorkerEmployeeWebSeal,
 } from '../../d-entry/released-profile.js';
 import type { ProductionAccountModelOwner } from '../../person-vm/production-account-model.js';
+import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import type { StageAAccountControlPort } from '../account-runtime.js';
 import type { DEntryAccountHostProcessPort } from '../account-host-supervisor.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
@@ -143,7 +144,7 @@ export function createAccountHostLifecycle(
       },
       launch: entry.launch,
       vm: {
-        async assertCurrentBinding(context, binding, current) {
+        async assertCurrentBinding(context, binding, current, options) {
           if (
             !sameDEntryAccountVm(binding, host) ||
             context.organizationId !== host.organizationId ||
@@ -151,7 +152,11 @@ export function createAccountHostLifecycle(
             context.actor.id !== host.personId
           )
             throw denied();
-          await assertExact(entry, current);
+          if (!options) return assertExact(entry, current);
+          const checking = AbortSignal.any([current, entry.stop.signal]);
+          return awaitAccountVmShortRead(checking, () =>
+            assertExact(entry, checking, false, undefined, options),
+          );
         },
       },
       cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
@@ -659,7 +664,23 @@ export function createAccountHostLifecycle(
           requestAttachment(entry, entry.job);
         return null;
       }
-      await assertExact(entry, signal, true, undefined, options);
+      if (options?.shortRead) {
+        const checking = AbortSignal.any([
+          signal,
+          entry.stop.signal,
+          guest.revoked ?? signal,
+        ]);
+        try {
+          await assertExact(entry, checking, true, undefined, options);
+          checking.throwIfAborted();
+        } catch (error) {
+          signal.throwIfAborted();
+          entry.stop.signal.throwIfAborted();
+          if (guest.revoked?.aborted && error === guest.revoked.reason)
+            return null;
+          throw error;
+        }
+      } else await assertExact(entry, signal, true, undefined, options);
       return entry.guest === guest && !guest.revoked?.aborted ? guest : null;
     },
     async readIdleSample(host, signal, frozen) {

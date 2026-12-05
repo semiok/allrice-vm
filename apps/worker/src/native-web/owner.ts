@@ -58,7 +58,6 @@ import {
   type PersonVmBinding,
   type PersonVmJobExit,
   type PersonVmBootstrapScope,
-  type PersonVmPort,
   type NativeWebSetupFailure,
 } from '@allrice/person-vm';
 import type {
@@ -94,7 +93,10 @@ import {
 } from './prompt-observation.js';
 
 import type { DEntryFixedProfileSource } from '../d-entry/released-profile.js';
-import { nativeWebSkillSource } from './skill-source.js';
+import {
+  nativeWebSkillSource,
+  type NativeWebVmAuthority,
+} from './skill-source.js';
 import {
   DEntryNativeRootRejected,
   DEntryScheduleJoinUnknown,
@@ -260,7 +262,7 @@ export async function openNativeWebOwner(input: {
   dispatchLaunch?: Parameters<PersonVmBootstrapScope['launch']>[1];
   launch: NativeWebLaunch;
   context?: RequestContext;
-  vm: Pick<PersonVmPort, 'assertCurrentBinding'>;
+  vm: NativeWebVmAuthority;
   lifetime: AbortSignal;
   cleanupTimeoutMs: number;
   account?: true;
@@ -790,6 +792,14 @@ export async function openNativeWebOwner(input: {
         return result;
       }),
     );
+  }
+
+  function assertVmForRead(context: RequestContext, active: AbortSignal) {
+    return input.account
+      ? input.vm.assertCurrentBinding(context, binding, active, {
+          shortRead: true,
+        })
+      : input.vm.assertCurrentBinding(context, binding, active);
   }
 
   async function readManagedAttempt(
@@ -2056,17 +2066,10 @@ export async function openNativeWebOwner(input: {
         context: RequestContext,
         requestSignal: AbortSignal,
       ) {
-        const current = AbortSignal.any([signal, requestSignal]);
-        return own(
-          Promise.resolve().then(async () => {
-            current.throwIfAborted();
-            if (!ready || closing) throw new PersonVmError('RUNTIME_NOT_READY');
-            await input.vm.assertCurrentBinding(context, binding, current);
-            const graph = await readGraph(current);
-            await input.vm.assertCurrentBinding(context, binding, current);
-            current.throwIfAborted();
-            return graph;
-          }),
+        return readCurrent(
+          requestSignal,
+          (current) => assertVmForRead(context, current),
+          readGraph,
         );
       },
       /** Exact rc.2 static plugin combo roots. This never forwards a guest
@@ -2077,17 +2080,10 @@ export async function openNativeWebOwner(input: {
         expectedBytes: number,
         requestSignal: AbortSignal,
       ) {
-        const current = AbortSignal.any([signal, requestSignal]);
-        return own(
-          Promise.resolve().then(async () => {
-            current.throwIfAborted();
-            if (!ready || closing) throw new PersonVmError('RUNTIME_NOT_READY');
-            await input.vm.assertCurrentBinding(context, binding, current);
-            const data = await readBundle(reference, expectedBytes, current);
-            await input.vm.assertCurrentBinding(context, binding, current);
-            current.throwIfAborted();
-            return data;
-          }),
+        return readCurrent(
+          requestSignal,
+          (current) => assertVmForRead(context, current),
+          (current) => readBundle(reference, expectedBytes, current),
         );
       },
       readNativeRootWakeFor(

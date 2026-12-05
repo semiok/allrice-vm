@@ -18,6 +18,10 @@ import {
   accountAuthorityTemporarilyUnavailable,
   awaitAccountAuthorityRead,
 } from '../../d-entry/account-stream-authority.js';
+import {
+  accountVmShortReadPoolBusy,
+  awaitAccountVmShortRead,
+} from '../../person-vm/model-authorization/authority-read.js';
 import type { ProductionAccountControlService } from '../../person-vm/production-account-model.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import type { AccountHostNative } from './native.js';
@@ -117,7 +121,7 @@ export type AccountHostReverseCall = {
     transaction?: { elapsedMs: number; deadlineMs: number },
   ): void;
   guestReadFailure(error: unknown): unknown;
-  verify(active: AbortSignal): Promise<void>;
+  verify(active: AbortSignal, delivering?: true): Promise<void>;
 };
 
 export type AccountHostCapabilityHandler = (
@@ -199,6 +203,7 @@ export function createAccountHostReverseService(
         : undefined;
       const waitsForReadAuthority =
         pluginGrantRead || sessionRead || body.command === 'watch-tool-grants';
+      const modelRead = body.command === 'read-model';
       function logGuestReadFailure(
         stage:
           | 'exact-host'
@@ -272,23 +277,26 @@ export function createAccountHostReverseService(
         read: (checking: AbortSignal) => Promise<T>,
       ) => {
         const checking = AbortSignal.any([active, entry.stop.signal]);
-        return awaitAccountAuthorityRead(checking, () => read(checking));
+        return awaitAccountAuthorityRead(
+          checking,
+          () => read(checking),
+          (error) =>
+            !accountVmShortReadPoolBusy(error) &&
+            accountAuthorityTemporarilyUnavailable(error),
+        );
       };
-      const verify = async (active: AbortSignal) => {
+      const verify = async (active: AbortSignal, delivering?: true) => {
         if (waitsForReadAuthority) {
           const reading = grantBudget
             ? AbortSignal.any([active, grantBudget.signal])
             : active;
           const proof = readWithCurrentHost(reading, (checking) =>
-            assertExact(
-              entry,
-              checking,
-              true,
-              job.jobId,
-              body.command === 'watch-tool-grants'
-                ? { toolLeaseId: body.args.id }
-                : undefined,
-            ),
+            assertExact(entry, checking, true, job.jobId, {
+              shortRead: true,
+              ...(body.command === 'watch-tool-grants' && {
+                toolLeaseId: body.args.id,
+              }),
+            }),
           );
           return (
             grantBudget ? waitForDEntryAccountRead(proof, reading) : proof
@@ -296,6 +304,12 @@ export function createAccountHostReverseService(
             logGuestReadFailure('exact-host', error, active);
             throw guestReadFailure(error);
           });
+        }
+        if (modelRead && !delivering) {
+          const checking = AbortSignal.any([active, entry.stop.signal]);
+          return awaitAccountVmShortRead(checking, () =>
+            assertExact(entry, checking, true, undefined, { shortRead: true }),
+          );
         }
         if (!finishing) return assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
@@ -317,21 +331,26 @@ export function createAccountHostReverseService(
             ? body.args.parent
             : body.args.id;
       const { personId, organizationId } = entry.host;
-      const lookupOrigin = (checking?: AbortSignal) =>
+      const lookupOrigin = (checking: AbortSignal) =>
         currentOrigin(
           entry,
           id,
-          grantBudget || body.command === 'watch-tool-grants'
-            ? checking
-            : undefined,
+          checking,
           grantBudget && { businessPool: true },
         );
       const lookup = () => {
-        const reading = grantBudget?.signal ?? signal;
-        const found = waitsForReadAuthority
-          ? readWithCurrentHost(reading, lookupOrigin)
-          : lookupOrigin();
-        return grantBudget ? waitForDEntryAccountRead(found, reading) : found;
+        if (waitsForReadAuthority) {
+          const reading = grantBudget?.signal ?? signal;
+          const found = readWithCurrentHost(reading, lookupOrigin);
+          return grantBudget ? waitForDEntryAccountRead(found, reading) : found;
+        }
+        if (modelRead) {
+          const checking = AbortSignal.any([signal, entry.stop.signal]);
+          return awaitAccountVmShortRead(checking, () =>
+            lookupOrigin(checking),
+          );
+        }
+        return currentOrigin(entry, id);
       };
       const origin = finishing
         ? null

@@ -1519,6 +1519,44 @@ it('uses the current scoped model in the native prompt without mutating the reta
   });
 });
 
+it.each(['request', 'prompt'])(
+  'does not return a model selection from a retired owner during %s',
+  async (mode) => {
+    const owner = new globalThis.AbortController();
+    const caller = new globalThis.AbortController();
+    const route = { provider: 'openai-codex', model: 'root' };
+    const context = {
+      agent: { session: { id: 'root', header: {} } },
+      signal: caller.signal,
+    };
+    const retired = Error('owner retired');
+    const read = vi.fn(async (_id, active) => {
+      owner.abort(retired);
+      expect(active.reason).toBe(retired);
+      return route;
+    });
+    const result =
+      mode === 'request'
+        ? managedModelRequest(
+            selectScopedModel,
+            [],
+            route,
+            owner.signal,
+            read,
+          )(context, async () => route)
+        : managedModelPrompt(
+            selectScopedModel,
+            [],
+            route,
+            owner.signal,
+            read,
+          )(null, context, async () => ({ variables: route }));
+    await expect(result).rejects.toBe(retired);
+    expect(read).toHaveBeenCalledOnce();
+    expect(caller.signal.aborted).toBe(false);
+  },
+);
+
 it('gives ordinary subagents the authenticated root route or an explicit child pin', async () => {
   const signal = new globalThis.AbortController().signal;
   const fallback = { provider: 'openai-codex', model: 'default' };
