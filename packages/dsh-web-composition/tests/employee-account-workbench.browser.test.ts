@@ -4070,6 +4070,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!(await row.isVisible())) await employeeHeader(name).click();
             await row.click();
           }
+          const waitForThreadAddress = (threadId: string) =>
+            page.waitForURL(
+              (url) => url.searchParams.get('threadId') === threadId,
+            );
           const guide = blankSessionGuide(page);
           const guideCard = guide.getByRole('button', { name: /^使用指南/ });
           const appsCard = guide.getByRole('button', { name: /^流程与插件/ });
@@ -4273,8 +4277,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   document.body.hasAttribute('data-ds-dark-theme') === dark,
                 theme === 'dark',
               );
-              await mentionEditor.fill('');
-              await page.keyboard.insertText('@');
+              // Reset the native draft before typing. Playwright fill('') can
+              // dispatch Delete before Lexical commits the select-all range.
+              await clearGuideDraft(mentionEditor);
+              await mentionEditor.press('@');
+              await expect.poll(() => mentionEditor.innerText()).toBe('@');
               await dataEmployee.waitFor();
               await mentionMenu
                 .getByText('文件与文件夹', { exact: true })
@@ -4347,7 +4354,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.setViewportSize({ width: 1440, height: 900 });
             await page.emulateMedia({ colorScheme: 'light' });
           }
-          await mentionEditor.fill('');
+          await clearGuideDraft(mentionEditor);
           await expectAccountSurfaceLight(page);
           phase = 'first';
           console.info(
@@ -6316,8 +6323,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .waitFor();
           emitNativeStatus!(roots[0]!.nativeSessionId, false);
           async function reopenFirstEmployee() {
+            await waitForThreadAddress(threadId);
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
+            // The composer can mount before the Host confirms the history entry.
+            await waitForThreadAddress(pendingB.threadId);
             await page.evaluate(() => history.back());
             await editor(roots[0]!).waitFor();
           }
@@ -6745,6 +6755,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             db`select state from allrice_d_entry_task_queue where id=${id}`;
           expect(await states(queued.id)).toEqual([{ state: 'cancelled' }]);
           await expectAccountSurfaceLight(page);
+          await waitForThreadAddress(pendingB.threadId);
           await page.evaluate(() => history.back());
           await editor(roots[0]!).waitFor();
           await page
