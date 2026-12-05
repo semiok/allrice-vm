@@ -453,21 +453,33 @@ suite('production account idle ownership', () => {
         for (const { table, probes } of [
           {
             table: 'person_virtual_machines',
-            probes: [checkDocument, checkControl],
+            probes: [
+              ['document VM', checkDocument],
+              ['runtime VM', checkControl],
+            ],
           },
           {
             table: 'allrice_d_entry_account_hosts',
             probes: [
-              (active: AbortSignal) =>
-                nativeDocument.assertCurrent(context, active),
-              checkDocument,
-              (active: AbortSignal) =>
-                assembly.runningControl(host, active, undefined, true),
-              (active: AbortSignal) =>
-                control.get(host, jobId, active, { shortRead: true }),
+              [
+                'carrier Host',
+                (active: AbortSignal) =>
+                  nativeDocument.assertCurrent(context, active),
+              ],
+              ['document Host', checkDocument],
+              [
+                'observed Host',
+                (active: AbortSignal) =>
+                  assembly.runningControl(host, active, undefined, true),
+              ],
+              [
+                'Guest get Host',
+                (active: AbortSignal) =>
+                  control.get(host, jobId, active, { shortRead: true }),
+              ],
             ],
           },
-        ]) {
+        ] as const) {
           const locked = deferred<number>();
           const release = deferred();
           const blocker = db.begin(async (tx) => {
@@ -484,7 +496,7 @@ suite('production account idle ownership', () => {
             const blockerPid = await locked.promise;
             const waiting = () => db`select pid from pg_stat_activity
               where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
-            for (const check of probes) {
+            for (const [label, check] of probes) {
               const caller = new AbortController();
               const cancelled = Error('workbench read cancelled');
               const closedBefore = closed;
@@ -498,7 +510,11 @@ suite('production account idle ownership', () => {
               try {
                 await vi.waitFor(
                   async () => {
-                    expect(await waiting()).toHaveLength(1);
+                    if (settled)
+                      throw Error(label + ' settled before the SQL lock wait', {
+                        cause: await result,
+                      });
+                    expect(await waiting(), label).toHaveLength(1);
                   },
                   { interval: 10 },
                 );
