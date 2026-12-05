@@ -7960,6 +7960,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             await stream.close();
           }
         }
+        const humanResults = (await transcript()).flatMap((event) =>
+          event.type === 'tool/result' ? [event.data.message] : [],
+        );
+        expect(humanResults).toEqual([
+          expect.objectContaining({ isError: false }),
+          expect.objectContaining({ isError: false }),
+        ]);
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
           kind: 'every',

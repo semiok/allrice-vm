@@ -574,6 +574,7 @@ export async function setupNativeWebFixture(
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
            let brandMedia, brandOrigin, joinContextSections, antCollab, delegationOrigin, subagents, readToolTurn;
+           const enrolled = new Map();
            if (${isolated.accountVocationalControl === true}) {
              const { createScope } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-scope')).href)});
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
@@ -617,7 +618,6 @@ export async function setupNativeWebFixture(
              }
              const preferences = createAccountAntCollabPreferenceStore(ctx, z);
              await preferences.ensureAvailable();
-             const enrolled = new Map();
              antCollab = createAccountAntCollab(ctx, {
                createScope,
                delegationTool: createAccountGuestDelegationTool(ctx, config, lifetime.signal, z, {
@@ -803,11 +803,14 @@ export async function setupNativeWebFixture(
                  // declares a local workspace and the native standard preset.
                  const current = await readAccountGuestSessionBinding(config, lifetime.signal, agent.id, signal);
                  if (!current) throw Error('Missing current account session');
-                 assertNativeEmployeeAgent(ctx, agent, {
-                   ...current.binding,
-                   cwd: ${JSON.stringify(configuration.workdir)},
-                   preset: { ...current.binding.preset, agentPreset: 'standard' },
-                 });
+                 const workspace = enrolled.get(current.binding.employeeInstanceId);
+                 assertNativeEmployeeAgent(ctx, agent, workspace
+                   ? { ...current.binding, cwd: workspace.cwd }
+                   : {
+                       ...current.binding,
+                       cwd: ${JSON.stringify(configuration.workdir)},
+                       preset: { ...current.binding.preset, agentPreset: 'standard' },
+                     });
                  return current;
                }
                return { binding: { nativeSessionId: agent.id }, revoked: lifetime.signal };
