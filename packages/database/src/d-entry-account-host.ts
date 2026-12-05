@@ -198,9 +198,12 @@ export async function assertDEntryAccountHostReader(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
   jobId: string,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   await assertDEntryCutoverAdmission(tx, 'account');
-  await lockAccountHostAuthority(tx, key, false, jobId);
+  signal?.throwIfAborted();
+  await lockAccountHostAuthority(tx, key, false, jobId, signal);
 }
 
 const readPublicationMs = 1_500;
@@ -361,6 +364,7 @@ async function lockAccountHostAuthority(
   key: DEntryAccountHostKey,
   noWait: boolean,
   readJobId?: string,
+  signal?: AbortSignal,
 ) {
   let busy: DEntryAccountHostLeaseBusy | undefined;
   try {
@@ -369,6 +373,7 @@ async function lockAccountHostAuthority(
     if (!(error instanceof DEntryAccountHostLeaseBusy)) throw error;
     busy = error;
   }
+  signal?.throwIfAborted();
   const [row] = await tx<
     { phase: HostPhase }[]
   >`select phase from allrice_d_entry_account_hosts

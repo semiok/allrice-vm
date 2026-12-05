@@ -151,7 +151,12 @@ export function createAccountHostCapabilityHandler(
           getDatabase(),
           checking,
           async (tx, { signal: locked, publish }) => {
-            await assertDEntryAccountHostReader(tx, entry.host, job.jobId);
+            await assertDEntryAccountHostReader(
+              tx,
+              entry.host,
+              job.jobId,
+              locked,
+            );
             const employee = await readCurrentPersonVmWakeEmployee(
               tx,
               origin.binding,
@@ -167,8 +172,13 @@ export function createAccountHostCapabilityHandler(
                     origin.binding,
                     body.args.forExecution,
                     tx,
+                    locked,
                   )
-                : await readAccountGuestSubagentGrant(origin.binding, tx);
+                : await readAccountGuestSubagentGrant(
+                    origin.binding,
+                    tx,
+                    locked,
+                  );
             const payload = JSON.stringify(grant);
             if (entries.get(personId) !== entry || entry.job !== job)
               throw denied();

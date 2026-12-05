@@ -291,7 +291,12 @@ export async function streamAccountToolGrants(
         getDatabase(),
         current,
         async (tx, { signal: locked, check, publish }) => {
-          await assertDEntryAccountHostReader(tx, entry.host, job.jobId);
+          await assertDEntryAccountHostReader(
+            tx,
+            entry.host,
+            job.jobId,
+            locked,
+          );
           // Pin the rows the A2 revokers lock before publishing a freeze:
           // employee instance, deployment, and organization membership.
           const employee = await readCurrentPersonVmWakeEmployee(
@@ -302,19 +307,25 @@ export async function streamAccountToolGrants(
             locked,
           );
           if (employee?.workspaceId !== binding.workspaceId) throw denied();
-          await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true });
+          await assertDEntryA2WriteOpen(tx, binding, {
+            pinRoot: true,
+            signal: locked,
+          });
           const delegated = await readActiveDelegationTask(tx, binding);
+          check();
           const delegationActive = delegated !== undefined;
           const team = await tx
             .savepoint((read) => readTeamTaskPluginGrant(read, binding, true))
             .catch(optionalProjection);
+          check();
           const subagent = delegationActive
             ? null
             : await tx
                 .savepoint((read) =>
-                  readSubagentPluginGrant(read, binding, 'bounded'),
+                  readSubagentPluginGrant(read, binding, 'bounded', locked),
                 )
                 .catch(optionalProjection);
+          check();
           // Cold clients recover legacy report origins in this opening
           // snapshot under the same Host pin used for their grants.
           const returnNotices = initialized

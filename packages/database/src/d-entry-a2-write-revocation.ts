@@ -83,11 +83,18 @@ async function currentWriteTarget(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
   lockedEmployeeId?: string,
-  pinRoot = false,
+  options?: { pinRoot: true; signal?: AbortSignal },
 ) {
   // A bounded grant publication additionally pins the session until delivery.
   // A2 registration repeats these reads under its matching scope locks.
-  const employeeId = await readEmployeeAssignment(tx, binding, pinRoot);
+  const signal = options?.signal;
+  signal?.throwIfAborted();
+  const employeeId = await readEmployeeAssignment(
+    tx,
+    binding,
+    options?.pinRoot,
+  );
+  signal?.throwIfAborted();
   if (lockedEmployeeId !== undefined && lockedEmployeeId !== employeeId)
     return denied();
 
@@ -116,9 +123,11 @@ async function currentWriteTarget(
         )
     ))
     limit 1`;
+  signal?.throwIfAborted();
   if (frozen) throw new DEntryA2WriteFrozenError();
 
   const origin = await readDEntryEmployeeSessionOrigin(binding, tx);
+  signal?.throwIfAborted();
   if (
     !origin ||
     !sameDEntryEmployeeSessionTarget(binding, origin.binding) ||
@@ -133,6 +142,8 @@ async function currentWriteTarget(
     tx,
     binding,
     binding.employeeInstanceId,
+    false,
+    signal,
   );
   if (employee?.workspaceId !== binding.workspaceId) return denied();
 
@@ -142,9 +153,9 @@ async function currentWriteTarget(
 export async function assertDEntryA2WriteOpen(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
-  options?: { pinRoot: true },
+  options?: { pinRoot: true; signal?: AbortSignal },
 ): Promise<void> {
-  await currentWriteTarget(tx, binding, undefined, options?.pinRoot);
+  await currentWriteTarget(tx, binding, undefined, options);
 }
 
 function physicalScope(

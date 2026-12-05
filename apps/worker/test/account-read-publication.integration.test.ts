@@ -35,6 +35,7 @@ import {
   vi,
   type MockInstance,
 } from 'vitest';
+import * as wakeRoster from '../../../packages/database/src/capabilities/person-vm-scheduled-wake.ts';
 import * as database from '../../../packages/database/src/core/client.ts';
 import * as authority from '../../../packages/database/src/d-entry-authority.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
@@ -590,53 +591,73 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       },
     );
 
-    it.each(['grant', 'renewal'] as const)(
-      'orders %s against an independent root archive',
-      async (path) => {
-        const f = await setup();
-        const active = new AbortController();
-        const read = await publication(f, path, active.signal);
-        const count = read.writes.length;
-        const locked = deferred<number>();
-        const finish = deferred<void>();
-        const archive = f.db.begin(async (tx) => {
+    it.each([
+      ['grant', 'archive'],
+      ['renewal', 'archive'],
+      ['grant', 'cancel'],
+      ['renewal', 'cancel'],
+    ] as const)('orders %s against a root lock with %s', async (path, mode) => {
+      const f = await setup();
+      const active = new AbortController();
+      const read = await publication(f, path, active.signal);
+      const count = read.writes.length;
+      const locked = deferred<number>();
+      const finish = deferred<void>();
+      const archive = f.db.begin(async (tx) => {
+        if (mode === 'archive')
           await tx`update allrice_chat_sessions set archived_at=clock_timestamp()
-            where id=${f.root.threadId}`;
-          const [row] = await tx<
-            { pid: number }[]
-          >`select pg_backend_pid() as pid`;
-          locked.resolve(row!.pid);
-          await finish.promise;
-        });
-        const pid = await locked.promise;
-        const reading = read.run();
-        void reading.catch(() => {});
-        try {
-          await expect
-            .poll(
-              async () =>
-                (
-                  await f.db`select pid from pg_stat_activity
+              where id=${f.root.threadId}`;
+        else
+          await tx`select id from allrice_chat_sessions
+              where id=${f.root.threadId} for no key update`;
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        locked.resolve(row!.pid);
+        await finish.promise;
+      });
+      const pid = await locked.promise;
+      const roster = vi.spyOn(wakeRoster, 'readCurrentPersonVmWakeEmployee');
+      const transactions = vi.spyOn(f.db, 'begin');
+      const reading = read.run();
+      void reading.catch(() => {});
+      try {
+        await expect
+          .poll(
+            async () =>
+              (
+                await f.db`select pid from pg_stat_activity
               where query like '%select a.employee_id from allrice_chat_sessions%'
                 and ${pid}=any(pg_blocking_pids(pid))`
-                ).length,
-            )
-            .toBe(1);
-          expect(read.writes).toHaveLength(count);
-          finish.resolve();
-          await archive;
+              ).length,
+          )
+          .toBe(1);
+        expect(read.writes).toHaveLength(count);
+        const priorReads = roster.mock.calls.length;
+        const disconnected = Error('Caller left while the root was locked');
+        if (mode === 'cancel') active.abort(disconnected);
+        finish.resolve();
+        await archive;
+        if (mode === 'cancel') {
+          await expect(reading).rejects.toBe(disconnected);
+          expect(transactions).toHaveBeenCalledOnce();
+          await Promise.allSettled([transactions.mock.results[0]!.value]);
+          expect(roster).toHaveBeenCalledTimes(priorReads);
+        } else {
           await expect(reading).rejects.toMatchObject({
             code: path === 'grant' ? 'DENIED' : 'authorization_denied',
           });
-          expect(read.writes).toHaveLength(count);
-          if (path === 'grant') expect(read.end).not.toHaveBeenCalled();
-        } finally {
-          active.abort();
-          finish.resolve();
-          await Promise.allSettled([archive, reading, read.stream]);
         }
-      },
-    );
+        expect(read.writes).toHaveLength(count);
+        if (path === 'grant') expect(read.end).not.toHaveBeenCalled();
+      } finally {
+        active.abort();
+        finish.resolve();
+        await Promise.allSettled([archive, reading, read.stream]);
+        roster.mockRestore();
+        transactions.mockRestore();
+      }
+    });
 
     it('sees the first Subagent uninstall even when the pool defaults to RR', async () => {
       const f = await setup();
