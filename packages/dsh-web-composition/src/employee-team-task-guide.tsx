@@ -9,10 +9,10 @@ import {
   DialogHeader,
   DialogTitle,
   IconButton,
+  Switch,
 } from '@allrice/ui/workbench';
 import {
   IconCloseOutlineRegular,
-  Switch,
   useModalLayer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useMemo, useState } from 'react';
@@ -78,15 +78,17 @@ function TeamTaskGuide({
           {state.busy && !state.granted && (
             <p role="status">正在核对团队任务权限…</p>
           )}
-          <label className={styles.teamSwitch}>
+          <div className={styles.teamSwitch}>
             <span>团队任务</span>
             <Switch
+              nativeButton
+              render={<button type="button" />}
               checked={enabled}
               disabled={state.enabled === undefined || state.busy || working}
               label="团队任务"
-              onChange={change}
+              onCheckedChange={change}
             />
-          </label>
+          </div>
           <p>对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。</p>
           <blockquote>{example}</blockquote>
           {error && <p role="alert">{error}</p>}
