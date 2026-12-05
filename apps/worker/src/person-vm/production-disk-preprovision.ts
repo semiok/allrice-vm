@@ -68,11 +68,18 @@ function vmError<Code extends PersonVmError['code']>(
   return error instanceof PersonVmError && error.code === code;
 }
 
+export class ProductionAccountDiskPoolPauseFailed extends PersonVmError {
+  constructor(cause: unknown) {
+    super('CLEANUP_INCOMPLETE', { cause });
+  }
+}
+
 /** Stock for the first account open is anonymous. Refill needs no employee
  * roster, personal lease, or authority LISTEN connection. */
 export function startProductionAccountDiskPoolRefill(input: {
   lifetime: AbortSignal;
   refill(signal: AbortSignal): Promise<DiskPoolRefill>;
+  inForeground(work: () => Promise<DiskPoolRefill>): Promise<DiskPoolRefill>;
   observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
 }) {
   const stop = new AbortController();
@@ -149,10 +156,15 @@ export function startProductionAccountDiskPoolRefill(input: {
       if (failedClose) throw failedClose.error;
       if (!current) return;
       const refill = current;
+      // Yield at the same checkpoints as a first account open. Keep this
+      // request alive through detach and ledger settlement, even if the
+      // maintenance caller times out. Aborting APFS create after the key
+      // write could leave a disk without the receipt needed to retire it.
+      const settling = input.inForeground(() => refill);
       await new Promise<void>((resolve, reject) => {
         const abort = addAbortListener(wait, () => reject(wait.reason));
         const finish = () => abort[Symbol.dispose]();
-        void refill.then(
+        void settling.then(
           () => {
             finish();
             resolve();

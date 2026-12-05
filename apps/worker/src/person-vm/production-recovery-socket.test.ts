@@ -7,6 +7,7 @@ import {
   deferred,
   modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import { ProductionAccountDiskPoolPauseFailed } from './production-disk-preprovision.js';
 import { openProductionRecoverySocket } from './production-recovery-socket.js';
 
 it('keeps the exact maintenance owner reachable over a private Unix socket until authorized completion', async () => {
@@ -259,6 +260,19 @@ it('only drains through the private socket for the authenticated and exact Worke
     );
     expect((await post('operator-session', 'previous-boot')).status).toBe(409);
     expect(drain).not.toHaveBeenCalled();
+    drain.mockRejectedValueOnce(
+      new ProductionAccountDiskPoolPauseFailed(Error('private disk path')),
+    );
+    expect(await post('operator-session', 'worker-upgrade-boot')).toEqual({
+      status: 409,
+      body: JSON.stringify({
+        requestId: context.requestId,
+        code: 'PREPROVISION_PAUSE',
+      }),
+    });
+    expect(
+      (await post('operator-session', 'worker-upgrade-boot', expiresAt)).status,
+    ).toBe(409);
     expect(await post('operator-session', 'worker-upgrade-boot')).toEqual({
       status: 200,
       body: JSON.stringify({
@@ -267,10 +281,8 @@ it('only drains through the private socket for the authenticated and exact Worke
         bootId: 'worker-upgrade-boot',
       }),
     });
-    expect(drain).toHaveBeenCalledExactlyOnceWith(
-      context,
-      expect.any(AbortSignal),
-    );
+    expect(drain).toHaveBeenCalledTimes(2);
+    expect(drain).toHaveBeenLastCalledWith(context, expect.any(AbortSignal));
     expect(
       (await post('operator-session', 'worker-upgrade-boot', 'invalid')).status,
     ).toBe(409);

@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createConnection, createServer, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   authenticateSession,
+  createDedicatedDatabase,
   createDEntryAuthorityFeed,
   createEmployeeInstance,
   createSession,
@@ -12,6 +16,11 @@ import {
   readPersonVmDiskPreparationRoster,
   readPersonVmDiskPreparationTarget,
 } from '@allrice/database';
+import {
+  PersonVmDiskPool,
+  PostgresPersonVmStore,
+  type PersonVmDiskPoolOptions,
+} from '@allrice/person-vm';
 import {
   afterAll,
   beforeAll,
@@ -25,7 +34,11 @@ import * as content from '../../../../packages/database/src/content-maintenance.
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.ts';
-import { startProductionDiskPreprovision } from './production-disk-preprovision.js';
+import { DiskPoolLedger } from '../../../../packages/person-vm/src/disk-pool-ledger.ts';
+import {
+  startProductionAccountDiskPoolRefill,
+  startProductionDiskPreprovision,
+} from './production-disk-preprovision.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -230,6 +243,95 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     if (failures.length > 1)
       throw new AggregateError(failures, 'Disk scanner suite cleanup failed');
   }, 30_000);
+
+  it('joins the cancelled stock copy and its PostgreSQL locks before confirming maintenance pause', async () => {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), 'ar-pool-pause-')),
+    );
+    const signal = AbortSignal.timeout(poll.timeout);
+    const locks = new PostgresPersonVmStore(() =>
+      createDedicatedDatabase(fixture.db),
+    ).diskPoolLocks(root);
+    let filling: string | undefined;
+    const cancelCopy = deferred();
+    const files = new Set<string>();
+    const platform: PersonVmDiskPoolOptions['platform'] = {
+      async readCapacity() {
+        return {
+          availableBytes: 100n,
+          allocatedBytes: BigInt(files.size),
+          allocatedBytesByRef: new Map([...files].map((ref) => [ref, 1n])),
+        };
+      },
+      async createEncryptedDisk(ref, _signal, beforeKeyWrite) {
+        await beforeKeyWrite?.();
+        files.add(ref);
+      },
+      mountDisk: async (ref) => ref,
+      seedPublicCache: vi.fn(async () => {}),
+      unmountDisk: async () => {},
+      inspectStock: async ({ ref }) => ref,
+      destroyStock: async ({ ref }) => {
+        expect(files.delete(ref)).toBe(true);
+      },
+      inspectBinding: async () => 'unknown',
+      bindDisk: async () => {
+        throw Error('unexpected claim');
+      },
+    };
+    const options = {
+      platform,
+      source: 'synthetic-source',
+      minimumFreeBytes: 0n,
+      reserveBytes: 10n,
+      targetReadyDisks: 2,
+      cleanupTimeoutMs: poll.timeout,
+    };
+    const pool = new PersonVmDiskPool(root, locks, () => {}, options);
+    const ledger = new DiskPoolLedger(root);
+    try {
+      await expect(pool.refill(signal)).resolves.toBe('continue');
+      const ready = (await ledger.read(signal)).slots[0]!;
+      vi.mocked(platform.seedPublicCache).mockImplementationOnce(
+        async (ref, _mount, _source, _budget, _signal, checkpoint) => {
+          filling = ref;
+          await cancelCopy.promise;
+          await checkpoint?.();
+        },
+      );
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (signal) => pool.refill(signal),
+        inForeground: (work) => pool.inForeground(work),
+        observe: vi.fn(),
+      });
+      try {
+        await vi.waitFor(() => expect(filling).toBeDefined(), poll);
+        const paused = owner.pause(signal);
+        cancelCopy.resolve();
+        await paused;
+        await expect(
+          locks.withLock('fill', signal, async () => 'released'),
+        ).resolves.toBe('released');
+        expect((await ledger.read(signal)).slots.slice(0, 2)).toEqual([
+          ready,
+          expect.objectContaining({
+            entry: expect.objectContaining({ ref: filling, state: 'retired' }),
+          }),
+        ]);
+        expect([...files]).toEqual([ready.entry!.ref]);
+      } finally {
+        cancelCopy.resolve();
+        await owner.close();
+      }
+      const restarted = new PersonVmDiskPool(root, locks, () => {}, options);
+      await expect(restarted.refill(signal)).resolves.toBe('continue');
+      expect((await ledger.read(signal)).slots[0]).toEqual(ready);
+      expect(files.size).toBe(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   async function backends(peer: Peer) {
     if (peer.backendPid === undefined) return [];

@@ -2,6 +2,7 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   PersonVmError,
+  type DiskPoolRefill,
   type PersonVmDiskPreparationTarget,
 } from '@allrice/person-vm';
 import {
@@ -27,7 +28,9 @@ function latch() {
   return { promise, resolve };
 }
 
-it('joins the active anonymous refill before confirming pause or close', async () => {
+const inForeground = (work: () => Promise<DiskPoolRefill>) => work();
+
+it('asks the active anonymous refill to yield and joins it before confirming pause or close', async () => {
   const hold = latch();
   let active: AbortSignal | undefined;
   const refill = vi.fn(async (signal: AbortSignal) => {
@@ -35,15 +38,18 @@ it('joins the active anonymous refill before confirming pause or close', async (
     await hold.promise;
     return 'settled' as const;
   });
+  const yieldForMaintenance = vi.fn(inForeground);
   const owner = startProductionAccountDiskPoolRefill({
     lifetime: new AbortController().signal,
     refill,
+    inForeground: yieldForMaintenance,
     observe: vi.fn(),
   });
   try {
     expect(refill).toHaveBeenCalledOnce();
     const paused = vi.fn();
     const pausing = owner.pause(new AbortController().signal).then(paused);
+    expect(yieldForMaintenance).toHaveBeenCalledOnce();
     const settled = vi.fn();
     const closing = owner.close().then(settled);
     expect(active?.aborted).toBe(true);
@@ -60,6 +66,50 @@ it('joins the active anonymous refill before confirming pause or close', async (
   }
 });
 
+it('keeps the yield and pause in place after the maintenance wait expires', async () => {
+  const hold = latch();
+  const wait = new AbortController();
+  const expired = Error('maintenance wait expired');
+  const refill = vi.fn(async () => {
+    await hold.promise;
+    return 'retry' as const;
+  });
+  let yielding = false;
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    async inForeground(work) {
+      yielding = true;
+      try {
+        return await work();
+      } finally {
+        yielding = false;
+      }
+    },
+    observe: vi.fn(),
+  });
+  try {
+    const pausing = owner.pause(wait.signal);
+    expect(yielding).toBe(true);
+    wait.abort(expired);
+    await expect(pausing).rejects.toBe(expired);
+    expect(yielding).toBe(true);
+    owner.requestRefill();
+    await turn();
+    expect(refill).toHaveBeenCalledOnce();
+    hold.resolve();
+    await turn();
+    expect(yielding).toBe(false);
+    expect(refill).toHaveBeenCalledOnce();
+    owner.resume();
+    await turn();
+    expect(refill).toHaveBeenCalledTimes(2);
+  } finally {
+    hold.resolve();
+    await owner.close();
+  }
+});
+
 it('does not restart refill after an unconfirmed account pool cleanup', async () => {
   const failure = new PersonVmError('CLEANUP_INCOMPLETE');
   const refill = vi.fn(async () => {
@@ -69,6 +119,7 @@ it('does not restart refill after an unconfirmed account pool cleanup', async ()
   const owner = startProductionAccountDiskPoolRefill({
     lifetime: new AbortController().signal,
     refill,
+    inForeground,
     observe,
   });
   await expect(owner.close()).rejects.toBe(failure);
@@ -86,6 +137,7 @@ it('preserves an independent pool-lock error after host close cancels the refill
       await hold.promise;
       throw failure;
     },
+    inForeground,
     observe,
   });
   const closing = owner.close();
@@ -101,6 +153,7 @@ it('parks a full anonymous pool until a claim requests refill', async () => {
   const owner = startProductionAccountDiskPoolRefill({
     lifetime: new AbortController().signal,
     refill,
+    inForeground,
     observe: vi.fn(),
   });
   try {

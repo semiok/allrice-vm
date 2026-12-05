@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { RequestContext } from '@allrice/contracts';
 import type { authenticateSession } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
+import { ProductionAccountDiskPoolPauseFailed } from './production-disk-preprovision.js';
 
 export type ProductionShutdownStatus = Readonly<{
   bootId: string;
@@ -117,8 +118,10 @@ export async function openProductionRecoverySocket(input: {
           const drained = await upgrade.drain(context, disconnected.signal);
           writeStatus(200, { ...drained, bootId: upgrade.bootId });
         } catch (error) {
-          const code =
-            error instanceof PersonVmError ? error.code : 'DRAIN_UNCONFIRMED';
+          let code = 'DRAIN_UNCONFIRMED';
+          if (error instanceof ProductionAccountDiskPoolPauseFailed)
+            code = 'PREPROVISION_PAUSE';
+          else if (error instanceof PersonVmError) code = error.code;
           console.warn('[MET-273] upgrade drain declined', {
             requestId: context.requestId,
             code,
