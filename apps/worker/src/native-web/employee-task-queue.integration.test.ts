@@ -8548,6 +8548,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         expect(scheduled?.lastDelivery).toBeUndefined();
         let delivered = scheduled!;
+        const deliveryIds: string[] = [];
         const runIds = new Set<string>();
         async function advanceScheduleClock(scheduledAt: string) {
           const now = await control<number>('fixture-advance-schedule-clock', {
@@ -8581,6 +8582,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             60_000,
           );
           const messageId = delivered.lastDelivery!.messageId;
+          deliveryIds.push(messageId);
           const readScheduled = () =>
             readInbox(
               session.nativeSessionId,
@@ -8699,7 +8701,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 ].includes(command),
             ),
         ).toEqual([]);
-        await expect(
+        const deleteReminder = () =>
           native.runSchedule(
             'schedule/delete',
             {
@@ -8710,8 +8712,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             },
             verify,
             active,
-          ),
-        ).resolves.toMatchObject({ value: { deleted: true } });
+          );
+        await expect(deleteReminder()).resolves.toMatchObject({
+          value: { deleted: true },
+        });
         const followRequestId = randomUUID();
         const follow = {
           request: {
@@ -8834,17 +8838,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         // Cross the deleted record's actual next deadline inside the Guest.
         await advanceScheduleClock(delivered.scheduledAt);
+        // The second delete serializes behind any native delivery that woke.
+        await expect(deleteReminder()).resolves.toMatchObject({
+          value: { deleted: false },
+        });
         await delay(500, undefined, { signal: active });
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
+        const finalHistory = await transcript();
         expect(
-          (await transcript()).filter(
-            (event) =>
-              event.type === 'user/message' &&
-              event.data.source.kind === 'schedule',
+          finalHistory.flatMap((event) =>
+            event.type === 'agent/inbox/spliced'
+              ? event.data.inserted
+                  .filter(({ source }) => source.kind === 'schedule')
+                  .map(({ id }) => id)
+              : [],
           ),
-        ).toHaveLength(2);
+        ).toEqual(deliveryIds);
+        expect(
+          finalHistory.flatMap((event) =>
+            event.type === 'user/message' &&
+            event.data.source.kind === 'schedule'
+              ? [event.data.id]
+              : [],
+          ),
+        ).toEqual(deliveryIds);
         expect(assistantCalls).toHaveLength(2 + humanSteps + echoSteps + 7);
         expect(diagnostics).toHaveLength(0);
         expect(
@@ -8853,6 +8872,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).toEqual([{ count: 2 }]);
       } catch (error) {
         failures.push(error);
+        const reported =
+          error instanceof AggregateError ? error.errors : [error];
+        failures.push(
+          ...diagnostics.filter((cause) => !reported.includes(cause)),
+        );
       }
       stop.abort();
       for (const close of cleanup.reverse()) {

@@ -42,21 +42,21 @@ export async function openBrandMediaControlFixture(
   }
   const openSql = () => createDedicatedDatabase(db);
   const vmStore = new PostgresPersonVmStore(openSql);
-  const physicalReads = options?.reusePhysicalReads
-    ? createDedicatedDatabase(db, {
-        max: 1,
-        lockTimeoutMs: 500,
-        statementTimeoutMs: 2_000,
-      })
-    : undefined;
-  if (physicalReads) {
+  if (options?.reusePhysicalReads) {
+    const physicalRead = db.shortRead;
+    if (!physicalRead) throw Error('Missing isolated account proof reader');
     const read = vmStore.read.bind(vmStore);
-    // Keep the same live VM SQL and existing transaction pins. The isolated
-    // end-to-end fixture can reuse its own connection for stand-alone proofs.
+    // Keep current VM SQL and transaction pins. Stand-alone proofs in the
+    // end-to-end scenario borrow its own cancelable short-read pool.
     vmStore.read = (personId, signal, transaction) =>
       transaction
         ? read(personId, signal, transaction)
-        : physicalReads.begin('read only', (tx) => read(personId, signal, tx));
+        : physicalRead(
+            signal
+              ? AbortSignal.any([signal, lifetime.signal])
+              : lifetime.signal,
+            (tx, active) => read(personId, active, tx),
+          );
   }
   const runtimeDigest = '1'.repeat(64);
   let secret: string | undefined;
@@ -215,11 +215,7 @@ export async function openBrandMediaControlFixture(
       if (receipt)
         await gateway.revoke(receipt, 'stop', AbortSignal.timeout(5_000));
     } finally {
-      try {
-        await control.close();
-      } finally {
-        await physicalReads?.end({ timeout: 2 });
-      }
+      await control.close();
     }
   }
   const seal = vi

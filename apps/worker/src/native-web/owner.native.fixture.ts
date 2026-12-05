@@ -894,6 +894,10 @@ export async function setupNativeWebFixture(
     'node_modules/@allrice/dsh-web-composition/cordis.patch.yml',
   );
   const tracer = join(root, 'trace-profile-patch.mjs');
+  const scheduleModule = isolated?.scheduleClock
+    ? pathToFileURL(createRequire(cliPath).resolve('@deepseek-ai/dsh-schedule'))
+        .href
+    : undefined;
   if (isolateProfile) {
     // The extra loader entry keeps the real launcher before appReady, after
     // its actual owner entry has applied. No native profile bytes are replaced.
@@ -995,26 +999,46 @@ export async function setupNativeWebFixture(
       import fs from 'node:fs';
       import { Server } from 'node:http';
       import { syncBuiltinESMExports } from 'node:module';
-      if (${isolated.scheduleClock === true}) {
-        const { mock } = await import('node:test');
-        mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
-        // Keep ordinary Guest timeouts moving in real time between clock steps.
-        // The Host, PostgreSQL, and the test deadline still use real clocks.
-        let sampledAt = performance.now();
-        const sync = () => {
-          const elapsed = Math.floor(performance.now() - sampledAt);
-          if (elapsed > 0) {
-            sampledAt += elapsed;
-            mock.timers.tick(elapsed);
-          }
+      if (${scheduleModule !== undefined}) {
+        const { getCallSites } = await import('node:util');
+        const realNow = Date.now.bind(Date);
+        const realSetTimeout = globalThis.setTimeout;
+        const realClearTimeout = globalThis.clearTimeout;
+        const fromSchedule = () => getCallSites(3)[2]?.scriptName === ${JSON.stringify(scheduleModule)};
+        let offset = 0;
+        let sampledAt = realNow();
+        let wake;
+        // The locked DSH module owns one wake timer and samples Date.now()
+        // directly when arming it. Guest HTTP and other callers use real time.
+        Date.now = () => {
+          const now = realNow();
+          if (!fromSchedule()) return now;
+          return sampledAt = now + offset;
         };
-        setInterval(sync, 20).unref();
+        globalThis.setTimeout = (callback, delay, ...args) => {
+          if (!fromSchedule()) return realSetTimeout(callback, delay, ...args);
+          if (wake) throw Error('Native schedule armed a second wake timer');
+          const fire = () => {
+            wake = undefined;
+            callback(...args);
+          };
+          const timer = realSetTimeout(fire, delay);
+          wake = { due: sampledAt + delay, timer, fire };
+          return timer;
+        };
+        globalThis.clearTimeout = (timer) => {
+          if (wake?.timer === timer) wake = undefined;
+          return realClearTimeout(timer);
+        };
         globalThis.advanceFixtureScheduleClock = (scheduledAt) => {
           const target = Date.parse(scheduledAt);
           if (!Number.isFinite(target)) throw Error('Expected a native schedule deadline');
-          sync();
-          mock.timers.tick(Math.max(0, target + 1 - Date.now()));
-          return Date.now();
+          offset = Math.max(offset, target + 1 - realNow());
+          if (wake && wake.due <= realNow() + offset) {
+            realClearTimeout(wake.timer);
+            wake.fire();
+          }
+          return realNow() + offset;
         };
       }
       const events = ${JSON.stringify(eventPrefix)} + '.' + process.pid + '.events';
