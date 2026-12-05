@@ -756,182 +756,255 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   async function openModelInboxGateway(
     model: Awaited<ReturnType<typeof modelInbox>>,
     report?: () => Promise<void>,
+    pool?: typeof isolated.db,
   ) {
     const body: Buffer[] = [];
-    const execution = createProductionNativeModelExecution();
-    type Attach = typeof execution.attach;
-    const current = createProductionPersonVmAuthority(signal);
-    const reserve = vi.fn<Parameters<Attach>[0]['reserveNativeModelCall']>();
-    const route = {
-      provider: 'deepseek',
-      model: 'fixture',
-      transport: 'sse',
-    } as const;
-    const issueReference: Parameters<Attach>[0]['issueReference'] = async (
-      _call,
-      active,
-      issue,
-    ) => issue(active);
-    const attached = await execution.attach(
-      {
-        lifetime: signal,
-        current,
-        issueReference,
-        reserveNativeModelCall: reserve,
-        nativeMemory: {
-          ...createProductionNativeMemorySource(),
-          moduleConfigRevisionRef: 'sha256:' + 'a'.repeat(64),
-        },
-        providers: { applicationBuild: { manifestDigest: 'fixture-build' } },
-        account: model.owner,
-      } as unknown as Parameters<Attach>[0],
-      {
-        routeRevoked: signal,
-        route: { ...route, classify: () => null },
-        assertRouteCurrent: async () => signal,
-        bindReference() {},
-        issueCall: async () => 'fixture-reference',
-        confirmTransportStopped: vi.fn(),
-        readModelMetadata: vi.fn(),
-      },
-    );
-    const server = createServer((request, reply) => {
-      request.on('data', (chunk: Buffer) => body.push(chunk));
-      request.once('end', () => {
-        reply.writeHead(200, { 'content-type': 'text/event-stream' });
-        reply.end(
-          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-        );
-      });
-    });
-    const endpoint = await listen(server);
-    const transport = createOwnedModelTransport('account-first-write');
-    let call: ModelCallBinding;
-    const gateway = await gatewayFixture({
-      nextBinding: () => call,
-      authority: {
-        ...execution.authority,
-        withAccountModelDispatch: createProductionAccountModelDispatch(
-          execution.authority,
-          {
-            matches: () => true,
-            accountModelSelection: undefined,
-          },
-        ),
-      },
-      provider: {
-        classify: () => ({
-          kind: 'model',
-          protocol: 'openai-chat-completions',
-        }),
-        fetchOwned: transport.fetchOwned,
-        requireTransportProof: true,
-        async *stream(call, _input, active) {
-          const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ model: call.model }),
-            signal: active,
-          });
-          await response.text();
-          yield { type: 'text-delta', index: 0, text: 'report fixture' };
-          yield { type: 'finish', reason: { kind: 'stop' } };
-        },
-      },
-    });
-    return {
-      body,
-      async run(revoked = false) {
-        const content = Buffer.from(
-          JSON.stringify({
-            ...model.selection,
-            provider: route.provider,
-            model: route.model,
-          }),
-        );
-        const request = Object.assign(Readable.from([content]), {
-          headers: {
-            'content-length': String(content.length),
-            'content-type': 'application/json',
-          },
-          method: 'POST',
-          httpVersionMajor: 1,
-          httpVersionMinor: 1,
-        }) as IncomingMessage;
-        const response = new ServerResponse(request);
-        const reference = await attached.references![0]!.resolve!(
-          request,
-          model.host,
-          signal,
-        );
-        await reference.dispatch(response, signal);
-        expect(response.statusCode).toBe(200);
-        call = reserve.mock.lastCall![0];
-        attached.redeem!(call, signal);
-        const frames: Awaited<ReturnType<typeof gateway.collect>> = [];
+    const writerBackends = new Set<number>();
+    const resources: (() => Promise<void>)[] = [];
+    async function close() {
+      const failures: unknown[] = [];
+      for (const release of resources.splice(0).reverse()) {
         try {
-          for await (const frame of gateway.adapter.stream(
-            gateway.input(signal),
-          )) {
-            frames.push(frame);
-            if (frame.type === 'text-delta') await report?.();
-          }
-          if (revoked) {
-            expect(frames).toMatchObject([
-              {
-                type: 'finish',
-                reason: {
-                  kind: 'error',
-                  failure: { code: 'AUTHORIZATION_DENIED' },
-                },
-              },
-            ]);
-          } else {
-            expect(frames.at(-1)).toMatchObject({
-              type: 'finish',
-              reason: { kind: 'stop' },
-            });
-          }
+          await release();
         } catch (error) {
-          if (
-            !revoked ||
-            !(error instanceof TypeError) ||
-            !error.cause ||
-            typeof error.cause !== 'object' ||
-            !('code' in error.cause) ||
-            error.cause.code !== 'UND_ERR_SOCKET'
-          )
-            throw error;
-          expect(frames).toEqual([]);
+          failures.push(error);
         }
-        model.startStep();
-        return frames;
-      },
-      close: async () => {
-        try {
-          await gateway.close();
-        } finally {
-          await attached.close();
-          await current.close();
-          await transport.close();
-          await closeServer(server);
-        }
-      },
-    };
+      }
+      if (failures.length)
+        throw new AggregateError(failures, 'Fixture gateway cleanup failed');
+    }
+    try {
+      const execution = createProductionNativeModelExecution();
+      type Attach = typeof execution.attach;
+      const current = createProductionPersonVmAuthority(signal);
+      resources.push(() => current.close());
+      const reserve = vi.fn<Parameters<Attach>[0]['reserveNativeModelCall']>();
+      const route = {
+        provider: 'deepseek',
+        model: 'fixture',
+        transport: 'sse',
+      } as const;
+      const issueReference: Parameters<Attach>[0]['issueReference'] = async (
+        _call,
+        active,
+        issue,
+      ) => issue(active);
+      const attached = await execution.attach(
+        {
+          lifetime: signal,
+          current,
+          issueReference,
+          reserveNativeModelCall: reserve,
+          nativeMemory: {
+            ...createProductionNativeMemorySource(),
+            moduleConfigRevisionRef: 'sha256:' + 'a'.repeat(64),
+          },
+          providers: { applicationBuild: { manifestDigest: 'fixture-build' } },
+          account: model.owner,
+        } as unknown as Parameters<Attach>[0],
+        {
+          routeRevoked: signal,
+          route: { ...route, classify: () => null },
+          assertRouteCurrent: async () => signal,
+          bindReference() {},
+          issueCall: async () => 'fixture-reference',
+          confirmTransportStopped: vi.fn(),
+          readModelMetadata: vi.fn(),
+        },
+      );
+      resources.push(() => attached.close());
+      const server = createServer((request, reply) => {
+        request.on('data', (chunk: Buffer) => body.push(chunk));
+        request.once('end', () => {
+          reply.writeHead(200, { 'content-type': 'text/event-stream' });
+          reply.end(
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          );
+        });
+      });
+      resources.push(() => closeServer(server));
+      const endpoint = await listen(server);
+      const transport = createOwnedModelTransport('account-first-write');
+      resources.push(() => transport.close());
+      let call: ModelCallBinding;
+      const withRoute = createProductionAccountModelDispatch(
+        execution.authority,
+        {
+          matches: () => true,
+          accountModelSelection: undefined,
+        },
+      );
+      const withPeerRoute: typeof withRoute = (
+        selected,
+        active,
+        authority,
+        effort,
+        send,
+      ) => {
+        if (!pool) throw Error('Missing peer business pool');
+        return pool.begin(async (tx) => {
+          const [backend] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          const borrowed = tx as unknown as NonNullable<
+            Parameters<typeof withRoute>[5]
+          >;
+          const guard = await execution.authority.lockAccountExecution!(
+            selected,
+            active,
+            borrowed,
+          );
+          await withRoute(
+            selected,
+            active,
+            authority,
+            effort,
+            (current, assertCurrent, lifetime) => {
+              expect(current).toBe(borrowed);
+              writerBackends.add(backend!.pid);
+              return send(
+                current,
+                () => {
+                  guard?.();
+                  assertCurrent?.();
+                },
+                lifetime,
+              );
+            },
+            borrowed,
+          );
+        });
+      };
+      const gateway = await gatewayFixture({
+        nextBinding: () => call,
+        authority: {
+          ...execution.authority,
+          withAccountModelDispatch: pool ? withPeerRoute : withRoute,
+        },
+        provider: {
+          classify: () => ({
+            kind: 'model',
+            protocol: 'openai-chat-completions',
+          }),
+          fetchOwned: transport.fetchOwned,
+          requireTransportProof: true,
+          async *stream(call, _input, active) {
+            const response = await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model: call.model }),
+              signal: active,
+            });
+            await response.text();
+            yield { type: 'text-delta', index: 0, text: 'report fixture' };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        },
+      });
+      resources.push(() => gateway.close());
+      return {
+        body,
+        writerBackends,
+        async run(revoked = false, caller = signal) {
+          const content = Buffer.from(
+            JSON.stringify({
+              ...model.selection,
+              provider: route.provider,
+              model: route.model,
+            }),
+          );
+          const request = Object.assign(Readable.from([content]), {
+            headers: {
+              'content-length': String(content.length),
+              'content-type': 'application/json',
+            },
+            method: 'POST',
+            httpVersionMajor: 1,
+            httpVersionMinor: 1,
+          }) as IncomingMessage;
+          const response = new ServerResponse(request);
+          const reference = await attached.references![0]!.resolve!(
+            request,
+            model.host,
+            caller,
+          );
+          await reference.dispatch(response, caller);
+          expect(response.statusCode).toBe(200);
+          call = reserve.mock.lastCall![0];
+          attached.redeem!(call, caller);
+          const frames: Awaited<ReturnType<typeof gateway.collect>> = [];
+          try {
+            for await (const frame of gateway.adapter.stream(
+              gateway.input(caller),
+            )) {
+              frames.push(frame);
+              if (frame.type === 'text-delta') await report?.();
+            }
+            if (revoked) {
+              expect(frames).toMatchObject([
+                {
+                  type: 'finish',
+                  reason: {
+                    kind: 'error',
+                    failure: { code: 'AUTHORIZATION_DENIED' },
+                  },
+                },
+              ]);
+            } else {
+              expect(frames.at(-1)).toMatchObject({
+                type: 'finish',
+                reason: { kind: 'stop' },
+              });
+            }
+          } catch (error) {
+            if (
+              !revoked ||
+              !(error instanceof TypeError) ||
+              !error.cause ||
+              typeof error.cause !== 'object' ||
+              !('code' in error.cause) ||
+              error.cause.code !== 'UND_ERR_SOCKET'
+            )
+              throw error;
+            expect(frames).toEqual([]);
+          }
+          model.startStep();
+          return frames;
+        },
+        close,
+      };
+    } catch (error) {
+      try {
+        await close();
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [error, cleanupError],
+          'Fixture gateway initialization failed',
+          { cause: error },
+        );
+      }
+      throw error;
+    }
   }
 
   async function whileGuestIsSlow(
-    operation: (block: () => Promise<void>) => Promise<void>,
-    concurrent: () => Promise<unknown>,
+    operation: (
+      block: () => Promise<void>,
+      active: AbortSignal,
+    ) => Promise<void>,
+    concurrent: (active: AbortSignal) => Promise<unknown>,
   ) {
     const entered = deferred();
     const release = deferred();
+    const stop = new AbortController();
+    const active = AbortSignal.any([signal, stop.signal]);
     const started = performance.now();
     const pending = operation(async () => {
       entered.resolve();
       await release.promise;
-    });
+    }, active);
     void pending.catch(() => {});
+    let peer: Promise<unknown> | undefined;
     try {
       const deadline = AbortSignal.timeout(2_400);
       await waitForPromptFact(
@@ -943,17 +1016,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ]),
         deadline,
       );
+      peer = concurrent(active);
       await waitForPromptFact(
-        Promise.all([
-          concurrent(),
-          delay(850, undefined, { signal: deadline }),
-        ]),
+        Promise.all([peer, delay(850, undefined, { signal: deadline })]),
         deadline,
       );
       expect(performance.now() - started).toBeGreaterThanOrEqual(800);
-    } finally {
+    } catch (error) {
+      stop.abort(error);
       release.resolve();
+      await Promise.allSettled([pending, peer]);
+      throw error;
     }
+    release.resolve();
     await pending;
   }
 
@@ -965,22 +1040,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await blocked.queue.configureAccount(blocked.initial.personId, 3);
     const sibling = await modelInbox(blocked, blocked.b);
     const other = await modelInbox(foreign, foreign.a);
-    return async () => {
+    return async (active: AbortSignal) => {
       const peers: Awaited<ReturnType<typeof openModelInboxGateway>>[] = [];
+      const writes: Promise<unknown>[] = [];
       try {
-        const siblingGateway = await openModelInboxGateway(sibling);
+        const siblingGateway = await openModelInboxGateway(
+          sibling,
+          undefined,
+          pool,
+        );
         peers.push(siblingGateway);
-        const otherGateway = await openModelInboxGateway(other);
+        const otherGateway = await openModelInboxGateway(
+          other,
+          undefined,
+          pool,
+        );
         peers.push(otherGateway);
-        await Promise.all([
-          siblingGateway.run(),
-          otherGateway.run(),
-          pool`select 1`,
-        ]);
+        writes.push(
+          siblingGateway.run(false, active),
+          otherGateway.run(false, active),
+        );
+        await Promise.all(writes);
         expect(siblingGateway.body.length).toBeGreaterThan(0);
         expect(otherGateway.body.length).toBeGreaterThan(0);
+        expect(siblingGateway.writerBackends.size).toBe(1);
+        expect(otherGateway.writerBackends.size).toBe(1);
       } finally {
-        await Promise.all(peers.map((peer) => peer.close()));
+        const closing = peers.map((peer) => peer.close());
+        await Promise.allSettled([...closing, ...writes]);
+        await Promise.all(closing);
       }
     };
   }
@@ -1074,12 +1162,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const concurrent = await independentFirstWrites(f, pool);
       getDatabase.mockReturnValue(pool);
       const acquire = team.pin.getMockImplementation()!;
-      await whileGuestIsSlow(async (block) => {
+      await whileGuestIsSlow(async (block, active) => {
         team.pin.mockImplementationOnce(async (...args) => {
           await block();
           return acquire(...args);
         });
-        expect(await gateway.run()).toContainEqual(
+        expect(await gateway.run(false, active)).toContainEqual(
           expect.objectContaining({ type: 'text-delta' }),
         );
       }, concurrent);
@@ -4881,16 +4969,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const gateway = await openModelInboxGateway(model, response);
       const sendReturn = async (
         block: () => Promise<void>,
+        active: AbortSignal,
         revoked = false,
       ) => {
         stall = block;
-        return gateway.run(revoked);
+        return gateway.run(revoked, active);
       };
       try {
         const concurrent = await independentFirstWrites(f, pool);
         getDatabase.mockReturnValue(pool);
-        await whileGuestIsSlow(async (block) => {
-          expect(await sendReturn(block)).toContainEqual(
+        await whileGuestIsSlow(async (block, active) => {
+          expect(await sendReturn(block, active)).toContainEqual(
             expect.objectContaining({ type: 'text-delta' }),
           );
         }, concurrent);
@@ -4901,11 +4990,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const delivered = gateway.body.length;
         expect(delivered).toBeGreaterThan(0);
         await whileGuestIsSlow(
-          async (block) => {
-            await sendReturn(block, true);
+          async (block, active) => {
+            await sendReturn(block, active, true);
           },
-          () =>
-            withTeamTaskEmployeeMutation(f.a, signal, async () => {
+          (active) =>
+            withTeamTaskEmployeeMutation(f.a, active, async () => {
               currentRevision += 1;
             }),
         );
@@ -10357,7 +10446,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const slow = turns[0]!;
       const otherWrites = await independentFirstWrites(slow.fixture, pool);
-      async function provePoolFree() {
+      async function provePoolFree(checking: AbortSignal) {
         const entered = deferred();
         const release = deferred();
         const backends = new Set<number>();
@@ -10381,14 +10470,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           release.resolve();
           await Promise.allSettled(readers);
         }
-        await otherWrites();
+        await otherWrites(checking);
       }
       const writeSchedule = vi.fn(async () => {});
-      const dispatchSchedule = (write = writeSchedule as () => Promise<void>) =>
+      const dispatchSchedule = (
+        write = writeSchedule as () => Promise<void>,
+        checking = active,
+      ) =>
         pool.begin((tx) =>
           slow.execution.authority.withScheduledDispatch!(
             slow.call,
-            active,
+            checking,
             write,
             tx as unknown as Parameters<
               NonNullable<typeof slow.execution.authority.withScheduledDispatch>
@@ -10397,9 +10489,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       const prepareSchedule =
         slow.execution.authority.withFirstWritePreparation!;
-      await whileGuestIsSlow(async (block) => {
+      await whileGuestIsSlow(async (block, checking) => {
         slow.waitForHistory(block);
-        await prepareSchedule(slow.call, active, () => dispatchSchedule());
+        await prepareSchedule(slow.call, checking, () =>
+          dispatchSchedule(writeSchedule, checking),
+        );
       }, provePoolFree);
       expect(writeSchedule).toHaveBeenCalledOnce();
       expect(slow.historyReads()).toBe(1);
