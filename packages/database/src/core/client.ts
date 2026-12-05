@@ -16,7 +16,7 @@ let client: Database | undefined;
 let shortReads:
   | {
       binding: ReturnType<typeof shortReadBinding>;
-      endpoints: string;
+      endpoints: ReadonlySet<string>;
       pool: ReturnType<typeof createPostgresShortReadPool>;
     }
   | undefined;
@@ -24,7 +24,7 @@ let diagnostics: ReturnType<typeof postgres> | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
 const injectedReaders = new WeakMap<Database, ShortRead>();
-const unfinishedStartups = new Map<string, readonly PostgresStartupFence[]>();
+let unfinishedStartups: readonly PostgresStartupFence[] = [];
 const proofArrayTypes = [
   [pgTypes.builtins.INT4, 1007],
   [pgTypes.builtins.TEXT, 1009],
@@ -136,17 +136,16 @@ export function getDatabase() {
     const binding = shortReadBinding(databaseUrl, database);
     // The driver exposes false for a TCP socket even though path is typed
     // as a string. Keep unrelated TCP endpoint sets independent.
-    const endpoints = JSON.stringify(
-      binding.path ||
-        binding.host.map((host, index) => [host, binding.port[index]]),
+    const endpoints = new Set(
+      binding.path
+        ? [binding.path]
+        : binding.host.map((host, index) =>
+            JSON.stringify([host, binding.port[index]]),
+          ),
     );
-    const now = performance.now();
-    for (const [key, deadlines] of unfinishedStartups) {
-      const current = deadlines.filter(({ until }) => until > now);
-      if (current.length) unfinishedStartups.set(key, current);
-      else unfinishedStartups.delete(key);
-    }
-    const startupFences = unfinishedStartups.get(endpoints);
+    const startupFences = unfinishedStartups.filter((fence) =>
+      endpoints.has(fence),
+    );
     shortReads = {
       binding,
       endpoints,
@@ -332,9 +331,10 @@ async function closeDatabaseOwners() {
   try {
     await readers;
     if (current) {
-      const fences = current.pool.unfinishedStartupFences();
-      if (fences.length) unfinishedStartups.set(current.endpoints, fences);
-      else unfinishedStartups.delete(current.endpoints);
+      unfinishedStartups = [
+        ...unfinishedStartups.filter((fence) => !current.endpoints.has(fence)),
+        ...current.pool.unfinishedStartupFences(),
+      ];
     }
   } catch (error) {
     errors.push(error);

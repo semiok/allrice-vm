@@ -5,7 +5,7 @@ import postgres from 'postgres';
 
 type Read<T> = (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>;
 export type PostgresShortReadOptions = { repeatableRead?: true };
-export type PostgresStartupFence = { endpoint: number; until: number };
+export type PostgresStartupFence = string;
 type ClientOptions = postgres.Sql['options'];
 type ClientHook = 'onclose' | 'onparameter';
 type DedicatedOptions = Omit<ClientOptions, ClientHook> &
@@ -25,9 +25,6 @@ const shortReadTimeoutMs = 5_000;
 const transactionTimeoutMs = 4_000;
 const idleTransactionTimeoutMs = 800;
 const idleSessionTimeoutMs = 4_000;
-// PostgreSQL applies authentication_timeout separately to startup and
-// authentication. Include the permitted pre_auth_delay before the first timer.
-const unconfirmedStartupMs = (2 * 600 + 60) * 1_000;
 const serverCloseMarginMs = 100;
 const shortReadQueueLimit = 32;
 
@@ -365,13 +362,12 @@ export function createPostgresShortReadPool(
     connection?: ReturnType<typeof openShortReadConnection>;
     ending?: Promise<void>;
     fencedUntil?: number;
-    startupUnconfirmed?: number;
+    startupUnconfirmed?: PostgresStartupFence;
     fenceTimer?: ReturnType<typeof setTimeout>;
   };
   const slots: Slot[] = Array.from({ length: max }, (_, index) => ({
     nextHost: 0,
-    fencedUntil: startupFences[index]?.until,
-    startupUnconfirmed: startupFences[index]?.endpoint,
+    startupUnconfirmed: startupFences[index],
   }));
   const idle: Slot[] = [];
   const waiting = new Set<(slot: Slot) => void>();
@@ -400,9 +396,13 @@ export function createPostgresShortReadPool(
       options,
       endpoints,
       startupTimeout,
-      fencedEndpoints: new Map(
-        previous.map(({ endpoint, until }) => [endpoint, until]),
+      endpointKeys: Array.from(
+        { length: endpoints },
+        (_, index) =>
+          options.path ||
+          JSON.stringify([options.host[index], options.port[index]]),
       ),
+      fencedEndpoints: new Set(previous),
     };
   }
 
@@ -426,7 +426,7 @@ export function createPostgresShortReadPool(
   }
 
   function release(slot: Slot) {
-    if (stopped.signal.aborted) return;
+    if (stopped.signal.aborted || slot.startupUnconfirmed !== undefined) return;
     const remaining = (slot.fencedUntil ?? 0) - performance.now();
     if (remaining > 0) {
       slot.fenceTimer = setTimeout(() => {
@@ -436,7 +436,6 @@ export function createPostgresShortReadPool(
       return;
     }
     slot.fencedUntil = undefined;
-    slot.startupUnconfirmed = undefined;
     const next = waiting.values().next().value;
     if (next) {
       waiting.delete(next);
@@ -473,6 +472,7 @@ export function createPostgresShortReadPool(
       // A connection can rotate just as BEGIN is dispatched. Retry only
       // before the caller's SQL runs, even on a single-endpoint database.
       const attempts = endpoints > 1 ? endpoints * 2 : slot.connection ? 2 : 1;
+      const tried = new Set<number>();
       let primary: number | undefined;
       slot.nextHost %= endpoints;
       for (let attempt = 1; ; attempt++) {
@@ -484,6 +484,7 @@ export function createPostgresShortReadPool(
             endpoints === 1 || attempt > endpoints,
             config,
             request,
+            tried,
           );
         } catch (error) {
           if (!(error instanceof ShortReadEndpointFailure)) throw error;
@@ -498,7 +499,7 @@ export function createPostgresShortReadPool(
           if (slot.connection?.dialing && ending)
             await joinDialWhileActive(ending, active);
           else await ending;
-          if (slot.fencedUntil) {
+          if (slot.fencedUntil || slot.startupUnconfirmed !== undefined) {
             // A timed-out, authenticated transaction still owns its slot.
             // Use a separate idle slot for failover if capacity permits.
             const spare = idle.pop();
@@ -522,6 +523,7 @@ export function createPostgresShortReadPool(
                 throw failure;
               });
           }
+          if (attempt % endpoints === 0) tried.clear();
         }
       }
     } finally {
@@ -547,19 +549,23 @@ export function createPostgresShortReadPool(
       endpoints,
       startupTimeout,
       fencedEndpoints,
+      endpointKeys,
     }: ReturnType<typeof endpointConfig>,
-    request?: PostgresShortReadOptions,
+    request: PostgresShortReadOptions | undefined,
+    tried: Set<number>,
   ) {
     active.throwIfAborted();
-    const now = performance.now();
     if (!slot.connection) {
-      for (let offset = 0; offset < endpoints; offset++) {
-        const candidate = (slot.nextHost + offset) % endpoints;
-        if ((fencedEndpoints.get(candidate) ?? 0) <= now) {
-          slot.nextHost = candidate;
-          break;
-        }
-      }
+      const candidates = Array.from(
+        { length: endpoints },
+        (_, offset) => (slot.nextHost + offset) % endpoints,
+      ).filter((candidate) => !tried.has(candidate));
+      slot.nextHost =
+        candidates.find(
+          (candidate) => !fencedEndpoints.has(endpointKeys[candidate]!),
+        ) ??
+        candidates[0] ??
+        slot.nextHost;
       slot.endpoint = slot.nextHost;
       slot.connection = openShortReadConnection(
         options,
@@ -569,6 +575,8 @@ export function createPostgresShortReadPool(
       slot.nextHost = (slot.nextHost + 1) % endpoints;
     }
     const connection = slot.connection;
+    const endpoint = slot.endpoint!;
+    tried.add(endpoint);
     let started = false;
     let finalizing = false;
     let transactionUntil: number | undefined;
@@ -576,30 +584,33 @@ export function createPostgresShortReadPool(
     let abort!: () => void;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
     function retireUnconfirmed() {
-      if (connection.connected && !slot.fencedUntil) {
+      if (
+        connection.connected &&
+        !slot.fencedUntil &&
+        slot.startupUnconfirmed === undefined
+      ) {
         const now = performance.now();
-        let until: number;
-        if (transactionUntil === undefined) {
-          until = now + idleSessionTimeoutMs;
-          if (connection.authenticated) {
-            // A buffered BEGIN may open a transaction near the end of idle.
-            until += transactionTimeoutMs;
-          } else {
-            // SCRAM may finish after local close. Carry this capacity charge
-            // across pool reopen without blocking Worker shutdown on a proxy.
-            until += unconfirmedStartupMs;
-            slot.startupUnconfirmed = slot.endpoint!;
-            fencedEndpoints.set(slot.endpoint!, until + serverCloseMarginMs);
-          }
+        if (!connection.authenticated) {
+          // Startup may still be waiting on a server catalog lock before
+          // our server-side deadlines apply. Local close proves no expiry.
+          slot.startupUnconfirmed = endpointKeys[endpoint]!;
+          fencedEndpoints.add(slot.startupUnconfirmed);
+        } else if (transactionUntil === undefined) {
+          // A buffered BEGIN can open a transaction near the end of idle.
+          slot.fencedUntil =
+            now +
+            idleSessionTimeoutMs +
+            transactionTimeoutMs +
+            serverCloseMarginMs;
         } else {
           // COMMIT and ROLLBACK can begin a new idle window on the server
           // before the client receives any confirmation.
           const abortedUntil = transactionUntil + idleTransactionTimeoutMs;
-          until = finalizing
+          const until = finalizing
             ? Math.max(now, abortedUntil) + idleSessionTimeoutMs
             : abortedUntil;
+          slot.fencedUntil = until + serverCloseMarginMs;
         }
-        slot.fencedUntil = until + serverCloseMarginMs;
       }
       retire(slot);
     }
@@ -639,6 +650,7 @@ export function createPostgresShortReadPool(
       });
       const result = await Promise.race([transaction, cancelled]);
       active.throwIfAborted();
+      fencedEndpoints.delete(endpointKeys[endpoint]!);
       return result.value;
     } catch (error) {
       const transportLost =
@@ -688,12 +700,15 @@ export function createPostgresShortReadPool(
   return {
     read,
     unfinishedStartupFences() {
-      const now = performance.now();
-      return slots.flatMap((slot) =>
-        slot.startupUnconfirmed !== undefined && (slot.fencedUntil ?? 0) > now
-          ? [{ endpoint: slot.startupUnconfirmed, until: slot.fencedUntil! }]
-          : [],
-      );
+      return startupFences
+        .slice(max)
+        .concat(
+          slots.flatMap((slot) =>
+            slot.startupUnconfirmed !== undefined
+              ? [slot.startupUnconfirmed]
+              : [],
+          ),
+        );
     },
     close() {
       stopped.abort(new Error('DATABASE_SHORT_READS_CLOSED'));

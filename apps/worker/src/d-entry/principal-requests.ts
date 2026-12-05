@@ -946,10 +946,11 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       }
                       const registeredPin = async (caller: AbortSignal) => {
                         await assertCurrent(caller);
-                        const next = await deps.root(auth.context, {
-                          ...input.selection,
-                          threadId,
-                        });
+                        const next = await deps.root(
+                          auth.context,
+                          { ...input.selection, threadId },
+                          { signal: caller },
+                        );
                         if (!sameRoot(next, registered)) throw denied();
                         caller.throwIfAborted();
                         return next;
@@ -960,7 +961,8 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                         nativeSessionId,
                         owner: catalog.owner,
                         signal: lifetime,
-                        root: () => registeredPin(lifetime),
+                        root: (_context, _selection, options) =>
+                          registeredPin(options?.signal ?? lifetime),
                       });
                       return async () => {
                         await registeredPin(active);

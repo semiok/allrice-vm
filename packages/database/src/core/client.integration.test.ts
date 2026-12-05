@@ -1569,11 +1569,16 @@ suite('short reads on real PostgreSQL', () => {
   );
 
   it('preserves an unconfirmed startup slot on close and reopen', async () => {
-    const proxy = await pauseStatement(fixtureUrl(), () => false, {
+    const url = fixtureUrl();
+    const refused = `localhost:${await unusedLoopbackPort()}`;
+    const proxy = await pauseStatement(url, () => false, {
       hideParameterStatus: true,
       keepUpstream: true,
     });
-    vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
+    const endpoint = proxy.endpoint.host;
+    const dsn = (addresses: string[]) =>
+      proxy.endpoint.href.replace(`@${endpoint}/`, `@${addresses.join(',')}/`);
+    vi.stubEnv('DATABASE_URL', dsn([endpoint, refused]));
     const caller = new AbortController();
     const reason = Error('withdraw during startup');
     const outcome = withDatabaseShortRead(caller.signal, readOnlyProbe).catch(
@@ -1589,6 +1594,7 @@ suite('short reads on real PostgreSQL', () => {
       caller.abort(reason);
       await expect(outcome).resolves.toBe(reason);
       await closeDatabase();
+      vi.stubEnv('DATABASE_URL', dsn([refused, endpoint]));
       const work = vi.fn(async (tx: TransactionSql) => {
         const result = await readOnlyProbe(tx);
         if (++readers === 3) ready.resolve();
@@ -1613,6 +1619,34 @@ suite('short reads on real PostgreSQL', () => {
       await proxy.close();
     }
   }, 12_000);
+
+  it('retries a recovered startup endpoint when its alternate refuses TCP', async () => {
+    const url = fixtureUrl();
+    const backup = await unusedLoopbackPort();
+    const proxy = await pauseStatement(url, () => false, {
+      hideParameterStatus: true,
+      keepUpstream: true,
+    });
+    const source = postgres(
+      proxy.endpoint.href.replace(
+        `@${proxy.endpoint.host}/`,
+        `@${proxy.endpoint.host},localhost:${backup}/`,
+      ),
+      { max: 4 },
+    );
+    try {
+      await expect(
+        withDatabaseShortRead(
+          new AbortController().signal,
+          readOnlyProbe,
+          source,
+        ),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+      expect(proxy.accepted).toHaveBeenCalledTimes(2);
+    } finally {
+      await Promise.all([proxy.close(), source.end({ timeout: 2 })]);
+    }
+  }, 10_000);
 
   it('expires an aborted transaction while its ROLLBACK is still held', async () => {
     const url = fixtureUrl();
