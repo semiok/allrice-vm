@@ -393,6 +393,7 @@ export function createTurnMemoryContext(dependencies: {
     if (
       entry?.account?.goal ||
       call.native.scheduledOnly ||
+      call.native.scheduledMessageIds?.length ||
       call.native.brandMediaAi
     ) {
       if (dispatch) return reject();

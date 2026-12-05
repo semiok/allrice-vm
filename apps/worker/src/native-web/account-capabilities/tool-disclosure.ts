@@ -50,6 +50,7 @@ export function readAccountToolDisclosure(
   let afterRestrictedCall: boolean = false;
   let firstInput = true;
   let humanInput = false;
+  let scheduledInput = false;
   let memoryOffered = false;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
@@ -86,6 +87,7 @@ export function readAccountToolDisclosure(
         firstInput = true;
         afterRestrictedCall = false;
         humanInput = false;
+        scheduledInput = false;
         calls.clear();
         break;
       case 'request/header':
@@ -117,8 +119,9 @@ export function readAccountToolDisclosure(
         break;
       case 'user/message': {
         const { id, source } = event.data;
+        const inputKind: string = source.kind;
         if (source.kind === 'user') {
-          if (firstInput) humanInput = true;
+          humanInput = true;
           if (
             firstInput &&
             (kind === 'goal' ||
@@ -126,7 +129,8 @@ export function readAccountToolDisclosure(
           )
             afterRestrictedCall = true;
           firstInput = false;
-        } else if (['schedule', 'goal'].includes(source.kind)) {
+        } else if (inputKind === 'schedule' || inputKind === 'goal') {
+          scheduledInput ||= inputKind === 'schedule';
           if (firstInput) boundaries.add(id);
           firstInput = false;
         } else if (
@@ -169,7 +173,9 @@ export function readAccountToolDisclosure(
         const { id, content } = event.data.message;
         const derived: boolean =
           afterRestrictedCall ||
-          (kind === 'human-tools' && humanInput && memoryOffered);
+          (kind === 'human-tools' &&
+            humanInput &&
+            (memoryOffered || scheduledInput));
         if (derived) hide(id, event.seq);
         calls.clear();
         let restricted = false;

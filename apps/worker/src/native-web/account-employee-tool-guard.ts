@@ -1705,11 +1705,15 @@ export function installAccountEmployeeToolGuard(
     const special =
       isAutomatedToolTurn(turn) ||
       (agent && (goalRound(agent) || options.brandMedia?.isAiRoot(agent)));
-    // A verified human compacts their own conversation. An automated replay
-    // will still check the resulting checkpoint's original source events.
+    // A human contributor may compact their own history, including a turn
+    // with an adopted schedule. Automated replay checks the original sources.
+    const humanCompaction =
+      request.purpose === 'compaction' &&
+      (turn === 'human' || turn === 'mixed');
     const strip =
       special ||
       (options.readToolTurn &&
+        !humanCompaction &&
         (turn !== 'human' || request.purpose === 'session-title'));
     const original = request;
     const signal = request.signal ?? options.lifetime;

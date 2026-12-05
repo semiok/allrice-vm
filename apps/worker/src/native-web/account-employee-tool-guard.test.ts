@@ -16,9 +16,11 @@ import {
   createSystemMessage,
   createToolResultMessage,
   createUserMessage,
+  type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { createScope } from '@deepseek-ai/dsh-scope';
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -39,6 +41,7 @@ import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { createAccountBrandMedia } from './account-brand-media.js';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
+import { readAccountToolDisclosure } from './account-capabilities/tool-disclosure.js';
 
 async function createToolRuntime() {
   const ctx = new Context();
@@ -191,6 +194,92 @@ it('projects human-only tool bodies and their native reminder out of an automate
     await ctx.fiber.dispose();
   }
 });
+
+it.each(['schedule', 'human'] as const)(
+  'protects mixed history after the %s arrives first and preserves it for human compaction',
+  async (first) => {
+    const { ctx } = await createToolRuntime();
+    try {
+      await ctx.plugin(SessionStore);
+      const session = ctx.sessions.create(SessionId(randomUUID()), {});
+      const append = { surfaceOp: 'append' } as const;
+      const human = createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Continue with the report' }],
+      });
+      function reminder() {
+        return createUserMessage({
+          source: {
+            kind: 'schedule',
+            form: 'notice',
+            summary: 'Scheduled check',
+          } as ReturnType<typeof createUserMessage>['source'],
+          content: [{ type: 'text', text: 'Scheduled check' }],
+        });
+      }
+      const scheduled = reminder();
+      const reply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Report and its memory-derived note' }],
+      });
+      const publicReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Independent schedule result' }],
+      });
+      session.append('turn/start', { turn: 1 });
+      for (const input of first === 'schedule'
+        ? [scheduled, human]
+        : [human, scheduled]) {
+        session.append('user/message', input, append);
+      }
+      session.append(
+        'assistant/message',
+        { message: reply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      session.append('turn/start', { turn: 2 });
+      session.append('user/message', reminder(), append);
+      session.append(
+        'assistant/message',
+        { message: publicReply, turn: 2, step: 1, stream: [] },
+        append,
+      );
+
+      const events = session.snapshotEvents();
+      expect(
+        readAccountToolDisclosure(events, () => false, 'human-tools').hidden,
+      ).toEqual(new Set([reply.id]));
+      ctx.provide('sessionController', {
+        async inspect() {
+          return { events };
+        },
+      } as unknown as Context['sessionController']);
+      const signal = new AbortController().signal;
+      const prepare = installAccountEmployeeToolGuard(ctx, {
+        admitted: () => new Map(),
+        delegationDepthOf: () => 0,
+        readToolTurn: () => 'mixed',
+        readCurrent: vi.fn(),
+        current: new AsyncLocalStorage(),
+        lifetime: signal,
+      })!;
+      const request = {
+        provider: 'openai',
+        model: 'fixture',
+        sessionId: session.id,
+        messages: [reply, publicReply],
+      } satisfies GenerateOptions;
+      const compaction = { ...request, purpose: 'compaction' as const };
+      expect((await prepare(compaction))?.request ?? compaction).toBe(
+        compaction,
+      );
+      expect((await prepare(request))?.request.messages).toEqual([publicReply]);
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  },
+);
 
 async function managedFixture(
   mode: 'read-only' | 'workspace-write' = 'read-only',
