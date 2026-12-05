@@ -2,7 +2,6 @@ import {
   Button,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
-  Modal,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -28,6 +27,7 @@ import {
   IndustryArt,
 } from './employee-new-session-guide-art';
 import { NewSessionGuideDetailArt } from './employee-new-session-guide-detail-art';
+import { NewSessionGuideDialog } from './employee-new-session-guide-dialog';
 import {
   canShowNewSessionGuide,
   newSessionGuidePages,
@@ -321,7 +321,6 @@ function NewSessionGuide({
   const scroll = useRef<HTMLDivElement>(null);
   const alive = useRef(false);
   const detailRequest = useRef<AbortController>(undefined);
-  const brandLauncher = useRef<HTMLButtonElement>(undefined);
 
   useLayoutEffect(() => {
     alive.current = true;
@@ -428,6 +427,7 @@ function NewSessionGuide({
       ? detail
       : undefined;
   const inlineDetail = shownPage === 'guide' ? shownDetail : undefined;
+  const dialogDetail = inlineDetail ? undefined : shownDetail;
 
   useLayoutEffect(() => {
     const body = scroll.current;
@@ -595,9 +595,7 @@ function NewSessionGuide({
     setDetail(undefined);
   }
 
-  async function openBrandMedia() {
-    const launcher = brandLauncher.current;
-    brandLauncher.current = undefined;
+  async function openBrandMedia(launcher: HTMLElement) {
     if (!current() || !brandMedia || opening) return;
     const operation = new AbortController();
     detailRequest.current = operation;
@@ -647,21 +645,6 @@ function NewSessionGuide({
     <section
       className={css.shell}
       aria-label="新建对话引导"
-      onClickCapture={(event) => {
-        if (shownDetail?.kind !== 'brand' || !(event.target instanceof Element))
-          return;
-        const button = event.target.closest('button');
-        if (
-          !button?.closest('[role="dialog"]')?.classList.contains(css.dialog!)
-        )
-          return;
-        // The portal click reaches this guide before the action runs, even
-        // when the browser does not focus a button on pointer activation.
-        brandLauncher.current = button;
-      }}
-      onClick={() => {
-        brandLauncher.current = undefined;
-      }}
       onKeyDown={(event) => {
         if (
           event.key !== 'Escape' ||
@@ -859,31 +842,22 @@ function NewSessionGuide({
           )}
         </div>
       </div>
-      {shownDetail && !inlineDetail && (
-        <Modal
-          open
-          title={shownDetail.title}
-          closeLabel="关闭示例"
-          className={css.dialog}
-          onClose={closeDetail}
-          footer={
-            <>
-              {shownDetail.kind === 'brand' && (
-                <Button
-                  variant="outline"
-                  disabled={opening}
-                  onClick={() => void openBrandMedia()}
-                >
-                  打开品牌自媒体
-                </Button>
-              )}
-              {insertButton}
-            </>
-          }
-        >
-          {exampleCopy}
-        </Modal>
-      )}
+      <NewSessionGuideDialog
+        title={dialogDetail?.title}
+        opening={opening}
+        onClose={closeDetail}
+        onInsert={() => {
+          if (dialogDetail) void insertExample(dialogDetail);
+        }}
+        onOpenBrandMedia={
+          dialogDetail?.kind === 'brand' ? openBrandMedia : undefined
+        }
+        returnFocus={() =>
+          dialogDetail && buttons.current.get(dialogDetail.kind)
+        }
+      >
+        {exampleCopy}
+      </NewSessionGuideDialog>
     </section>
   );
 }

@@ -4636,11 +4636,68 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await appsCard.click();
           await guide.getByRole('button', { name: /^品牌自媒体/ }).waitFor();
           await captureNewSessionGuide(page, browser.version(), 'apps');
-          await guide.getByRole('button', { name: /^品牌自媒体/ }).click();
+          const brandGuideEntry = guide.getByRole('button', {
+            name: /^品牌自媒体/,
+          });
+          await brandGuideEntry.click();
           const brandExample = page.getByRole('dialog', { name: '品牌自媒体' });
           const brandExampleAction = brandExample.getByRole('button', {
             name: '打开品牌自媒体',
           });
+          expect(await brandExampleAction.getAttribute('data-slot')).toBe(
+            'workbench-button',
+          );
+          const closeExample = brandExample.getByRole('button', {
+            name: '关闭示例',
+            exact: true,
+          });
+          await closeExample.press('Escape');
+          await brandExample.waitFor({ state: 'hidden' });
+          await expect
+            .poll(() =>
+              brandGuideEntry.evaluate(
+                (entry) => entry === document.activeElement,
+              ),
+            )
+            .toBe(true);
+          await brandGuideEntry.click();
+          const screenshotLabel =
+            process.env.ALLRICE_RUN_GUIDE_DIALOG_ARTIFACTS;
+          if (screenshotLabel) {
+            const screenshots = await createBrowserArtifacts(
+              join(tmpdir(), screenshotLabel),
+            );
+            const viewport = page.viewportSize()!;
+            const colorScheme = await page.evaluate(() =>
+              matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light',
+            );
+            try {
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({ width, height: 900 });
+                for (const mode of ['light', 'dark'] as const) {
+                  await page.emulateMedia({ colorScheme: mode });
+                  await page.waitForFunction(
+                    (dark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') === dark,
+                    mode === 'dark',
+                  );
+                  await brandExample.screenshot({
+                    path: join(screenshots, `guide-brand-${width}-${mode}.png`),
+                    animations: 'disabled',
+                  });
+                }
+              }
+            } finally {
+              await page.setViewportSize(viewport);
+              await page.emulateMedia({ colorScheme });
+            }
+            console.info(
+              'Guide BrandMedia dialog Chromium evidence:',
+              screenshots,
+            );
+          }
           const brandOpening = page.locator(
             '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
           );
@@ -4657,9 +4714,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           await page.route(guideBootstrap, holdGuideBootstrap, { times: 1 });
           try {
-            await brandExample
-              .getByRole('button', { name: '关闭示例', exact: true })
-              .focus();
+            await closeExample.focus();
             await brandExampleAction.evaluate((button) => {
               button.addEventListener(
                 'mousedown',
