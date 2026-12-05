@@ -113,6 +113,7 @@ export type NativeModelBusinessAdmission = Readonly<{
     use: (
       files: readonly (DEntryBusinessReference | null)[],
       tx: BusinessTransaction,
+      active: AbortSignal,
     ) => Promise<T>,
     dispatch?: {
       transaction?: BusinessTransaction;
@@ -546,7 +547,7 @@ export function createProductionDEntryBusiness(input: {
               }
               if (dispatch?.codex && !dispatch.transaction)
                 await lockNativeMemoryCodexDispatch(tx, dispatch.codex);
-              return use(files, tx);
+              return use(files, tx, signal);
             },
             dispatch?.transaction,
           ),

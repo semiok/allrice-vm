@@ -859,14 +859,8 @@ export function createProductionAccountModel(
         retrying = true;
         await getDatabase().begin(async (tx) => {
           await boundBusinessFirstWrite(tx);
-          const { workspaceId, employeeInstanceId, preset } = teamEmployee;
           if (
-            !(await readPersonVmWakeRoster(
-              tx,
-              binding,
-              [{ workspaceId, employeeInstanceId, ...preset }],
-              'dispatch',
-            ))
+            !(await readPersonVmWakeRoster(tx, binding, [identity], 'dispatch'))
           )
             return denied();
           const assertCurrent = await lockAdmission(signal, tx, false);

@@ -1709,6 +1709,13 @@ export function createProductionNativeModelExecution(
                   ))
                 )
                   throw new AccountAuthorityLeaseBusy();
+              if (
+                owned.account.guest.hasPendingScheduleWrite?.(
+                  call.native.sessionId,
+                  ids,
+                )
+              )
+                throw new AccountAuthorityLeaseBusy();
             }
             const observe = (checking: AbortSignal) => verify(checking, tx);
             await assertOwnerSchedule(

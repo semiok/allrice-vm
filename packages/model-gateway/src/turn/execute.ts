@@ -447,23 +447,41 @@ export function createModelTurnHandler(
                 !accountDispatch
                   ? undefined
                   : async (active, authority, dispatch, locked) => {
-                      const wire = (transaction?: Sql) =>
-                        accountDispatch
+                      const wire = (
+                        transaction?: Sql,
+                        referenceSignal?: AbortSignal,
+                      ) => {
+                        const authorized = referenceSignal
+                          ? AbortSignal.any([referenceSignal, active])
+                          : active;
+                        const sendWire: typeof dispatch = referenceSignal
+                          ? (tx, guard, routeSignal) =>
+                              dispatch(
+                                tx,
+                                guard,
+                                routeSignal
+                                  ? AbortSignal.any([authorized, routeSignal])
+                                  : authorized,
+                              )
+                          : dispatch;
+                        return accountDispatch
                           ? accountDispatch(
                               binding,
-                              active,
+                              authorized,
                               authority,
                               input.reasoningEffort,
-                              dispatch,
+                              sendWire,
                               transaction,
                             )
-                          : dispatch(transaction);
+                          : sendWire(transaction);
+                      };
                       const send = (transaction?: Sql) =>
                         references
                           ? references.withCurrent(
                               active,
                               authority,
-                              (joined) => wire(joined ?? transaction),
+                              (joined, referenceSignal) =>
+                                wire(joined ?? transaction, referenceSignal),
                               transaction,
                             )
                           : wire(transaction);

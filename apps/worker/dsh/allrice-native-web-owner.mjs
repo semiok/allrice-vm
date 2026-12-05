@@ -2638,6 +2638,8 @@ export function applyNativeWebOwner(
         async (scope) => {
           if (!current()) return;
           const modelCalls = new Map();
+          const scheduleWrites = new Map();
+          let writeCarrier;
           // This listener runs in the same native owner as the call slot.
           // A Worker-side stream notification cannot attest a live attempt.
           const assistantOpenings = new WeakMap();
@@ -2810,6 +2812,52 @@ export function applyNativeWebOwner(
               const value = await request.json();
               if (
                 value?.adapterId === id &&
+                value.action === 'open-write-carrier' &&
+                typeof value.carrier === 'string' &&
+                /^[0-9a-f-]{36}$/.test(value.carrier)
+              ) {
+                if (request.signal.aborted)
+                  return new globalThis.Response(null, { status: 404 });
+                if (
+                  writeCarrier !== value.carrier &&
+                  (scheduleWrites.size ||
+                    [...modelCalls.values()].some(
+                      ({ firstWrite }) => firstWrite,
+                    ))
+                )
+                  return globalThis.Response.json(false);
+                writeCarrier = value.carrier;
+                return globalThis.Response.json(true);
+              }
+              if (
+                value?.adapterId === id &&
+                (value.action === 'begin-schedule-write' ||
+                  value.action === 'finish-schedule-write') &&
+                writeCarrier &&
+                typeof value.sessionId === 'string' &&
+                value.sessionId.length > 0 &&
+                value.sessionId.length <= 256 &&
+                typeof value.scheduleId === 'string' &&
+                value.scheduleId.length > 0 &&
+                value.scheduleId.length <= 256 &&
+                typeof value.pin === 'string' &&
+                /^[0-9a-f-]{36}$/.test(value.pin)
+              ) {
+                if (value.carrier !== writeCarrier)
+                  return globalThis.Response.json(
+                    value.action === 'finish-schedule-write',
+                  );
+                const key = JSON.stringify([value.sessionId, value.scheduleId]);
+                const prior = scheduleWrites.get(key);
+                if (value.action === 'begin-schedule-write') {
+                  if (request.signal.aborted || (prior && prior !== value.pin))
+                    return globalThis.Response.json(false);
+                  scheduleWrites.set(key, value.pin);
+                } else if (prior === value.pin) scheduleWrites.delete(key);
+                return globalThis.Response.json(true);
+              }
+              if (
+                value?.adapterId === id &&
                 [
                   'delivery-pending',
                   'delivery-read',
@@ -2928,11 +2976,14 @@ export function applyNativeWebOwner(
               if (
                 (value.action === 'begin-first-write' ||
                   value.action === 'finish-first-write') &&
-                (typeof value.pin !== 'string' ||
+                (!writeCarrier ||
+                  typeof value.pin !== 'string' ||
                   !/^[0-9a-f-]{36}$/.test(value.pin))
               )
                 return new globalThis.Response(null, { status: 404 });
               if (value.action === 'finish-first-write') {
+                if (value.carrier !== writeCarrier)
+                  return globalThis.Response.json(true);
                 if (
                   found &&
                   found.id === value.managedAttemptId &&
@@ -2958,6 +3009,7 @@ export function applyNativeWebOwner(
                 )?.active;
                 if (
                   request.signal.aborted ||
+                  value.carrier !== writeCarrier ||
                   value.purpose !== 'assistant' ||
                   !opening ||
                   opening.id !== value.nativeAttemptId ||

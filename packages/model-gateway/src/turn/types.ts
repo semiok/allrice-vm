@@ -19,7 +19,10 @@ export type PreparedModelReferences = {
   withCurrent(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
-    dispatch: (transaction?: Sql) => Promise<void>,
+    dispatch: (
+      transaction?: Sql,
+      transactionSignal?: AbortSignal,
+    ) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
 };
