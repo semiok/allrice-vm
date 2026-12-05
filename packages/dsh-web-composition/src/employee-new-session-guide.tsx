@@ -651,7 +651,9 @@ function NewSessionGuide({
         if (shownDetail?.kind !== 'brand' || !(event.target instanceof Element))
           return;
         const button = event.target.closest('button');
-        if (!button?.closest('[role="dialog"]')?.classList.contains(css.dialog))
+        if (
+          !button?.closest('[role="dialog"]')?.classList.contains(css.dialog!)
+        )
           return;
         // The portal click reaches this guide before the action runs, even
         // when the browser does not focus a button on pointer activation.
