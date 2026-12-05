@@ -8,7 +8,11 @@ import {
   createDEntryAccountHostStore,
   readDEntryEmployeeSessionOrigin,
 } from '@allrice/database';
-import { PersonVmService, PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  PersonVmService,
+  PostgresPersonVmStore,
+  type PersonVmEgressReceipt,
+} from '@allrice/person-vm';
 import { expect, vi } from 'vitest';
 import {
   createStageAAccountWorkbenchOwner,
@@ -131,9 +135,8 @@ export async function openBrandMediaBenchmarkOwner(input: {
     lifetime: signal,
     openCarrier: input.openCarrier,
   });
-  const egress = await vm.egress.prepare(host, signal);
-  await db`update person_virtual_machines set egress_receipt=${db.json(egress)}
-    where vm_id=${host.vmId} and person_id=${host.personId}`;
+  let egress: PersonVmEgressReceipt | undefined;
+  let receiptInstalled = false;
   const close = async () => {
     try {
       await owner.close();
@@ -142,12 +145,23 @@ export async function openBrandMediaBenchmarkOwner(input: {
         await runtime.close();
         await authority.close();
       } finally {
-        await db`update person_virtual_machines set egress_receipt='{}'::jsonb
-          where vm_id=${host.vmId} and person_id=${host.personId}`;
+        if (egress)
+          await vm.egress.revoke(egress, 'stop', new AbortController().signal);
+        if (receiptInstalled)
+          await db`update person_virtual_machines set egress_receipt='{}'::jsonb
+            where vm_id=${host.vmId} and person_id=${host.personId}`;
       }
     }
   };
   try {
+    egress = await vm.egress.prepare(
+      host,
+      { gatewayPorts: [38_990], mount: '/synthetic/' + host.vmId },
+      signal,
+    );
+    await db`update person_virtual_machines set egress_receipt=${db.json(egress)}
+      where vm_id=${host.vmId} and person_id=${host.personId}`;
+    receiptInstalled = true;
     const boot = await owner.bootstrap(
       context,
       {
@@ -159,6 +173,7 @@ export async function openBrandMediaBenchmarkOwner(input: {
     );
     const document = await owner.lookup(boot.accountId);
     if (!document) throw Error('Missing production benchmark document');
+    document.setConnected?.(true);
     // Keep the blocker held until the exact observed Host query has rejected.
     const locked = Promise.withResolvers<number>();
     const release = Promise.withResolvers<void>();

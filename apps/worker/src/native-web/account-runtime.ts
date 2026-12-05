@@ -690,8 +690,9 @@ export function createStageAAccountRuntime(input: {
   ) {
     if (requireCutover)
       await assertDEntryCutoverOpen('account', observe ? signal : undefined);
-    // Only a document rechecking its known Host and job borrows a reader.
-    const readOptions = expected ? { shortRead: true as const } : undefined;
+    // A known document or an observed selection can use the read-only path.
+    const readOptions =
+      expected || observe ? { shortRead: true as const } : undefined;
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
       await assertPhysical(binding, signal, readOptions);

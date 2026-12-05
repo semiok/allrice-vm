@@ -450,54 +450,70 @@ suite('production account idle ownership', () => {
         await db`update person_virtual_machines
           set lease_epoch=${host.leaseEpoch} where person_id=${host.personId}`;
 
-        const locked = deferred<number>();
-        const release = deferred();
-        const blocker = db.begin(async (tx) => {
-          await tx`lock table person_virtual_machines in access exclusive mode`;
-          const [backend] = await tx<
-            { pid: number }[]
-          >`select pg_backend_pid() as pid`;
-          locked.resolve(backend!.pid);
-          await release.promise;
-        });
-        void blocker.catch(locked.reject);
-        const checks: Promise<unknown>[] = [];
-        try {
-          const blockerPid = await locked.promise;
-          const waiting = () => db`select pid from pg_stat_activity
-            where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
-          for (const check of [checkDocument, checkControl]) {
-            const caller = new AbortController();
-            const cancelled = Error('workbench read cancelled');
-            const closedBefore = closed;
-            let settled = false;
-            const result = check(caller.signal)
-              .catch((error: unknown) => error)
-              .finally(() => {
-                settled = true;
-              });
-            checks.push(result);
-            try {
-              await vi.waitFor(
-                async () => {
-                  expect(await waiting()).toHaveLength(1);
-                },
-                { interval: 10 },
-              );
-              caller.abort(cancelled);
-              await vi.waitFor(() => expect(settled).toBe(true));
-              await expect(result).resolves.toBe(cancelled);
-              await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
-              await vi.waitFor(async () =>
-                expect(await waiting()).toHaveLength(0),
-              );
-            } finally {
-              caller.abort(cancelled);
+        for (const { table, probes } of [
+          {
+            table: 'person_virtual_machines',
+            probes: [checkDocument, checkControl],
+          },
+          {
+            table: 'allrice_d_entry_account_hosts',
+            probes: [
+              (active: AbortSignal) =>
+                nativeDocument.assertCurrent(context, active),
+              (active: AbortSignal) =>
+                assembly.runningControl(host, active, { host, jobId }, true),
+            ],
+          },
+        ]) {
+          const locked = deferred<number>();
+          const release = deferred();
+          const blocker = db.begin(async (tx) => {
+            await tx`lock table ${tx(table)} in access exclusive mode`;
+            const [backend] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            locked.resolve(backend!.pid);
+            await release.promise;
+          });
+          void blocker.catch(locked.reject);
+          const checks: Promise<unknown>[] = [];
+          try {
+            const blockerPid = await locked.promise;
+            const waiting = () => db`select pid from pg_stat_activity
+              where ${blockerPid}::int=any(pg_blocking_pids(pid))`;
+            for (const check of probes) {
+              const caller = new AbortController();
+              const cancelled = Error('workbench read cancelled');
+              const closedBefore = closed;
+              let settled = false;
+              const result = check(caller.signal)
+                .catch((error: unknown) => error)
+                .finally(() => {
+                  settled = true;
+                });
+              checks.push(result);
+              try {
+                await vi.waitFor(
+                  async () => {
+                    expect(await waiting()).toHaveLength(1);
+                  },
+                  { interval: 10 },
+                );
+                caller.abort(cancelled);
+                await vi.waitFor(() => expect(settled).toBe(true));
+                await expect(result).resolves.toBe(cancelled);
+                await vi.waitFor(() => expect(closed - closedBefore).toBe(1));
+                await vi.waitFor(async () =>
+                  expect(await waiting()).toHaveLength(0),
+                );
+              } finally {
+                caller.abort(cancelled);
+              }
             }
+          } finally {
+            release.resolve();
+            await Promise.all([blocker, ...checks]);
           }
-        } finally {
-          release.resolve();
-          await Promise.all([blocker, ...checks]);
         }
         expect(await checkControl(signal)).toBe(guest);
         await revokeSession(login.token);

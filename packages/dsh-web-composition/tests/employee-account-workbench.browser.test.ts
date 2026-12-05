@@ -2126,6 +2126,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let storageMock: { mockRestore(): void } | undefined;
         let brandAi:
           Awaited<ReturnType<typeof openBrandMediaAiBrowserRunner>> | undefined;
+        let benchmarkOwner:
+          Awaited<ReturnType<typeof openBrandMediaBenchmarkOwner>> | undefined;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
         let modelCarrier:
@@ -2205,7 +2207,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await bodyFinished.promise;
                   await Promise.allSettled([...webRequests]);
                   try {
-                    await closeDEntryAuthorityFeeds();
+                    try {
+                      await benchmarkOwner?.close();
+                    } finally {
+                      await closeDEntryAuthorityFeeds();
+                    }
                   } finally {
                     try {
                       await closeAcquired(databaseOpening, (database) =>
@@ -3292,6 +3298,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             modelCarrier!.setSelection?.(root);
           };
           let benchmarkDocument: DEntryAccountDocument | undefined;
+          let fixtureMuxSignal: AbortSignal | undefined;
           let recordBenchmarkReceipt:
             ((receipt: BrandMediaWorkspaceBootstrapResult) => void) | undefined;
           const accountDocument: DEntryAccountDocument = {
@@ -3467,6 +3474,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             async mux(socket) {
               const { incoming, send, signal, publish } = socket;
+              fixtureMuxSignal = signal;
               publishFixtureDirectory = publish;
               const publishDirectory = async () => {
                 const titles = await db<{ id: string; title: string }[]>`
@@ -8338,7 +8346,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               const timingEntries = ['focused', 'cross-employee'] as const;
               const rounds = brandMediaBenchmark ? 30 : 3;
-              const benchmark = brandMediaBenchmark
+              const muxSignal = fixtureMuxSignal;
+              if (brandMediaBenchmark && (!muxSignal || muxSignal.aborted))
+                throw Error(
+                  'BrandMedia benchmark requires the live browser mux',
+                );
+              benchmarkOwner = brandMediaBenchmark
                 ? await openBrandMediaBenchmarkOwner({
                     db,
                     host: hostKey,
@@ -8347,7 +8360,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     initial: pendingB,
                     roots: directory.roots,
                     nativeSessions: guestSessions,
-                    signal: active,
+                    signal: AbortSignal.any([active, muxSignal!]),
                     async openCarrier() {
                       return {
                         ...modelCarrier!,
@@ -8357,7 +8370,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     },
                   })
                 : undefined;
-              benchmarkDocument = benchmark?.document;
+              benchmarkDocument = benchmarkOwner?.document;
               const timings = [];
               try {
                 for (let round = 1; round <= rounds; round++) {
@@ -8439,7 +8452,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         entry,
                         ...sample,
                         source: sourceRoot,
-                        painted: targetRoot,
                         requests: [...requests],
                         bootstrapStatuses: [...bootstrapStatuses],
                         ownerReceipts: [...receipts],
@@ -8456,6 +8468,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         );
                       expect(requests).toEqual(['bootstrap']);
                       expect(bootstrapStatuses).toEqual([200]);
+                      expect(sample.painted).toEqual(targetRoot);
                       if (benchmarkDocument)
                         expect(receipts).toEqual([
                           { ...targetRoot, complete: true },
@@ -8505,7 +8518,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
               } finally {
                 benchmarkDocument = undefined;
-                await benchmark?.close();
               }
 
               await page.setViewportSize({ width: 390, height: 900 });

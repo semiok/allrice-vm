@@ -2014,6 +2014,9 @@ function BrandMediaWorkspaceContent({
       data-employee-brand-media={opening ? undefined : ''}
       data-employee-brand-media-opening={opening ? '' : undefined}
       data-employee-brand-media-ready={context?.data && list ? '' : undefined}
+      data-employee-brand-media-thread={
+        panel.brandMediaBootstrap?.root.threadId
+      }
     >
       <BrandMediaHeader
         tab={tab}

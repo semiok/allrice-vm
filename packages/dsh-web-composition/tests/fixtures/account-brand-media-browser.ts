@@ -337,8 +337,12 @@ export async function measureAccountBrandMediaOpen(
     to: { threadId: string; nativeSessionId: string };
   },
 ) {
+  type Sample = {
+    shellMs: number;
+    usableMs: number;
+    painted: { threadId: string; nativeSessionId: string };
+  };
   await trigger.evaluate((button, { from, to }) => {
-    type Sample = { shellMs: number; usableMs: number };
     const host = window as typeof window & {
       brandMediaOpenSample?: Promise<Sample>;
     };
@@ -349,14 +353,16 @@ export async function measureAccountBrandMediaOpen(
           const start = performance.now();
           let shellMs: number | undefined;
           const visible = (selector: string) =>
-            [...document.querySelectorAll(selector)].some((node) => {
-              const rect = node.getBoundingClientRect();
-              return (
-                rect.width > 0 &&
-                rect.height > 0 &&
-                getComputedStyle(node).visibility === 'visible'
-              );
-            });
+            [...document.querySelectorAll<HTMLElement>(selector)].find(
+              (node) => {
+                const rect = node.getBoundingClientRect();
+                return (
+                  rect.width > 0 &&
+                  rect.height > 0 &&
+                  getComputedStyle(node).visibility === 'visible'
+                );
+              },
+            );
           const ready = '[data-employee-brand-media-ready] [role="tabpanel"]';
           const current = ({ threadId, nativeSessionId }: typeof to) => {
             const selection = window.__a6Observed?.inspect() as
@@ -365,12 +371,12 @@ export async function measureAccountBrandMediaOpen(
             const root = port
               ?.getDirectory()
               ?.roots.find(({ target }) => target.threadId === threadId);
-            return (
-              selection?.account === threadId &&
+            return selection?.account === threadId &&
               root?.target.nativeSessionId === nativeSessionId &&
               !root.signal.aborted &&
               port?.isHostSelectionCurrent?.(root.target) === true
-            );
+              ? root.target
+              : undefined;
           };
           if (!current(from) || visible(ready))
             return reject(
@@ -384,8 +390,23 @@ export async function measureAccountBrandMediaOpen(
               )
             )
               shellMs ??= elapsed;
-            if (shellMs !== undefined && visible(ready) && current(to))
-              return resolve({ shellMs, usableMs: elapsed });
+            const paintedThread = visible(ready)?.closest<HTMLElement>(
+              '[data-employee-brand-media-ready]',
+            )?.dataset.employeeBrandMediaThread;
+            const root = current(to);
+            if (
+              shellMs !== undefined &&
+              paintedThread &&
+              root?.threadId === paintedThread
+            )
+              return resolve({
+                shellMs,
+                usableMs: elapsed,
+                painted: {
+                  threadId: paintedThread,
+                  nativeSessionId: root.nativeSessionId,
+                },
+              });
             if (elapsed > 5_000)
               return reject(Error('BrandMedia did not become usable'));
             requestAnimationFrame(frame);
@@ -402,7 +423,7 @@ export async function measureAccountBrandMediaOpen(
     () =>
       (
         window as typeof window & {
-          brandMediaOpenSample: Promise<{ shellMs: number; usableMs: number }>;
+          brandMediaOpenSample: Promise<Sample>;
         }
       ).brandMediaOpenSample,
   );
