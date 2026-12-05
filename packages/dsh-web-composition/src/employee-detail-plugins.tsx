@@ -680,7 +680,7 @@ export function bindEmployeeDetailPlugins(
         if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
       } finally {
         openingBrand?.close();
-        const restored = restoreSelection?.(brandNavigation?.aborted);
+        const restored = restoreSelection?.(brandNavigation?.aborted ?? true);
         if (restored && openingBrand) {
           const input = new AbortController();
           const stopWaitingForFocus = () => input.abort();

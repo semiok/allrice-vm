@@ -518,12 +518,22 @@ export function bindEmployeeAccountWorkbench(
                 : port.onSelectionCommitted?.(target, source !== 'user');
           observeFocus(root, acknowledgement);
         };
+        const previousId = selected?.root.target.nativeSessionId;
         const reveal = (open: () => void) => {
           // rc.2 consumes the current layout signal before notifying its
           // panel subscribers. A subscriber's newer navigation can then
           // supersede the continuation shared with BrandMedia.
           const transfer = () => {
-            if (current() && activeRoot() === root)
+            if (
+              current() &&
+              activeRoot() === root &&
+              native.uiSession.adapter.current.getSnapshot().key === id &&
+              (!previousId ||
+                previousId === id ||
+                !native.sessions
+                  .retainInfo(previousId as typeof id)
+                  .getSnapshot().retainedBy.mainView)
+            )
               continuation?.accept(native.layout.beginNavigation());
           };
           continuation?.navigation.addEventListener('abort', transfer, {
@@ -541,9 +551,10 @@ export function bindEmployeeAccountWorkbench(
           !selected.signal.aborted &&
           nativeSelection.selected() === id
         ) {
+          if (continuation) confirmSelection(selected.signal);
           reveal(() => native.layout.selectPanel(null));
           // A cancelled navigation may already have changed the Host selection.
-          confirmSelection(selected.signal);
+          if (!continuation) confirmSelection(selected.signal);
           return 'committed';
         }
         const previous = { selected, clearSelected, withdrawn };
@@ -575,6 +586,9 @@ export function bindEmployeeAccountWorkbench(
             // Session for the primary workspace.
             if (previous.selected)
               teamSidebar?.releaseForMain(previous.selected, nativeSessionId);
+            // Native panel subscribers can open a different plugin during
+            // reveal. The admitted browser root is already current then.
+            if (continuation) confirmSelection(signal);
             reveal(() => native.uiWorkspace.openSession(id));
           } catch (reason) {
             clearNext();
@@ -583,7 +597,7 @@ export function bindEmployeeAccountWorkbench(
             throw reason;
           }
           try {
-            confirmSelection(signal);
+            if (!continuation) confirmSelection(signal);
           } finally {
             previous.clearSelected?.();
           }
@@ -1128,7 +1142,10 @@ export function bindEmployeeAccountWorkbench(
                 }
               : undefined,
           };
-        if (admission && signal.aborted) restore(brandMediaNavigation?.aborted);
+        if (admission && signal.aborted)
+          restore(
+            brandMedia !== undefined && brandMediaNavigation?.aborted !== false,
+          );
         return null;
       }
 

@@ -38,6 +38,7 @@ window.__ModuleLoader__.load({
         const selections = [];
         let replacementNavigation;
         let stopPanelWitness;
+        let stopRetainWitness;
         const visibleInput = () => {
           const mounted = ctx.sidebarRight.mounted.getSnapshot();
           const binding = mounted && ctx.sessions.binding(mounted);
@@ -104,14 +105,32 @@ window.__ModuleLoader__.load({
           get replacementNavigationAborted() {
             return replacementNavigation?.aborted;
           },
-          replaceNavigationOnPanelReveal() {
+          replaceNavigationOnPanelReveal(earlySession, openBrand) {
+            stopRetainWitness?.();
+            if (earlySession) {
+              const retention = ctx.sessions.retainInfo(earlySession);
+              stopRetainWitness = retention.subscribe(() => {
+                if (!retention.getSnapshot().retainedBy.mainView) return;
+                stopRetainWitness?.();
+                stopRetainWitness = undefined;
+                ctx.layout.beginNavigation();
+              });
+            }
             stopPanelWitness?.();
             stopPanelWitness = ctx.layout.panelInfo.subscribe(() => {
               if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
                 return;
               stopPanelWitness?.();
               stopPanelWitness = undefined;
-              replacementNavigation = ctx.layout.beginNavigation();
+              if (openBrand)
+                window.__a6ReplacementBrand = ctx
+                  .get('allriceEmployeePluginCarrier')
+                  .open('allrice.brand-media')
+                  .then(
+                    () => true,
+                    () => false,
+                  );
+              else replacementNavigation = ctx.layout.beginNavigation();
             });
           },
           nextSelectionRpc(probeRpc = true, replaceNativeNavigation = false) {
@@ -152,6 +171,7 @@ window.__ModuleLoader__.load({
         return () => {
           off();
           stopPanelWitness?.();
+          stopRetainWitness?.();
           delete window.__a6Observed;
         };
       });

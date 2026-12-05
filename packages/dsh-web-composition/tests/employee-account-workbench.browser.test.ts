@@ -240,7 +240,10 @@ declare global {
       cancelNavigation(): void;
       readModelCatalog(): Promise<boolean>;
       replacementNavigationAborted?: boolean;
-      replaceNavigationOnPanelReveal(): void;
+      replaceNavigationOnPanelReveal(
+        earlySession?: string,
+        openBrand?: boolean,
+      ): void;
       nextSelectionRpc(
         probeRpc?: boolean,
         replaceNativeNavigation?: boolean,
@@ -264,6 +267,7 @@ declare global {
     __a6SelectionRpc?: ReturnType<
       NonNullable<Window['__a6Observed']>['nextSelectionRpc']
     >;
+    __a6ReplacementBrand?: Promise<boolean>;
   }
 }
 
@@ -8029,8 +8033,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'new-native-navigation',
                 'selection-handoff',
                 'panel-handoff',
+                'retain-handoff',
+                'carrier-handoff',
               ] as const) {
-                const atPanelReveal = stage === 'panel-handoff';
+                const atPanelReveal =
+                  stage === 'panel-handoff' ||
+                  stage === 'retain-handoff' ||
+                  stage === 'carrier-handoff';
                 const reentrant =
                   atPanelReveal || stage === 'selection-handoff';
                 const superseded =
@@ -8078,15 +8087,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await page.evaluate(() => window.__a6Observed!.openMain());
                   await openDetails('数据分析');
                   if (reentrant)
-                    await page.evaluate((panelReveal) => {
-                      if (panelReveal)
-                        window.__a6Observed!.replaceNavigationOnPanelReveal();
-                      window.__a6SelectionRpc =
-                        window.__a6Observed!.nextSelectionRpc(
-                          false,
-                          !panelReveal,
-                        );
-                    }, atPanelReveal);
+                    await page.evaluate(
+                      ({ panelReveal, earlySession, openBrand }) => {
+                        if (panelReveal)
+                          window.__a6Observed!.replaceNavigationOnPanelReveal(
+                            earlySession,
+                            openBrand,
+                          );
+                        window.__a6SelectionRpc =
+                          window.__a6Observed!.nextSelectionRpc(
+                            false,
+                            !panelReveal,
+                          );
+                      },
+                      {
+                        panelReveal: atPanelReveal,
+                        earlySession:
+                          stage === 'retain-handoff'
+                            ? pendingB.nativeSessionId
+                            : undefined,
+                        openBrand: stage === 'carrier-handoff',
+                      },
+                    );
                   await brandShortcut.click();
                   expect(
                     await waitForAccountFixture(
@@ -8120,6 +8142,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await brandOpening
                       .getByRole('button', { name: '返回聊天' })
                       .click();
+                  if (stage === 'carrier-handoff') {
+                    await waitForAccountFixture(
+                      'the replacement BrandMedia carrier',
+                      openingPanel.requested,
+                    );
+                    await openingPanel.release();
+                    expect(
+                      await page.evaluate(() => window.__a6ReplacementBrand),
+                    ).toBe(true);
+                    await brandWorkspace.waitFor();
+                    await closeDetails('数据分析');
+                    await brandWorkspace
+                      .getByRole('button', { name: '返回聊天' })
+                      .click();
+                  }
                   await brandOpening.waitFor({ state: 'hidden' });
                   await page.waitForURL(
                     (url) =>
@@ -8130,19 +8167,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     superseded ? pendingB : directory.roots[0]!,
                   );
                   if (superseded) {
-                    await brandShortcut
-                      .and(page.locator('[aria-disabled="false"]'))
-                      .waitFor();
+                    if (stage !== 'carrier-handoff')
+                      await brandShortcut
+                        .and(page.locator('[aria-disabled="false"]'))
+                        .waitFor();
                     expect(restores).toHaveLength(0);
                   }
-                  if (reentrant)
+                  if (reentrant && stage !== 'carrier-handoff')
                     expect(
                       await page.evaluate(
                         () => window.__a6Observed!.replacementNavigationAborted,
                       ),
                     ).toBe(false);
                   expect(await brandWorkspace.isVisible()).toBe(false);
-                  await closeDetails('数据分析');
+                  if (stage !== 'carrier-handoff')
+                    await closeDetails('数据分析');
                 } finally {
                   page.off('request', observeRestore);
                   lateBrand.resolve();
