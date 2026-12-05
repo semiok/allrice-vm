@@ -140,7 +140,7 @@ it('treats a successful selection without text capability as withdrawn', async (
     .mockResolvedValueOnce(response(false))
     .mockResolvedValueOnce(response(true));
   await expect(client.referenceName(pin)).rejects.toMatchObject({
-    status: 409,
+    referenceRevisionIds: [pin.revisionId],
   });
   await expect(client.referenceName(pin)).resolves.toBe('活动指南.txt · v1');
 });

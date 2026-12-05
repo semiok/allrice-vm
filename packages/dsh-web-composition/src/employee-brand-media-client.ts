@@ -19,6 +19,7 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { ReferenceSelectionUnavailableError } from '../../../apps/web/lib/chatflow/reference-selection';
 import { createSseDataConsumer } from '../../../apps/web/app/chatflow/sse-data-consumer';
 import { parseArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
 import {
@@ -161,10 +162,7 @@ export function createEmployeeBrandMediaClient(
       result.selection.revisionId !== revision.revisionId ||
       !result.readCapabilities?.text
     )
-      throw new EmployeeBrandMediaRequestError(
-        409,
-        '企业资料的版本或读取权限已变化，请重新选择。',
-      );
+      throw new ReferenceSelectionUnavailableError([revision.revisionId]);
     return result.selection;
   }
 

@@ -895,7 +895,6 @@ function BrandMediaWorkspaceContent({
         run(createEmployeeBrandMediaClient({ ...target, loginSessionId })),
       ),
   );
-  const { withdrawArticle, restoreArticle } = ai;
   const denyArticle = useCallback(
     (cause: unknown) => {
       if (
@@ -907,7 +906,6 @@ function BrandMediaWorkspaceContent({
       visibleArticle.lifetime.abort();
       // Retire this resource key before any retry can join an older request.
       refresh(['article'], new Set([visibleArticle.id]));
-      withdrawArticle(visibleArticle.id);
       setDeniedArticle({ view: visibleArticle, message: message(cause) });
       setOperation((current) =>
         current &&
@@ -917,7 +915,7 @@ function BrandMediaWorkspaceContent({
           : current,
       );
     },
-    [articlePanel.signal, refresh, visibleArticle, withdrawArticle],
+    [articlePanel.signal, refresh, visibleArticle],
   );
   const observedImage = ai.runs.find(
     ({ input }) => input.operation === 'image' && input.articleId === selected,
@@ -976,27 +974,17 @@ function BrandMediaWorkspaceContent({
       if (!selected) return null;
       const active = AbortSignal.any([signal, articlePanel.signal]);
       try {
-        const record = await reads.read(
+        return await reads.read(
           { view: 'article', articleId: selected },
           active,
         );
-        active.throwIfAborted();
-        restoreArticle(selected);
-        return record;
       } catch (cause) {
         if (!active.aborted && brandMediaSourceDenied(cause))
           denyArticle(cause);
         throw cause;
       }
     },
-    [
-      reads,
-      selected,
-      revision.article,
-      articlePanel.signal,
-      denyArticle,
-      restoreArticle,
-    ],
+    [reads, selected, revision.article, articlePanel.signal, denyArticle],
   );
   const context = useRead(loadContext, panel.returnToChat, panel.signal);
   const collection = useRead(loadCollection, panel.returnToChat, panel.signal);
@@ -1651,7 +1639,21 @@ function BrandMediaWorkspaceContent({
             ? () => openArticle(run.articleId!)
             : undefined
         }
-      />
+      >
+        {inArticle &&
+          article &&
+          run.state === 'conflict' &&
+          run.draft &&
+          brandMediaAiArticle(run) === article.id && (
+            <BrandMediaAiHistory
+              articleId={article.id}
+              client={articleClient}
+              runId={run.id}
+              unavailable={panel.returnToChat}
+              sourceDenied={denyArticle}
+            />
+          )}
+      </BrandMediaAiStatus>
     );
   }
 

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaAiInput, BrandMediaAiRun } from '@allrice/contracts';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
@@ -83,24 +90,8 @@ export function useBrandMediaAiRuns(
   const version = useRef(0);
   const reading = useRef<Promise<void> | undefined>(undefined);
   const unconfirmed = useRef(new Map<string, BrandMediaAiInput>());
-  const withdrawnArticles = useRef(new Set<string>());
   const applied = useRef(new Set<string>());
   const request = useRef(false);
-  const withoutWithdrawnDraft = useCallback((run: BrandMediaAiRun) => {
-    const articleId = brandMediaAiArticle(run);
-    return run.draft && articleId && withdrawnArticles.current.has(articleId)
-      ? { ...run, draft: undefined }
-      : run;
-  }, []);
-  const withdrawArticle = useCallback(
-    (id: string) => {
-      withdrawnArticles.current.add(id);
-      version.current += 1;
-      currentRuns.current = currentRuns.current.map(withoutWithdrawnDraft);
-      setRuns(currentRuns.current);
-    },
-    [withoutWithdrawnDraft],
-  );
   const forgetAttempt = useCallback((input: BrandMediaAiInput) => {
     if (!unconfirmed.current.delete(input.requestId)) return;
     setActionError('');
@@ -145,9 +136,8 @@ export function useBrandMediaAiRuns(
     const before = ++version.current;
     const read = (async () => {
       try {
-        const received = await client.aiRuns();
+        const result = await client.aiRuns();
         if (signal.aborted || before !== version.current) return;
-        const result = received.map(withoutWithdrawnDraft);
         reconcile(result);
         currentRuns.current = result;
         setRuns(result);
@@ -164,15 +154,7 @@ export function useBrandMediaAiRuns(
     })();
     reading.current = read;
     return read;
-  }, [client, failure, reconcile, signal, withoutWithdrawnDraft]);
-  const restoreArticle = useCallback(
-    (id: string) => {
-      if (!withdrawnArticles.current.delete(id)) return;
-      version.current += 1;
-      void (reading.current ?? Promise.resolve()).then(refresh);
-    },
-    [refresh],
-  );
+  }, [client, failure, reconcile, signal]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -217,7 +199,7 @@ export function useBrandMediaAiRuns(
       signal.throwIfAborted();
       version.current += 1;
       const result = [
-        withoutWithdrawnDraft(run),
+        run,
         ...currentRuns.current.filter((prior) => prior.id !== run.id),
       ];
       currentRuns.current = result;
@@ -265,8 +247,6 @@ export function useBrandMediaAiRuns(
     error: actionError || readError,
     refresh,
     reconcile,
-    withdrawArticle,
-    restoreArticle,
     unknownImages,
     start: (input: BrandMediaAiInput) =>
       change(() => write((current) => current.startAi(input)), input),
@@ -341,11 +321,13 @@ export function BrandMediaAiStatus({
   cancel,
   retry,
   open,
+  children,
 }: {
   run: BrandMediaAiRun;
   cancel: () => void;
   retry?: () => void;
   open?: () => void;
+  children?: ReactNode;
 }) {
   const pending = brandMediaAiActive(run);
   return (
@@ -385,13 +367,7 @@ export function BrandMediaAiStatus({
           </Button>
         )}
       </span>
-      {run.draft && run.state === 'conflict' && (
-        <details className={css['generated-draft']}>
-          <summary>查看保留的 AI 稿</summary>
-          <strong>{run.draft.title}</strong>
-          <p>{run.draft.text}</p>
-        </details>
-      )}
+      {children}
     </div>
   );
 }
@@ -401,11 +377,13 @@ export function BrandMediaAiHistory({
   client,
   unavailable,
   sourceDenied,
+  runId,
 }: {
   articleId: string;
   client: BrandMediaClient;
   unavailable: () => void;
   sourceDenied: (cause: unknown) => void;
+  runId?: string;
 }) {
   const [history, setHistory] = useState<BrandMediaAiRun[]>();
   const [next, setNext] = useState<string>();
@@ -416,10 +394,16 @@ export function BrandMediaAiHistory({
     setError(false);
     try {
       const batch = await client.aiConflicts(articleId, before);
+      const page = runId ? batch.filter((run) => run.id === runId) : batch;
+      const readable = page.filter((run) => run.draft);
       setHistory((existing) =>
-        before ? [...(existing ?? []), ...batch] : batch,
+        before ? [...(existing ?? []), ...readable] : readable,
       );
-      setNext(batch.length === 10 ? batch.at(-1)?.id : undefined);
+      setNext(
+        batch.length === 10 && !(runId && page.length)
+          ? batch.at(-1)?.id
+          : undefined,
+      );
     } catch (cause) {
       setHistory(undefined);
       setNext(undefined);
@@ -432,27 +416,42 @@ export function BrandMediaAiHistory({
     }
   }
   return (
-    <div className={css['ai-history']}>
+    <div className={runId ? css['generated-draft'] : css['ai-history']}>
       <Button
         size="sm"
         disabled={busy}
+        aria-expanded={Boolean(history)}
         onClick={() => {
           if (history) setHistory(undefined);
           else void load();
         }}
       >
-        {history ? '收起冲突稿件' : '查看历史冲突稿'}
+        {runId
+          ? history
+            ? '收起保留的 AI 稿'
+            : '查看保留的 AI 稿'
+          : history
+            ? '收起冲突稿件'
+            : '查看历史冲突稿'}
       </Button>
       {error && <p role="alert">无法读取历史冲突稿，请重试。</p>}
-      {history?.length === 0 && <p role="status">没有保留的冲突稿件。</p>}
+      {history?.length === 0 && !next && (
+        <p role="status">没有保留的冲突稿件。</p>
+      )}
       {history?.map(
         (run) =>
-          run.draft && (
+          run.draft &&
+          (runId ? (
+            <div className={css['generated-draft']} key={run.id}>
+              <strong>{run.draft.title}</strong>
+              <p>{run.draft.text}</p>
+            </div>
+          ) : (
             <details className={css['generated-draft']} key={run.id}>
               <summary>{run.draft.title}</summary>
               <p>{run.draft.text}</p>
             </details>
-          ),
+          )),
       )}
       {history && next && (
         <Button size="sm" disabled={busy} onClick={() => void load(next)}>
