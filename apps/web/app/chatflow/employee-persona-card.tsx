@@ -1,10 +1,8 @@
 'use client';
 
 import type { EmployeeDetailsProfile } from '@allrice/contracts';
-import {
-  Button,
-  IconEditOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import type { ReactNode } from 'react';
+import type { EmployeeAccentColor } from '@allrice/contracts';
 import { employeeAccent, employeeAccentStyle } from './employee-navigation';
 import css from './employee-persona-card.module.css';
 
@@ -16,18 +14,42 @@ const expressionStyleLabels = {
 
 /** Render the authorized profile projection without deriving edit permission
  * from its saved values. The caller supplies an action only when allowed. */
+export function EmployeeAvatar({
+  name,
+  accentColor,
+  className,
+  mark,
+}: {
+  name: string;
+  accentColor?: EmployeeAccentColor;
+  className?: string;
+  mark?: string;
+}) {
+  return (
+    <span
+      className={className ? `${css.avatar} ${className}` : css.avatar}
+      style={employeeAccentStyle(name, accentColor)}
+      aria-hidden="true"
+    >
+      {mark ?? (Array.from(name)[0] || '员')}
+    </span>
+  );
+}
+
 export function EmployeePersonaCard({
   profile,
   view = 'personal',
-  onEdit,
+  flat = false,
+  editAction,
 }: {
   profile: EmployeeDetailsProfile;
   view?: 'personal' | 'shared';
-  onEdit?: () => void;
+  flat?: boolean;
+  editAction?: ReactNode;
 }) {
   return (
     <section
-      className={css.card}
+      className={flat ? `${css.card} ${css.flat}` : css.card}
       aria-label="基础与人设"
       data-employee-accent={employeeAccent(
         profile.name,
@@ -36,23 +58,12 @@ export function EmployeePersonaCard({
       style={employeeAccentStyle(profile.name, profile.appearance?.accentColor)}
     >
       <div className={css.identity}>
-        <span className={css.avatar} aria-hidden="true">
-          {Array.from(profile.name)[0]}
-        </span>
+        <EmployeeAvatar
+          name={profile.name}
+          accentColor={profile.appearance?.accentColor}
+        />
         <h3 className={css.name}>{profile.name}</h3>
-        {onEdit && (
-          <Button
-            className={css.edit}
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-label="编辑员工"
-            icon={<IconEditOutlineRegular size={16} />}
-            onClick={onEdit}
-          >
-            编辑
-          </Button>
-        )}
+        {editAction}
       </div>
       <dl className={css.persona}>
         <div className={css.field}>

@@ -758,9 +758,12 @@ it('uses native Chat and Responses adapters with one metering owner and joins on
       row.protocol === 'openai-chat-completions' && row.outcome === 'canceled',
   );
   expect(canceledChat).toHaveLength(2);
-  expect(
-    canceledChat.some((row) => row.httpStatus === null && row.dispatchObserved),
-  ).toBe(true);
+  expect(canceledChat).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ httpStatus: null, dispatchObserved: false }),
+      expect.objectContaining({ httpStatus: 200, dispatchObserved: true }),
+    ]),
+  );
   await expect(
     routing.assertCurrent(calls.chat, new AbortController().signal),
   ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });

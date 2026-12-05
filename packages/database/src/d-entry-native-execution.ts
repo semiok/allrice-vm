@@ -14,7 +14,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { readContentPrincipal } from './content-maintenance.ts';
-import { getDatabase } from './core/client.ts';
+import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { continuingProjectServiceIds } from './project-services.ts';
 import { DataAccessError } from './data.ts';
 import {
@@ -143,22 +143,27 @@ export async function readDEntryNativeExecution(
     throw new DataAccessError('authorization_denied');
   const scope = { workspaceId: context.workspaceId, userId: context.actor.id };
   signal.throwIfAborted();
-  const query = async () => {
-    const [row] =
-      await getDatabase()`select r.state, r.execution_spec as prompt, e.payload as attempt
+  const query = () =>
+    withDatabaseShortRead(
+      signal,
+      async (tx) => {
+        const [row] =
+          await tx`select r.state, r.execution_spec as prompt, e.payload as attempt
       from allrice_runs r
       join allrice_run_events e on e.run_id=r.id and e.id=${executionId} and e.event_type='step.started'
       where r.id=${runId} and r.organization_id=${context.organizationId}
         and r.workspace_id=${scope.workspaceId} and r.owner_id=${scope.userId}
         and r.execution_spec->>'generation'='4.0'
         and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')`;
-    if (!row) throw new DataAccessError('not_found');
-    return {
-      state: String(row.state),
-      prompt: prompt.parse(row.prompt),
-      attempt: attempt.parse(row.attempt),
-    };
-  };
+        if (!row) throw new DataAccessError('not_found');
+        return {
+          state: String(row.state),
+          prompt: prompt.parse(row.prompt),
+          attempt: attempt.parse(row.attempt),
+        };
+      },
+      getDatabase(),
+    );
   const before = await query();
   if (
     before.prompt.source === 'dsh-native-goal' &&
@@ -178,11 +183,15 @@ export async function readDEntryNativeExecution(
       throw new DataAccessError('authorization_denied');
     const root = readScheduledPin
       ? await readScheduledPin(signal)
-      : await getDEntryNativeRootPin(context, {
-          workspaceId: scope.workspaceId,
-          employeeInstanceId: before.prompt.employeeInstanceId,
-          threadId: before.prompt.threadId,
-        });
+      : await getDEntryNativeRootPin(
+          context,
+          {
+            workspaceId: scope.workspaceId,
+            employeeInstanceId: before.prompt.employeeInstanceId,
+            threadId: before.prompt.threadId,
+          },
+          { signal },
+        );
     if (
       root.identity.threadId !== before.prompt.threadId ||
       root.identity.employeeInstanceId !== before.prompt.employeeInstanceId ||

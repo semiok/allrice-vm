@@ -133,6 +133,7 @@ export interface StageAAccountControlPort {
     host: DEntryAccountHostKey,
     jobId: string,
     signal: AbortSignal,
+    options?: { shortRead: true },
   ): Promise<StageAAccountGuestControl | null>;
   abandonUnlaunched?(host: DEntryAccountHostKey): void;
   retireAfterJobJoin?(
@@ -199,10 +200,13 @@ export function createStageAAccountRuntime(input: {
   async function assertPhysical(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    freezeOwner?: string,
+    options?: { freezeOwner?: string | undefined; shortRead?: true },
   ) {
     signal.throwIfAborted();
-    const row = await input.vmStore.read(binding.personId);
+    const row = await input.vmStore.read(
+      binding.personId,
+      options?.shortRead ? signal : undefined,
+    );
     if (
       !row ||
       !row.instanceId ||
@@ -215,7 +219,7 @@ export function createStageAAccountRuntime(input: {
       !row.nativeCreated
     )
       throw new PersonVmError('LEASE_LOST');
-    if (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) {
+    if (row.leaseOwner !== null && row.leaseOwner !== options?.freezeOwner) {
       if (
         row.egressReceipt &&
         row.leaseExpiresAt &&
@@ -281,7 +285,7 @@ export function createStageAAccountRuntime(input: {
     return {
       binding,
       signal,
-      assertCurrent: () => assertPhysical(binding, signal, freezeOwner),
+      assertCurrent: () => assertPhysical(binding, signal, { freezeOwner }),
     };
   }
 
@@ -300,8 +304,9 @@ export function createStageAAccountRuntime(input: {
     host: DEntryAccountHostKey,
     jobId: string,
     signal: AbortSignal,
+    options?: { shortRead: true },
   ) {
-    const port = await input.control.get(host, jobId, signal);
+    const port = await input.control.get(host, jobId, signal, options);
     signal.throwIfAborted();
     return port &&
       sameDEntryAccountHost(port.host, host) &&
@@ -682,9 +687,11 @@ export function createStageAAccountRuntime(input: {
     expected?: { host: DEntryAccountHostKey; jobId: string },
   ) {
     if (requireCutover) await assertDEntryCutoverOpen('account');
+    // Only a document rechecking its known Host and job borrows a reader.
+    const readOptions = expected ? { shortRead: true as const } : undefined;
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
-      await assertPhysical(binding, signal);
+      await assertPhysical(binding, signal, readOptions);
     } catch (error) {
       signal.throwIfAborted();
       if (
@@ -718,8 +725,9 @@ export function createStageAAccountRuntime(input: {
     )
       return unavailable();
     if (busy) throw busy;
-    const port = await exactControl(row.key, row.jobId, signal);
-    return port ?? unavailable();
+    const port = await exactControl(row.key, row.jobId, signal, readOptions);
+    signal.throwIfAborted();
+    return port && !port.revoked?.aborted ? port : unavailable();
   }
 
   const runtime: PersonVmRuntimePort = {

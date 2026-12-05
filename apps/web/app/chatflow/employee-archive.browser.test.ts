@@ -19,6 +19,10 @@ import type {
   Locator,
 } from '../../../worker/node_modules/playwright-core/index.js';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
+import {
+  classicScrollbarLaunchOptions,
+  measureFixedDialog,
+} from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -40,64 +44,73 @@ const json = (value: unknown, status = 200) => ({
   body: JSON.stringify(value),
 });
 async function expectMobileRoot(dialog: Locator) {
-  const geometry = await dialog.evaluate((node) => {
-    const rect = node.getBoundingClientRect();
+  const geometry = await measureFixedDialog(dialog, {
+    simulateClassicScrollbar: true,
+  });
+  const style = await dialog.evaluate((node) => {
     const heading = node.querySelector('h2')!;
     return {
-      x: rect.x,
-      y: rect.y,
-      width: rect.width,
-      height: rect.height,
-      viewportWidth: document.documentElement.clientWidth,
-      viewportHeight: document.documentElement.clientHeight,
+      gutter: innerWidth <= 600 ? 16 : 24,
+      preset: (node as HTMLElement).dataset.size,
       radius: getComputedStyle(node).borderRadius,
       font: getComputedStyle(heading).fontSize,
       line: getComputedStyle(heading).lineHeight,
     };
   });
-  expect(geometry).toEqual({
-    x: 0,
-    y: 0,
-    width: geometry.viewportWidth,
-    height: geometry.viewportHeight,
-    viewportWidth: geometry.viewportWidth,
-    viewportHeight: geometry.viewportHeight,
-    radius: '0px',
-    font: '16px',
-    line: '24px',
-  });
-  console.info('U1 archive mobile root geometry', JSON.stringify(geometry));
+  expect(style.preset).toBe('default');
+  expect(geometry.width).toBe(
+    Math.min(560, geometry.viewportWidth - style.gutter * 2),
+  );
+  expect(geometry.left + geometry.width / 2).toBeCloseTo(
+    geometry.viewportWidth / 2,
+    0,
+  );
+  expect(geometry.top).toBeGreaterThanOrEqual(style.gutter);
+  expect(geometry.top + geometry.height).toBeLessThanOrEqual(
+    geometry.viewportHeight - style.gutter,
+  );
+  expect(style.radius).toBe('28px');
+  expect(style.font).toBe('20px');
+  expect(style.line).toBe('28px');
+  console.info(
+    'U1 archive mobile root geometry',
+    JSON.stringify({ ...geometry, ...style }),
+  );
 }
 async function expectMobileConfirmation(dialog: Locator) {
-  const card = await dialog.evaluate((node) => {
-    const rect = node.getBoundingClientRect();
-    const layoutWidth = document.documentElement.clientWidth;
-    return {
-      left: rect.left,
-      right: layoutWidth - rect.right,
-      width: rect.width,
-      height: rect.height,
-      layoutWidth,
-      layoutHeight: document.documentElement.clientHeight,
-      windowWidth: innerWidth,
-      radius: getComputedStyle(node).borderRadius,
-      font: getComputedStyle(node.querySelector('h2')!).fontSize,
-      line: getComputedStyle(node.querySelector('h2')!).lineHeight,
-      buttons: [...node.querySelectorAll('footer button')].map(
-        (button) => button.getBoundingClientRect().height,
-      ),
-    };
+  const geometry = await measureFixedDialog(dialog, {
+    simulateClassicScrollbar: true,
   });
-  expect(card.left).toBe(20);
-  expect(card.right).toBe(20);
-  expect(card.width).toBe(card.layoutWidth - 40);
-  expect(card.height).toBeLessThan(card.layoutHeight - 40);
-  expect(card.radius).toBe('20px');
-  expect(card.font).toBe('16px');
-  expect(card.line).toBe('24px');
-  expect(card.buttons).toHaveLength(2);
-  for (const height of card.buttons) expect(height).toBeGreaterThanOrEqual(44);
-  console.info('U1 archive mobile confirmation geometry', JSON.stringify(card));
+  const card = await dialog.evaluate((node) => ({
+    gutter: innerWidth <= 600 ? 16 : 24,
+    preset: (node as HTMLElement).dataset.size,
+    radius: getComputedStyle(node).borderRadius,
+    font: getComputedStyle(node.querySelector('h2')!).fontSize,
+    line: getComputedStyle(node.querySelector('h2')!).lineHeight,
+    buttons: [...node.querySelectorAll('footer button')].map(
+      (button) => getComputedStyle(button, '::before').height,
+    ),
+  }));
+  expect(card.preset).toBe('confirm');
+  expect(geometry.width).toBe(
+    Math.min(528, geometry.viewportWidth - card.gutter * 2),
+  );
+  expect(geometry.left).toBeCloseTo(
+    (geometry.viewportWidth - geometry.width) / 2,
+    0,
+  );
+  expect(geometry.right).toBeCloseTo(geometry.left, 0);
+  expect(geometry.height).toBeLessThan(
+    geometry.viewportHeight - card.gutter * 2,
+  );
+  expect(card.radius).toBe('28px');
+  expect(card.font).toBe('20px');
+  expect(card.line).toBe('28px');
+  expect(card.buttons).toEqual(['32px', '36px']);
+  console.info(
+    'U1 archive mobile confirmation geometry',
+    JSON.stringify({ ...geometry, ...card }),
+  );
 }
 function instance(n: number, archived = false) {
   return EmployeeInstanceSchema.parse({
@@ -221,6 +234,7 @@ suite('U1 employee archive lifecycle', () => {
       new URL('../../../worker/package.json', import.meta.url),
     )('playwright-core');
     browser = await chromium.launch({
+      ...classicScrollbarLaunchOptions,
       headless: true,
       executablePath:
         process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
@@ -898,7 +912,7 @@ suite('U1 employee archive lifecycle', () => {
     [360, false],
     [320, true],
   ] as const)(
-    'keeps both archive tabs compact and their actions inline (%i, dark=%s)',
+    'keeps archive titles readable and their actions within the row (%i, dark=%s)',
     async (width, dark) => {
       const { page, state, close } = await fixture({
         width,
@@ -929,17 +943,19 @@ suite('U1 employee archive lifecycle', () => {
         });
         const longRow = dialog.locator('article').filter({ has: longName });
         await longRow.waitFor();
-        const longRowFits = await longRow.evaluate((row) => {
+        const longRowFits = await longRow.evaluate((row, stacked) => {
           const name = row.querySelector('h3')!.getBoundingClientRect();
           const actions = [...row.querySelectorAll('button')];
           return actions.every((button) => {
             const bounds = button.getBoundingClientRect();
             return (
-              bounds.left >= name.right &&
+              (stacked
+                ? bounds.top >= name.bottom
+                : bounds.left >= name.right) &&
               bounds.right <= row.getBoundingClientRect().right
             );
           });
-        });
+        }, width <= 360);
         const suffix = `${width}-${dark ? 'dark' : 'light'}`;
         await page.screenshot({
           path: resolve(evidence, `compact-employees-${suffix}.png`),
@@ -1027,8 +1043,10 @@ suite('U1 employee archive lifecycle', () => {
           }),
         );
         expect(employeeLayout.archiveLabels).toBe(0);
-        expect(employeeLayout.inline).toBe(true);
-        expect(employeeLayout.height).toBeLessThanOrEqual(48);
+        expect(employeeLayout.inline).toBe(width > 360);
+        expect(employeeLayout.height).toBeLessThanOrEqual(
+          width <= 360 ? 76 : 48,
+        );
         expect(longRowFits).toBe(true);
         expect(groupHeight).toBeLessThanOrEqual(50);
         expect(conversationLayout.inline).toBe(true);
@@ -1133,7 +1151,11 @@ suite('U1 employee archive lifecycle', () => {
           animations: 'disabled',
         });
         await titleInput.fill('核对完成');
+        await titleInput.press('Shift+Escape');
+        expect(await rename.isVisible()).toBe(true);
         await titleInput.dispatchEvent('compositionstart');
+        await titleInput.press('Escape');
+        expect(await rename.isVisible()).toBe(true);
         await titleInput.press('Enter');
         expect(await rename.isVisible()).toBe(true);
         await titleInput.dispatchEvent('compositionend');
@@ -1213,7 +1235,12 @@ suite('U1 employee archive lifecycle', () => {
             height: rect.height,
           };
         });
-        expect(clearance.height).toBeGreaterThanOrEqual(36);
+        expect(clearance.height).toBeGreaterThanOrEqual(32);
+        expect(
+          await archive.evaluate(
+            (node) => getComputedStyle(node, '::before').height,
+          ),
+        ).toBe('32px');
         expect(clearance.bottom).toBeGreaterThanOrEqual(16);
         expect(clearance.top).toBeGreaterThanOrEqual(0);
         await page.screenshot({
@@ -1354,11 +1381,7 @@ suite('U1 employee archive lifecycle', () => {
             await confirm
               .getByRole('button', { name: '取消', exact: true })
               .click();
-          else
-            await confirm
-              .locator('..')
-              .locator(':scope > [aria-hidden="true"]')
-              .click({ position: { x: 2, y: 2 } });
+          else await f.page.mouse.click(2, 2);
           const returned = f.page.getByRole('dialog', {
             name: '流程哥员工详情',
             exact: true,
@@ -1387,8 +1410,8 @@ suite('U1 employee archive lifecycle', () => {
           font: getComputedStyle(node.querySelector('h2')!).fontSize,
           line: getComputedStyle(node.querySelector('h2')!).lineHeight,
         }));
-        expect(card.font).toBe('16px');
-        expect(card.line).toBe('24px');
+        expect(card.font).toBe('20px');
+        expect(card.line).toBe('28px');
         if (width === 390) await expectMobileConfirmation(confirm);
         await confirm.screenshot({
           path: resolve(evidence, `archive-confirm-${width}.png`),
@@ -2243,11 +2266,61 @@ suite('U1 employee archive lifecycle', () => {
         await dialog.getByText('Rice 的工作', { exact: true }).count(),
       ).toBe(0);
       const row = dialog.locator(`[data-row-key="session:${id(1)}"]`);
-      await row.getByRole('button', { name: /^会话.*的操作$/ }).click();
+      const actions = row.getByRole('button', { name: /^会话.*的操作$/ });
+      const menu = f.page.getByRole('menu');
+      await actions.click();
+      await menu.waitFor();
       expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
         '复制对话编号',
       ]);
+      await f.page.keyboard.press('Shift+Escape');
+      expect(await menu.isVisible()).toBe(true);
+      expect(await dialog.isVisible()).toBe(true);
+      expect(
+        await actions.evaluate((button) => {
+          const event = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            keyCode: 229,
+            bubbles: true,
+            cancelable: true,
+          });
+          button.dispatchEvent(event);
+          return event.keyCode;
+        }),
+      ).toBe(229);
+      expect(await menu.isVisible()).toBe(true);
+      expect(await dialog.isVisible()).toBe(true);
+      await actions.evaluate((button) => {
+        // Capture-only composition reproduces the late closing key after
+        // Base UI's bubbling composition gate has yielded to the DSH guard.
+        button.dispatchEvent(new CompositionEvent('compositionstart'));
+        button.dispatchEvent(new CompositionEvent('compositionend'));
+        button.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(await menu.isVisible()).toBe(true);
+      expect(await dialog.isVisible()).toBe(true);
       await f.page.keyboard.press('Escape');
+      await menu.waitFor({ state: 'hidden' });
+      expect(await dialog.isVisible()).toBe(true);
+      await actions.click();
+      await menu.waitFor();
+      await f.page.keyboard.press('ArrowDown');
+      await expect
+        .poll(() =>
+          f.page
+            .getByRole('menuitem')
+            .evaluate((node) => node === document.activeElement),
+        )
+        .toBe(true);
+      await f.page.keyboard.press('Escape');
+      await f.page.getByRole('menuitem').waitFor({ state: 'hidden' });
+      expect(await dialog.isVisible()).toBe(true);
       await row.getByText('保留的员工旧对话', { exact: true }).click();
       await f.page.getByText('撤回员工的旧对话正文', { exact: true }).waitFor();
       await f.page
@@ -2275,6 +2348,7 @@ suite('U1 employee archive lifecycle', () => {
       const dialog = f.page.getByRole('dialog', {
         name: '已归档',
         exact: true,
+        includeHidden: true,
       });
       await dialog.getByRole('tab', { name: '对话', exact: true }).click();
       const row = dialog.locator(`[data-row-key="session:${id(1)}"]`);
@@ -2319,11 +2393,13 @@ suite('U1 employee archive lifecycle', () => {
           .evaluate((node) => node === document.activeElement),
       ).toBe(true);
       await f.page.keyboard.press('Shift+Tab');
-      expect(
-        await rename
-          .getByRole('button', { name: '保存', exact: true })
-          .evaluate((node) => node === document.activeElement),
-      ).toBe(true);
+      await expect
+        .poll(() =>
+          rename
+            .getByRole('button', { name: '保存', exact: true })
+            .evaluate((node) => node === document.activeElement),
+        )
+        .toBe(true);
       await f.page.keyboard.press('Escape');
       await dialog.getByRole('tab', { name: '对话', selected: true }).waitFor();
       expect(await rename.count()).toBe(0);
@@ -2471,26 +2547,44 @@ suite('U1 employee archive lifecycle', () => {
     const f = await fixture({ width: 390 });
     const pagePolicy = () =>
       f.page.evaluate(() => {
-        const style = getComputedStyle(document.documentElement);
-        return { gutter: style.scrollbarGutter, overflow: style.overflowY };
+        const root = document.documentElement;
+        const style = getComputedStyle(root);
+        return {
+          gutter: style.scrollbarGutter,
+          overflow: style.overflowY,
+          bodyOverflow: getComputedStyle(document.body).overflowY,
+          scrollable: root.scrollHeight > root.clientHeight,
+        };
       });
     try {
       const before = await pagePolicy();
-      expect(before).toEqual({ gutter: 'stable', overflow: 'scroll' });
+      expect(before).toMatchObject({ gutter: 'stable', overflow: 'scroll' });
+      const expectLocked = () =>
+        expect
+          .poll(async () => {
+            const policy = await pagePolicy();
+            return {
+              gutter: policy.gutter,
+              locked:
+                policy.overflow === 'hidden' ||
+                (policy.overflow === 'scroll' &&
+                  policy.bodyOverflow === 'hidden' &&
+                  !policy.scrollable),
+            };
+          })
+          .toEqual({ gutter: before.gutter, locked: true });
       const confirm = await f.begin();
       await expectMobileConfirmation(confirm);
-      expect(await pagePolicy()).toEqual({
-        gutter: 'auto',
-        overflow: 'hidden',
-      });
+      await expectLocked();
       await confirm.getByRole('button', { name: '取消', exact: true }).click();
       const detail = f.page.getByRole('dialog', {
         name: '流程哥员工详情',
         exact: true,
       });
       await detail.waitFor();
-      expect(await pagePolicy()).toEqual(before);
+      await expectLocked();
       await detail.getByRole('button', { name: '关闭', exact: true }).click();
+      await expect.poll(pagePolicy).toEqual(before);
 
       await f.page
         .getByRole('button', { name: '查看归档', exact: true })
@@ -2504,16 +2598,17 @@ suite('U1 employee archive lifecycle', () => {
         .getByText('当前没有可恢复的已归档员工', { exact: true })
         .waitFor();
       await expectMobileRoot(archived);
-      expect(await pagePolicy()).toEqual({
-        gutter: 'auto',
-        overflow: 'hidden',
-      });
+      await expectLocked();
       await f.page.setViewportSize({ width: 1440, height: 950 });
-      expect(await pagePolicy()).toEqual(before);
+      expect((await archived.boundingBox())!.width).toBe(560);
+      await expectLocked();
+      await f.page.setViewportSize({ width: 390, height: 950 });
+      await expectMobileRoot(archived);
+      await expectLocked();
       await archived
         .getByRole('button', { name: '关闭归档', exact: true })
         .click();
-      expect(await pagePolicy()).toEqual(before);
+      await expect.poll(pagePolicy).toEqual(before);
       expect(f.state.writes).toEqual([]);
       expect(f.state.blockedWrites).toEqual([]);
       expect(f.state.errors).toEqual([]);
@@ -2522,7 +2617,7 @@ suite('U1 employee archive lifecycle', () => {
     }
   });
 
-  it('uses the approved full-screen archive root through the 641 to 700 px mobile breakpoint', async () => {
+  it('uses the shared workbench presets at the former full-screen breakpoint', async () => {
     const f = await fixture({ width: 680 });
     try {
       const confirm = await f.begin();
@@ -2570,8 +2665,8 @@ suite('U1 employee archive lifecycle', () => {
         expect(paint.background).not.toBe('rgb(255, 255, 255)');
         expect(paint.color).not.toBe(paint.background);
         expect(paint.width).toBeLessThanOrEqual(paint.viewport);
-        expect(paint.headingFont).toBe('16px');
-        expect(paint.headingLine).toBe('24px');
+        expect(paint.headingFont).toBe('20px');
+        expect(paint.headingLine).toBe('28px');
         if (width === 390) await expectMobileRoot(dialog);
         await dialog.screenshot({
           path: resolve(evidence, `archive-employees-dark-${width}.png`),

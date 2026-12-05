@@ -1,16 +1,25 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import {
+  Badge,
   Button,
+  CapabilityGrid,
+  StatusNotice,
+  Switch,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@allrice/ui/workbench';
+import {
   Checkbox,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconChevronDownOutlineRegular,
+  IconChecklistOutlineRegular,
   IconPlusOutlineRegular,
-  Modal,
-  SegmentedTabs,
-  Switch,
-  Tag,
+  IconSearchOutlineRegular,
+  IconSkillOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaRelease,
@@ -18,6 +27,7 @@ import {
   type PersonalSkillItem,
 } from '@allrice/contracts';
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -26,14 +36,12 @@ import {
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type Ref,
 } from 'react';
 import type { EmployeeVersion } from '../../../apps/web/app/chatflow/chatflow-types';
 import { employeeChoices } from '../../../apps/web/app/chatflow/employee-instances';
-import { employeeAccentStyle } from '../../../apps/web/app/chatflow/employee-navigation';
-import sidebarCss from '../../../apps/web/app/chatflow/employee-sidebar.module.css';
 import { employeeSkillHostCopy } from '../../../apps/web/app/chatflow/employee-skill-host-copy';
 import {
-  EmployeeSkillLayerDialog,
   EmployeeSkillsHost,
   type EmployeeSkillsHostView,
   type EmployeeSkillWriteStore,
@@ -60,7 +68,14 @@ import type { EmployeeApplicationPluginChange } from '@allrice/contracts/employe
 import { EmployeeBrandMediaShelf } from './employee-brand-media-shelf';
 import { EmployeeManagedApplicationPlugins } from './employee-team-task-plugin';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
-import css from './employee-vocational-skills.module.css';
+import { EmployeeVocationalAvatar } from './employee-vocational-avatar';
+import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
+import {
+  EmployeeVocationalDialog,
+  useVocationalEscapeGuard,
+} from './employee-vocational-dialog';
+import { EmployeeVocationalSkillLayer } from './employee-vocational-skill-layer';
+import css from './employee-vocational-catalog.module.css';
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
 
@@ -268,11 +283,14 @@ function VocationalPage({
   back,
   action,
   children,
+  heading,
 }: {
   back(): void;
   action?: ReactNode;
   children: ReactNode;
+  heading?: Ref<HTMLHeadingElement>;
 }) {
+  const ignoreEscape = useVocationalEscapeGuard();
   return (
     <section
       className={css.page}
@@ -281,7 +299,7 @@ function VocationalPage({
         if (
           event.key !== 'Escape' ||
           event.defaultPrevented ||
-          event.nativeEvent.isComposing ||
+          ignoreEscape(event.nativeEvent) ||
           (event.target instanceof Element &&
             event.target.closest('[role="dialog"]'))
         )
@@ -291,20 +309,21 @@ function VocationalPage({
         back();
       }}
     >
+      <div className={css.back}>
+        <Button
+          variant="outline"
+          startIcon={<IconChevronLeftOutlineRegular size={16} />}
+          onClick={back}
+        >
+          返回聊天
+        </Button>
+      </div>
       <div className={css.inner}>
-        <div className={css.back}>
-          <Button
-            size="sm"
-            type="button"
-            icon={<IconChevronLeftOutlineRegular />}
-            onClick={back}
-          >
-            返回聊天
-          </Button>
-        </div>
         <header className={css.header}>
           <div>
-            <h1>职业技能</h1>
+            <h1 ref={heading} tabIndex={-1}>
+              职业技能
+            </h1>
             <p>账号安装一份，各员工按需启用。</p>
           </div>
           {action}
@@ -359,12 +378,9 @@ function tabLabel(label: string, count: number | undefined) {
   return count === undefined ? (
     label
   ) : (
-    <span className={css.tabLabel}>
-      {label}{' '}
-      <Tag tone="neutral" className={css.tabCount}>
-        {count}
-      </Tag>
-    </span>
+    <>
+      {label} <Badge className={css.count}>{count}</Badge>
+    </>
   );
 }
 
@@ -449,6 +465,15 @@ function VocationalView({
     expansionByWorkspace,
   ]);
   const actionInFlight = useRef(false);
+  const dialogOpener = useRef<HTMLElement | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const returnFocus = useCallback(() => {
+    const opener = dialogOpener.current;
+    return opener?.isConnected &&
+      !opener.matches(':disabled, [aria-disabled="true"]')
+      ? opener
+      : heading.current;
+  }, []);
   const id = useId();
   const employeeName = employees.find(
     ({ id }) => id === scope.employeeInstanceId,
@@ -624,12 +649,11 @@ function VocationalView({
     const disabled = !catalog?.canManage || busy || !!uncertain;
     if (hasUnsupportedResources(item))
       return (
-        <span className={css.catalogActions}>
+        <span className={css.bindingNote}>
           <span className={css.muted}>未生效 · 含资源文件</span>
           {checked && (
             <Button
               type="button"
-              size="sm"
               variant="outline"
               disabled={disabled}
               onClick={() =>
@@ -643,11 +667,10 @@ function VocationalView({
       );
     return (
       <Switch
-        className={css.pluginTheme}
         label={`${employee.name} · ${skillLabel}`}
         checked={checked}
         disabled={disabled}
-        onChange={(next) =>
+        onCheckedChange={(next) =>
           void submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
         }
       />
@@ -731,32 +754,32 @@ function VocationalView({
     solutions: 0,
     employees: employees.length,
   };
-  const tab = ([value, label]: (typeof sections)[number]) => ({
-    value,
-    label: tabLabel(label, counts[value]),
-    id: id + value,
-    panelId: id + 'panel',
-  });
-  const [first, ...others] = sections;
-  const tabs: Parameters<typeof SegmentedTabs<Section>>[0]['items'] = [
-    tab(first),
-    ...others.map(tab),
-  ];
+  function selectDetails(item: CardDetail) {
+    dialogOpener.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    setWorkflowBody(undefined);
+    setWorkflowError(undefined);
+    setNotice('');
+    setSelection(item);
+  }
+
+  function beginInstall(item: ShelfSkill) {
+    if ('tier' in item && item.details.workflowSteps) {
+      selectDetails(officialCard(item));
+      configureSkill(item);
+    } else void submit(makeWrite(item, 'install'));
+  }
 
   function installButton(item: ShelfSkill) {
     const workflow = 'tier' in item && item.details.workflowSteps;
     return (
       <Button
         type="button"
-        size="sm"
         variant="outline"
         disabled={busy || !!uncertain}
-        onClick={() => {
-          if (workflow) {
-            setSelection(officialCard(item));
-            configureSkill(item);
-          } else void submit(makeWrite(item, 'install'));
-        }}
+        onClick={() => beginInstall(item)}
       >
         {workflow ? '安装…' : '安装'}
       </Button>
@@ -764,49 +787,54 @@ function VocationalView({
   }
 
   const cards = (items: readonly CardDetail[]) => (
-    <div className={css.grid}>
+    <CapabilityGrid>
       {items.map((item) => {
         const candidate = manageable.find(
           ({ id }) => id === item.installationId,
         );
+        const onDetails = () => selectDetails(item);
+        // r1-exempt(own-text): 研究与证据是官方技能目录的固定分类，只选卡片图标。
+        const isResearchCategory = item.category === '研究与证据';
+        const Icon =
+          section === 'workflows'
+            ? IconChecklistOutlineRegular
+            : isResearchCategory
+              ? IconSearchOutlineRegular
+              : IconSkillOutlineRegular;
+        const action =
+          !catalog?.canManage || !candidate
+            ? undefined
+            : candidate.state === 'uninstalled'
+              ? {
+                  status: 'available' as const,
+                  run: () => beginInstall(candidate),
+                  busy: busy || !!uncertain,
+                }
+              : { status: 'installed' as const, run: onDetails };
         return (
-          <article className={css.card} key={item.id}>
-            <div className={css.cardHeader}>
-              <Button
-                type="button"
-                size="sm"
-                className={css.cardTitle}
-                onClick={() => {
-                  setWorkflowBody(undefined);
-                  setWorkflowError(undefined);
-                  setNotice('');
-                  setSelection(item);
-                }}
-              >
-                {item.title}
-              </Button>
-              {item.state && (
-                <span className={css.badge}>
-                  {skillStateLabels[item.state]}
-                </span>
-              )}
-            </div>
-            {item.description && <p>{item.description}</p>}
-            <div className={css.meta}>
-              {item.source}
-              {item.version ? ` · ${item.version}` : ''}
-            </div>
-            {candidate?.state === 'uninstalled' &&
-              catalog?.canManage &&
-              installButton(candidate)}
-          </article>
+          <EmployeeVocationalCatalogCard
+            key={item.id}
+            title={item.title}
+            description={item.description}
+            source={
+              item.workflow
+                ? item.version && `版本 ${item.version}`
+                : [item.source, item.version].filter(Boolean).join(' · ')
+            }
+            statusLabel={
+              item.state ? skillStateLabels[item.state] : item.source
+            }
+            icon={<Icon size={16} />}
+            action={action}
+            onDetails={onDetails}
+          />
         );
       })}
-    </div>
+    </CapabilityGrid>
   );
 
   const pluginGrid = () => (
-    <div className={css.grid}>
+    <CapabilityGrid>
       <EmployeeBrandMediaShelf
         scope={scope}
         signal={scopeSignal}
@@ -820,7 +848,7 @@ function VocationalView({
         pendingChanges={pendingPluginChanges}
         back={back}
       />
-    </div>
+    </CapabilityGrid>
   );
 
   function isOfficialWorkflow(item: OfficialSkillView) {
@@ -865,12 +893,7 @@ function VocationalView({
       return (
         <div className={css.empty}>
           <p role="alert">暂时无法读取已发布的工作流程。</p>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={reloadWorkflows}
-          >
+          <Button type="button" variant="outline" onClick={reloadWorkflows}>
             重试
           </Button>
         </div>
@@ -881,7 +904,7 @@ function VocationalView({
     return loadFailed ? (
       <div className={css.empty}>
         <p role="alert">暂时无法读取职业技能。</p>
-        <Button type="button" size="sm" variant="outline" onClick={refresh}>
+        <Button type="button" variant="outline" onClick={refresh}>
           重试
         </Button>
       </div>
@@ -925,7 +948,6 @@ function VocationalView({
       const categories = new Set(
         officialSkills.flatMap(({ category }) => (category ? [category] : [])),
       );
-      const filtersId = id + '-skills';
       const makeFilter = (
         value: SkillFilter,
         label: string,
@@ -933,8 +955,6 @@ function VocationalView({
       ) => ({
         value,
         label: tabLabel(label, items.length),
-        id: `${filtersId}-${encodeURIComponent(value)}`,
-        panelId: `${filtersId}-panel`,
         items,
       });
       const [all, ...others] = skillFilters;
@@ -954,30 +974,37 @@ function VocationalView({
       const activeFilter =
         filterTabs.find(({ value }) => value === skillFilter) ?? filterTabs[0];
       return (
-        <>
-          <SegmentedTabs
-            items={filterTabs}
-            label="通用技能筛选"
-            value={activeFilter.value}
-            onChange={setSkillFilter}
+        <Tabs
+          value={activeFilter.value}
+          onValueChange={(value) => {
+            const next = filterTabs.find((item) => item.value === value);
+            if (next) setSkillFilter(next.value);
+          }}
+        >
+          <TabsList
+            aria-label="通用技能筛选"
             className={css.skillFilters}
-          />
-          <div
-            role="tabpanel"
-            id={activeFilter.panelId}
-            aria-labelledby={activeFilter.id}
+            activateOnFocus
           >
-            {activeFilter.items.length ? (
-              cards(activeFilter.items)
-            ) : (
-              <p className={css.empty}>
-                {activeFilter.value === 'mine'
-                  ? '还没有添加的技能。'
-                  : '暂无可用技能。'}
-              </p>
-            )}
-          </div>
-        </>
+            {filterTabs.map(({ value, label }) => (
+              <TabsTrigger key={value} value={value}>
+                {label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          {filterTabs.map(({ value, items }) => (
+            <TabsContent key={value} value={value}>
+              {value === activeFilter.value &&
+                (items.length ? (
+                  cards(items)
+                ) : (
+                  <p className={css.empty}>
+                    {value === 'mine' ? '还没有添加的技能。' : '暂无可用技能。'}
+                  </p>
+                ))}
+            </TabsContent>
+          ))}
+        </Tabs>
       );
     }
     const installedRows = installed.map((item) => ({
@@ -1038,7 +1065,7 @@ function VocationalView({
         pendingChanges={pendingPluginChanges}
         back={back}
         renderEmployees={(plugins) => (
-          <div className={css.people}>
+          <>
             {plugins.map(({ plugin, feedback }) =>
               feedback ? (
                 <div key={plugin.id} className={css.peopleNotice}>
@@ -1046,125 +1073,124 @@ function VocationalView({
                 </div>
               ) : null,
             )}
-            {employees.map((employee) => {
-              const open = expanded.has(employee.id);
-              const detailsId = id + '-employee-' + employee.id;
-              const skillCount = skillRows.filter(({ item }) =>
-                enabledEmployeesFor(item).includes(employee.id),
-              ).length;
-              const workflowCount = workflowRows.filter(({ item }) =>
-                enabledEmployeesFor(item).includes(employee.id),
-              ).length;
-              const enabledPlugins = plugins.filter(({ view }) =>
-                view?.enabledEmployeeIds.includes(employee.id),
-              ).length;
-              return (
-                <EmployeeBrandMediaShelf
-                  key={employee.id}
-                  scope={scope}
-                  signal={scopeSignal}
-                  canManage={catalog.canManageModules}
-                  employee={{
-                    ...employee,
-                    render: ({ enabled, content }) => (
-                      <section className={css.person}>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          className={css.personHeader}
-                          aria-label={employee.name}
-                          aria-describedby={detailsId + '-summary'}
-                          aria-controls={detailsId}
-                          aria-expanded={open}
-                          onClick={() =>
-                            setExpanded((current) => {
-                              const next = new Set(current);
-                              if (next.has(employee.id))
-                                next.delete(employee.id);
-                              else next.add(employee.id);
-                              return next;
-                            })
-                          }
-                        >
-                          <span
-                            className={sidebarCss.initial}
-                            aria-hidden="true"
-                            style={employeeAccentStyle(
-                              employee.name,
-                              employee.appearance?.accentColor,
-                            )}
+            <CapabilityGrid mode="employee" className={css.people}>
+              {employees.map((employee) => {
+                const open = expanded.has(employee.id);
+                const detailsId = id + '-employee-' + employee.id;
+                const skillCount = skillRows.filter(({ item }) =>
+                  enabledEmployeesFor(item).includes(employee.id),
+                ).length;
+                const workflowCount = workflowRows.filter(({ item }) =>
+                  enabledEmployeesFor(item).includes(employee.id),
+                ).length;
+                const enabledPlugins = plugins.filter(({ view }) =>
+                  view?.enabledEmployeeIds.includes(employee.id),
+                ).length;
+                return (
+                  <EmployeeBrandMediaShelf
+                    key={employee.id}
+                    scope={scope}
+                    signal={scopeSignal}
+                    canManage={catalog.canManageModules}
+                    employee={{
+                      ...employee,
+                      render: ({ enabled, content }) => (
+                        <section className={css.person}>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className={css.personHeader}
+                            aria-label={employee.name}
+                            aria-describedby={detailsId + '-summary'}
+                            aria-controls={detailsId}
+                            aria-expanded={open}
+                            onClick={() =>
+                              setExpanded((current) => {
+                                const next = new Set(current);
+                                if (next.has(employee.id))
+                                  next.delete(employee.id);
+                                else next.add(employee.id);
+                                return next;
+                              })
+                            }
                           >
-                            {Array.from(employee.name)[0] || '员'}
-                          </span>
-                          <span className={css.personIdentity}>
-                            <strong>{employee.name}</strong>
-                            <span
-                              className={css.meta}
-                              id={detailsId + '-summary'}
-                            >
-                              已启用：技能 {skillCount} · 流程 {workflowCount} ·
-                              插件{' '}
-                              {enabled === undefined ||
-                              plugins.some(({ view }) => view === undefined)
-                                ? '—'
-                                : Number(enabled) + enabledPlugins}
+                            <EmployeeVocationalAvatar
+                              name={employee.name}
+                              appearance={employee.appearance}
+                            />
+                            <span className={css.personIdentity}>
+                              <strong>{employee.name}</strong>
+                              <span
+                                className={css.meta}
+                                id={detailsId + '-summary'}
+                              >
+                                已启用：技能 {skillCount} · 流程 {workflowCount}{' '}
+                                · 插件{' '}
+                                {enabled === undefined ||
+                                plugins.some(({ view }) => view === undefined)
+                                  ? '—'
+                                  : Number(enabled) + enabledPlugins}
+                              </span>
                             </span>
-                          </span>
-                          {open ? (
-                            <IconChevronDownOutlineRegular size={16} />
-                          ) : (
-                            <IconChevronRightOutlineRegular size={16} />
-                          )}
-                        </Button>
-                        <div
-                          id={detailsId}
-                          hidden={!open}
-                          className={css.personCapabilities}
-                        >
-                          {open && (
-                            <>
-                              {renderSkills('通用技能', skillRows, employee)}
-                              {renderSkills('工作流程', workflowRows, employee)}
-                              <section aria-label="应用插件">
-                                <h3>应用插件</h3>
-                                <ul className={css.bindings}>
-                                  <li className={css.pluginBinding}>
-                                    {content}
-                                  </li>
-                                  {plugins.map(
-                                    ({ plugin, view, saving, setEnabled }) =>
-                                      view?.installed ? (
-                                        <li key={plugin.id}>
-                                          <span>{plugin.name}</span>
-                                          <Switch
-                                            className={css.pluginTheme}
-                                            label={`${employee.name} · ${plugin.name}`}
-                                            checked={view.enabledEmployeeIds.includes(
-                                              employee.id,
-                                            )}
-                                            disabled={
-                                              saving ||
-                                              !catalog.canManageModules
-                                            }
-                                            onChange={(next) =>
-                                              setEnabled(employee.id, next)
-                                            }
-                                          />
-                                        </li>
-                                      ) : null,
-                                  )}
-                                </ul>
-                              </section>
-                            </>
-                          )}
-                        </div>
-                      </section>
-                    ),
-                  }}
-                />
-              );
-            })}
-          </div>
+                            {open ? (
+                              <IconChevronDownOutlineRegular size={16} />
+                            ) : (
+                              <IconChevronRightOutlineRegular size={16} />
+                            )}
+                          </Button>
+                          <div
+                            id={detailsId}
+                            hidden={!open}
+                            className={css.personCapabilities}
+                          >
+                            {open && (
+                              <>
+                                {renderSkills('通用技能', skillRows, employee)}
+                                {renderSkills(
+                                  '工作流程',
+                                  workflowRows,
+                                  employee,
+                                )}
+                                <section aria-label="应用插件">
+                                  <h3>应用插件</h3>
+                                  <ul className={css.bindings}>
+                                    <li className={css.pluginBinding}>
+                                      {content}
+                                    </li>
+                                    {plugins.map(
+                                      ({ plugin, view, saving, setEnabled }) =>
+                                        view?.installed ? (
+                                          <li key={plugin.id}>
+                                            <span>{plugin.name}</span>
+                                            <Switch
+                                              label={`${employee.name} · ${plugin.name}`}
+                                              checked={view.enabledEmployeeIds.includes(
+                                                employee.id,
+                                              )}
+                                              disabled={
+                                                saving ||
+                                                !catalog.canManageModules
+                                              }
+                                              onCheckedChange={(next) =>
+                                                setEnabled(employee.id, next)
+                                              }
+                                            />
+                                          </li>
+                                        ) : null,
+                                    )}
+                                  </ul>
+                                </section>
+                              </>
+                            )}
+                          </div>
+                        </section>
+                      ),
+                    }}
+                  />
+                );
+              })}
+            </CapabilityGrid>
+          </>
         )}
       />
     );
@@ -1174,18 +1200,19 @@ function VocationalView({
     <>
       <VocationalPage
         back={back}
+        heading={heading}
         action={
           section === 'skills' &&
           catalog?.canManage && (
             <Button
               type="button"
-              variant="primary"
-              icon={<IconPlusOutlineRegular size={16} />}
+              startIcon={<IconPlusOutlineRegular size={16} />}
               aria-haspopup="dialog"
               disabled={
                 !host?.layer && (!host?.addSkill || busy || !!uncertain)
               }
-              onClick={() => {
+              onClick={(event) => {
+                dialogOpener.current = event.currentTarget;
                 setNotice('');
                 host?.addSkill?.();
               }}
@@ -1199,56 +1226,58 @@ function VocationalView({
           <p className={css.muted}>打开员工对话后可管理技能。</p>
         )}
         {host?.retryAddSkill && section === 'skills' && (
-          <p className={css.notice} role="alert">
+          <StatusNotice tone="danger">
             技能添加表单暂时不可用。{' '}
             <Button
               type="button"
-              size="sm"
               variant="outline"
               onClick={host.retryAddSkill}
             >
               重试添加表单
             </Button>
-          </p>
+          </StatusNotice>
         )}
-        <SegmentedTabs
-          items={tabs}
+        <Tabs
           value={section}
-          onChange={(next) => {
-            if (next === section) return;
+          onValueChange={(value) => {
+            const next = sections.find(
+              ([candidate]) => candidate === value,
+            )?.[0];
+            if (!next || next === section) return;
             if (next === 'workflows' && publishedWorkflows !== undefined)
               setWorkflowRead((read) => read + 1);
             setSection(next);
           }}
-          label="职业技能类型"
-          className={css.tabs}
-        />
-        {notice && !selection && (
-          <p role="alert" className={css.notice}>
-            {notice}
-          </p>
-        )}
-        {uncertain && !selection && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void submit(uncertain)}
-          >
-            核对上次操作
-          </Button>
-        )}
-        <div
-          role="tabpanel"
-          id={id + 'panel'}
-          aria-labelledby={id + section}
-          className={css.body}
         >
-          {tabContent()}
-        </div>
+          <TabsList
+            aria-label="职业技能类型"
+            className={css.tabs}
+            activateOnFocus
+          >
+            {sections.map(([value, label]) => (
+              <TabsTrigger key={value} value={value}>
+                {tabLabel(label, counts[value])}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          {notice && !selection && (
+            <StatusNotice tone="danger">{notice}</StatusNotice>
+          )}
+          {uncertain && !selection && checkPreviousWrite()}
+          {sections.map(([value]) => (
+            <TabsContent key={value} value={value} className={css.body}>
+              {value === section && tabContent()}
+            </TabsContent>
+          ))}
+        </Tabs>
       </VocationalPage>
-      {host?.layer && <EmployeeSkillLayerDialog layer={host.layer} />}
+      {host?.layer && (
+        <EmployeeVocationalSkillLayer
+          key={host.layer.navigationKey}
+          layer={host.layer}
+          returnFocus={returnFocus}
+        />
+      )}
       {selection && !host?.layer && details()}
     </>
   );
@@ -1296,9 +1325,10 @@ function VocationalView({
     if (selection.slug && !uninstalling)
       return skillDetails(selection, selection.slug);
     return (
-      <Modal
-        open
-        closeLabel="关闭"
+      <EmployeeVocationalDialog
+        blocked={pending}
+        returnFocus={returnFocus}
+        size={uninstalling ? 'confirm' : 'default'}
         title={uninstalling ? `卸载“${selection.title}”？` : selection.title}
         onClose={() => {
           if (!pending) {
@@ -1312,7 +1342,6 @@ function VocationalView({
               {uncertain ? (
                 <Button
                   type="button"
-                  size="sm"
                   variant="outline"
                   disabled={busy}
                   onClick={() => void submit(uncertain)}
@@ -1333,7 +1362,6 @@ function VocationalView({
                   </Button>
                   <Button
                     type="button"
-                    variant="primary"
                     disabled={busy}
                     onClick={() => void submit(makeWrite(skill, 'uninstall'))}
                   >
@@ -1366,14 +1394,13 @@ function VocationalView({
             {selection.workflow &&
               (workflowError ? (
                 <>
-                  <p role="alert" className={css.notice}>
+                  <StatusNotice tone="danger">
                     {workflowError === 'changed'
                       ? '工作流程版本或权限已变化。'
                       : '暂时无法读取此版本。'}
-                  </p>
+                  </StatusNotice>
                   <Button
                     type="button"
-                    size="sm"
                     variant="outline"
                     onClick={() => {
                       setWorkflowError(undefined);
@@ -1394,12 +1421,8 @@ function VocationalView({
               ))}
           </>
         )}
-        {notice && (
-          <p role="alert" className={css.notice}>
-            {notice}
-          </p>
-        )}
-      </Modal>
+        {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
+      </EmployeeVocationalDialog>
     );
   }
 
@@ -1455,7 +1478,6 @@ function VocationalView({
         </Button>
         <Button
           type="button"
-          variant="primary"
           disabled={disabled || skillEditing.revision !== item.revision}
           onClick={() => saveSkillEmployees(item)}
         >
@@ -1488,9 +1510,9 @@ function VocationalView({
               : '勾选可使用这项技能的员工。'}
         </p>
         {changed && !uncertain && (
-          <p role="alert" className={css.notice}>
+          <StatusNotice tone="danger">
             员工设置已变化，请返回详情后重新选择。
-          </p>
+          </StatusNotice>
         )}
         <ul className={css.bindings}>
           {employees.map(({ id, name }) => {
@@ -1577,9 +1599,9 @@ function VocationalView({
       void bringIntoConversation(slug, `@${slug} `);
     }
     return (
-      <Modal
-        open
-        closeLabel="关闭"
+      <EmployeeVocationalDialog
+        blocked={pending}
+        returnFocus={returnFocus}
         title={
           skillEditing?.mode === 'install'
             ? `安装${item.title}`
@@ -1592,8 +1614,7 @@ function VocationalView({
             ? item.title
             : ['通用技能', source, item.version].filter(Boolean).join(' · ')
         }
-        className={css.workflowDialog}
-        contentClassName={css.skillDialogContent}
+        size={skillEditing ? 'confirm' : 'default'}
         onClose={closeSkillDetails}
         footer={
           uncertain ? (
@@ -1607,7 +1628,7 @@ function VocationalView({
                   {skill.state === 'installed' && (
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="outline"
                       disabled={disabled}
                       onClick={() => setUninstalling(true)}
                     >
@@ -1626,7 +1647,6 @@ function VocationalView({
               )}
               <Button
                 type="button"
-                variant="primary"
                 disabled={
                   disabled ||
                   !useNativeSkill ||
@@ -1646,7 +1666,7 @@ function VocationalView({
           editingBody(skill, disabled || !canManage, false)
         ) : (
           <>
-            <p className={css.skillSummary}>
+            <p>
               {item.description}{' '}
               <span className={css.muted}>
                 为员工启用后，可以直接交代任务，也可以在对话里用{' '}
@@ -1656,7 +1676,7 @@ function VocationalView({
             {unsupported && <p>此技能包含资源文件，当前工作台无法使用。</p>}
             {examples.length > 0 && (
               <>
-                <h3 className={css.skillExamplesTitle}>示例任务</h3>
+                <h3>示例任务</h3>
                 <div className={css.workflowExamples}>
                   {examples.map((example, index) => (
                     <Button
@@ -1679,12 +1699,8 @@ function VocationalView({
             )}
           </>
         )}
-        {notice && (
-          <p role="alert" className={css.notice}>
-            {notice}
-          </p>
-        )}
-      </Modal>
+        {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
+      </EmployeeVocationalDialog>
     );
   }
 
@@ -1707,9 +1723,9 @@ function VocationalView({
       void bringIntoConversation(current.name, `/${current.name} ${example}`);
     }
     return (
-      <Modal
-        open
-        closeLabel="关闭"
+      <EmployeeVocationalDialog
+        blocked={pending}
+        returnFocus={returnFocus}
         title={
           skillEditing?.mode === 'install'
             ? `安装${item.title}`
@@ -1722,8 +1738,7 @@ function VocationalView({
             ? item.title
             : `工作流程 · AllRice 官方 · ${item.version} · /${item.name}`
         }
-        className={css.workflowDialog}
-        contentClassName={css.workflowDialogContent}
+        size={skillEditing ? 'confirm' : 'wide'}
         onClose={closeSkillDetails}
         footer={
           uncertain ? (
@@ -1736,7 +1751,7 @@ function VocationalView({
                 {current.state === 'installed' && (
                   <Button
                     type="button"
-                    variant="ghost"
+                    variant="outline"
                     disabled={disabled}
                     onClick={() => setUninstalling(true)}
                   >
@@ -1753,7 +1768,6 @@ function VocationalView({
                 </Button>
                 <Button
                   type="button"
-                  variant="primary"
                   disabled={disabled}
                   onClick={() => stage(continuation?.example)}
                 >
@@ -1773,26 +1787,22 @@ function VocationalView({
         ) : (
           <>
             <p>{item.details.whatItDoes}</p>
+            <h3>流程步骤</h3>
             <ol className={css.workflowSteps}>
               {item.details.workflowSteps?.map(
                 ({ text, confirmation }, index) => (
                   <li key={text}>
                     <span aria-hidden="true">
-                      <Tag tone="neutral">{index + 1}</Tag>
+                      <Badge>{index + 1}</Badge>
                     </span>
                     <span>
                       {text}
                       {confirmation && (
-                        <Tag
-                          className={css.workflowConfirmation}
-                          tone={
-                            confirmation === 'required' ? 'warning' : 'quiet'
-                          }
-                        >
+                        <Badge className={css.workflowConfirmation}>
                           {confirmation === 'required'
                             ? '需要你确认'
                             : '有疑问时需确认'}
-                        </Tag>
+                        </Badge>
                       )}
                     </span>
                   </li>
@@ -1816,19 +1826,15 @@ function VocationalView({
               ))}
             </div>
             {continuation && (
-              <p role="status" className={css.workflowContinuation}>
+              <StatusNotice>
                 {enabled ? '已可以使用。' : '请先给当前员工启用这项工作流程。'}
                 {continuation.example && `待填入：${continuation.example}`}
-              </p>
+              </StatusNotice>
             )}
           </>
         )}
-        {notice && (
-          <p role="alert" className={css.notice}>
-            {notice}
-          </p>
-        )}
-      </Modal>
+        {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
+      </EmployeeVocationalDialog>
     );
   }
 }

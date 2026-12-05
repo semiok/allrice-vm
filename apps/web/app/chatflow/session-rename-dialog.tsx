@@ -3,10 +3,22 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+} from '@allrice/ui/workbench';
+import {
   Input,
-  Modal,
-  observeComposition,
+  IconCloseOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import styles from './session-rename-dialog.module.css';
 
 export function SessionRenameDialog({
@@ -26,77 +38,92 @@ export function SessionRenameDialog({
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
-  const composition = useRef<ReturnType<typeof observeComposition>>(null);
+  const { composing, ignoreEscape } = useEmployeeDialogKeyboard();
   const [value, setValue] = useState(title);
-
-  useLayoutEffect(() => {
-    // The row menu's dismissal may restore focus during the same commit.
-    const field = input.current;
-    field?.focus({ preventScroll: true });
-    const guard = field && observeComposition(field.ownerDocument);
-    composition.current = guard;
-    return () => {
-      guard?.dispose();
-      composition.current = null;
+  const popup = useEmployeeDialogLayer(() => {
+    if (!busy) onClose();
+  });
+  useLayoutEffect(
+    () => () => {
       if (returnFocus) queueMicrotask(returnFocus);
-    };
-  }, [returnFocus]);
+    },
+    [returnFocus],
+  );
 
   return (
-    <Modal
-      open
-      title="重命名会话"
-      closeLabel="关闭"
-      onClose={onClose}
-      footer={
-        <>
-          <Button variant="outline" onClick={onClose}>
-            取消
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form={id}
-            disabled={busy || !value.trim()}
-          >
-            {busy ? '保存中…' : '保存'}
-          </Button>
-        </>
-      }
-    >
-      <form
-        id={id}
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!busy && value.trim()) void onSubmit(value.trim());
+    <>
+      <Dialog
+        open
+        disablePointerDismissal={busy}
+        onOpenChange={(open, event) => {
+          if (open) return;
+          if (busy || ignoreEscape(event.reason, event.event)) {
+            event.cancel();
+            return;
+          }
+          onClose();
         }}
       >
-        <label htmlFor={id + '-title'}>会话名称</label>
-        <Input
-          ref={input}
-          id={id + '-title'}
-          data-modal-autofocus
-          maxLength={160}
-          required
-          value={value}
-          disabled={busy}
-          aria-describedby={error ? id + '-error' : undefined}
-          onKeyDown={(event) => {
-            if (
-              event.key === 'Enter' &&
-              composition.current?.guards(event.nativeEvent)
-            )
-              event.preventDefault();
-          }}
-          onChange={(event) => setValue(event.target.value)}
-        />
-        {error && (
-          <p id={id + '-error'} role="alert">
-            {error}
-          </p>
-        )}
-      </form>
-    </Modal>
+        <DialogContent
+          ref={popup}
+          aria-modal="true"
+          size="confirm"
+          initialFocus={input}
+          finalFocus={returnFocus ? false : undefined}
+        >
+          <DialogHeader className={styles.header}>
+            <DialogTitle className={styles.title}>重命名会话</DialogTitle>
+            <IconButton aria-label="关闭" disabled={busy} onClick={onClose}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
+          </DialogHeader>
+          <DialogBody>
+            <form
+              id={id}
+              className={styles.form}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!busy && value.trim()) void onSubmit(value.trim());
+              }}
+            >
+              <label htmlFor={id + '-title'}>会话名称</label>
+              <Input
+                ref={input}
+                id={id + '-title'}
+                data-modal-autofocus
+                maxLength={160}
+                required
+                value={value}
+                disabled={busy}
+                aria-describedby={error ? id + '-error' : undefined}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && composing(event.nativeEvent))
+                    event.preventDefault();
+                }}
+                onChange={(event) => setValue(event.target.value)}
+              />
+              {error && (
+                <p id={id + '-error'} role="alert">
+                  {error}
+                </p>
+              )}
+            </form>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={onClose}>
+              取消
+            </Button>
+            <Button
+              type="submit"
+              form={id}
+              loading={busy}
+              disabled={!value.trim()}
+            >
+              {busy ? '保存中…' : '保存'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

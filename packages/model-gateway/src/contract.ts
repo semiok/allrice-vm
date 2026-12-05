@@ -239,6 +239,7 @@ export interface GatewayProvider {
     fetch: typeof globalThis.fetch,
     request: Request,
     init: RequestInit,
+    authority?: ModelDispatchAuthority,
   ) => Promise<Response>;
   /** Inject an HTTP-fetch provider. Native loader configuration MUST pin SSE;
    * WebSocket or a separate SDK transport cannot bypass this host meter.

@@ -167,7 +167,7 @@ export async function runWithOwnedNativeFetch<T>(
     write: (signal: AbortSignal) => Promise<void>,
   ) => Promise<void>,
 ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
-  const owner = createOwnedModelTransport(randomUUID());
+  const owner = createOwnedModelTransport(randomUUID(), 1);
   const release = installScopedFetch();
   let closed = false;
   let pending: Promise<Response> | undefined;
@@ -616,7 +616,12 @@ export function createMeteredTransport(options: {
           // gets its own durable attempt.
           nativeClose.run(() =>
             options.provider.fetchOwned
-              ? options.provider.fetchOwned(nativeFetch, request, init)
+              ? options.provider.fetchOwned(
+                  nativeFetch,
+                  request,
+                  init,
+                  authority || undefined,
+                )
               : nativeFetch(request, init),
           );
         let response: Response;
@@ -658,6 +663,7 @@ export function createMeteredTransport(options: {
             }
           }
           let retryBudget: ModelDispatchRetryBudget | undefined;
+          let reconnectOwned = false;
           for (let retriedWire = false; ; retriedWire = true) {
             const wire = nativeClose;
             const stopWire = new AbortController();
@@ -717,9 +723,12 @@ export function createMeteredTransport(options: {
               wireSignal.throwIfAborted();
               retryBudget?.assertCurrent();
               retryBudget?.signal.throwIfAborted();
-              // A zero-byte reconnect must publish its socket before it can
-              // be canceled and joined to the attempt.
-              const connecting = retriedWire ? stopWire.signal : wireSignal;
+              // Injected fetchers without an owned lane need sendHeaders to
+              // prove their socket closed. Owned lanes can join during TLS.
+              const waitForSocket = retriedWire && !reconnectOwned;
+              const connecting = waitForSocket ? stopWire.signal : wireSignal;
+              if (reconnectOwned && retryBudget)
+                observeRetryBudget(retryBudget);
               sending = send({ ...dispatchInit, signal: connecting, body });
               void sending.then(
                 () => {
@@ -734,11 +743,11 @@ export function createMeteredTransport(options: {
               );
               await waitForWire(wire.headersReady, connecting, sending).catch(
                 (error: unknown) => {
-                  if (connecting !== wireSignal) requestSignal.throwIfAborted();
+                  if (waitForSocket) requestSignal.throwIfAborted();
                   throw error;
                 },
               );
-              if (retriedWire) {
+              if (waitForSocket) {
                 forwardReconnectAbort = addAbortListener(requestSignal, () =>
                   stopWire.abort(requestSignal.reason),
                 );
@@ -871,7 +880,7 @@ export function createMeteredTransport(options: {
             } catch (error) {
               stopWire.abort(error);
               releaseBody();
-              dispatched = wire.wroteBody;
+              dispatched = wire.mayHaveDispatched;
               await sending
                 ?.then((value) => value.body?.cancel(error))
                 .catch(() => {});
@@ -890,6 +899,7 @@ export function createMeteredTransport(options: {
                 // The original socket is gone and no HTTP bytes were flushed.
                 // Read a fresh proof outside the rolled-back SQL transaction.
                 wire.dispose();
+                reconnectOwned = wire.owned;
                 assertFirstPayload = undefined;
                 wireProofPending = false;
                 nativeClose = observeWire();
@@ -916,7 +926,12 @@ export function createMeteredTransport(options: {
           authority?.assertCurrent();
           assertProviderCredential?.();
           dispatched = true;
-          response = await send(dispatchInit);
+          try {
+            response = await send(dispatchInit);
+          } catch (error) {
+            if (nativeClose.owned) dispatched = nativeClose.mayHaveDispatched;
+            throw error;
+          }
         }
         status = response.status;
         if (!response.body) {

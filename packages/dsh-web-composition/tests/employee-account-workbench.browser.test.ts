@@ -763,26 +763,40 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await selectThread('a');
           await draftWithReference(a, '员工 A 的独立草稿');
 
-          const switches: { selected: number; usable: number }[] = [];
-          for (let index = 0; index < 20; index++) {
-            const next = index % 2 === 0 ? b : a;
-            switches.push(
-              await thread(next.employee).evaluate(async (node, target) => {
+          const timeSwitch = (target: {
+            threadId: string;
+            nativeSessionId: string;
+          }) =>
+            page
+              .locator(`[data-row-key="session:${target.threadId}"]`)
+              .evaluate(async (node, target) => {
                 const start = performance.now();
                 (node as HTMLElement).click();
                 const deadline = start + 5000;
+                let visibleSelection: number | undefined;
+                let usable: number | undefined;
                 for (;;) {
                   const selection = window.__a6Observed?.selections.at(-1);
+                  if (
+                    node.getAttribute('aria-selected') === 'true' &&
+                    node.getClientRects().length
+                  )
+                    visibleSelection ??= performance.now() - start;
                   const composer = document.querySelector(
                     `[data-conversation-session="${CSS.escape(target.nativeSessionId)}"] [data-composer-input][contenteditable="true"]`,
                   );
+                  if (composer?.getClientRects().length)
+                    usable ??= performance.now() - start;
                   if (
-                    selection?.threadId === 'thread-' + target.employee &&
-                    composer?.getClientRects().length
+                    selection?.threadId === target.threadId &&
+                    selection.at >= start &&
+                    visibleSelection !== undefined &&
+                    usable !== undefined
                   )
                     return {
                       selected: selection.at - start,
-                      usable: performance.now() - start,
+                      visibleSelection,
+                      usable,
                     };
                   if (performance.now() > deadline)
                     throw Error('Native editor did not switch');
@@ -790,7 +804,28 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                     requestAnimationFrame(() => next()),
                   );
                 }
-              }, next),
+              }, target);
+          const sameEmployeeSwitches: Awaited<ReturnType<typeof timeSwitch>>[] =
+            [];
+          for (let index = 0; index < 20; index++) {
+            const reference = index % 2 === 0;
+            sameEmployeeSwitches.push(
+              await timeSwitch({
+                threadId: reference ? 'reference-a' : 'thread-a',
+                nativeSessionId: reference
+                  ? a.referenceNativeSessionId
+                  : a.nativeSessionId,
+              }),
+            );
+          }
+          const switches: Awaited<ReturnType<typeof timeSwitch>>[] = [];
+          for (let index = 0; index < 20; index++) {
+            const next = index % 2 === 0 ? b : a;
+            switches.push(
+              await timeSwitch({
+                threadId: 'thread-' + next.employee,
+                nativeSessionId: next.nativeSessionId,
+              }),
             );
             expect(await editor(next.nativeSessionId).innerText()).toContain(
               next.employee === 'a' ? '员工 A 的独立草稿' : '员工 B 的独立草稿',
@@ -945,6 +980,12 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           expect(peakSockets).toBe(1);
           const metrics = {
             browser: browser.version(),
+            sameEmployeeSelection: rates(
+              sameEmployeeSwitches.map(
+                ({ visibleSelection }) => visibleSelection,
+              ),
+            ),
+            sameEmployeeSamples: sameEmployeeSwitches,
             selected: rates(switches.map(({ selected }) => selected)),
             usable: rates(switches.map(({ usable }) => usable)),
             topology: {
@@ -1058,6 +1099,8 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           );
           console.log('A6 artifacts:', artifacts);
           console.log('A6 workbench:', JSON.stringify(metrics));
+          expect(metrics.sameEmployeeSelection.p95).toBeLessThanOrEqual(650);
+          expect(metrics.usable.p95).toBeLessThanOrEqual(150);
         } finally {
           await browser.close();
         }
@@ -1648,7 +1691,13 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await expect
           .poll(() => selectedEmployee.innerText())
           .toContain('插件 1');
-        await expect.poll(() => shelf.getByRole('switch').count()).toBe(6);
+        await expect.poll(() => shelf.getByRole('switch').count()).toBe(5);
+        await shelf
+          .getByRole('button', {
+            name: '为产品策划安装并启用品牌自媒体',
+            exact: true,
+          })
+          .waitFor();
         for (const title of ['周报核对', '文献笔记', '表格整理']) {
           await shelf
             .getByRole('listitem')
@@ -1726,7 +1775,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .click();
         expect(await shelf.locator('article').count()).toBe(3);
         await shelf
-          .getByRole('button', { name: '周报核对', exact: true })
+          .getByRole('article', { name: '周报核对', exact: true })
           .waitFor();
         await filters
           .getByRole('tab', { name: '已安装 7', exact: true })
@@ -1763,7 +1812,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await capture('my-additions', shelf);
 
         await shelf
-          .getByRole('button', { name: '周报核对', exact: true })
+          .getByRole('button', { name: '查看周报核对详情', exact: true })
           .click();
         const skillDetail = page.getByRole('dialog', {
           name: '周报核对',
@@ -1936,7 +1985,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         });
         await workflows.waitFor();
         workflowsDenied = true;
-        const workflowCard = shelf.getByRole('button', {
+        const workflowCard = shelf.getByRole('article', {
           name: personalWorkflow.name,
           exact: true,
         });
@@ -1946,7 +1995,12 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         });
         try {
           await workflows.click();
-          await workflowCard.click();
+          await workflowCard
+            .getByRole('button', {
+              name: `查看${personalWorkflow.name}详情`,
+              exact: true,
+            })
+            .click();
           await workflowDetails
             .getByText(personalWorkflow.description)
             .waitFor();
@@ -4416,6 +4470,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '当前员工的团队任务',
             exact: true,
           });
+          const composerBehindTeamGuide = page.getByRole('switch', {
+            name: '当前员工的团队任务',
+            exact: true,
+            includeHidden: true,
+          });
           async function openTeamGuide(employee = '产品策划') {
             await openDetails(employee);
             await detailEntry(employee, '团队任务').click();
@@ -4430,9 +4489,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           async function toggleTeamFromGuide(employee = '产品策划') {
             await openTeamGuide(employee);
-            await antToggle.and(page.locator(':enabled')).click();
             await antToggle
-              .and(page.locator('[aria-checked="true"]:enabled'))
+              .and(page.locator(':not([aria-disabled="true"])'))
+              .click();
+            await antToggle
+              .and(
+                page.locator(
+                  '[aria-checked="true"]:not([aria-disabled="true"])',
+                ),
+              )
               .waitFor();
             await closeTeamGuide(employee);
           }
@@ -4769,8 +4834,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
           }
           const vocational = page.getByRole('region', { name: '职业技能' });
-          const teamCard = vocational.locator('article').filter({
-            has: page.getByRole('button', { name: '团队任务', exact: true }),
+          const teamCard = vocational.getByRole('article', {
+            name: '团队任务',
+            exact: true,
           });
           async function openTeamCatalog() {
             await page
@@ -4789,17 +4855,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await composerTeam.count()).toBe(0);
             await noGlobalPlugins();
             await openTeamCatalog();
-            const subagent = vocational.locator('article').filter({
-              has: page.getByRole('button', { name: '子智能体', exact: true }),
+            const subagent = vocational.getByRole('article', {
+              name: '子智能体',
+              exact: true,
             });
-            const subagentEnabled = subagent.getByText('当前员工已启用', {
+            const subagentBehindDialog = page
+              .getByRole('region', { name: '职业技能', includeHidden: true })
+              .getByRole('article', {
+                name: '子智能体',
+                exact: true,
+                includeHidden: true,
+              });
+            const subagentBehindDialogEnabled = subagentBehindDialog.getByText(
+              '已启用',
+              { exact: true },
+            );
+            const subagentEnabled = subagent.getByText('已启用', {
               exact: true,
             });
             await subagentEnabled.waitFor();
             await subagent.getByText('AllRice 官方', { exact: true }).waitFor();
             expect(
               await subagent.getByRole('button').allTextContents(),
-            ).toEqual(['子智能体', '启用到员工…', '打开']);
+            ).toEqual(['启用到员工…', '详情', '打开']);
             const pluginTab = vocational.getByRole('tab', {
               name: '应用插件 3',
               exact: true,
@@ -4841,7 +4919,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const employeeSwitch = (dialog: Locator) =>
               dialog.getByRole('switch', { name: '产品策划', exact: true });
             const configureSubagent = subagent.getByRole('button', {
-              name: '启用到员工…',
+              name: '已安装',
               exact: true,
             });
             const closeSubagentDialog = (dialog: Locator) =>
@@ -4861,7 +4939,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 animations: 'disabled',
               });
               await subagent
-                .getByRole('button', { name: '子智能体', exact: true })
+                .getByRole('button', { name: '查看子智能体详情', exact: true })
                 .click();
               await subagentDetails
                 .getByRole('button', { name: '卸载', exact: true })
@@ -4922,7 +5000,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await subagent.getByText('未启用', { exact: true }).waitFor();
             expect(
               await subagent.getByRole('button').allTextContents(),
-            ).toEqual(['子智能体', '启用到员工…']);
+            ).toEqual(['详情', '已安装']);
             await configureSubagent.click();
             expect(
               await employeeSwitch(manage).getAttribute('aria-checked'),
@@ -4932,7 +5010,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '保存', exact: true })
               .click();
             await subagentDetails.waitFor();
-            await subagentEnabled.waitFor();
+            await subagentBehindDialogEnabled.waitFor();
             await subagentDetails
               .getByRole('button', { name: '卸载', exact: true })
               .click();
@@ -4943,10 +5021,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await removal
               .getByRole('button', { name: '确认卸载', exact: true })
               .click();
-            await subagent.getByText('未安装', { exact: true }).waitFor();
+            await subagentBehindDialog
+              .getByText('未安装', { exact: true })
+              .waitFor();
             expect(
-              await subagent.getByRole('button').allTextContents(),
-            ).toEqual(['子智能体', '安装']);
+              await subagentBehindDialog
+                .getByRole('button', { includeHidden: true })
+                .allTextContents(),
+            ).toEqual(['详情', '安装']);
             await subagentDetails
               .getByRole('button', { name: '安装…', exact: true })
               .click();
@@ -4961,7 +5043,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await install
               .getByRole('button', { name: '安装并启用', exact: true })
               .click();
-            await subagentEnabled.waitFor();
+            await subagentBehindDialogEnabled.waitFor();
             await closeSubagentDialog(subagentDetails);
             await teamCard.getByText('未安装', { exact: true }).waitFor();
             await teamCard
@@ -5046,10 +5128,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   status === 503,
               ),
             ).toBe(true);
-            await composerTeam.and(page.locator(':disabled')).waitFor();
+            await composerBehindTeamGuide
+              .and(page.locator(':disabled'))
+              .waitFor();
+            const pendingRetry = await holdTeamRpc(isTeamRead);
+            try {
+              await retry.click();
+              await pendingRetry.entered;
+              const busyExample = teamGuide.getByRole('button', {
+                name: '开启并填入示例',
+              });
+              expect(await busyExample.getAttribute('aria-busy')).toBe('true');
+              expect(
+                await busyExample.evaluate((el) => el.matches(':disabled')),
+              ).toBe(true);
+              await page.keyboard.press('Shift+Tab');
+              await page.keyboard.press('Escape');
+              await teamGuide.waitFor({ state: 'hidden' });
+              await detailsFor('产品策划').waitFor();
+            } finally {
+              await pendingRetry.dispose();
+            }
+            await openTeamGuide();
+            await retry.waitFor();
             failTeamRead = false;
             await retry.click();
-            await antToggle.and(page.locator(':enabled')).waitFor();
+            await antToggle
+              .and(page.locator(':not([aria-disabled="true"])'))
+              .waitFor();
             await closeTeamGuide();
             await appsCard.click();
             await captureNewSessionGuide(page, browser.version(), 'team');
@@ -5159,9 +5265,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await restoreGuideTeamGrant();
 
             await openTeamGuide();
-            await antToggle.and(page.locator(':enabled')).waitFor();
+            await antToggle
+              .and(page.locator(':not([aria-disabled="true"])'))
+              .waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
-            await composerTeamState(false).waitFor();
+            await composerBehindTeamGuide
+              .and(page.locator('[aria-checked="false"]:enabled'))
+              .waitFor();
             await vi.waitFor(() => expect(antPreferences.size).toBe(0));
             await teamGuide
               .getByRole('button', { name: '开启并填入示例' })
@@ -5190,17 +5300,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 document.body.append(probe);
                 try {
                   return (
-                    getComputedStyle(element).backgroundColor ===
-                    getComputedStyle(probe).color
+                    getComputedStyle(
+                      element.querySelector(
+                        '[data-slot="workbench-switch-thumb"]',
+                      )!.parentElement!,
+                    ).backgroundColor === getComputedStyle(probe).color
                   );
                 } finally {
                   probe.remove();
                 }
               }),
             ).toBe(true);
-            await composerTeamState(true).waitFor();
+            await composerBehindTeamGuide
+              .and(page.locator('[aria-checked="true"]:enabled'))
+              .waitFor();
             expect(
-              await composerTeam.evaluate(
+              await composerBehindTeamGuide.evaluate(
                 (element) =>
                   getComputedStyle(element).getPropertyValue(
                     '--dsw-alias-brand-primary',
@@ -5246,7 +5361,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 proof.release();
               }
-              await fillExample.and(page.locator(':enabled')).waitFor();
+              await expect.poll(() => fillExample.isEnabled()).toBe(true);
               expect(await editor(roots[0]!).innerHTML()).toBe(
                 draftBeforeHistory,
               );
@@ -5520,7 +5635,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             for (const action of ['switch', 'example'] as const) {
               await openTeamGuide();
-              await antToggle.and(page.locator(':enabled')).waitFor();
+              await antToggle
+                .and(page.locator(':not([aria-disabled="true"])'))
+                .waitFor();
               const grantRequested = Promise.withResolvers<void>();
               const releaseGrant = Promise.withResolvers<void>();
               await page.route(
@@ -5539,17 +5656,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     : teamGuide.getByRole('button', { name: '开启并填入示例' })
                 ).click();
                 await whileFixtureOpen(grantRequested.promise);
+                await page.keyboard.press('Shift+Tab');
                 await page.keyboard.press('Escape');
                 await teamGuide.waitFor({ state: 'hidden' });
+                await detailsFor('产品策划').waitFor();
               } finally {
                 releaseGrant.resolve();
               }
               await openTeamGuide();
-              await antToggle.and(page.locator(':enabled')).waitFor();
+              await antToggle
+                .and(page.locator(':not([aria-disabled="true"])'))
+                .waitFor();
               expect(await antToggle.getAttribute('aria-checked')).toBe(
                 'false',
               );
-              await composerTeamState(false).waitFor();
+              await composerBehindTeamGuide
+                .and(page.locator('[aria-checked="false"]:enabled'))
+                .waitFor();
               expect(antPreferences.get(employeeInstanceId)?.revision).toBe(4);
               await page.keyboard.press('Escape');
               await teamGuide.waitFor({ state: 'hidden' });
@@ -5576,7 +5699,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await selectDraftRange(otherEditor, 1, 1);
               await openTeamGuide();
             } finally {
-              await otherEditor.evaluate((element) => element.remove());
+              await page
+                .getByRole('textbox', {
+                  name: '其他编辑区',
+                  includeHidden: true,
+                })
+                .evaluate((element) => element.remove());
             }
             const sends = calls.filter(
               ({ method }) => method === 'session/prompt',
@@ -5621,7 +5749,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(true);
 
             await openTeamCatalog();
-            await teamCard.getByRole('button', { name: '启用到员工…' }).click();
+            await teamCard
+              .getByRole('button', { name: '已安装', exact: true })
+              .click();
             await teamDialog
               .getByRole('switch', { name: '产品策划', exact: true })
               .click();
@@ -5632,7 +5762,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '打开', exact: true })
               .click();
             await openTeamGuide();
-            await antToggle.and(page.locator(':enabled')).waitFor();
+            await antToggle
+              .and(page.locator(':not([aria-disabled="true"])'))
+              .waitFor();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             await antToggle.click();
             await teamGuide
@@ -5642,7 +5774,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerTeam.waitFor();
             await openTeamCatalog();
             await teamCard
-              .getByRole('button', { name: '团队任务', exact: true })
+              .getByRole('button', { name: '查看团队任务详情', exact: true })
               .click();
             await teamDialog
               .getByRole('button', { name: '卸载', exact: true })
@@ -6267,7 +6399,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           for (const plugin of ['团队任务', '品牌自媒体', '子智能体'])
             await pluginShelf
-              .getByRole('button', { name: plugin, exact: true })
+              .getByRole('article', { name: plugin, exact: true })
               .waitFor();
           await pluginShelf
             .getByRole('button', { name: '返回聊天', exact: true })
@@ -6599,7 +6731,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await bDetails
                   .locator(
-                    '[data-employee-accent="teal"] span[aria-hidden="true"]',
+                    '[data-employee-accent="teal"] span[aria-hidden="true"]:has(+ h3)',
                   )
                   .evaluate((avatar, accent) => {
                     const probe = document.createElement('span');
@@ -6692,11 +6824,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       getComputedStyle(label.nextElementSibling!).fontSize,
                   ),
               ).toBe('14px');
-              expect((await bDetails.boundingBox())?.width).toBe(688);
+              expect((await bDetails.boundingBox())?.width).toBe(560);
               const teamPreferencesBefore = new Map(antPreferences);
               await bTeam.click();
               await teamGuide.waitFor();
-              await antToggle.and(page.locator(':enabled')).waitFor();
+              await antToggle
+                .and(page.locator(':not([aria-disabled="true"])'))
+                .waitFor();
               expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                 pendingB.threadId,
               );
@@ -7597,37 +7731,47 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await filters
                 .getByRole('tab', { name: '全部 31', exact: true })
                 .click();
-              const brandTitle = page.getByRole('button', {
+              const brandTopic = catalog.getByRole('article', {
                 name: '品牌选题',
                 exact: true,
               });
-              expect(await brandTitle.count()).toBe(0);
+              const brandTitle = brandTopic.getByRole('button', {
+                name: '查看品牌选题详情',
+                exact: true,
+              });
+              expect(await brandTopic.count()).toBe(0);
+              const badges = cards.locator('[data-slot="workbench-badge"]');
+              expect(await badges.filter({ hasText: /^内置$/u }).count()).toBe(
+                3,
+              );
               expect(
-                await cards.getByText('内置', { exact: true }).count(),
-              ).toBe(3);
-              expect(
-                await cards.getByText('已安装', { exact: true }).count(),
+                await badges.filter({ hasText: /^已安装$/u }).count(),
               ).toBe(6);
               expect(
-                await cards.getByText('未安装', { exact: true }).count(),
+                await badges.filter({ hasText: /^未安装$/u }).count(),
               ).toBe(22);
-              const alpha = cards.filter({
-                hasText: 'AlphaEar 股票基本面研究',
+              const alpha = catalog.getByRole('article', {
+                name: 'AlphaEar 股票基本面研究',
+                exact: true,
+              });
+              const alphaDetailButton = alpha.getByRole('button', {
+                name: '查看AlphaEar 股票基本面研究详情',
+                exact: true,
               });
               await alpha
                 .getByRole('button', { name: '安装', exact: true })
                 .click();
-              await alpha.getByText('已安装', { exact: true }).waitFor();
+              await alpha
+                .locator('[data-slot="workbench-badge"]')
+                .filter({ hasText: /^已安装$/u })
+                .waitFor();
               await filters
                 .getByRole('tab', { name: '已安装 10', exact: true })
                 .waitFor();
-              await alpha
-                .getByRole('button', {
-                  name: 'AlphaEar 股票基本面研究',
-                  exact: true,
-                })
-                .click();
-              const alphaDetails = page.getByRole('dialog');
+              await alphaDetailButton.click();
+              const alphaDetails = page
+                .getByRole('dialog')
+                .and(page.locator('[data-slot="workbench-dialog-content"]'));
               await alphaDetails
                 .getByText('通用技能 · AllRice 官方 · 2.2.1', { exact: true })
                 .waitFor();
@@ -7694,12 +7838,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ({ method }) => method === 'session/prompt',
               ).length;
               await navigation.click();
-              await alpha
-                .getByRole('button', {
-                  name: 'AlphaEar 股票基本面研究',
-                  exact: true,
-                })
-                .click();
+              await alphaDetailButton.click();
               await exampleButton.click();
               await alphaDetails.waitFor({ state: 'hidden' });
               await catalog.waitFor({ state: 'hidden' });
@@ -7709,12 +7848,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toHaveLength(beforeSkillExamplePrompts);
               await page.evaluate(() => window.__a6Observed!.clearDraft());
               await navigation.click();
-              await alpha
-                .getByRole('button', {
-                  name: 'AlphaEar 股票基本面研究',
-                  exact: true,
-                })
-                .click();
+              await alphaDetailButton.click();
               await alphaDetails
                 .getByRole('button', { name: '@ 带入', exact: true })
                 .click();
@@ -7728,12 +7862,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toHaveLength(beforeSkillExamplePrompts);
               await draft.fill(original);
               await navigation.click();
-              await alpha
-                .getByRole('button', {
-                  name: 'AlphaEar 股票基本面研究',
-                  exact: true,
-                })
-                .click();
+              await alphaDetailButton.click();
               await alphaDetails
                 .getByRole('button', { name: '卸载', exact: true })
                 .click();
@@ -7789,10 +7918,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '完成', exact: true })
                 .click();
               await dialog.waitFor({ state: 'hidden' });
-              const skill = catalog
-                .locator('article')
-                .filter({ hasText: 'catalog-weekly' });
-              await skill.getByText('已安装', { exact: true }).waitFor();
+              const skill = catalog.getByRole('article', {
+                name: 'catalog-weekly',
+                exact: true,
+              });
+              const skillInstalled = skill
+                .locator('[data-slot="workbench-badge"]')
+                .filter({ hasText: /^已安装$/u });
+              await skillInstalled.waitFor();
               expect(
                 await db`select enabled from allrice_personal_skill_bindings`,
               ).toEqual([]);
@@ -7804,9 +7937,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '产品策划',
                 exact: true,
               });
+              const employeeCapabilities = async (trigger: Locator) => {
+                const id = await trigger.getAttribute('aria-controls');
+                if (!id) throw Error('Employee toggle is missing its group');
+                return catalog.locator(`[id="${id}"]`);
+              };
               if ((await planner.getAttribute('aria-expanded')) === 'false')
                 await planner.click();
-              const plannerCard = planner.locator('..');
+              const plannerCard = await employeeCapabilities(planner);
               await plannerCard
                 .getByRole('listitem')
                 .getByText('catalog-weekly', { exact: true })
@@ -7820,7 +7958,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await typeTabs.getByRole('tab', { name: /^通用技能 /u }).click();
               await captureVocationalCatalog('vocational');
               await skill
-                .getByRole('button', { name: 'catalog-weekly', exact: true })
+                .getByRole('button', {
+                  name: '查看catalog-weekly详情',
+                  exact: true,
+                })
                 .click();
               await dialog
                 .getByRole('button', { name: '启用到员工…', exact: true })
@@ -7846,14 +7987,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await skill
                 .getByRole('button', { name: '安装', exact: true })
                 .click();
-              await skill.getByText('已安装', { exact: true }).waitFor();
+              await skillInstalled.waitFor();
               expect(
                 await db`select id from allrice_chat_sessions order by id`,
               ).toEqual(before);
               await catalog
                 .getByRole('tab', { name: /^工作流程(?: \d+)?$/u })
                 .click();
-              const brandTopic = cards.filter({ has: brandTitle });
               await brandTopic.getByText('未安装', { exact: true }).waitFor();
               expect(await brandTopic.count()).toBe(1);
               await captureVocationalCatalog('brand-topic');
@@ -7895,7 +8035,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await brandInstall
                 .getByRole('button', { name: '仅安装', exact: true })
                 .click();
-              await brandTopic.getByText('已安装', { exact: true }).waitFor();
+              await page
+                .getByRole('region', { name: '职业技能', includeHidden: true })
+                .getByRole('article', {
+                  name: '品牌选题',
+                  exact: true,
+                  includeHidden: true,
+                })
+                .locator('[data-slot="workbench-badge"]')
+                .filter({ hasText: /^已安装$/u })
+                .waitFor();
               await brandDetails
                 .getByText(`待填入：${exampleTask}`, { exact: false })
                 .waitFor();
@@ -7942,7 +8091,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await brandEmployees
                 .getByRole('button', { name: '核对上次操作', exact: true })
                 .click();
-              await configureBrand.and(page.locator(':enabled')).waitFor();
+              await expect.poll(() => configureBrand.isEnabled()).toBe(true);
               await brandDetails
                 .getByRole('button', { name: '填入草稿', exact: true })
                 .waitFor();
@@ -7975,10 +8124,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(await employeeStatus.getAttribute('aria-expanded')).toBe(
                 'true',
               );
+              const employeeGroups = await employeeCapabilities(employeeStatus);
               const groups = (name: string) =>
-                employeeStatus
-                  .locator('..')
-                  .getByRole('region', { name, exact: true });
+                employeeGroups.getByRole('region', { name, exact: true });
               await groups('工作流程')
                 .getByRole('switch', {
                   name: '数据分析 · 品牌选题',
@@ -8039,13 +8187,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 window.dispatchEvent(new CustomEvent(topic));
               }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
               await catalog
-                .getByRole('article')
-                .filter({
-                  has: page.getByRole('button', {
-                    name: '团队任务',
-                    exact: true,
-                  }),
-                })
+                .getByRole('article', { name: '团队任务', exact: true })
                 .getByText('未安装', { exact: true })
                 .waitFor();
               phase = switchPhase;
@@ -8070,13 +8212,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('tab', { name: /^应用插件(?: \d+)?$/u })
                 .click();
               await catalog
-                .getByRole('article')
-                .filter({
-                  has: page.getByRole('button', {
-                    name: '品牌自媒体',
-                    exact: true,
-                  }),
-                })
+                .getByRole('article', { name: '品牌自媒体', exact: true })
                 .getByRole('button', { name: '打开', exact: true })
                 .click();
             },
@@ -8448,7 +8584,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerTeamState(false).waitFor();
             await openTeamGuide('数据分析');
             await antToggle
-              .and(page.locator('[aria-checked="false"]:enabled'))
+              .and(
+                page.locator(
+                  '[aria-checked="false"]:not([aria-disabled="true"])',
+                ),
+              )
               .waitFor();
             const committed = Promise.withResolvers<number>();
             const enableCommitted = {
@@ -9328,7 +9468,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             outcome: 'committed',
           });
           await openTeamGuide();
-          await antToggle.and(page.locator(':enabled')).waitFor();
+          await antToggle
+            .and(page.locator(':not([aria-disabled="true"])'))
+            .waitFor();
           const selectionEvents = await page.evaluate(() => {
             const trace = window.__a6SlowSelection!;
             trace.restore();

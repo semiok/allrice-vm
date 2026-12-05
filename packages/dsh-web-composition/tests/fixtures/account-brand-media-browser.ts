@@ -214,7 +214,7 @@ type CaptureAccountBrandMedia = (
 
 export async function expectPluginCardLayout(
   shelf: Locator,
-  labels: readonly [string, string, string],
+  labels: readonly [PluginCardAction, PluginCardAction, PluginCardAction],
 ) {
   // Compare resting controls after the previous click leaves the pointer over
   // the newly rendered action.
@@ -222,42 +222,102 @@ export async function expectPluginCardLayout(
   const titles = ['品牌自媒体', '团队任务', '子智能体'] as const;
   const cards = await Promise.all(
     titles.map(async (title, index) => {
-      const card = shelf.getByRole('article').filter({ hasText: title });
+      const card = shelf.getByRole('article', { name: title, exact: true });
       await card.getByText('AllRice 官方', { exact: true }).waitFor();
+      const action = labels[index]!;
       const button = card.getByRole('button', {
-        name: labels[index],
+        name: action,
         exact: true,
       });
       await button.waitFor();
-      const description = await card.locator(':scope > p').boundingBox();
-      expect(description).not.toBeNull();
-      const measured = await button.evaluate((node) => {
-        const style = getComputedStyle(node);
-        const bounds = node.getBoundingClientRect();
-        return {
-          y: bounds.y,
-          height: bounds.height,
-          border: Number.parseFloat(style.borderTopWidth),
-          borderStyle: style.borderTopStyle,
-          borderColor: style.borderTopColor,
-          color: style.color,
-          background: style.backgroundColor,
-        };
+      const details = card.getByRole('button', {
+        name: `查看${title}详情`,
+        exact: true,
       });
-      const { y, ...appearance } = measured;
-      return { y, appearance, description: description!.height };
+      const bounds = await card.boundingBox();
+      const description = await card.locator(':scope > p').boundingBox();
+      const detailsBounds = await details.boundingBox();
+      if (!bounds || !description || !detailsBounds)
+        throw Error('Plugin card is missing its visible content');
+      expect(description.height).toBeGreaterThan(0);
+      expect(description.x).toBeGreaterThan(bounds.x);
+      expect(description.x + description.width).toBeLessThan(
+        bounds.x + bounds.width,
+      );
+      const measured = await button.evaluate((node, variant) => {
+        const style = getComputedStyle(node, '::before');
+        const box = node.getBoundingClientRect();
+        const probe = document.createElement('span');
+        probe.hidden = true;
+        node.append(probe);
+        const color = (value: string) => {
+          probe.style.color = value;
+          return getComputedStyle(probe).color;
+        };
+        const fill = {
+          outline: 'var(--dsw-alias-bg-layer-1)',
+          installed: 'var(--dsw-alias-button-ghost-active-fill)',
+          default: 'var(--dsw-static-neutral-1000)',
+        }[variant];
+        const edge =
+          variant === 'outline'
+            ? 'var(--dsw-alias-border-l3)'
+            : variant === 'default' &&
+                document.body.hasAttribute('data-ds-dark-theme')
+              ? 'var(--dsw-static-neutral-bluish-600)'
+              : 'transparent';
+        const fillsMatch = style.backgroundColor === color(fill);
+        const edgesMatch = style.borderTopColor === color(edge);
+        probe.remove();
+        return {
+          variant: node.getAttribute('data-variant'),
+          center: box.y + box.height / 2,
+          height: style.height,
+          border: style.borderTopWidth,
+          borderStyle: style.borderTopStyle,
+          fillsMatch,
+          edgesMatch,
+        };
+      }, pluginCardVariants[action]);
+      expect(measured).toMatchObject({
+        variant: pluginCardVariants[action],
+        height: action === '打开' ? '36px' : '32px',
+        border: '1px',
+        borderStyle: 'solid',
+        fillsMatch: true,
+        edgesMatch: true,
+      });
+      expect(measured.center).toBeCloseTo(
+        detailsBounds.y + detailsBounds.height / 2,
+        0,
+      );
+      return bounds;
     }),
   );
-  const [brand, team, subagent] = cards;
-  expect(brand!.appearance).toMatchObject({
-    height: 32,
-    borderStyle: 'solid',
-    background: 'rgba(0, 0, 0, 0)',
-  });
-  expect(brand!.appearance.border).toBeGreaterThan(0);
-  expect(team).toEqual(brand);
-  expect(subagent!.appearance).toEqual(brand!.appearance);
+  const narrow = shelf.page().viewportSize()!.width <= 390;
+  for (let index = 1; index < cards.length; index++) {
+    const previous = cards[index - 1]!;
+    const current = cards[index]!;
+    expect(current.width).toBeCloseTo(previous.width, 0);
+    if (narrow) {
+      expect(current.x).toBeCloseTo(previous.x, 0);
+      expect(current.y).toBeGreaterThanOrEqual(previous.y + previous.height);
+    } else {
+      expect(current.y).toBeCloseTo(previous.y, 0);
+      expect(current.x).toBeGreaterThanOrEqual(previous.x + previous.width);
+    }
+  }
+  expect(
+    await shelf.evaluate((node) => node.scrollWidth <= node.clientWidth),
+  ).toBe(true);
 }
+
+const pluginCardVariants = {
+  安装: 'outline',
+  已安装: 'installed',
+  打开: 'default',
+} as const;
+type PluginCardAction = keyof typeof pluginCardVariants;
 
 export async function exerciseAccountBrandMedia({
   page,
@@ -296,11 +356,13 @@ export async function exerciseAccountBrandMedia({
     name: '应用插件 3',
     exact: true,
   });
-  const card = shelf.locator('article').filter({
-    has: page.getByRole('button', { name: '品牌自媒体', exact: true }),
+  const card = shelf.getByRole('article', {
+    name: '品牌自媒体',
+    exact: true,
   });
-  const teamCard = shelf.locator('article').filter({
-    has: page.getByRole('button', { name: '团队任务', exact: true }),
+  const teamCard = shelf.getByRole('article', {
+    name: '团队任务',
+    exact: true,
   });
   const launch = card.getByRole('button', { name: '打开', exact: true });
   const back = shelf.getByRole('button', { name: '返回聊天', exact: true });
@@ -319,16 +381,18 @@ export async function exerciseAccountBrandMedia({
   await card.getByText('未安装', { exact: true }).waitFor();
   await teamCard.getByText('未安装', { exact: true }).waitFor();
   expect(await card.getByRole('button').allTextContents()).toEqual([
-    '品牌自媒体',
+    '详情',
     '安装',
   ]);
   expect(await teamCard.getByRole('button').allTextContents()).toEqual([
-    '团队任务',
+    '详情',
     '安装',
   ]);
   await expectPluginCardLayout(shelf, ['安装', '安装', '打开']);
   await capture('empty');
-  await teamCard.getByRole('button', { name: '团队任务', exact: true }).click();
+  await teamCard
+    .getByRole('button', { name: '查看团队任务详情', exact: true })
+    .click();
   const teamDetails = page.getByRole('dialog', {
     name: '团队任务',
     exact: true,
@@ -370,12 +434,20 @@ export async function exerciseAccountBrandMedia({
     .toBe('false');
   await applications.click();
   await card.getByText('未启用', { exact: true }).waitFor();
-  await card.getByRole('button', { name: '品牌自媒体', exact: true }).click();
+  expect(await launch.count()).toBe(0);
+  await card
+    .getByRole('button', { name: '为当前员工启用', exact: true })
+    .waitFor();
+  await card
+    .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
+    .click();
   const details = page.getByRole('dialog', { name: '品牌自媒体', exact: true });
   await details
     .getByRole('button', { name: '为当前员工启用', exact: true })
     .click();
-  await details.getByText('当前员工已启用', { exact: true }).waitFor();
+  await details
+    .getByRole('switch', { name: '为当前员工启用 品牌自媒体', checked: true })
+    .waitFor();
   await capture('brand-media-detail');
   await details.getByRole('button', { name: '关闭', exact: true }).click();
   await back.click();
@@ -749,5 +821,8 @@ export async function exerciseAccountBrandMedia({
   await openShelf();
   await card.getByText('未启用', { exact: true }).waitFor();
   expect(await launch.count()).toBe(0);
+  await card
+    .getByRole('button', { name: '为当前员工启用', exact: true })
+    .waitFor();
   await back.click();
 }

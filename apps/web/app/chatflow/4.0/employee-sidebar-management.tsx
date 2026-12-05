@@ -1,6 +1,12 @@
 'use client';
 
-import { useState, type ReactNode } from 'react';
+import { useState, type ReactNode, type Ref } from 'react';
+import { Button, IconButton } from '@allrice/ui/workbench';
+import {
+  IconArchiveOutlineRegular,
+  Tooltip,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import css from '../employee-create.module.css';
 import type {
   EmployeeDetailsProfile,
   EmployeeInstance,
@@ -15,6 +21,29 @@ import { useEmployeeArchive } from '../use-employee-archive';
 import { useSessionArchive } from '../use-session-archive';
 
 const noop = () => {};
+
+export function EmployeeFirstStartActions({
+  createButton,
+  onCreate,
+  onArchive,
+}: {
+  createButton: Ref<HTMLButtonElement>;
+  onCreate: () => void;
+  onArchive: () => void;
+}) {
+  return (
+    <div className={css.setupActions}>
+      <Button ref={createButton} onClick={onCreate}>
+        创建员工
+      </Button>
+      <Tooltip label="查看归档">
+        <IconButton aria-label="查看归档" onClick={onArchive}>
+          <IconArchiveOutlineRegular size={16} />
+        </IconButton>
+      </Tooltip>
+    </div>
+  );
+}
 
 export interface EmployeeSidebarManagement {
   scopeId: string;

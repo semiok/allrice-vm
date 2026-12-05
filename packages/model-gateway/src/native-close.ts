@@ -10,14 +10,16 @@ type RequestClose = {
   onSettled(): void;
   onSocketClose(): void;
   onHeaders(socket: Socket): void;
-  onBody(): void;
-  onBodySent(): void;
+  onBody(bytes: number): void;
+  onBodySent(contentLength: number | null | undefined): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
+  owned?: { settled?: Promise<void> };
+  needsUploadJoin?(): boolean;
   onHeaders(socket: Socket): void;
-  onBody(): void;
-  onBodySent(): void;
+  onBody(bytes: number): void;
+  onBodySent(contentLength: number | null | undefined): void;
 };
 const dispatches = new AsyncLocalStorage<Observation>();
 const requests = new WeakMap<object, RequestClose>();
@@ -26,6 +28,16 @@ const headers = channel('undici:client:sendHeaders');
 const bodyChunk = channel('undici:request:bodyChunkSent');
 const bodySent = channel('undici:request:bodySent');
 const trailers = channel('undici:request:trailers');
+
+/** Opt this attempt into exact wire accounting before local admission. The
+ * owned dispatcher joins a refused or aborted fetch before it can reject. */
+export function observeOwnedModelDispatch(settled?: Promise<void>) {
+  const observation = dispatches.getStore();
+  if (!observation) return;
+  const owned = (observation.owned ??= {});
+  if (settled) owned.settled = settled;
+  return observation.needsUploadJoin;
+}
 
 /** Public Undici diagnostics, pinned by Node 22.23.2. Read only request object
  * identity and socket lifecycle; never inspect/log headers, credentials or body.
@@ -71,10 +83,21 @@ export function installNativeCloseObserver(): () => void {
     else socket.once('close', entry.onSocketClose);
   };
   const onBody = (message: unknown) => {
-    requests.get((message as { request: object }).request)?.onBody();
+    const { request, chunk } = message as {
+      request: object;
+      chunk: Uint8Array | string;
+    };
+    requests
+      .get(request)
+      ?.onBody(
+        typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength,
+      );
   };
   const onBodySent = (message: unknown) => {
-    requests.get((message as { request: object }).request)?.onBodySent();
+    const { request } = message as {
+      request: { contentLength?: number | null };
+    };
+    requests.get(request)?.onBodySent(request.contentLength);
   };
   const onTrailers = (message: unknown) => {
     const entry = requests.get((message as { request: object }).request);
@@ -113,6 +136,8 @@ export function observeNativeClose(
   let attachedSocket = false;
   let writeRejected = false;
   let firstWriteMayHaveFlushed = false;
+  let bodyConfirmed = false;
+  let bodyBytes = 0;
   let releaseWriteGuard: (() => void) | undefined;
   let completeBody!: () => void;
   let failBody!: (error: unknown) => void;
@@ -128,13 +153,14 @@ export function observeNativeClose(
   };
   const observation: Observation = {
     requests: new Map(),
+    ...(requireCompleteBody && { needsUploadJoin: () => !bodyConfirmed }),
     onHeaders(socket) {
       attachedSocket = true;
-      if (assertFirstWrite) {
+      if (assertFirstWrite || observation.owned) {
         const { write, uncork } = socket;
         const check = () => {
           try {
-            assertFirstWrite();
+            assertFirstWrite?.();
           } catch (error) {
             writeRejected = true;
             socket.destroy(error instanceof Error ? error : undefined);
@@ -143,9 +169,13 @@ export function observeNativeClose(
         };
         // The pinned HTTP/1 request corks its headers and first payload.
         // Check both the actual socket write and the handoff on uncork.
+        const mayFlush = () => {
+          firstWriteMayHaveFlushed = true;
+          if (!assertFirstWrite) restoreSocket();
+        };
         const guardedWrite: Socket['write'] = (...args: unknown[]) => {
           check();
-          firstWriteMayHaveFlushed ||= socket.writableCorked === 0;
+          if (socket.writableCorked === 0) mayFlush();
           if (!requireCompleteBody) return Reflect.apply(write, socket, args);
           const previous =
             typeof args.at(-1) === 'function' ? args.pop() : undefined;
@@ -170,7 +200,7 @@ export function observeNativeClose(
         };
         const guardedUncork = () => {
           check();
-          firstWriteMayHaveFlushed ||= socket.writableCorked <= 1;
+          if (socket.writableCorked <= 1) mayFlush();
           uncork.call(socket);
         };
         socket.write = guardedWrite;
@@ -182,22 +212,29 @@ export function observeNativeClose(
       }
       markReady();
     },
-    onBody() {
+    onBody(bytes) {
       wroteBody = true;
+      bodyBytes += bytes;
       if (!requireCompleteBody) restoreSocket();
       markWritten();
     },
-    onBodySent() {
+    onBodySent(contentLength) {
       if (!requireCompleteBody) return;
-      // Undici writes the chunked terminator in the same stack as bodySent.
-      // Join the final socket write callback after that stack has unwound.
+      const beforeTerminator = lastWrite;
+      // Undici emits bodySent before its final chunked write. Check for that
+      // write after the same stack, or verify the declared fixed-length body.
       queueMicrotask(() => {
-        if (!lastWrite) {
+        const incomplete =
+          contentLength === null
+            ? lastWrite === beforeTerminator
+            : bodyBytes !== contentLength;
+        if (!lastWrite || incomplete || writeRejected) {
           failBody(Error('MODEL_REQUEST_BODY_UNCONFIRMED'));
           return;
         }
         void lastWrite.then(() => {
           restoreSocket();
+          bodyConfirmed = true;
           completeBody();
         }, failBody);
       });
@@ -209,10 +246,13 @@ export function observeNativeClose(
     bodyCompleted,
     async abortRequestWrites() {
       for (const entry of observation.requests.values()) {
-        if (!entry.socket) continue;
-        entry.socket.destroy();
+        const { socket } = entry;
+        // EOF may already have returned this socket to the owned pool.
+        if (!socket || (entry.complete && observation.owned?.settled)) continue;
+        socket.destroy();
         await entry.closed;
       }
+      await observation.owned?.settled;
       restoreSocket();
     },
     get wroteBody() {
@@ -220,6 +260,12 @@ export function observeNativeClose(
     },
     get attachedSocket() {
       return attachedSocket;
+    },
+    get owned() {
+      return observation.owned !== undefined;
+    },
+    get mayHaveDispatched() {
+      return wroteBody || firstWriteMayHaveFlushed;
     },
     get rejectedBeforeFlush() {
       return (
@@ -241,7 +287,12 @@ export function observeNativeClose(
         if (!entry.socket?.destroyed) return false;
         await entry.settled;
       }
-      return true;
+      return (
+        observation.owned?.settled?.then(
+          () => true,
+          () => false,
+        ) ?? true
+      );
     },
     /** A null Web body may be available at headers before the actual HTTP
      * response ends. Join its raw completion or confirmed cancellation. */

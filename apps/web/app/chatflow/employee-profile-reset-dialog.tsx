@@ -1,11 +1,25 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import {
   Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+} from '@allrice/ui/workbench';
+import {
+  IconChevronLeftOutlineRegular,
   IconWarningOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { DshDialog } from './dsh-upstream/Dialog';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import css from './employee-profile-reset-dialog.module.css';
 
 interface EmployeeProfileResetDialogProps {
@@ -26,114 +40,112 @@ export function EmployeeProfileResetDialog({
   onCancel,
   onReturn,
 }: EmployeeProfileResetDialogProps) {
-  const callbacks = useRef({ phase, onCancel, onReturn });
-  callbacks.current = { phase, onCancel, onReturn };
-  const closeFrame = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (closeFrame.current !== null) cancelAnimationFrame(closeFrame.current);
-    },
-    [],
-  );
+  const primary = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard();
   const pending = phase === 'pending';
   const success = phase === 'success';
-  const close = () => {
-    if (pending || closeFrame.current !== null) return;
-    // A mask mousedown's default focus action precedes this handoff. Let the
-    // existing Dialog restore the editor trigger afterwards, without changing
-    // shared Dialog behavior or installing a second focus trap.
-    closeFrame.current = requestAnimationFrame(() => {
-      closeFrame.current = null;
-      const current = callbacks.current;
-      if (current.phase !== 'pending')
-        (current.phase === 'success' ? current.onReturn : current.onCancel)();
-    });
-  };
+  const popup = useEmployeeDialogLayer(() => {
+    if (!pending) (success ? onReturn : onCancel)();
+  });
+  useLayoutEffect(() => {
+    if (phase === 'success') primary.current?.focus({ preventScroll: true });
+    if (phase === 'rejected') cancel.current?.focus({ preventScroll: true });
+  }, [phase]);
 
   return (
-    <DshDialog
-      ariaLabel={success ? '恢复完成' : '重置人设'}
-      title={success ? '恢复完成' : '重置人设'}
-      className={`${css.dialog} ${success ? css.success : css.confirmation}`}
-      bodyClassName={css.body}
-      showCloseButton={false}
-      onClose={close}
-      onBack={success ? onReturn : undefined}
-      backLabel="返回编辑"
-      closeDisabled={pending}
-      initialFocusSelector={
-        success
-          ? '[data-reset-return]'
-          : pending
-            ? undefined
-            : '[data-reset-cancel]'
-      }
+    <Dialog
+      open
+      disablePointerDismissal={pending}
+      onOpenChange={(open, event) => {
+        if (open) return;
+        if (pending || ignoreEscape(event.reason, event.event)) event.cancel();
+        else (success ? onReturn : onCancel)();
+      }}
     >
-      <div className={css.content}>
-        {success ? (
-          <div className={css.successContent}>
-            <span className={css.successMark} aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none">
-                <path
-                  d="m5 12 4 4L19 6"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </span>
-            <h3>已恢复默认人设。</h3>
-          </div>
-        ) : (
-          <>
-            <p className={css.description}>
-              人设重置后，记忆、技能和工作场景依然保留。
-            </p>
-            {pending ? (
-              <div className={css.loading} role="status" aria-busy="true">
-                <span className={css.spinner} aria-hidden="true" />
-                <p>正在恢复…</p>
-              </div>
-            ) : phase === 'rejected' ? (
-              <div className={css.error} role="alert">
-                <IconWarningOutlineRegular size={16} aria-hidden="true" />
-                <p>恢复失败，请重试。</p>
-              </div>
-            ) : null}
-          </>
-        )}
-      </div>
-      <footer className={css.actions}>
-        {success ? (
-          <Button
-            type="button"
-            variant="primary"
-            data-reset-return
-            onClick={onReturn}
-          >
-            返回编辑
-          </Button>
-        ) : pending ? (
-          <Button type="button" variant="primary" disabled>
-            恢复中
-          </Button>
-        ) : (
-          <>
+      <DialogContent
+        ref={popup}
+        aria-modal="true"
+        size={success ? 'default' : 'confirm'}
+        initialFocus={() =>
+          (success ? primary.current : cancel.current) ?? true
+        }
+      >
+        <DialogHeader className={css.header}>
+          {success && (
+            <IconButton aria-label="返回编辑" onClick={onReturn}>
+              <IconChevronLeftOutlineRegular size={16} />
+            </IconButton>
+          )}
+          <DialogTitle className={css.title}>
+            {success ? '恢复完成' : '重置人设'}
+          </DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          {success ? (
+            <div className={css.successContent}>
+              <span className={css.successMark} aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none">
+                  <path
+                    d="m5 12 4 4L19 6"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </span>
+              <h3>已恢复默认人设。</h3>
+            </div>
+          ) : (
+            <>
+              <DialogDescription className={css.description}>
+                人设重置后，记忆、技能和工作场景依然保留。
+              </DialogDescription>
+              {pending ? (
+                <div className={css.loading} role="status" aria-busy="true">
+                  <span className={css.spinner} aria-hidden="true" />
+                  <p>正在恢复…</p>
+                </div>
+              ) : phase === 'rejected' ? (
+                <div className={css.error} role="alert">
+                  <IconWarningOutlineRegular size={16} aria-hidden="true" />
+                  <p>恢复失败，请重试。</p>
+                </div>
+              ) : null}
+            </>
+          )}
+        </DialogBody>
+        <DialogFooter>
+          {success ? (
             <Button
               type="button"
-              variant="outline"
-              data-reset-cancel
-              onClick={onCancel}
+              ref={primary}
+              data-reset-return
+              onClick={onReturn}
             >
-              取消
+              返回编辑
             </Button>
-            <Button type="button" variant="primary" onClick={onConfirm}>
-              恢复默认
-            </Button>
-          </>
-        )}
-      </footer>
-    </DshDialog>
+          ) : pending ? (
+            <Button loading>恢复中</Button>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                ref={cancel}
+                data-reset-cancel
+                onClick={onCancel}
+              >
+                取消
+              </Button>
+              <Button type="button" onClick={onConfirm}>
+                恢复默认
+              </Button>
+            </>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -4,7 +4,13 @@ import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Select as BaseSelect } from '@base-ui/react/select';
-import { createContext, useContext, type ComponentPropsWithRef } from 'react';
+import {
+  createContext,
+  forwardRef,
+  useContext,
+  type ComponentPropsWithRef,
+  type ComponentPropsWithoutRef,
+} from 'react';
 import { classes } from './class-name';
 import styles from './workbench.module.css';
 
@@ -16,16 +22,16 @@ const PortalContext = createContext<PortalContainer>(undefined);
 export const Dialog = BaseDialog.Root;
 export const DialogTrigger = BaseDialog.Trigger;
 
-export function DialogContent({
-  size = 'default',
-  container,
-  className,
-  children,
-  ...props
-}: ComponentPropsWithRef<typeof BaseDialog.Popup> & {
-  size?: 'default' | 'confirm' | 'wide';
-  container?: PortalContainer;
-}) {
+export const DialogContent = forwardRef<
+  HTMLDivElement,
+  ComponentPropsWithoutRef<typeof BaseDialog.Popup> & {
+    size?: 'default' | 'confirm' | 'wide';
+    container?: PortalContainer;
+  }
+>(function DialogContent(
+  { size = 'default', container, className, children, ...props },
+  ref,
+) {
   const inherited = useContext(PortalContext);
   const target = container ?? inherited;
   return (
@@ -33,6 +39,7 @@ export function DialogContent({
       <BaseDialog.Backdrop className={styles.backdrop} />
       <BaseDialog.Popup
         {...props}
+        ref={ref}
         data-slot="workbench-dialog-content"
         data-size={size}
         className={classes(styles.dialog, className)}
@@ -43,7 +50,7 @@ export function DialogContent({
       </BaseDialog.Popup>
     </BaseDialog.Portal>
   );
-}
+});
 
 export function DialogHeader({
   className,
