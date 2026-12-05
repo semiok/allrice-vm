@@ -57,7 +57,6 @@ export function useBrandMediaAiRuns(
   const [readError, setReadError] = useState('');
   const [actionError, setActionError] = useState('');
   const currentRuns = useRef<BrandMediaAiRun[]>([]);
-  const observedHistory = useRef(false);
   const version = useRef(0);
   const reading = useRef<Promise<void> | undefined>(undefined);
   const unconfirmed = useRef(new Set<string>());
@@ -88,13 +87,11 @@ export function useBrandMediaAiRuns(
           if (recovered) setActionError('');
           if (
             (run.state === 'succeeded' || run.state === 'conflict') &&
-            (recovered ||
-              (prior ? prior.state !== run.state : observedHistory.current))
+            (recovered || prior?.state !== run.state)
           )
             changed.push(run.input);
         }
         if (changed.length) reload(changed);
-        observedHistory.current = true;
         currentRuns.current = result;
         setRuns(result);
         setReadError('');

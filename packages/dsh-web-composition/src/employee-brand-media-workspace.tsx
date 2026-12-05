@@ -1725,10 +1725,15 @@ function BrandMediaWorkspaceContent({
     <main
       ref={surface}
       onKeyDownCapture={(event) => {
-        if (event.key !== 'Escape') return;
+        if (event.key !== 'Escape' && event.key !== 'Enter') return;
         const composing = composition.current?.guards(event.nativeEvent);
-        if (composing || event.repeat) event.stopPropagation();
-        if (!composing && event.repeat) event.preventDefault();
+        if (composing) {
+          event.stopPropagation();
+          if (event.key === 'Enter') event.preventDefault();
+        } else if (event.key === 'Escape' && event.repeat) {
+          event.stopPropagation();
+          event.preventDefault();
+        }
       }}
       className={css.surface}
       aria-label="品牌自媒体工作区"

@@ -86,7 +86,7 @@ export function BrandMediaReadError({
   retry?: () => void;
 }) {
   return (
-    <div role="alert" className={css.error}>
+    <div className={css.error}>
       <StatusNotice tone="danger">{message}</StatusNotice>
       {retry && (
         <Button size="sm" variant="outline" onClick={retry}>

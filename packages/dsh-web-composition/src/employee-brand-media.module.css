@@ -191,6 +191,12 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+.record-button::before {
+  border-color: transparent;
+}
+.record-button:not(:hover, :active)::before {
+  background: transparent;
+}
 .article-workspace {
   display: grid;
   grid-template-columns: 210px minmax(0, 1fr);
