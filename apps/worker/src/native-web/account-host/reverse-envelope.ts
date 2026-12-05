@@ -281,37 +281,38 @@ export function createAccountHostReverseService(
         read: (checking: AbortSignal) => Promise<T>,
       ) => {
         const checking = AbortSignal.any([active, entry.stop.signal]);
-        return awaitAccountAuthorityRead(
-          checking,
-          () => read(checking),
-          (error) =>
-            !accountVmShortReadPoolBusy(error) &&
-            accountAuthorityTemporarilyUnavailable(error),
-        );
+        const lockedPreference =
+          body.command === 'read-ant-collab-grant' &&
+          !body.args.forExecution &&
+          entry.teamPreferenceWrites &&
+          [...entry.teamPreferenceWrites].some(
+            ({ rootId }) => rootId === body.args.id,
+          );
+        const authorize = () =>
+          awaitAccountAuthorityRead(
+            checking,
+            () => read(checking),
+            (error) =>
+              !accountVmShortReadPoolBusy(error) &&
+              accountAuthorityTemporarilyUnavailable(error),
+          );
+        return lockedPreference
+          ? PostgresPersonVmStore.withDedicatedReads(authorize)
+          : authorize();
       };
       const verify = async (active: AbortSignal, delivering?: true) => {
         if (waitsForReadAuthority) {
           const reading = grantBudget
             ? AbortSignal.any([active, grantBudget.signal])
             : active;
-          const prove = () =>
-            readWithCurrentHost(reading, (checking) =>
-              assertExact(entry, checking, true, job.jobId, {
-                shortRead: true,
-                ...(body.command === 'watch-tool-grants' && {
-                  toolLeaseId: body.args.id,
-                }),
+          const proof = readWithCurrentHost(reading, (checking) =>
+            assertExact(entry, checking, true, job.jobId, {
+              shortRead: true,
+              ...(body.command === 'watch-tool-grants' && {
+                toolLeaseId: body.args.id,
               }),
-            );
-          const lockedPreference =
-            body.command === 'read-ant-collab-grant' &&
-            entry.teamPreferenceWrites &&
-            [...entry.teamPreferenceWrites].some(
-              ({ rootId }) => rootId === body.args.id,
-            );
-          const proof = lockedPreference
-            ? PostgresPersonVmStore.withDedicatedReads(prove)
-            : prove();
+            }),
+          );
           return (
             grantBudget ? waitForDEntryAccountRead(proof, reading) : proof
           ).catch((error: unknown) => {

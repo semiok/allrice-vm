@@ -343,14 +343,14 @@ it('keeps a reverse grant proof off the short-read queue during its Team prefere
     vi.fn(),
   );
   const signal = new AbortController().signal;
-  async function grant(id: string) {
+  async function grant(id: string, forExecution?: true) {
     const request = new IncomingMessage(new Socket());
     request.headers = { 'x-allrice-account-control': current.secret };
     request.push(
       JSON.stringify({
         command: 'read-ant-collab-grant',
         generation: current.host.generation,
-        args: { id },
+        args: { id, forExecution },
       }),
     );
     request.push(null);
@@ -364,9 +364,10 @@ it('keeps a reverse grant proof off the short-read queue during its Team prefere
   }
   await grant(marker.rootId);
   await grant('other-root');
+  await grant(marker.rootId, true);
   writes.delete(marker);
   await grant(marker.rootId);
-  expect(dedicated).toEqual([true, false, false]);
+  expect(dedicated).toEqual([true, false, false, false]);
 });
 
 it('rejects a pooled model proof when the Host is revoked while the read is pending', async () => {
