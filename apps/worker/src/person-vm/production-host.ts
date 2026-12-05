@@ -1902,12 +1902,12 @@ export function createProductionPersonVmHost(input: {
         }
       }).catch(() => {}); // Host close aborts and joins the inventory loop.
       const { disk } = providers.configuration;
-      if (accountWorkbench && disk.preprovision?.enabled) {
+      if (accountWorkbench) {
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
           refill: (signal) => diskPool.refill(signal),
           inForeground: (work) => diskPool.inForeground(work),
-          assertRefillSettled: (signal) => diskPool.assertRefillSettled(signal),
+          checkRefillSettled: (signal) => diskPool.checkRefillSettled(signal),
           observe: (event) =>
             console.warn('[person-vm.account-disk-pool]', event),
         });

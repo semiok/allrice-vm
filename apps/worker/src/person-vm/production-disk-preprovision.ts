@@ -80,7 +80,7 @@ export function startProductionAccountDiskPoolRefill(input: {
   lifetime: AbortSignal;
   refill(signal: AbortSignal): Promise<DiskPoolRefill>;
   inForeground(work: () => Promise<DiskPoolRefill>): Promise<DiskPoolRefill>;
-  assertRefillSettled(signal: AbortSignal): Promise<void>;
+  checkRefillSettled(signal: AbortSignal): Promise<boolean>;
   observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
 }) {
   const stop = new AbortController();
@@ -90,6 +90,7 @@ export function startProductionAccountDiskPoolRefill(input: {
   let wake: (() => void) | undefined;
   let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
+  const pendingPauses = new Set<Promise<void>>();
   async function refill() {
     try {
       return await input.refill(signal);
@@ -155,6 +156,7 @@ export function startProductionAccountDiskPoolRefill(input: {
       paused = true;
       wake?.();
       if (failedClose) throw failedClose.error;
+      signal.throwIfAborted();
       const refill = current;
       const settling = (async () => {
         // Yield at the same checkpoints as a first account open. Keep this
@@ -163,11 +165,21 @@ export function startProductionAccountDiskPoolRefill(input: {
         // write could leave a disk without the receipt needed to retire it.
         if (refill) await input.inForeground(() => refill);
         wait.throwIfAborted();
-        await input.assertRefillSettled(wait);
+        const settled = await input
+          .checkRefillSettled(wait)
+          .catch((error: unknown) => {
+            if (vmError(error, 'CLEANUP_INCOMPLETE')) failedClose ??= { error };
+            throw error;
+          });
+        if (!settled) throw new PersonVmError('CLEANUP_INCOMPLETE');
       })();
+      pendingPauses.add(settling);
       await new Promise<void>((resolve, reject) => {
         const abort = addAbortListener(wait, () => reject(wait.reason));
-        const finish = () => abort[Symbol.dispose]();
+        const finish = () => {
+          pendingPauses.delete(settling);
+          abort[Symbol.dispose]();
+        };
         void settling.then(
           () => {
             finish();
@@ -186,9 +198,11 @@ export function startProductionAccountDiskPoolRefill(input: {
       paused = false;
       requestRefill();
     },
-    close() {
+    async close() {
       stop.abort();
-      return work;
+      const [refill] = await Promise.allSettled([work, ...pendingPauses]);
+      if (refill.status === 'rejected') throw refill.reason;
+      if (failedClose) throw failedClose.error;
     },
   };
 }

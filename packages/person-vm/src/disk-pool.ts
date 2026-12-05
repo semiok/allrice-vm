@@ -684,7 +684,7 @@ export class PersonVmDiskPool {
   }
 
   /** Confirm the durable stock state after the local refill loop is paused. */
-  async assertRefillSettled(signal: AbortSignal) {
+  async checkRefillSettled(signal: AbortSignal) {
     const settled = await this.locks.withLock('fill', signal, async (fill) => {
       const { slots } = await this.ledger.read(fill.signal);
       await fill.assertOwned();
@@ -694,7 +694,7 @@ export class PersonVmDiskPool {
         ({ entry }) => entry?.state === 'quarantined' || unsettledFill(entry),
       );
     });
-    if (settled !== true) incomplete();
+    return settled === true;
   }
 
   async refill(signal: AbortSignal): Promise<DiskPoolRefill> {

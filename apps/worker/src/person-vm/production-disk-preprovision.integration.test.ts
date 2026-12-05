@@ -320,7 +320,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         lifetime: signal,
         refill: (signal) => pool.refill(signal),
         inForeground: (work) => pool.inForeground(work),
-        assertRefillSettled: (signal) => pool.assertRefillSettled(signal),
+        checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
         observe: vi.fn(),
       });
       try {
@@ -330,9 +330,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         await paused;
         await expect(
           locks.withLock('fill', signal, async () => {
-            await expect(
-              pool.assertRefillSettled(signal),
-            ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+            await expect(pool.checkRefillSettled(signal)).resolves.toBe(false);
             return 'released';
           }),
         ).resolves.toBe('released');
@@ -357,7 +355,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
   });
 
   it('refuses to confirm a stock copy quarantined after a PostgreSQL statement timeout', async () => {
-    const { root, signal, platform, files, createPool, ledger } =
+    const { root, signal, locks, platform, files, createPool, ledger } =
       await stockPoolFixture();
     const pool = createPool();
     const failCopy = deferred();
@@ -373,7 +371,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       lifetime: signal,
       refill,
       inForeground: (work) => pool.inForeground(work),
-      assertRefillSettled: (signal) => pool.assertRefillSettled(signal),
+      checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
       observe: vi.fn(),
     });
     try {
@@ -392,11 +390,9 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         reason: 'preparation-failed',
       });
       expect(files.size).toBe(1);
-      await expect(
-        createPool().assertRefillSettled(signal),
-      ).rejects.toMatchObject({
-        code: 'CLEANUP_INCOMPLETE',
-      });
+      const disabled = new PersonVmDiskPool(root, locks, () => {});
+      await expect(disabled.refill(signal)).resolves.toBe('settled');
+      await expect(disabled.checkRefillSettled(signal)).resolves.toBe(false);
     } finally {
       failCopy.resolve();
       await owner.close();
@@ -405,7 +401,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
   });
 
   it('confirms a clean ledger after a transient refill error and capacity deferral', async () => {
-    const { root, signal, platform, createPool, ledger } =
+    const { root, signal, locks, platform, createPool, ledger } =
       await stockPoolFixture();
     const observePool = vi.fn();
     const pool = createPool(observePool);
@@ -421,7 +417,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       lifetime: signal,
       refill: (signal) => pool.refill(signal),
       inForeground: (work) => pool.inForeground(work),
-      assertRefillSettled: (signal) => pool.assertRefillSettled(signal),
+      checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
       observe: observeRefill,
     });
     try {
@@ -441,6 +437,8 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       expect(
         (await ledger.read(signal)).slots.every(({ entry }) => entry === null),
       ).toBe(true);
+      const disabled = new PersonVmDiskPool(root, locks, () => {});
+      await expect(disabled.checkRefillSettled(signal)).resolves.toBe(true);
     } finally {
       await owner.close();
       await rm(root, { recursive: true, force: true });
