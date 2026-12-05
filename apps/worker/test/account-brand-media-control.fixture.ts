@@ -48,15 +48,15 @@ export async function openBrandMediaControlFixture(
     const read = vmStore.read.bind(vmStore);
     // Keep current VM SQL and transaction pins. Stand-alone proofs in the
     // end-to-end scenario borrow its own cancelable short-read pool.
-    vmStore.read = (personId, signal, transaction) =>
-      transaction
-        ? read(personId, signal, transaction)
-        : physicalRead(
-            signal
-              ? AbortSignal.any([signal, lifetime.signal])
-              : lifetime.signal,
-            (tx, active) => read(personId, active, tx),
-          );
+    vmStore.read = (personId, signal, transaction) => {
+      if (transaction) return read(personId, signal, transaction);
+      const caller =
+        signal ?? PostgresPersonVmStore.proofReadSignalFor(personId);
+      return physicalRead(
+        caller ? AbortSignal.any([caller, lifetime.signal]) : lifetime.signal,
+        (tx, active) => read(personId, active, tx),
+      );
+    };
   }
   const runtimeDigest = '1'.repeat(64);
   let secret: string | undefined;

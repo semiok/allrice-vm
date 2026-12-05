@@ -183,6 +183,7 @@ export async function setupNativeWebFixture(
     startupTimeoutMs?: number;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
+    onScheduleDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
     nativeMemoryEnabled?: boolean;
     timeContextRefreshMs?: number;
@@ -1001,44 +1002,45 @@ export async function setupNativeWebFixture(
       import { syncBuiltinESMExports } from 'node:module';
       if (${scheduleModule !== undefined}) {
         const { getCallSites } = await import('node:util');
-        const realNow = Date.now.bind(Date);
-        const realSetTimeout = globalThis.setTimeout;
-        const realClearTimeout = globalThis.clearTimeout;
         const fromSchedule = () => getCallSites(3)[2]?.scriptName === ${JSON.stringify(scheduleModule)};
-        let offset = 0;
-        let sampledAt = realNow();
+        let now = Date.now();
         let wake;
-        // The locked DSH module owns one wake timer and samples Date.now()
-        // directly when arming it. Guest HTTP and other callers use real time.
-        Date.now = () => {
-          const now = realNow();
-          if (!fromSchedule()) return now;
-          return sampledAt = now + offset;
-        };
-        globalThis.setTimeout = (callback, delay, ...args) => {
-          if (!fromSchedule()) return realSetTimeout(callback, delay, ...args);
-          if (wake) throw Error('Native schedule armed a second wake timer');
-          const fire = () => {
-            wake = undefined;
-            callback(...args);
-          };
-          const timer = realSetTimeout(fire, delay);
-          wake = { due: sampledAt + delay, timer, fire };
-          return timer;
-        };
-        globalThis.clearTimeout = (timer) => {
-          if (wake?.timer === timer) wake = undefined;
-          return realClearTimeout(timer);
-        };
+        // Drive only the locked Schedule module's clock and single wake timer.
+        // Proxy forwarding keeps other callers' timers and promisifier intact.
+        Date.now = new Proxy(Date.now, {
+          apply(real, receiver, args) {
+            return fromSchedule() ? now : Reflect.apply(real, receiver, args);
+          },
+        });
+        globalThis.setTimeout = new Proxy(globalThis.setTimeout, {
+          apply(real, receiver, args) {
+            if (!fromSchedule()) return Reflect.apply(real, receiver, args);
+            if (wake) throw Error('Native schedule armed a second wake timer');
+            const [callback, delay, ...rest] = args;
+            const timer = { unref: () => timer };
+            wake = { due: now + delay, timer, fire: () => callback(...rest) };
+            return timer;
+          },
+        });
+        globalThis.clearTimeout = new Proxy(globalThis.clearTimeout, {
+          apply(real, receiver, args) {
+            if (wake && wake.timer === args[0]) {
+              wake = undefined;
+              return;
+            }
+            return Reflect.apply(real, receiver, args);
+          },
+        });
         globalThis.advanceFixtureScheduleClock = (scheduledAt) => {
           const target = Date.parse(scheduledAt);
           if (!Number.isFinite(target)) throw Error('Expected a native schedule deadline');
-          offset = Math.max(offset, target + 1 - realNow());
-          if (wake && wake.due <= realNow() + offset) {
-            realClearTimeout(wake.timer);
-            wake.fire();
+          now = Math.max(now, target + 1);
+          if (wake && wake.due <= now) {
+            const { fire } = wake;
+            wake = undefined;
+            fire();
           }
-          return realNow() + offset;
+          return now;
         };
       }
       const events = ${JSON.stringify(eventPrefix)} + '.' + process.pid + '.events';
@@ -1092,6 +1094,12 @@ export async function setupNativeWebFixture(
     job!: PersonVmManagedJob,
     exited!: Promise<{ exitCode: number; timedOut: boolean }>,
     child!: ReturnType<typeof spawn>;
+  function reportScheduleDiagnostic(line: string) {
+    const warning = line.match(
+      /\bschedule: (?:dispatch stopped:|reminders .+ were not acknowledged:).*/,
+    );
+    if (warning) isolated?.onScheduleDiagnostic?.(warning[0]);
+  }
   const scope: PersonVmBootstrapScope = {
     binding,
     signal: startup.signal,
@@ -1113,7 +1121,13 @@ export async function setupNativeWebFixture(
             DO_NOT_TRACK: '1',
             NPM_CONFIG_OFFLINE: 'true',
           },
-          stdio: ['ignore', captureStartup ? 'pipe' : 'ignore', 'pipe'],
+          stdio: [
+            'ignore',
+            captureStartup || isolated?.onScheduleDiagnostic
+              ? 'pipe'
+              : 'ignore',
+            'pipe',
+          ],
         },
       );
       if (child.stderr) {
@@ -1121,6 +1135,7 @@ export async function setupNativeWebFixture(
         const lines = createInterface({ input: child.stderr });
         lines.on('line', (line) => {
           const visible = stripVTControlCharacters(line);
+          reportScheduleDiagnostic(visible);
           if (captureStartup && vocationalStartup.length < 40)
             vocationalStartup.push(visible.slice(0, 300));
           for (const code of visible.matchAll(/\bERR_[A-Z_]+\b/g))
@@ -1145,12 +1160,12 @@ export async function setupNativeWebFixture(
           report(safe ? message : '<invalid auth diagnostic>');
         });
       }
-      if (child.stdout && captureStartup) {
+      if (child.stdout) {
         createInterface({ input: child.stdout }).on('line', (line) => {
-          if (vocationalStartup.length < 40)
-            vocationalStartup.push(
-              stripVTControlCharacters(line).slice(0, 300),
-            );
+          const visible = stripVTControlCharacters(line);
+          reportScheduleDiagnostic(visible);
+          if (captureStartup && vocationalStartup.length < 40)
+            vocationalStartup.push(visible.slice(0, 300));
         });
       }
       exited = new Promise<{ exitCode: number; timedOut: boolean }>(
