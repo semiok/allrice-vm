@@ -9,9 +9,10 @@ import {
   type DEntryTaskScheduleTurn,
   getDEntryNativeRootPin,
   getDatabase,
+  readDEntryLoginDispatchDeadline,
   readDEntryNativeExecution,
 } from '@allrice/database';
-import { type ModelCallBinding } from '@allrice/model-gateway';
+import type { ModelCallBinding } from '@allrice/model-gateway';
 import {
   type NativePromptOccurrence,
   type NativeRequestObservation,
@@ -22,6 +23,10 @@ import {
 } from '../production-native-execution-evidence.js';
 import type { NativeModelSelection, PromptOwner } from './types.js';
 import { reject } from './reference-request.js';
+
+export type NativeExecutionProjection = Awaited<
+  ReturnType<typeof readDEntryNativeExecution>
+>;
 
 export async function persistExecution(
   call: ModelCallBinding,
@@ -281,7 +286,7 @@ export async function assertPersistedExecution(
   accountGoal?: DEntryGoalModelReceipt,
   transaction?: BusinessTransaction,
 ) {
-  const { state, prompt, attempt } = await readDEntryNativeExecution(
+  const projection = await readDEntryNativeExecution(
     call.context,
     call.execution,
     signal,
@@ -289,6 +294,24 @@ export async function assertPersistedExecution(
     business && ((active) => business.assertCurrent(active, transaction)),
     transaction,
   );
+  assertExecutionProjection(
+    call,
+    projection,
+    scheduled,
+    business?.recovering,
+    accountSchedule,
+    accountGoal,
+  );
+}
+
+function assertExecutionProjection(
+  call: ModelCallBinding,
+  { state, prompt, attempt }: NativeExecutionProjection,
+  scheduled?: NativeModelSelection['scheduled'],
+  recovering?: boolean,
+  accountSchedule?: DEntryTaskScheduleTurn,
+  accountGoal?: DEntryGoalModelReceipt,
+) {
   if (
     (accountGoal
       ? prompt.source !== 'dsh-native-goal' ||
@@ -307,8 +330,7 @@ export async function assertPersistedExecution(
             ? [accountSchedule.messages[0]!.messageId]
             : call.native.scheduledMessageIds,
         )
-      : !business?.recovering &&
-        prompt.loginSessionId !== call.context.sessionId) ||
+      : !recovering && prompt.loginSessionId !== call.context.sessionId) ||
     (accountSchedule &&
       (attempt.kind !== call.native.attemptKind ||
         attempt.turn !== (call.native.attemptTurn ?? null) ||
@@ -319,8 +341,7 @@ export async function assertPersistedExecution(
           accountSchedule.messages,
         ))) ||
     prompt.threadId !== call.allriceThreadRef ||
-    (!business?.recovering &&
-      prompt.employeeRelease !== call.employeeRelease) ||
+    (!recovering && prompt.employeeRelease !== call.employeeRelease) ||
     prompt.vmId !== call.vm.vmId ||
     prompt.rootSessionId !== call.native.rootSessionId ||
     attempt.vmInstanceId !== call.vm.instanceId ||
@@ -334,6 +355,54 @@ export async function assertPersistedExecution(
     (state !== 'running' && call.native.attemptKind !== 'session-title')
   )
     return reject();
+}
+
+/** Observe the committed Run/step on the connection holding fresh A5
+ * authority. The old two independent short-read transactions were needed
+ * when the authority check happened between them on a separate connection. */
+export function readAccountExecutionProjection(
+  call: ModelCallBinding,
+  business: NativeModelBusinessAdmission,
+  signal: AbortSignal,
+) {
+  return business.withDispatch(signal, async (tx, active) => {
+    const projection = await readDEntryNativeExecution(
+      call.context,
+      call.execution,
+      active,
+      undefined,
+      async (checking) => checking.throwIfAborted(),
+      tx,
+    );
+    assertExecutionProjection(call, projection);
+    const loginDeadline = await readDEntryLoginDispatchDeadline(
+      tx,
+      call.context,
+    );
+    return { projection, loginDeadline };
+  });
+}
+
+/** Every Gateway check proves the exact durable Run and step under fresh A5
+ * authority. The prior projection represents only the expected bytes. */
+export function assertAccountExecutionProjection(
+  call: ModelCallBinding,
+  projection: NativeExecutionProjection,
+  business: NativeModelBusinessAdmission,
+  signal: AbortSignal,
+) {
+  return business.withDispatch(signal, async (tx, active) => {
+    const [row] = await tx`select 1
+      from allrice_runs r
+      join allrice_run_events e on e.run_id=r.id and e.id=${call.execution.executionId}
+        and e.event_type='step.started'
+      where r.id=${call.execution.runId} and r.organization_id=${call.context.organizationId}
+        and r.workspace_id=${call.context.workspaceId} and r.owner_id=${call.vm.personId}
+        and r.state='running' and r.execution_spec=${tx.json(projection.prompt)}
+        and e.payload=${tx.json(projection.attempt)}`;
+    active.throwIfAborted();
+    if (!row) return reject();
+  });
 }
 
 export type EvidenceReceipt = NonNullable<

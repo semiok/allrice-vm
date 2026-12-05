@@ -86,8 +86,10 @@ import {
 } from '../production-native-execution-evidence.js';
 import { createTurnDelivery } from './delivery.js';
 import {
+  assertAccountExecutionProjection,
   assertPersistedExecution,
   persistExecution,
+  readAccountExecutionProjection,
 } from './execution-record.js';
 import { createTurnMemoryContext } from './memory-context.js';
 import { createTurnImageReader } from './image-context.js';
@@ -1452,7 +1454,14 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           await assertCallRoute(call, active, transaction);
-          if (owned.persisted)
+          if (!transaction && owned.executionProjection && owned.business)
+            await assertAccountExecutionProjection(
+              call,
+              owned.executionProjection,
+              owned.business,
+              active,
+            );
+          else if (owned.persisted)
             await assertPersistedExecution(
               call,
               active,
@@ -2449,14 +2458,39 @@ export function createProductionNativeModelExecution(
                           entry.business,
                         );
                         entry.persisted = true;
-                        await assertPersistedExecution(
-                          call,
-                          admitted,
-                          scope.scheduled,
-                          entry.business,
-                          accountAdmission?.scheduleTurn,
-                          accountAdmission?.goal,
-                        );
+                        const ordinaryAccount =
+                          accountAdmission?.loginSessionId &&
+                          !accountAdmission.goal &&
+                          !accountAdmission.rootRelay &&
+                          !accountAdmission.teamRootRelay &&
+                          !accountAdmission.toolDelegation &&
+                          !accountAdmission.brandMediaAi &&
+                          entry.business &&
+                          !entry.business.recovering &&
+                          call.native.parentSessionId === null &&
+                          call.native.sessionId === call.native.rootSessionId &&
+                          !delegated &&
+                          !scheduled &&
+                          !recoveredOriginalRequestId &&
+                          kind === 'assistant'
+                            ? await readAccountExecutionProjection(
+                                call,
+                                entry.business,
+                                admitted,
+                              )
+                            : undefined;
+                        if (ordinaryAccount)
+                          entry.executionProjection =
+                            ordinaryAccount.projection;
+                        else
+                          await assertPersistedExecution(
+                            call,
+                            admitted,
+                            scope.scheduled,
+                            entry.business,
+                            accountAdmission?.scheduleTurn,
+                            accountAdmission?.goal,
+                          );
                         if (
                           recoveredOriginalRequestId &&
                           !evidence?.request.human
@@ -2523,6 +2557,11 @@ export function createProductionNativeModelExecution(
                             coalesced,
                           );
                         dispatchStage = 'reserve_call';
+                        if (
+                          ordinaryAccount &&
+                          performance.now() >= ordinaryAccount.loginDeadline
+                        )
+                          return reject();
                         await host.reserveNativeModelCall(call);
                         admitted.throwIfAborted();
                         if (evidence && author) {

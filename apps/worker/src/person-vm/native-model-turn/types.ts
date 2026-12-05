@@ -22,7 +22,10 @@ import type {
   NativeRequestObservation,
 } from '../../native-web/prompt-observation.js';
 import type { prepareVocationalAdmission } from '../production-vocational-tools.js';
-import type { EvidenceReceipt } from './execution-record.js';
+import type {
+  EvidenceReceipt,
+  NativeExecutionProjection,
+} from './execution-record.js';
 
 export type AccountAdmission = Awaited<
   ReturnType<ReturnType<typeof createProductionAccountModel>>
@@ -128,6 +131,7 @@ export type NativeTurnCall = {
   deliveryAuthority?: ReturnType<typeof openAccountStreamAuthority>;
   canDispatchDelivery?: () => boolean;
   persisted?: boolean;
+  executionProjection?: NativeExecutionProjection;
   business?: NativeModelBusinessAdmission;
   account?: AccountAdmission;
   accountChild?: AccountChildWitness;
