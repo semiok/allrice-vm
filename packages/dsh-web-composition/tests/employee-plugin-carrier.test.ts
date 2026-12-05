@@ -7,6 +7,7 @@ import {
   type EmployeePluginCarrier,
   type EmployeePluginCarrierOwner,
   type EmployeePluginPanel,
+  type EmployeePluginRegistration,
 } from '../src/employee-plugin-carrier';
 import type {
   EmployeePluginGrant,
@@ -106,6 +107,9 @@ function fixture() {
   const authorize = vi.fn<EmployeePluginCarrierOwner['readGrant']>(async () =>
     access.getSnapshot(),
   );
+  const observe = vi.fn<
+    NonNullable<EmployeePluginRegistration['observeGrant']>
+  >(async () => {});
   bindEmployeePluginCarrier(ctx, {
     signal: lifetime.signal,
     resolveScope(id) {
@@ -121,11 +125,12 @@ function fixture() {
   const definition = {
     moduleId,
     Panel: () => null,
+    observeGrant: observe,
     subscribeRevoked: access.subscribe,
   };
   const unregister = register();
   const current = () => panelInfo.getSnapshot().activePanelId;
-  const panel = () => slots.get(current()!)!()!.props.children.props;
+  const panel = () => slots.get(current()!)?.()?.props.children.props;
   return {
     moduleId,
     owner,
@@ -135,13 +140,16 @@ function fixture() {
     access,
     grant,
     authorize,
+    observe,
     register,
     unregister,
     retainedBy,
     current,
-    panel,
+    panel: () => panel()!,
+    ready: () => !!panel(),
     carrier,
     selectPanel,
+    subscribeLayout: panelInfo.subscribe,
     beginNavigation: native.layout.beginNavigation,
   };
 }
@@ -180,6 +188,62 @@ it('refuses a delayed open after the original grant is replaced', async () => {
   f.access.set({ ...f.grant, revision: f.grant.revision + 1 });
   checked.resolve(f.grant);
   await expect(opening).rejects.toThrow('unavailable');
+  expect(f.current()).toBeNull();
+});
+
+it('keeps the originating surface until grant and live observation are ready', async () => {
+  const f = fixture();
+  const source = 'schedules' as MainPanelId;
+  f.selectPanel(source);
+  const caller = new AbortController();
+  f.subscribeLayout(() => {
+    if (f.current() !== source) caller.abort();
+  });
+  const permission = Promise.withResolvers<EmployeePluginGrant>();
+  const ready = Promise.withResolvers<void>();
+  f.authorize.mockReturnValueOnce(permission.promise);
+  f.observe.mockReturnValueOnce(ready.promise);
+  const opened = f.carrier.open(f.moduleId, undefined, caller.signal);
+  expect(f.current()).toBe(source);
+  expect(f.ready()).toBe(false);
+  permission.resolve(f.grant);
+  await vi.waitFor(() => expect(f.observe).toHaveBeenCalledOnce());
+  expect(f.current()).toBe(source);
+  expect(caller.signal.aborted).toBe(false);
+  expect(f.ready()).toBe(false);
+  ready.resolve();
+  await opened;
+  expect(f.ready()).toBe(true);
+  expect(caller.signal.aborted).toBe(true);
+  expect(f.panel().signal.aborted).toBe(false);
+});
+
+it('preserves the existing native panel when a new module grant is denied', async () => {
+  const f = fixture();
+  const source = 'schedules' as MainPanelId;
+  f.selectPanel(source);
+  const changed = vi.fn();
+  f.subscribeLayout(changed);
+  f.authorize.mockResolvedValueOnce(null);
+  await expect(f.carrier.open(f.moduleId)).rejects.toThrow('unavailable');
+  expect(changed).not.toHaveBeenCalled();
+  expect(f.current()).toBe(source);
+});
+
+it('withdraws the shell synchronously and ignores a late authorization', async () => {
+  const f = fixture();
+  const caller = new AbortController();
+  const ready = Promise.withResolvers<void>();
+  f.observe.mockReturnValueOnce(ready.promise);
+  const opened = f.carrier.open(f.moduleId, undefined, caller.signal);
+  const failed = expect(opened).rejects.toThrow('unavailable');
+  await vi.waitFor(() => expect(f.observe).toHaveBeenCalledOnce());
+  expect(f.current()).toBeNull();
+  expect(f.ready()).toBe(false);
+  caller.abort();
+  expect(f.current()).toBeNull();
+  ready.resolve();
+  await failed;
   expect(f.current()).toBeNull();
 });
 

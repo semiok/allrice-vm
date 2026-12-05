@@ -3,7 +3,13 @@ import {
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
 import { bindEmployeeAntCollab } from './employee-ant-collab.js';
-import { createElement } from 'react';
+import { createElement, type ReactNode } from 'react';
+import {
+  createWorkbenchQueryDocument,
+  WorkbenchQueryProvider,
+  type WorkbenchQueryDocument,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
@@ -59,11 +65,29 @@ export interface EmployeeAccountSelection {
   subscribe(listener: () => void): () => void;
 }
 
+interface EmployeeAccountQueries {
+  /** Join the exact committed root and a server-verified module lifetime. */
+  openScope(
+    view: EmployeeAccountActiveRoot,
+    module: { moduleId: string; moduleRevision: number },
+    authority: AbortSignal,
+  ): WorkbenchQueryScope;
+}
+
+export interface EmployeeAccountQueryBinding {
+  readonly scope: WorkbenchQueryScope;
+  render(children: ReactNode): ReactNode;
+}
+
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
   readonly initial: DEntrySelectionInput;
   readonly loginSessionId?: string;
+  /** Retire this document on a successful logout of its exact login session. */
+  confirmLogout?(expectedSessionId: string): boolean;
+  /** Fences protected reads while the authenticated document is revalidating. */
+  queryReadAuthority?(): AbortSignal;
   readonly sidebar: Pick<
     EmployeeSidebarPort,
     'createEmployee' | 'management' | 'openArchive' | 'openEmployeeSettings'
@@ -113,6 +137,9 @@ export interface EmployeeAccountWorkbenchPort {
   onSelectionFocused?(
     selection: DEntrySelectionInput,
   ): Promise<void> | undefined;
+  subscribeFocusFailure?(
+    listener: (root: AccountWorkbenchRoot) => void,
+  ): () => void;
   isHostSelectionCurrent?(root: AccountWorkbenchRoot['target']): boolean;
   onSelectionCommitted?(
     selection: DEntrySelectionInput,
@@ -130,6 +157,27 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     allriceEmployeeAccountSelection: EmployeeAccountSelection;
   }
+}
+
+const documentQueries = new WeakMap<
+  EmployeeAccountWorkbenchPort,
+  WorkbenchQueryDocument
+>();
+
+function documentQueriesFor(port: EmployeeAccountWorkbenchPort) {
+  let queries = documentQueries.get(port);
+  if (!queries) {
+    queries = createWorkbenchQueryDocument(
+      {
+        documentGeneration: crypto.randomUUID(),
+        organizationId: port.principal.organizationId,
+        personId: port.principal.personId,
+      },
+      port.signal,
+    );
+    documentQueries.set(port, queries);
+  }
+  return queries;
 }
 
 export function bindEmployeeAccountWorkbench(
@@ -150,6 +198,7 @@ export function bindEmployeeAccountWorkbench(
     apply(native: Context) {
       const lifetime = new AbortController();
       const active = AbortSignal.any([lifetime.signal, port.signal]);
+      if (active.aborted) return;
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
       let selected: EmployeeAccountActiveRoot | null = null;
@@ -159,6 +208,7 @@ export function bindEmployeeAccountWorkbench(
         | {
             controller: AbortController;
             signal: AbortSignal;
+            preview?: DEntrySelectionInput;
             creating?: DEntrySelectionInput;
             creationReceipt?: Promise<string | undefined>;
           }
@@ -167,6 +217,13 @@ export function bindEmployeeAccountWorkbench(
       let withdrawn = false;
       let clearSelected: (() => void) | undefined;
       let committingSelection = false;
+      let selectionOrder = 0;
+      let pluginPreflight:
+        | {
+            employeeInstanceId: string;
+            preserveDuringWithdrawal(withdraw: () => void): void;
+          }
+        | undefined;
       const rootFor = (selection: DEntrySelectionInput) =>
         findAccountWorkbenchRoot(
           port.principal,
@@ -200,6 +257,56 @@ export function bindEmployeeAccountWorkbench(
           ? selected
           : null;
       };
+      const directoryReadAuthority = port.queryReadAuthority?.bind(port);
+      const queryDocument = directoryReadAuthority
+        ? documentQueriesFor(port)
+        : undefined;
+      const scopedReads = new WeakMap<
+        AbortSignal,
+        WeakMap<AbortSignal, { admitted: AbortSignal; lifetime: AbortSignal }>
+      >();
+      const queries: EmployeeAccountQueries | undefined =
+        queryDocument && directoryReadAuthority
+          ? {
+              openScope(view, module, authority) {
+                if (getSelected() !== view)
+                  throw new DOMException('Session unavailable', 'AbortError');
+                const admitted = directoryReadAuthority();
+                admitted.throwIfAborted();
+                let byGrant = scopedReads.get(view.signal);
+                if (!byGrant) {
+                  byGrant = new WeakMap();
+                  scopedReads.set(view.signal, byGrant);
+                }
+                let grant = byGrant.get(authority);
+                if (grant?.admitted !== admitted) {
+                  grant = {
+                    admitted,
+                    lifetime: AbortSignal.any([
+                      view.signal,
+                      authority,
+                      admitted,
+                    ]),
+                  };
+                  byGrant.set(authority, grant);
+                }
+                const target = view.root.target;
+                return queryDocument.openScope(
+                  {
+                    ...module,
+                    workspaceId: target.workspaceId,
+                    employeeInstanceId: target.employeeInstanceId,
+                    rootId: JSON.stringify([
+                      target.threadId,
+                      target.nativeWorkspaceId,
+                      target.nativeSessionId,
+                    ]),
+                  },
+                  grant.lifetime,
+                );
+              },
+            }
+          : undefined;
       const subscribe = (listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -212,6 +319,15 @@ export function bindEmployeeAccountWorkbench(
       function publish() {
         const workspace = port.getDirectory()?.workspace;
         const { sessions, nativeSessionIds } = sidebarStatus.getSnapshot();
+        const preview = request?.signal.aborted ? undefined : request?.preview;
+        const previewId =
+          preview &&
+          sessions.find(
+            (thread) =>
+              thread.id === preview.threadId &&
+              !thread.archivedAt &&
+              sessionEmployeeKey(thread) === preview.employeeInstanceId,
+          )?.id;
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
@@ -226,9 +342,10 @@ export function bindEmployeeAccountWorkbench(
                   workspace,
                   sessions,
                   activeId:
-                    selected && !selected.signal.aborted
+                    previewId ??
+                    (selected && !selected.signal.aborted
                       ? selected.root.target.threadId
-                      : '',
+                      : ''),
                   onSelectSession(threadId) {
                     const thread = sessions.find(
                       (thread) => thread.id === threadId,
@@ -280,18 +397,27 @@ export function bindEmployeeAccountWorkbench(
         ),
       );
       function withdrawCurrent(preservePanel = false) {
-        clearSelected?.();
-        selected = null;
-        withdrawn = true;
-        publish();
+        const withdraw = () => {
+          clearSelected?.();
+          selected = null;
+          withdrawn = true;
+          publish();
+          if (
+            active.aborted ||
+            (preservePanel &&
+              native.layout.panelInfo.getSnapshot().activePanelId !== null)
+          )
+            return;
+          native.layout.selectPanel(unavailable);
+        };
         if (
-          active.aborted ||
-          (preservePanel &&
-            native.layout.panelInfo.getSnapshot().activePanelId !== null)
+          selected &&
+          pluginPreflight &&
+          pluginPreflight.employeeInstanceId !==
+            selected.root.target.employeeInstanceId
         )
-          return;
-        native.layout.beginNavigation();
-        native.layout.selectPanel(unavailable);
+          pluginPreflight.preserveDuringWithdrawal(withdraw);
+        else withdraw();
       }
 
       function observeFocus(
@@ -313,6 +439,7 @@ export function bindEmployeeAccountWorkbench(
       function commit(
         root: AccountWorkbenchRoot,
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
+        current: () => boolean,
         authorized?: () => boolean,
       ) {
         if (
@@ -336,7 +463,7 @@ export function bindEmployeeAccountWorkbench(
         if (!id) return 'pending';
         if (authorized && !authorized()) return 'recheck';
         const confirmSelection = (signal: AbortSignal) => {
-          if (signal.aborted) return;
+          if (!current() || signal.aborted || activeRoot() !== root) return;
           const { workspaceId, employeeInstanceId, threadId } = root.target;
           const target = { workspaceId, employeeInstanceId, threadId };
           const acknowledgement =
@@ -388,7 +515,8 @@ export function bindEmployeeAccountWorkbench(
             native.uiWorkspace.openSession(id);
           } catch (reason) {
             clearNext();
-            ({ selected, clearSelected, withdrawn } = previous);
+            if (selected?.signal === signal)
+              ({ selected, clearSelected, withdrawn } = previous);
             throw reason;
           }
           try {
@@ -426,7 +554,11 @@ export function bindEmployeeAccountWorkbench(
           !request.signal.aborted
         )
           return;
+        const order = ++selectionOrder;
+        const replacedPreview = request?.preview && !request.signal.aborted;
         request?.controller.abort();
+        if (order !== selectionOrder || active.aborted || caller?.aborted)
+          return;
         const current = new AbortController();
         const signal = AbortSignal.any([
           active,
@@ -434,6 +566,7 @@ export function bindEmployeeAccountWorkbench(
           ...(caller ? [caller] : []),
           ...(initial ? [] : [native.layout.beginNavigation()]),
         ]);
+        if (order !== selectionOrder || signal.aborted) return;
         let finish!: (view: EmployeeAccountActiveRoot | null) => void;
         const completion = new Promise<EmployeeAccountActiveRoot | null>(
           (resolve) => {
@@ -449,6 +582,11 @@ export function bindEmployeeAccountWorkbench(
         request = {
           controller: current,
           signal,
+          ...(source === 'user' &&
+            !create &&
+            selection.threadId && {
+              preview: selection,
+            }),
           ...(create && {
             creating: selection,
             creationReceipt,
@@ -462,10 +600,19 @@ export function bindEmployeeAccountWorkbench(
         const retained =
           admission || source === 'restore' ? activeRoot() : null;
         let dispatched = false;
+        const currentIntent = () =>
+          order === selectionOrder && !active.aborted && !caller?.aborted;
         const cancel = () => {
           resolveCreation?.();
           if (committing) return;
           finish(null);
+          if (
+            !active.aborted &&
+            order === selectionOrder &&
+            request?.controller === current &&
+            request.preview
+          )
+            publish();
           if (!dispatched || !retained) return;
           dispatched = false;
           // The Host may have acknowledged the target in its own scope.
@@ -494,7 +641,7 @@ export function bindEmployeeAccountWorkbench(
           if (expectedRoot && root !== expectedRoot) return 'unavailable';
           committing = true;
           try {
-            const outcome = commit(root, source, authorized);
+            const outcome = commit(root, source, currentIntent, authorized);
             // Consume the grant even if the native catalog went back to pending.
             refreshed = false;
             if (outcome === 'recheck' && admission && !rechecking) {
@@ -506,7 +653,7 @@ export function bindEmployeeAccountWorkbench(
                   if (signal.aborted) return;
                   if (!allowed) return failed();
                   refreshed = true;
-                  open(root.target);
+                  open(root, true);
                 })
                 .catch(failed);
             }
@@ -515,9 +662,7 @@ export function bindEmployeeAccountWorkbench(
               // Opening the native session consumes the layout navigation.
               // A newer selection, closing the caller or revocation still wins.
               const currentView =
-                !active.aborted &&
-                !caller?.aborted &&
-                request?.controller === current
+                currentIntent() && request?.controller === current
                   ? getSelected()
                   : null;
               finish(currentView);
@@ -567,12 +712,17 @@ export function bindEmployeeAccountWorkbench(
           publish();
         };
         let unsubscribeOpen: (() => void) | undefined;
-        function open(target: DEntrySelectionInput) {
+        function open(admitted: AccountWorkbenchRoot, checkHost = false) {
           unsubscribeOpen?.();
           const tryOpen = () => {
             if (signal.aborted || committing || rechecking) return;
-            const root = rootFor(target);
-            if (!root) return failed();
+            const root = rootFor(admitted.target);
+            if (
+              root !== admitted ||
+              (checkHost &&
+                port.isHostSelectionCurrent?.(root.target) === false)
+            )
+              return failed();
             // Retaining a native root can synchronously publish the catalog.
             // The same listener must never retain again during that call.
             try {
@@ -605,11 +755,13 @@ export function bindEmployeeAccountWorkbench(
             }
             // Bootstrap already authorized the initial root.
             if (initial) {
-              open(selection);
+              open(root);
               return completion;
             }
             // Select on the Host so it republishes this root's catalog entries.
           }
+          if (request?.preview || replacedPreview) publish();
+          if (signal.aborted || !currentIntent()) return completion;
           dispatched = true;
           void port
             .openThread(selection, {
@@ -620,12 +772,15 @@ export function bindEmployeeAccountWorkbench(
               resolveCreation?.(threadId);
               if (signal.aborted) return;
               const target = { ...selection, threadId };
+              const root = rootFor(target);
               if (
                 (selection.threadId && threadId !== selection.threadId) ||
-                !rootFor(target)
+                !root
               )
                 return failed();
-              open(target);
+              // The wire receipt returns a business thread ID. Carry the
+              // admitted root object through waits for both native lists.
+              open(root, true);
             })
             .catch(failed);
         } catch {
@@ -640,15 +795,82 @@ export function bindEmployeeAccountWorkbench(
           employeeInstanceId,
         }: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
         signal: AbortSignal,
+        authorize: (signal: AbortSignal) => Promise<void>,
         admission?: EmployeePluginSelectionAdmission,
       ) {
         signal.throwIfAborted();
+        const preflight = new AbortController();
+        const preflightSignal = AbortSignal.any([
+          active,
+          signal,
+          preflight.signal,
+        ]);
+        let navigation = native.layout.beginNavigation();
+        const abandon = () => preflight.abort();
+        const intent = {
+          employeeInstanceId,
+          preserveDuringWithdrawal(withdraw: () => void) {
+            if (preflightSignal.aborted) return withdraw();
+            const order = selectionOrder;
+            // Hiding the retired root also consumes the native navigation.
+            // Keep this newer employee's click cancellable across that change.
+            navigation.removeEventListener('abort', abandon);
+            try {
+              withdraw();
+            } finally {
+              if (
+                pluginPreflight === intent &&
+                !preflightSignal.aborted &&
+                order === selectionOrder
+              ) {
+                if (navigation.aborted)
+                  navigation = native.layout.beginNavigation();
+                navigation.addEventListener('abort', abandon, { once: true });
+              } else abandon();
+            }
+          },
+        };
+        pluginPreflight = intent;
+        navigation.addEventListener('abort', abandon, { once: true });
+        try {
+          await authorize(preflightSignal);
+          if (preflightSignal.aborted) return;
+        } catch (error) {
+          if (preflightSignal.aborted) return;
+          throw error;
+        } finally {
+          navigation.removeEventListener('abort', abandon);
+          if (pluginPreflight === intent) pluginPreflight = undefined;
+        }
+
         const matches = (entry: EmployeeAccountActiveRoot | null | undefined) =>
           entry?.root.target.workspaceId === workspaceId &&
           entry.root.target.employeeInstanceId === employeeInstanceId;
         const focused = getSelected();
         const focusedEmployee = focused && matches(focused) ? focused : null;
         if (focusedEmployee && !admission) return { root: focusedEmployee };
+        if (focusedEmployee && admission) {
+          const order = selectionOrder;
+          const stillFocused = () =>
+            order === selectionOrder &&
+            !active.aborted &&
+            !signal.aborted &&
+            (!request || request.signal.aborted) &&
+            getSelected() === focusedEmployee &&
+            port.isHostSelectionCurrent?.(focusedEmployee.root.target) === true;
+          if (stillFocused()) {
+            if (
+              !admission.current() &&
+              !(await admission.refresh(
+                AbortSignal.any([signal, focusedEmployee.signal]),
+              ))
+            )
+              return null;
+            return stillFocused() && admission.current()
+              ? { root: focusedEmployee }
+              : null;
+          }
+        }
         const workspace = sidebarSnapshot?.tree.workspace;
         if (
           workspace?.workspaceId !== workspaceId ||
@@ -672,17 +894,29 @@ export function bindEmployeeAccountWorkbench(
         const next = getSelected();
         if (!next || !matches(next) || request?.controller !== choosing)
           return null;
+        const isCurrent = () =>
+          !active.aborted &&
+          request?.controller === choosing &&
+          getSelected() === next;
+        const rememberSelection = (replace: boolean) => {
+          if (isCurrent())
+            observeFocus(
+              next.root,
+              port.onSelectionCommitted?.(next.root.target, replace),
+            );
+        };
         const restore = () => {
           if (
-            !focused ||
             focused === next ||
-            focused.root.signal.aborted ||
-            active.aborted ||
-            request?.controller !== choosing ||
-            getSelected() !== next ||
+            !isCurrent() ||
             native.layout.panelInfo.getSnapshot().activePanelId !== null
           )
             return;
+          // The acknowledged target stays open if the earlier root is gone.
+          if (!focused || focused.root.signal.aborted) {
+            rememberSelection(true);
+            return;
+          }
           const { workspaceId, employeeInstanceId, threadId } =
             focused.root.target;
           void select(
@@ -699,21 +933,7 @@ export function bindEmployeeAccountWorkbench(
             restore,
             confirm: admission
               ? () => {
-                  if (
-                    signal.aborted ||
-                    request?.controller !== choosing ||
-                    getSelected() !== next
-                  )
-                    return;
-                  const { workspaceId, employeeInstanceId, threadId } =
-                    next.root.target;
-                  observeFocus(
-                    next.root,
-                    port.onSelectionCommitted?.(
-                      { workspaceId, employeeInstanceId, threadId },
-                      false,
-                    ),
-                  );
+                  if (!signal.aborted) rememberSelection(false);
                 }
               : undefined,
           };
@@ -734,6 +954,9 @@ export function bindEmployeeAccountWorkbench(
       });
       const offStatus = sidebarStatus.subscribe(publish);
       const offMounted = nativeSelection.subscribe(notify);
+      const offFailedFocus = port.subscribeFocusFailure?.((root) => {
+        if (activeRoot() === root) withdrawCurrent(true);
+      });
       const offPanel = native.layout.panelInfo.subscribe(() => {
         if (
           !active.aborted &&
@@ -752,6 +975,26 @@ export function bindEmployeeAccountWorkbench(
             : null;
         },
         readGrant: readEmployeePluginGrant,
+        ...(queries && {
+          openQueries(selection, grant, signal) {
+            const view = getSelected();
+            if (!view || view.signal !== selection.signal)
+              throw new DOMException('Session unavailable', 'AbortError');
+            const scope = queries.openScope(
+              view,
+              {
+                moduleId: grant.release.moduleId,
+                moduleRevision: grant.revision,
+              },
+              signal,
+            );
+            return {
+              scope,
+              render: (children) =>
+                createElement(WorkbenchQueryProvider, { scope, children }),
+            };
+          },
+        }),
       });
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
@@ -948,6 +1191,7 @@ export function bindEmployeeAccountWorkbench(
         offDirectory();
         offStatus();
         offMounted();
+        offFailedFocus?.();
         offPanel();
         clearSelected?.();
         selected = null;

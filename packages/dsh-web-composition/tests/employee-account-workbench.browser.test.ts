@@ -73,6 +73,7 @@ import {
 import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
+  accountSelectReceiptSchema,
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import {
@@ -200,7 +201,7 @@ browserCookie.get = () => accountCookie.getStore();
 
 type SlowSelectionEvent =
   | { kind: 'focus' }
-  | { kind: 'select-response'; status: number }
+  | { kind: 'select-response' | 'recheck-response'; status: number }
   | { kind: 'commit'; threadId: string }
   | { kind: 'read'; nativeSessionId: string }
   | { kind: 'read-response'; status: number };
@@ -3255,7 +3256,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   employeeInstanceId: target.employeeInstanceId,
                   title: '新会话',
                 },
-                { executionGeneration: '4.0' },
+                { executionGeneration: '4.0', sessionId: operationId },
               );
               const root = {
                 ...target,
@@ -3967,15 +3968,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!publish) throw Error('Missing account directory publisher');
             const snapshot = await readMentionDirectory();
             const roster = snapshot.workspace.employees;
+            const originalWorkspace = directory.workspace;
             const publishEmployees = (
               employees: AccountDirectory['workspace']['employees'],
-              writable = true,
-            ) =>
-              publish({
-                ...snapshot,
-                revision: ++directory.revision,
-                workspace: { ...snapshot.workspace, employees, writable },
-              });
+              writable: AccountDirectory['workspace']['writable'],
+            ) => {
+              // The PG title feed also publishes this directory. Keep both
+              // publishers on the same roster during the mention assertions.
+              directory.workspace = {
+                ...directory.workspace,
+                employees,
+                writable,
+              };
+              directory.revision++;
+              return publish(browserDirectory());
+            };
             const outdated = mentionMenu.getByRole('option', {
               name: '员工名单已更新',
               exact: true,
@@ -3993,6 +4000,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ({ instanceId }) =>
                     instanceId !== pendingB.employeeInstanceId,
                 ),
+                true,
               );
               await dataEmployee.waitFor({ state: 'hidden' });
               await outdated.waitFor();
@@ -4020,10 +4028,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 node.remove();
                 return effective;
               }, employeeColorPalette.orange.value);
-              await publishEmployees(recolored);
+              await publishEmployees(recolored, true);
               await expect.poll(() => background(swatch)).toBe(orange);
               await materials.and(highlighted).waitFor();
-              await publishEmployees(roster);
+              await publishEmployees(roster, true);
               await expect.poll(() => background(swatch)).toBe(originalColor);
               await page.keyboard.insertText('数据');
               await dataEmployee.hover();
@@ -4042,7 +4050,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                   : employee,
               );
-              await publishEmployees(renamed);
+              await publishEmployees(renamed, true);
               await employeeHeader(/数据分析新名字.*个工作/).waitFor();
               await dataEmployee.waitFor({ state: 'hidden' });
               const renamedEmployee = mentionMenu.getByRole('option', {
@@ -4071,7 +4079,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await mentionMenu.waitFor({ state: 'hidden' });
               expect(await mentionEditor.innerText()).toBe('@数据');
             } finally {
-              await publishEmployees(roster);
+              await publishEmployees(
+                originalWorkspace.employees,
+                originalWorkspace.writable,
+              );
             }
             await page.waitForFunction(
               () =>
@@ -7434,25 +7445,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await publishDirectory(browserDirectory());
               }
 
-              const stableSelection = await delayHostSelection(
-                pendingB.threadId,
+              await waitForFocusedRoot(pendingB);
+              const stableOpening = await holdBrandPanelOpening(
+                pendingB.employeeInstanceId,
               );
+              let stableSelects = 0;
+              const countStableSelect = (request: PlaywrightRequest) => {
+                if (request.method() === 'POST' && request.url() === selectUrl)
+                  stableSelects++;
+              };
+              page.on('request', countStableSelect);
               try {
                 await openDetails('数据分析');
                 await brandShortcut.click();
                 await waitForAccountFixture(
-                  'the same employee reselection',
-                  stableSelection.requested,
+                  'the same employee opening with its current Host receipt',
+                  stableOpening.requested,
                 );
+                expect(stableSelects).toBe(0);
                 expect(await brandWorkspace.isVisible()).toBe(false);
-                stableSelection.resume();
+                await draft.waitFor();
+                await stableOpening.release();
                 await brandWorkspace.waitFor();
+                expect(stableSelects).toBe(0);
                 await brandWorkspace
                   .getByRole('button', { name: '返回聊天' })
                   .click();
                 await draft.waitFor();
               } finally {
-                await stableSelection.close();
+                page.off('request', countStableSelect);
+                await stableOpening.release();
               }
 
               await page.setViewportSize({ width: 390, height: 900 });
@@ -9024,17 +9046,41 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request.url() === selectUrl &&
             typeof request.postDataJSON()?.operationId === 'string';
           const focusDispatched = Promise.withResolvers<void>();
-          const creationPersisted = Promise.withResolvers<void>();
+          const creationPersisted = Promise.withResolvers<number>();
+          const rechecked = Promise.withResolvers<number>();
+          const releaseRecheck = Promise.withResolvers<void>();
           void creationPersisted.promise.catch(() => {});
+          void rechecked.promise.catch(() => {});
           const holdCreation = async (route: Route) => {
-            if (!isCreation(route.request())) return route.fallback();
+            const request = route.request();
+            if (!isCreation(request)) {
+              const created = explicitCreates[0];
+              if (
+                !created ||
+                request.postDataJSON()?.selection?.threadId !== created.threadId
+              )
+                return route.fallback();
+              try {
+                const reply = await route.fetch();
+                rechecked.resolve(reply.status());
+                await releaseRecheck.promise;
+                await route.fulfill({ response: reply });
+              } catch (error) {
+                rechecked.reject(error);
+                await route.abort().catch(() => {});
+              }
+              return;
+            }
             try {
               const reply = await route.fetch();
               if (!reply.ok())
                 throw Error(
                   `Fixture new-session selection failed ${reply.status()} ${await reply.text()}`,
                 );
-              creationPersisted.resolve();
+              const { directory: receipt } = accountSelectReceiptSchema.parse(
+                await reply.json(),
+              );
+              creationPersisted.resolve(receipt.revision);
               // Keep Chromium on the old root across at least one renewal.
               await Promise.all([delay(2_200), focusDispatched.promise]);
               await route.fulfill({ response: reply });
@@ -9093,15 +9139,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             };
             window.fetch = async (input, init) => {
-              if (
-                input === selectPath &&
-                typeof init?.body === 'string' &&
-                typeof JSON.parse(init.body).operationId === 'string'
-              ) {
-                selecting = true;
-                const reply = await original(input, init);
-                events.push({ kind: 'select-response', status: reply.status });
-                return reply;
+              if (input === selectPath && typeof init?.body === 'string') {
+                const creating =
+                  typeof JSON.parse(init.body).operationId === 'string';
+                selecting ||= creating;
+                if (selecting) {
+                  const reply = await original(input, init);
+                  events.push({
+                    kind: creating ? 'select-response' : 'recheck-response',
+                    status: reply.status,
+                  });
+                  return reply;
+                }
               }
               if (
                 selecting &&
@@ -9135,6 +9184,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.evaluate(recordGuidePaints);
           const newDirectory = holdGuideDirectory(employeeInstanceId);
           const previousBottom = await composerBottom(page);
+          const previousUrl = page.url();
           const newSessionFrames = await recordComposerFrames(page);
           const releaseTeamRead = Promise.withResolvers<void>();
           let created: (typeof explicitCreates)[number];
@@ -9142,7 +9192,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page
               .getByRole('button', { name: /和 产品策划 开新会话/ })
               .click();
-            await waitForAccountFixture(
+            const receiptRevision = await waitForAccountFixture(
               'new-session creation',
               creationPersisted.promise,
             );
@@ -9154,6 +9204,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             expect(created.employeeInstanceId).toBe(employeeInstanceId);
             expect(created.threadId).not.toBe(threadId);
+            // Deliver the newer authoritative directory while the creation
+            // receipt is still held, then require exactly one root recheck.
+            if (!publishFixtureDirectory)
+              throw Error('Missing account mux publisher');
+            expect(directory.revision).toBeGreaterThanOrEqual(receiptRevision);
+            const snapshot = browserDirectory();
+            const projectedTitle = '已投影的新会话';
+            await publishFixtureDirectory({
+              ...snapshot,
+              revision: ++directory.revision,
+              workspace: {
+                ...snapshot.workspace,
+                sessions: snapshot.workspace.sessions.map((session) =>
+                  session.id === created.threadId
+                    ? { ...session, title: projectedTitle }
+                    : session,
+                ),
+              },
+            });
+            await page.waitForFunction(
+              ({ id, title }) =>
+                window.__ALLRICE_ACCOUNT_WORKBENCH__
+                  ?.getDirectory()
+                  ?.workspace.sessions.some(
+                    (session) => session.id === id && session.title === title,
+                  ),
+              { id: created.threadId, title: projectedTitle },
+            );
             await page.evaluate(() => {
               window.dispatchEvent(new Event('focus'));
               window.__a6SlowSelection!.events.push({ kind: 'focus' });
@@ -9164,6 +9242,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await reply.json()).toMatchObject({
               threadId: created.threadId,
             });
+            expect(
+              await waitForAccountFixture(
+                'new-session recheck',
+                rechecked.promise,
+              ),
+            ).toBe(200);
+            expect(page.url()).toBe(previousUrl);
+            expect(await editor(pendingB).isVisible()).toBe(true);
+            expect(await editor(created).count()).toBe(0);
+            expect(
+              await page.evaluate(() => window.__a6Observed?.inspect()),
+            ).toMatchObject({
+              active: pendingB.nativeSessionId,
+              account: pendingB.threadId,
+            });
+            releaseRecheck.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
@@ -9219,6 +9313,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           } finally {
             focusDispatched.resolve();
+            releaseRecheck.resolve();
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
             newDirectory.release();
@@ -9242,6 +9337,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(selectionEvents).toEqual([
             { kind: 'focus' },
             { kind: 'select-response', status: 200 },
+            { kind: 'recheck-response', status: 200 },
             { kind: 'commit', threadId: created.threadId },
             { kind: 'read', nativeSessionId: created.nativeSessionId },
             { kind: 'read-response', status: 200 },
@@ -9254,7 +9350,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await composerTeamState(true).waitFor();
           await clickComposerAndWaitForSave(false);
           expect(selections).toEqual([
-            expect.objectContaining({ operationId: expect.any(String) }),
+            {
+              accountId: state.bootstrap.accountId,
+              selection: { workspaceId, employeeInstanceId },
+              operationId: created.threadId,
+            },
+            {
+              accountId: state.bootstrap.accountId,
+              selection: {
+                workspaceId,
+                employeeInstanceId,
+                threadId: created.threadId,
+              },
+            },
           ]);
           expect(await guestSessions()).toEqual(
             [...originalGuestSessions, created.nativeSessionId].sort(),
