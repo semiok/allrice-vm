@@ -81,8 +81,6 @@ function TeamTaskGuide({
           <div className={styles.teamSwitch}>
             <span>团队任务</span>
             <Switch
-              nativeButton
-              render={<button type="button" />}
               checked={enabled}
               disabled={state.enabled === undefined || state.busy || working}
               label="团队任务"
