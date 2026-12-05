@@ -19,7 +19,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BenchError, check } from '../contracts.ts';
 import { syntheticCodexCredentials } from '../native-dsh.ts';
-import { repository } from '../owner.ts';
+import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
 import { resolveServiceBuildSource } from '../../dev-release/prepare-identity-root.mjs';
@@ -746,7 +746,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         ).stdout
       );
     },
-    async restart(signal) {
+    async restart(signal, observe) {
       const { readMicrosandboxJobInspection, readMicrosandboxJobExit } =
         await import(
           pathToFileURL(
@@ -755,16 +755,32 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         );
       const current = async (active) =>
         JSON.parse((await db('owned-job', active)).stdout);
-      const before = await current(signal);
       const validJob = (row) =>
         row &&
         /^[\w-]{1,160}$/u.test(row.jobId) &&
+        /^[0-9a-f-]{36}$/u.test(row.vmId) &&
         /^[0-9a-f-]{36}$/u.test(row.generation);
-      check(validJob(before), 'm1-restart-job-unconfirmed');
-      const guest = await ownedGuest(config, before.vmId, signal);
-      check(
-        guest && (await guest.inspect()) === 'running',
-        'm1-restart-guest-unconfirmed',
+      const before = await restartStep(
+        observe,
+        'old-job',
+        async () => {
+          const job = await current(signal);
+          check(validJob(job), 'm1-restart-job-unconfirmed');
+          return job;
+        },
+        (job) => job,
+      );
+      const guest = await restartStep(
+        observe,
+        'old-guest-inspect',
+        async () => {
+          const owned = await ownedGuest(config, before.vmId, signal);
+          check(
+            owned && (await owned.inspect()) === 'running',
+            'm1-restart-guest-unconfirmed',
+          );
+          return owned;
+        },
       );
       const inspect = async (target, jobId) =>
         readMicrosandboxJobInspection(
@@ -780,46 +796,101 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           ).stdout,
           jobId,
         );
-      const old = await inspect(guest, before.jobId);
-      check(old.state === 'running', 'm1-restart-job-unconfirmed');
-      // Retire the isolated native DSH process, keeping its VM and storage.
-      // Let the Worker reconcile the exact exited job and start its successor.
+      const jobEvidence = ({ pid, runtimeBootId }) => ({ pid, runtimeBootId });
+      const old = await restartStep(
+        observe,
+        'old-job-inspect',
+        async () => {
+          const job = await inspect(guest, before.jobId);
+          check(job.state === 'running', 'm1-restart-job-unconfirmed');
+          return job;
+        },
+        jobEvidence,
+      );
+      // Retire only the isolated DSH process. The same VM and disk stay up.
       const started = performance.now();
-      await guest.invoke('kill', guest.name, '--job', before.jobId);
-      const wait = await guest
-        .invoke('wait', guest.name, '--job', before.jobId, '--format', 'json')
-        .catch((error) => {
-          if (typeof error.code === 'number' && error.stdout)
-            return { stdout: error.stdout };
-          throw error;
-        });
-      const exit = readMicrosandboxJobExit(wait.stdout);
-      check(!exit.timedOut, 'm1-restart-job-join-unconfirmed');
-      return async (active, readyAtMs) => {
-        const after = await current(active);
-        check(
-          validJob(after) &&
-            after.vmId === before.vmId &&
-            after.jobId !== before.jobId &&
-            after.generation !== before.generation,
-          'm1-restart-successor-unconfirmed',
+      await restartStep(observe, 'kill', () =>
+        guest.invoke('kill', guest.name, '--job', before.jobId),
+      );
+      const exit = await restartStep(
+        observe,
+        'wait-exit',
+        async () => {
+          const waited = await guest
+            .invoke(
+              'wait',
+              guest.name,
+              '--job',
+              before.jobId,
+              '--format',
+              'json',
+            )
+            .catch((error) => {
+              if (typeof error.code === 'number' && error.stdout)
+                return { stdout: error.stdout };
+              throw error;
+            });
+          const exit = readMicrosandboxJobExit(waited.stdout);
+          check(!exit.timedOut, 'm1-restart-job-join-unconfirmed');
+          return exit;
+        },
+        ({ exitCode }) => ({ exitCode }),
+      );
+      return async (active) => {
+        const after = await restartStep(
+          observe,
+          'new-job',
+          async () => {
+            // Browser navigation can wake the workbench. Observe the PG
+            // successor in parallel so browser failures cannot hide it.
+            for (;;) {
+              active.throwIfAborted();
+              const row = await current(active);
+              if (row) {
+                check(
+                  validJob(row) && row.vmId === before.vmId,
+                  'm1-restart-guest-unconfirmed',
+                );
+                if (
+                  row.jobId !== before.jobId &&
+                  row.generation !== before.generation
+                )
+                  return row;
+              }
+              await delay(750, undefined, { signal: active });
+            }
+          },
+          (job) => job,
         );
-        const retained = await ownedGuest(config, after.vmId, active);
-        check(retained, 'm1-restart-guest-unconfirmed');
-        const replacement = await inspect(retained, after.jobId);
-        check(
-          replacement.state === 'running' &&
-            replacement.runtimeBootId === old.runtimeBootId,
-          'm1-restart-successor-unconfirmed',
+        const replacement = await restartStep(
+          observe,
+          'new-job-inspect',
+          async () => {
+            const retained = await ownedGuest(config, after.vmId, active);
+            check(retained, 'm1-restart-guest-unconfirmed');
+            const job = await inspect(retained, after.jobId);
+            await observe('new-job-boot', 'end', jobEvidence(job));
+            check(
+              job.state === 'running' &&
+                job.runtimeBootId === old.runtimeBootId,
+              'm1-restart-successor-unconfirmed',
+            );
+            return job;
+          },
+          jobEvidence,
         );
         return {
           target: 'guest-dsh',
           stoppedJobId: before.jobId,
           startedJobId: after.jobId,
+          stoppedGeneration: before.generation,
+          startedGeneration: after.generation,
+          vmId: after.vmId,
+          runtimeBootId: replacement.runtimeBootId,
           stoppedPid: old.pid,
           startedPid: replacement.pid,
           exitCode: exit.exitCode,
-          elapsedMs: readyAtMs - started,
+          elapsedMs: performance.now() - started,
         };
       };
     },

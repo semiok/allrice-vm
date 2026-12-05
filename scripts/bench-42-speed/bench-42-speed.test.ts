@@ -16,6 +16,7 @@ import {
   pairedCsv,
   pairSamples,
   report,
+  summary,
 } from './bench-42-report.ts';
 import type { PgWindow, Sample } from './bench-42-report.ts';
 import {
@@ -33,6 +34,7 @@ import {
   guestEvents,
   guestFrameBounds,
   pgLockEvents,
+  postgresAttribution,
   segmentedTraces,
   traceSummary,
 } from './trace-report.ts';
@@ -986,6 +988,137 @@ it('prices absolute and paired schedule latency independently', () => {
   ).toMatchObject({
     engines: { allrice: { n: 0, missing: 1 } },
     delta: { n: 0 },
+  });
+});
+
+it('gates the paired schedule creation median separately at 500 ms', () => {
+  const opts = optionsFrom([
+    ...args,
+    '--case',
+    'schedule-create',
+    '--runs',
+    '2',
+    '--warmup',
+    '0',
+  ]);
+  const task = scheduledRecord();
+  const samples = (delta: number) =>
+    [0, 1]
+      .flatMap((i) => [run('native-dsh', i, 300), run('allrice', i, 500)])
+      .map((sample) => ({
+        ...sample,
+        schedule: {
+          receiptBound: true as const,
+          receipt: {
+            ...task,
+            elapsedMs: 1000 + (sample.engine === 'allrice' ? delta : 0),
+            toolCallId: 'proof',
+          },
+          paintedMs: 2000,
+          reconnected: readTask(60),
+          restarted: readTask(60),
+        },
+      }));
+  const gate = report(opts, samples(501), [], true);
+  expect(gate.groups[0]?.schedule?.[0]).toMatchObject({
+    endpoint: 'toolResult',
+    delta: { p50: 501, p95: 501 },
+    p95State: 'pass',
+    deltaP50State: 'fail',
+    state: 'fail',
+  });
+  expect(summary(gate, opts, 'test')).toContain('501.000 · fail');
+  expect(
+    report(opts, samples(500), [], true).groups[0]?.schedule?.[0],
+  ).toMatchObject({
+    deltaP50LimitMs: 500,
+    deltaP50State: 'pass',
+    state: 'pass',
+  });
+});
+
+it('attributes observed SQL by physical connection even when a backend PID is reused', () => {
+  const rows = postgresAttribution(
+    [
+      {
+        stage: 'pg.physical_open',
+        atMonoMs: 100,
+        workerPid: 1,
+        connectionId: 1,
+        backendPid: 7,
+        purpose: 'account-host-default-proof',
+        factoryStack: ['packages/person-vm/dist/store.js:20:5'],
+      },
+      {
+        stage: 'pg.sql_ready',
+        atMonoMs: 120,
+        workerPid: 1,
+        connectionId: 1,
+        backendPid: 7,
+      },
+      {
+        stage: 'pg.physical_close',
+        atMonoMs: 130,
+        workerPid: 1,
+        connectionId: 1,
+        backendPid: 7,
+        reason: 'client-end',
+      },
+      {
+        stage: 'pg.physical_open',
+        atMonoMs: 140,
+        workerPid: 1,
+        connectionId: 2,
+        backendPid: 7,
+        purpose: 'short-read-pool',
+      },
+      {
+        stage: 'pg.sql_ready',
+        atMonoMs: 150,
+        workerPid: 1,
+        connectionId: 2,
+        backendPid: 7,
+      },
+      {
+        stage: 'pg.short_read_acquire',
+        atMonoMs: 160,
+        workerPid: 1,
+        startedMonoMs: 149,
+        queued: true,
+        outcome: 'ok',
+      },
+      { stage: 'pg.short_read_retire', atMonoMs: 171, workerPid: 1 },
+    ],
+    [
+      {
+        engine: 'allrice',
+        phase: 'measure',
+        concurrency: 1,
+        width: 1,
+        before: 0,
+        opened: 2,
+        closed: 1,
+        after: 1,
+        physical: 2,
+        peak: 1,
+        fromMonoMs: 99,
+        toMonoMs: 175,
+      },
+    ],
+  );
+  expect(rows[0]).toMatchObject({
+    workerPhysical: 2,
+    sources: [
+      {
+        purpose: 'account-host-default-proof',
+        opened: 1,
+        closed: 1,
+        singleSql: 1,
+        closeReasons: { 'client-end': 1 },
+      },
+      { purpose: 'short-read-pool', opened: 1, closed: 0, singleSql: 0 },
+    ],
+    shortRead: { acquired: 1, queued: 1, retired: 1, waitMs: { p50: 11 } },
   });
 });
 

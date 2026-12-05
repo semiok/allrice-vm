@@ -32,7 +32,8 @@ import {
   type ScheduleReceipt,
 } from './schedule.ts';
 import type { BrowserMarks, PreparationEvidence } from './bench-42-report.ts';
-import type { Target } from './owner.ts';
+import { restartStep } from './owner.ts';
+import type { RestartObserver, Target } from './owner.ts';
 import { monoMs } from './bench-42-provider-fixture.ts';
 import { cleanEnv, launch } from './sandbox.ts';
 
@@ -609,6 +610,7 @@ export async function openLane(
   signal: AbortSignal,
   onUnexpectedPrompt: () => void,
   openingSignal: AbortSignal = signal,
+  observeRestart?: RestartObserver,
 ) {
   const origin = loopbackOrigin(target.origin);
   const creation = AbortSignal.any([
@@ -636,26 +638,29 @@ export async function openLane(
       openingSignal,
       AbortSignal.timeout(120_000),
     ]);
-    const { page, wire } = await withBrowserDeadline(
-      cancel,
-      startup,
-      async () => {
-        await context.addInitScript({ content: paintProbe });
-        const page = await context.newPage();
-        page.setDefaultTimeout(15_000);
-        page.setDefaultNavigationTimeout(90_000);
-        const cdp = await context.newCDPSession(page);
-        const wire = watchWire(page, cdp, engine, origin, onUnexpectedPrompt);
-        await cdp.send('Network.enable', { maxPostDataSize: 16_384 });
-        await page.bringToFront();
-        await target.open(page, startup);
-        return { page, wire };
-      },
+    const { page, wire } = await restartStep(
+      observeRestart,
+      'browser-navigation',
+      () =>
+        withBrowserDeadline(cancel, startup, async () => {
+          await context.addInitScript({ content: paintProbe });
+          const page = await context.newPage();
+          page.setDefaultTimeout(15_000);
+          page.setDefaultNavigationTimeout(90_000);
+          const cdp = await context.newCDPSession(page);
+          const wire = watchWire(page, cdp, engine, origin, onUnexpectedPrompt);
+          await cdp.send('Network.enable', { maxPostDataSize: 16_384 });
+          await page.bringToFront();
+          await target.open(page, startup);
+          return { page, wire };
+        }),
     );
     check(new URL(page.url()).origin === origin, 'browser-origin-mismatch');
     const input = page.locator(editable + ':visible');
-    await withBrowserDeadline(cancel, openingSignal, () =>
-      input.waitFor({ state: 'visible', timeout: 240_000 }),
+    await restartStep(observeRestart, 'browser-editor', () =>
+      withBrowserDeadline(cancel, openingSignal, () =>
+        input.waitFor({ state: 'visible', timeout: 240_000 }),
+      ),
     );
     const currentSession = async () => {
       const sessions = await input.evaluateAll((nodes) =>
@@ -680,11 +685,16 @@ export async function openLane(
         await delay(35, undefined, { signal: connected });
       }
     }
-    let session = await followedSession();
+    let session = await restartStep(
+      observeRestart,
+      'browser-ws',
+      followedSession,
+    );
     let used = false;
     let scheduleBinding: ReturnType<Page['exposeBinding']> | undefined;
     let scheduleBatch:
-      { id: string; receive(mark: ScheduleBrowserMark): void } | undefined;
+      | { id: string; receive(mark: ScheduleBrowserMark): void | Promise<void> }
+      | undefined;
     return {
       page,
       context,
@@ -696,6 +706,7 @@ export async function openLane(
       async readSchedules(
         requests: readonly { session: string; receipt?: ScheduleReceipt }[],
         timeoutMs: number,
+        observeFirstDispatch?: (startedEpochMs: number) => Promise<void>,
       ) {
         const scope = wire.account(session);
         const accountId = scope?.get('accountId');
@@ -720,8 +731,12 @@ export async function openLane(
         scheduleBatch = {
           id,
           receive(mark) {
-            if (mark.kind === 'dispatch') dispatch = mark;
-            else if (mark.kind === 'failure') errors.set(mark.index, mark.read);
+            if (mark.kind === 'dispatch') {
+              dispatch = mark;
+              if (mark.starts[0] !== undefined)
+                return observeFirstDispatch?.(mark.starts[0]);
+            } else if (mark.kind === 'failure')
+              errors.set(mark.index, mark.read);
             else settled.set(mark.index, mark.read);
           },
         };
@@ -740,7 +755,7 @@ export async function openLane(
                     frame === page.mainFrame() &&
                     scheduleBatch?.id === batchId
                   )
-                    scheduleBatch.receive(mark);
+                    return scheduleBatch.receive(mark);
                 },
               )),
           );

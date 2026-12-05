@@ -2,7 +2,7 @@ import { realpath, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page } from '../../apps/web/node_modules/playwright-core';
-import { check, loopbackOrigin } from './contracts.ts';
+import { check, failureCode, loopbackOrigin } from './contracts.ts';
 import type { Engine, Probe } from './contracts.ts';
 import type { ProviderFixture } from './bench-42-provider-fixture.ts';
 import type { RuntimeIdentity } from './runtime-identity.ts';
@@ -42,14 +42,39 @@ export type Owner = {
   };
   target(engine: Engine): Promise<Target>;
   collectGuestTrace(signal: AbortSignal): Promise<string>;
-  restart(signal: AbortSignal): Promise<ConfirmRestart>;
+  restart(
+    signal: AbortSignal,
+    observe: RestartObserver,
+  ): Promise<ConfirmRestart>;
   close(signal: AbortSignal): Promise<{ runId: string; released: true }>;
 };
 
-export type ConfirmRestart = (
-  signal: AbortSignal,
-  readyAtMs: number,
-) => Promise<Restart>;
+export type ConfirmRestart = (signal: AbortSignal) => Promise<Restart>;
+export type RestartObserver = (
+  step: string,
+  phase: 'start' | 'end' | 'error',
+  fields?: Record<string, string | number | boolean | undefined>,
+) => Promise<void>;
+
+export async function restartStep<T>(
+  observe: RestartObserver | undefined,
+  step: string,
+  work: () => Promise<T>,
+  evidence?: (value: T) => Parameters<RestartObserver>[2],
+) {
+  if (!observe) return work();
+  await observe(step, 'start');
+  let value: T;
+  try {
+    value = await work();
+  } catch (error) {
+    await observe(step, 'error', { failure: failureCode(error) });
+    throw error;
+  }
+  await observe(step, 'end', evidence?.(value));
+  return value;
+}
+
 export type Restart = {
   target: 'guest-dsh' | 'native-dsh';
   stoppedPid: number;
@@ -57,6 +82,10 @@ export type Restart = {
   elapsedMs: number;
   stoppedJobId?: string;
   startedJobId?: string;
+  stoppedGeneration?: string;
+  startedGeneration?: string;
+  vmId?: string;
+  runtimeBootId?: string;
   exitCode?: number;
 };
 

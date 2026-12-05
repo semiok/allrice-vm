@@ -1,5 +1,5 @@
 import { distribution } from './bench-42-report.ts';
-import type { Sample } from './bench-42-report.ts';
+import type { PgWindow, Sample } from './bench-42-report.ts';
 import type { Probe } from './contracts.ts';
 import { check } from './contracts.ts';
 
@@ -17,6 +17,7 @@ export type WorkerEvent = {
   stage: string;
   atMonoMs: number;
   workerPid: number;
+  seq?: number;
   requestKey?: string;
   sessionKey?: string;
   nativeCallKey?: string;
@@ -27,13 +28,111 @@ export type WorkerEvent = {
   code?: string;
   errorType?: string;
   backendPid?: number;
+  connectionId?: number;
+  purpose?: string;
+  factoryStack?: string[];
+  reason?: string;
+  queued?: boolean;
+  outcome?: string;
+  durationMs?: number;
+  ok?: boolean;
   enqueuedMonoMs?: number;
   startedMonoMs?: number;
   windowStart?: number;
   p95Ms?: number;
   maxMs?: number;
   count?: number;
+  expectedSamples?: number;
+  missedSamples?: number;
+  missedWindows?: number;
+  timerDriftMs?: number;
 };
+
+export function postgresAttribution(
+  worker: WorkerEvent[],
+  windows: PgWindow[],
+) {
+  const connection = ({ connectionId, workerPid }: WorkerEvent) =>
+    connectionId === undefined ? undefined : workerPid + ':' + connectionId;
+  const opened = worker.filter(({ stage }) => stage === 'pg.physical_open');
+  const closes = index(
+    worker.filter(({ stage }) => stage === 'pg.physical_close'),
+    connection,
+  );
+  const queries = index(
+    worker.filter(({ stage }) => stage === 'pg.sql_ready'),
+    connection,
+  );
+  return windows.map((window) => {
+    const within = ({ atMonoMs }: WorkerEvent) =>
+      atMonoMs >= (window.fromMonoMs ?? Infinity) &&
+      atMonoMs <= (window.toMonoMs ?? -Infinity);
+    const measured = opened.filter(within);
+    const sources = new Map<
+      string,
+      {
+        purpose: string;
+        factoryStack: string[];
+        opened: number;
+        closed: number;
+        singleSql: number;
+        closeReasons: Record<string, number>;
+      }
+    >();
+    for (const event of measured) {
+      const purpose = event.purpose ?? 'unattributed';
+      const factoryStack = event.factoryStack ?? [];
+      const id = JSON.stringify([purpose, factoryStack]);
+      const group = sources.get(id) ?? {
+        purpose,
+        factoryStack,
+        opened: 0,
+        closed: 0,
+        singleSql: 0,
+        closeReasons: {},
+      };
+      const closed = closes(connection(event))[0];
+      group.opened++;
+      if (closed) {
+        group.closed++;
+        if (queries(connection(event)).length === 1) group.singleSql++;
+        const reason = closed.reason ?? 'unobserved';
+        group.closeReasons[reason] = (group.closeReasons[reason] ?? 0) + 1;
+      }
+      sources.set(id, group);
+    }
+    const acquisitions = worker.filter(
+      (event) => event.stage === 'pg.short_read_acquire' && within(event),
+    );
+    return {
+      phase: window.phase,
+      concurrency: window.concurrency,
+      width: window.width,
+      fromMonoMs: window.fromMonoMs,
+      toMonoMs: window.toMonoMs,
+      pgLogPhysical: window.physical,
+      workerPhysical: measured.length,
+      shortRead: {
+        acquired: acquisitions.filter(({ outcome }) => outcome === 'ok').length,
+        queued: acquisitions.filter(({ queued }) => queued).length,
+        rejected: acquisitions.filter(({ outcome }) => outcome !== 'ok').length,
+        waitMs: distribution(
+          acquisitions.flatMap((event) =>
+            event.queued
+              ? (difference(event.startedMonoMs, event.atMonoMs) ?? [])
+              : [],
+          ),
+        ),
+        retired: worker.filter(
+          (event) => event.stage === 'pg.short_read_retire' && within(event),
+        ).length,
+      },
+      sources: [...sources.values()].sort(
+        (a, b) => b.singleSql - a.singleSql || b.opened - a.opened,
+      ),
+    };
+  });
+}
 
 type GuestEvent = {
   stage: 'guest.stream_fetch' | 'guest.frame';
@@ -193,6 +292,10 @@ export function segmentedTraces(
     (event) => event.requestId,
   );
   const loops = worker.filter((event) => event.stage === 'worker.event_loop');
+  const seals = index(
+    worker.filter(({ stage }) => stage === 'gateway.seal_branch'),
+    (event) => event.nativeCallKey,
+  );
   const attempts = index(worker, (event) => event.referenceAttemptKey);
   const queries = index(
     worker.filter((event) => event.stage === 'pg.sql_ready'),
@@ -511,6 +614,12 @@ export function segmentedTraces(
       acceptedAttempts: sample.provider.length,
       timelines,
       failures,
+      gatewayTiming: [...stages]
+        .filter((event) => event.stage === 'gateway.timing')
+        .map((event) => ({
+          ...event,
+          sealBranch: seals(event.nativeCallKey)[0]?.kind,
+        })),
       postgres: {
         checkoutMs: distribution(
           [...stages].flatMap((event) =>
@@ -578,6 +687,7 @@ export function traceSummary(
   traces: ReturnType<typeof segmentedTraces>,
   probe: Probe,
   guestReadFailure?: string,
+  postgres: ReturnType<typeof postgresAttribution> = [],
 ) {
   type Timeline = (typeof traces.rows)[number]['timelines'][number];
   const measured = traces.rows.filter((row) => row.phase === 'measure');
@@ -615,6 +725,18 @@ export function traceSummary(
     ['Worker 终态 join → 浏览器原生终帧', (row) => row.terminalJoinToBrowserMs],
     ['EOF → 浏览器原生终帧', (row) => row.eofToNativeTerminalBrowserMs],
   ];
+  const gatewayTiming = measured.flatMap((row) => row.gatewayTiming);
+  const gatewayGroups = index(
+    gatewayTiming,
+    (event) => (event.sealBranch ?? 'unobserved') + ' | ' + event.kind,
+  );
+  const timingKeys = [
+    ...new Set(
+      gatewayTiming.map(
+        (event) => (event.sealBranch ?? 'unobserved') + ' | ' + event.kind,
+      ),
+    ),
+  ].sort();
   return [
     '# B0 分段观测',
     '',
@@ -635,5 +757,68 @@ export function traceSummary(
     '',
     'Guest 使用独立单调时钟。转发段使用相同 reference 的发送和接收顺序给出上下界。Worker 事件循环窗口与测量重叠时列出，窗口统计由同一 Worker 共享。PG 锁日志仅按唯一 backend PID 与 SQL 在途区间归属，歧义单列。',
     '',
+    '## Wave-2b Gateway 时延',
+    '',
+    ...(timingKeys.length
+      ? [
+          '| Seal 分支 | 阶段 | 成功 / 总数 | P50 / P95（ms） |',
+          '| --- | --- | --- | --- |',
+          ...timingKeys.map((group) => {
+            const events = gatewayGroups(group);
+            const stats = distribution(
+              events
+                .filter(({ ok }) => ok)
+                .flatMap(({ durationMs }) => durationMs ?? []),
+            );
+            return (
+              '| ' +
+              group +
+              ' | ' +
+              stats.n +
+              ' / ' +
+              events.length +
+              ' | ' +
+              fmt(stats.p50) +
+              ' / ' +
+              fmt(stats.p95) +
+              ' |'
+            );
+          }),
+        ]
+      : ['测量样本未收到 Gateway 计时事件。']),
+    '',
+    ...(probe === 'heavy' && postgres.length
+      ? [
+          '## 物理 PG 连接调用方',
+          '',
+          '按测量窗口内新建连接排行。单次 SQL 只计已观测关闭且全生命周期恰有一次驱动 SQL 回执的连接。PG 服务端总数还含夹具及 Web 进程。',
+          '',
+          '| 并发 / 宽度 | 用途 | 工厂调用栈 | Worker 新连 | 单次 SQL | 已观测关闭 |',
+          '| --- | --- | --- | --- | --- | --- |',
+          ...postgres
+            .filter(({ phase }) => phase === 'measure')
+            .flatMap((window) =>
+              window.sources.slice(0, 10).map(
+                (source) =>
+                  '| ' +
+                  [
+                    window.concurrency + ' / ' + window.width,
+                    source.purpose,
+                    source.factoryStack
+                      .slice(0, 4)
+                      .map((frame) => '`' + frame + '`')
+                      .join('<br>') || '—',
+                    source.opened,
+                    source.singleSql,
+                    source.closed,
+                  ].join(' | ') +
+                  ' |',
+              ),
+            ),
+          '',
+          '各窗口物理建连总数、完整排行、关闭原因与短读池排队和退役见 pg-attribution.json。',
+          '',
+        ]
+      : []),
   ].join('\n');
 }

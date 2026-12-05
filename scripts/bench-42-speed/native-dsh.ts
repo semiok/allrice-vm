@@ -214,11 +214,12 @@ export async function nativeDsh(
         stoppedPid && startedPid && startedPid !== stoppedPid,
         'native-restart-unconfirmed',
       );
-      return async (_signal: AbortSignal, readyAtMs: number) => ({
+      const elapsedMs = performance.now() - started;
+      return async () => ({
         target: 'native-dsh' as const,
         stoppedPid,
         startedPid,
-        elapsedMs: readyAtMs - started,
+        elapsedMs,
       });
     },
   };

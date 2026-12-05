@@ -60,7 +60,12 @@ import {
 import type { Engine, Options, Slot } from './contracts.ts';
 import { nativeDsh } from './native-dsh.ts';
 import { repository, wireEnvironment, wireLog } from './owner.ts';
-import type { ConfirmRestart, Owner, OwnerInput } from './owner.ts';
+import type {
+  ConfirmRestart,
+  Owner,
+  OwnerInput,
+  RestartObserver,
+} from './owner.ts';
 import { startPostgres } from './postgres.ts';
 import type { BenchPostgres } from './postgres.ts';
 import { exec } from './sandbox.ts';
@@ -70,10 +75,12 @@ import type { ScheduleRead } from './schedule.ts';
 import {
   guestEvents,
   pgLockEvents,
+  postgresAttribution,
   segmentedTraces,
   traceSummary,
 } from './trace-report.ts';
 import type { ClockBridge, WireEvent, WorkerEvent } from './trace-report.ts';
+import { completeTrace } from './trace-writer.mjs';
 
 const help = [
   'bench-42-speed.ts --out <new absolute directory> [--engine paired|native-dsh|allrice]',
@@ -570,6 +577,7 @@ async function run(options: Options, signal: AbortSignal) {
   const wireTrace: WireEvent[] = [];
   const clocks = new Map<string, ClockBridge>([['run', clockBridge()]]);
   let workerTrace: WorkerEvent[] = [];
+  let traceReceipt: unknown;
   let guestTrace: ReturnType<typeof guestEvents> = [];
   let lockTrace: ReturnType<typeof pgLockEvents> = [];
   let guestTraceFailure: string | undefined;
@@ -630,16 +638,21 @@ async function run(options: Options, signal: AbortSignal) {
     await save('first-failure.json', JSON.stringify(failure, null, 2) + '\n');
   };
   let phaseStart:
-    | { concurrency: number; width: number; phase: Slot['phase']; log: string }
+    | {
+        concurrency: number;
+        width: number;
+        phase: Slot['phase'];
+        log: string;
+        fromMonoMs: number;
+      }
     | undefined;
   const endPhase = async () => {
     if (!database || !phaseStart) return;
-    const { concurrency, width, phase, log } = phaseStart;
+    const { log, ...window } = phaseStart;
     pg.push({
-      concurrency,
-      width,
-      phase,
+      ...window,
       engine: 'allrice',
+      toMonoMs: monoMs(),
       ...database.connections(log, await database.logSnapshot()),
     });
     phaseStart = undefined;
@@ -793,11 +806,13 @@ async function run(options: Options, signal: AbortSignal) {
         });
       }
       if (database && !phaseStart) {
+        const log = await database.logSnapshot();
         phaseStart = {
           concurrency: batch.concurrency,
           width: batch.width,
           phase,
-          log: await database.logSnapshot(),
+          fromMonoMs: monoMs(),
+          log,
         };
       }
       for (const slot of batch.slots)
@@ -926,9 +941,23 @@ async function run(options: Options, signal: AbortSignal) {
       for (const stage of ['reconnected', 'restarted'] as const) {
         const replay = new Map<Engine, Lane>();
         const unavailable = new Map<Engine, string>();
+        const firstReads = new Set<Engine>();
+        const observe = (engine: Engine): RestartObserver | undefined =>
+          stage === 'restarted'
+            ? (step, phase, fields) =>
+                append('schedule-restart-steps.jsonl', [
+                  {
+                    engine,
+                    step,
+                    phase,
+                    atMonoMs: monoMs(),
+                    atEpochMs: Date.now(),
+                    ...fields,
+                  },
+                ])
+            : undefined;
         const connect = async (
           engine: Engine,
-          confirm?: ConfirmRestart,
           opening = AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
         ) => {
           const started = performance.now();
@@ -941,18 +970,32 @@ async function run(options: Options, signal: AbortSignal) {
             signal,
             onUnexpectedPrompt,
             opening,
+            observe(engine),
           );
           const readyAt = performance.now();
           replay.set(engine, lane);
           await append('schedule-joins.jsonl', [
             { engine, stage, elapsedMs: readyAt - started },
           ]);
-          if (confirm)
-            await append('schedule-restarts.jsonl', [
-              { engine, ...(await confirm(opening, readyAt)) },
-            ]);
           return lane;
         };
+        async function restart(engine: Engine, active: AbortSignal) {
+          const mark = observe(engine)!;
+          const confirm: ConfirmRestart =
+            engine === 'allrice'
+              ? await owner!.restart(active, mark)
+              : await stock!.restart(active);
+          const joined = await Promise.allSettled([
+            confirm(active).then((receipt) =>
+              append('schedule-restarts.jsonl', [{ engine, ...receipt }]),
+            ),
+            connect(engine, active),
+          ]);
+          // Join both before disposing. Either can write its own evidence even
+          // when the other side fails to finish inside the shared deadline.
+          for (const witness of joined)
+            if (witness.status === 'rejected') throw witness.reason;
+        }
         try {
           for (const engine of readyOrder) {
             if (!scheduled.some((row) => row.sample.engine === engine))
@@ -962,15 +1005,13 @@ async function run(options: Options, signal: AbortSignal) {
               AbortSignal.timeout(240_000),
             ]);
             try {
-              const confirm =
-                stage === 'restarted'
-                  ? engine === 'allrice'
-                    ? await owner!.restart(active)
-                    : await stock!.restart(active)
-                  : undefined;
-              await connect(engine, confirm, active);
+              if (stage === 'restarted') await restart(engine, active);
+              else await connect(engine, active);
             } catch (error) {
               unavailable.set(engine, failureCode(error));
+              await observe(engine)?.('restart-join', 'error', {
+                failure: failureCode(error),
+              });
             }
           }
           for (const batch of batches(options)) {
@@ -982,6 +1023,11 @@ async function run(options: Options, signal: AbortSignal) {
               signal.throwIfAborted();
               let lane = replay.get(engine);
               let failure = unavailable.get(engine);
+              const firstRead = firstReads.has(engine)
+                ? undefined
+                : observe(engine);
+              firstReads.add(engine);
+              let firstDispatch: number | undefined;
               if (!failure && lane?.page.isClosed()) {
                 await lane.close();
                 try {
@@ -1003,6 +1049,14 @@ async function run(options: Options, signal: AbortSignal) {
                         : undefined,
                     })),
                     options.timeoutMs,
+                    firstRead &&
+                      ((startedEpochMs) => {
+                        firstDispatch = startedEpochMs;
+                        return firstRead('schedule/list', 'start', {
+                          trace: rows[0]!.sample.trace,
+                          startedEpochMs,
+                        });
+                      }),
                   );
                   results = outcome.reads;
                   failure = outcome.interruption;
@@ -1010,6 +1064,23 @@ async function run(options: Options, signal: AbortSignal) {
                 } catch (error) {
                   failure = failureCode(error);
                 }
+              }
+              if (firstRead) {
+                const read = results[0];
+                const reason =
+                  read?.failure ??
+                  (read?.count === 1
+                    ? undefined
+                    : (failure ?? 'schedule-read-observation-incomplete'));
+                await firstRead('schedule/list', reason ? 'error' : 'end', {
+                  trace: rows[0]!.sample.trace,
+                  dispatched: firstDispatch !== undefined,
+                  startedEpochMs: read?.startedEpochMs ?? firstDispatch,
+                  endedEpochMs: read?.endedEpochMs ?? read?.failedEpochMs,
+                  elapsedMs: read?.elapsedMs,
+                  count: read?.count,
+                  failure: reason,
+                });
               }
               const concurrent = concurrentScheduleReads(
                 batch.width,
@@ -1150,6 +1221,18 @@ async function run(options: Options, signal: AbortSignal) {
     });
     await dispose('trace-evidence', async () => {
       const original = join(root, 'worker-trace.jsonl');
+      const receipt = await optionalFile(
+        join(root, 'worker-trace-receipt.json'),
+      );
+      if (receipt) {
+        await save('trace-worker-receipt.json', receipt);
+        try {
+          traceReceipt = JSON.parse(receipt);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          setupFailure ??= 'worker-trace-receipt-invalid';
+        }
+      }
       const evidence = join(options.out, 'trace-worker.jsonl');
       const copied = await copyFile(
         original,
@@ -1162,7 +1245,19 @@ async function run(options: Options, signal: AbortSignal) {
           throw error;
         },
       );
-      if (copied) workerTrace = await readWorkerTrace(evidence);
+      if (copied) {
+        try {
+          workerTrace = await readWorkerTrace(evidence);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          setupFailure ??= 'worker-trace-record-invalid';
+        }
+      }
+      if (options.scenario === 'schedule-create')
+        await append(
+          'schedule-restart-supervisor.jsonl',
+          workerTrace.filter((event) => event.stage.startsWith('supervisor.')),
+        );
       if (database && options.probe === 'heavy')
         lockTrace = pgLockEvents(
           await database.logSnapshot(),
@@ -1178,6 +1273,15 @@ async function run(options: Options, signal: AbortSignal) {
       );
   }
   const result = report(options, samples, pg, cleanup.length === 0);
+  const traceComplete = completeTrace(traceReceipt, workerTrace, runId);
+  if (candidate && !traceComplete)
+    setupFailure ??= 'worker-trace-writer-unconfirmed';
+  const attribution = postgresAttribution(workerTrace, pg);
+  if (options.probe === 'heavy' && candidate)
+    await save(
+      'pg-attribution.json',
+      JSON.stringify(attribution, null, 2) + '\n',
+    );
   const traces = segmentedTraces(
     samples,
     wireTrace,
@@ -1191,7 +1295,10 @@ async function run(options: Options, signal: AbortSignal) {
       (row) =>
         row.engine === 'allrice' &&
         row.status === 'ok' &&
-        (!row.workerLoopWindows.some((window) => (window.count ?? 0) > 0) ||
+        (!row.workerLoopWindows.some(
+          (window) =>
+            (window.count ?? 0) > 0 || (window.missedWindows ?? 0) > 0,
+        ) ||
           (options.probe === 'heavy' &&
             (!row.postgres.checkoutMs.n || !row.postgres.sqlRoundTripMs.n))),
     )
@@ -1217,7 +1324,7 @@ async function run(options: Options, signal: AbortSignal) {
   await append('trace-unbound-locks.jsonl', traces.unmappedLocks);
   await save(
     'trace-summary.md',
-    traceSummary(traces, options.probe, guestTraceFailure),
+    traceSummary(traces, options.probe, guestTraceFailure, attribution),
   );
   const providerConnections =
     provider && connectionSummary(provider.connections());
@@ -1240,6 +1347,9 @@ async function run(options: Options, signal: AbortSignal) {
     providerRequests,
     trace: {
       coverage: traces.coverage,
+      ...(candidate && {
+        writer: { complete: traceComplete, receipt: traceReceipt },
+      }),
       guestTraceFailure,
       unboundFailures: traces.unboundFailures.length,
       unboundLocks: traces.unmappedLocks.length,
