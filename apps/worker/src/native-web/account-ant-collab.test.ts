@@ -1971,9 +1971,7 @@ async function verifyNativeDelegationGrants(leased: boolean) {
                   scopeId: delegation.scopeId,
                 },
               }
-            : scheduledModelRoot === ownerAgent.id
-              ? { kind: 'schedule' }
-              : { kind: 'user' },
+            : { kind: 'user' },
         }),
         'next-turn',
         true,
