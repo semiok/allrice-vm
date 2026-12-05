@@ -21,10 +21,12 @@ import {
 import {
   IconChevronLeftOutlineRegular,
   IconCloseOutlineRegular,
-  useModalLayer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { NativeDocumentPreview } from './native-document-preview';
-import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import { DocumentToolbar } from './document-reader';
 import {
   workbenchJson,
@@ -59,9 +61,16 @@ export function EmployeeDetailsModal({
   const dismiss = useRef<HTMLButtonElement>(null);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const editing = !!onBack;
-  useModalLayer(popup, true, () => {
+  const setLayer = useEmployeeDialogLayer(() => {
     if (!closeDisabled) onClose();
   });
+  const setPopup = useCallback(
+    (node: HTMLDivElement | null) => {
+      popup.current = node;
+      setLayer(node);
+    },
+    [setLayer],
+  );
   useLayoutEffect(() => {
     const dialog = popup.current;
     if (!dialog) return;
@@ -87,7 +96,7 @@ export function EmployeeDetailsModal({
           aria-modal="true"
           aria-label={ariaLabel}
           aria-labelledby={undefined}
-          ref={popup}
+          ref={setPopup}
           container={portal}
           size={size}
           initialFocus={() =>

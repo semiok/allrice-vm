@@ -36,7 +36,10 @@ import {
 } from './employee-instances';
 import type { useEmployeeArchive } from './use-employee-archive';
 import { useSessionArchive } from './use-session-archive';
-import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import css from './employee-archive.module.css';
 
 type Archive = ReturnType<typeof useEmployeeArchive>;
@@ -89,6 +92,7 @@ export function EmployeeArchiveConfirmation({
   const close = () => {
     if (!busy) onCancel();
   };
+  const popup = useEmployeeDialogLayer(close);
   const submit = async () => {
     if (await archive.archive(currentTarget)) onArchived();
   };
@@ -102,7 +106,12 @@ export function EmployeeArchiveConfirmation({
         else close();
       }}
     >
-      <DialogContent aria-modal="true" size="confirm" initialFocus={cancel}>
+      <DialogContent
+        ref={popup}
+        aria-modal="true"
+        size="confirm"
+        initialFocus={cancel}
+      >
         <DialogHeader>
           <DialogTitle className={css.title}>
             归档“{currentTarget.name}”？
@@ -191,8 +200,9 @@ export function EmployeeArchiveDialog({
   const archived = archive.restorableInstances;
   const busy = Boolean(archive.mutation?.busy);
   const close = () => {
-    if (!busy) onClose();
+    if (!busy && !sessionArchive.dialogOpen) onClose();
   };
+  const popup = useEmployeeDialogLayer(close, !sessionArchive.dialogOpen);
   const showTab = (next: typeof tab) => {
     setTab(next);
     setEmployeeId(undefined);
@@ -245,6 +255,7 @@ export function EmployeeArchiveDialog({
         }}
       >
         <DialogContent
+          ref={popup}
           aria-modal={sessionArchive.dialogOpen ? undefined : true}
           container={layer}
           inert={sessionArchive.dialogOpen || undefined}

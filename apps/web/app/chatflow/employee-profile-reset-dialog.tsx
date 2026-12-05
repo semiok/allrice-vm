@@ -16,7 +16,10 @@ import {
   IconChevronLeftOutlineRegular,
   IconWarningOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import css from './employee-profile-reset-dialog.module.css';
 
 interface EmployeeProfileResetDialogProps {
@@ -42,6 +45,9 @@ export function EmployeeProfileResetDialog({
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const pending = phase === 'pending';
   const success = phase === 'success';
+  const popup = useEmployeeDialogLayer(() => {
+    if (!pending) (success ? onReturn : onCancel)();
+  });
   useLayoutEffect(() => {
     if (phase === 'success') primary.current?.focus({ preventScroll: true });
     if (phase === 'rejected') cancel.current?.focus({ preventScroll: true });
@@ -58,6 +64,7 @@ export function EmployeeProfileResetDialog({
       }}
     >
       <DialogContent
+        ref={popup}
         aria-modal="true"
         size={success ? 'default' : 'confirm'}
         initialFocus={() =>

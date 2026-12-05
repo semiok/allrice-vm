@@ -113,8 +113,24 @@ function EmployeeApplicationPlugin({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const opening = useRef<AbortController | undefined>(undefined);
   const latest = useRef<EmployeeApplicationPluginView | undefined>(undefined);
+  const authority = useRef(0);
   const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
   const pendingKey = plugin.id + ':' + workspaceId;
+  const clearDenied = useCallback((cause: unknown) => {
+    if (
+      !(cause instanceof VocationalSkillRequestError) ||
+      (cause.status !== 401 && cause.status !== 403)
+    )
+      return false;
+    authority.current++;
+    opening.current?.abort();
+    latest.current = undefined;
+    setView(undefined);
+    setDialog(undefined);
+    setSelected([]);
+    setInitial(undefined);
+    return true;
+  }, []);
 
   const observe = useCallback(
     (next: EmployeeApplicationPluginView) => {
@@ -171,6 +187,7 @@ function EmployeeApplicationPlugin({
 
   useEffect(() => {
     const controller = new AbortController();
+    const revision = authority.current;
     const active = AbortSignal.any([controller.signal, scopeSignal]);
     const request = AbortSignal.any([
       active,
@@ -178,7 +195,7 @@ function EmployeeApplicationPlugin({
     ]);
     void client.request(scope, request).then(
       (next) => {
-        if (!active.aborted) {
+        if (!active.aborted && revision === authority.current) {
           observe(next);
           setError((previous) => {
             // r1-exempt(display): clear this component's own load error after a successful GET
@@ -186,12 +203,22 @@ function EmployeeApplicationPlugin({
           });
         }
       },
-      () => {
-        if (!active.aborted) setError((previous) => previous || loadError);
+      (cause: unknown) => {
+        if (active.aborted || revision !== authority.current) return;
+        clearDenied(cause);
+        setError((previous) => previous || loadError);
       },
     );
     return () => controller.abort();
-  }, [client, scope, scopeSignal, loadAttempt, loadError, observe]);
+  }, [
+    client,
+    scope,
+    scopeSignal,
+    loadAttempt,
+    loadError,
+    observe,
+    clearDenied,
+  ]);
 
   function submit(operation: EmployeeApplicationPluginChange['operation']) {
     if (!initial || saving) return;
@@ -219,6 +246,7 @@ function EmployeeApplicationPlugin({
 
   async function applyChange(change: EmployeeApplicationPluginChange) {
     if (saving) return;
+    const revision = authority.current;
     setSaving(true);
     setError('');
     try {
@@ -227,18 +255,23 @@ function EmployeeApplicationPlugin({
         AbortSignal.timeout(responseTimeoutMs),
       ]);
       const next = await client.request(scope, request, change);
-      if (scopeSignal.aborted) return;
+      if (scopeSignal.aborted || revision !== authority.current) return;
       if (observe(next) === next) client.notify(scope, change);
       if (!renderEmployees) setDialog('details');
     } catch (error) {
       if (scopeSignal.aborted) return;
-      if (!renderEmployees) setDialog('details');
-      setError('暂时无法确认操作结果，请重新读取。');
       if (
         !(error instanceof VocationalSkillRequestError) ||
         error.status >= 500
       )
         pendingChanges.set(pendingKey, change);
+      if (revision !== authority.current) return;
+      if (clearDenied(error)) {
+        setError(loadError);
+        return;
+      }
+      if (!renderEmployees) setDialog('details');
+      setError('暂时无法确认操作结果，请重新读取。');
       setLoadAttempt((attempt) => attempt + 1);
     } finally {
       if (!scopeSignal.aborted) setSaving(false);
@@ -278,8 +311,11 @@ function EmployeeApplicationPlugin({
       } else {
         setDialog('details');
       }
-    } catch {
-      if (!active.aborted) setError(loadError);
+    } catch (cause) {
+      if (!active.aborted) {
+        clearDenied(cause);
+        setError(loadError);
+      }
     } finally {
       if (opening.current === controller) {
         opening.current = undefined;

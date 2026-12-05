@@ -314,6 +314,7 @@ export function registerVocationalCatalogTests() {
           );
           let canManage = true;
           let teamEnabled = false;
+          let teamReadable = true;
           let teamWrites = 0;
           const writes: unknown[] = [];
           const workflowWrite = Promise.withResolvers<void>();
@@ -445,6 +446,10 @@ export function registerVocationalCatalogTests() {
               });
             } else if (url.pathname.endsWith('/team-task-plugin')) {
               if (request.method() === 'POST') teamWrites++;
+              if (!teamReadable) {
+                await route.fulfill({ status: 403, json: {} });
+                return;
+              }
               await route.fulfill({
                 json: teamEnabled
                   ? {
@@ -470,7 +475,13 @@ export function registerVocationalCatalogTests() {
                 request.postDataJSON(),
               );
               if (add.success) {
+                expect(url.pathname).toBe(
+                  `/api/v1/d-entry/panels/${peer}/modules`,
+                );
                 expect(url.searchParams.get('threadId')).toBeNull();
+                expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
+                  target.personId,
+                );
                 expect(add.data.instanceId).toBe(peer);
                 expect(add.data.workspaceId).toBe(target.workspaceId);
                 expect(add.data.release).toEqual(brandMediaRelease);
@@ -892,6 +903,32 @@ export function registerVocationalCatalogTests() {
             .click();
           await configure.waitFor({ state: 'hidden' });
 
+          await team
+            .getByRole('button', { name: '启用到员工…', exact: true })
+            .click();
+          await configure.waitFor();
+          teamReadable = false;
+          await page.evaluate((scope) => {
+            window.dispatchEvent(
+              new CustomEvent(
+                `allrice.team-task-plugin:${scope.organizationId}:${scope.personId}`,
+              ),
+            );
+          }, target);
+          await configure.waitFor({ state: 'hidden' });
+          await team
+            .getByText('暂时无法读取团队任务状态。', { exact: true })
+            .waitFor();
+          expect(
+            await team.getByRole('button', { name: /打开|启用到员工/ }).count(),
+          ).toBe(0);
+          expect(teamWrites).toBe(0);
+          teamReadable = true;
+          await team.getByRole('button', { name: '重试', exact: true }).click();
+          await team
+            .getByRole('button', { name: '打开', exact: true })
+            .waitFor();
+
           await select(/^员工启停 /);
           const peerDisclosure = shelf.getByRole('button', {
             name: '产品策划',
@@ -932,6 +969,8 @@ export function registerVocationalCatalogTests() {
           await brandInstall.waitFor();
           expect(await peerBrand.count()).toBe(0);
           expect(grants.has(peer)).toBe(false);
+          const previouslyRevoked = grants.get(target.employeeInstanceId);
+          expect(previouslyRevoked?.revokedAt).toBe('2026-12-01T16:00:00Z');
           await brandInstall.click();
           await expect
             .poll(() => peerBrand.getAttribute('aria-checked'))
@@ -940,9 +979,9 @@ export function registerVocationalCatalogTests() {
             revision: 1,
             revokedAt: null,
           });
-          expect(
-            grants.get(target.employeeInstanceId)?.revokedAt,
-          ).not.toBeNull();
+          expect(grants.get(target.employeeInstanceId)).toEqual(
+            previouslyRevoked,
+          );
 
           await select(/^通用技能 /);
           await page.setViewportSize({ width: 390, height: 844 });

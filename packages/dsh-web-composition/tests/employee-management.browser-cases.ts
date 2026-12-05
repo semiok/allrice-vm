@@ -423,17 +423,41 @@ export function registerEmployeeManagementBrowserCases() {
 
           await team.click();
           await guide.waitFor();
-          const closeTopModal = () =>
-            page.evaluate(() => window.__u3EmployeeManagement!.closeTopModal());
-          await closeTopModal();
-          await guide.waitFor({ state: 'detached' });
+          const closeTopModal = async (dialog: Locator) => {
+            const stack = await page.evaluate(() =>
+              [
+                ...document.querySelectorAll(
+                  '[role="dialog"][aria-modal="true"], [role="menu"]',
+                ),
+              ].map((node) => ({
+                role: node.getAttribute('role'),
+                title: node.querySelector('h2')?.textContent,
+                hidden: node.getAttribute('aria-hidden'),
+              })),
+            );
+            if (process.platform === 'darwin')
+              await page.keyboard.press('Meta+Alt+w');
+            else
+              await page.evaluate(() =>
+                window.__u3EmployeeManagement!.closeTopModal(),
+              );
+            await dialog
+              .waitFor({ state: 'detached', timeout: 3000 })
+              .catch((cause: unknown) => {
+                throw Error(
+                  'Native close did not dismiss the foreground dialog: ' +
+                    JSON.stringify(stack),
+                  { cause },
+                );
+              });
+          };
+          await closeTopModal(guide);
           await expect
             .poll(() =>
               team.evaluate((node) => node === document.activeElement),
             )
             .toBe(true);
-          await closeTopModal();
-          await details.waitFor({ state: 'detached' });
+          await closeTopModal(details);
           await open('员工详情');
           await details.waitFor();
 

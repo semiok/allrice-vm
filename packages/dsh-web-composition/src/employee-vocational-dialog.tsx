@@ -14,6 +14,7 @@ import {
   observeComposition,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useEffect, useRef, type ReactNode } from 'react';
+import { useEmployeeDialogLayer } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import css from './employee-vocational-catalog.module.css';
 
 export function useVocationalEscapeGuard() {
@@ -64,6 +65,9 @@ export function EmployeeVocationalDialog({
   children: ReactNode;
 }) {
   const ignoreEscape = useVocationalEscapeGuard();
+  const popup = useEmployeeDialogLayer(() => {
+    if (!blocked) onClose();
+  });
   return (
     <Dialog
       open
@@ -78,6 +82,7 @@ export function EmployeeVocationalDialog({
       }}
     >
       <DialogContent
+        ref={popup}
         aria-modal="true"
         size={size}
         initialFocus={initialFocus}

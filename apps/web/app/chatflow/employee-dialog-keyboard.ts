@@ -1,7 +1,18 @@
 'use client';
 
-import { useLayoutEffect, useRef } from 'react';
-import { observeComposition } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  observeComposition,
+  useModalLayer,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+
+/** A Base UI portal can mount after its parent effect. Register its actual popup. */
+export function useEmployeeDialogLayer(close: () => void, open = true) {
+  const [popup, setPopup] = useState<HTMLDivElement | null>(null);
+  const layer = useMemo(() => ({ current: popup }), [popup]);
+  useModalLayer(layer, open && popup !== null, close);
+  return setPopup;
+}
 
 /** Preserve the native modal's Escape rules atop the workbench dialog. */
 export function useEmployeeDialogKeyboard(open = true) {

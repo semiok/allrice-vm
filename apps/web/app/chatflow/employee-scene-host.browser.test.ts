@@ -2376,11 +2376,16 @@ suite('U1 mounted employee Workflow host', () => {
           exact: true,
           includeHidden: true,
         });
-        const dialogs = f.page.getByRole('dialog', { includeHidden: true });
+        const dialogs = f.page.getByRole('dialog');
+        const visibleNavigation = f.page.getByRole('dialog', {
+          name: '任务与历史',
+          exact: true,
+        });
         const navigationCount = width < 760 ? 1 : 0;
         expect(await navigation.count()).toBe(navigationCount);
         expect(await employee.count()).toBe(1);
-        expect(await dialogs.count()).toBe(navigationCount + 1);
+        expect(await visibleNavigation.count()).toBe(0);
+        expect(await dialogs.count()).toBe(1);
         const employeeSkill = employee.getByRole('button', {
           name: '翻译校对',
           exact: true,
@@ -2439,7 +2444,9 @@ suite('U1 mounted employee Workflow host', () => {
         expect(await navigation.count()).toBe(navigationCount);
         expect(await employee.count()).toBe(0);
         expect(await employeeDetail.count()).toBe(1);
-        expect(await dialogs.count()).toBe(navigationCount + 1);
+        expect(await dialogs.count()).toBe(
+          (await visibleNavigation.count()) + 1,
+        );
         expect(
           await f.page.evaluate(
             () => document.documentElement.scrollWidth <= innerWidth,
@@ -2452,7 +2459,8 @@ suite('U1 mounted employee Workflow host', () => {
         expect(await employee.count()).toBe(1);
         expect(await employeeDetail.count()).toBe(0);
         expect(await navigation.count()).toBe(navigationCount);
-        expect(await dialogs.count()).toBe(navigationCount + 1);
+        expect(await visibleNavigation.count()).toBe(0);
+        expect(await dialogs.count()).toBe(1);
       });
     });
   }

@@ -16,7 +16,10 @@ import type {
   EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEmployeeDialogKeyboard } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import styles from './employee-team-task-plugin.module.css';
 
 export type PluginDialog =
@@ -63,6 +66,9 @@ export function EmployeeTeamTaskPluginDialog({
   retry: () => void;
 }) {
   const { ignoreEscape } = useEmployeeDialogKeyboard();
+  const popup = useEmployeeDialogLayer(() => {
+    if (!saving) close();
+  });
   const title =
     dialog === 'install'
       ? `安装${name}`
@@ -81,6 +87,7 @@ export function EmployeeTeamTaskPluginDialog({
       }}
     >
       <DialogContent
+        ref={popup}
         aria-modal="true"
         size={dialog === 'uninstall' ? 'confirm' : 'default'}
       >

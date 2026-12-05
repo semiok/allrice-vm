@@ -10351,8 +10351,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               color: s.color,
             };
           });
-        expect(heading.font.split(',')[0]).toBe('Inter');
-        expect(original.font.split(',')[0]).toBe('-apple-system');
+        expect(heading.font.split(',')[0]).toBe('-apple-system');
+        expect(original.font.split(',')[0]).toBe('Inter');
         expect(original.color).toBe(heading.color);
         expect(original.size).toBe('17px');
         expect(original.line).toBe('24px');

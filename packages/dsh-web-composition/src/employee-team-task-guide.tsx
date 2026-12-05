@@ -11,12 +11,12 @@ import {
   IconButton,
   Switch,
 } from '@allrice/ui/workbench';
+import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useLayoutEffect, useRef } from 'react';
 import {
-  IconCloseOutlineRegular,
-  useModalLayer,
-} from '@deepseek-ai/dsh-client-ui-primitives';
-import { useMemo, useState } from 'react';
-import { useEmployeeDialogKeyboard } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import styles from './employee-team-task-guide.module.css';
 
 // The parent keeps ownership of its existing directory or shortcut surface.
@@ -49,10 +49,13 @@ function TeamTaskGuide({
   retry,
   insert,
 }: TeamTaskGuideProps) {
-  const [popup, setPopup] = useState<HTMLDivElement | null>(null);
-  const layer = useMemo(() => ({ current: popup }), [popup]);
+  const setPopup = useEmployeeDialogLayer(close);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
-  useModalLayer(layer, popup !== null, close);
+  const dismiss = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    // Keep keyboard dismissal on the guide when an action disables its control.
+    if (working) dismiss.current?.focus({ preventScroll: true });
+  }, [working]);
   return (
     <Dialog
       open
@@ -73,7 +76,7 @@ function TeamTaskGuide({
           </div>
           <DialogClose
             render={
-              <IconButton aria-label="关闭">
+              <IconButton ref={dismiss} aria-label="关闭">
                 <IconCloseOutlineRegular />
               </IconButton>
             }

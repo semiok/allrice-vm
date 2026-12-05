@@ -15,7 +15,10 @@ import {
   Input,
   IconCloseOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import styles from './session-rename-dialog.module.css';
 
 export function SessionRenameDialog({
@@ -37,6 +40,9 @@ export function SessionRenameDialog({
   const input = useRef<HTMLInputElement>(null);
   const { composing, ignoreEscape } = useEmployeeDialogKeyboard();
   const [value, setValue] = useState(title);
+  const popup = useEmployeeDialogLayer(() => {
+    if (!busy) onClose();
+  });
   useLayoutEffect(
     () => () => {
       if (returnFocus) queueMicrotask(returnFocus);
@@ -59,6 +65,7 @@ export function SessionRenameDialog({
         }}
       >
         <DialogContent
+          ref={popup}
           aria-modal="true"
           size="confirm"
           initialFocus={input}

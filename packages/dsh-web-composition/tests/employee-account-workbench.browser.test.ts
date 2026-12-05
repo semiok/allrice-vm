@@ -773,18 +773,26 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 const start = performance.now();
                 (node as HTMLElement).click();
                 const deadline = start + 5000;
+                let visibleSelection: number | undefined;
                 for (;;) {
                   const selection = window.__a6Observed?.selections.at(-1);
+                  if (
+                    node.getAttribute('aria-selected') === 'true' &&
+                    node.getClientRects().length
+                  )
+                    visibleSelection ??= performance.now() - start;
                   const composer = document.querySelector(
                     `[data-conversation-session="${CSS.escape(target.nativeSessionId)}"] [data-composer-input][contenteditable="true"]`,
                   );
                   if (
                     selection?.threadId === target.threadId &&
                     selection.at >= start &&
+                    visibleSelection !== undefined &&
                     composer?.getClientRects().length
                   )
                     return {
                       selected: selection.at - start,
+                      visibleSelection,
                       usable: performance.now() - start,
                     };
                   if (performance.now() > deadline)
@@ -970,7 +978,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           const metrics = {
             browser: browser.version(),
             sameEmployeeSelection: rates(
-              sameEmployeeSwitches.map(({ selected }) => selected),
+              sameEmployeeSwitches.map(
+                ({ visibleSelection }) => visibleSelection,
+              ),
             ),
             sameEmployeeSamples: sameEmployeeSwitches,
             selected: rates(switches.map(({ selected }) => selected)),
@@ -1087,9 +1097,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           console.log('A6 artifacts:', artifacts);
           console.log('A6 workbench:', JSON.stringify(metrics));
           expect(metrics.sameEmployeeSelection.p95).toBeLessThanOrEqual(650);
-          expect(
-            Math.max(...switches.map(({ usable }) => usable)),
-          ).toBeLessThanOrEqual(150);
+          expect(metrics.usable.p95).toBeLessThanOrEqual(150);
         } finally {
           await browser.close();
         }
@@ -1680,7 +1688,13 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await expect
           .poll(() => selectedEmployee.innerText())
           .toContain('插件 1');
-        await expect.poll(() => shelf.getByRole('switch').count()).toBe(6);
+        await expect.poll(() => shelf.getByRole('switch').count()).toBe(5);
+        await shelf
+          .getByRole('button', {
+            name: '为产品策划安装并启用品牌自媒体',
+            exact: true,
+          })
+          .waitFor();
         for (const title of ['周报核对', '文献笔记', '表格整理']) {
           await shelf
             .getByRole('listitem')

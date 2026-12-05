@@ -23,7 +23,10 @@ import {
   type EmployeeProfileFormValues,
 } from './employee-profile-form';
 import { readJson } from './chatflow-utils';
-import { useEmployeeDialogKeyboard } from './employee-dialog-keyboard';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 
 async function personalEmployeeCapacityMessage(response: Response) {
@@ -180,6 +183,7 @@ export function EmployeeCreateDialog({
   const close = () => {
     if (!active.current) onClose();
   };
+  const popup = useEmployeeDialogLayer(close);
   return (
     <>
       <Dialog
@@ -193,6 +197,7 @@ export function EmployeeCreateDialog({
         }}
       >
         <DialogContent
+          ref={popup}
           aria-modal="true"
           initialFocus={false}
           finalFocus={() => {
