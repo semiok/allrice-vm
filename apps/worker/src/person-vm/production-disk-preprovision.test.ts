@@ -147,6 +147,63 @@ it('preserves an independent pool-lock error after host close cancels the refill
   expect(observe).toHaveBeenCalledExactlyOnceWith('cleanup-incomplete');
 });
 
+it('refuses maintenance after a fill-lock error until refill confirms settlement', async () => {
+  const hold = latch();
+  const error = Error('fill owner SQL connection lost');
+  const refill = vi
+    .fn(async (): Promise<DiskPoolRefill> => 'settled')
+    .mockImplementationOnce(async () => {
+      await hold.promise;
+      throw error;
+    })
+    .mockResolvedValueOnce('retry');
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    inForeground,
+    observe: vi.fn(),
+  });
+  const signal = new AbortController().signal;
+  try {
+    const pausing = owner.pause(signal);
+    hold.resolve();
+    await expect(pausing).rejects.toBe(error);
+    owner.resume();
+    await turn();
+    expect(refill).toHaveBeenCalledTimes(2);
+    await expect(owner.pause(signal)).rejects.toBe(error);
+    owner.resume();
+    await turn();
+    expect(refill).toHaveBeenCalledTimes(3);
+    await expect(owner.pause(signal)).resolves.toBeUndefined();
+  } finally {
+    hold.resolve();
+    await owner.close();
+  }
+});
+
+it('refuses maintenance when the pool observed a previously interrupted fill', async () => {
+  const hold = latch();
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    async refill() {
+      await hold.promise;
+      owner.noteInterruptedFill();
+      return 'retry';
+    },
+    inForeground,
+    observe: vi.fn(),
+  });
+  try {
+    const pausing = owner.pause(new AbortController().signal);
+    hold.resolve();
+    await expect(pausing).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  } finally {
+    hold.resolve();
+    await owner.close();
+  }
+});
+
 it('parks a full anonymous pool until a claim requests refill', async () => {
   vi.useFakeTimers();
   const refill = vi.fn(async () => 'settled' as const);

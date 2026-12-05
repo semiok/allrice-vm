@@ -247,7 +247,6 @@ type BoundSources = Awaited<ReturnType<ProductionPersonVmHostSources['bind']>>;
 
 const UPGRADE_HANDOFF_MS = 30_000;
 const UPGRADE_WAIT_MS = 120_000;
-const PREPROVISION_PAUSE_MS = 2_000;
 type UpgradeDrainReceipt = Readonly<{ stopped: number; expiresAt: string }>;
 
 export interface ProductionPersonVmHost {
@@ -909,6 +908,8 @@ export function createProductionPersonVmHost(input: {
         store.diskPoolLocks(diskRoot),
         (event) => {
           console.warn('[person-vm.disk-pool]', event);
+          if (event.event === 'interrupted-fill')
+            accountDiskPool?.noteInterruptedFill();
           if (
             event.event === 'claim-started' ||
             event.event === 'claim-bound' ||
@@ -1933,12 +1934,8 @@ export function createProductionPersonVmHost(input: {
       }
       async function pauseAccountDiskPool(signal: AbortSignal) {
         if (!accountDiskPool) return;
-        const pauseDeadline = AbortSignal.any([
-          signal,
-          AbortSignal.timeout(PREPROVISION_PAUSE_MS),
-        ]);
         try {
-          await accountDiskPool.pause(pauseDeadline);
+          await accountDiskPool.pause(signal);
         } catch (cause) {
           throw new ProductionAccountDiskPoolPauseFailed(cause);
         }
@@ -1980,12 +1977,12 @@ export function createProductionPersonVmHost(input: {
           return scheduledWake.prepareStopWithWake(request, active);
         },
         async drainForUpgrade(context: RequestContext, signal: AbortSignal) {
-          const deadline = AbortSignal.any([
+          const active = AbortSignal.any([
             signal,
             lifetime,
-            AbortSignal.timeout(UPGRADE_WAIT_MS),
+            ...(accountWorkbench ? [AbortSignal.timeout(UPGRADE_WAIT_MS)] : []),
           ]);
-          deadline.throwIfAborted();
+          active.throwIfAborted();
           const authorize = async (current: AbortSignal) => {
             current.throwIfAborted();
             if (accountWorkbench)
@@ -2002,7 +1999,7 @@ export function createProductionPersonVmHost(input: {
               );
             current.throwIfAborted();
           };
-          await authorize(deadline);
+          await authorize(active);
           if (upgradeDraining || shutdownChecking || gracefulStop)
             throw new PersonVmError('LEASE_CONFLICT');
           if (upgradeDrained) {
@@ -2011,14 +2008,14 @@ export function createProductionPersonVmHost(input: {
               await reconcileAccountUpgradeReceipts(
                 trustedDatabase,
                 AbortSignal.any([
-                  deadline,
+                  active,
                   AbortSignal.timeout(
                     Math.max(0, Date.parse(receipt.expiresAt) - Date.now()),
                   ),
                 ]),
               );
-            await assertNoCommittedWake(deadline);
-            if ((await store.listUpgradeCandidates(deadline)).length)
+            await assertNoCommittedWake(active);
+            if ((await store.listUpgradeCandidates(active)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
             if (
               upgradeDrained !== receipt ||
@@ -2043,13 +2040,16 @@ export function createProductionPersonVmHost(input: {
             // dispatch. Let it finish with the scheduler running.
             if (inspectingIdle.size || accountWorkbench?.stoppingIdle())
               throw new PersonVmError('ACTIVITY_UNKNOWN');
-            await assertNoCommittedWake(deadline);
-            await scheduledWake?.pause(deadline);
-            await pauseAccountDiskPool(deadline);
+            await assertNoCommittedWake(active);
+            await scheduledWake?.pause(active);
+            await pauseAccountDiskPool(active);
             // Join an already claimed wake before fencing the next startup.
             // The new gate must not strand a claim staged in the next epoch.
             reopen = vm.fenceWorkerStartup();
-            await assertNoCommittedWake(deadline);
+            await assertNoCommittedWake(active);
+            const deadline = accountWorkbench
+              ? active
+              : AbortSignal.any([active, AbortSignal.timeout(UPGRADE_WAIT_MS)]);
             let candidates = await store.listUpgradeCandidates(deadline);
             while (
               candidates.some(
@@ -2227,13 +2227,14 @@ export function createProductionPersonVmHost(input: {
               // A joined stop can publish a wake while it is recovered.
               await assertNoCommittedWake(deadline);
             }
+            const verifying = accountWorkbench ? deadline : active;
             if (accountWorkbench)
-              await reconcileAccountUpgradeReceipts(trustedDatabase, deadline);
-            if ((await store.listUpgradeCandidates(deadline)).length)
+              await reconcileAccountUpgradeReceipts(trustedDatabase, verifying);
+            if ((await store.listUpgradeCandidates(verifying)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
             // Recovery of a joined stop can publish a previously invisible
             // wake without preparing a plan during this drain attempt.
-            await assertNoCommittedWake(deadline);
+            await assertNoCommittedWake(verifying);
             const receipt = Object.freeze({
               stopped: candidates.length,
               expiresAt: new Date(
