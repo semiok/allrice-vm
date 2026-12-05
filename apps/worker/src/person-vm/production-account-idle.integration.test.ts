@@ -281,7 +281,9 @@ suite('production account idle ownership', () => {
         // This read fixture does not dispatch tasks or start a PG LISTEN feed.
         {
           taskRuntime: () =>
-            ({ prompt: unexpected }) as ReturnType<typeof inbox.taskRuntime>,
+            ({ prompt: unexpected }) as unknown as ReturnType<
+              typeof inbox.taskRuntime
+            >,
         },
         control,
       );
