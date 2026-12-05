@@ -11,8 +11,7 @@
   font: var(--ar-font-label);
 }
 
-.feedback,
-.teamContent {
+.feedback {
   display: grid;
   justify-items: start;
   gap: var(--ar-space-2);
@@ -22,8 +21,7 @@
   margin-block-start: var(--ar-space-2);
 }
 
-.feedback p,
-.teamContent p {
+.feedback p {
   margin: 0;
   color: var(--ar-text-secondary);
   font: var(--ar-font-body);
@@ -40,17 +38,6 @@
   flex: 1;
   min-inline-size: 0;
   overflow-wrap: anywhere;
-}
-
-.teamHeader {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: var(--ar-space-3);
-}
-
-.teamTitle {
-  font: var(--ar-font-title);
 }
 
 /* Preserve the shortcut row's pointer target. The outline treatment remains 32px. */

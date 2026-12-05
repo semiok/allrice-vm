@@ -8,7 +8,24 @@ import {
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
-import { Button, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogBody,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+} from '@allrice/ui/workbench';
+import {
+  IconChevronRightOutlineRegular,
+  IconCloseOutlineRegular,
+  IconUserOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
 import {
   getScheduleDirectory,
@@ -97,6 +114,7 @@ function wrapSchedule(
     const [failure, setFailure] = useState(false);
     const [managerReadFinished, setManagerReadFinished] = useState(false);
     const container = useRef<HTMLDivElement>(null);
+    const firstChoice = useRef<HTMLButtonElement>(null);
     const newTaskPending = useRef<AbortController | null>(null);
     const sessions = props.useSessions((value) => value);
     const catalog = props.useCatalog((value) => value);
@@ -221,7 +239,7 @@ function wrapSchedule(
               failure) && (
               <div className={styles.noticeColumn}>
                 <div className={styles.notice} role="status">
-                  <Tag tone="warning" className={styles.warningTag}>
+                  <Badge className={styles.warningTag}>
                     <span className={styles.noticeText}>
                       {failure
                         ? '暂时无法打开，请重试。'
@@ -236,9 +254,9 @@ function wrapSchedule(
                             .filter(Boolean)
                             .join(' ')}
                     </span>
-                  </Tag>
+                  </Badge>
                   <Button
-                    size="sm"
+                    variant="outline"
                     onClick={() => {
                       setFailure(false);
                       void props.onRetry().catch(() => setFailure(true));
@@ -255,28 +273,50 @@ function wrapSchedule(
           native
         )}
         {choosing && (
-          <Modal
-            open
-            title="选择员工"
-            closeLabel="关闭"
-            onClose={() => setChoosing(false)}
-          >
-            <div className={styles.choices}>
-              {directory?.employees.map((employee, index) => (
-                <Button
-                  key={employee.id}
-                  variant="outline"
-                  data-modal-autofocus={index === 0 ? '' : undefined}
-                  onClick={() => {
-                    setChoosing(false);
-                    navigation.create(employee);
-                  }}
-                >
-                  {employee.name}
-                </Button>
-              ))}
-            </div>
-          </Modal>
+          <Dialog open onOpenChange={(open) => setChoosing(open)}>
+            <DialogContent
+              aria-modal="true"
+              size="confirm"
+              initialFocus={firstChoice}
+            >
+              <DialogHeader className={styles.pickerHeader}>
+                <div>
+                  <DialogTitle>选择员工</DialogTitle>
+                  <DialogDescription>
+                    选一名员工，在对话中交代要创建的任务。
+                  </DialogDescription>
+                </div>
+                <DialogClose
+                  render={
+                    <IconButton aria-label="关闭">
+                      <IconCloseOutlineRegular />
+                    </IconButton>
+                  }
+                />
+              </DialogHeader>
+              <DialogBody className={styles.choices}>
+                {directory?.employees.map((employee, index) => (
+                  <Button
+                    key={employee.id}
+                    ref={index === 0 ? firstChoice : undefined}
+                    variant="outline"
+                    className={styles.choice}
+                    startIcon={<IconUserOutlineRegular />}
+                    endIcon={<IconChevronRightOutlineRegular />}
+                    onClick={() => {
+                      setChoosing(false);
+                      navigation.create(employee);
+                    }}
+                  >
+                    <span>{employee.name}</span>
+                  </Button>
+                ))}
+              </DialogBody>
+              <DialogFooter>
+                <DialogClose render={<Button variant="outline">取消</Button>} />
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         )}
       </>
     );

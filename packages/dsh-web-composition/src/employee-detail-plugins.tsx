@@ -9,24 +9,11 @@ import {
 import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import {
-  Button,
-  CapabilityGrid,
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  IconButton,
-  Switch,
-} from '@allrice/ui/workbench';
+import { Button, CapabilityGrid } from '@allrice/ui/workbench';
 import {
   IconChevronRightOutlineRegular,
   IconListPenOutlineRegular,
   IconUsersOutlineRegular,
-  IconCloseOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaRelease,
@@ -34,7 +21,6 @@ import {
 } from '@allrice/contracts';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
-import { useEmployeeDialogKeyboard } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import type { AccountWorkbenchPrincipal } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
   EmployeeAccountActiveRoot,
@@ -59,6 +45,7 @@ import {
 import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import { vocationalSkillHeaders } from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
+import { renderEmployeeTeamTaskGuide } from './employee-team-task-guide';
 import css from './employee-detail-plugins.module.css';
 
 const dockSlot = 'conversation.input.dock';
@@ -545,7 +532,6 @@ export function bindEmployeeDetailPlugins(
       ownsTeam &&
       teamState?.root === teamRoot &&
       (teamState.granted || teamState.busy || teamState.retryable);
-    const { ignoreEscape } = useEmployeeDialogKeyboard(canShowTeam);
     useEffect(() => {
       if (!teamRoot) return;
       if (!ownsTeam) closeTeam();
@@ -795,72 +781,19 @@ export function bindEmployeeDetailPlugins(
                 aria-hidden="true"
                 onClick={() => closeTeam()}
               />
-              {teamLayer && (
-                <Dialog
-                  open
-                  disablePointerDismissal
-                  onOpenChange={(open, event) => {
-                    if (open) return;
-                    if (ignoreEscape(event.reason, event.event)) event.cancel();
-                    else closeTeam();
-                  }}
-                >
-                  <DialogContent aria-modal="true" container={teamLayer}>
-                    <DialogHeader className={css.teamHeader}>
-                      <div>
-                        <DialogTitle className={css.teamTitle}>
-                          团队任务
-                        </DialogTitle>
-                        <DialogDescription>
-                          让当前员工请同事帮忙，并在对话里汇总结果。
-                        </DialogDescription>
-                      </div>
-                      <IconButton aria-label="关闭" onClick={() => closeTeam()}>
-                        <IconCloseOutlineRegular size={16} />
-                      </IconButton>
-                    </DialogHeader>
-                    <DialogBody className={css.teamContent}>
-                      {teamState.busy && !teamState.granted && (
-                        <p role="status">正在核对团队任务权限…</p>
-                      )}
-                      <Switch
-                        checked={teamEnabled}
-                        disabled={
-                          teamState.enabled === undefined ||
-                          teamState.busy ||
-                          working
-                        }
-                        label="团队任务"
-                        onCheckedChange={(enabled) =>
-                          void setTeamEnabled(enabled)
-                        }
-                      />
-                      <p>
-                        对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。
-                      </p>
-                      <p>{teamExample}</p>
-                      {error && <p role="alert">{error}</p>}
-                    </DialogBody>
-                    <DialogFooter>
-                      {teamState.enabled === undefined && !teamState.busy ? (
-                        <Button
-                          variant="outline"
-                          onClick={() => teamDock?.retry(teamRoot)}
-                        >
-                          重新读取团队任务
-                        </Button>
-                      ) : (
-                        <Button
-                          disabled={teamState.busy || working}
-                          onClick={() => void insertTeamExample()}
-                        >
-                          {teamEnabled ? '填入示例到对话' : '开启并填入示例'}
-                        </Button>
-                      )}
-                    </DialogFooter>
-                  </DialogContent>
-                </Dialog>
-              )}
+              {teamLayer &&
+                renderEmployeeTeamTaskGuide({
+                  container: teamLayer,
+                  state: teamState,
+                  enabled: teamEnabled,
+                  working,
+                  example: teamExample,
+                  error,
+                  close: closeTeam,
+                  change: (enabled) => void setTeamEnabled(enabled),
+                  retry: () => teamDock?.retry(teamRoot),
+                  insert: () => void insertTeamExample(),
+                })}
             </div>,
             document.body,
           )}
