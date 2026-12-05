@@ -2,12 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { BrandMediaAiInput, BrandMediaAiRun } from '@allrice/contracts';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
-import type { BrandMediaClient } from './employee-brand-media-files';
+import {
+  brandMediaSourceDenied,
+  type BrandMediaClient,
+} from './employee-brand-media-files';
 import { EmployeeBrandMediaRequestError } from './employee-brand-media-client';
 import { BrandMediaButton as Button } from './employee-brand-media-controls';
 import css from './employee-brand-media.module.css';
 
 type ImageInput = Extract<BrandMediaAiInput, { operation: 'image' }>;
+export type BrandMediaAiChange = Pick<BrandMediaAiRun, 'input' | 'articleId'>;
 
 export function brandMediaAiActive(run: BrandMediaAiRun) {
   return (
@@ -50,7 +54,7 @@ export function useBrandMediaAiRuns(
   signal: AbortSignal,
   enabled: boolean,
   unavailable: () => void,
-  reload: (inputs: readonly BrandMediaAiInput[]) => void,
+  reload: (records: readonly BrandMediaAiChange[]) => void,
   write: (
     operation: (client: BrandMediaClient) => Promise<BrandMediaAiRun>,
   ) => Promise<BrandMediaAiRun>,
@@ -67,31 +71,32 @@ export function useBrandMediaAiRuns(
   const unconfirmed = useRef(new Map<string, BrandMediaAiInput>());
   const applied = useRef(new Set<string>());
   const request = useRef(false);
+  const forgetAttempt = useCallback((input: BrandMediaAiInput) => {
+    if (!unconfirmed.current.delete(input.requestId)) return;
+    setActionError('');
+    if (input.operation !== 'image') return;
+    setUnknownImages((images) => {
+      if (images.get(input.articleId)?.requestId !== input.requestId)
+        return images;
+      const updated = new Map(images);
+      updated.delete(input.articleId);
+      return updated;
+    });
+  }, []);
   const reconcile = useCallback(
     (receipts: readonly BrandMediaAiRun[]) => {
-      const changed: BrandMediaAiInput[] = [];
+      const changed: BrandMediaAiChange[] = [];
       for (const run of receipts) {
-        if (unconfirmed.current.delete(run.input.requestId)) {
-          setActionError('');
-          if (run.input.operation === 'image') {
-            const { articleId, requestId } = run.input;
-            setUnknownImages((images) => {
-              if (images.get(articleId)?.requestId !== requestId) return images;
-              const updated = new Map(images);
-              updated.delete(articleId);
-              return updated;
-            });
-          }
-        }
+        forgetAttempt(run.input);
         if (run.state !== 'succeeded' && run.state !== 'conflict') continue;
         const key = run.id + ':' + run.state;
         if (applied.current.has(key)) continue;
         applied.current.add(key);
-        changed.push(run.input);
+        changed.push({ input: run.input, articleId: run.articleId });
       }
       if (changed.length) reload(changed);
     },
-    [reload],
+    [forgetAttempt, reload],
   );
   const failure = useCallback(
     (cause: unknown) => {
@@ -190,9 +195,10 @@ export function useBrandMediaAiRuns(
           if (
             cause instanceof EmployeeBrandMediaRequestError &&
             cause.status === 409
-          )
-            reload([input]);
-          else if (!(
+          ) {
+            forgetAttempt(input);
+            reload([{ input }]);
+          } else if (!(
             cause instanceof EmployeeBrandMediaRequestError &&
             cause.status < 500
           )) {
@@ -233,6 +239,7 @@ export function useBrandMediaArticleReceipts(
   signal: AbortSignal,
   articleId: string | undefined,
   unavailable: () => void,
+  sourceDenied: (cause: unknown) => void,
   reconcile: (receipts: readonly BrandMediaAiRun[]) => void,
   observedImage?: string,
 ) {
@@ -265,12 +272,8 @@ export function useBrandMediaArticleReceipts(
           timer = setTimeout(() => void read(id), 5_000);
       } catch (cause) {
         if (active.aborted) return;
-        if (
-          cause instanceof EmployeePluginUnavailableError ||
-          (cause instanceof EmployeeBrandMediaRequestError &&
-            [403, 404, 409, 410].includes(cause.status))
-        )
-          unavailable();
+        if (cause instanceof EmployeePluginUnavailableError) unavailable();
+        else if (brandMediaSourceDenied(cause)) sourceDenied(cause);
         else setReceipt({ request });
       }
     }
@@ -279,7 +282,7 @@ export function useBrandMediaArticleReceipts(
       lifetime.abort();
       clearTimeout(timer);
     };
-  }, [reconcile, request, unavailable]);
+  }, [reconcile, request, sourceDenied, unavailable]);
   const current = receipt?.request === request ? receipt : undefined;
   return {
     runs: current?.runs,
@@ -355,10 +358,12 @@ export function BrandMediaAiHistory({
   articleId,
   client,
   unavailable,
+  sourceDenied,
 }: {
   articleId: string;
   client: BrandMediaClient;
   unavailable: () => void;
+  sourceDenied: (cause: unknown) => void;
 }) {
   const [history, setHistory] = useState<BrandMediaAiRun[]>();
   const [next, setNext] = useState<string>();
@@ -377,6 +382,7 @@ export function BrandMediaAiHistory({
       setHistory(undefined);
       setNext(undefined);
       if (cause instanceof EmployeePluginUnavailableError) unavailable();
+      else if (brandMediaSourceDenied(cause)) sourceDenied(cause);
       else setError(true);
     } finally {
       setBusy(false);

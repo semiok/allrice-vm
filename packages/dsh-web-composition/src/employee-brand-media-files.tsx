@@ -75,6 +75,15 @@ const pinKey = (file: AssetPin) =>
     ? file.objectId + ':' + file.checksum
     : file.sourceId + ':' + file.revisionId;
 
+export function brandMediaSourceDenied(error: unknown) {
+  return (
+    error instanceof ReferenceSelectionUnavailableError ||
+    ((error instanceof EmployeePanelsHttpError ||
+      error instanceof EmployeeBrandMediaRequestError) &&
+      [403, 404, 409, 410].includes(error.status))
+  );
+}
+
 export function useBrandMediaFileAccess(
   signal: AbortSignal,
   unavailable: () => void,
@@ -118,13 +127,7 @@ export function useBrandMediaFileAccess(
             (error instanceof EmployeePanelsHttpError && error.status === 401)
           )
             unavailable();
-          else if (
-            isCurrent() &&
-            (error instanceof ReferenceSelectionUnavailableError ||
-              ((error instanceof EmployeePanelsHttpError ||
-                error instanceof EmployeeBrandMediaRequestError) &&
-                [403, 404, 409, 410].includes(error.status)))
-          ) {
+          else if (isCurrent() && brandMediaSourceDenied(error)) {
             current.current = {
               ...current.current,
               [key]: { epoch: epoch + 1, denied: true },
@@ -392,29 +395,49 @@ function BrandMediaFileRow({
     return () => active.abort();
   }, [denied, epoch, readName]);
 
-  async function readFile(
-    page?: { source?: boolean; offset?: number },
-    readSignal = signal,
-  ) {
-    return read(
-      file,
+  const readFile = useCallback(
+    (page?: { source?: boolean; offset?: number }, readSignal = signal) => {
+      if (revisionId && sourceId)
+        return read(
+          { revisionId, sourceId },
+          epoch,
+          () =>
+            source.previewMaterial(
+              { workspaceId: scope.workspaceId, revisionId, ...page },
+              readSignal,
+            ),
+          true,
+        );
+      if (!objectId || !checksum) throw Error('无法读取这份文件。');
+      const pin = { objectId, checksum };
+      return read(
+        pin,
+        epoch,
+        async () => {
+          await client.fileInfo(pin, readSignal);
+          return client.previewFile(objectId, page, readSignal);
+        },
+        true,
+      );
+    },
+    [
+      signal,
+      revisionId,
+      sourceId,
+      read,
       epoch,
-      async () => {
-        if ('revisionId' in file)
-          return source.previewMaterial(
-            {
-              workspaceId: scope.workspaceId,
-              revisionId: file.revisionId,
-              ...page,
-            },
-            readSignal,
-          );
-        await client.fileInfo(file, readSignal);
-        return client.previewFile(file.objectId, page, readSignal);
-      },
-      true,
-    );
-  }
+      source,
+      scope.workspaceId,
+      objectId,
+      checksum,
+      client,
+    ],
+  );
+  const previewFailed = useCallback(() => {
+    setRecord(undefined);
+    setOpen(false);
+    if (!signal.aborted) setError('无法继续读取这份文件，请重新核对资料权限。');
+  }, [signal]);
 
   async function perform(action: 'preview' | 'download') {
     setError('');
@@ -435,6 +458,7 @@ function BrandMediaFileRow({
                 true,
               )
             : await readFile();
+        signal.throwIfAborted();
         access.verify(file, epoch);
         setName({ epoch, name: fileName });
         setRecord({ epoch, preview: value });
@@ -453,6 +477,7 @@ function BrandMediaFileRow({
               ),
         true,
       );
+      signal.throwIfAborted();
       access.verify(file, epoch);
       setName({ epoch, name: fileName });
       saveBrandMediaFile(blob, fileName);
@@ -536,12 +561,7 @@ function BrandMediaFileRow({
                 preview={preview}
                 fileName={name}
                 readPage={readFile}
-                onReadFailure={() => {
-                  setRecord(undefined);
-                  setOpen(false);
-                  if (!signal.aborted)
-                    setError('无法继续读取这份文件，请重新核对资料权限。');
-                }}
+                onReadFailure={previewFailed}
               />
             )}
           </div>
