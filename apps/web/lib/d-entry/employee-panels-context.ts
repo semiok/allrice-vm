@@ -43,6 +43,9 @@ export async function requireEmployeePanelsContext(
     throw new DataAccessError('authorization_denied');
   const authenticated = await dependencies.context(request);
   if (!authenticated) throw new DataAccessError('authentication_required');
+  const expectedLogin = request.headers.get('x-allrice-expected-session-id');
+  if (expectedLogin !== null && expectedLogin !== authenticated.sessionId)
+    throw new DataAccessError('authorization_denied');
   const params = new URL(request.url).searchParams;
   const selection = DEntrySelectionInputSchema.parse({
     workspaceId: params.get('workspaceId') ?? authenticated.workspaceId,

@@ -89,6 +89,8 @@ export function createEmployeeBrandMediaClient(
         const headers = new Headers(init?.headers);
         headers.set('x-allrice-organization-id', scope.organizationId);
         headers.set('x-allrice-workspace-id', scope.workspaceId);
+        if (loginSessionId)
+          headers.set('x-allrice-expected-session-id', loginSessionId);
         return fetcher(input, { ...init, headers });
       },
       expectedViewerId: scope.personId,

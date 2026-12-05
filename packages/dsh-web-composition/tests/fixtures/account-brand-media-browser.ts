@@ -383,6 +383,7 @@ export async function exerciseAccountBrandMedia({
   page,
   editor,
   instanceId,
+  loginSessionId,
   title,
   enterprise,
   capture,
@@ -395,6 +396,7 @@ export async function exerciseAccountBrandMedia({
   page: Page;
   editor: Locator;
   instanceId: string;
+  loginSessionId: string;
   title: string;
   enterprise: {
     fileName: string;
@@ -713,9 +715,17 @@ export async function exerciseAccountBrandMedia({
     .getByRole('button', { name: '创建稿件', exact: true })
     .click();
   await workspace.getByRole('heading', { name: title, exact: true }).waitFor();
+  const materialQuery = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname === `/api/v1/d-entry/panels/${instanceId}/materials`;
+  });
+  void materialQuery.catch(() => {});
   await workspace.getByRole('button', { name: '添加参考资料' }).click();
   const materials = page.getByRole('dialog', { name: '添加参考资料' });
   await materials.getByRole('checkbox', { name: enterprise.fileName }).check();
+  expect((await materialQuery).headers()['x-allrice-expected-session-id']).toBe(
+    loginSessionId,
+  );
   await materials.getByRole('button', { name: '添加', exact: true }).click();
   await materials.waitFor({ state: 'hidden' });
   await workspace.getByText(enterprise.fileName, { exact: true }).waitFor();

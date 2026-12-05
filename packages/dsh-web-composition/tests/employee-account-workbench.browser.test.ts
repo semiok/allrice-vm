@@ -3809,9 +3809,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   : send('{}', 'application/json', 503);
               }
               if (
-                await accountCookie.run(
-                  session === token ? login.token : '',
-                  () => serveAccountBrandMedia(url, request, response),
+                await accountCookie.run(session, () =>
+                  serveAccountBrandMedia(url, request, response),
                 )
               )
                 return;
@@ -6706,6 +6705,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page,
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
+            loginSessionId: login.id,
             title,
             enterprise,
             finishAi: (id) => aiRunner.finish(id),
@@ -7209,6 +7209,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       status: number;
                       expectedLogin?: string;
                       otherwiseAuthorized: number;
+                      materialsStatus: number;
+                      materialsOtherwiseAuthorized: number;
                     }>();
                     void checked.promise.catch(() => {});
                     await page.route(
@@ -7230,20 +7232,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           // credential while the original document stays live.
                           const control = new Headers(headers);
                           control.delete('x-allrice-expected-session-id');
-                          const [reply, authorized] = await Promise.all([
+                          const materials = new URL(request.url());
+                          materials.pathname = materials.pathname.replace(
+                            /modules$/,
+                            'materials',
+                          );
+                          const [
+                            reply,
+                            authorized,
+                            deniedMaterials,
+                            allowedMaterials,
+                          ] = await Promise.all([
                             fetch(request.url(), { headers }),
                             fetch(request.url(), { headers: control }),
+                            fetch(materials, { headers }),
+                            fetch(materials, { headers: control }),
                           ]);
-                          checked.resolve({
-                            status: reply.status(),
+                          const receipt = {
+                            status: reply.status,
                             expectedLogin: expectedLogin ?? undefined,
                             otherwiseAuthorized: authorized.status,
-                          });
-                          await authorized.body?.cancel();
+                            materialsStatus: deniedMaterials.status,
+                            materialsOtherwiseAuthorized:
+                              allowedMaterials.status,
+                          };
+                          await Promise.all([
+                            authorized.body?.cancel(),
+                            deniedMaterials.body?.cancel(),
+                            allowedMaterials.body?.cancel(),
+                          ]);
                           await route.fulfill({
-                            status: reply.status(),
+                            status: reply.status,
                             json: await reply.json(),
                           });
+                          checked.resolve(receipt);
                         } catch (error) {
                           checked.reject(error);
                           await route.abort().catch(() => {});
@@ -7261,6 +7283,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       status: 403,
                       expectedLogin: login.id,
                       otherwiseAuthorized: 200,
+                      materialsStatus: 403,
+                      materialsOtherwiseAuthorized: 200,
                     });
                     await detail
                       .getByText('暂时无法打开品牌自媒体，请重试。')
@@ -7268,9 +7292,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     expect(await editor(roots[1]!).isVisible()).toBe(false);
                     await closeDetails('数据分析');
                   } else if (invalidate === 'return-from-shell') {
-                    await brandOpening
-                      .getByRole('button', { name: '返回聊天' })
-                      .click();
+                    const back = brandOpening.getByRole('button', {
+                      name: '返回聊天',
+                    });
+                    await back.focus();
+                    const hiddenEditor = detail.getByRole('button', {
+                      name: '编辑员工',
+                      includeHidden: true,
+                    });
+                    expect(
+                      await hiddenEditor.evaluate((button: HTMLElement) => {
+                        button.focus();
+                        return button === document.activeElement;
+                      }),
+                    ).toBe(false);
+                    await page.keyboard.press('Shift+Tab');
+                    expect(
+                      await detail
+                        .getByRole('button', { name: '关闭', exact: true })
+                        .evaluate(
+                          (button) => button === document.activeElement,
+                        ),
+                    ).toBe(true);
+                    await back.click();
                     await brandOpening.waitFor({ state: 'hidden' });
                     await expect
                       .poll(() =>
@@ -7734,60 +7778,74 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               // Back changes the address before A can open. B is still the
               // visible root when its employee details launch BrandMedia again.
-              unlistedThread = threadId;
-              directory.revision++;
-              await publishDirectory(browserDirectory());
-              await sidebar.getByText(unloadedTitle, { exact: true }).waitFor();
-              const previousSelection = await delayHostSelection(threadId);
-              const currentSelection = await delayHostSelection(
-                pendingB.threadId,
-                bootstrapBrand,
-              );
-              const openingPanel = await holdBrandPanelOpening(
-                pendingB.employeeInstanceId,
-              );
-              const selectOnHost = vi.spyOn(modelCarrier!, 'setSelection');
-              try {
-                await page.goBack();
-                await waitForAccountFixture(
-                  'the history selection before BrandMedia',
-                  previousSelection.requested,
-                );
-                await draft.waitFor();
-                await openDetails('数据分析');
-                await brandShortcut.click();
-                await waitForAccountFixture(
-                  'the current employee selection',
-                  currentSelection.requested,
-                );
-                expect(await brandWorkspace.isVisible()).toBe(false);
-                expect(selectOnHost).not.toHaveBeenCalled();
-                currentSelection.resume();
-                await waitForAccountFixture(
-                  'the BrandMedia event stream after selection',
-                  openingPanel.requested,
-                );
-                expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-                  threadId,
-                );
-                expect(selectOnHost).not.toHaveBeenCalled();
-                await openingPanel.release();
-                await brandWorkspace.waitFor();
-                expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-                  pendingB.threadId,
-                );
-                await brandWorkspace
-                  .getByRole('button', { name: '返回聊天' })
-                  .click();
-                await draft.waitFor();
-              } finally {
-                selectOnHost.mockRestore();
-                await openingPanel.release();
-                await currentSelection.close();
-                await previousSelection.close();
-                unlistedThread = undefined;
+              for (const outcome of ['open', 'back'] as const) {
+                await waitForFocusedRoot(pendingB);
+                unlistedThread = threadId;
                 directory.revision++;
                 await publishDirectory(browserDirectory());
+                await sidebar
+                  .getByText(unloadedTitle, { exact: true })
+                  .waitFor();
+                const previousSelection = await delayHostSelection(threadId);
+                const currentSelection = await delayHostSelection(
+                  pendingB.threadId,
+                  bootstrapBrand,
+                );
+                const openingPanel = await holdBrandPanelOpening(
+                  pendingB.employeeInstanceId,
+                );
+                const selectOnHost = vi.spyOn(modelCarrier!, 'setSelection');
+                try {
+                  await page.goBack();
+                  await waitForAccountFixture(
+                    'the history selection before BrandMedia',
+                    previousSelection.requested,
+                  );
+                  await draft.waitFor();
+                  await openDetails('数据分析');
+                  await brandShortcut.click();
+                  await waitForAccountFixture(
+                    'the current employee selection',
+                    currentSelection.requested,
+                  );
+                  expect(await brandWorkspace.isVisible()).toBe(false);
+                  expect(selectOnHost).not.toHaveBeenCalled();
+                  currentSelection.resume();
+                  await waitForAccountFixture(
+                    'the BrandMedia event stream after selection',
+                    openingPanel.requested,
+                  );
+                  expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+                    threadId,
+                  );
+                  expect(selectOnHost).not.toHaveBeenCalled();
+                  if (outcome === 'open') {
+                    await openingPanel.release();
+                    await brandWorkspace.waitFor();
+                    await brandWorkspace
+                      .getByRole('button', { name: '返回聊天' })
+                      .click();
+                  } else {
+                    await brandOpening
+                      .getByRole('button', { name: '返回聊天' })
+                      .click();
+                    expect(await brandWorkspace.isVisible()).toBe(false);
+                    await closeDetails('数据分析');
+                  }
+                  await page.waitForURL(
+                    (url) =>
+                      url.searchParams.get('threadId') === pendingB.threadId,
+                  );
+                  await draft.waitFor();
+                } finally {
+                  selectOnHost.mockRestore();
+                  await openingPanel.release();
+                  await currentSelection.close();
+                  await previousSelection.close();
+                  unlistedThread = undefined;
+                  directory.revision++;
+                  await publishDirectory(browserDirectory());
+                }
               }
 
               await waitForFocusedRoot(pendingB);

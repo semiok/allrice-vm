@@ -1,7 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
-import { createElement, useSyncExternalStore, type ComponentType } from 'react';
+import {
+  createElement,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+  type ComponentType,
+} from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { brandMediaModule } from '@allrice/contracts';
 import { TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -172,10 +178,23 @@ export function bindEmployeePluginCarrier(
       }
       function Opening() {
         const state = useSyncExternalStore(subscribeOpening, openingSnapshot);
+        const layer = useRef<HTMLDivElement>(null);
+        const dialog = state?.dialog?.isConnected ? state.dialog : undefined;
+        const header = dialog?.querySelector(':scope > header');
+        useLayoutEffect(() => {
+          if (!dialog || !layer.current) return;
+          const covered = [...dialog.children].filter(
+            (node): node is HTMLElement =>
+              node instanceof HTMLElement &&
+              node !== layer.current &&
+              node !== header &&
+              !node.inert,
+          );
+          covered.forEach((node) => (node.inert = true));
+          return () => covered.forEach((node) => (node.inert = false));
+        }, [state, dialog, header]);
         if (!state) return null;
         if (state.Shell && state.onBack) {
-          const dialog = state.dialog?.isConnected ? state.dialog : undefined;
-          const header = dialog?.querySelector(':scope > header');
           // The source dialog's close action must keep its original hit area.
           const insetBlockStart =
             header && dialog
@@ -186,6 +205,7 @@ export function bindEmployeePluginCarrier(
             'div',
             {
               className: css['opening-layer'],
+              ref: layer,
               'data-in-dialog': Boolean(dialog),
               'data-allrice-plugin-pending': state.moduleId,
               style: { insetBlockStart },
@@ -273,6 +293,8 @@ export function bindEmployeePluginCarrier(
             ? undefined
             : document.activeElement);
         const source = getScope();
+        const dialog = trigger?.closest('[role="dialog"]');
+        let focusAfterBack: Element | null;
         const use: BrandMediaOpening = {
           calendar: brandMediaInitialCalendar(),
           signal,
@@ -287,6 +309,13 @@ export function bindEmployeePluginCarrier(
               !(trigger instanceof HTMLElement) ||
               !trigger.isConnected ||
               getScope()?.scope !== source?.scope
+            )
+              return;
+            const focused = document.activeElement;
+            if (
+              focused !== focusAfterBack &&
+              focused !== trigger &&
+              dialog?.contains(focused)
             )
               return;
             trigger.focus({ preventScroll: true });
@@ -305,11 +334,12 @@ export function bindEmployeePluginCarrier(
           showOpening({
             moduleId,
             signal,
-            dialog: trigger?.closest('[role="dialog"]'),
+            dialog,
             Shell,
             onBack() {
               if (brandOpening !== use || signal.aborted) return;
               flushSync(() => controller.abort(brandMediaBack));
+              focusAfterBack = document.activeElement;
               if (!(trigger instanceof HTMLElement)) return;
               // The shelf releases its disabled button after the cancelled
               // open settles. Detail entries remain focusable inside the dialog.

@@ -1107,6 +1107,31 @@ describe('account workbench browser focus', () => {
 });
 
 describe('BrandMedia account navigation', () => {
+  it('ignores a late management denial from the retired physical connection', async () => {
+    const f = fixture();
+    const original = globalThis.fetch;
+    const denial = Promise.withResolvers<Response>();
+    let previous: AbortSignal | null | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!previous && String(input).endsWith('/status')) {
+        previous = init?.signal;
+        return denial.promise;
+      }
+      return original(input, init);
+    });
+    f.workbench.sidebar.management!.onSessionChanged(
+      f.initialProjection.workspace.sessions[0]!,
+    );
+    expect(previous?.aborted).toBe(false);
+    f.socket().close();
+    expect(previous?.aborted).toBe(true);
+    f.publishMux(f.mux(), crypto.randomUUID());
+    denial.resolve(new Response(null, { status: 403 }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.workbench.signal.aborted).toBe(false);
+    expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
+  });
+
   it('waits for the authenticated mux and shares one increasing sequence with exact ordinary selects', async () => {
     const f = fixture(true, true, false);
     const active = new AbortController();
@@ -1193,9 +1218,12 @@ describe('BrandMedia account navigation', () => {
     const result = f.brand();
     const stale = expect(result).rejects.toMatchObject({ name: 'AbortError' });
     f.socket().close();
-    await expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
-    const restoredByStatus = f.publishDirectory([f.first, f.next]);
-    await restoredByStatus;
+    await vi.waitFor(() => {
+      expect(f.requests.some(({ path }) => path.endsWith('/status'))).toBe(
+        true,
+      );
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
     const replacement = f.mux();
     f.publishMux(f.socket());

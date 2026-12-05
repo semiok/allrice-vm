@@ -222,6 +222,8 @@ export function createAccountWorkbenchBrowser(
 
   async function readDirectory(caller?: AbortSignal) {
     const reply = await request('status', { workspaceId }, caller);
+    signal.throwIfAborted();
+    caller?.throwIfAborted();
     if (reply.status === 403) return cancel('denied');
     if (reply.status === 404) return cancel('renew');
     if (!reply.ok) return;
@@ -1057,7 +1059,9 @@ export function createAccountWorkbenchBrowser(
 
   function refreshDirectory(caller?: AbortSignal) {
     // The normal mux projection or its reconnect restores current data.
-    return readDirectory(caller).catch(() => undefined);
+    const peer = navigationPeer.controller.signal;
+    const active = caller ? AbortSignal.any([peer, caller]) : peer;
+    return readDirectory(active).catch(() => undefined);
   }
 
   async function readScheduleCatalog(

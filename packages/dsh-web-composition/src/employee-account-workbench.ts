@@ -836,6 +836,7 @@ export function bindEmployeeAccountWorkbench(
         brandMedia?: { calendar: BrandMediaCalendar },
       ) {
         signal.throwIfAborted();
+        const brandAuthority = brandMedia && port.brandMediaReadAuthority?.();
         const preflight = new AbortController();
         const preflightSignal = AbortSignal.any([
           active,
@@ -888,15 +889,16 @@ export function bindEmployeeAccountWorkbench(
         if (focusedEmployee && !admission) return { root: focusedEmployee };
         if (focusedEmployee && admission) {
           const order = selectionOrder;
-          const stillFocused = () =>
+          const ownsFocus = () =>
             order === selectionOrder &&
             !active.aborted &&
-            !signal.aborted &&
+            !brandAuthority?.aborted &&
             (!request || request.signal.aborted) &&
             getSelected() === focusedEmployee &&
             (brandMedia !== undefined ||
               port.isHostSelectionCurrent?.(focusedEmployee.root.target) ===
                 true);
+          const stillFocused = () => !signal.aborted && ownsFocus();
           if (stillFocused()) {
             if (
               !admission.current() &&
@@ -906,21 +908,25 @@ export function bindEmployeeAccountWorkbench(
             )
               return null;
             if (!stillFocused() || !admission.current()) return null;
+            const publishFocus = (replace: boolean) => {
+              if (ownsFocus())
+                observeFocus(
+                  focusedEmployee.root,
+                  port.onSelectionCommitted?.(
+                    focusedEmployee.root.target,
+                    replace,
+                  ),
+                );
+            };
             return {
               root: focusedEmployee,
               ...(brandMedia && {
                 confirm() {
-                  if (!stillFocused()) return;
                   // History may have moved while the previous native view
                   // stayed mounted. Commit its address only after the open.
-                  observeFocus(
-                    focusedEmployee.root,
-                    port.onSelectionCommitted?.(
-                      focusedEmployee.root.target,
-                      false,
-                    ),
-                  );
+                  if (!signal.aborted) publishFocus(false);
                 },
+                restore: () => publishFocus(true),
               }),
             };
           }

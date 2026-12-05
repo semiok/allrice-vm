@@ -69,3 +69,12 @@ it('requires an authenticated current workspace before any file read', async () 
   ).toBe(401);
   expect(mocked.file).not.toHaveBeenCalled();
 });
+
+it('rejects the login of a different document before rendering file bytes', async () => {
+  const opened = request();
+  opened.headers.set('x-allrice-expected-session-id', 'old-login');
+  const result = await GET(opened, { params: Promise.resolve({ id }) });
+  expect(result.status).toBe(403);
+  expect(mocked.file).not.toHaveBeenCalled();
+  expect(mocked.preview).not.toHaveBeenCalled();
+});
