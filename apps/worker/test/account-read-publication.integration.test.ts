@@ -789,9 +789,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const f = await setup();
       const active = new AbortController();
       const read = await publication(f, 'catalog', active.signal);
-      const transactions = vi.spyOn(f.db, 'begin');
       const timeout = new DOMException('Caller deadline', 'TimeoutError');
       const lock = await holdHost(f);
+      const transactions = vi.spyOn(f.db, 'begin');
       const attempted = read.run();
       void attempted.catch(() => {});
       try {
