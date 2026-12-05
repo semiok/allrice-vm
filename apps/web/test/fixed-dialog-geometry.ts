@@ -2,10 +2,11 @@ import type { Locator } from '../../worker/node_modules/playwright-core/index.js
 
 export function measureFixedDialog(dialog: Locator) {
   return dialog.evaluate((node) => {
-    // A reserved scrollbar gutter narrows the fixed viewport during scroll lock.
-    const probe = document.createElement('div');
+    // Measure the gutter without inheriting a containing block from the portal.
+    const doc = node.ownerDocument;
+    const probe = doc.createElement('div');
     probe.style.cssText = 'position: fixed; inset: 0; visibility: hidden';
-    node.parentElement!.append(probe);
+    doc.documentElement.append(probe);
     const frame = probe.getBoundingClientRect();
     const bounds = node.getBoundingClientRect();
     probe.remove();
