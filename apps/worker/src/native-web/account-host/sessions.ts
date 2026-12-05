@@ -94,7 +94,7 @@ export function readAccountGuestTeamGrant(
     await assertDEntryA2WriteOpen(tx, session);
     // Keep the user's opt-in while the receiver is running a delegated turn.
     const blocked = forExecution && (await hasActiveDelegation(tx, session));
-    const epoch = await readTeamTaskPluginGrant(tx, session);
+    const epoch = await readTeamTaskPluginGrant(tx, session, !!transaction);
     return {
       epoch,
       ...(epoch && blocked && { delegationActive: true as const }),
@@ -112,7 +112,7 @@ export function readAccountGuestSubagentGrant(
     // An A4 Team delivery or return reserves a delegation Run. A native
     // subagent can wake the root after that Run's turn has ended.
     if (await hasActiveDelegation(tx, session)) return { epoch: null };
-    return { epoch: await readSubagentPluginGrant(tx, session) };
+    return { epoch: await readSubagentPluginGrant(tx, session, !!transaction) };
   };
   return transaction ? read(transaction) : getDatabase().begin(read);
 }

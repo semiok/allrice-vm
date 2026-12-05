@@ -192,13 +192,96 @@ export async function assertDEntryAccountHostWriter(
   return lockAccountHostAuthority(tx, key, noWait);
 }
 
-/** Pins the exact live Guest through a read-only admission and reply. */
-export function assertDEntryAccountHostReader(
+/** Pins the exact live Guest inside the bounded read publication below. */
+export async function assertDEntryAccountHostReader(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
   jobId: string,
 ) {
-  return lockAccountHostAuthority(tx, key, true, jobId);
+  await assertDEntryCutoverAdmission(tx, 'account');
+  await lockAccountHostAuthority(tx, key, false, jobId);
+}
+
+const readPublicationMs = 1_500;
+
+export function isDEntryAccountReadConflict(error: unknown) {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === '55P03' || error.code === '40001')
+  );
+}
+
+/** Rebuild one read publication on a fresh snapshot after contention. The
+ * callback must put its first externally visible write behind publish(). */
+export async function withDEntryAccountReadPublication<T>(
+  sql: ReturnType<typeof getDatabase>,
+  signal: AbortSignal,
+  read: (
+    tx: TransactionSql,
+    publication: {
+      signal: AbortSignal;
+      check(): void;
+      publish(write: () => void): void;
+    },
+  ) => Promise<T>,
+  options?: { repeatableRead: true },
+): Promise<T> {
+  const deadline = performance.now() + readPublicationMs;
+  const timeout = new DOMException('Account read deadline', 'TimeoutError');
+  const active = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(readPublicationMs),
+  ]);
+  function remaining(current: AbortSignal) {
+    current.throwIfAborted();
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0) throw timeout;
+    return ms;
+  }
+  for (let attempt = 0; ; attempt++) {
+    // PG measures transaction_timeout from BEGIN. Anchor the server duration
+    // before checkout so our publication deadline cannot outlive its locks.
+    const transactionMs = remaining(active);
+    const settled = new AbortController();
+    const current = AbortSignal.any([active, settled.signal]);
+    let published = false;
+    const check = () => {
+      remaining(current);
+    };
+    const run = async (tx: TransactionSql) => {
+      const ms = remaining(current);
+      await tx`select set_config('lock_timeout', ${String(Math.min(ms, 500))}, true),
+                      set_config('statement_timeout', ${String(ms)}, true),
+                      set_config('transaction_timeout', ${String(transactionMs)}, true)`;
+      check();
+      return read(tx, {
+        signal: current,
+        check,
+        publish(write) {
+          check();
+          published = true;
+          write();
+        },
+      });
+    };
+    try {
+      const result = await (options?.repeatableRead
+        ? sql.begin('isolation level repeatable read', run)
+        : sql.begin(run));
+      if (!published) check();
+      return result as T;
+    } catch (error) {
+      // A disconnect can reject begin before an asynchronous callback ends.
+      // Its old authority must not publish after the transaction has failed.
+      settled.abort(error);
+      if (published || attempt > 0 || !isDEntryAccountReadConflict(error))
+        throw error;
+      remaining(active);
+    } finally {
+      settled.abort();
+    }
+  }
 }
 
 async function lockAccountHostAuthority(
