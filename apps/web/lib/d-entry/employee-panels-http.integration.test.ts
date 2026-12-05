@@ -896,6 +896,15 @@ suite(
             await page.addInitScript(
               ({ loginSessionId, principal, selection, directory }) => {
                 const lifetime = new AbortController();
+                // Match the authenticated owner's stable root objects for
+                // this document so the native workspace can mount them.
+                const snapshot = {
+                  workspace: directory.workspace,
+                  roots: directory.roots.map((target) => ({
+                    target,
+                    signal: lifetime.signal,
+                  })),
+                };
                 Object.assign(window, {
                   __a6Sockets: [],
                   __a6Admission: {
@@ -904,13 +913,7 @@ suite(
                     signal: lifetime.signal,
                     initial: selection,
                     sidebar: { createEmployee() {}, openEmployeeSettings() {} },
-                    getDirectory: () => ({
-                      workspace: directory.workspace,
-                      roots: directory.roots.map((target) => ({
-                        target,
-                        signal: lifetime.signal,
-                      })),
-                    }),
+                    getDirectory: () => snapshot,
                     subscribeDirectory: () => () => {},
                     async openThread() {
                       throw Error(
@@ -942,6 +945,11 @@ suite(
             await routeManagedAccountEntry(page, host.origin);
             await page.goto(host.origin);
             await editor(page).waitFor();
+            await page.waitForFunction(
+              (id) =>
+                Reflect.get(window, '__a6Observed')?.inspect().account === id,
+              thread.id,
+            );
             return inbound;
           }
           const completedTurns = (page: Page) =>
