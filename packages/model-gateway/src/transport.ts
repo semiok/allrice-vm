@@ -4,6 +4,7 @@ import {
   prepareDeepSeekChatRequest,
 } from './deepseek-api.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
 import type { Sql } from 'postgres';
 import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
@@ -33,6 +34,32 @@ import {
 import { createOwnedModelTransport } from './owned-transport.ts';
 
 type Fetch = typeof globalThis.fetch;
+const gatewayTiming = channel('allrice:model-gateway:timing');
+
+export function measureGatewayStage<T>(
+  nativeCallId: string,
+  stage: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  return gatewayTiming.hasSubscribers ? measure() : work();
+
+  async function measure() {
+    const started = performance.now();
+    let ok = false;
+    try {
+      const value = await work();
+      ok = true;
+      return value;
+    } finally {
+      gatewayTiming.publish({
+        nativeCallId,
+        stage,
+        durationMs: performance.now() - started,
+        ok,
+      });
+    }
+  }
+}
 
 function codexBearerDeadline(request: Request) {
   const token = request.headers
@@ -496,20 +523,31 @@ export function createMeteredTransport(options: {
         })());
       let registrationStage: Parameters<ModelPredispatchFailure>[0] =
         'watch-capacity';
+      const measure = <T>(stage: string, work: () => Promise<T>) =>
+        measureGatewayStage(options.binding.native.callId, stage, work);
       try {
         // Listen first, then atomically try admission: a release between those
         // operations is remembered, so a waiter cannot lose its wakeup.
         const watch =
           classification.kind === 'model'
-            ? await options.store.watchCapacity(attempt.personId, requestSignal)
+            ? await measure('capacity-listen', () =>
+                options.store.watchCapacity(attempt.personId, requestSignal),
+              )
             : null;
         try {
           for (;;) {
             registrationStage = 'attempt-authorization';
             requestSignal.throwIfAborted();
-            if (!refreshing) await options.assertCurrent(requestSignal);
+            if (!refreshing)
+              await measure('attempt-authorization', () =>
+                options.assertCurrent(requestSignal),
+              );
             registrationStage = 'register-attempt';
-            if (await options.store.tryStartAttempt(attempt)) {
+            if (
+              await measure('register-attempt', () =>
+                options.store.tryStartAttempt(attempt),
+              )
+            ) {
               started = true;
               hasStartedAttempt = true;
               break;
@@ -520,19 +558,25 @@ export function createMeteredTransport(options: {
             // this waiter revocable without timing preparation itself.
             if (!refreshing)
               await options.observeModelDelivery?.(requestSignal);
-            await watch.wait();
+            await measure('capacity-wait', () => watch.wait());
           }
         } finally {
           await watch?.close();
         }
         registrationStage = 'dispatch-authorization';
         // Current epoch/membership may have changed while the intent committed.
-        if (!refreshing) await options.assertCurrent(requestSignal);
+        if (!refreshing)
+          await measure('post-intent-authorization', () =>
+            options.assertCurrent(requestSignal),
+          );
         requestSignal.throwIfAborted();
         // A pre-freeze 8-slot waiter remains queued until its first actual
         // transport. The activation owns the entire request and final drain.
-        await options.activate();
-        if (!refreshing) await options.assertCurrent(requestSignal);
+        await measure('activate', () => options.activate());
+        if (!refreshing)
+          await measure('post-activate-authorization', () =>
+            options.assertCurrent(requestSignal),
+          );
         requestSignal.throwIfAborted();
         // Construct only after admission and durable intent. A replayable body
         // (including null) lets native Fetch resend 421 inside one call. Send the
@@ -603,14 +647,20 @@ export function createMeteredTransport(options: {
             }),
           duplex: 'half',
         };
-        const authority =
-          await options.provider.assertDispatchCurrent?.(requestSignal);
+        const authority = options.provider.assertDispatchCurrent
+          ? await measure('credential-authorization', () =>
+              options.provider.assertDispatchCurrent!(requestSignal),
+            )
+          : undefined;
         const assertProviderCredential =
           modelWrite && options.binding.provider === 'openai-codex'
             ? codexBearerDeadline(request)
             : undefined;
         // Preparation and intent are complete. Observe revocation while connecting.
-        if (!refreshing) await options.observeModelDelivery?.(requestSignal);
+        if (!refreshing && options.observeModelDelivery)
+          await measure('pre-connect-observation', () =>
+            options.observeModelDelivery!(requestSignal),
+          );
         const scheduledWrite =
           modelWrite &&
           options.binding.native.scheduledMessageIds !== undefined;

@@ -33,9 +33,27 @@ import type {
   ToolReceipts,
 } from './types.js';
 import type { EvidenceReceipt } from './execution-record.js';
+import { awaitAccountAuthorityRead } from '../model-authorization/authority-read.js';
 import { reject } from './reference-request.js';
 
 type TurnHost = Parameters<ProductionNativeModelExecution['attach']>[0];
+type MemoryDispatch = {
+  authority: ModelDispatchAuthority;
+  start(
+    document: string,
+    transaction: ReturnType<typeof getDatabase>,
+  ): Promise<void>;
+};
+type AdoptedMemoryCall = NativeTurnCall &
+  Required<
+    Pick<NativeTurnCall, 'memoryEvidence' | 'memoryAuthor' | 'delivery'>
+  >;
+
+function hasAdoptedMemory(
+  entry: NativeTurnCall | undefined,
+): entry is AdoptedMemoryCall {
+  return !!entry?.memoryEvidence && !!entry.memoryAuthor && !!entry.delivery;
+}
 
 export function createTurnMemoryContext(dependencies: {
   memory: TurnHost['nativeMemory'];
@@ -284,60 +302,20 @@ export function createTurnMemoryContext(dependencies: {
     });
   }
 
-  async function readMemoryIndex(
+  async function readAdoptedMemoryIndex(
+    entry: AdoptedMemoryCall,
+    attempt: Awaited<ReturnType<ReadAuthorizedCall>>['attempt'],
     call: ModelCallBinding,
-    signal: AbortSignal,
+    active: AbortSignal,
     phase: 'seal' | 'dispatch',
-    dispatch?: {
-      authority: ModelDispatchAuthority;
-      start(
-        document: string,
-        transaction: ReturnType<typeof getDatabase>,
-      ): Promise<void>;
-    },
+    dispatch?: MemoryDispatch,
   ) {
-    const entry = calls.get(call.native.callId);
-    if (entry?.account?.goal) {
-      if (dispatch) return reject();
-      return undefined;
-    }
-    if (memory && entry?.business && !entry.memoryEvidence) {
-      if (!entry.delivery) return reject();
-      const active = AbortSignal.any([signal, entry.delivery, entry.route]);
-      if (dispatch) {
-        const { codex } = dispatch.authority;
-        if ((call.provider === 'openai-codex') !== !!codex) return reject();
-        await entry.business.withConfirmedMemory(
-          active,
-          async (document, tx) => {
-            if (document !== entry.confirmedMemoryDocument) return reject();
-            await dispatch.start(
-              document,
-              tx as unknown as ReturnType<typeof getDatabase>,
-            );
-          },
-          codex,
-        );
-        return;
-      }
-      if (phase !== 'seal') return reject();
-      return entry.business.withConfirmedMemory(active, async (document) => {
-        entry.confirmedMemoryDocument = document;
-        return document || undefined;
-      });
-    }
-    if (!memory || !entry?.memoryEvidence || !entry.memoryAuthor) {
-      if (dispatch) return reject();
-      return undefined;
-    }
-    if (!entry.delivery) return reject();
     const { memoryEvidence, memoryAuthor } = entry;
-    const active = AbortSignal.any([
-      signal,
-      entry.delivery,
-      memoryAuthor.revoked,
-    ]);
-    const { attempt } = await readAuthorizedCall(call, active);
+    const assertCurrent = () => {
+      active.throwIfAborted();
+      if (calls.get(call.native.callId) !== entry) return reject();
+    };
+    assertCurrent();
     if (!matchesMemoryTools(attempt.observation)) return reject();
     if (
       JSON.stringify(attempt.observation?.human) !==
@@ -346,10 +324,6 @@ export function createTurnMemoryContext(dependencies: {
       return reject();
     const receipts = toolRequests.get(memoryAuthor);
     const attemptId = memoryEvidence.request.nativeAttemptId;
-    const assertCurrent = () => {
-      active.throwIfAborted();
-      if (calls.get(call.native.callId) !== entry) return reject();
-    };
     const assertOriginal = (executionRef: string | undefined) => {
       assertCurrent();
       if (
@@ -409,5 +383,104 @@ export function createTurnMemoryContext(dependencies: {
     return issued?.memoryIndexDocument;
   }
 
-  return { matchesMemoryTools, publishMemoryCall, readMemoryIndex };
+  async function readMemoryIndex(
+    call: ModelCallBinding,
+    signal: AbortSignal,
+    phase: 'seal' | 'dispatch',
+    dispatch?: MemoryDispatch,
+  ) {
+    const entry = calls.get(call.native.callId);
+    if (entry?.account?.goal) {
+      if (dispatch) return reject();
+      return undefined;
+    }
+    if (memory && entry?.business && !entry.memoryEvidence) {
+      if (!entry.delivery) return reject();
+      const active = AbortSignal.any([signal, entry.delivery, entry.route]);
+      if (dispatch) {
+        const { codex } = dispatch.authority;
+        if ((call.provider === 'openai-codex') !== !!codex) return reject();
+        await entry.business.withConfirmedMemory(
+          active,
+          async (document, tx) => {
+            if (document !== entry.confirmedMemoryDocument) return reject();
+            await dispatch.start(
+              document,
+              tx as unknown as ReturnType<typeof getDatabase>,
+            );
+          },
+          codex,
+        );
+        return;
+      }
+      if (phase !== 'seal') return reject();
+      return entry.business.withConfirmedMemory(active, async (document) => {
+        entry.confirmedMemoryDocument = document;
+        // An empty index is still the document sealed for this attempt.
+        return document;
+      });
+    }
+    if (!memory || !entry?.memoryEvidence || !entry.memoryAuthor) {
+      if (dispatch) return reject();
+      return undefined;
+    }
+    if (!hasAdoptedMemory(entry)) return reject();
+    const active = AbortSignal.any([
+      signal,
+      entry.delivery,
+      entry.memoryAuthor.revoked,
+    ]);
+    const { attempt } = await readAuthorizedCall(call, active);
+    return readAdoptedMemoryIndex(
+      entry,
+      attempt,
+      call,
+      active,
+      phase,
+      dispatch,
+    );
+  }
+
+  // The production account assertCall uses this same live readAuthorizedCall.
+  // Pair it with the exact delivery owner before lending its result to the
+  // reader. Other callers and phases keep their independent checks.
+  async function prepareSeal(
+    call: ModelCallBinding,
+    signal: AbortSignal,
+    delivery: AbortSignal,
+  ) {
+    const entry = calls.get(call.native.callId);
+    if (
+      !memory ||
+      !hasAdoptedMemory(entry) ||
+      !entry.account ||
+      entry.account.goal ||
+      entry.delivery !== delivery ||
+      entry.memoryAuthor !== entry.scope ||
+      call.native.attemptKind !== 'assistant' ||
+      call.native.scheduledMessageIds
+    )
+      return undefined;
+    const active = AbortSignal.any([
+      signal,
+      delivery,
+      entry.memoryAuthor.revoked,
+    ]);
+    const { owner, attempt } = await awaitAccountAuthorityRead(active, () =>
+      readAuthorizedCall(call, active),
+    );
+    if (owner !== entry.account.guest) return reject();
+    let consumed = false;
+    return () => {
+      if (consumed) return reject();
+      consumed = true;
+      return readAdoptedMemoryIndex(entry, attempt, call, active, 'seal');
+    };
+  }
+
+  return {
+    matchesMemoryTools,
+    publishMemoryCall,
+    readMemoryIndex: Object.assign(readMemoryIndex, { prepareSeal }),
+  };
 }
