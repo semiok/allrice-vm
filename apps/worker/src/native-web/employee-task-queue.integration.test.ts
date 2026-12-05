@@ -8224,11 +8224,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await submitPrompt(ai.id, aiSession, aiInput.requestId, {
           request: pendingAi.input.request,
         });
-        if (diagnostics.length)
-          throw new AggregateError(
-            diagnostics,
-            'BrandMedia native reference failed',
-          );
+        // DSH generates a title independently on the first prompt.
+        // The hidden root only grants an assistant attempt for the panel job.
+        await expect
+          .poll(() => diagnostics, { timeout: 5_000 })
+          .toEqual([
+            expect.objectContaining({
+              message: 'Isolated native endpoint /v1/reference/session-title',
+              cause: expect.objectContaining({ code: 'AUTHORIZATION_DENIED' }),
+            }),
+          ]);
+        diagnostics.length = 0;
         await finishRun(ai.id);
         expect(stepsByRun.get(ai.id)).toBe(2);
         expect(
