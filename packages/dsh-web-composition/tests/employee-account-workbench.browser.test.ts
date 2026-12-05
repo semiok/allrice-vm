@@ -7208,65 +7208,60 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     const checked = Promise.withResolvers<{
                       status: number;
                       expectedLogin?: string;
-                      sentReplacement: boolean;
+                      otherwiseAuthorized: number;
                     }>();
-                    const releaseCheck = Promise.withResolvers<void>();
                     void checked.promise.catch(() => {});
                     await page.route(
                       (url) => url.pathname === modules,
                       async (route) => {
                         try {
-                          const headers = await route.request().allHeaders();
-                          const reply = await route.fetch();
+                          const request = route.request();
+                          const headers = new Headers(
+                            await request.allHeaders(),
+                          );
+                          const expectedLogin = headers.get(
+                            'x-allrice-expected-session-id',
+                          );
+                          headers.set(
+                            'cookie',
+                            `allrice_session=${samePerson.token}`,
+                          );
+                          // Ask the real Web/PG route with the replacement
+                          // credential while the original document stays live.
+                          const control = new Headers(headers);
+                          control.delete('x-allrice-expected-session-id');
+                          const [reply, authorized] = await Promise.all([
+                            fetch(request.url(), { headers }),
+                            fetch(request.url(), { headers: control }),
+                          ]);
                           checked.resolve({
                             status: reply.status(),
-                            expectedLogin:
-                              headers['x-allrice-expected-session-id'],
-                            sentReplacement: (headers.cookie ?? '')
-                              .split('; ')
-                              .includes(`allrice_session=${samePerson.token}`),
+                            expectedLogin: expectedLogin ?? undefined,
+                            otherwiseAuthorized: authorized.status,
                           });
-                          await releaseCheck.promise;
-                          await route.fulfill({ response: reply });
+                          await authorized.body?.cancel();
+                          await route.fulfill({
+                            status: reply.status(),
+                            json: await reply.json(),
+                          });
                         } catch (error) {
                           checked.reject(error);
+                          await route.abort().catch(() => {});
                         }
                       },
                       { times: 1 },
                     );
-                    await page
-                      .context()
-                      .addCookies([
-                        {
-                          name: 'allrice_session',
-                          value: samePerson.token,
-                          url: origin,
-                        },
-                      ]);
-                    try {
-                      releaseSelection.resolve();
-                      expect(
-                        await waitForAccountFixture(
-                          'module grant after login changes',
-                          checked.promise,
-                        ),
-                      ).toEqual({
-                        status: 403,
-                        expectedLogin: login.id,
-                        sentReplacement: true,
-                      });
-                    } finally {
-                      await page
-                        .context()
-                        .addCookies([
-                          {
-                            name: 'allrice_session',
-                            value: token,
-                            url: origin,
-                          },
-                        ]);
-                      releaseCheck.resolve();
-                    }
+                    releaseSelection.resolve();
+                    expect(
+                      await waitForAccountFixture(
+                        'module grant after login changes',
+                        checked.promise,
+                      ),
+                    ).toEqual({
+                      status: 403,
+                      expectedLogin: login.id,
+                      otherwiseAuthorized: 200,
+                    });
                     await detail
                       .getByText('暂时无法打开品牌自媒体，请重试。')
                       .waitFor();
