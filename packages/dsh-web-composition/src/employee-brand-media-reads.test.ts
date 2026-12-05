@@ -228,6 +228,8 @@ it.each([true, false])(
   async (complete) => {
     const source = {
       root,
+      calendar: date,
+      signal: new AbortController().signal,
       read: vi.fn(async () => ({
         ...ready,
         calendar: { ...ready.calendar, complete },
@@ -257,6 +259,8 @@ it.each([
   async (wrong) => {
     const { reads, fetcher } = fixture().start(scope, grant, {
       root,
+      calendar: date,
+      signal: new AbortController().signal,
       read: async () => wrong,
     });
     const reader = new AbortController().signal;

@@ -69,6 +69,7 @@ import {
   BrandMediaSelectedReferences,
 } from './employee-brand-media-references';
 import {
+  brandMediaInitialCalendar,
   brandMediaReadGroups,
   createBrandMediaReads,
   type BrandMediaPanel,
@@ -752,9 +753,10 @@ function BrandMediaWorkspaceContent({
     () => createEmployeeBrandMediaClient({ ...panel, loginSessionId }),
     [panel, loginSessionId],
   );
-  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const now = localDate(new Date(), timezone).slice(0, 7);
-  const [initialMonth] = useState(now);
+  const [initialCalendar] = useState(
+    () => panel.brandMediaBootstrap?.calendar ?? brandMediaInitialCalendar(),
+  );
+  const { month: initialMonth, timezone } = initialCalendar;
   const reads = useMemo(
     () =>
       createBrandMediaReads(client, panel, { month: initialMonth, timezone }),
@@ -762,7 +764,7 @@ function BrandMediaWorkspaceContent({
   );
   const fileAccess = useBrandMediaFileAccess(panel.signal, panel.returnToChat);
   const [tab, setTab] = useState<Tab>('calendar');
-  const [month, setMonth] = useState(now);
+  const [month, setMonth] = useState(initialMonth);
   const [filter, setFilter] = useState<(typeof filters)[number]>('all');
   const [cursor, setCursor] = useState<Cursor>();
   type ArticleView = { id: string; lifetime: AbortController };

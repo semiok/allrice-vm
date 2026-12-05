@@ -6,6 +6,11 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import type { BrandMediaOpening } from './employee-plugin-carrier';
+import type {
+  BrandMediaCalendar,
+  BrandMediaOpeningSeed,
+} from './employee-brand-media-reads';
 import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
@@ -161,11 +166,13 @@ export function bindEmployeeDetailPlugins(
     signal: AbortSignal,
     authorize: (signal: AbortSignal) => Promise<void>,
     admission?: EmployeePluginSelectionAdmission,
+    brandMedia?: { calendar: BrandMediaCalendar },
   ) => Promise<
     | {
         root: EmployeeAccountActiveRoot;
         restore?: () => void;
         confirm?: () => void;
+        brandMediaBootstrap?: BrandMediaOpeningSeed;
       }
     | null
     | undefined
@@ -552,11 +559,22 @@ export function bindEmployeeDetailPlugins(
         return;
       const attempt = { plugin, controller: new AbortController() };
       opening.current = attempt;
-      const signal = AbortSignal.any([lifetime, attempt.controller.signal]);
+      const caller = AbortSignal.any([lifetime, attempt.controller.signal]);
+      let signal = caller;
+      let openingBrand: BrandMediaOpening | undefined;
       setWorking(true);
       setError('');
       let restoreSelection: (() => void) | undefined;
       try {
+        const carrier =
+          plugin.id === brand.id
+            ? ctx.get('allriceEmployeePluginCarrier')
+            : undefined;
+        if (plugin.id === brand.id) {
+          if (!carrier) throw Error('Employee plugin carrier unavailable');
+          openingBrand = carrier.beginBrandMediaOpening(caller);
+          signal = openingBrand.signal;
+        }
         let observedRevision = brandDirectoryRevision.current;
         const currentRevision = () =>
           plugin.id !== brand.id ||
@@ -590,6 +608,7 @@ export function bindEmployeeDetailPlugins(
                 refresh: readCurrent,
               }
             : undefined,
+          openingBrand && { calendar: openingBrand.calendar },
         );
         if (plugin.id === brand.id)
           restoreSelection = selectedEmployee?.restore;
@@ -605,7 +624,6 @@ export function bindEmployeeDetailPlugins(
           guide.current = new AbortController();
           setTeamRoot(owns);
         } else {
-          const carrier = ctx.get('allriceEmployeePluginCarrier');
           if (!carrier) throw Error('Employee plugin carrier unavailable');
           await carrier.open(
             brand.id,
@@ -614,6 +632,10 @@ export function bindEmployeeDetailPlugins(
                 owns.root.target.nativeSessionId as InputDock['sessionId'],
               )?.focus(),
             signal,
+            {
+              opening: openingBrand,
+              brandMediaBootstrap: selectedEmployee?.brandMediaBootstrap,
+            },
           );
           if (!signal.aborted && selection.getSnapshot() === owns) {
             selectedEmployee?.confirm?.();
@@ -624,6 +646,7 @@ export function bindEmployeeDetailPlugins(
       } catch {
         if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
       } finally {
+        openingBrand?.close();
         restoreSelection?.();
         if (opening.current === attempt) {
           opening.current = undefined;

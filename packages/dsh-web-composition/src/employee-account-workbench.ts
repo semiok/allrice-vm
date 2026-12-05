@@ -38,6 +38,10 @@ import {
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
 import { createEmployeeSidebarStatus } from './employee-sidebar-status';
+import type {
+  BrandMediaCalendar,
+  BrandMediaOpeningSeed,
+} from './employee-brand-media-reads';
 import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
@@ -103,6 +107,10 @@ export interface EmployeeAccountWorkbenchPort {
       readonly signal: AbortSignal;
     },
   ): Promise<string>;
+  openBrandMedia?(
+    selection: DEntrySelectionInput,
+    options: { calendar: BrandMediaCalendar; signal: AbortSignal },
+  ): Promise<BrandMediaOpeningSeed>;
   readDelegation?(
     id: string,
     signal: AbortSignal,
@@ -539,10 +547,14 @@ export function bindEmployeeAccountWorkbench(
         options: {
           admission?: EmployeePluginSelectionAdmission;
           expectedRoot?: AccountWorkbenchRoot;
+          brandMedia?: {
+            calendar: BrandMediaCalendar;
+            accept(seed: BrandMediaOpeningSeed): void;
+          };
         } = {},
       ) {
         if (active.aborted || caller?.aborted) return;
-        const { admission, expectedRoot } = options;
+        const { admission, expectedRoot, brandMedia } = options;
         const initial = source === 'initial';
         // Repeating the same explicit New before native selection commits
         // must not send a second account create with a different operation ID.
@@ -763,12 +775,17 @@ export function bindEmployeeAccountWorkbench(
           if (request?.preview || replacedPreview) publish();
           if (signal.aborted || !currentIntent()) return completion;
           dispatched = true;
-          void port
-            .openThread(selection, {
-              create,
-              signal,
-            })
-            .then((threadId) => {
+          const selectedThread =
+            brandMedia && port.openBrandMedia
+              ? port.openBrandMedia(selection, {
+                  calendar: brandMedia.calendar,
+                  signal,
+                })
+              : port.openThread(selection, { create, signal });
+          void selectedThread
+            .then((receipt) => {
+              const threadId =
+                typeof receipt === 'string' ? receipt : receipt.root.threadId;
               resolveCreation?.(threadId);
               if (signal.aborted) return;
               const target = { ...selection, threadId };
@@ -778,8 +795,20 @@ export function bindEmployeeAccountWorkbench(
                 !root
               )
                 return failed();
-              // The wire receipt returns a business thread ID. Carry the
-              // admitted root object through waits for both native lists.
+              if (typeof receipt !== 'string') {
+                receipt.signal.throwIfAborted();
+                if (root.target !== receipt.root) return failed();
+                receipt.signal.addEventListener(
+                  'abort',
+                  () => current.abort(),
+                  {
+                    once: true,
+                    signal,
+                  },
+                );
+                brandMedia?.accept(receipt);
+              }
+              // Carry the admitted root through waits for both native lists.
               open(root, true);
             })
             .catch(failed);
@@ -797,6 +826,7 @@ export function bindEmployeeAccountWorkbench(
         signal: AbortSignal,
         authorize: (signal: AbortSignal) => Promise<void>,
         admission?: EmployeePluginSelectionAdmission,
+        brandMedia?: { calendar: BrandMediaCalendar },
       ) {
         signal.throwIfAborted();
         const preflight = new AbortController();
@@ -882,12 +912,23 @@ export function bindEmployeeAccountWorkbench(
           sidebarSnapshot?.tree.sessions.find(
             (thread) => sessionEmployeeKey(thread) === employeeInstanceId,
           )?.id;
+        let brandMediaBootstrap: BrandMediaOpeningSeed | undefined;
         const pending = select(
           { workspaceId, employeeInstanceId, threadId },
           false,
           admission ? 'plugin' : 'user',
           AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-          admission ? { admission } : undefined,
+          {
+            admission,
+            ...(brandMedia && {
+              brandMedia: {
+                calendar: brandMedia.calendar,
+                accept(seed) {
+                  brandMediaBootstrap = seed;
+                },
+              },
+            }),
+          },
         );
         const choosing = request?.controller;
         const chosen = await pending;
@@ -931,6 +972,7 @@ export function bindEmployeeAccountWorkbench(
           return {
             root: next,
             restore,
+            brandMediaBootstrap,
             confirm: admission
               ? () => {
                   if (!signal.aborted) rememberSelection(false);
@@ -975,6 +1017,21 @@ export function bindEmployeeAccountWorkbench(
             : null;
         },
         readGrant: readEmployeePluginGrant,
+        ...(port.openBrandMedia && {
+          async bootstrapBrandMedia(selection, calendar, signal) {
+            const view = getSelected();
+            if (!view || view.signal !== selection.signal)
+              throw new DOMException('Session unavailable', 'AbortError');
+            const seed = await port.openBrandMedia!(view.root.target, {
+              calendar,
+              signal,
+            });
+            signal.throwIfAborted();
+            if (getSelected() !== view || seed.root !== view.root.target)
+              throw new DOMException('Session unavailable', 'AbortError');
+            return seed;
+          },
+        }),
         ...(queries && {
           openQueries(selection, grant, signal) {
             const view = getSelected();

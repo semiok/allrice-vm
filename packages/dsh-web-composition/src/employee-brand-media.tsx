@@ -31,6 +31,7 @@ import {
   type EmployeeBrandMediaTarget,
 } from './employee-brand-media-client';
 import {
+  EmployeeBrandMediaOpening,
   EmployeeBrandMediaWorkspace,
   type BrandMediaUploadRetry,
 } from './employee-brand-media-workspace';
@@ -136,6 +137,7 @@ export function bindEmployeeBrandMedia(ctx: Context) {
           : window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId;
       return native.allriceEmployeePluginCarrier.register({
         moduleId,
+        Opening: EmployeeBrandMediaOpening,
         Panel: (panel) => (
           <EmployeeBrandMediaWorkspace
             panel={panel}

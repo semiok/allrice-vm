@@ -319,6 +319,66 @@ const pluginCardVariants = {
 } as const;
 type PluginCardAction = keyof typeof pluginCardVariants;
 
+/** Start at the native click, then sample frames that Chromium can paint. */
+export async function measureAccountBrandMediaOpen(
+  page: Page,
+  trigger: Locator,
+) {
+  await trigger.evaluate((button) => {
+    type Sample = { shellMs: number; usableMs: number };
+    const host = window as typeof window & {
+      brandMediaOpenSample?: Promise<Sample>;
+    };
+    host.brandMediaOpenSample = new Promise<Sample>((resolve, reject) => {
+      button.addEventListener(
+        'click',
+        () => {
+          const start = performance.now();
+          let shellMs: number | undefined;
+          const visible = (selector: string) =>
+            [...document.querySelectorAll(selector)].some((node) => {
+              const rect = node.getBoundingClientRect();
+              return (
+                rect.width > 0 &&
+                rect.height > 0 &&
+                getComputedStyle(node).visibility === 'visible'
+              );
+            });
+          const frame = () => {
+            const elapsed = performance.now() - start;
+            if (
+              visible(
+                '[data-employee-brand-media-opening], [data-employee-brand-media]',
+              )
+            )
+              shellMs ??= elapsed;
+            if (
+              shellMs !== undefined &&
+              visible('[data-employee-brand-media-ready] [role="tabpanel"]')
+            )
+              return resolve({ shellMs, usableMs: elapsed });
+            if (elapsed > 5_000)
+              return reject(Error('BrandMedia did not become usable'));
+            requestAnimationFrame(frame);
+          };
+          requestAnimationFrame(frame);
+        },
+        { capture: true, once: true },
+      );
+    });
+    void host.brandMediaOpenSample.catch(() => {});
+  });
+  await trigger.click();
+  return page.evaluate(
+    () =>
+      (
+        window as typeof window & {
+          brandMediaOpenSample: Promise<{ shellMs: number; usableMs: number }>;
+        }
+      ).brandMediaOpenSample,
+  );
+}
+
 export async function exerciseAccountBrandMedia({
   page,
   editor,
@@ -366,7 +426,7 @@ export async function exerciseAccountBrandMedia({
   });
   const launch = card.getByRole('button', { name: '打开', exact: true });
   const back = shelf.getByRole('button', { name: '返回聊天', exact: true });
-  const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
+  const workspace = page.locator('[data-employee-brand-media]');
   const openShelf = async () => {
     await navigation.click();
     await applications.click();

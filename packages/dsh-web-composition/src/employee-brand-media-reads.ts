@@ -5,17 +5,28 @@ import {
   type BrandMediaWorkspaceBootstrapResult,
   type DEntryAccountWorkbenchRoot,
 } from '@allrice/contracts';
+import { localDate } from '../../../apps/web/app/chatflow/brand-media/calendar';
 import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
 import type { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import {
   EmployeePluginUnavailableError,
   sameEmployeePluginScope,
+  type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 
 type Client = ReturnType<typeof createEmployeeBrandMediaClient>;
 type View = Parameters<Client['read']>[0];
-type Calendar = BrandMediaWorkspaceBootstrapInput['calendar'];
+export type BrandMediaCalendar = BrandMediaWorkspaceBootstrapInput['calendar'];
+export interface BrandMediaOpeningSeed {
+  readonly root: DEntryAccountWorkbenchRoot;
+  readonly calendar: BrandMediaCalendar;
+  readonly signal: AbortSignal;
+  read(
+    calendar: BrandMediaCalendar,
+    signal: AbortSignal,
+  ): Promise<BrandMediaWorkspaceBootstrapResult>;
+}
 export type BrandMediaReadGroup = 'context' | View['view'];
 export const brandMediaReadGroups = [
   'context',
@@ -28,15 +39,48 @@ type ResourceParams = NonNullable<
   Parameters<WorkbenchQueryScope['fetch']>[0]['params']
 >;
 
-/** F0 owns this port. It can consume H3 on the already admitted account mux.
- * No account handle or provisional results are published to the workspace. */
-export type BrandMediaPanel = EmployeePluginPanel & {
-  readonly queries?: WorkbenchQueryScope;
-  readonly brandMediaBootstrap?: {
-    readonly root: DEntryAccountWorkbenchRoot;
-    read(calendar: Calendar, signal: AbortSignal): Promise<unknown>;
-  };
-};
+export type BrandMediaPanel = EmployeePluginPanel;
+
+export function brandMediaInitialCalendar(): BrandMediaCalendar {
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return { month: localDate(new Date(), timezone).slice(0, 7), timezone };
+}
+
+export async function readBrandMediaOpening(
+  source: BrandMediaOpeningSeed,
+  { scope, grant }: EmployeePluginWriteTarget,
+  signal: AbortSignal,
+) {
+  source.signal.throwIfAborted();
+  const value = await source.read(source.calendar, signal);
+  signal.throwIfAborted();
+  source.signal.throwIfAborted();
+  const parsed = BrandMediaWorkspaceBootstrapResultSchema.safeParse(value);
+  const employee = grant.employee;
+  if (!parsed.success || !employee) throw new EmployeePluginUnavailableError();
+  const result = parsed.data;
+  const expected = source.root;
+  if (
+    !sameEmployeePluginScope(scope, expected) ||
+    !sameDEntryIdentity(result.identity, {
+      ...scope,
+      employeeVersionId: employee.versionId,
+      employeeRevision: employee.revision,
+    }) ||
+    result.bindingRevision !== grant.revision ||
+    !sameEmployeePluginScope(scope, result.root) ||
+    result.root.nativeSessionId !== expected.nativeSessionId ||
+    result.root.nativeWorkspaceId !== expected.nativeWorkspaceId ||
+    result.root.vmId !== expected.vmId ||
+    result.calendar.items.some(
+      (item) =>
+        item.instanceId !== scope.employeeInstanceId ||
+        item.workspaceId !== scope.workspaceId,
+    )
+  )
+    throw new EmployeePluginUnavailableError();
+  return result;
+}
 
 function viewParams(input: View): ResourceParams {
   const cursor = 'cursor' in input ? input.cursor : undefined;
@@ -59,9 +103,9 @@ function viewParams(input: View): ResourceParams {
 export function createBrandMediaReads(
   client: Client,
   panel: BrandMediaPanel,
-  calendar: Calendar,
+  calendar: BrandMediaCalendar,
 ) {
-  const { scope, grant, queries, brandMediaBootstrap } = panel;
+  const { grant, queries, brandMediaBootstrap } = panel;
   const signal = queries
     ? AbortSignal.any([panel.signal, queries.signal])
     : panel.signal;
@@ -94,35 +138,7 @@ export function createBrandMediaReads(
   );
 
   function initial() {
-    const source = brandMediaBootstrap!;
-    const employee = grant.employee!;
-    first ??= source.read(calendar, signal).then((value) => {
-      signal.throwIfAborted();
-      const parsed = BrandMediaWorkspaceBootstrapResultSchema.safeParse(value);
-      if (!parsed.success) throw new EmployeePluginUnavailableError();
-      const result = parsed.data;
-      const expected = source.root;
-      if (
-        !sameEmployeePluginScope(scope, expected) ||
-        !sameDEntryIdentity(result.identity, {
-          ...scope,
-          employeeVersionId: employee.versionId,
-          employeeRevision: employee.revision,
-        }) ||
-        result.bindingRevision !== grant.revision ||
-        !sameEmployeePluginScope(scope, result.root) ||
-        result.root.nativeSessionId !== expected.nativeSessionId ||
-        result.root.nativeWorkspaceId !== expected.nativeWorkspaceId ||
-        result.root.vmId !== expected.vmId ||
-        result.calendar.items.some(
-          (item) =>
-            item.instanceId !== scope.employeeInstanceId ||
-            item.workspaceId !== scope.workspaceId,
-        )
-      )
-        throw new EmployeePluginUnavailableError();
-      return result;
-    });
+    first ??= readBrandMediaOpening(brandMediaBootstrap!, panel, signal);
     return first;
   }
 

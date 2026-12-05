@@ -41,6 +41,8 @@ import type {
 } from '../../d-entry-principal/src/types';
 import * as releasedProfile from '../../../apps/worker/src/d-entry/released-profile';
 import {
+  assertDEntryAccountHostReader,
+  assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
   changeEmployeeInstanceLifecycle,
   claimDEntryEmployeeSessionRoot,
@@ -54,6 +56,7 @@ import {
   DataAccessError,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
+  publishDEntryBrandMediaBootstrap,
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   readDEntryAccountModelSelection,
@@ -135,6 +138,7 @@ import {
 import {
   expectPluginCardLayout,
   exerciseAccountBrandMedia,
+  measureAccountBrandMediaOpen,
   serveAccountBrandMedia,
 } from './fixtures/account-brand-media-browser';
 import { openBrandMediaAiBrowserRunner } from './fixtures/account-brand-media-ai-browser';
@@ -2334,13 +2338,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             void relay.upgrade(request, socket, head);
           });
-          await page.context().addCookies([
-            {
-              name: 'allrice_session',
-              value: 'account_browser_fixture_session',
-              url: origin,
-            },
-          ]);
           assertOpen();
           const isolated = await (databaseOpening =
             createRuntimeFixtureDatabase({
@@ -2720,7 +2717,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               profile: { manifestSha256: stamp, graph, injections },
             }),
           };
-          const token = 'account_browser_fixture_session';
+          const token = login.token;
+          await page
+            .context()
+            .addCookies([
+              { name: 'allrice_session', value: token, url: origin },
+            ]);
+          const originalWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
+          vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://' + workerAddress);
           const revoked = new AbortController();
           const heldAppearance: {
             current?: {
@@ -3263,6 +3267,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     (root) => root.threadId !== unlistedThread,
                   ),
                 };
+          let fixtureHostThread = directory.roots[0]!.threadId;
+          const focusFixtureRoot = (root: (typeof directory.roots)[number]) => {
+            fixtureHostThread = root.threadId;
+            modelCarrier!.setSelection?.(root);
+          };
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -3295,7 +3304,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     unlistedThread = undefined;
                     directory.revision = receipt.directory.revision;
                   }
-                  modelCarrier!.setSelection?.(target);
+                  focusFixtureRoot(target);
                 });
                 return receipt;
               }
@@ -3350,8 +3359,43 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               directory.revision++;
               explicitCreates.push(root);
               const receipt = { threadId, directory };
-              await publish!(receipt, () => modelCarrier?.setSelection?.(root));
+              await publish!(receipt, () => focusFixtureRoot(root));
               return receipt;
+            },
+            async brandMediaBootstrap(
+              next,
+              { selection, calendar },
+              signal,
+              publish,
+            ) {
+              const target = directory.roots.find(
+                (root) =>
+                  root.employeeInstanceId === selection.employeeInstanceId &&
+                  (!selection.threadId || selection.threadId === root.threadId),
+              );
+              if (!target) throw new DataAccessError('authorization_denied');
+              await publishDEntryBrandMediaBootstrap(
+                next,
+                target,
+                calendar,
+                signal,
+                async (tx) => {
+                  await assertDEntryBrandMediaCutoverAdmission(tx);
+                  await assertDEntryAccountHostReader(tx, hostKey, jobId);
+                },
+                (view, assertFresh) =>
+                  publish(view, () => {
+                    signal.throwIfAborted();
+                    assertFresh();
+                    if (unlistedThread === target.threadId) {
+                      unlistedThread = undefined;
+                      directory.revision++;
+                    }
+                    if (fixtureHostThread !== target.threadId)
+                      focusFixtureRoot(target);
+                  }),
+                db,
+              );
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
@@ -4531,9 +4575,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await brandExample
             .getByRole('button', { name: '打开品牌自媒体' })
             .click();
-          const brandWorkspace = page.getByRole('main', {
-            name: '品牌自媒体工作区',
-          });
+          const brandWorkspace = page.locator('[data-employee-brand-media]');
+          const brandOpening = page.locator(
+            '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
+          );
           await brandWorkspace
             .getByRole('button', { name: '返回聊天' })
             .click();
@@ -6642,8 +6687,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             referenceText: enterprise.text,
             signal: active,
           }));
-          const originalWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
-          vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://' + workerAddress);
+          const bootstrapBrand = (url: URL) =>
+            url.pathname ===
+              `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/brand-media/workspace` &&
+            url.searchParams.get('operation') === 'bootstrap';
+          const brandThread = (request: PlaywrightRequest) =>
+            new URL(request.url()).searchParams.get('threadId');
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
@@ -6963,7 +7012,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               expect(
                 await page
-                  .getByRole('main', { name: '品牌自媒体工作区' })
+                  .locator(
+                    '[data-employee-brand-media], [data-employee-brand-media-opening]',
+                  )
                   .count(),
               ).toBe(0);
               await closeDetails('数据分析');
@@ -6980,26 +7031,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .waitFor();
               };
               const selectUrl = origin + '/api/v1/d-entry/account/select';
-              async function delayHostSelection(target: string) {
+              async function delayHostSelection(
+                target: string,
+                endpoint: string | ((url: URL) => boolean) = selectUrl,
+              ) {
                 const requested = Promise.withResolvers<Route>();
                 const release = Promise.withResolvers<void>();
                 const hold = async (route: Route) => {
                   if (
-                    route.request().postDataJSON().selection?.threadId ===
-                    target
+                    (endpoint === selectUrl
+                      ? route.request().postDataJSON().selection?.threadId
+                      : brandThread(route.request())) === target
                   ) {
                     requested.resolve(route);
                     await release.promise;
                   }
                   await route.fallback().catch(() => {});
                 };
-                await page.route(selectUrl, hold);
+                await page.route(endpoint, hold);
                 return {
                   requested: requested.promise,
                   resume: release.resolve,
                   async close() {
                     release.resolve();
-                    await page.unroute(selectUrl, hold);
+                    await page.unroute(endpoint, hold);
                   },
                 };
               }
@@ -7043,6 +7098,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               for (const invalidate of [
                 'silent-revoke',
                 'close-details',
+                'return-from-shell',
                 'deny-before-commit',
                 'deny-after-navigation-start',
                 'mismatch-before-commit',
@@ -7058,11 +7114,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const selectedOnHost = Promise.withResolvers<number>();
                 const releaseSelection = Promise.withResolvers<void>();
                 const holdSelection = async (route: Route) => {
-                  if (
-                    route.request().postDataJSON().selection
-                      ?.employeeInstanceId !== pendingB.employeeInstanceId
-                  )
-                    return route.fallback();
                   const reply = await route.fetch();
                   selectedOnHost.resolve(reply.status());
                   await releaseSelection.promise;
@@ -7071,7 +7122,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const detail = await openDetails('数据分析');
                 await brandShortcut.waitFor();
                 const historyLength = await page.evaluate(() => history.length);
-                await page.route(selectUrl, holdSelection);
+                await page.route(bootstrapBrand, holdSelection);
                 try {
                   await brandShortcut.click();
                   expect(
@@ -7112,6 +7163,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .getByText('暂时无法打开品牌自媒体，请重试。')
                       .waitFor();
                     await closeDetails('数据分析');
+                  } else if (invalidate === 'return-from-shell') {
+                    await brandOpening
+                      .getByRole('button', { name: '返回聊天' })
+                      .click();
+                    await brandOpening.waitFor({ state: 'hidden' });
+                    await expect
+                      .poll(() =>
+                        brandShortcut.evaluate(
+                          (node) => node === document.activeElement,
+                        ),
+                      )
+                      .toBe(true);
+                    await closeDetails('数据分析');
+                    releaseSelection.resolve();
                   } else if (invalidate === 'close-details') {
                     await closeDetails('数据分析');
                     releaseSelection.resolve();
@@ -7389,7 +7454,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                 } finally {
                   releaseSelection.resolve();
-                  await page.unroute(selectUrl, holdSelection);
+                  await page.unroute(bootstrapBrand, holdSelection);
                   if (invalidate === 'silent-revoke') await revokeBrand(false);
                 }
               }
@@ -7404,7 +7469,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   pendingB.threadId,
                 ),
               ).toBe(true);
-              const hotSelection = await delayHostSelection(pendingB.threadId);
+              const hotSelection = await delayHostSelection(
+                pendingB.threadId,
+                bootstrapBrand,
+              );
               const teamDirectory = (url: URL) =>
                 url.pathname ===
                 `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/team-task-plugin`;
@@ -7416,9 +7484,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await detail.getByText('暂时无法读取部分应用插件。').waitFor();
                 const selected = page.waitForRequest(
                   (request) =>
-                    request.url() === selectUrl &&
-                    request.postDataJSON().selection?.employeeInstanceId ===
-                      pendingB.employeeInstanceId,
+                    request.method() === 'POST' &&
+                    bootstrapBrand(new URL(request.url())),
                 );
                 void selected.catch(() => {});
                 const readsBeforeNotice = await inventory();
@@ -7483,25 +7550,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const response = await request.response();
                 if (!response) throw Error('Missing selection receipt');
                 expect(response.status()).toBe(200);
+                expect(brandThread(response.request())).toBe(pendingB.threadId);
+                expect(
+                  new URL(response.url()).searchParams.get('workspaceId'),
+                ).toBe(workspaceId);
                 expect(response.request().postDataJSON()).toMatchObject({
-                  selection: {
-                    workspaceId,
-                    employeeInstanceId: pendingB.employeeInstanceId,
-                    threadId: pendingB.threadId,
+                  accountId: state.bootstrap.accountId,
+                  navigation: {
+                    connectionId: expect.any(String),
+                    sequence: expect.any(Number),
+                  },
+                  calendar: {
+                    month: expect.any(String),
+                    timezone: expect.any(String),
                   },
                 });
-                expect(
-                  Object.keys(
-                    response.request().postDataJSON().selection,
-                  ).sort(),
-                ).toEqual(['employeeInstanceId', 'threadId', 'workspaceId']);
               } finally {
                 await hotSelection.close();
                 await page.unroute(teamDirectory, failTeamDirectory);
               }
-              const brandWorkspace = page.getByRole('main', {
-                name: '品牌自媒体工作区',
-              });
               await brandWorkspace.waitFor();
               await bDetails.waitFor({ state: 'hidden' });
               await brandWorkspace
@@ -7533,6 +7600,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const previousSelection = await delayHostSelection(threadId);
               const currentSelection = await delayHostSelection(
                 pendingB.threadId,
+                bootstrapBrand,
               );
               const openingPanel = await holdBrandPanelOpening(
                 pendingB.employeeInstanceId,
@@ -7561,12 +7629,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                   threadId,
                 );
-                expect(selectOnHost).toHaveBeenLastCalledWith(
-                  expect.objectContaining({
-                    threadId: pendingB.threadId,
-                    nativeSessionId: pendingB.nativeSessionId,
-                  }),
-                );
+                expect(selectOnHost).not.toHaveBeenCalled();
                 await openingPanel.release();
                 await brandWorkspace.waitFor();
                 expect(new URL(page.url()).searchParams.get('threadId')).toBe(
@@ -7618,6 +7681,67 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await stableOpening.release();
               }
 
+              const timings = [];
+              for (const entry of ['focused', 'cross-employee'] as const) {
+                for (let index = 0; index < 3; index++) {
+                  if (entry === 'cross-employee') {
+                    await clickSidebarSession(/产品策划.*个工作/, threadId);
+                    await waitForFocusedRoot(directory.roots[0]!);
+                  } else await waitForFocusedRoot(pendingB);
+                  await openDetails('数据分析');
+                  await brandShortcut.waitFor();
+                  const before = page.url();
+                  const requests: string[] = [];
+                  const onRequest = (request: PlaywrightRequest) => {
+                    const url = new URL(request.url());
+                    if (bootstrapBrand(url)) requests.push('bootstrap');
+                    else if (request.url() === selectUrl)
+                      requests.push('select');
+                    else if (
+                      url.pathname.endsWith('/brand-media/workspace/context') ||
+                      url.searchParams.get('view') === 'calendar'
+                    )
+                      requests.push('legacy-read');
+                  };
+                  page.on('request', onRequest);
+                  try {
+                    const sample = await measureAccountBrandMediaOpen(
+                      page,
+                      brandShortcut,
+                    );
+                    expect(requests).toEqual(['bootstrap']);
+                    expect(sample.usableMs).toBeLessThanOrEqual(
+                      entry === 'focused' ? 1_200 : 2_000,
+                    );
+                    expect(sample.shellMs).toBeLessThanOrEqual(200);
+                    timings.push({ entry, ...sample, requests: [...requests] });
+                    if (entry === 'focused') expect(page.url()).toBe(before);
+                    await page.waitForURL(
+                      (url) =>
+                        url.searchParams.get('threadId') === pendingB.threadId,
+                    );
+                    await brandWorkspace
+                      .getByRole('button', { name: '返回聊天' })
+                      .click();
+                    await draft.waitFor();
+                  } finally {
+                    page.off('request', onRequest);
+                  }
+                }
+              }
+              console.info(
+                'BrandMedia H3 navigation timing:',
+                JSON.stringify({
+                  browser: browser.version(),
+                  samples: timings,
+                }),
+              );
+              if (brandArtifacts)
+                await writeFile(
+                  join(brandArtifacts, 'H3-NAVIGATION.json'),
+                  JSON.stringify(timings, null, 2),
+                );
+
               await page.setViewportSize({ width: 390, height: 900 });
               await expandSidebar.waitFor();
               await prepareSidebar();
@@ -7627,9 +7751,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await expectPluginGrid(await openDetails('数据分析'), true);
               const reloaded = page.waitForResponse(
                 (reply) =>
-                  reply.url() === selectUrl &&
-                  reply.request().postDataJSON().selection?.threadId ===
-                    pendingB.threadId,
+                  bootstrapBrand(new URL(reply.url())) &&
+                  brandThread(reply.request()) === pendingB.threadId,
               );
               await brandShortcut.click();
               expect((await reloaded).status()).toBe(200);
@@ -9666,7 +9789,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await publishFixtureDirectory!(browserDirectory());
           await sidebar.getByText(unloadedTitle, { exact: true }).waitFor();
           const holdSwitches = async (route: Route) => {
-            const target = route.request().postDataJSON().selection?.threadId;
+            const target = bootstrapBrand(new URL(route.request().url()))
+              ? brandThread(route.request())
+              : route.request().postDataJSON().selection?.threadId;
             if (target !== pendingB.threadId && target !== created.threadId)
               return route.fallback();
             const reply = await route.fetch();
@@ -9698,6 +9823,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             pendingB.employeeInstanceId,
           );
           await page.route(selectUrl, holdSwitches);
+          await page.route(bootstrapBrand, holdSwitches);
           try {
             await detailEntry('数据分析', '品牌自媒体').click();
             expect(await whileFixtureOpen(heldTarget.promise)).toBe(200);
@@ -9757,6 +9883,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             releaseTarget.resolve();
             releaseRestoration.resolve();
+            await page.unroute(bootstrapBrand, holdSwitches);
             await page.unroute(selectUrl, holdSwitches);
             await panel.release();
             hostSelection.mockRestore();

@@ -19,6 +19,12 @@ import {
   trackEmployeePluginSelection,
   type PluginNativeSessionId,
 } from './employee-plugin-carrier-selection';
+import {
+  brandMediaInitialCalendar,
+  readBrandMediaOpening,
+  type BrandMediaCalendar,
+  type BrandMediaOpeningSeed,
+} from './employee-brand-media-reads';
 import css from './employee-brand-media.module.css';
 
 export interface EmployeePluginCarrierOwner {
@@ -30,6 +36,11 @@ export interface EmployeePluginCarrierOwner {
     moduleId: string,
     signal: AbortSignal,
   ): Promise<EmployeePluginGrant | null>;
+  bootstrapBrandMedia?(
+    selection: EmployeePluginSelection,
+    calendar: BrandMediaCalendar,
+    signal: AbortSignal,
+  ): Promise<BrandMediaOpeningSeed>;
   openQueries?(
     selection: EmployeePluginSelection,
     grant: EmployeePluginGrant,
@@ -40,6 +51,7 @@ export interface EmployeePluginCarrierOwner {
 
 export interface EmployeePluginPanel extends EmployeePluginWriteTarget {
   readonly queries?: EmployeeAccountQueryBinding['scope'];
+  readonly brandMediaBootstrap?: BrandMediaOpeningSeed;
   returnToChat(options?: { restoreFocus?: boolean }): void;
   /** The endpoint must check the supplied grant in its write transaction.
    * Surface an explicit access denial as EmployeePluginUnavailableError. */
@@ -51,6 +63,7 @@ export interface EmployeePluginPanel extends EmployeePluginWriteTarget {
 export interface EmployeePluginRegistration {
   readonly moduleId: string;
   readonly Panel: ComponentType<EmployeePluginPanel>;
+  readonly Opening?: ComponentType<{ onBack(): void }>;
   /** An observed revocation can only invalidate a lease. Grants come from the owner. */
   subscribeRevoked?(listener: () => void): () => void;
   observeGrant?(
@@ -60,12 +73,23 @@ export interface EmployeePluginRegistration {
   ): Promise<void>;
 }
 
+export interface BrandMediaOpening {
+  readonly calendar: BrandMediaCalendar;
+  readonly signal: AbortSignal;
+  close(): void;
+}
+
 export interface EmployeePluginCarrier {
+  beginBrandMediaOpening(caller: AbortSignal): BrandMediaOpening;
   register(registration: EmployeePluginRegistration): () => void;
   open(
     moduleId: string,
     restoreFocus?: () => void,
     caller?: AbortSignal,
+    options?: {
+      brandMediaBootstrap?: BrandMediaOpeningSeed;
+      opening?: BrandMediaOpening;
+    },
   ): Promise<void>;
 }
 
@@ -85,6 +109,7 @@ export function bindEmployeePluginCarrier(
       type Registration = {
         revision: number;
         observeGrant?: EmployeePluginRegistration['observeGrant'];
+        Opening?: EmployeePluginRegistration['Opening'];
       };
       const registrations = new Map<string, Registration>();
       const lifetime = new AbortController();
@@ -108,11 +133,14 @@ export function bindEmployeePluginCarrier(
       let pending: (Use & { openSignal: AbortSignal }) | undefined;
       let active: Active | undefined;
       let bindingNavigation: { signal?: AbortSignal } | undefined;
+      let brandOpening: BrandMediaOpening | undefined;
       let opening:
         | {
-            use: Use;
+            signal: AbortSignal;
             moduleId: string;
             dialog?: Element | null;
+            Shell?: EmployeePluginRegistration['Opening'];
+            onBack?: () => void;
           }
         | undefined;
       const openingListeners = new Set<() => void>();
@@ -128,6 +156,20 @@ export function bindEmployeePluginCarrier(
       function Opening() {
         const state = useSyncExternalStore(subscribeOpening, openingSnapshot);
         if (!state) return null;
+        if (state.Shell && state.onBack) {
+          const content = createElement(
+            'div',
+            {
+              className: css['opening-layer'],
+              'data-in-dialog': Boolean(state.dialog?.isConnected),
+              'data-allrice-plugin-pending': state.moduleId,
+            },
+            createElement(state.Shell, { onBack: state.onBack }),
+          );
+          return state.dialog?.isConnected
+            ? createPortal(content, state.dialog)
+            : content;
+        }
         const content = createElement(
           'section',
           {
@@ -175,6 +217,66 @@ export function bindEmployeePluginCarrier(
         ),
       );
 
+      function showOpening(state: NonNullable<typeof opening>) {
+        publishOpening(state);
+        const hide = () => {
+          if (opening === state) publishOpening();
+        };
+        if (state.signal.aborted) hide();
+        else state.signal.addEventListener('abort', hide, { once: true });
+      }
+
+      function beginBrandMediaOpening(caller: AbortSignal) {
+        const moduleId = brandMediaModule.id;
+        const Shell = registrations.get(moduleId)?.Opening;
+        const controller = new AbortController();
+        const signal = AbortSignal.any([
+          ownerSignal,
+          caller,
+          controller.signal,
+        ]);
+        signal.throwIfAborted();
+        const previous = brandOpening;
+        const use = {
+          calendar: brandMediaInitialCalendar(),
+          signal,
+          close: () => controller.abort(),
+        };
+        const trigger =
+          typeof document === 'undefined' ? undefined : document.activeElement;
+        const source = getScope();
+        brandOpening = use;
+        signal.addEventListener(
+          'abort',
+          () => {
+            if (brandOpening === use) brandOpening = undefined;
+          },
+          { once: true },
+        );
+        previous?.close();
+        if (Shell && !signal.aborted && brandOpening === use)
+          showOpening({
+            moduleId,
+            signal,
+            dialog: trigger?.closest('[role="dialog"]'),
+            Shell,
+            onBack() {
+              if (brandOpening !== use || signal.aborted) return;
+              flushSync(use.close);
+              if (
+                !ownerSignal.aborted &&
+                !brandOpening &&
+                !opening &&
+                getScope()?.signal === source?.signal &&
+                trigger instanceof HTMLElement &&
+                trigger.isConnected
+              )
+                trigger.focus({ preventScroll: true });
+            },
+          });
+        return use;
+      }
+
       const keyFor = (moduleId: string) =>
         `allrice.employee-plugin.${moduleId}` as MainPanelId;
       const selected = () =>
@@ -215,6 +317,7 @@ export function bindEmployeePluginCarrier(
       });
 
       native.provide('allriceEmployeePluginCarrier', {
+        beginBrandMediaOpening,
         register(definition) {
           ownerSignal.throwIfAborted();
           const { moduleId, Panel } = definition;
@@ -223,6 +326,7 @@ export function bindEmployeePluginCarrier(
           const registration = {
             revision: 0,
             observeGrant: definition.observeGrant,
+            Opening: definition.Opening,
           };
           const key = keyFor(moduleId);
           const remove = native.slots.inject('main', () =>
@@ -262,6 +366,7 @@ export function bindEmployeePluginCarrier(
           const dispose = () => {
             if (registrations.get(moduleId) !== registration) return;
             registrations.delete(moduleId);
+            if (moduleId === brandMediaModule.id) brandOpening?.close();
             checkOwner();
             offAccess?.();
             remove();
@@ -271,12 +376,15 @@ export function bindEmployeePluginCarrier(
           if (ownerSignal.aborted) dispose();
           return dispose;
         },
-        async open(moduleId, restoreFocus, caller) {
+        async open(moduleId, restoreFocus, caller, options) {
           const registration = registrations.get(moduleId);
           const selection = getScope();
           if (
             ownerSignal.aborted ||
             caller?.aborted ||
+            (options?.opening &&
+              (options.opening !== brandOpening ||
+                options.opening.signal.aborted)) ||
             !registration ||
             !selection ||
             selection.signal.aborted
@@ -302,22 +410,18 @@ export function bindEmployeePluginCarrier(
             );
           };
           const attempt = { registration, abort, current, openSignal: signal };
-          signal.addEventListener(
-            'abort',
-            () => {
-              if (opening?.use === attempt) publishOpening();
-              checkOwner();
-            },
-            { once: true },
-          );
+          signal.addEventListener('abort', checkOwner, { once: true });
           pending = attempt;
           let offOpening: (() => void) | undefined;
+          let localOpening: BrandMediaOpening | undefined;
           const assertOpening = () => {
             if (pending !== attempt || !current() || attempt.openSignal.aborted)
               throw new EmployeePluginUnavailableError();
           };
           try {
             previous?.abort.abort();
+            if (brandOpening && brandOpening !== options?.opening)
+              brandOpening.close();
             if (pending !== attempt || !current())
               throw new EmployeePluginUnavailableError();
             let navigation = bindingNavigation;
@@ -334,10 +438,21 @@ export function bindEmployeePluginCarrier(
               }
             }
             if (!navigation.signal) throw new EmployeePluginUnavailableError();
+            const switching =
+              active?.registration !== registration || !active.current();
+            if (
+              switching &&
+              moduleId === brandMediaModule.id &&
+              registration.Opening &&
+              !options?.opening
+            )
+              localOpening = beginBrandMediaOpening(signal);
+            const presentation = options?.opening ?? localOpening;
             const openSignal = AbortSignal.any([
               signal,
               navigation.signal,
               ...(caller ? [caller] : []),
+              ...(presentation ? [presentation.signal] : []),
             ]);
             attempt.openSignal = openSignal;
             assertOpening();
@@ -345,20 +460,33 @@ export function bindEmployeePluginCarrier(
             openSignal.addEventListener('abort', interrupt, { once: true });
             offOpening = () =>
               openSignal.removeEventListener('abort', interrupt);
-            if (active?.registration !== registration || !active.current()) {
+            if (switching && !presentation) {
               // Keep the source mounted while checking access. The guide and
               // capability shelf cancel their intent when main unmounts.
               const launcher =
                 typeof document === 'undefined'
                   ? undefined
                   : document.activeElement;
-              publishOpening({
-                use: attempt,
+              showOpening({
+                signal,
                 moduleId,
                 dialog: launcher?.closest('[role="dialog"]'),
               });
             }
             assertOpening();
+            const bootstrap =
+              options?.brandMediaBootstrap ??
+              (switching &&
+              moduleId === brandMediaModule.id &&
+              owner.bootstrapBrandMedia
+                ? owner.bootstrapBrandMedia(
+                    selection,
+                    presentation?.calendar ?? brandMediaInitialCalendar(),
+                    openSignal,
+                  )
+                : undefined);
+            // A failed bootstrap can arrive before the grant read completes.
+            if (bootstrap instanceof Promise) void bootstrap.catch(() => {});
             const grantSnapshot = await owner.readGrant(
               scope,
               moduleId,
@@ -382,11 +510,24 @@ export function bindEmployeePluginCarrier(
               throw new EmployeePluginUnavailableError();
             }
             const target = Object.freeze({ scope, grant, signal });
-            if (registration.observeGrant)
-              await registration.observeGrant(target, openSignal, () =>
-                abort.abort(),
-              );
+            const [brandMediaBootstrap] = await Promise.all([
+              bootstrap,
+              registration.observeGrant?.(target, openSignal, interrupt),
+            ]);
             assertOpening();
+            if (brandMediaBootstrap) {
+              brandMediaBootstrap.signal.throwIfAborted();
+              brandMediaBootstrap.signal.addEventListener('abort', interrupt, {
+                once: true,
+                signal,
+              });
+              await readBrandMediaOpening(
+                brandMediaBootstrap,
+                target,
+                openSignal,
+              );
+              assertOpening();
+            }
             // A directory read authorizes the open. Scoped caching also
             // needs the module's live withdrawal observer.
             const queries = registration.observeGrant
@@ -406,6 +547,7 @@ export function bindEmployeePluginCarrier(
               panel: {
                 ...target,
                 queries: queries?.scope,
+                brandMediaBootstrap,
                 returnToChat(options) {
                   if (active !== use) return;
                   pending?.abort.abort();
@@ -481,7 +623,8 @@ export function bindEmployeePluginCarrier(
               throw new EmployeePluginUnavailableError();
           } finally {
             offOpening?.();
-            if (opening?.use === attempt) publishOpening();
+            localOpening?.close();
+            if (opening?.signal === signal) publishOpening();
             if (pending === attempt) pending = undefined;
             if (active?.abort !== abort) abort.abort();
           }

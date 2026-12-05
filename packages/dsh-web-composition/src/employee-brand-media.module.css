@@ -15,6 +15,17 @@
   font-size: var(--dsw-font-s-14-font-size);
   line-height: var(--dsw-font-s-14-line-height);
 }
+.opening-layer {
+  position: absolute;
+  inset: var(--dsh-frame-overlay-top, 20px) 0 0;
+  pointer-events: none;
+}
+.opening-layer[data-in-dialog='true'] {
+  inset: 0;
+}
+.opening-layer > .surface {
+  pointer-events: auto;
+}
 .surface-header,
 .actions,
 .detail-actions,

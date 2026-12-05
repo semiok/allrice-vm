@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { createAccountWorkbenchBrowser } from './account-workbench-browser';
-import type { AccountBootstrap } from './account-workbench-wire';
+import type { BrandMediaWorkspaceBootstrapResult } from '@allrice/contracts';
+import {
+  accountFramePrefix,
+  type AccountBootstrap,
+} from './account-workbench-wire';
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
-function fixture(hasInitialRoot = true, hasNextRoot = true) {
+function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
   const organizationId = crypto.randomUUID();
   const viewerId = crypto.randomUUID();
   const workspaceId = crypto.randomUUID();
@@ -90,6 +94,12 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
       ],
     },
   };
+  const requests: {
+    path: string;
+    body: Record<string, unknown>;
+    headers: Headers;
+  }[] = [];
+  const openings: ((reply: Response) => void)[] = [];
   const pending: {
     threadId: string;
     operationId?: string;
@@ -158,7 +168,16 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
   vi.stubGlobal(
     'WebSocket',
     class extends EventTarget {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = 1;
+
+      constructor(readonly url: URL) {
+        super();
+      }
+
       close(code?: number) {
+        this.readyState = 3;
         this.dispatchEvent(Object.assign(new Event('close'), { code }));
       }
       send(data: string) {
@@ -175,6 +194,10 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
   );
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
+    if (!path.endsWith('/rpc'))
+      requests.push({ path, body, headers: new Headers(init.headers) });
+    if (path.includes('/brand-media/workspace?'))
+      return new Promise<Response>((resolve) => openings.push(resolve));
     if (path.endsWith('/status')) return Response.json(latestDirectory);
     if (path.endsWith('/select')) {
       const threadId = (body.selection.threadId ?? body.operationId) as string;
@@ -252,6 +275,53 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
     crypto.randomUUID(),
     { root: '', bundles: [] },
   );
+  const brandCalendar = { month: '2026-12', timezone: 'UTC' };
+  const connectionId = crypto.randomUUID();
+  const mux = () =>
+    profileTransport.transport.createWebSocket(
+      'wss://example.test/api/remote.mux',
+    );
+  function publishMux(
+    socket: WebSocket,
+    id = connectionId,
+    snapshot = latestDirectory,
+  ) {
+    socket.dispatchEvent(
+      new MessageEvent('message', {
+        data:
+          accountFramePrefix +
+          JSON.stringify({
+            type: 'directory',
+            directory: snapshot,
+            brandMediaConnectionId: id,
+          }),
+      }),
+    );
+  }
+  const initialSocket = admit ? mux() : undefined;
+  if (initialSocket) publishMux(initialSocket);
+  function result(root = next): BrandMediaWorkspaceBootstrapResult {
+    return {
+      root,
+      identity: {
+        organizationId,
+        workspaceId,
+        personId: viewerId,
+        employeeInstanceId,
+        threadId: root.threadId,
+        employeeVersionId,
+        employeeRevision: 1,
+      },
+      bindingRevision: 1,
+      context: {
+        brands: [],
+        truncated: false,
+        publicationPlatforms: ['wechat'],
+      },
+      calendar: { view: 'calendar', complete: true, items: [] },
+    };
+  }
+
   return {
     workbench,
     cancel: profileTransport.cancel,
@@ -264,10 +334,19 @@ function fixture(hasInitialRoot = true, hasNextRoot = true) {
     historyScopes,
     frames,
     transport: profileTransport.transport,
-    socket: () =>
-      profileTransport.transport.createWebSocket(
-        'wss://example.test/api/remote.mux',
-      ),
+    socket: () => initialSocket ?? mux(),
+    mux,
+    publishMux,
+    requests,
+    openings,
+    connectionId,
+    result,
+    brandCalendar,
+    brand: (target = next, signal = new AbortController().signal) =>
+      workbench.openBrandMedia!(selection(target), {
+        calendar: brandCalendar,
+        signal,
+      }),
     retainTeamHistory: workbench.retainTeamHistory!,
     writes,
     state,
@@ -368,18 +447,22 @@ it('retries an unavailable settings refresh after the first read and returns aut
 
 describe('account workbench browser focus', () => {
   it('labels only the retained peer history on the account HTTP and native mux', async () => {
-    const { first, next, transport, retainTeamHistory, historyScopes, frames } =
-      fixture();
-    const socket = transport.createWebSocket(
-      'wss://example.test/api/remote.mux',
-    );
+    const {
+      first,
+      next,
+      transport,
+      socket,
+      retainTeamHistory,
+      historyScopes,
+      frames,
+    } = fixture();
     const history = (nativeSessionId: string) => {
       const payload = {
         args: {
           request: { address: { kind: 'session', sessionId: nativeSessionId } },
         },
       };
-      socket.send(
+      socket().send(
         JSON.stringify({
           type: 'open',
           streamId: 'history',
@@ -754,8 +837,16 @@ describe('account workbench browser focus', () => {
   it.each(['accepted', 'denied'] as const)(
     'rechecks focus after an account reconnect and handles a %s receipt',
     async (outcome) => {
-      const { next, pending, commit, socket, modelCatalog, workbench } =
-        fixture();
+      const {
+        next,
+        pending,
+        commit,
+        socket,
+        mux,
+        publishMux,
+        modelCatalog,
+        workbench,
+      } = fixture();
       const connection = socket();
       const first = expect(commit(next)).rejects.toMatchObject({
         name: 'AbortError',
@@ -767,6 +858,8 @@ describe('account workbench browser focus', () => {
       await vi.waitFor(() =>
         expect(workbench.queryReadAuthority?.().aborted).toBe(false),
       );
+      const replacement = mux();
+      publishMux(replacement, crypto.randomUUID());
       const models = modelCatalog();
       await vi.waitFor(() => expect(pending).toHaveLength(2));
       const denied = vi.fn();
@@ -999,5 +1092,110 @@ describe('account workbench browser focus', () => {
     pending[1]!.acknowledge();
     await result;
     expect(reads).toEqual([]);
+  });
+});
+
+describe('BrandMedia account navigation', () => {
+  it('waits for the authenticated mux and shares one increasing sequence with exact ordinary selects', async () => {
+    const f = fixture(true, true, false);
+    const active = new AbortController();
+    const pending = f.open(f.next, active.signal, false);
+    const socket = f.mux();
+    expect(new URL(socket.url).searchParams.get('brandMedia')).toBe('1');
+    expect(f.requests).toEqual([]);
+    f.publishMux(socket);
+    await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+    f.pending[0]!.acknowledge();
+    await expect(pending).resolves.toBe(f.next.threadId);
+    f.focus(f.next);
+    active.abort();
+    f.publishMux(socket);
+    const plugin = f.brand();
+    expect(f.requests.map(({ body }) => body.navigation)).toEqual([
+      { connectionId: f.connectionId, sequence: 1 },
+      { connectionId: f.connectionId, sequence: 2 },
+    ]);
+    expect(f.requests[1]?.headers.get('x-allrice-expected-session-id')).toBe(
+      f.workbench.loginSessionId,
+    );
+    f.openings[0]!(Response.json(f.result()));
+    const source = await plugin;
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(
+      await source.read(f.brandCalendar, new AbortController().signal),
+    ).toEqual(f.result());
+  });
+
+  it('uses one status read for an undisclosed exact root and never retries via select', async () => {
+    const f = fixture(true, false);
+    const plugin = f.brand();
+    // The status route initially has no live root despite the H3 receipt.
+    f.openings[0]!(Response.json(f.result()));
+    await expect(plugin).rejects.toThrow('BrandMedia unavailable');
+    expect(
+      f.requests.map(({ path }) => path.split('?')[0]?.split('/').at(-1)),
+    ).toEqual(['workspace', 'status']);
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(false);
+  });
+
+  it('discards an old peer receipt and starts numbering again on the new peer', async () => {
+    const f = fixture();
+    const result = f.brand();
+    const stale = expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    f.socket().close();
+    await vi.waitFor(() =>
+      expect(f.workbench.queryReadAuthority?.().aborted).toBe(false),
+    );
+    const replacement = f.mux();
+    const next = f.brand();
+    f.publishMux(f.socket());
+    expect(f.openings).toHaveLength(1);
+    const connectionId = crypto.randomUUID();
+    f.publishMux(replacement, connectionId);
+    await vi.waitFor(() => expect(f.openings).toHaveLength(2));
+    expect(f.requests.at(-1)?.body.navigation).toEqual({
+      connectionId,
+      sequence: 1,
+    });
+    f.openings[1]!(Response.json(f.result()));
+    await next;
+    f.openings[0]!(new Response(null, { status: 410 }));
+    await stale;
+    expect(f.workbench.signal.aborted).toBe(false);
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+  });
+
+  it('fences a late successful bootstrap after exact logout and on late replies behind a newer selection', async () => {
+    const f = fixture();
+    const old = f.brand();
+    const stale = expect(old).rejects.toMatchObject({ name: 'AbortError' });
+    const selected = f.open(f.first, new AbortController().signal, false);
+    f.pending[0]!.acknowledge();
+    await selected;
+    f.openings[0]!(Response.json(f.result()));
+    await stale;
+    expect(f.workbench.isHostSelectionCurrent?.(f.first)).toBe(true);
+
+    const attempted = f.brand();
+    expect(f.workbench.confirmLogout!(crypto.randomUUID())).toBe(false);
+    expect(f.workbench.confirmLogout!(f.workbench.loginSessionId!)).toBe(true);
+    f.openings[1]!(Response.json(f.result()));
+    await expect(attempted).rejects.toBeDefined();
+    expect(f.workbench.getDirectory()).toBeNull();
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+
+  it('honors a renewal response for the current BrandMedia request', async () => {
+    const f = fixture();
+    const opened = f.brand();
+    f.openings[0]!(
+      new Response(null, {
+        status: 409,
+        headers: { 'x-allrice-account-renew': '1' },
+      }),
+    );
+    await expect(opened).rejects.toBeDefined();
+    expect(f.workbench.signal.reason).toBe('renew');
   });
 });
