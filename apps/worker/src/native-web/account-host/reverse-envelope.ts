@@ -321,7 +321,10 @@ export function createAccountHostReverseService(
         currentOrigin(
           entry,
           id,
-          body.command === 'watch-tool-grants' ? checking : undefined,
+          grantBudget || body.command === 'watch-tool-grants'
+            ? checking
+            : undefined,
+          grantBudget && { businessPool: true },
         );
       const lookup = () => {
         const reading = grantBudget?.signal ?? signal;
@@ -352,6 +355,7 @@ export function createAccountHostReverseService(
       };
       return {
         context,
+        ...(grantBudget && { deadline: grantBudget.signal }),
         assertCurrent: verify,
         ...((brandRead || waitsForReadAuthority) && {
           onAuthorizationFailure(

@@ -828,6 +828,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await held.promise;
       useDatabase.mockReturnValue(readDb);
       const active = AbortSignal.timeout(80);
+      const transactions = vi.spyOn(readDb, 'begin');
       const result = f.reverse('read-ant-collab-grant', active);
       let rejected: unknown;
       void result.catch((error: unknown) => {
@@ -846,6 +847,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(readDb`select 1 as ready`).resolves.toEqual([
           { ready: 1 },
         ]);
+        expect(transactions).not.toHaveBeenCalled();
       } finally {
         release.resolve();
         await Promise.allSettled([occupation, result]);

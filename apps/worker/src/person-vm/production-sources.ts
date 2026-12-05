@@ -162,6 +162,7 @@ export function bindProductionAccountControl(
         );
         return {
           context,
+          ...(resolved.deadline && { deadline: resolved.deadline }),
           ...(resolved.onAuthorizationFailure && {
             onAuthorizationFailure: resolved.onAuthorizationFailure,
           }),

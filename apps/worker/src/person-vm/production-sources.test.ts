@@ -287,6 +287,7 @@ it('installs the account model and only lets the private Guest route use its ori
   const { context } = f.issued;
   const binding = f.issued.vm;
   const signal = f.lifetime.signal;
+  const deadline = new AbortController().signal;
   const verify = vi.fn(async () => {});
   const dispatch = vi.fn(async () => {});
   const close = vi.fn(async () => {});
@@ -317,6 +318,7 @@ it('installs the account model and only lets the private Guest route use its ori
         admissionOwner: 'service',
         resolve: vi.fn(async () => ({
           context,
+          deadline,
           assertCurrent: verify,
           dispatch,
           close,
@@ -334,6 +336,7 @@ it('installs the account model and only lets the private Guest route use its ori
       signal,
     );
     expect(resolved?.context).toBe(context);
+    expect(resolved?.deadline).toBe(deadline);
     expect(registerModelRead).toHaveBeenCalledExactlyOnceWith(
       context,
       signal,

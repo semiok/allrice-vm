@@ -24,11 +24,13 @@ export async function readCurrentAccountGuestSessionOrigin(
   host: DEntryAccountHostKey,
   nativeSessionId: string,
   signal?: AbortSignal,
+  options?: { businessPool: true },
 ) {
   signal?.throwIfAborted();
   const db = getDatabase();
   type Transaction = Parameters<typeof readCurrentPersonVmWakeEmployee>[0];
   const read = async (tx?: Transaction) => {
+    signal?.throwIfAborted();
     const sql = tx ?? db;
     const origin = await readDEntryEmployeeSessionOrigin(
       {
@@ -39,6 +41,7 @@ export async function readCurrentAccountGuestSessionOrigin(
       },
       sql,
     );
+    signal?.throwIfAborted();
     if (!origin) return null;
     const row = origin.binding;
     // The immutable A1 preset may be older than the employee's current
@@ -50,17 +53,22 @@ export async function readCurrentAccountGuestSessionOrigin(
         and s.employee_instance_id=${row.employeeInstanceId}
         and s.archived_at is null and s.visibility='private'
         and s.execution_generation='4.0'`;
+    signal?.throwIfAborted();
     if (!current) return null;
-    const readEmployee = (transaction: Transaction) =>
-      readCurrentPersonVmWakeEmployee(
+    const readEmployee = (transaction: Transaction) => {
+      signal?.throwIfAborted();
+      return readCurrentPersonVmWakeEmployee(
         transaction,
         host,
         row.employeeInstanceId,
       );
+    };
     const employee = await (tx ? readEmployee(tx) : db.begin(readEmployee));
     return employee?.workspaceId === row.workspaceId ? origin : null;
   };
-  return signal ? withDatabaseShortRead(signal, read, db) : read();
+  return signal && !options?.businessPool
+    ? withDatabaseShortRead(signal, read, db)
+    : read();
 }
 
 export async function readActiveDelegationTask(
@@ -199,10 +207,12 @@ export function currentOrigin(
   entry: Entry,
   nativeSessionId: string,
   signal?: AbortSignal,
+  options?: { businessPool: true },
 ) {
   return readCurrentAccountGuestSessionOrigin(
     entry.host,
     nativeSessionId,
     signal,
+    options,
   );
 }
