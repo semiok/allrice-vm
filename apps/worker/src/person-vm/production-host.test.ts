@@ -7,7 +7,7 @@ import { Socket } from 'node:net';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type * as Database from '@allrice/database';
+import * as Database from '@allrice/database';
 import { watchPersonVmEntryAdmission } from '@allrice/database';
 import type * as Egress from '@allrice/egress-gateway';
 import { EgressPrepareRollbackError } from '@allrice/egress-gateway';
@@ -862,6 +862,41 @@ it('an egress source cannot substitute another VM or shared admission boundary',
     ],
     provisioner: actual.providers.egressInstallation.provisioner,
   });
+});
+
+it('mounts the exact memory reader and its seal capability on the production Gateway', async () => {
+  io.read.mockResolvedValue({
+    ...f.loaded,
+    configuration: {
+      ...f.loaded.configuration,
+      web: { ...f.loaded.configuration.web, nativeMemoryEnabled: true },
+    },
+  });
+  vi.spyOn(Database, 'readApplicationBuiltinModules').mockResolvedValueOnce({
+    schemaVersion: 1,
+    policy: 'all-enabled',
+    applicationBuild: {
+      ...f.loaded.applicationBuild,
+      webBuildId: 'sealed-memory-fixture',
+    },
+    builtinModules: Database.builtinModules,
+  });
+  const source = fixture();
+  const prepareSeal = vi.fn();
+  const reader = Object.assign(
+    vi.fn(async () => undefined),
+    { prepareSeal },
+  );
+  const restore = vi.fn();
+  source.bound.model.readMemoryIndex = reader;
+  source.bound.model.withMemoryIndex = restore;
+
+  await open(source);
+
+  expect(io.model).toHaveBeenCalledOnce();
+  const options = io.model.mock.calls[0]![0];
+  expect(options.readTrustedContext).toBe(reader);
+  expect(options.withTrustedContext).toBe(restore);
 });
 
 it('dispatches only the trusted model-call resolution for the exact lease and approved route', async () => {

@@ -230,22 +230,30 @@ export function createPostgresModelGatewayStore(
           await tx`select pg_advisory_xact_lock_shared(8182)`;
         // Same global person key across gateways, tenants, Runs and native children.
         await tx`select pg_advisory_xact_lock(hashtextextended(${`model-gateway:${attempt.personId}`},0))`;
-        let slot: number | null = null;
-        if (attempt.kind === 'model') {
-          const [free] = await tx<
-            { slot: number }[]
-          >`select n as slot from generate_series(1,${MODEL_STREAMS_PER_PERSON}) n
-            where not exists(select 1 from allrice_model_gateway_slots s where s.person_id=${attempt.personId} and s.slot=n)
-            order by n limit 1`;
-          if (!free) return false;
-          slot = free.slot;
+        if (attempt.kind === 'auth-refresh') {
+          await tx`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
+            values(${attempt.id},${attempt.callId},${attempt.personId},${attempt.ownerId},${attempt.kind},${attempt.protocol})`;
+          return true;
         }
-        await tx`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
-          values(${attempt.id},${attempt.callId},${attempt.personId},${attempt.ownerId},${attempt.kind},${attempt.protocol})`;
-        if (slot !== null)
-          await tx`insert into allrice_model_gateway_slots(person_id,slot,attempt_id,owner_id)
-          values(${attempt.personId},${slot},${attempt.id},${attempt.ownerId})`;
-        return true;
+        // Take the statement snapshot after the lock wait. Both writes depend
+        // on a free slot, and a slot insert failure also rolls back its intent.
+        const inserted = await tx`
+          with free as (
+            select slot from generate_series(1,${MODEL_STREAMS_PER_PERSON}) as candidates(slot)
+            where not exists (
+              select 1 from allrice_model_gateway_slots s
+              where s.person_id=${attempt.personId} and s.slot=candidates.slot
+            )
+            order by slot limit 1
+          ), intent as (
+            insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
+            select ${attempt.id},${attempt.callId},${attempt.personId},${attempt.ownerId},${attempt.kind},${attempt.protocol}
+            from free returning id, person_id, owner_id
+          )
+          insert into allrice_model_gateway_slots(person_id,slot,attempt_id,owner_id)
+          select intent.person_id,free.slot,intent.id,intent.owner_id from intent cross join free
+        `;
+        return inserted.count === 1;
       });
     },
     async finishAttempt(receipt) {
