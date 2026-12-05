@@ -471,9 +471,13 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     }
   });
 
-  it.each(['retry', 'close'] as const)(
-    'joins the cancelled PostgreSQL inventory probe before %s',
-    async (next) => {
+  it.each([
+    { next: 'retry', stalled: true },
+    { next: 'close', stalled: true },
+    { next: 'close', stalled: false },
+  ] as const)(
+    'joins the cancelled PostgreSQL inventory probe before $next (stalled query: $stalled)',
+    async ({ next, stalled }) => {
       const { root, signal, locks, createPool, readInventory } =
         await stockPoolFixture();
       const releaseClose = deferred();
@@ -493,7 +497,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
           pool.checkRefillSettled(
             wait,
             (slots) => {
-              if (!held) {
+              if (stalled && !held) {
                 held = true;
                 // The callback runs with the fill lock already acknowledged.
                 proxy.peers[0]!.holdReplies();
@@ -512,12 +516,19 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
         );
         const pause = owner.pause(wait.signal);
         void pause.catch(() => {});
-        await vi.waitFor(() => expect(proxy.peers[0]?.held).toBe(true), poll);
+        await vi.waitFor(
+          () =>
+            expect(
+              stalled ? proxy.peers[0]?.held : proxy.peers[0]?.upstreamEnded,
+            ).toBe(true),
+          poll,
+        );
         const peer = proxy.peers[0]!;
-        expect((await backends(peer))[0]?.query.trim()).toBe('select 1');
+        if (stalled)
+          expect((await backends(peer))[0]?.query.trim()).toBe('select 1');
         await expect(
           locks.withLock('fill', signal, async () => 'acquired'),
-        ).resolves.toBeUndefined();
+        ).resolves.toBe(stalled ? undefined : 'acquired');
         wait.abort(deadline);
         await expect(pause).rejects.toBe(deadline);
         const finished = vi.fn();

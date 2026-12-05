@@ -288,7 +288,10 @@ export class VmSqlSession {
   private readonly pending = new Set<Promise<unknown>>();
   private readonly closed: Promise<void>;
   private readonly transportClosed: Promise<void>;
-  constructor(readonly client: postgres.Sql) {
+  constructor(
+    readonly client: postgres.Sql,
+    private readonly confirmTransportClose = false,
+  ) {
     if (usedClients.has(client) || client.options.max !== 1)
       throw new Error('VM_STORE_REQUIRES_NEW_SINGLE_CONNECTION_CLIENT');
     usedClients.add(client);
@@ -351,7 +354,7 @@ export class VmSqlSession {
       if (!abortPending) await settled;
       try {
         await this.client.end({ timeout: 0 });
-        if (abortPending && this.dispatched) {
+        if (this.confirmTransportClose && this.dispatched) {
           // For a pending query, postgres.js may resolve end() after
           // sending Terminate, before the actual close notification.
           const waiting = new AbortController();
@@ -635,7 +638,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
     return {
       withLock: async (kind, signal, work) => {
         signal.throwIfAborted();
-        const session = new VmSqlSession(this.openSql());
+        const session = new VmSqlSession(this.openSql(), cancelReadOnAbort);
         const sql = session.client;
         const active = AbortSignal.any([signal, session.signal]);
         const key = `person-vm:disk-pool:${kind}:${namespace}`;
