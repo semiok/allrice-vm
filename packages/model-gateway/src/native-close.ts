@@ -10,16 +10,16 @@ type RequestClose = {
   onSettled(): void;
   onSocketClose(): void;
   onHeaders(socket: Socket): void;
-  onBody(): void;
-  onBodySent(): void;
+  onBody(bytes: number): void;
+  onBodySent(contentLength: number | null | undefined): void;
 };
 type Observation = {
   requests: Map<object, RequestClose>;
   owned?: { settled?: Promise<void> };
   needsUploadJoin?(): boolean;
   onHeaders(socket: Socket): void;
-  onBody(): void;
-  onBodySent(): void;
+  onBody(bytes: number): void;
+  onBodySent(contentLength: number | null | undefined): void;
 };
 const dispatches = new AsyncLocalStorage<Observation>();
 const requests = new WeakMap<object, RequestClose>();
@@ -83,10 +83,21 @@ export function installNativeCloseObserver(): () => void {
     else socket.once('close', entry.onSocketClose);
   };
   const onBody = (message: unknown) => {
-    requests.get((message as { request: object }).request)?.onBody();
+    const { request, chunk } = message as {
+      request: object;
+      chunk: Uint8Array | string;
+    };
+    requests
+      .get(request)
+      ?.onBody(
+        typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength,
+      );
   };
   const onBodySent = (message: unknown) => {
-    requests.get((message as { request: object }).request)?.onBodySent();
+    const { request } = message as {
+      request: { contentLength?: number | null };
+    };
+    requests.get(request)?.onBodySent(request.contentLength);
   };
   const onTrailers = (message: unknown) => {
     const entry = requests.get((message as { request: object }).request);
@@ -126,6 +137,7 @@ export function observeNativeClose(
   let writeRejected = false;
   let firstWriteMayHaveFlushed = false;
   let bodyConfirmed = false;
+  let bodyBytes = 0;
   let releaseWriteGuard: (() => void) | undefined;
   let completeBody!: () => void;
   let failBody!: (error: unknown) => void;
@@ -200,17 +212,23 @@ export function observeNativeClose(
       }
       markReady();
     },
-    onBody() {
+    onBody(bytes) {
       wroteBody = true;
+      bodyBytes += bytes;
       if (!requireCompleteBody) restoreSocket();
       markWritten();
     },
-    onBodySent() {
+    onBodySent(contentLength) {
       if (!requireCompleteBody) return;
-      // Undici writes the chunked terminator in the same stack as bodySent.
-      // Join the final socket write callback after that stack has unwound.
+      const beforeTerminator = lastWrite;
+      // Undici emits bodySent before its final chunked write. Check for that
+      // write after the same stack, or verify the declared fixed-length body.
       queueMicrotask(() => {
-        if (!lastWrite) {
+        const incomplete =
+          contentLength === null
+            ? lastWrite === beforeTerminator
+            : bodyBytes !== contentLength;
+        if (!lastWrite || incomplete || writeRejected) {
           failBody(Error('MODEL_REQUEST_BODY_UNCONFIRMED'));
           return;
         }

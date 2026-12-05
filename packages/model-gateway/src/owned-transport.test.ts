@@ -62,7 +62,12 @@ it('writes the request only after its guard admits it and releases the guard bef
   const endpoint = new URL(await listen(server));
   const signal = AbortSignal.timeout(4_000);
   const refusal = Error('Grant revoked');
-  const post = () => fetch(endpoint, { method: 'POST', body: 'search-query' });
+  const post = () =>
+    fetch(endpoint, {
+      method: 'POST',
+      body: 'search-query',
+      headers: { 'content-length': String(Buffer.byteLength('search-query')) },
+    });
   try {
     const denied = await runWithOwnedNativeFetch(
       endpoint,
@@ -610,6 +615,89 @@ it('closes a completed response with an unconfirmed upload before the lane serve
     }
   }
 });
+
+it.each(['skipped', 'denied'] as const)(
+  'rejects a full-upload receipt and joins TCP when the chunk terminator is %s',
+  async (fault) => {
+    const server = createServer((incoming) => incoming.resume());
+    const endpoint = await listen(server);
+    const owner = createOwnedModelTransport('terminator-rejected', 1);
+    const release = installScopedFetch();
+    let socket: Net.Socket | undefined;
+    let clientClosed = false;
+    let allowed = true;
+    const firstWriteConfirmed = deferred();
+    const payload = Buffer.from('first payload');
+    fixture.onConnect = (client) => {
+      socket = client;
+      client.once('close', () => {
+        clientClosed = true;
+      });
+      const write = client.write;
+      client.write = (...args: unknown[]) => {
+        const chunk = args[0];
+        const done = args.at(-1);
+        if (
+          ArrayBuffer.isView(chunk) &&
+          chunk.byteLength === payload.length &&
+          typeof done === 'function'
+        ) {
+          args[args.length - 1] = (error?: Error | null) => {
+            done(error);
+            if (!error) firstWriteConfirmed.resolve();
+          };
+        }
+        return Reflect.apply(write, client, args);
+      };
+    };
+    const wire = observeNativeClose(() => {
+      if (!allowed) throw new Error('Final write denied');
+    }, true);
+    const bodySent = channel('undici:request:bodySent');
+    const stopTerminator = vi.fn(() => {
+      if (fault === 'skipped') socket!.destroy();
+      else allowed = false;
+    });
+    bodySent.subscribe(stopTerminator);
+    try {
+      let endUpload!: () => void;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload);
+          endUpload = () => controller.close();
+        },
+      });
+      const init: RequestInit & { duplex: 'half' } = {
+        method: 'POST',
+        body,
+        duplex: 'half',
+        signal: AbortSignal.timeout(3_000),
+      };
+      const request = new Request(endpoint, init);
+      const pending = wire.run(() => owner.fetchOwned(fetch, request, {}));
+      void pending.catch(() => {});
+      // Make the previous write genuinely successful before Undici tries to end the body.
+      await Promise.race([firstWriteConfirmed.promise, pending]);
+      endUpload();
+      await expect(wire.bodyCompleted).rejects.toThrow();
+      await wire.abortRequestWrites();
+      expect(clientClosed).toBe(true);
+      expect(stopTerminator).toHaveBeenCalledTimes(1);
+      expect(wire.wroteBody).toBe(true);
+      await expect(pending).rejects.toThrow();
+    } finally {
+      fixture.onConnect = undefined;
+      bodySent.unsubscribe(stopTerminator);
+      wire.dispose();
+      release();
+      try {
+        await owner.close();
+      } finally {
+        await closeServer(server);
+      }
+    }
+  },
+);
 
 it.each(['cancel at sendHeaders', 'idle socket reset'] as const)(
   'records a known zero-byte failure and recovers on the next POST (%s)',
