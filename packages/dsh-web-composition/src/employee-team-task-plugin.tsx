@@ -255,7 +255,12 @@ function EmployeeApplicationPlugin({
         AbortSignal.timeout(responseTimeoutMs),
       ]);
       const next = await client.request(scope, request, change);
-      if (scopeSignal.aborted || revision !== authority.current) return;
+      if (scopeSignal.aborted) return;
+      if (revision !== authority.current) {
+        // Notify peers to reauthorize their reads without restoring this view.
+        client.notify(scope, change);
+        return;
+      }
       if (observe(next) === next) client.notify(scope, change);
       if (!renderEmployees) setDialog('details');
     } catch (error) {

@@ -316,6 +316,9 @@ export function registerVocationalCatalogTests() {
           let teamEnabled = false;
           let teamReadable = true;
           let teamWrites = 0;
+          let teamRevision = 1;
+          const teamSaveStarted = Promise.withResolvers<void>();
+          const teamSaveReply = Promise.withResolvers<void>();
           const writes: unknown[] = [];
           const workflowWrite = Promise.withResolvers<void>();
           const previewWrite = Promise.withResolvers<void>();
@@ -445,7 +448,25 @@ export function registerVocationalCatalogTests() {
                 },
               });
             } else if (url.pathname.endsWith('/team-task-plugin')) {
-              if (request.method() === 'POST') teamWrites++;
+              if (request.method() === 'POST') {
+                teamWrites++;
+                expect(request.postDataJSON()).toEqual({
+                  operation: 'configure',
+                  revision: 1,
+                  employeeChanges: [{ employeeId: peer, enabled: true }],
+                });
+                teamRevision = 2;
+                teamSaveStarted.resolve();
+                await teamSaveReply.promise;
+                await route.fulfill({
+                  json: {
+                    revision: 2,
+                    installed: true,
+                    enabledEmployeeIds: [target.employeeInstanceId, peer],
+                  },
+                });
+                return;
+              }
               if (!teamReadable) {
                 await route.fulfill({ status: 403, json: {} });
                 return;
@@ -453,9 +474,12 @@ export function registerVocationalCatalogTests() {
               await route.fulfill({
                 json: teamEnabled
                   ? {
-                      revision: 1,
+                      revision: teamRevision,
                       installed: true,
-                      enabledEmployeeIds: [target.employeeInstanceId],
+                      enabledEmployeeIds:
+                        teamRevision === 1
+                          ? [target.employeeInstanceId]
+                          : [target.employeeInstanceId, peer],
                     }
                   : { revision: 0, installed: false, enabledEmployeeIds: [] },
               });
@@ -882,6 +906,7 @@ export function registerVocationalCatalogTests() {
           await select(/^通用技能 /);
           await select(/^应用插件 /);
           const team = card('团队任务');
+          const teamShell = team.locator('..');
           await team
             .getByRole('button', { name: '打开', exact: true })
             .waitFor();
@@ -903,20 +928,22 @@ export function registerVocationalCatalogTests() {
             .click();
           await configure.waitFor({ state: 'hidden' });
 
+          const invalidateTeam = () =>
+            page.evaluate((scope) => {
+              window.dispatchEvent(
+                new CustomEvent(
+                  `allrice.team-task-plugin:${scope.organizationId}:${scope.personId}`,
+                ),
+              );
+            }, target);
           await team
             .getByRole('button', { name: '启用到员工…', exact: true })
             .click();
           await configure.waitFor();
           teamReadable = false;
-          await page.evaluate((scope) => {
-            window.dispatchEvent(
-              new CustomEvent(
-                `allrice.team-task-plugin:${scope.organizationId}:${scope.personId}`,
-              ),
-            );
-          }, target);
+          await invalidateTeam();
           await configure.waitFor({ state: 'hidden' });
-          await team
+          await teamShell
             .getByText('暂时无法读取团队任务状态。', { exact: true })
             .waitFor();
           expect(
@@ -924,7 +951,61 @@ export function registerVocationalCatalogTests() {
           ).toBe(0);
           expect(teamWrites).toBe(0);
           teamReadable = true;
-          await team.getByRole('button', { name: '重试', exact: true }).click();
+          await teamShell
+            .getByRole('button', { name: '重试', exact: true })
+            .click();
+          await team
+            .getByRole('button', { name: '打开', exact: true })
+            .waitFor();
+
+          const teamNotifications: unknown[] = [];
+          await page.exposeFunction('observeLateTeamSave', (detail: unknown) =>
+            teamNotifications.push(detail),
+          );
+          await page.evaluate((scope) => {
+            const channel = new BroadcastChannel(
+              `allrice.team-task-plugin:${scope.organizationId}:${scope.personId}`,
+            );
+            channel.addEventListener(
+              'message',
+              (event) =>
+                void (
+                  window as typeof window & {
+                    observeLateTeamSave(detail: unknown): Promise<number>;
+                  }
+                ).observeLateTeamSave(event.data),
+              { once: true },
+            );
+            window.addEventListener('pagehide', () => channel.close(), {
+              once: true,
+            });
+          }, target);
+          await team
+            .getByRole('button', { name: '启用到员工…', exact: true })
+            .click();
+          await peerChoice.click();
+          try {
+            await configure
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await teamSaveStarted.promise;
+            teamReadable = false;
+            await invalidateTeam();
+            await configure.waitFor({ state: 'hidden' });
+          } finally {
+            teamSaveReply.resolve();
+          }
+          await expect
+            .poll(() => teamNotifications)
+            .toEqual([{ workspaceId: target.workspaceId, employees: [peer] }]);
+          expect(
+            await team.getByRole('button', { name: /打开|启用到员工/ }).count(),
+          ).toBe(0);
+          expect(teamWrites).toBe(1);
+          teamReadable = true;
+          await teamShell
+            .getByRole('button', { name: '重试', exact: true })
+            .click();
           await team
             .getByRole('button', { name: '打开', exact: true })
             .waitFor();

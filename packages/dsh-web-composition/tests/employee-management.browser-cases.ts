@@ -466,6 +466,13 @@ export function registerEmployeeManagementBrowserCases() {
             )
             .toBe(true);
           await closeTopModal(details);
+          await expect
+            .poll(() =>
+              page
+                .getByRole('button', { name: '员工详情', exact: true })
+                .evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
           await open('员工详情');
           await details.waitFor();
 

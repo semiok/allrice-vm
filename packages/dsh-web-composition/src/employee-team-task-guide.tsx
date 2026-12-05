@@ -54,8 +54,8 @@ function TeamTaskGuide({
   const dismiss = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     // Keep keyboard dismissal on the guide when an action disables its control.
-    if (working) dismiss.current?.focus({ preventScroll: true });
-  }, [working]);
+    if (working || state.busy) dismiss.current?.focus({ preventScroll: true });
+  }, [working, state.busy]);
   return (
     <Dialog
       open

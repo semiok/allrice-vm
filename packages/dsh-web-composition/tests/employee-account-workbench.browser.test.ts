@@ -774,6 +774,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 (node as HTMLElement).click();
                 const deadline = start + 5000;
                 let visibleSelection: number | undefined;
+                let usable: number | undefined;
                 for (;;) {
                   const selection = window.__a6Observed?.selections.at(-1);
                   if (
@@ -784,16 +785,18 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                   const composer = document.querySelector(
                     `[data-conversation-session="${CSS.escape(target.nativeSessionId)}"] [data-composer-input][contenteditable="true"]`,
                   );
+                  if (composer?.getClientRects().length)
+                    usable ??= performance.now() - start;
                   if (
                     selection?.threadId === target.threadId &&
                     selection.at >= start &&
                     visibleSelection !== undefined &&
-                    composer?.getClientRects().length
+                    usable !== undefined
                   )
                     return {
                       selected: selection.at - start,
                       visibleSelection,
-                      usable: performance.now() - start,
+                      usable,
                     };
                   if (performance.now() > deadline)
                     throw Error('Native editor did not switch');
@@ -5128,6 +5131,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerBehindTeamGuide
               .and(page.locator(':disabled'))
               .waitFor();
+            const pendingRetry = await holdTeamRpc(isTeamRead);
+            try {
+              await retry.click();
+              await pendingRetry.entered;
+              await page.keyboard.press('Escape');
+              await teamGuide.waitFor({ state: 'hidden' });
+              await detailsFor('产品策划').waitFor();
+            } finally {
+              await pendingRetry.dispose();
+            }
+            await openTeamGuide();
+            await retry.waitFor();
             failTeamRead = false;
             await retry.click();
             await antToggle
