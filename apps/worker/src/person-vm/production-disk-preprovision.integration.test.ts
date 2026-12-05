@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -441,6 +441,38 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       await expect(disabled.checkRefillSettled(signal)).resolves.toBe(true);
     } finally {
       await owner.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('checks the same ledger again after its permissions are repaired', async () => {
+    const { root, signal, locks, createPool, ledger } =
+      await stockPoolFixture();
+    try {
+      await expect(createPool().refill(signal)).resolves.toBe('continue');
+      const ready = (await ledger.read(signal)).slots[0];
+      const disabled = new PersonVmDiskPool(root, locks, () => {});
+      const owner = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (signal) => disabled.refill(signal),
+        inForeground: (work) => disabled.inForeground(work),
+        checkRefillSettled: (signal) => disabled.checkRefillSettled(signal),
+        observe: vi.fn(),
+      });
+      const directory = join(root, '.preprovision-ledger');
+      try {
+        await chmod(directory, 0o755);
+        await expect(owner.pause(signal)).rejects.toMatchObject({
+          cause: { code: 'CLEANUP_INCOMPLETE' },
+        });
+        await chmod(directory, 0o700);
+        await expect(owner.pause(signal)).resolves.toBeUndefined();
+        expect((await ledger.read(signal)).slots[0]).toEqual(ready);
+      } finally {
+        await chmod(directory, 0o700);
+        await owner.close();
+      }
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });

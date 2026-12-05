@@ -90,7 +90,12 @@ export function startProductionAccountDiskPoolRefill(input: {
   let wake: (() => void) | undefined;
   let current: Promise<DiskPoolRefill> | undefined;
   let failedClose: { error: unknown } | undefined;
+  let pauseCleanupFailure: { error: unknown } | undefined;
   const pendingPauses = new Set<Promise<void>>();
+  function assertCleanupConfirmed() {
+    if (failedClose) throw failedClose.error;
+    if (pauseCleanupFailure) throw pauseCleanupFailure.error;
+  }
   async function refill() {
     try {
       return await input.refill(signal);
@@ -155,20 +160,26 @@ export function startProductionAccountDiskPoolRefill(input: {
       wait.throwIfAborted();
       paused = true;
       wake?.();
-      if (failedClose) throw failedClose.error;
+      assertCleanupConfirmed();
       signal.throwIfAborted();
       const refill = current;
+      const priorPauses = [...pendingPauses];
       const settling = (async () => {
         // Yield at the same checkpoints as a first account open. Keep this
         // request alive through detach and ledger settlement, even if the
         // maintenance caller times out. Aborting APFS create after the key
         // write could leave a disk without the receipt needed to retire it.
         if (refill) await input.inForeground(() => refill);
+        // A previous caller could have timed out before its SQL release
+        // completed. Join it before confirming another maintenance pause.
+        await Promise.allSettled(priorPauses);
         wait.throwIfAborted();
+        assertCleanupConfirmed();
         const settled = await input
           .checkRefillSettled(wait)
           .catch((error: unknown) => {
-            if (vmError(error, 'CLEANUP_INCOMPLETE')) failedClose ??= { error };
+            if (vmError(error, 'CLEANUP_INCOMPLETE'))
+              pauseCleanupFailure = { error };
             throw error;
           });
         if (!settled) throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -201,8 +212,13 @@ export function startProductionAccountDiskPoolRefill(input: {
     async close() {
       stop.abort();
       const [refill] = await Promise.allSettled([work, ...pendingPauses]);
+      if (refill.status === 'rejected' && pauseCleanupFailure)
+        throw new AggregateError(
+          [refill.reason, pauseCleanupFailure.error],
+          'Account disk pool cleanup failed',
+        );
       if (refill.status === 'rejected') throw refill.reason;
-      if (failedClose) throw failedClose.error;
+      assertCleanupConfirmed();
     },
   };
 }

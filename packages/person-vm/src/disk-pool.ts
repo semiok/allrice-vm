@@ -686,7 +686,13 @@ export class PersonVmDiskPool {
   /** Confirm the durable stock state after the local refill loop is paused. */
   async checkRefillSettled(signal: AbortSignal) {
     const settled = await this.locks.withLock('fill', signal, async (fill) => {
-      const { slots } = await this.ledger.read(fill.signal);
+      const { slots } = await this.ledger
+        .read(fill.signal)
+        .catch((cause: unknown) => {
+          // A failed read can be retried. The lock wrapper reports a failure
+          // to release its SQL resources separately as CLEANUP_INCOMPLETE.
+          throw new Error('Disk pool ledger could not be verified', { cause });
+        });
       await fill.assertOwned();
       // A failed seed can leave an anonymous disk in quarantine even when
       // the refill loop can retry other slots.

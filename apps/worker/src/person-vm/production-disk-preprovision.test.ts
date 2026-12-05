@@ -193,6 +193,91 @@ it('returns the deadline and joins an independent ledger lock release failure du
   }
 });
 
+it('joins the previous probe before a retry can confirm another maintenance pause', async () => {
+  const hold = latch();
+  const checking = latch();
+  const wait = new AbortController();
+  const expired = Error('maintenance wait expired');
+  const unlockError = new PersonVmError('CLEANUP_INCOMPLETE');
+  const check = vi.fn(checkRefillSettled).mockImplementationOnce(async () => {
+    checking.resolve();
+    await hold.promise;
+    throw unlockError;
+  });
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill: async () => 'settled',
+    inForeground,
+    checkRefillSettled: check,
+    observe: vi.fn(),
+  });
+  try {
+    const first = owner.pause(wait.signal);
+    await checking.promise;
+    wait.abort(expired);
+    await expect(first).rejects.toBe(expired);
+    const retry = expect(
+      owner.pause(new AbortController().signal),
+    ).rejects.toBe(unlockError);
+    await turn();
+    expect(check).toHaveBeenCalledOnce();
+    hold.resolve();
+    await retry;
+    expect(check).toHaveBeenCalledOnce();
+  } finally {
+    hold.resolve();
+    await expect(owner.close()).rejects.toBe(unlockError);
+  }
+});
+
+it('surfaces both refill and verification cleanup failures on close after a timed-out pause', async () => {
+  const checking = latch();
+  const releaseCheck = latch();
+  const refilling = latch();
+  const releaseRefill = latch();
+  const wait = new AbortController();
+  const expired = Error('maintenance wait expired');
+  const unlockError = new PersonVmError('CLEANUP_INCOMPLETE');
+  const refillError = new PersonVmError('CLEANUP_INCOMPLETE');
+  const refill = vi
+    .fn<() => Promise<DiskPoolRefill>>()
+    .mockResolvedValueOnce('settled')
+    .mockImplementation(async () => {
+      refilling.resolve();
+      await releaseRefill.promise;
+      throw refillError;
+    });
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    inForeground,
+    async checkRefillSettled() {
+      checking.resolve();
+      await releaseCheck.promise;
+      throw unlockError;
+    },
+    observe: vi.fn(),
+  });
+  try {
+    const pausing = owner.pause(wait.signal);
+    await checking.promise;
+    wait.abort(expired);
+    await expect(pausing).rejects.toBe(expired);
+    owner.resume();
+    await refilling.promise;
+  } finally {
+    const closing = owner.close();
+    releaseRefill.resolve();
+    releaseCheck.resolve();
+    const failure = await closing.catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    const errors = (failure as AggregateError).errors;
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toBe(refillError);
+    expect(errors[1]).toBe(unlockError);
+  }
+});
+
 it('parks a full anonymous pool until a claim requests refill', async () => {
   vi.useFakeTimers();
   const refill = vi.fn(async () => 'settled' as const);
