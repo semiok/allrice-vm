@@ -126,6 +126,7 @@ export function requestAccountWorkbench(
     | 'status'
     | 'delegation'
     | 'brand-media-ai'
+    | 'brand-media-bootstrap'
     | 'retire'
     | 'session-change',
   fields: Record<string, unknown>,
@@ -206,7 +207,10 @@ export function requestAccountWorkbench(
     allowExpired: operation === 'rpc',
     allowAuthorityRejection: options?.allowAuthorityRejection === true,
     allowAccountRenewal:
-      operation === 'rpc' || operation === 'status' || operation === 'select',
+      operation === 'rpc' ||
+      operation === 'status' ||
+      operation === 'select' ||
+      operation === 'brand-media-bootstrap',
   });
 }
 

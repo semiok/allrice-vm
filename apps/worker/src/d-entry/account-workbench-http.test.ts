@@ -4,7 +4,10 @@ import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import type { RequestContext } from '@allrice/contracts';
+import type {
+  BrandMediaWorkspaceBootstrapResult,
+  RequestContext,
+} from '@allrice/contracts';
 import {
   DataAccessError,
   DEntryA2WriteFrozenError,
@@ -18,13 +21,25 @@ import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { accountBrowserPresencePing } from '@allrice/contracts';
+import {
+  accountBrowserPresencePing,
+  accountFramePrefix,
+  accountPortalDeadlineHeader,
+} from '@allrice/contracts';
 import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
+import { DEntryNativeUnavailable } from './native-owner.js';
+
+vi.mock('@allrice/database', async (original) => ({
+  ...(await original<typeof database>()),
+  publishDEntryBrandMediaLoginReceipt: vi.fn<
+    typeof database.publishDEntryBrandMediaLoginReceipt
+  >(async (_login, signal, deliver) => deliver(() => signal.throwIfAborted())),
+}));
 
 async function fixture(t: {
   onTestFinished(callback: () => Promise<void>): void;
@@ -46,6 +61,11 @@ async function fixture(t: {
   const bearer = 'Bearer fixture-original-web-session';
   const revoke = new AbortController();
   let cutover = true;
+  const assertOpen = vi.fn<(signal?: AbortSignal) => Promise<void>>(
+    async () => {
+      if (!cutover) throw new DataAccessError('authorization_denied');
+    },
+  );
   let mux: DEntryAccountDocument['mux'] = async ({ incoming }) => {
     for await (const message of incoming) expect(message).toBeDefined();
   };
@@ -129,9 +149,7 @@ async function fixture(t: {
     {
       owner: () => owner,
       authenticate,
-      assertOpen: async () => {
-        if (!cutover) throw new DataAccessError('authorization_denied');
-      },
+      assertOpen,
     },
   );
   const responseClosed = vi.fn();
@@ -185,18 +203,29 @@ async function fixture(t: {
     });
   }
 
-  function connect() {
+  function connect(brandMedia = false, portalDeadline?: number) {
     const peer = new WebSocket(
       'ws://' +
         host +
         '/internal/d-entry/account/mux?' +
-        new URLSearchParams(scope),
-      { headers: { authorization: bearer } },
+        new URLSearchParams({
+          ...scope,
+          ...(brandMedia && { brandMedia: '1' }),
+        }),
+      {
+        headers: {
+          authorization: bearer,
+          ...(portalDeadline !== undefined && {
+            [accountPortalDeadlineHeader]: String(portalDeadline),
+          }),
+        },
+      },
     );
     return peer;
   }
   return {
     owner,
+    document,
     original,
     scope,
     directory,
@@ -205,6 +234,7 @@ async function fixture(t: {
     revoke,
     rpc,
     authenticate,
+    assertOpen,
     assertCurrent,
     shutdown: () => route.close(),
     setMux: (next: DEntryAccountDocument['mux']) => {
@@ -226,6 +256,640 @@ async function fixture(t: {
     },
   };
 }
+
+async function brandMediaFixture(t: Parameters<typeof fixture>[0]) {
+  const f = await fixture(t);
+  const selection = {
+    workspaceId: f.scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+  };
+  const view: BrandMediaWorkspaceBootstrapResult = {
+    identity: {
+      ...selection,
+      personId: f.original.actor.id,
+      organizationId: f.scope.organizationId,
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+    },
+    bindingRevision: 3,
+    context: {
+      brands: [],
+      truncated: false,
+      publicationPlatforms: ['wechat', 'xiaohongshu'],
+    },
+    calendar: { view: 'calendar', items: [], complete: true },
+    root: {
+      ...selection,
+      personId: f.original.actor.id,
+      organizationId: f.scope.organizationId,
+      vmId: f.vmId,
+      nativeWorkspaceId: 'native-workspace',
+      nativeSessionId: 'native-session',
+    },
+  };
+  const assertLive = vi.fn();
+  const bootstrap = vi.fn<
+    NonNullable<DEntryAccountDocument['brandMediaBootstrap']>
+  >(async (_context, _input, _active, publish) => publish(view, assertLive));
+  f.document.brandMediaBootstrap = bootstrap;
+  const peer = f.connect(true);
+  const directory = once(peer, 'message');
+  await once(peer, 'open');
+  const [encoded] = await directory;
+  const { brandMediaConnectionId } = JSON.parse(
+    String(encoded).slice(accountFramePrefix.length),
+  );
+  expect(brandMediaConnectionId).toMatch(/^[a-f0-9-]{36}$/);
+  const input = {
+    selection,
+    navigation: { connectionId: brandMediaConnectionId, sequence: 1 },
+    calendar: { month: '2026-11', timezone: 'UTC' },
+  };
+  t.onTestFinished(async () => {
+    peer.terminate();
+  });
+  return { ...f, selection, view, assertLive, bootstrap, peer, input };
+}
+
+it('delivers BrandMedia only under the original account login and only for the requested employee and thread', async (t) => {
+  const f = await brandMediaFixture(t);
+  const { selection, view, assertLive, bootstrap, peer, input } = f;
+  expect(
+    (
+      await f.post(
+        'brand-media-bootstrap',
+        input,
+        'Bearer fixture-another-web-session',
+      )
+    ).status,
+  ).toBe(404);
+  expect(
+    (
+      await f.post('brand-media-bootstrap', {
+        ...input,
+        selection: { ...selection, workspaceId: randomUUID() },
+      })
+    ).status,
+  ).toBe(404);
+  expect(bootstrap).not.toHaveBeenCalled();
+
+  const accepted = await f.post('brand-media-bootstrap', input);
+  expect(accepted.status).toBe(200);
+  expect(await accepted.json()).toEqual(view);
+  expect(assertLive).toHaveBeenCalledOnce();
+
+  const stale = await f.post('brand-media-bootstrap', {
+    ...input,
+    navigation: { ...input.navigation, sequence: 2 },
+    selection: { ...selection, threadId: randomUUID() },
+  });
+  expect(stale.status).toBe(404);
+  expect(await stale.json()).not.toHaveProperty('calendar');
+  expect(assertLive).toHaveBeenCalledOnce();
+
+  const authBegan = deferred<void>();
+  const authRelease = deferred<void>();
+  f.authenticate.mockImplementationOnce(async () => {
+    authBegan.resolve();
+    await authRelease.promise;
+    return f.original;
+  });
+  const older = f.post('brand-media-bootstrap', {
+    ...input,
+    navigation: { ...input.navigation, sequence: 3 },
+  });
+  try {
+    await authBegan.promise;
+    expect(
+      (
+        await f.post('brand-media-bootstrap', {
+          ...input,
+          navigation: { ...input.navigation, sequence: 4 },
+        })
+      ).status,
+    ).toBe(200);
+  } finally {
+    authRelease.resolve();
+  }
+  expect((await older).status).toBe(404);
+  expect(assertLive).toHaveBeenCalledTimes(2);
+
+  const pendingRead = deferred<void>();
+  const releaseRead = deferred<void>();
+  bootstrap.mockImplementationOnce(async (_ctx, _input, _signal, publish) => {
+    pendingRead.resolve();
+    await releaseRead.promise;
+    publish(view, assertLive);
+  });
+  const pending = f.post('brand-media-bootstrap', {
+    ...input,
+    navigation: { ...input.navigation, sequence: 5 },
+  });
+  try {
+    await pendingRead.promise;
+    const closed = once(peer, 'close');
+    peer.terminate();
+    await closed;
+    await vi.waitFor(() =>
+      expect(bootstrap.mock.lastCall?.[2].aborted).toBe(true),
+    );
+    releaseRead.resolve();
+    const response = await pending;
+    expect(response.status).toBe(503);
+    expect(await response.json()).not.toHaveProperty('calendar');
+    expect(assertLive).toHaveBeenCalledTimes(2);
+    const reconnect = f.connect(true);
+    const [frame] = await once(reconnect, 'message');
+    const nextId = JSON.parse(
+      String(frame).slice(accountFramePrefix.length),
+    ).brandMediaConnectionId;
+    expect(nextId).not.toBe(input.navigation.connectionId);
+    expect(
+      (
+        await f.post('brand-media-bootstrap', {
+          ...input,
+          navigation: { ...input.navigation, sequence: 6 },
+        })
+      ).status,
+    ).toBe(404);
+    expect(assertLive).toHaveBeenCalledTimes(2);
+    reconnect.terminate();
+  } finally {
+    releaseRead.resolve();
+    await Promise.allSettled([pending]);
+  }
+});
+
+it('withholds BrandMedia if the signed portal login expires before the response', async (t) => {
+  const f = await brandMediaFixture(t);
+  const portalExpiresAt = Date.now() + 60_000;
+  f.bootstrap.mockImplementationOnce(
+    async (_context, _input, _signal, publish) => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(portalExpiresAt);
+      try {
+        publish(f.view, f.assertLive);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+  const result = await f.post('brand-media-bootstrap', {
+    ...f.input,
+    portalExpiresAt,
+  });
+  expect(result.status).toBe(401);
+  expect(await result.json()).not.toHaveProperty('calendar');
+  expect(f.assertLive).not.toHaveBeenCalled();
+});
+
+it.for([
+  {
+    failure: new database.EmployeeInstanceError('instance_archived'),
+    status: 409,
+    code: 'EMPLOYEE_INSTANCE_ARCHIVED',
+  },
+  {
+    failure: new database.EmployeeModuleError('module_version_conflict'),
+    status: 409,
+    code: 'VERSION_CONFLICT',
+  },
+  {
+    failure: new database.EmployeeModuleError('module_unavailable'),
+    status: 403,
+    code: 'AUTHORIZATION_DENIED',
+  },
+  {
+    failure: new database.DEntryAccountHostLeaseBusy(),
+    status: 503,
+    code: 'DEPENDENCY_UNAVAILABLE',
+  },
+])(
+  'preserves the BrandMedia rejection $code',
+  async ({ failure, status, code }, t) => {
+    const f = await brandMediaFixture(t);
+    f.bootstrap.mockRejectedValueOnce(failure);
+    const result = await f.post('brand-media-bootstrap', f.input);
+    expect(result.status).toBe(status);
+    expect(result.headers.has('x-allrice-account-renew')).toBe(false);
+    expect(await result.json()).toMatchObject({ error: { code } });
+    expect(f.assertLive).not.toHaveBeenCalled();
+  },
+);
+
+it('requests a new account carrier if the exact Host changes before BrandMedia publication', async (t) => {
+  const f = await brandMediaFixture(t);
+  f.bootstrap.mockRejectedValueOnce(new database.DEntryAccountHostFenceError());
+  const result = await f.post('brand-media-bootstrap', f.input);
+  expect(result.status).toBe(409);
+  expect(result.headers.get('x-allrice-account-renew')).toBe('1');
+  expect(await result.json()).toEqual({ state: 'renew' });
+  expect(f.assertLive).not.toHaveBeenCalled();
+});
+
+it('withholds an employee rejection when the original login is lost at publication', async (t) => {
+  const f = await brandMediaFixture(t);
+  f.bootstrap.mockRejectedValueOnce(
+    new database.EmployeeInstanceError('instance_archived'),
+  );
+  vi.mocked(
+    database.publishDEntryBrandMediaLoginReceipt,
+  ).mockImplementationOnce(async (_ctx, _active, publish) => {
+    publish(() => {
+      throw new DataAccessError('authentication_required');
+    });
+  });
+  const response = await f.post('brand-media-bootstrap', f.input);
+  expect(response.status).toBe(401);
+  expect(await response.json()).toMatchObject({
+    error: { code: 'AUTHENTICATION_REQUIRED' },
+  });
+});
+
+it('allows only the latest BrandMedia intent to renew after the shared Host stops', async (t) => {
+  const f = await brandMediaFixture(t);
+  const first = deferred<void>();
+  const second = deferred<void>();
+  const released = deferred<void>();
+  f.bootstrap
+    .mockImplementationOnce(async () => {
+      first.resolve();
+      await released.promise;
+      f.revoke.signal.throwIfAborted();
+    })
+    .mockImplementationOnce(async () => {
+      second.resolve();
+      await released.promise;
+      f.revoke.signal.throwIfAborted();
+    });
+  const old = f.post('brand-media-bootstrap', f.input);
+  try {
+    await first.promise;
+    const latest = f.post('brand-media-bootstrap', {
+      ...f.input,
+      navigation: { ...f.input.navigation, sequence: 2 },
+    });
+    await second.promise;
+    f.revoke.abort(new DEntryNativeUnavailable());
+    released.resolve();
+    const [displaced, current] = await Promise.all([old, latest]);
+    expect(displaced.status).toBe(404);
+    expect(displaced.headers.has('x-allrice-account-renew')).toBe(false);
+    expect(current.status).toBe(409);
+    expect(current.headers.get('x-allrice-account-renew')).toBe('1');
+  } finally {
+    released.resolve();
+    await Promise.allSettled([old]);
+  }
+});
+
+it('stops observing a pending BrandMedia authentication when its physical mux disconnects', async (t) => {
+  const f = await brandMediaFixture(t);
+  const began = deferred<void>();
+  const finish = deferred<void>();
+  f.authenticate.mockImplementationOnce(async () => {
+    began.resolve();
+    await finish.promise;
+    return f.original;
+  });
+  const opening = f.post('brand-media-bootstrap', f.input);
+  try {
+    await began.promise;
+    f.peer.terminate();
+    const response = await opening;
+    expect(response.status).toBe(503);
+    expect(f.bootstrap).not.toHaveBeenCalled();
+  } finally {
+    finish.resolve();
+    await Promise.allSettled([opening]);
+  }
+});
+
+it('renews a current BrandMedia login when its exact Host is lost during the initial authority read', async (t) => {
+  const f = await brandMediaFixture(t);
+  const began = deferred<void>();
+  const finish = deferred<void>();
+  f.authenticate.mockImplementationOnce(async () => {
+    began.resolve();
+    await finish.promise;
+    return f.original;
+  });
+  const opening = f.post('brand-media-bootstrap', f.input);
+  try {
+    await began.promise;
+    f.revoke.abort(new DEntryNativeUnavailable());
+    const response = await opening;
+    expect(response.status).toBe(409);
+    expect(response.headers.get('x-allrice-account-renew')).toBe('1');
+    expect(f.bootstrap).not.toHaveBeenCalled();
+  } finally {
+    finish.resolve();
+    await Promise.allSettled([opening]);
+  }
+});
+
+it('joins the renewal cutover check before closing the owner after a BrandMedia client leaves', async (t) => {
+  const f = await brandMediaFixture(t);
+  const started = deferred<void>();
+  const login = deferred<void>();
+  const holdingCutover = deferred<void>();
+  const releaseCutover = deferred<void>();
+  const stop = new AbortController();
+  f.authenticate.mockImplementationOnce(async () => {
+    started.resolve();
+    await login.promise;
+    return f.original;
+  });
+  f.assertOpen.mockImplementationOnce(async (signal) => {
+    holdingCutover.resolve();
+    await releaseCutover.promise;
+    signal!.throwIfAborted();
+  });
+  const opening = f.post(
+    'brand-media-bootstrap',
+    f.input,
+    f.bearer,
+    stop.signal,
+  );
+  void opening.catch(() => {});
+  let closed = false;
+  try {
+    await started.promise;
+    f.revoke.abort(new DEntryNativeUnavailable());
+    await holdingCutover.promise;
+    stop.abort();
+    const closing = f.shutdown().then(() => {
+      closed = true;
+    });
+    await expect(opening).rejects.toMatchObject({ name: 'AbortError' });
+    await nextTurn();
+    expect(closed).toBe(false);
+    releaseCutover.resolve();
+    await closing;
+    expect(closed).toBe(true);
+  } finally {
+    login.resolve();
+    releaseCutover.resolve();
+    await Promise.allSettled([opening]);
+  }
+});
+
+it('withholds a retired account renewal from an unrecognized BrandMedia ticket', async (t) => {
+  const f = await brandMediaFixture(t);
+  f.owner.lookup = () => undefined;
+  f.owner.expired = () => f.document;
+  const displaced = { connectionId: randomUUID(), sequence: 1 };
+  const bootstrap = await f.post('brand-media-bootstrap', {
+    ...f.input,
+    navigation: displaced,
+  });
+  const select = await f.post('select', {
+    selection: f.selection,
+    navigation: displaced,
+  });
+  for (const reply of [bootstrap, select]) {
+    expect(reply.status).toBe(404);
+    expect(reply.headers.has('x-allrice-account-renew')).toBe(false);
+  }
+});
+
+it('stops observing a pending opt-in select when Worker closes its mux', async (t) => {
+  const f = await fixture(t);
+  const closeMux = deferred<void>();
+  const began = deferred<void>();
+  const finish = deferred<void>();
+  f.setMux(async () => {
+    await closeMux.promise;
+    throw new DEntryNativeUnavailable();
+  });
+  const peer = f.connect(true);
+  const [frame] = await once(peer, 'message');
+  const { brandMediaConnectionId } = JSON.parse(
+    String(frame).slice(accountFramePrefix.length),
+  );
+  f.authenticate.mockImplementationOnce(async () => {
+    began.resolve();
+    await finish.promise;
+    return f.original;
+  });
+  const selecting = f.post('select', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+    },
+    navigation: { connectionId: brandMediaConnectionId, sequence: 1 },
+  });
+  try {
+    await began.promise;
+    closeMux.resolve();
+    expect((await selecting).status).toBe(503);
+  } finally {
+    closeMux.resolve();
+    finish.resolve();
+    peer.terminate();
+    await Promise.allSettled([selecting]);
+  }
+});
+
+it('discards an earlier navigation while the latest eligible intent is still checking the employee', async (t) => {
+  const f = await brandMediaFixture(t);
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const latestAuthentication = deferred<void>();
+  const validateLatest = deferred<void>();
+  f.bootstrap.mockImplementationOnce(
+    async (_context, _input, _signal, publish) => {
+      started.resolve();
+      await release.promise;
+      publish(f.view, f.assertLive);
+    },
+  );
+  const earlier = f.post('brand-media-bootstrap', f.input);
+  try {
+    await started.promise;
+    f.authenticate.mockImplementationOnce(async () => {
+      latestAuthentication.resolve();
+      await validateLatest.promise;
+      return f.original;
+    });
+    f.bootstrap.mockRejectedValueOnce(
+      new database.EmployeeModuleError('module_unavailable'),
+    );
+    const latest = f.post('brand-media-bootstrap', {
+      ...f.input,
+      navigation: { ...f.input.navigation, sequence: 2 },
+      selection: {
+        ...f.selection,
+        employeeInstanceId: randomUUID(),
+        threadId: randomUUID(),
+      },
+    });
+    await latestAuthentication.promise;
+    release.resolve();
+    expect((await earlier).status).toBe(404);
+    expect(f.assertLive).not.toHaveBeenCalled();
+    validateLatest.resolve();
+    expect((await latest).status).toBe(403);
+  } finally {
+    release.resolve();
+    validateLatest.resolve();
+    await Promise.allSettled([earlier]);
+  }
+});
+
+it('withholds the first directory frame when the signed portal expires during assembly', async (t) => {
+  const f = await fixture(t);
+  const expiresAt = Date.now() + 60_000;
+  const clock = vi.spyOn(Date, 'now');
+  f.readDirectory.mockImplementationOnce(async () => {
+    clock.mockReturnValue(expiresAt);
+    return f.directory;
+  });
+  const peer = f.connect(true, expiresAt);
+  const receive = vi.fn();
+  peer.on('message', receive);
+  try {
+    expect((await once(peer, 'close'))[0]).toBe(4401);
+    expect(receive).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+    peer.terminate();
+  }
+});
+
+it('keeps the original cutover check for a legacy select without a navigation ticket', async (t) => {
+  const f = await fixture(t);
+  const selection = {
+    workspaceId: f.scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+  };
+  const committed = vi.fn();
+  const receipt = {
+    threadId: selection.threadId,
+    directory: {
+      ...f.directory,
+      roots: [
+        {
+          ...selection,
+          personId: f.original.actor.id,
+          organizationId: f.scope.organizationId,
+          vmId: f.vmId,
+          nativeWorkspaceId: 'workspace',
+          nativeSessionId: 'root',
+        },
+      ],
+    },
+  };
+  f.document.select = async (_context, _input, _signal, publish) => {
+    await publish!(receipt, committed);
+    return receipt;
+  };
+
+  const response = await f.post('select', { selection });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(receipt);
+  expect(f.assertOpen.mock.calls).toEqual([[undefined], [undefined]]);
+  expect(committed).toHaveBeenCalledOnce();
+});
+
+it('rejects a select from the previous legacy peer at focus commit after the new carrier attaches', async (t) => {
+  const f = await fixture(t);
+  const legacy = f.connect();
+  await once(legacy, 'message');
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const committed = vi.fn();
+  f.document.select = async (_context, { selection }, _signal, publish) => {
+    started.resolve();
+    await release.promise;
+    const { threadId } = selection;
+    const receipt = {
+      threadId: threadId!,
+      directory: {
+        ...f.directory,
+        roots: [
+          {
+            ...selection,
+            threadId: threadId!,
+            personId: f.original.actor.id,
+            organizationId: f.scope.organizationId,
+            vmId: f.vmId,
+            nativeWorkspaceId: 'workspace',
+            nativeSessionId: 'root',
+          },
+        ],
+      },
+    };
+    await publish!(receipt, committed);
+    return receipt;
+  };
+  const pending = f.post('select', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    },
+  });
+  try {
+    await started.promise;
+    const closed = once(legacy, 'close');
+    legacy.terminate();
+    await closed;
+    await vi.waitFor(() =>
+      expect(f.setConnected).toHaveBeenLastCalledWith(false),
+    );
+    const next = f.connect(true);
+    t.onTestFinished(async () => next.terminate());
+    await once(next, 'message');
+    release.resolve();
+    expect((await pending).status).toBe(404);
+    expect(committed).not.toHaveBeenCalled();
+  } finally {
+    release.resolve();
+    legacy.terminate();
+    await Promise.allSettled([pending]);
+  }
+});
+
+it('rejects legacy selection when the opt-in peer attaches during its original login check', async (t) => {
+  const f = await fixture(t);
+  const legacy = f.connect();
+  await once(legacy, 'message');
+  const started = deferred<void>();
+  const resume = deferred<void>();
+  const select = vi.spyOn(f.document, 'select');
+  f.authenticate.mockImplementationOnce(async () => {
+    started.resolve();
+    await resume.promise;
+    return f.original;
+  });
+  const pending = f.post('select', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+    },
+  });
+  try {
+    await started.promise;
+    const closed = once(legacy, 'close');
+    legacy.terminate();
+    await closed;
+    await vi.waitFor(() =>
+      expect(f.setConnected).toHaveBeenLastCalledWith(false),
+    );
+    const latest = f.connect(true);
+    t.onTestFinished(async () => latest.terminate());
+    await once(latest, 'message');
+    resume.resolve();
+    expect((await pending).status).toBe(404);
+    expect(select).not.toHaveBeenCalled();
+  } finally {
+    resume.resolve();
+    legacy.terminate();
+    await Promise.allSettled([pending]);
+  }
+});
 
 it('answers cold document and status requests without publishing the native document', async (t) => {
   const f = await fixture(t);

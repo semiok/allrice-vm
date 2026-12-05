@@ -229,13 +229,12 @@ export async function readBrandMediaRecords(
   if (input.view === 'calendar') {
     // PostgreSQL resolves both local midnights independently across DST. No
     // list cap or client-side filtering can drop the 202nd article of a month.
-    const rows = await tx<
-      ArticleRow[]
-    >`select *,${articleTimes(tx)} from allrice_brand_media_articles
-      where ${scopeWhere(tx, scope)} ${allowedArticle} and state in ('scheduled','published')
-        and planned_at >= (${input.month + '-01'}::timestamp at time zone ${input.timezone})
-        and planned_at < ((${input.month + '-01'}::timestamp + interval '1 month') at time zone ${input.timezone})
-      order by planned_at,id`;
+    const rows = await readBrandMediaCalendarRows(
+      tx,
+      scope,
+      input,
+      allowedArticle,
+    );
     const items: BrandMediaArticle[] = [];
     for (const row of rows) {
       const article = articleDto(row);
@@ -285,6 +284,55 @@ export async function readBrandMediaRecords(
     ...page,
   };
 }
+
+type CalendarMonth = Pick<
+  Extract<BrandMediaReadInput, { view: 'calendar' }>,
+  'month' | 'timezone'
+>;
+
+function calendarPeriod(tx: Tx, input: CalendarMonth) {
+  return tx`state in ('scheduled','published')
+      and planned_at >= (${input.month + '-01'}::timestamp at time zone ${input.timezone})
+      and planned_at < ((${input.month + '-01'}::timestamp + interval '1 month') at time zone ${input.timezone})`;
+}
+
+export function readBrandMediaCalendarRows(
+  tx: Tx,
+  scope: BrandMediaScope,
+  input: CalendarMonth,
+  allowedArticle = tx``,
+) {
+  return tx<
+    ArticleRow[]
+  >`select *,${articleTimes(tx)} from allrice_brand_media_articles
+    where ${scopeWhere(tx, scope)} ${allowedArticle} and ${calendarPeriod(tx, input)}
+    order by planned_at,id`;
+}
+
+export async function* iterateBrandMediaCalendarIds(
+  tx: Tx,
+  scope: BrandMediaScope,
+  input: CalendarMonth,
+  signal: AbortSignal,
+) {
+  // Keep the exact timestamp for the tie-breaker across pages, including PG
+  // microseconds. The caller stops once the first page of visible rows is full.
+  type Cursor = { id: string; planned: string };
+  let cursor: Cursor | undefined;
+  const pageSize = 16;
+  for (;;) {
+    signal.throwIfAborted();
+    const rows: Cursor[] = await tx<Cursor[]>`
+      select id, planned_at::text as planned from allrice_brand_media_articles
+      where ${scopeWhere(tx, scope)} and ${calendarPeriod(tx, input)}
+        ${cursor ? tx`and (planned_at,id)>(${cursor.planned}::text::timestamptz,${cursor.id}::uuid)` : tx``}
+      order by planned_at,id limit ${pageSize}`;
+    for (const row of rows) yield row.id;
+    if (rows.length < pageSize) return;
+    cursor = rows.at(-1);
+  }
+}
+
 export async function applyBrandMediaUserCommand(
   tx: Tx,
   scope: BrandMediaScope,

@@ -7,6 +7,7 @@ import {
   withDedicatedCallerTransaction,
 } from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
+import { observeAccountRead } from './d-entry-account-observation.ts';
 
 const key = 'd_entry_account_cutover';
 const lockClass = 0x41524943;
@@ -70,10 +71,26 @@ export async function assertDEntryCutoverAdmission(
   return current;
 }
 
-export async function assertDEntryCutoverOpen(lane: 'legacy' | 'account') {
-  await getDatabase().begin(async (tx) => {
-    await assertDEntryCutoverAdmission(tx, lane);
-  });
+export async function assertDEntryCutoverOpen(
+  lane: 'legacy' | 'account',
+  signal?: AbortSignal,
+) {
+  const read = (join?: () => void) =>
+    getDatabase().begin(async (tx) => {
+      if (signal) {
+        join?.();
+        signal.throwIfAborted();
+        // An in-flight SQL read can outlive its AbortSignal. Bound it at PG
+        // before taking the advisory lock, then wait for transaction cleanup.
+        await tx`set local lock_timeout = '400ms'`;
+        await tx`set local statement_timeout = '1200ms'`;
+        await tx`set local transaction_timeout = '3000ms'`;
+        signal.throwIfAborted();
+      }
+      await assertDEntryCutoverAdmission(tx, lane);
+      signal?.throwIfAborted();
+    });
+  await (signal ? observeAccountRead(signal, read) : read());
 }
 
 /** Keep the release fence held across one native write and its PG projection. */

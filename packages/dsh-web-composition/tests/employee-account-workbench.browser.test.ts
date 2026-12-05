@@ -3275,7 +3275,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             revoked: revoked.signal,
             assertCurrent: async (_login, signal) => signal.throwIfAborted(),
             directory: async () => browserDirectory(),
-            async select(_login, { selection, operationId }) {
+            async select(_login, { selection, operationId }, _signal, publish) {
               const target = directory.roots.find(
                 (root) =>
                   root.employeeInstanceId === selection.employeeInstanceId &&
@@ -3283,15 +3283,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               if (!target) throw Error('Missing fixture session');
               if (!operationId) {
-                if (target.threadId === unlistedThread) {
-                  unlistedThread = undefined;
-                  directory.revision++;
-                }
-                modelCarrier!.setSelection?.(target);
-                return {
+                const reveal = target.threadId === unlistedThread;
+                const receipt = {
                   threadId: target.threadId,
-                  directory: browserDirectory(),
+                  directory: reveal
+                    ? { ...directory, revision: directory.revision + 1 }
+                    : browserDirectory(),
                 };
+                await publish!(receipt, () => {
+                  if (reveal) {
+                    unlistedThread = undefined;
+                    directory.revision = receipt.directory.revision;
+                  }
+                  modelCarrier!.setSelection?.(target);
+                });
+                return receipt;
               }
               const source = await readDEntryEmployeeSessionOrigin(target);
               if (!source) throw Error('Missing fixture root binding');
@@ -3342,9 +3348,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               directory.roots.push(root);
               directory.revision++;
-              modelCarrier?.setSelection?.(root);
               explicitCreates.push(root);
-              return { threadId, directory };
+              const receipt = { threadId, directory };
+              await publish!(receipt, () => modelCarrier?.setSelection?.(root));
+              return receipt;
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,

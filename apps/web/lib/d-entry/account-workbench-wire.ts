@@ -8,7 +8,11 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 
-export { accountDirectorySchema } from '@allrice/contracts';
+export {
+  accountDirectorySchema,
+  accountFrameSchema,
+  accountSelectSchema,
+} from '@allrice/contracts';
 
 export const accountBootstrapSchema = z.strictObject({
   accountId: UuidSchema,
@@ -19,12 +23,6 @@ export const accountBootstrapSchema = z.strictObject({
     injections: z.array(DEntryProfileInjectionSchema).min(1),
   }),
   directory: accountDirectorySchema,
-});
-
-export const accountSelectSchema = z.strictObject({
-  accountId: UuidSchema,
-  selection: DEntrySelectionInputSchema,
-  operationId: UuidSchema.optional(),
 });
 
 export const accountSelectReceiptSchema = z.strictObject({
@@ -53,13 +51,6 @@ export const accountBundleSchema = z.strictObject({
 /** In-band account projection on the single authenticated native WS. The
  * browser consumes these frames before passing rc.2 frames to DSH. */
 export const accountFramePrefix = 'allrice-account-v1 ';
-export const accountFrameSchema = z.discriminatedUnion('type', [
-  z.strictObject({
-    type: z.literal('directory'),
-    directory: accountDirectorySchema,
-  }),
-  z.strictObject({ type: z.literal('revoked') }),
-]);
 
 export type AccountBootstrap = z.infer<typeof accountBootstrapSchema>;
 export type AccountDirectory = z.infer<typeof accountDirectorySchema>;

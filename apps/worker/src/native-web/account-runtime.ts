@@ -680,8 +680,10 @@ export function createStageAAccountRuntime(input: {
     binding: PersonVmBinding,
     signal: AbortSignal,
     expected?: { host: DEntryAccountHostKey; jobId: string },
+    observe?: true,
   ) {
-    if (requireCutover) await assertDEntryCutoverOpen('account');
+    if (requireCutover)
+      await assertDEntryCutoverOpen('account', observe ? signal : undefined);
     let busy: AccountAuthorityLeaseBusy | undefined;
     try {
       await assertPhysical(binding, signal);
@@ -849,6 +851,7 @@ export function createStageAAccountRuntime(input: {
       binding: PersonVmBinding,
       identity: DEntryIdentity,
       signal: AbortSignal,
+      observe?: true,
     ) {
       const {
         organizationId,
@@ -866,7 +869,7 @@ export function createStageAAccountRuntime(input: {
         binding.organizationId !== organizationId
       )
         return unavailable();
-      const port = await runningControl(binding, signal);
+      const port = await runningControl(binding, signal, undefined, observe);
       const nativeWorkspaceId = port.enrollEmployee
         ? await port.enrollEmployee(context, identity, signal)
         : await port.employeeWorkspace(employeeInstanceId, signal);
@@ -891,7 +894,7 @@ export function createStageAAccountRuntime(input: {
         },
         signal,
       );
-      const current = await runningControl(binding, signal);
+      const current = await runningControl(binding, signal, undefined, observe);
       if (
         !sameDEntryAccountHost(port.host, current.host) ||
         current.jobId !== port.jobId
