@@ -11,6 +11,7 @@ import { isDeepStrictEqual, TextEncoder } from 'node:util';
 import {
   createNativeRunTerminalAttestations,
   isNativeForkHeader,
+  isNativeRuntimeContext,
   readPersistedRunTerminal,
 } from './allrice-native-run-journal.mjs';
 
@@ -419,8 +420,7 @@ export function readPromptOrigins(
       continue;
     }
     if (!nativeOriginInput(source)) {
-      const kind = source?.kind;
-      unclassified ||= kind !== 'runtime-context' && kind !== 'time-context';
+      unclassified ||= !isNativeRuntimeContext(source);
       continue;
     }
     if (isNativeRpcPrompt(source)) {

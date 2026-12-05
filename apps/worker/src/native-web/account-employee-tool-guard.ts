@@ -1140,7 +1140,7 @@ export function installAccountEmployeeToolGuard(
       const admitted = options.admitted();
       const subagents = options.subagents?.authority;
       const childEpoch = subagents?.childEpoch(agent.id);
-      const useLease = usesToolLease(agent);
+      const useLease = !special && usesToolLease(agent);
       const subagentLease = useLease && readToolLease?.(agent, 'subagent');
       const subagentGrant =
         subagents &&
@@ -1638,9 +1638,11 @@ export function installAccountEmployeeToolGuard(
     const agent = request.sessionId
       ? ctx.get('agents')?.get(request.sessionId)
       : undefined;
-    const turn = request.sessionId && options.readToolTurn?.(request.sessionId);
+    const turn = request.sessionId
+      ? options.readToolTurn?.(request.sessionId)
+      : undefined;
     const special =
-      isAutomatedToolTurn(turn || undefined) ||
+      isAutomatedToolTurn(turn) ||
       (agent && (goalRound(agent) || options.brandMedia?.isAiRoot(agent)));
     const strip =
       special ||

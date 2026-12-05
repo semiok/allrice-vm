@@ -9,6 +9,18 @@ function record(value) {
     : {};
 }
 
+// A native advisory can precede a subsequent model attempt, but never supplies
+// the admitted schedule, Goal or human occurrence for that attempt.
+export function isNativeRuntimeContext(source) {
+  return (
+    source?.kind === 'runtime-context' ||
+    source?.kind === 'time-context' ||
+    (source?.kind === 'repeat-tool-reminder' &&
+      source.form === 'notice' &&
+      typeof source.summary === 'string')
+  );
+}
+
 function isPrompt(event, requestId) {
   if (event.type !== 'user/message') return false;
   const source = record(record(event.data).source);
@@ -266,8 +278,7 @@ export function findDEntryNativeRunTerminal(
           return null;
         hasInput = true;
       } else if (
-        source.kind !== 'runtime-context' &&
-        source.kind !== 'time-context' &&
+        !isNativeRuntimeContext(source) &&
         !(
           seq > goal.cursor &&
           source.kind === 'tool-goal' &&
@@ -277,9 +288,10 @@ export function findDEntryNativeRunTerminal(
         return null;
     } else if (scheduled && event.type === 'user/message') {
       const message = record(event.data);
-      const kind = record(message.source).kind;
-      if (kind === 'runtime-context' || kind === 'time-context') continue;
-      if (kind !== 'schedule' || !scheduled.delete(message.id)) return null;
+      const source = record(message.source);
+      if (isNativeRuntimeContext(source)) continue;
+      if (source.kind !== 'schedule' || !scheduled.delete(message.id))
+        return null;
     } else if (!goal && !scheduled && !hasInput)
       hasInput = delegated
         ? isWakeMessage(event, sessionId)

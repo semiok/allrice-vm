@@ -85,6 +85,14 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
       },
     ],
   };
+  const repeat = {
+    id: 'repeated-tool-notice',
+    source: {
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'schedule_list × 3',
+    },
+  };
   function attempt(...messages) {
     const events = [
       { type: 'turn/start', data: { turn: 1 } },
@@ -119,6 +127,16 @@ it('attributes each native Goal attempt to its own durable input and rejects mix
     },
   });
   expect(attempt(userPrompt('human'))?.goal).toBeUndefined();
+  expect(attempt(schedule, repeat)?.scheduled).toEqual([
+    expect.objectContaining({ messageId: schedule.id }),
+  ]);
+  expect(attempt(second, repeat)?.goal?.messageId).toBe(second.id);
+  expect(
+    attempt(schedule, {
+      ...repeat,
+      source: { ...repeat.source, form: 'other' },
+    }),
+  ).toBeNull();
   for (const mixed of [userPrompt('human'), schedule, first]) {
     expect(attempt(mixed, second)).toBeNull();
     expect(attempt(second, mixed)).toBeNull();
