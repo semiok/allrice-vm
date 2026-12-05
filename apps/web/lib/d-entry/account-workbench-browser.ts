@@ -117,7 +117,7 @@ export function createAccountWorkbenchBrowser(
         root: AccountWorkbenchRoot;
         replace: boolean;
         expectedHref?: string;
-        recheckAfterReconnect?: true;
+        requiresConfirmation?: true;
       }
     | undefined;
   let openingThread: Promise<void> | undefined;
@@ -721,23 +721,24 @@ export function createAccountWorkbenchBrowser(
   function restoreSelectedAddress(
     root: AccountWorkbenchRoot,
     expectedHref: string,
-    recheckAfterReconnect = false,
+    requiresConfirmation = false,
   ) {
-    if (pendingAddress?.root !== root && location.href === expectedHref) {
-      initialRestoration = false;
-      pendingAddress = {
-        root,
-        replace: true,
-        expectedHref,
-        ...(recheckAfterReconnect && { recheckAfterReconnect: true as const }),
-      };
-      if (recheckAfterReconnect) hostRoot = undefined;
-    }
+    const earlier = pendingAddress?.root === root ? pendingAddress : undefined;
+    if (!earlier && location.href !== expectedHref) return;
+    initialRestoration = false;
+    pendingAddress = {
+      root,
+      replace: earlier?.replace ?? true,
+      expectedHref: earlier?.expectedHref ?? expectedHref,
+      ...((requiresConfirmation || earlier?.requiresConfirmation) && {
+        requiresConfirmation: true as const,
+      }),
+    };
   }
 
   function recheckRetainedAddress() {
     const address = pendingAddress;
-    if (!address?.recheckAfterReconnect) return;
+    if (!address?.requiresConfirmation) return;
     const admitted = AbortSignal.any([
       signal,
       businessReads.signal,
@@ -1025,13 +1026,19 @@ export function createAccountWorkbenchBrowser(
       if (signal.aborted || !sameSelection(selection, catalogSelection)) return;
       const root = knownRoot(selection);
       if (!root) return;
-      restoreSelectedAddress(root, expectedHref, previousAuthority?.aborted);
+      restoreSelectedAddress(
+        root,
+        expectedHref,
+        previousAuthority?.aborted || hostRoot !== root,
+      );
+      if (previousAuthority?.aborted && pendingAddress?.root === root)
+        hostRoot = undefined;
       if (
         businessReads.signal.aborted ||
         navigationPeer.controller.signal.aborted
       )
         return;
-      if (pendingAddress?.recheckAfterReconnect) recheckRetainedAddress();
+      if (pendingAddress?.requiresConfirmation) recheckRetainedAddress();
       else publishSelectedAddress();
     },
     subscribeFocusFailure(listener) {

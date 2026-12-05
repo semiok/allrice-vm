@@ -481,7 +481,10 @@ export function bindEmployeeAccountWorkbench(
         current: () => boolean,
         authorized?: () => boolean,
         restoreAddress?: string,
-        continueNavigation?: (navigation: AbortSignal) => void,
+        continuation?: {
+          navigation: AbortSignal;
+          accept(navigation: AbortSignal): void;
+        },
       ) {
         if (
           (source === 'plugin' || source === 'restore') &&
@@ -514,10 +517,23 @@ export function bindEmployeeAccountWorkbench(
                 ? port.onSelectionFocused?.(target)
                 : port.onSelectionCommitted?.(target, source !== 'user');
           observeFocus(root, acknowledgement);
-          // Opening the native session consumes its layout signal. Share the
-          // continuation before publishing the new selection to consumers.
-          if (current() && !signal.aborted && activeRoot() === root)
-            continueNavigation?.(native.layout.beginNavigation());
+        };
+        const reveal = (open: () => void) => {
+          // rc.2 consumes the current layout signal before notifying its
+          // panel subscribers. A subscriber's newer navigation can then
+          // supersede the continuation shared with BrandMedia.
+          const transfer = () => {
+            if (current() && activeRoot() === root)
+              continuation?.accept(native.layout.beginNavigation());
+          };
+          continuation?.navigation.addEventListener('abort', transfer, {
+            once: true,
+          });
+          try {
+            open();
+          } finally {
+            continuation?.navigation.removeEventListener('abort', transfer);
+          }
         };
         if (
           selected?.root.signal === root.signal &&
@@ -525,7 +541,7 @@ export function bindEmployeeAccountWorkbench(
           !selected.signal.aborted &&
           nativeSelection.selected() === id
         ) {
-          native.layout.selectPanel(null);
+          reveal(() => native.layout.selectPanel(null));
           // A cancelled navigation may already have changed the Host selection.
           confirmSelection(selected.signal);
           return 'committed';
@@ -559,7 +575,7 @@ export function bindEmployeeAccountWorkbench(
             // Session for the primary workspace.
             if (previous.selected)
               teamSidebar?.releaseForMain(previous.selected, nativeSessionId);
-            native.uiWorkspace.openSession(id);
+            reveal(() => native.uiWorkspace.openSession(id));
           } catch (reason) {
             clearNext();
             if (selected?.signal === signal)
@@ -613,11 +629,14 @@ export function bindEmployeeAccountWorkbench(
         if (order !== selectionOrder || active.aborted || caller?.aborted)
           return;
         const current = new AbortController();
+        const navigation = initial
+          ? undefined
+          : native.layout.beginNavigation();
         const signal = AbortSignal.any([
           active,
           current.signal,
           ...(caller ? [caller] : []),
-          ...(initial ? [] : [native.layout.beginNavigation()]),
+          ...(navigation ? [navigation] : []),
         ]);
         if (order !== selectionOrder || signal.aborted) return;
         let finish!: (view: EmployeeAccountActiveRoot | null) => void;
@@ -708,7 +727,9 @@ export function bindEmployeeAccountWorkbench(
               currentIntent,
               authorized,
               restoreAddress,
-              brandMedia?.continueWith,
+              navigation && brandMedia
+                ? { navigation, accept: brandMedia.continueWith }
+                : undefined,
             );
             // Consume the grant even if the native catalog went back to pending.
             refreshed = false;
@@ -1107,7 +1128,7 @@ export function bindEmployeeAccountWorkbench(
                 }
               : undefined,
           };
-        if (admission && signal.aborted) restore();
+        if (admission && signal.aborted) restore(brandMediaNavigation?.aborted);
         return null;
       }
 

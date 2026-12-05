@@ -240,6 +240,7 @@ declare global {
       cancelNavigation(): void;
       readModelCatalog(): Promise<boolean>;
       replacementNavigationAborted?: boolean;
+      replaceNavigationOnPanelReveal(): void;
       nextSelectionRpc(
         probeRpc?: boolean,
         replaceNativeNavigation?: boolean,
@@ -8027,8 +8028,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'after-receipt',
                 'new-native-navigation',
                 'selection-handoff',
+                'panel-handoff',
               ] as const) {
-                const reentrant = stage === 'selection-handoff';
+                const atPanelReveal = stage === 'panel-handoff';
+                const reentrant =
+                  atPanelReveal || stage === 'selection-handoff';
                 const superseded =
                   reentrant || stage === 'new-native-navigation';
                 await clickSidebarSession(
@@ -8070,12 +8074,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       historyB.requested,
                     );
                   }
+                  if (atPanelReveal)
+                    await page.evaluate(() => window.__a6Observed!.openMain());
                   await openDetails('数据分析');
                   if (reentrant)
-                    await page.evaluate(() => {
+                    await page.evaluate((panelReveal) => {
+                      if (panelReveal)
+                        window.__a6Observed!.replaceNavigationOnPanelReveal();
                       window.__a6SelectionRpc =
-                        window.__a6Observed!.nextSelectionRpc(false, true);
-                    });
+                        window.__a6Observed!.nextSelectionRpc(
+                          false,
+                          !panelReveal,
+                        );
+                    }, atPanelReveal);
                   await brandShortcut.click();
                   expect(
                     await waitForAccountFixture(

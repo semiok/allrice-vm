@@ -1317,6 +1317,60 @@ describe('BrandMedia account navigation', () => {
     },
   );
 
+  it('reconfirms the displayed root when a new layout interrupts the return on the same mux', async () => {
+    const f = fixture();
+    const opening = f.brand();
+    f.openings[0]!(Response.json(f.result()));
+    await opening;
+    f.focus(f.next);
+    const stop = new AbortController();
+    const restoring = expect(
+      f.open(f.first, stop.signal, false),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    stop.abort();
+    f.workbench.onSelectionRetained!(f.next, location.href);
+    await vi.waitFor(() =>
+      expect(f.pending.map(({ threadId }) => threadId)).toEqual([
+        f.first.threadId,
+        f.next.threadId,
+      ]),
+    );
+    await restoring;
+    expect(history.replaceState).not.toHaveBeenCalled();
+    f.pending[1]!.acknowledge();
+    f.pending[0]!.acknowledge();
+    await vi.waitFor(() => expect(history.replaceState).toHaveBeenCalledOnce());
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(true);
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'preserves the ordinary push on BrandMedia reconnect unless the address moves (%s changed)',
+    async (changed) => {
+      const f = fixture();
+      const previous = f.workbench.brandMediaReadAuthority!();
+      const expectedHref = location.href;
+      const original = expect(f.commit(f.next)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      f.socket().close(1006);
+      f.workbench.onSelectionRetained!(f.next, expectedHref, previous);
+      f.pending[0]!.acknowledge();
+      await original;
+      expect(f.pending).toHaveLength(1);
+      const replacement = f.mux();
+      f.publishMux(replacement, crypto.randomUUID());
+      await vi.waitFor(() => expect(f.pending).toHaveLength(2));
+      const acknowledgement = f.focus(f.next);
+      if (changed) location.hash = 'newer-address';
+      f.pending[1]!.acknowledge();
+      await acknowledgement;
+      expect(history.replaceState).not.toHaveBeenCalled();
+      if (changed) expect(history.pushState).not.toHaveBeenCalled();
+      else expect(history.pushState).toHaveBeenCalledOnce();
+    },
+  );
+
   it('uses one status read for an undisclosed exact root and never retries via select', async () => {
     const f = fixture(true, false);
     const plugin = f.brand();

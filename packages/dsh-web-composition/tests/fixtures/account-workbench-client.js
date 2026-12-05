@@ -37,6 +37,7 @@ window.__ModuleLoader__.load({
       ctx.effect(() => {
         const selections = [];
         let replacementNavigation;
+        let stopPanelWitness;
         const visibleInput = () => {
           const mounted = ctx.sidebarRight.mounted.getSnapshot();
           const binding = mounted && ctx.sessions.binding(mounted);
@@ -103,6 +104,16 @@ window.__ModuleLoader__.load({
           get replacementNavigationAborted() {
             return replacementNavigation?.aborted;
           },
+          replaceNavigationOnPanelReveal() {
+            stopPanelWitness?.();
+            stopPanelWitness = ctx.layout.panelInfo.subscribe(() => {
+              if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
+                return;
+              stopPanelWitness?.();
+              stopPanelWitness = undefined;
+              replacementNavigation = ctx.layout.beginNavigation();
+            });
+          },
           nextSelectionRpc(probeRpc = true, replaceNativeNavigation = false) {
             const selection = ctx.get('allriceEmployeeAccountSelection');
             const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
@@ -140,6 +151,7 @@ window.__ModuleLoader__.load({
         };
         return () => {
           off();
+          stopPanelWitness?.();
           delete window.__a6Observed;
         };
       });
