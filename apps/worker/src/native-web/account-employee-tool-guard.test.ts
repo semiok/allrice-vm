@@ -10,6 +10,7 @@ import {
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { Context } from '@deepseek-ai/cordis';
 import {
   createAssistantMessage,
@@ -196,17 +197,13 @@ it('projects human-only tool bodies and their native reminder out of an automate
 });
 
 it.each(['schedule', 'human'] as const)(
-  'protects mixed history after the %s arrives first and preserves it for human compaction',
+  'protects old mixed history after the %s arrives first and retains live tool results',
   async (first) => {
     const { ctx } = await createToolRuntime();
     try {
       await ctx.plugin(SessionStore);
       const session = ctx.sessions.create(SessionId(randomUUID()), {});
       const append = { surfaceOp: 'append' } as const;
-      const human = createUserMessage({
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: 'Continue with the report' }],
-      });
       function reminder() {
         return createUserMessage({
           source: {
@@ -217,7 +214,18 @@ it.each(['schedule', 'human'] as const)(
           content: [{ type: 'text', text: 'Scheduled check' }],
         });
       }
-      const scheduled = reminder();
+      function acceptMixedInputs() {
+        const human = createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Continue with the report' }],
+        });
+        const scheduled = reminder();
+        for (const input of first === 'schedule'
+          ? [scheduled, human]
+          : [human, scheduled]) {
+          session.append('user/message', input, append);
+        }
+      }
       const reply = createAssistantMessage({
         source: { provider: 'openai', model: 'fixture' },
         content: [{ type: 'text', text: 'Report and its memory-derived note' }],
@@ -227,16 +235,40 @@ it.each(['schedule', 'human'] as const)(
         content: [{ type: 'text', text: 'Independent schedule result' }],
       });
       session.append('turn/start', { turn: 1 });
-      for (const input of first === 'schedule'
-        ? [scheduled, human]
-        : [human, scheduled]) {
-        session.append('user/message', input, append);
-      }
-      session.append(
+      acceptMixedInputs();
+      const original = session.append(
         'assistant/message',
         { message: reply, turn: 1, step: 1, stream: [] },
         append,
       );
+      const compactionId = CompactionId('legacy-mixed');
+      const checkpoint = createUserMessage({
+        source: { kind: 'compact-checkpoint', compactionId },
+        content: [{ type: 'text', text: 'Compacted report and memory note' }],
+      });
+      const opened = session.append('compaction/start', {
+        compactionId,
+        turn: 1,
+      });
+      const shadowedRange = { start: original.seq, end: original.seq };
+      const summary = session.append('compaction/summary', {
+        compactionId,
+        summary: [...checkpoint.content],
+        shadowedRange,
+        shadowedSeqs: [original.seq],
+        shadowedTokenCount: 1,
+        provider: 'openai',
+        model: 'fixture',
+      });
+      session.append('user/message', checkpoint, {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: original.seq,
+          endSeq: original.seq,
+        },
+        sourceEventSeqs: [opened.seq, summary.seq, original.seq],
+      });
+      session.append('compaction/end', { compactionId, turn: 1 });
       session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
       session.append('turn/start', { turn: 2 });
       session.append('user/message', reminder(), append);
@@ -245,14 +277,45 @@ it.each(['schedule', 'human'] as const)(
         { message: publicReply, turn: 2, step: 1, stream: [] },
         append,
       );
-
-      const events = session.snapshotEvents();
-      expect(
-        readAccountToolDisclosure(events, () => false, 'human-tools').hidden,
-      ).toEqual(new Set([reply.id]));
+      session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      const prior = session.snapshotEvents();
+      for (const kind of ['goal', 'human-tools'] as const) {
+        expect(
+          readAccountToolDisclosure(prior, () => false, kind).hidden,
+        ).toEqual(new Set([reply.id, checkpoint.id]));
+      }
+      session.append('turn/start', { turn: 3 });
+      acceptMixedInputs();
+      const callId = ToolCallId('current-schedule-list');
+      const call = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            name: 'schedule_list',
+            id: callId,
+            arguments: '{}',
+          },
+        ],
+      });
+      const result = createToolResultMessage({
+        callId,
+        isError: false,
+        content: [{ type: 'text', text: 'Current schedule list' }],
+      });
+      session.append(
+        'assistant/message',
+        { message: call, turn: 3, step: 1, stream: [] },
+        append,
+      );
+      session.append(
+        'tool/result',
+        { message: result, turn: 3, step: 1 },
+        append,
+      );
       ctx.provide('sessionController', {
         async inspect() {
-          return { events };
+          return { events: session.snapshotEvents() };
         },
       } as unknown as Context['sessionController']);
       const signal = new AbortController().signal;
@@ -268,13 +331,17 @@ it.each(['schedule', 'human'] as const)(
         provider: 'openai',
         model: 'fixture',
         sessionId: session.id,
-        messages: [reply, publicReply],
+        messages: [checkpoint, publicReply, call, result],
       } satisfies GenerateOptions;
       const compaction = { ...request, purpose: 'compaction' as const };
       expect((await prepare(compaction))?.request ?? compaction).toBe(
         compaction,
       );
-      expect((await prepare(request))?.request.messages).toEqual([publicReply]);
+      expect((await prepare(request))?.request.messages).toEqual([
+        publicReply,
+        call,
+        result,
+      ]);
     } finally {
       await ctx.fiber.dispose();
     }

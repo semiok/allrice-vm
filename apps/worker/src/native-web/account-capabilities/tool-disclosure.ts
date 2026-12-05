@@ -34,6 +34,7 @@ export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
   restricts: (name: string, args: string) => boolean,
   kind: DisclosureKind = 'brand-media',
+  keepCurrentMixedReplies = false,
 ): AccountToolDisclosure {
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
@@ -45,6 +46,11 @@ export function readAccountToolDisclosure(
     number,
     { anchor: number; compactionId: string }
   >();
+  const currentTurn = keepCurrentMixedReplies
+    ? events.findLast(
+        ({ type }) => type === 'turn/start' || type === 'turn/end',
+      )
+    : undefined;
   let compacting:
     { anchor: number; compactionId: string; projected: boolean } | undefined;
   let afterRestrictedCall: boolean = false;
@@ -52,6 +58,8 @@ export function readAccountToolDisclosure(
   let humanInput = false;
   let scheduledInput = false;
   let memoryOffered = false;
+  let inCurrentTurn = false;
+  let currentMixed = false;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
     restrictedSequences.add(sequence);
@@ -88,6 +96,8 @@ export function readAccountToolDisclosure(
         afterRestrictedCall = false;
         humanInput = false;
         scheduledInput = false;
+        inCurrentTurn = event === currentTurn;
+        currentMixed = false;
         calls.clear();
         break;
       case 'request/header':
@@ -123,9 +133,8 @@ export function readAccountToolDisclosure(
         if (source.kind === 'user') {
           humanInput = true;
           if (
-            firstInput &&
-            (kind === 'goal' ||
-              (kind === 'human-tools' && restrictedSequences.size))
+            kind === 'goal' ||
+            (firstInput && kind === 'human-tools' && restrictedSequences.size)
           )
             afterRestrictedCall = true;
           firstInput = false;
@@ -167,6 +176,12 @@ export function readAccountToolDisclosure(
           )
             hide(id, event.seq);
         }
+        if (inCurrentTurn && !currentMixed && humanInput && scheduledInput) {
+          // The live co-adopted request projects the older private history,
+          // and Host no longer adds a memory index to this mixed turn.
+          currentMixed = true;
+          afterRestrictedCall = false;
+        }
         break;
       }
       case 'assistant/message': {
@@ -175,6 +190,7 @@ export function readAccountToolDisclosure(
           afterRestrictedCall ||
           (kind === 'human-tools' &&
             humanInput &&
+            !currentMixed &&
             (memoryOffered || scheduledInput));
         if (derived) hide(id, event.seq);
         calls.clear();

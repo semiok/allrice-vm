@@ -1731,6 +1731,7 @@ export function installAccountEmployeeToolGuard(
               protectedHistory,
               requiresHumanAccountInput,
               protectGoalHistory ? 'goal' : 'human-tools',
+              turn === 'mixed' && !request.purpose,
             )
           : undefined,
       );
