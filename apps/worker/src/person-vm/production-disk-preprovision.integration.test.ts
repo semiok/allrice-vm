@@ -633,46 +633,50 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
     }
   });
 
-  it('refuses to confirm maintenance if an untracked stock image appears after the refill parks', async () => {
-    const { root, signal, platform, files, createPool, ledger } =
-      await stockPoolFixture();
-    const pool = createPool();
-    try {
-      await expect(pool.refill(signal)).resolves.toBe('continue');
-      await expect(pool.refill(signal)).resolves.toBe('continue');
-      const { slots } = await ledger.read(signal);
-      const ready = [...files];
-      const refill = vi.fn((signal: AbortSignal) =>
-        pool.refill(signal, { retryPreflightErrors: true }),
-      );
-      const owner = startProductionAccountDiskPoolRefill({
-        lifetime: signal,
-        refill,
-        inForeground: (work) => pool.inForeground(work),
-        checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
-        observe: vi.fn(),
-      });
+  it.each(['untracked', 'missing'] as const)(
+    'refuses to confirm maintenance if a %s stock image is detected after the refill parks',
+    async (mismatch) => {
+      const { root, signal, platform, files, createPool, ledger } =
+        await stockPoolFixture();
+      const pool = createPool();
       try {
-        await expect(refill.mock.results[0]?.value).resolves.toBe('settled');
-        const untracked = randomUUID();
-        files.add(untracked);
-        await expect(owner.pause(signal)).rejects.toMatchObject({
-          code: 'CLEANUP_INCOMPLETE',
-          cause: expect.any(DiskPoolInventoryMismatch),
+        await expect(pool.refill(signal)).resolves.toBe('continue');
+        await expect(pool.refill(signal)).resolves.toBe('continue');
+        const { slots } = await ledger.read(signal);
+        const refill = vi.fn((signal: AbortSignal) =>
+          pool.refill(signal, { retryPreflightErrors: true }),
+        );
+        const owner = startProductionAccountDiskPoolRefill({
+          lifetime: signal,
+          refill,
+          inForeground: (work) => pool.inForeground(work),
+          checkRefillSettled: (signal) => pool.checkRefillSettled(signal),
+          observe: vi.fn(),
         });
-        expect(refill).toHaveBeenCalledOnce();
-        expect((await ledger.read(signal)).slots).toEqual(slots);
-        expect([...files]).toEqual([...ready, untracked]);
-        expect(platform.seedPublicCache).toHaveBeenCalledTimes(2);
+        try {
+          await expect(refill.mock.results[0]?.value).resolves.toBe('settled');
+          if (mismatch === 'untracked') files.add(randomUUID());
+          else files.delete(slots[0]!.entry!.ref);
+          const inventory = [...files];
+          await expect(owner.pause(signal)).rejects.toMatchObject({
+            code: 'CLEANUP_INCOMPLETE',
+          });
+          expect(refill).toHaveBeenCalledOnce();
+          expect((await ledger.read(signal)).slots).toEqual(slots);
+          expect([...files]).toEqual(inventory);
+          expect(platform.seedPublicCache).toHaveBeenCalledTimes(2);
+        } finally {
+          if (mismatch === 'untracked')
+            await expect(owner.close()).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+            });
+          else await owner.close();
+        }
       } finally {
-        await expect(owner.close()).rejects.toMatchObject({
-          code: 'CLEANUP_INCOMPLETE',
-        });
+        await rm(root, { recursive: true, force: true });
       }
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 
   async function backends(peer: Peer) {
     if (peer.backendPid === undefined) return [];

@@ -726,10 +726,19 @@ export class PersonVmDiskPool {
         return false;
       // A parked refill has no current capacity observation. Check the
       // existing anonymous image inventory before confirming the receipt.
-      if (this.options)
-        await this.capacity(fill.signal, this.options, {
+      if (this.options) {
+        const capacity = await this.capacity(fill.signal, this.options, {
           retryPreflightErrors: true,
         });
+        if (
+          slots.some(
+            ({ entry }) =>
+              entry?.state === 'ready' &&
+              !capacity.allocatedBytesByRef.has(entry.ref),
+          )
+        )
+          return false;
+      }
       await fill.assertOwned();
       return true;
     });
