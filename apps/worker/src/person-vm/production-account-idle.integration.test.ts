@@ -319,12 +319,13 @@ suite('production account idle ownership', () => {
       const inbox = createAccountHostInbox(input, entries, native);
       const guest = inbox.guestControl(entry, job, owner);
       entry.guest = guest;
+      const taskRuntime = vi.fn(inbox.taskRuntime);
       const { control, currentModel } = createAccountHostLifecycle(
         input,
         entries,
         uploads,
         native,
-        inbox,
+        { ...inbox, taskRuntime },
       );
       const openDocument = createAccountHostDocument(
         input,
@@ -455,25 +456,63 @@ suite('production account idle ownership', () => {
           ordinaryVmNewTcp: 0,
         });
 
-        // A ready model lookup consumes the Host row from the same proof.
+        // The first proof also supplies the Host phase, without a third Host read.
         entry.model = {
           key: host,
           guest: owner,
           sessions: guest.sessions,
         } as unknown as NonNullable<Entry['model']>;
         entry.tasks = { revoked: signal } as NonNullable<Entry['tasks']>;
+        const originalHostRead = readers.account.read;
         const vmReads = vi.spyOn(readers.vm, 'read');
         const hostReads = vi.spyOn(readers.account, 'read');
         try {
-          await expect(
-            PostgresPersonVmStore.withProofReadSignal(
+          const beforeModelProof = opened;
+          await expect(currentModel(host, signal)).resolves.toMatchObject({
+            key: host,
+            guest: owner,
+          });
+          expect(opened - beforeModelProof).toBe(0);
+          expect(vmReads).toHaveBeenCalledTimes(2);
+          expect(hostReads).toHaveBeenCalledTimes(2);
+          expect(taskRuntime).toHaveBeenCalledOnce();
+
+          const observed = deferred();
+          const resume = deferred();
+          hostReads.mockImplementationOnce(async (...args) => {
+            const row = await originalHostRead(...args);
+            observed.resolve();
+            await resume.promise;
+            return row;
+          });
+          const checking = currentModel(host, signal).catch(
+            (error: unknown) => error,
+          );
+          try {
+            await Promise.race([
+              observed.promise,
+              checking.then((cause) => {
+                throw Error(
+                  'Model proof settled before its first Host observation',
+                  { cause },
+                );
+              }),
+            ]);
+            await vmStore.withLease(
               host.personId,
-              signal,
-              () => currentModel(host, signal),
-            ),
-          ).resolves.toMatchObject({ key: host, guest: owner });
-          expect(vmReads).toHaveBeenCalledOnce();
-          expect(hostReads).toHaveBeenCalledOnce();
+              { now: () => new Date(), ttlMs: 5_000 },
+              async () => {
+                resume.resolve();
+                await expect(checking).resolves.toBeInstanceOf(
+                  AccountAuthorityLeaseBusy,
+                );
+                expect(taskRuntime).toHaveBeenCalledOnce();
+              },
+            );
+          } finally {
+            resume.resolve();
+            await checking;
+          }
         } finally {
           vmReads.mockRestore();
           hostReads.mockRestore();

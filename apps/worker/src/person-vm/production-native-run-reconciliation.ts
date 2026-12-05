@@ -17,7 +17,11 @@ import {
   listDEntryRetiredGoalRunCandidates,
   publishDEntryNativeRunTerminal,
 } from '@allrice/database';
-import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  PostgresPersonVmStore,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import type { NativeWebOwner } from '../native-web/owner.js';
 import type { ProductionAccountModelOwner } from './production-account-model.js';
 import { dEntryNativeRunJournalSelection } from './retained-native-run-reader.js';
@@ -369,15 +373,18 @@ export async function reconcileRetiredNativeGoalRuns(
             signal,
             AbortSignal.timeout(5_000),
           ]);
-          const { key, guest } = await account.currentModel(
-            {
-              organizationId: owner.organizationId,
-              personId: owner.personId,
-              vmId: owner.vmId,
-              instanceId: owner.vmInstanceId,
-              leaseEpoch: owner.leaseEpoch,
-            },
-            deadline,
+          const { key, guest } = await PostgresPersonVmStore.withDedicatedReads(
+            () =>
+              account.currentModel(
+                {
+                  organizationId: owner.organizationId,
+                  personId: owner.personId,
+                  vmId: owner.vmId,
+                  instanceId: owner.vmInstanceId,
+                  leaseEpoch: owner.leaseEpoch,
+                },
+                deadline,
+              ),
           );
           if (!guest.readPersistedRunTerminalFor) continue;
           const active = AbortSignal.any([deadline, guest.revoked]);
