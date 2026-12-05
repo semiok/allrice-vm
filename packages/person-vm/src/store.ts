@@ -810,6 +810,13 @@ export class PostgresPersonVmStore implements PersonVmStore {
       return readers.read(shortRead, findLegacy, sql.options);
     }
 
+    // This connection owns just the auxiliary read. Have the server release
+    // a blocked statement when cancellation disconnects its client.
+    if (active)
+      sql.options.connection = {
+        ...sql.options.connection,
+        client_connection_check_interval: 100,
+      };
     const abort =
       active &&
       addAbortListener(active, () => {

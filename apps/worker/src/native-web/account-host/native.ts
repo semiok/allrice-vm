@@ -45,6 +45,19 @@ export function createAccountHostNative(
       : waitForPromptFact(read(), signal);
   }
 
+  function withShortProof<T>(
+    entry: Entry,
+    caller: AbortSignal,
+    read: (active: AbortSignal) => Promise<T>,
+  ) {
+    const active = AbortSignal.any([caller, entry.stop.signal]);
+    return PostgresPersonVmStore.withProofReadSignal(
+      entry.host.personId,
+      active,
+      () => read(active),
+    );
+  }
+
   async function assertPhysical(
     binding: PersonVmBinding,
     signal: AbortSignal,
@@ -111,7 +124,9 @@ export function createAccountHostNative(
         entry.host,
         signal,
         guestReadJobId !== undefined,
-        options?.shortRead ? signal : undefined,
+        options?.shortRead
+          ? signal
+          : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId),
         lease,
         options?.transaction,
       );
@@ -127,11 +142,7 @@ export function createAccountHostNative(
         if (options?.transaction)
           return input.store.read(personId, options.transaction);
         return options?.shortRead
-          ? PostgresPersonVmStore.withProofReadSignal(
-              personId,
-              signal,
-              readHost,
-            )
+          ? withShortProof(entry, signal, readHost)
           : readHost();
       },
       lease,
@@ -188,8 +199,10 @@ export function createAccountHostNative(
     args: object,
     signal: AbortSignal,
     owner: NativeWebOwner,
-    assertCurrent = (active: AbortSignal) =>
-      assertExact(entry, active, true, undefined, { shortRead: true }),
+    assertCurrent = (checking: AbortSignal) =>
+      withShortProof(entry, checking, (active) =>
+        assertExact(entry, active, true),
+      ),
     beforeSend?: () => void,
   ): Promise<unknown> {
     const raw = await owner.readAccountControl(
@@ -309,7 +322,7 @@ export function createAccountHostNative(
           signal,
           owner,
           command === 'goal-close'
-            ? (active) => assertExact(entry, active, true)
+            ? (checking) => assertExact(entry, checking, true)
             : undefined,
         ),
     }));
