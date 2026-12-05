@@ -7074,7 +7074,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it(
     'executes a native recurring reminder with a managed Skill and without a browser login',
-    { timeout: 180_000 },
+    { timeout: 245_000 },
     async () => {
       const f = await setup({
         productionFence: true,
@@ -7083,7 +7083,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const { db } = isolated;
       const context = f.context;
       const host = f.initial;
-      const active = AbortSignal.timeout(170_000);
+      const active = AbortSignal.timeout(230_000);
       const queue = createDEntryTaskQueue(db, f.hostStore);
       await queue.configureAccount(host.personId, 1);
       const identity = await requireEmployeePanelsAccess(
@@ -7113,6 +7113,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const cleanup: (() => Promise<void>)[] = [];
       const roots: string[] = [];
       const assistantCalls: ModelCallBinding[] = [];
+      const scheduledTools: string[][] = [];
       const diagnostics: unknown[] = [];
       const { skills } = await readOfficialSkillSources(
         active,
@@ -7203,11 +7204,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           async *stream(call, input, signal) {
             if (call.native.scheduledOnly)
-              expect(
-                input.tools?.some(({ name }) =>
-                  marketTools.some((tool) => tool.name === name),
-                ),
-              ).toBe(false);
+              scheduledTools.push(input.tools?.map(({ name }) => name) ?? []);
             const response = await fetch(origin + '/fixture-upstream', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
@@ -7225,6 +7222,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               expect(input.tools).toEqual(
                 expect.arrayContaining([
                   expect.objectContaining({ name: 'schedule_create' }),
+                  expect.objectContaining({ name: 'mcp__allrice__memory_read' }),
+                  expect.objectContaining({
+                    name: 'mcp__allrice__memory_remember',
+                  }),
                 ]),
               );
               yield {
@@ -7823,65 +7824,88 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           status: 'active',
           sessionId: session.nativeSessionId,
         });
-        await expect
-          .poll(
-            async () => {
-              const [record] = await native.readScheduleCatalog(verify, active);
-              return Boolean(record?.lastDelivery);
-            },
-            { timeout: 70_000 },
-          )
-          .toBe(true);
-        const [delivered] = await native.readScheduleCatalog(verify, active);
-        const messageId = delivered!.lastDelivery!.messageId;
-        const readScheduled = () =>
-          readInbox(
-            session.nativeSessionId,
-            { source: 'schedule', messageId },
-            active,
-          );
-        await expect
-          .poll(async () => (await readScheduled())?.terminal ?? null, {
-            timeout: 15_000,
-          })
-          .not.toBeNull();
+        let delivered = scheduled!;
+        const runIds = new Set<string>();
+        for (let count = 1; count <= 2; count++) {
+          const previousDelivery = delivered.lastDelivery?.messageId;
+          const readSchedule = async () =>
+            (await native.readScheduleCatalog(verify, active))[0];
+          await expect
+            .poll(
+              async () => {
+                const messageId = (await readSchedule())?.lastDelivery?.messageId;
+                return messageId !== undefined && messageId !== previousDelivery;
+              },
+              { timeout: 70_000 },
+            )
+            .toBe(true);
+          delivered = (await readSchedule())!;
+          const messageId = delivered.lastDelivery!.messageId;
+          const readScheduled = () =>
+            readInbox(
+              session.nativeSessionId,
+              { source: 'schedule', messageId },
+              active,
+            );
+          await expect
+            .poll(async () => (await readScheduled())?.terminal ?? null, {
+              timeout: 15_000,
+            })
+            .not.toBeNull();
+          if (diagnostics.length)
+            throw new AggregateError(diagnostics, 'Scheduled reference failed');
+          expect(await readScheduled()).toMatchObject({ terminal: 'succeeded' });
+          expect(assistantCalls).toHaveLength(2 + count);
+          const call = assistantCalls.at(-1)!;
+          expect(call).toMatchObject({
+            provider: model.provider,
+            model: model.model,
+            accountModelSelection: { connectionId, reasoningEffort: 'high' },
+            native: { scheduledOnly: true, scheduledMessageIds: [messageId] },
+          });
+          runIds.add(call.execution.runId);
+          expect(
+            await db`select source,state,login_session_id from allrice_d_entry_task_queue where id=${call.execution.runId}`,
+          ).toEqual([
+            { source: 'schedule', state: 'running', login_session_id: null },
+          ]);
+          await finishRun(call.execution.runId);
+          const [attempt] = await db`select a.closed_at is not null as closed,
+              a.receipt->>'outcome' as outcome, a.receipt->>'httpStatus' as status
+            from allrice_model_gateway_attempts a join allrice_model_gateway_calls c on c.id=a.call_id
+            where c.binding->'execution'->>'runId'=${call.execution.runId}`;
+          expect(attempt).toEqual({
+            closed: true,
+            outcome: 'closed',
+            status: '200',
+          });
+        }
+        expect(runIds.size).toBe(2);
         const events = await transcript();
+        expect(JSON.stringify(events)).not.toContain(
+          'Native managed model call was denied',
+        );
+        expect(JSON.stringify(events)).not.toContain(
+          'Native memory call unavailable',
+        );
         expect(
-          JSON.stringify(events).includes(
-            'Native managed model call was denied',
+          events.filter(
+            ({ type, data }) =>
+              type === 'assistant/message' &&
+              JSON.stringify(data).includes(reminder),
           ),
-        ).toBe(false);
-        if (diagnostics.length)
-          throw new AggregateError(diagnostics, 'Scheduled reference failed');
-        expect(await readScheduled()).toMatchObject({ terminal: 'succeeded' });
-        expect(
-          JSON.stringify(
-            events.filter(({ type }) => type === 'assistant/message'),
-          ).includes(reminder),
-        ).toBe(true);
-        expect(assistantCalls).toHaveLength(3);
-        const call = assistantCalls.at(-1)!;
-        expect(call).toMatchObject({
-          provider: model.provider,
-          model: model.model,
-          accountModelSelection: { connectionId, reasoningEffort: 'high' },
-          native: { scheduledOnly: true },
-        });
-        expect(
-          await db`select source,state,login_session_id from allrice_d_entry_task_queue where id=${call.execution.runId}`,
-        ).toEqual([
-          { source: 'schedule', state: 'running', login_session_id: null },
-        ]);
-        await finishRun(call.execution.runId);
-        const [attempt] = await db`select a.closed_at is not null as closed,
-            a.receipt->>'outcome' as outcome, a.receipt->>'httpStatus' as status
-          from allrice_model_gateway_attempts a join allrice_model_gateway_calls c on c.id=a.call_id
-          where c.binding->'execution'->>'runId'=${call.execution.runId}`;
-        expect(attempt).toEqual({
-          closed: true,
-          outcome: 'closed',
-          status: '200',
-        });
+        ).toHaveLength(2);
+        expect(scheduledTools).toHaveLength(2);
+        for (const tools of scheduledTools) {
+          expect(
+            tools.filter(
+              (name) =>
+                name === 'mcp__allrice__memory_read' ||
+                name === 'mcp__allrice__memory_remember' ||
+                marketTools.some((tool) => tool.name === name),
+            ),
+          ).toEqual([]);
+        }
         await expect(
           native.runSchedule(
             'schedule/delete',
@@ -7897,19 +7921,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).resolves.toMatchObject({ value: { deleted: true } });
         // Observe beyond the deleted record's actual next scheduled time.
         await delay(
-          Math.max(0, Date.parse(delivered!.scheduledAt) - Date.now()) + 500,
+          Math.max(0, Date.parse(delivered.scheduledAt) - Date.now()) + 500,
           undefined,
           { signal: active },
         );
         await expect(
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
-        expect(assistantCalls).toHaveLength(3);
+        expect(assistantCalls).toHaveLength(4);
         expect(diagnostics).toHaveLength(0);
         expect(
           await db`select count(*)::int as count from allrice_d_entry_task_queue
           where person_id=${host.personId} and source='schedule'`,
-        ).toEqual([{ count: 1 }]);
+        ).toEqual([{ count: 2 }]);
       } catch (error) {
         failures.push(error);
       }
