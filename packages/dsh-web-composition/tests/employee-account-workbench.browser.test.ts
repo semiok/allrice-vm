@@ -3685,6 +3685,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).status,
           ).toBe(404);
           const managed = await buildManagedAccountAssets();
+          const deviceAppearanceKey =
+            'allrice:account-workbench-appearance:' + viewerId;
           const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
             .map(([, path]) => new URL(path!, host.origin).pathname)
             .filter((path) => path.startsWith('/assets/'));
@@ -3719,11 +3721,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     .end();
                   return;
                 }
-                if (url.pathname === '/chatflow/4.0')
+                if (url.pathname === '/chatflow/4.0') {
+                  // Set the fixture's cold-storage precondition in the new
+                  // document. The previous rc.2 form can still publish its
+                  // confirmed appearance until that document is replaced.
                   return send(
-                    `<!doctype html><html lang="zh-CN"><body><script>${themeScript}</script><script>${appearanceScript({ choice: 'system', viewer: viewerId })}</script><main role="status">正在打开工作台</main></body></html>`,
+                    `<!doctype html><html lang="zh-CN"><body><script>localStorage.removeItem(${JSON.stringify(deviceAppearanceKey)});</script><script>${themeScript}</script><script>${appearanceScript({ choice: 'system', viewer: viewerId })}</script><main role="status">正在打开工作台</main></body></html>`,
                     'text/html; charset=utf-8',
                   );
+                }
               }
               if (url.pathname === '/chatflow/4.0/account') {
                 const opened = await workerPost(
@@ -9432,11 +9438,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await canvas.close();
           }
           const workbenchUrl = page.url();
-          await page.evaluate((id) => {
-            localStorage.removeItem(
-              'allrice:account-workbench-appearance:' + id,
-            );
-          }, viewerId);
           phase = 'appearance-cold-wait';
           await page.reload();
           await page
@@ -9449,11 +9450,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           expect(
             await page.evaluate(
-              (id) =>
-                localStorage.getItem(
-                  'allrice:account-workbench-appearance:' + id,
-                ),
-              viewerId,
+              (key) => localStorage.getItem(key),
+              deviceAppearanceKey,
             ),
           ).toBeNull();
           await expectAccountSurfaceLight(page);
