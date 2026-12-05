@@ -103,10 +103,18 @@ async function pauseStatement(
   {
     keepUpstream = false,
     forwardStatement = false,
-  }: { keepUpstream?: boolean; forwardStatement?: boolean } = {},
+    holdStatement = false,
+    hideParameterStatus = false,
+  }: {
+    keepUpstream?: boolean;
+    forwardStatement?: boolean;
+    holdStatement?: boolean;
+    hideParameterStatus?: boolean;
+  } = {},
 ) {
   const first = deferred<string>();
   const released = deferred();
+  const resume = deferred();
   const accepted = vi.fn();
   const sockets = new Set<Socket>();
   let matched = false;
@@ -130,13 +138,40 @@ async function pauseStatement(
     upstream.once('close', () => {
       if (!paused) client.destroy();
     });
-    upstream.pipe(client);
+    const pause = (statement: string) => {
+      matched = true;
+      paused = true;
+      // Keep this hop silent even when PostgreSQL later reaps the upstream.
+      upstream.unpipe(client);
+      upstream.resume();
+      client.once('close', () => released.resolve());
+      first.resolve(statement);
+    };
+    if (hideParameterStatus && !matched) {
+      let replies = Buffer.alloc(0);
+      upstream.on('data', (data) => {
+        if (paused) return;
+        replies = Buffer.concat([replies, data]);
+        while (replies.length >= 5) {
+          const end = 1 + replies.readUInt32BE(1);
+          if (replies.length < end) return;
+          const frame = replies.subarray(0, end);
+          replies = replies.subarray(end);
+          if (!matched && frame[0] === 0x53) {
+            pause('ParameterStatus');
+            return;
+          }
+          client.write(frame);
+        }
+      });
+    } else upstream.pipe(client);
 
     let frames = Buffer.alloc(0);
     let startup = true;
     client.on('data', (data) => {
-      if (paused && !forwardStatement) return;
+      if (paused && !forwardStatement && !holdStatement) return;
       frames = Buffer.concat([frames, data]);
+      if (paused && holdStatement) return;
       // Forward authentication and queries until the matching SQL statement.
       for (;;) {
         const header = startup ? 0 : 1;
@@ -155,14 +190,13 @@ async function pauseStatement(
             frame.indexOf(0, start),
           );
           if (!matched && matches(statement)) {
-            matched = true;
-            paused = true;
-            // Model a silent hop even if PostgreSQL reaps the upstream
-            // transaction before the caller's own deadline.
-            upstream.unpipe(client);
-            upstream.resume();
-            client.once('close', () => released.resolve());
-            first.resolve(statement);
+            pause(statement);
+            if (holdStatement) {
+              frames = Buffer.concat([frame, frames]);
+              void resume.promise.then(() => {
+                if (!upstream.destroyed) upstream.write(frames);
+              });
+            }
             if (!forwardStatement) return;
           }
         }
@@ -182,6 +216,7 @@ async function pauseStatement(
     accepted,
     statement: first.promise,
     released: released.promise,
+    forwardHeldStatement: () => resume.resolve(),
     async close() {
       const closed = once(server, 'close');
       server.close();
@@ -396,14 +431,28 @@ suite('short reads on real PostgreSQL', () => {
     ).resolves.toEqual({ ready: 1, mode: 'on' });
   }, 12_000);
 
-  it('decodes legacy VM integer arrays without a startup discovery query', async () => {
+  it('encodes and decodes cold proof arrays without catalog discovery', async () => {
     vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    const ids = [randomUUID(), randomUUID()];
+    const labels = ['x,y', 'quoted "value"', 'back\\slash', 'NULL', null];
     await expect(
       withDatabaseShortRead(
         new AbortController().signal,
-        async (tx) => tx`select array[7201, 7202]::int4[] as gateway_ports`,
+        async (tx) =>
+          tx`select ${[7201, 7202]}::int4[] as ports,
+              ${ids}::uuid[] as employees, ${tx.array(ids, 2950)} as explicit,
+              ${labels}::text[] as models,
+              ${ids[1]!}::uuid = any(${ids}::uuid[]) as admitted`,
       ),
-    ).resolves.toEqual([{ gateway_ports: [7201, 7202] }]);
+    ).resolves.toEqual([
+      {
+        ports: [7201, 7202],
+        employees: ids,
+        explicit: ids,
+        models: labels,
+        admitted: true,
+      },
+    ]);
   });
 
   it('joins a cancelled server-role check after PostgreSQL startup', async () => {
@@ -1380,15 +1429,19 @@ suite('short reads on real PostgreSQL', () => {
         else await expect(outcome).resolves.toEqual({ ready: 1, mode: 'on' });
         await proxy.released;
         await expect(active()).resolves.toHaveLength(1);
-        const replacement =
+        const replace = () =>
+          withDatabaseShortRead(
+            new AbortController().signal,
+            readOnlyProbe,
+            source,
+          );
+        const blocked =
           reason === 'endpoint timeout'
-            ? withDatabaseShortRead(
-                new AbortController().signal,
-                readOnlyProbe,
-                source,
-              )
+            ? expect(replace()).rejects.toMatchObject({
+                code: 'CONNECT_TIMEOUT',
+                message: 'DATABASE_SHORT_READ_DEADLINE',
+              })
             : undefined;
-        void replacement?.catch(() => {});
         await vi.waitFor(
           async () => {
             await expect(active()).resolves.not.toContainEqual(original);
@@ -1398,8 +1451,10 @@ suite('short reads on real PostgreSQL', () => {
         expect(callback).toHaveBeenCalledTimes(
           reason === 'backup with idle slot' ? 1 : 0,
         );
-        if (replacement)
-          await expect(replacement).resolves.toEqual({ ready: 1, mode: 'on' });
+        if (blocked) {
+          await blocked;
+          await expect(replace()).resolves.toEqual({ ready: 1, mode: 'on' });
+        }
       } finally {
         caller.abort(cancelled);
         await Promise.all([
@@ -1409,7 +1464,84 @@ suite('short reads on real PostgreSQL', () => {
         ]);
       }
     },
-    10_000,
+    14_000,
+  );
+
+  it.each(['startup acknowledgement', 'late BEGIN'])(
+    'keeps the upstream capacity charged after losing %s',
+    async (phase) => {
+      const url = fixtureUrl();
+      const app = 'short_read_' + randomUUID().replaceAll('-', '');
+      const late = phase === 'late BEGIN';
+      const proxy = await pauseStatement(
+        url,
+        (sql) => late && sql === 'begin read only',
+        { keepUpstream: true, holdStatement: late, hideParameterStatus: !late },
+      );
+      const source = postgres(proxy.endpoint.href, {
+        max: 1,
+        connection: { application_name: app },
+      });
+      const admin = postgres(url.href, { max: 1 });
+      const caller = new AbortController();
+      const reason = Error('withdraw before receiving the first transaction');
+      const work = vi.fn(readOnlyProbe);
+      const outcome = withDatabaseShortRead(caller.signal, work, source).catch(
+        (error: unknown) => error,
+      );
+      try {
+        await Promise.race([
+          proxy.statement,
+          outcome.then(() => {
+            throw Error(
+              'Reader stopped before the fixture intercepted startup',
+            );
+          }),
+        ]);
+        const [old] = await admin<{ pid: number; state: string }[]>`
+          select pid, state from pg_stat_activity where application_name = ${app + '-short-read'}`;
+        expect(old?.state).toBe('idle');
+        const pid = old!.pid;
+        caller.abort(reason);
+        await expect(outcome).resolves.toBe(reason);
+        await proxy.released;
+        expect(work).not.toHaveBeenCalled();
+        const next = () =>
+          withDatabaseShortRead(
+            new AbortController().signal,
+            async (tx) => {
+              await expect(
+                tx`select pid from pg_stat_activity where pid = ${pid}`,
+              ).resolves.toHaveLength(0);
+              return readOnlyProbe(tx);
+            },
+            source,
+          );
+        if (late) {
+          const firstTry = expect(next()).rejects.toMatchObject({
+            code: 'CONNECT_TIMEOUT',
+            message: 'DATABASE_SHORT_READ_DEADLINE',
+          });
+          await delay(2_800);
+          proxy.forwardHeldStatement();
+          await vi.waitFor(async () => {
+            await expect(
+              admin`select state from pg_stat_activity where pid = ${pid}`,
+            ).resolves.toEqual([{ state: 'idle in transaction' }]);
+          });
+          await firstTry;
+        }
+        await expect(next()).resolves.toEqual({ ready: 1, mode: 'on' });
+      } finally {
+        caller.abort(reason);
+        await Promise.all([
+          source.end({ timeout: 2 }),
+          admin.end({ timeout: 2 }),
+          proxy.close(),
+        ]);
+      }
+    },
+    12_000,
   );
 
   it('cancels a legacy VM store read while PostgreSQL holds a table lock', async () => {

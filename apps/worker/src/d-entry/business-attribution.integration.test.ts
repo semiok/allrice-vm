@@ -35,6 +35,7 @@ import {
   dEntryReleasePolicyKey,
   dEntryGoalRoundFromModelReceipt,
   dEntryGoalRunId,
+  getDEntryNativeRootPin,
   getRunForRead,
   assertDEntryNativeDeliveryRun,
   findDEntryNativeDelivery,
@@ -46,6 +47,7 @@ import {
   publishDEntryNativeRunTerminal,
   preparePersonNativeWebRoster,
   recordDEntryA2Write,
+  withDatabaseShortRead,
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
 } from '@allrice/database';
@@ -58,6 +60,7 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
+import { resolveAccountModelRoute } from '../native-web/account-model-selection.js';
 import { createStageAAccountRuntime } from '../native-web/account-runtime.js';
 import {
   createProductionStageAAccountControl,
@@ -323,27 +326,78 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     };
   }
 
-  it.each(['persisted Run dispatch', 'guest receipt'])(
-    'cancels a locked employee origin lookup for %s without waiting for the writer',
-    async (path) => {
+  it.each([
+    ['persisted Run dispatch', 'allrice_d_entry_employee_presets'],
+    ['guest receipt', 'allrice_d_entry_employee_presets'],
+    ['legacy root pin', 'allrice_chat_sessions'],
+    ['account model selection', 'allrice_d_entry_account_model_selections'],
+  ] as const)(
+    'cancels a locked authority lookup for %s without waiting for the writer',
+    async (path, relation) => {
       const f = await setup();
       const request = f.request(f.a.address);
       const call = f.call(f.a);
       await f.issue(request, call);
       const host = { ...f.host, generation: randomUUID() };
+      const { workspaceId, employeeInstanceId, threadId, nativeSessionId } =
+        f.a.address;
+      const target = { workspaceId, employeeInstanceId, threadId };
+      const legacy = path === 'legacy root pin';
+      if (legacy) {
+        const birth = {
+          schemaVersion: 1,
+          identity: {
+            ...target,
+            organizationId: host.organizationId,
+            personId: host.personId,
+            employeeRevision: f.a.employee.revision,
+            employeeVersionId: f.a.employee.source.employeeVersionId,
+          },
+          host: {
+            binding: f.host,
+            bindingRef: randomUUID(),
+            rosterDigest: 'sha256:' + 'a'.repeat(64),
+          },
+          operationId: randomUUID(),
+          releaseRevision: 'fixture-release',
+        };
+        await f.db.begin(async (tx) => {
+          await tx`update allrice_chat_sessions set d_entry_native_root_claim =
+            ${tx.json(birth)} where id = ${threadId}`;
+          await tx`update allrice_chat_sessions set d_entry_native_root =
+            ${tx.json({ ...birth, nativeSessionId })} where id = ${threadId}`;
+        });
+      }
       const caller = new AbortController();
       const reason = Error('model origin proof revoked');
-      const lookup = (active: AbortSignal) =>
-        path === 'persisted Run dispatch'
-          ? f.business.assertModelCall(request, call, active)
-          : readCurrentAccountGuestSessionOrigin(
-              host,
-              f.a.address.nativeSessionId,
-              active,
-            );
+      const option = { connectionId: randomUUID() };
+      const lookup = (active: AbortSignal) => {
+        if (legacy)
+          return getDEntryNativeRootPin(f.context, target, { signal: active });
+        if (path === 'guest receipt')
+          return readCurrentAccountGuestSessionOrigin(
+            host,
+            nativeSessionId,
+            active,
+          );
+        if (path === 'account model selection')
+          return withDatabaseShortRead(
+            active,
+            (tx) =>
+              resolveAccountModelRoute(
+                f.a.address,
+                option,
+                { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+                false,
+                tx,
+              ),
+            f.db,
+          );
+        return f.business.assertModelCall(request, call, active);
+      };
       try {
         await f.db.begin(async (writer) => {
-          await writer`lock table allrice_d_entry_employee_presets in access exclusive mode`;
+          await writer`lock table ${writer(relation)} in access exclusive mode`;
           const reading = lookup(caller.signal);
           const outcome = reading.catch((error: unknown) => error);
           const appName = f.db.options.connection.application_name;
@@ -355,7 +409,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
               select pid, application_name from pg_stat_activity
               where application_name in (${appName}, ${appName + '-short-read'})
                 and wait_event_type = 'Lock'
-                and query like '%join allrice_d_entry_employee_presets%' `;
+                and position(${relation} in query) > 0`;
             expect(row?.application_name).toBe(appName + '-short-read');
             pid = row?.pid;
           });
@@ -376,9 +430,13 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         caller.abort(reason);
       }
       await expect(lookup(signal)).resolves.toEqual(
-        path === 'persisted Run dispatch'
-          ? undefined
-          : expect.objectContaining({ binding: f.a.address }),
+        legacy
+          ? expect.objectContaining({ rootNativeSessionId: nativeSessionId })
+          : path === 'guest receipt'
+            ? expect.objectContaining({ binding: f.a.address })
+            : path === 'account model selection'
+              ? null
+              : undefined,
       );
     },
     15_000,

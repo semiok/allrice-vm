@@ -21,6 +21,7 @@ const shortReadLimits = {
 };
 const shortReadTimeoutMs = 5_000;
 const transactionTimeoutMs = 4_000;
+const idleSessionTimeoutMs = 4_000;
 const serverCloseMarginMs = 100;
 const shortReadQueueLimit = 32;
 
@@ -29,6 +30,7 @@ const shortReadQueueLimit = 32;
 export function createDedicatedPostgresClient(
   options: DedicatedOptions,
   limits?: ClientLimits,
+  arrayTypeMap?: Readonly<Record<number, number>>,
 ) {
   const shared: unknown = Reflect.get(options, 'shared');
   if (
@@ -51,7 +53,10 @@ export function createDedicatedPostgresClient(
     }),
     // A caller-owned lease can span non-SQL work until its owner calls end().
     idle_timeout: 0,
-    shared: { retries: 0, typeArrayMap: { ...shared.typeArrayMap } },
+    shared: {
+      retries: 0,
+      typeArrayMap: { ...arrayTypeMap, ...shared.typeArrayMap },
+    },
     parameters: {},
     parsers: { ...options.parsers },
     serializers: { ...options.serializers },
@@ -140,7 +145,11 @@ class ShortReadEndpointFailure extends Error {
   }
 }
 
-function openShortReadConnection(options: ClientOptions, endpoint: number) {
+function openShortReadConnection(
+  options: ClientOptions,
+  endpoint: number,
+  arrayTypeMap?: Readonly<Record<number, number>>,
+) {
   const { host, port, path, ssl, target_session_attrs: target } = options;
   const hostname = host[endpoint]!;
   const serverPort = port[endpoint]!;
@@ -148,6 +157,7 @@ function openShortReadConnection(options: ClientOptions, endpoint: number) {
     ((options: ClientOptions) => Socket | Promise<Socket>) | undefined;
   let socket: ReturnType<typeof trackSocket> | undefined;
   let pendingDial: Promise<Socket> | undefined;
+  let connected = false;
   let authenticated = false;
   let verified = false;
   const lifetime = new AbortController();
@@ -171,8 +181,8 @@ function openShortReadConnection(options: ClientOptions, endpoint: number) {
       // Reclaim an abandoned server transaction even if a network proxy
       // acknowledged local close and retained its upstream connection.
       transaction_timeout: transactionTimeoutMs,
-      idle_in_transaction_session_timeout: transactionTimeoutMs,
-      idle_session_timeout: transactionTimeoutMs,
+      idle_in_transaction_session_timeout: idleSessionTimeoutMs,
+      idle_session_timeout: idleSessionTimeoutMs,
     },
     // Authority reads use scalars and JSON. postgres.js does not join its
     // internal array and server-role discovery when a cold reader is closed.
@@ -218,24 +228,29 @@ function openShortReadConnection(options: ClientOptions, endpoint: number) {
           ssl,
         });
       }
-      if (dial) return raw;
-      await new Promise<void>((resolve, reject) => {
-        raw.once('connect', resolve);
-        raw.once('error', reject);
-        void socket?.closed.then(() =>
-          reject(
-            Object.assign(Error('DATABASE_SHORT_READ_SOCKET_CLOSED'), {
-              code: 'CONNECTION_CLOSED',
-            }),
-          ),
-        );
-        raw.connect(path ? { path } : { host: hostname, port: serverPort });
-      });
+      if (!dial)
+        await new Promise<void>((resolve, reject) => {
+          raw.once('connect', resolve);
+          raw.once('error', reject);
+          void socket?.closed.then(() =>
+            reject(
+              Object.assign(Error('DATABASE_SHORT_READ_SOCKET_CLOSED'), {
+                code: 'CONNECTION_CLOSED',
+              }),
+            ),
+          );
+          raw.connect(path ? { path } : { host: hostname, port: serverPort });
+        });
       lifetime.signal.throwIfAborted();
+      connected = true;
       return raw;
     },
   };
-  const sql = createDedicatedPostgresClient(readerOptions, shortReadLimits);
+  const sql = createDedicatedPostgresClient(
+    readerOptions,
+    shortReadLimits,
+    arrayTypeMap,
+  );
   async function closeSocket() {
     const handle = socket?.handle;
     if (handle && !handle.destroyed) {
@@ -257,6 +272,9 @@ function openShortReadConnection(options: ClientOptions, endpoint: number) {
     },
     get dialing() {
       return pendingDial !== undefined;
+    },
+    get connected() {
+      return connected;
     },
     get authenticated() {
       return authenticated;
@@ -321,7 +339,15 @@ function openShortReadConnection(options: ClientOptions, endpoint: number) {
 
 export function createPostgresShortReadPool(
   source: ClientOptions,
-  { max, retain }: { max: number; retain: boolean },
+  {
+    max,
+    retain,
+    arrayTypeMap,
+  }: {
+    max: number;
+    retain: boolean;
+    arrayTypeMap?: Readonly<Record<number, number>>;
+  },
 ) {
   type Slot = {
     nextHost: number;
@@ -492,7 +518,11 @@ export function createPostgresShortReadPool(
   ) {
     active.throwIfAborted();
     if (!slot.connection) {
-      slot.connection = openShortReadConnection(options, slot.nextHost);
+      slot.connection = openShortReadConnection(
+        options,
+        slot.nextHost,
+        arrayTypeMap,
+      );
       slot.nextHost = (slot.nextHost + 1) % endpoints;
     }
     const connection = slot.connection;
@@ -503,13 +533,22 @@ export function createPostgresShortReadPool(
     let abort!: () => void;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
     function retireUnconfirmed() {
-      if (connection.authenticated && !slot.fencedUntil) {
-        // COMMIT or ROLLBACK may have reached PostgreSQL even if its reply
-        // did not reach us. In that case the idle session has its own limit.
+      if (connection.connected && !slot.fencedUntil) {
         const now = performance.now();
-        const until = finalizing
-          ? Math.max(now, transactionUntil ?? now) + transactionTimeoutMs
-          : (transactionUntil ?? now + transactionTimeoutMs);
+        let until: number;
+        if (transactionUntil === undefined) {
+          // The server can be idle before the first ParameterStatus reaches
+          // us. Once startup has been observed, a buffered BEGIN can also
+          // open a transaction near the end of that idle window.
+          until = now + idleSessionTimeoutMs;
+          if (connection.authenticated) until += transactionTimeoutMs;
+        } else {
+          // COMMIT and ROLLBACK can begin a new idle window on the server
+          // before the client receives any confirmation.
+          until = finalizing
+            ? Math.max(now, transactionUntil) + idleSessionTimeoutMs
+            : transactionUntil;
+        }
         slot.fencedUntil = until + serverCloseMarginMs;
       }
       retire(slot);
@@ -549,7 +588,14 @@ export function createPostgresShortReadPool(
       active.throwIfAborted();
       return result.value;
     } catch (error) {
-      if (connection.closed) retireUnconfirmed();
+      const transportLost =
+        error instanceof Error &&
+        'code' in error &&
+        ['CONNECTION_CLOSED', 'ECONNRESET', 'EPIPE'].includes(
+          String(error.code),
+        );
+      if (transportLost || (connection.closed && connection.authenticated))
+        retireUnconfirmed();
       else if (!started) retire(slot);
       active.throwIfAborted();
       // Each endpoint independently authenticates and validates its TLS

@@ -25,6 +25,7 @@ import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
+import type { TransactionSql } from 'postgres';
 
 const identityServices = {
   authorizeSessionHistoryOwner,
@@ -41,6 +42,7 @@ export function createDEntryIdentityResolver(services = identityServices) {
     context: RequestContext,
     input: unknown,
     access: 'history' | 'execute',
+    tx?: TransactionSql,
   ): Promise<DEntryIdentity> {
     const selection = DEntrySelectionInputSchema.parse(input);
     if (
@@ -55,7 +57,7 @@ export function createDEntryIdentityResolver(services = identityServices) {
           access === 'history'
             ? services.authorizeSessionHistoryOwner
             : services.authorizeSessionOwner
-        )(scope, selection.workspaceId, selection.threadId)
+        )(scope, selection.workspaceId, selection.threadId, tx)
       : null;
     if (
       thread &&
@@ -67,7 +69,7 @@ export function createDEntryIdentityResolver(services = identityServices) {
       thread && access === 'history'
         ? services.getEmployeeInstanceForHistory
         : services.getEmployeeInstance
-    )(scope, selection.employeeInstanceId);
+    )(scope, selection.employeeInstanceId, tx);
     if (
       employee.ownerId !== context.actor.id ||
       employee.organizationId !== context.organizationId ||
@@ -78,6 +80,7 @@ export function createDEntryIdentityResolver(services = identityServices) {
       await services.requireCurrentWorkspaceWriteAuthority(
         scope,
         selection.workspaceId,
+        tx,
       );
     return DEntryIdentitySchema.parse({
       organizationId: context.organizationId,
@@ -98,9 +101,10 @@ export const resolveDEntryIdentity = createDEntryIdentityResolver();
 export async function requireDEntryNativeIdentity(
   context: RequestContext,
   input: unknown,
+  tx?: TransactionSql,
 ) {
-  const identity = await resolveDEntryIdentity(context, input, 'execute');
-  const policy = await readDEntryReleasePolicy();
+  const identity = await resolveDEntryIdentity(context, input, 'execute', tx);
+  const policy = await readDEntryReleasePolicy(tx);
   if (
     selectDEntryGeneration(policy, identity) !== '4.0' ||
     (identity.threadId &&
@@ -108,6 +112,7 @@ export async function requireDEntryNativeIdentity(
         context,
         identity.workspaceId,
         identity.threadId,
+        tx,
       )) !== '4.0')
   )
     throw new DataAccessError('authorization_denied');

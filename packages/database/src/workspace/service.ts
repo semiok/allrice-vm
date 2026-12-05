@@ -1514,8 +1514,9 @@ export async function authorizeSessionOwner(
   context: RequestContext,
   workspaceId: string,
   sessionId: string,
+  tx?: TransactionSql,
 ) {
-  const session = await sessionRow(context, workspaceId, sessionId);
+  const session = await sessionRow(context, workspaceId, sessionId, tx);
   if (session.owner_id !== requireUser(context) || session.archived_at) {
     throw new DataAccessError('authorization_denied');
   }
@@ -1548,8 +1549,9 @@ export async function authorizeSessionHistoryOwner(
   context: RequestContext,
   workspaceId: string,
   sessionId: string,
+  tx?: TransactionSql,
 ) {
-  const session = await sessionRow(context, workspaceId, sessionId);
+  const session = await sessionRow(context, workspaceId, sessionId, tx);
   if (session.owner_id !== requireUser(context))
     throw new DataAccessError('authorization_denied');
   return mapSession(session);
@@ -1560,13 +1562,15 @@ export async function getSessionExecutionGeneration(
   context: RequestContext,
   workspaceId: string,
   sessionId: string,
+  tx?: TransactionSql,
 ) {
   const session = await authorizeSessionHistoryOwner(
     context,
     workspaceId,
     sessionId,
+    tx,
   );
-  return readChatExecutionGeneration(getDatabase(), {
+  return readChatExecutionGeneration(tx ?? getDatabase(), {
     organizationId: session.organizationId,
     workspaceId: session.workspaceId,
     ownerId: session.ownerId,

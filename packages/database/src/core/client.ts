@@ -21,24 +21,52 @@ let diagnostics: ReturnType<typeof postgres> | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
 const injectedReaders = new WeakMap<Database, ShortRead>();
-const int4ArrayOid = 1007;
+const proofArrayTypes = [
+  [pgTypes.builtins.INT4, 1007],
+  [pgTypes.builtins.TEXT, 1009],
+  [pgTypes.builtins.UUID, 2951],
+] as const;
+
+function serializeProofArray(
+  value: unknown,
+  serialize: (value: unknown) => unknown,
+  undefinedValue: unknown,
+): string {
+  if (!Array.isArray(value)) return String(value);
+  const cells = value.map((cell: unknown) => {
+    if (Array.isArray(cell))
+      return serializeProofArray(cell, serialize, undefinedValue);
+    if (cell === undefined) cell = undefinedValue;
+    if (cell === undefined) throw Error('UNDEFINED_VALUE');
+    if (cell === null) return 'NULL';
+    const escaped = String(serialize(cell)).replace(/[\\"]/g, '\\$&');
+    return `"${escaped}"`;
+  });
+  return `{${cells.join(',')}}`;
+}
 
 function createShortReadPool(source: Database, retain = true) {
   const options = source.options;
+  const parsers = { ...options.parsers };
+  const serializers = { ...options.serializers };
+  const arrayTypeMap: Record<number, number> = {};
+  // Cold proof connections skip postgres.js catalog discovery. Seed the
+  // builtin arrays used by VM ports, model selection and employee proofs.
+  for (const [element, array] of proofArrayTypes) {
+    arrayTypeMap[element] = array;
+    parsers[array] ??= pgTypes.getTypeParser(
+      array as Parameters<typeof pgTypes.getTypeParser>[0],
+    );
+    serializers[array] ??= (value: unknown) =>
+      serializeProofArray(
+        value,
+        serializers[element] ?? String,
+        options.transform.undefined,
+      );
+  }
   return createPostgresShortReadPool(
-    {
-      ...options,
-      parsers: {
-        ...options.parsers,
-        // Retained VM rows can still expose gateway_ports as int4[].
-        [int4ArrayOid]:
-          options.parsers[int4ArrayOid] ??
-          pgTypes.getTypeParser(
-            int4ArrayOid as Parameters<typeof pgTypes.getTypeParser>[0],
-          ),
-      },
-    },
-    { max: retain ? 4 : Math.min(4, options.max), retain },
+    { ...options, parsers, serializers },
+    { max: retain ? 4 : Math.min(4, options.max), retain, arrayTypeMap },
   );
 }
 

@@ -15,7 +15,7 @@ import {
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
-import { getDatabase } from './core/client.ts';
+import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
@@ -290,23 +290,28 @@ export async function getDEntryHistoryRootPin(
 export async function getDEntryNativeRootPin(
   context: RequestContext,
   input: unknown,
-  options?: { runningSnapshot?: boolean },
+  options?: { runningSnapshot?: boolean; signal?: AbortSignal },
 ) {
-  const identity = await requireDEntryNativeIdentity(context, input);
-  if (!identity.threadId) return deny();
-  const sql = getDatabase();
-  const pin = await readPin(sql, identity);
-  if (!pin) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
-  if (options?.runningSnapshot) {
-    const [running] = await sql<{ active: boolean }[]>`
+  const read = async (tx?: TransactionSql) => {
+    const identity = await requireDEntryNativeIdentity(context, input, tx);
+    if (!identity.threadId) return deny();
+    const sql = tx ?? getDatabase();
+    const pin = await readPin(sql, identity);
+    if (!pin) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
+    if (options?.runningSnapshot) {
+      const [running] = await sql<{ active: boolean }[]>`
       select exists (
         select 1 from person_virtual_machines
         where person_id=${identity.personId} and organization_id=${identity.organizationId}
           and vm_id=${pin.vmId} and phase='running' and lease_owner is null
       ) as active`;
-    if (!running?.active) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
-  }
-  return pin;
+      if (!running?.active) throw Error('NATIVE_QUERY_BINDING_UNAVAILABLE');
+    }
+    return pin;
+  };
+  return options?.signal
+    ? withDatabaseShortRead(options.signal, read, getDatabase())
+    : read();
 }
 
 /** An active employee can manage its owned historical roots without opening

@@ -531,11 +531,15 @@ export function createProductionNativeModelExecution(
                 identity.employeeInstanceId,
               );
               if (profile.owner.modelAdapterId !== adapterId) return reject();
-              const root = await interactiveRoot(context, {
-                workspaceId: identity.workspaceId,
-                employeeInstanceId: identity.employeeInstanceId,
-                threadId: identity.threadId,
-              });
+              const root = await interactiveRoot(
+                context,
+                {
+                  workspaceId: identity.workspaceId,
+                  employeeInstanceId: identity.employeeInstanceId,
+                  threadId: identity.threadId,
+                },
+                { signal: active },
+              );
               if (
                 root.vmId !== binding.vmId ||
                 root.rootNativeSessionId !== issue.root.nativeSessionId ||
@@ -1816,20 +1820,26 @@ export function createProductionNativeModelExecution(
                   accountAdmission.subagentGrantEpoch) &&
                 input.scoped?.allowsAccountSelection(binding, native);
               const preference = canChoose
-                ? await resolveAccountModelRoute(
-                    root,
-                    {
-                      ...option,
-                      openAiSolHigh: accountAdmission.openAiSolHigh,
-                    },
-                    maintenance
-                      ? (input.scoped?.accountModelPin(binding, native) ??
-                          wanted)
-                      : {
-                          ...fallback,
-                          reasoningEffort: option.reasoningEffort,
+                ? await withDatabaseShortRead(
+                    active,
+                    (tx) =>
+                      resolveAccountModelRoute(
+                        root,
+                        {
+                          ...option,
+                          openAiSolHigh: accountAdmission.openAiSolHigh,
                         },
-                    maintenance,
+                        maintenance
+                          ? (input.scoped?.accountModelPin(binding, native) ??
+                              wanted)
+                          : {
+                              ...fallback,
+                              reasoningEffort: option.reasoningEffort,
+                            },
+                        maintenance,
+                        tx,
+                      ),
+                    getDatabase(),
                   )
                 : null;
               if (canChoose && !preference) return reject();
@@ -2014,11 +2024,15 @@ export function createProductionNativeModelExecution(
                       item.scopeId === adopted.occurrence.scopeId,
                   )
                 ) {
-                  const pin = await getDEntryNativeRootPin(probe.context, {
-                    workspaceId: probe.identity.workspaceId,
-                    employeeInstanceId: probe.identity.employeeInstanceId,
-                    threadId: probe.identity.threadId,
-                  });
+                  const pin = await getDEntryNativeRootPin(
+                    probe.context,
+                    {
+                      workspaceId: probe.identity.workspaceId,
+                      employeeInstanceId: probe.identity.employeeInstanceId,
+                      threadId: probe.identity.threadId,
+                    },
+                    { signal: active },
+                  );
                   if (
                     pin.vmId !== binding.vmId ||
                     pin.rootNativeSessionId !== probe.root

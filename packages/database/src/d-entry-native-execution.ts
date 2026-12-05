@@ -183,11 +183,15 @@ export async function readDEntryNativeExecution(
       throw new DataAccessError('authorization_denied');
     const root = readScheduledPin
       ? await readScheduledPin(signal)
-      : await getDEntryNativeRootPin(context, {
-          workspaceId: scope.workspaceId,
-          employeeInstanceId: before.prompt.employeeInstanceId,
-          threadId: before.prompt.threadId,
-        });
+      : await getDEntryNativeRootPin(
+          context,
+          {
+            workspaceId: scope.workspaceId,
+            employeeInstanceId: before.prompt.employeeInstanceId,
+            threadId: before.prompt.threadId,
+          },
+          { signal },
+        );
     if (
       root.identity.threadId !== before.prompt.threadId ||
       root.identity.employeeInstanceId !== before.prompt.employeeInstanceId ||
