@@ -53,7 +53,7 @@ function deferRemaining(
     pending.set(change.employeeId, { change, remaining, attempted: false });
 }
 
-const receipt = z.object({
+const bindingReceiptSchema = z.object({
   binding: EmployeeModuleBindingSchema,
   replayed: z.boolean(),
 });
@@ -320,7 +320,7 @@ export function useVocationalBrandMedia({
         attempted: true,
       });
       try {
-        const { binding } = receipt.parse(
+        const { binding } = bindingReceiptSchema.parse(
           revision === undefined
             ? await client.addFromPanel(requestId, signal)
             : await client.setEnabled(requestId, enabled, revision, signal),
