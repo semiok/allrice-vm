@@ -89,6 +89,19 @@ async function currentWriteTarget(
   // A2 registration repeats these reads under its matching scope locks.
   const signal = options?.signal;
   signal?.throwIfAborted();
+  const assertEmployee = async () => {
+    const employee = await readCurrentPersonVmWakeEmployee(
+      tx,
+      binding,
+      binding.employeeInstanceId,
+      options?.publication ? 'publication' : false,
+      signal,
+    );
+    if (employee?.workspaceId !== binding.workspaceId) return denied();
+  };
+  // Revocation takes its row locks before ordering on the advisory keys.
+  // Acquire the employee locks before taking shared scope locks as well.
+  if (options?.publication) await assertEmployee();
   const employeeId = await readEmployeeAssignment(
     tx,
     binding,
@@ -152,14 +165,7 @@ async function currentWriteTarget(
     origin.binding.preset.employeeRevision !== binding.preset.employeeRevision
   )
     return denied();
-  const employee = await readCurrentPersonVmWakeEmployee(
-    tx,
-    binding,
-    binding.employeeInstanceId,
-    options?.publication ? 'dispatch' : false,
-    signal,
-  );
-  if (employee?.workspaceId !== binding.workspaceId) return denied();
+  if (!options?.publication) await assertEmployee();
 
   return employeeId;
 }

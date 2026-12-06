@@ -28,6 +28,7 @@ import {
   accountLegacyTurnProtocol,
   accountTurnContextReceipts,
   accountTurnPrepFallback,
+  accountTurnProtocolHeader,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
 import {
@@ -164,7 +165,11 @@ export function createAccountGuestTurnReader(
         caller,
         async (response) => {
           if (response.ok) return receipts.prep.parse(await response.json());
-          if (response.status === 502 || isAccountGuestWriteFrozen(response))
+          if (
+            isAccountGuestWriteFrozen(response) ||
+            (response.status === 502 &&
+              !response.headers.has(accountTurnProtocolHeader))
+          )
             return accountLegacyTurnProtocol;
           if (
             response.status === 503 &&

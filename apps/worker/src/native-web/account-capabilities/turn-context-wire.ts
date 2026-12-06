@@ -5,6 +5,7 @@ import { dEntryEmployeeSessionSchemas } from './session-binding-wire.js';
 
 export const accountLegacyTurnProtocol = Symbol('account legacy turn protocol');
 export const accountTurnPrepFallback = 'turn-prep-fallback';
+export const accountTurnProtocolHeader = 'x-allrice-account-turn-protocol';
 export const accountTurnBindingPending = { status: 'binding_pending' } as const;
 
 export function accountTurnContextCommands(z: typeof Zod) {

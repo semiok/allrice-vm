@@ -1,14 +1,12 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import {
   DEntryA2WriteFrozenError,
+  waitForDEntryAccountRead,
   withDatabaseShortRead,
 } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
 import { accountAuthorityTemporarilyUnavailable } from '../../person-vm/model-authorization/authority-read.js';
-import {
-  AccountModelReadTimeout,
-  readAccountModelForGuest,
-} from '../account-model-selection.js';
+import { readAccountModelForGuest } from '../account-model-selection.js';
 import { accountTurnBindingPending } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
@@ -57,12 +55,19 @@ export async function probeAccountTurnBinding<T>(
 }
 
 const projectionUnavailable = Symbol('turn projection unavailable');
+// Preserve the existing independent readers when a projection cannot finish
+// promptly. Optional scope must not consume the model selection's deadline.
+const optionalTurnProjectionMs = 1_200;
 async function optionalProjection<T>(
   signal: AbortSignal,
-  read: () => Promise<T>,
+  read: (checking: AbortSignal) => Promise<T>,
 ): Promise<T | typeof projectionUnavailable> {
   try {
-    return await read();
+    return await withLinkedAbortSignal(
+      [signal],
+      (checking) => waitForDEntryAccountRead(read(checking), checking),
+      { timeoutMs: optionalTurnProjectionMs },
+    );
   } catch {
     signal.throwIfAborted();
     return projectionUnavailable;
@@ -92,13 +97,11 @@ async function readPreparedVocational(
   signal: AbortSignal,
 ) {
   if (!adapter?.vocationalTools?.length) return [];
-  const catalog = await optionalProjection(signal, async () =>
-    prepareAccountGuestVocationalRead(adapter, signal),
-  );
-  if (catalog === projectionUnavailable) return;
-  const vocational = await optionalProjection(signal, () =>
-    withDatabaseShortRead(
-      signal,
+  const vocational = await optionalProjection(signal, async (checking) => {
+    const catalog = await prepareAccountGuestVocationalRead(adapter, checking);
+    checking.throwIfAborted();
+    return withDatabaseShortRead(
+      checking,
       (tx, active) =>
         readAccountGuestVocational(
           {
@@ -112,8 +115,8 @@ async function readPreparedVocational(
         ),
       undefined,
       { repeatableRead: true },
-    ),
-  );
+    );
+  });
   return vocational === projectionUnavailable ? undefined : vocational;
 }
 
@@ -174,18 +177,10 @@ export function readAccountTurnContext(
       // Begin each domain's projection only once A2 is ready.
       const reads = [
         readPreparedVocational(binding, adapter, requestId, active),
-        Promise.resolve(model).catch((error: unknown) => {
-          active.throwIfAborted();
-          if (
-            error instanceof AccountModelReadTimeout ||
-            accountAuthorityTemporarilyUnavailable(error)
-          )
-            return undefined;
-          throw error;
-        }),
+        model,
         body.args.brandMedia
-          ? optionalProjection(active, () =>
-              withDatabaseShortRead(active, (tx) =>
+          ? optionalProjection(active, (checking) =>
+              withDatabaseShortRead(checking, (tx) =>
                 readGuestBrandMediaGrant(tx, binding),
               ),
             )

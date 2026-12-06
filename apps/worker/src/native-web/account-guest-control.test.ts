@@ -44,6 +44,7 @@ import {
   accountLegacyTurnProtocol,
   accountTurnBindingPending,
   accountTurnContextCommands,
+  accountTurnProtocolHeader,
 } from './account-capabilities/turn-context-wire.js';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import type { NativeWebModelAdapter } from './launch.js';
@@ -585,11 +586,21 @@ it('identifies an older Worker during prep without retrying a dynamic dispatch f
       accountLegacyTurnProtocol,
     );
     expect(send).toHaveBeenCalledOnce();
+    send.mockResolvedValueOnce(
+      new Response(null, {
+        status: 502,
+        headers: { [accountTurnProtocolHeader]: '1' },
+      }),
+    );
+    await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+    );
+    expect(send).toHaveBeenCalledTimes(2);
     send.mockResolvedValueOnce(new Response(null, { status: 502 }));
     await expect(reader.readDispatch('session', signal)).rejects.toThrow(
       'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(3);
   } finally {
     send.mockRestore();
   }

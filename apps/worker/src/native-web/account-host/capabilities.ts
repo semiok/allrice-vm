@@ -48,6 +48,7 @@ import {
 import {
   accountTurnBindingPending,
   accountTurnPrepFallback,
+  accountTurnProtocolHeader,
 } from '../account-capabilities/turn-context-wire.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
@@ -338,6 +339,9 @@ export function createAccountHostCapabilityHandler(
       body.command === 'read-turn-dispatch'
     ) {
       const preparing = body.command === 'read-turn-prep';
+      // Mark requests understood by this Host even when projection or
+      // publication fails. No timing data or partial reply is sent.
+      response.setHeader(accountTurnProtocolHeader, '1');
       const read = async (checking: AbortSignal) => {
         const assertCurrent = (signal: AbortSignal) =>
           assertExact(entry, signal, true, job.jobId, { shortRead: true });
@@ -352,9 +356,7 @@ export function createAccountHostCapabilityHandler(
               context.requestId,
               checking,
               assertCurrent,
-            ).catch((error: unknown): typeof accountTurnPrepFallback | null => {
-              if (preparing && error instanceof DEntryA2WriteFrozenError)
-                return null;
+            ).catch((error: unknown): typeof accountTurnPrepFallback => {
               if (preparing && error instanceof AccountTurnPrepUnavailable)
                 return accountTurnPrepFallback;
               throw error;
@@ -398,7 +400,6 @@ export function createAccountHostCapabilityHandler(
           if (granted) touchAccountToolGrants(entry, id);
           response.writeHead(200, headers).end(payload);
         },
-        preparing,
       ).catch((error: unknown) => {
         logGuestReadFailure('delivery', error, active);
         throw guestReadFailure(error);

@@ -62,7 +62,7 @@ import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
 import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
 import { createAccountHostNative } from '../native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../native-web/account-host/reverse-envelope.js';
-import { currentOrigin } from '../native-web/account-host/sessions.js';
+import * as accountSessions from '../native-web/account-host/sessions.js';
 import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
   AccountHostInput,
@@ -751,6 +751,24 @@ suite('production account idle ownership', () => {
             const reading = guestRead('read-turn-dispatch', signal);
             void reading.catch(() => {});
             try {
+              await blockedBackend(blocked, 'employee publication row');
+              release();
+              await expect(reading).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+              });
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
+          },
+          'allrice_employee_instances',
+          { key: 'id', value: root.employeeInstanceId },
+        );
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead('read-turn-dispatch', signal);
+            void reading.catch(() => {});
+            try {
               await blockedBackend(blocked, 'Host row before turn publication');
               await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
               release();
@@ -848,7 +866,7 @@ suite('production account idle ownership', () => {
           }, relation);
         }
 
-        const turnOrigin = await currentOrigin(
+        const turnOrigin = await accountSessions.currentOrigin(
           entry,
           root.nativeSessionId,
           signal,
@@ -878,6 +896,33 @@ suite('production account idle ownership', () => {
           ],
         };
         try {
+          const catalog = deferred();
+          const catalogRead = vi
+            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
+            .mockImplementationOnce(async (_adapter, active) => {
+              await catalog.promise;
+              active.throwIfAborted();
+              throw Error('Expected the optional catalog deadline');
+            });
+          try {
+            await expect(
+              guestRead(
+                'read-turn-prep',
+                AbortSignal.timeout(3_000),
+                undefined,
+                200,
+                true,
+              ),
+            ).resolves.toMatchObject({
+              sessionBinding: { binding: root },
+              modelRoute: null,
+            });
+            expect(catalogRead).toHaveBeenCalledOnce();
+            expect(catalogRead.mock.calls[0]?.[1].aborted).toBe(true);
+          } finally {
+            catalog.resolve();
+            catalogRead.mockRestore();
+          }
           await underReadLock(async (blocked) => {
             // A retained Guest without model selection ignores the current
             // Host adapter's new capability, even when its table is locked.
