@@ -2346,8 +2346,11 @@ export function managedModelRequest(
   }
   return ({ agent, signal }, next) =>
     withTurnDispatch && isNativeOrdinaryRoot(agent.session.header)
-      ? withTurnDispatch(agent, signal, (prepared) =>
-          configure(agent, signal, next, prepared),
+      ? withTurnDispatch(
+          agent,
+          signal,
+          (prepared) => configure(agent, signal, next, prepared),
+          lifetime,
         )
       : configure(agent, signal, next);
 }
@@ -2401,7 +2404,11 @@ export function managedModelPrompt(
     withTurnPrep &&
     context.agent &&
     isNativeOrdinaryRoot(context.agent.session.header)
-      ? withTurnPrep(context, (prepared) => assemble(context, next, prepared))
+      ? withTurnPrep(
+          context,
+          (prepared) => assemble(context, next, prepared),
+          lifetime,
+        )
       : assemble(context, next);
 }
 
@@ -3536,7 +3543,8 @@ export function applyNativeWebOwner(
               ),
             );
           }
-          if (!scoped && modelInfo.reasoning?.defaultEffort !== undefined) {
+          const pinDefault = modelInfo.reasoning?.defaultEffort !== undefined;
+          if (!scoped && (pinDefault || account?.withTurnPrep)) {
             // A retained session can propose its previous route. Use the
             // current Host route for new requests, preserving explicit effort
             // choices on that route and leaving the journal intact.
@@ -3544,30 +3552,53 @@ export function applyNativeWebOwner(
             disposers.push(
               scope.on(
                 'system-prompt/assemble',
-                async (_assembly, _context, next) => {
-                  const prompt = await next();
-                  signal.throwIfAborted();
-                  return {
-                    ...prompt,
-                    variables: { ...prompt.variables, provider, model },
+                (_assembly, context, next) => {
+                  const assemble = async () => {
+                    const prompt = await next();
+                    signal.throwIfAborted();
+                    return pinDefault
+                      ? {
+                          ...prompt,
+                          variables: { ...prompt.variables, provider, model },
+                        }
+                      : prompt;
                   };
+                  return account?.withTurnPrep &&
+                    context.agent &&
+                    isNativeOrdinaryRoot(context.agent.session.header)
+                    ? account.withTurnPrep(context, assemble, signal)
+                    : assemble();
                 },
                 outer,
               ),
               scope.on(
                 'agent/request',
-                async (request, next) => {
-                  const config = await next();
-                  request.signal.throwIfAborted();
-                  signal.throwIfAborted();
-                  if (config.provider === provider && config.model === model)
-                    return config;
-                  return {
-                    ...config,
-                    provider,
-                    model,
-                    reasoningEffort: undefined,
+                (request, next) => {
+                  const configure = async () => {
+                    const config = await next();
+                    request.signal.throwIfAborted();
+                    signal.throwIfAborted();
+                    if (
+                      !pinDefault ||
+                      (config.provider === provider && config.model === model)
+                    )
+                      return config;
+                    return {
+                      ...config,
+                      provider,
+                      model,
+                      reasoningEffort: undefined,
+                    };
                   };
+                  return account?.withTurnDispatch &&
+                    isNativeOrdinaryRoot(request.agent.session.header)
+                    ? account.withTurnDispatch(
+                        request.agent,
+                        request.signal,
+                        configure,
+                        signal,
+                      )
+                    : configure();
                 },
                 outer,
               ),

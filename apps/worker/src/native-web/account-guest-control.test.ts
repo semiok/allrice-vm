@@ -29,6 +29,7 @@ import {
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
+import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
@@ -164,6 +165,50 @@ const accountReverse = {
   reverseOrigin: 'http://127.0.0.1',
   egressCapability: 'fixture',
 };
+
+it('retries transient turn reads and only downgrades an unavailable prep to independent reads', async () => {
+  const reader = createAccountGuestTurnReader(accountReverse, z);
+  const signal = new AbortController().signal;
+  const send = vi.spyOn(globalThis, 'fetch');
+  const unavailable = () => new Response(null, { status: 502 });
+  const frozen = () =>
+    new Response(null, {
+      status: 503,
+      headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
+    });
+  const optional = () =>
+    new Response(null, {
+      status: 503,
+      headers: { 'x-allrice-account-retry': 'turn-prep-fallback' },
+    });
+  try {
+    send
+      .mockResolvedValueOnce(frozen())
+      .mockResolvedValueOnce(unavailable())
+      .mockResolvedValueOnce(optional());
+    await expect(
+      reader.readPrep('session', signal, true),
+    ).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(
+      send.mock.calls.every(([, options]) => options?.signal === signal),
+    ).toBe(true);
+    send.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    );
+    expect(send).toHaveBeenCalledTimes(4);
+    send
+      .mockResolvedValueOnce(unavailable())
+      .mockResolvedValueOnce(unavailable());
+    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+    );
+    expect(send).toHaveBeenCalledTimes(6);
+  } finally {
+    send.mockRestore();
+  }
+});
 
 it('releases account read listeners and preserves the exact Guest or caller abort', async () => {
   const guest = new AbortController();

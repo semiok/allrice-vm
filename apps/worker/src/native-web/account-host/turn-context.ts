@@ -15,6 +15,24 @@ export type AccountTurnContextCommand = Extract<
   { command: 'read-turn-prep' | 'read-turn-dispatch' }
 >;
 
+export class AccountTurnPrepUnavailable extends Error {
+  constructor(cause: unknown) {
+    super('D_ENTRY_ACCOUNT_TURN_PREP_UNAVAILABLE', { cause });
+  }
+}
+
+async function readOptionalPrep<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+) {
+  try {
+    return await read();
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new AccountTurnPrepUnavailable(error);
+  }
+}
+
 export function readAccountTurnContext(
   entry: Pick<Entry, 'adapter' | 'stop'>,
   binding: DEntryEmployeeSessionBinding,
@@ -29,12 +47,18 @@ export function readAccountTurnContext(
     throw denied();
   return withLinkedAbortSignal([signal, entry.stop.signal], async (active) => {
     const prep = body.command === 'read-turn-prep';
-    const readVocational = prep
-      ? await prepareAccountGuestVocationalRead(entry.adapter, active)
+    const catalog = prep
+      ? await readOptionalPrep(active, async () =>
+          prepareAccountGuestVocationalRead(entry.adapter, active),
+        )
       : undefined;
     return await withDatabaseShortRead(
       active,
       async (tx, readSignal) => {
+        const readVocational = catalog
+          ? (...args: Parameters<typeof catalog>) =>
+              readOptionalPrep(readSignal, () => catalog(...args))
+          : undefined;
         // The domains share one bounded read snapshot. Each retains its own
         // authorization and receives the transaction, never the business pool.
         const reads = [
@@ -51,7 +75,9 @@ export function readAccountTurnContext(
           ),
           readAccountModelForRoot(binding, entry.adapter, tx),
           prep && body.args.brandMedia
-            ? readGuestBrandMediaGrant(tx, binding)
+            ? readOptionalPrep(readSignal, () =>
+                readGuestBrandMediaGrant(tx, binding),
+              )
             : null,
         ] as const;
         try {

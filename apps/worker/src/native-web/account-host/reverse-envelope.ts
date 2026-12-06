@@ -212,6 +212,7 @@ export function createAccountHostReverseService(
         const waitsForReadAuthority =
           pluginGrantRead ||
           sessionRead ||
+          body.command === 'read-brand-media-grant' ||
           body.command === 'watch-tool-grants';
         const modelRead = body.command === 'read-model';
         function logGuestReadFailure(

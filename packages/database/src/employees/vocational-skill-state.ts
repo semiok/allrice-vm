@@ -90,13 +90,15 @@ async function invocableSkillNames(
   instanceId: string,
   signal: AbortSignal,
 ) {
-  const [ordinary, scenes] = await Promise.all([
+  const [ordinary, scenes] = await Promise.allSettled([
     readEnabledPersonalSkillNames(tx, context, instanceId, true),
     readDEntryWorkflowSkills(context, instanceId, signal, undefined, tx),
   ]);
+  if (ordinary.status === 'rejected') throw ordinary.reason;
+  if (scenes.status === 'rejected') throw scenes.reason;
   return new Set([
-    ...ordinary.map(({ name }) => name),
-    ...scenes.flatMap(({ name, userInvocable, modelInvocable }) =>
+    ...ordinary.value.map(({ name }) => name),
+    ...scenes.value.flatMap(({ name, userInvocable, modelInvocable }) =>
       userInvocable || modelInvocable ? [name] : [],
     ),
   ]);

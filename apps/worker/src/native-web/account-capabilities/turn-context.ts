@@ -23,8 +23,14 @@ export function createGuestTurnContext(input: {
     agent: Agent,
     binding: AccountTurnDispatch['sessionBinding']['binding'],
   ): void;
-  readPrep(id: string, active: AbortSignal): Promise<AccountTurnPrep>;
-  readDispatch(id: string, active: AbortSignal): Promise<AccountTurnDispatch>;
+  readPrep(
+    id: string,
+    active: AbortSignal,
+  ): Promise<AccountTurnPrep | undefined>;
+  readDispatch(
+    id: string,
+    active: AbortSignal,
+  ): Promise<AccountTurnDispatch | undefined>;
 }) {
   const prep = new WeakMap<Assembly, Decision<AccountTurnPrep>>();
   const dispatch = new AsyncLocalStorage<Decision<AccountTurnDispatch>>();
@@ -59,12 +65,18 @@ export function createGuestTurnContext(input: {
   async function read<T extends AccountTurnDispatch>(
     agent: Agent,
     caller: AbortSignal,
-    load: (id: string, active: AbortSignal) => Promise<T>,
-  ): Promise<Decision<T>> {
-    const active = AbortSignal.any([caller, input.lifetime]);
+    load: (id: string, active: AbortSignal) => Promise<T | undefined>,
+    owner?: AbortSignal,
+  ): Promise<Decision<T> | undefined> {
+    const active = AbortSignal.any(
+      owner ? [caller, input.lifetime, owner] : [caller, input.lifetime],
+    );
     active.throwIfAborted();
     const session = agent.session;
     const value = await load(session.id, active);
+    active.throwIfAborted();
+    if (agent.session !== session) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    if (!value) return;
     const decision = { agent, session, caller, active, value, live: true };
     assertDecision(decision, agent);
     return decision;
@@ -74,6 +86,7 @@ export function createGuestTurnContext(input: {
     async withPrep<T>(
       context: Assembly,
       assemble: (model?: ModelRoute) => Promise<T>,
+      owner?: AbortSignal,
     ) {
       const { agent, scope, signal } = context;
       if (!agent || scope !== agent || !signal || !input.eligible(agent))
@@ -83,7 +96,8 @@ export function createGuestTurnContext(input: {
         assertAssembly(enclosing, context);
         return assemble(enclosing.value.modelRoute);
       }
-      const outcome = await read(agent, signal, input.readPrep);
+      const outcome = await read(agent, signal, input.readPrep, owner);
+      if (!outcome) return assemble();
       prep.set(context, outcome);
       try {
         const result = await assemble(outcome.value.modelRoute);
@@ -104,9 +118,11 @@ export function createGuestTurnContext(input: {
       agent: Agent,
       signal: AbortSignal,
       run: (model?: ModelRoute) => Promise<T>,
+      owner?: AbortSignal,
     ) {
       if (!input.eligible(agent)) return run();
-      const outcome = await read(agent, signal, input.readDispatch);
+      const outcome = await read(agent, signal, input.readDispatch, owner);
+      if (!outcome) return run();
       try {
         const result = await dispatch.run(outcome, () =>
           run(outcome.value.modelRoute),

@@ -740,9 +740,15 @@ suite('production account idle ownership', () => {
 
         const previousAdapter = entry.adapter;
         entry.adapter = {
+          origin: 'http://127.0.0.1',
+          capability: 'fixture',
           provider: 'openai-codex',
           model: 'gpt-6.2-sol',
-          modelInfo: {},
+          modelInfo: {
+            provider: 'openai-codex',
+            id: 'gpt-6.2-sol',
+            name: 'gpt-6.2-sol',
+          },
           accountModelSelection: { connectionId: randomUUID() },
           vocationalTools: [
             {
@@ -753,7 +759,7 @@ suite('production account idle ownership', () => {
               parameters: {},
             },
           ],
-        } as NonNullable<Entry['adapter']>;
+        };
         try {
           for (const [command, relation] of [
             ['read-turn-prep', 'allrice_d_entry_account_model_selections'],
@@ -768,7 +774,15 @@ suite('production account idle ownership', () => {
                 (error: unknown) => error,
               );
               try {
-                const backend = await blockedBackend(blocked);
+                const backend = await Promise.race([
+                  blockedBackend(blocked),
+                  pending.then((error) => {
+                    throw Error(
+                      `${command} ended before blocking on ${relation}`,
+                      { cause: error },
+                    );
+                  }),
+                ]);
                 caller.abort(cancelled);
                 await expect(pending).resolves.toBe(cancelled);
                 // The lock stays held until the exact projection backend exits.

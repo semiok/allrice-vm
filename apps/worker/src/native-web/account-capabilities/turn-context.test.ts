@@ -37,8 +37,12 @@ function fixture() {
     },
     brandMediaGrant: { grant: null },
   };
-  const readPrep = vi.fn(async (_id: string, _signal: AbortSignal) => value);
-  const readDispatch = vi.fn(async (_id: string, _signal: AbortSignal) => ({
+  const readPrep = vi.fn<
+    (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
+  >(async () => value);
+  const readDispatch = vi.fn<
+    (id: string, signal: AbortSignal) => Promise<AccountTurnPrep>
+  >(async () => ({
     ...value,
     modelRoute: { ...value.modelRoute!, model: 'changed' },
   }));
@@ -117,6 +121,50 @@ it('refuses to commit a preparation after the lifetime changes inside assembly',
     }),
   ).rejects.toBe(reason);
   expect(f.authority.prepFor(f.context)).toBeUndefined();
+});
+
+it.each(['prep', 'dispatch'] as const)(
+  'cancels the in-flight %s when only the managed model owner retires',
+  async (phase) => {
+    const f = fixture();
+    const owner = new AbortController();
+    const reason = Error('managed model owner retired');
+    const reader = phase === 'prep' ? f.readPrep : f.readDispatch;
+    reader.mockImplementationOnce(
+      async (_id, active) =>
+        new Promise<never>((_, reject) =>
+          active.addEventListener('abort', () => reject(active.reason), {
+            once: true,
+          }),
+        ),
+    );
+    const resume = vi.fn();
+    const pending =
+      phase === 'prep'
+        ? f.authority.withPrep(f.context, resume, owner.signal)
+        : f.authority.withDispatch(
+            f.agent,
+            f.turn.signal,
+            resume,
+            owner.signal,
+          );
+    expect(reader).toHaveBeenCalledOnce();
+    owner.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(resume).not.toHaveBeenCalled();
+    expect(f.turn.signal.aborted).toBe(false);
+    expect(f.lifetime.signal.aborted).toBe(false);
+  },
+);
+
+it('uses the independent assembly reads if the prep has no optional projection', async () => {
+  const f = fixture();
+  f.readPrep.mockResolvedValueOnce(undefined);
+  await f.authority.withPrep(f.context, async (route) => {
+    expect(route).toBeUndefined();
+    expect(f.authority.prepFor(f.context)).toBeUndefined();
+  });
+  expect(f.readPrep).toHaveBeenCalledOnce();
 });
 
 it('refuses to reuse assembly evidence when the same object is assigned a different turn', async () => {

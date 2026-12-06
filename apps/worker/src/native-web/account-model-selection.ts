@@ -197,12 +197,16 @@ export async function resolveAccountModelRoute(
   maintenance = false,
   sql?: ModelQuery,
 ) {
-  const [authorized, saved] = await Promise.all([
+  const [models, selection] = await Promise.allSettled([
     readAuthorizedAccountModels(target, option, sql),
     maintenance && preferred.provider !== ACCOUNT_OPENAI_SOL_HIGH.provider
       ? null
       : readDEntryAccountModelSelection(target, sql),
   ]);
+  if (models.status === 'rejected') throw models.reason;
+  if (selection.status === 'rejected') throw selection.reason;
+  const authorized = models.value;
+  const saved = selection.value;
   const pool = maintenance
     ? authorized
     : ordinaryModels(authorized, selectableAccountModels(authorized));

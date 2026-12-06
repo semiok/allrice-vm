@@ -33,9 +33,14 @@ import {
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
 } from '@allrice/database';
-import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PersonVmError,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import { readAccountModelForRoot } from '../account-model-selection.js';
+import { accountTurnPrepFallback } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -47,6 +52,7 @@ import {
 import {
   currentOrigin,
   hasActiveDelegation,
+  prepareAccountGuestVocationalRead,
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
@@ -57,7 +63,10 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
-import { readAccountTurnContext } from './turn-context.js';
+import {
+  AccountTurnPrepUnavailable,
+  readAccountTurnContext,
+} from './turn-context.js';
 import {
   streamAccountToolGrants,
   touchAccountToolGrants,
@@ -255,13 +264,26 @@ export function createAccountHostCapabilityHandler(
         active,
       ).catch((error: unknown) => {
         if (error instanceof DEntryA2WriteFrozenError) return null;
+        if (error instanceof AccountTurnPrepUnavailable)
+          return accountTurnPrepFallback;
         logGuestReadFailure('projection', error, active);
         throw guestReadFailure(error);
       });
       await verify(active);
+      entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
+      if (entries.get(personId) !== entry || entry.job !== job) throw denied();
       if (!value) {
         sendAccountGuestWriteFrozen(response);
+        return;
+      }
+      if (value === accountTurnPrepFallback) {
+        response
+          .writeHead(503, {
+            'x-allrice-account-retry': accountTurnPrepFallback,
+            'cache-control': 'no-store',
+          })
+          .end();
         return;
       }
       touchAccountToolGrants(entry, id);
@@ -282,13 +304,31 @@ export function createAccountHostCapabilityHandler(
           shortRead: true,
         });
         stage = 'projection';
-        const result = await readAccountGuestSession({
+        const wanted = {
           session: origin.binding,
           request: body.args,
           adapter: entry.adapter,
           requestId: context.requestId,
           signal: checking,
-        }).catch((error: unknown) => {
+        };
+        const read = async () => {
+          if (!body.args.vocational) return readAccountGuestSession(wanted);
+          const readVocational = await prepareAccountGuestVocationalRead(
+            entry.adapter,
+            checking,
+          );
+          return withDatabaseShortRead(
+            checking,
+            (tx, signal) =>
+              readAccountGuestSession(
+                { ...wanted, signal, readVocational },
+                tx,
+              ),
+            undefined,
+            { repeatableRead: true },
+          );
+        };
+        const result = await read().catch((error: unknown) => {
           if (error instanceof DEntryA2WriteFrozenError) return null;
           if (error !== checking.reason) projectionFailure = error;
           throw error;
@@ -319,10 +359,16 @@ export function createAccountHostCapabilityHandler(
     if (body.command === 'read-brand-media-grant') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
-      const value = await getDatabase().begin((tx) =>
-        readGuestBrandMediaGrant(tx, origin.binding),
+      const value = await withLinkedAbortSignal(
+        [active, entry.stop.signal],
+        (checking) =>
+          withDatabaseShortRead(checking, (tx) =>
+            readGuestBrandMediaGrant(tx, origin.binding),
+          ),
       );
       await verify(active);
+      entry.stop.signal.throwIfAborted();
+      active.throwIfAborted();
       response.writeHead(200, {
         'content-type': 'application/json',
         'cache-control': 'no-store',

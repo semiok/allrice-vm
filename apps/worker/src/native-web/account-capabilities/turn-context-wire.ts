@@ -2,6 +2,8 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { z as Zod } from 'zod';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 
+export const accountTurnPrepFallback = 'turn-prep-fallback';
+
 export function accountTurnContextCommands(z: typeof Zod) {
   const id = z.string().min(1).max(256);
   return [

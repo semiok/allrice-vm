@@ -23,7 +23,10 @@ import {
 } from '../account-delegation-wire.js';
 import { nativeDelegationIssuer } from './native-proof.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
-import { accountTurnContextReceipts } from './turn-context-wire.js';
+import {
+  accountTurnContextReceipts,
+  accountTurnPrepFallback,
+} from './turn-context-wire.js';
 import {
   accountTeamResultMeta,
   accountTeamToolHistory,
@@ -97,24 +100,50 @@ export function createAccountGuestTurnReader(
     caller: AbortSignal,
     schema: Zod.ZodType<T>,
   ) {
-    const active = AbortSignal.any([caller, AbortSignal.timeout(3_000)]);
+    let retried = false;
     for (;;) {
-      const response = await postAccountGuestControl(
-        config,
-        command,
-        args,
-        active,
-      );
-      if (response.ok) {
-        const value = schema.parse(await response.json());
-        active.throwIfAborted();
-        return value;
+      try {
+        const response = await postAccountGuestControl(
+          config,
+          command,
+          args,
+          caller,
+        );
+        if (response.ok) {
+          const value = schema.parse(await response.json());
+          caller.throwIfAborted();
+          return value;
+        }
+        await response.body?.cancel().catch(() => {});
+        caller.throwIfAborted();
+        if (isAccountGuestWriteFrozen(response)) {
+          await waitForAccountGuestControlRetry(caller);
+          continue;
+        }
+        if (
+          command === 'read-turn-prep' &&
+          response.status === 503 &&
+          response.headers.get('x-allrice-account-retry') ===
+            accountTurnPrepFallback
+        )
+          return undefined;
+        if (response.status === 502) {
+          if (!retried) {
+            retried = true;
+            continue;
+          }
+          // An unavailable optional projection cannot disable native chat.
+          // Re-enter the original independent authority reads without a prep.
+          if (command === 'read-turn-prep') return undefined;
+        }
+        if (response.status >= 500)
+          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      } catch (error) {
+        caller.throwIfAborted();
+        if (retried || !accountGuestReadTransportFailed(error)) throw error;
+        retried = true;
       }
-      const frozen = isAccountGuestWriteFrozen(response);
-      await response.body?.cancel();
-      active.throwIfAborted();
-      if (!frozen) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-      await waitForAccountGuestControlRetry(active);
     }
   }
   return {
