@@ -66,6 +66,7 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
     scope: DEntryPrincipalControlScope,
     observer: NativePromptObservation,
     markInboxAccepted: () => void,
+    beginInboxOffer: (active: AbortSignal) => AbortSignal,
   ) => Promise<T>,
   preparationSignal = signal,
 ): Promise<T> {
@@ -73,14 +74,12 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
   if (!adapterId || issue.access !== 'execute')
     throw new PersonVmError('AUTHORIZATION_DENIED');
   signal.throwIfAborted();
+  preparationSignal.throwIfAborted();
   const activity = owner.acquirePrincipal(issue, owner.revoked, context);
   let observer: NativePromptObservation | undefined;
+  let offered = false;
   let accepted = false;
   try {
-    const scope = await waitForPromptFact(
-      activity.run(owner.revoked),
-      preparationSignal,
-    );
     observer = owner.observeAccountPrompt(
       {
         adapterId,
@@ -95,11 +94,43 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
       features.memory,
       features.vocational,
     );
-    await waitForPromptFact(observer.ready, preparationSignal);
+    // The observer registers the exact occurrence independently of the
+    // principal scope. The inbox needs both before it can accept a prompt.
+    const observerLost = new AbortController();
+    void observer.settled.then(
+      () => {
+        if (!offered) observerLost.abort(new PersonVmError('PROVIDER_FAILED'));
+      },
+      (cause: unknown) => {
+        if (!accepted)
+          observerLost.abort(new PersonVmError('PROVIDER_FAILED', { cause }));
+      },
+    );
+    const preparing = AbortSignal.any([preparationSignal, observerLost.signal]);
+    const ready = Promise.all([
+      Promise.resolve().then(() => {
+        preparing.throwIfAborted();
+        return activity.run(owner.revoked);
+      }),
+      observer.ready,
+    ]);
+    void ready.catch(() => {});
+    const [scope] = await waitForPromptFact(ready, preparing);
+    preparing.throwIfAborted();
     signal.throwIfAborted();
-    const receipt = await send(scope, observer, () => {
-      accepted = true;
-    });
+    const receipt = await send(
+      scope,
+      observer,
+      () => {
+        accepted = true;
+      },
+      (active) => {
+        const offering = AbortSignal.any([active, observerLost.signal]);
+        offering.throwIfAborted();
+        offered = true;
+        return offering;
+      },
+    );
     accepted = true;
     return receipt;
   } finally {

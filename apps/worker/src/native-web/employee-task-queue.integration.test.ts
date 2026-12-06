@@ -4207,9 +4207,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
     expect(restored.sessions).toEqual([]);
 
+    const prepared = await authority.prepareDispatch(
+      f.context,
+      f.initial,
+      target,
+      binding.nativeSessionId,
+      signal,
+    );
     const replacement = await f.takeover(true);
     expect(replacement.generation).not.toBe(f.initial.generation);
+    expect(replacement.instanceId).toBe(f.initial.instanceId);
+    expect(replacement.leaseEpoch).toBe(f.initial.leaseEpoch);
     const deliver = vi.fn(async () => 'native ACK');
+    await expect(prepared.withInboxAuthority(deliver)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_HOST_FENCE',
+    );
     await expect(
       authority.dispatch(
         f.context,
