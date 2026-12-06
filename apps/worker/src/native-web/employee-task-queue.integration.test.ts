@@ -5133,6 +5133,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const getDatabase = vi.mocked(database.getDatabase);
       const response = vi.fn(async () => {});
       const gateway = await openModelInboxGateway(model, response);
+      const proofs = createPostgresShortReadPool(pool.options, {
+        max: 4,
+        retain: true,
+      });
+      const shortRead: NonNullable<typeof pool.shortRead> = (
+        active,
+        read,
+        options,
+      ) => proofs.read(active, read, undefined, options);
+      Object.assign(pool, { shortRead });
       const sendReturn = async (
         block: () => Promise<void>,
         active: AbortSignal,
@@ -5205,7 +5215,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await gateway.close();
         } finally {
           getDatabase.mockReturnValue(db);
-          await pool.end({ timeout: 0 });
+          try {
+            await proofs.close();
+          } finally {
+            await pool.end({ timeout: 0 });
+          }
         }
       }
       return;
