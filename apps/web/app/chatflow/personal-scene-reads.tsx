@@ -21,6 +21,7 @@ type Props = {
   instanceId: string;
   workspaceId: string;
   headers: Record<string, string>;
+  onAuthenticationRequired?: () => void;
 };
 type Catalog = ReturnType<typeof PersonalSceneSkillCatalogSchema.parse>;
 type Resource = ReturnType<typeof PersonalSceneSkillResourceSchema.parse>;
@@ -105,6 +106,7 @@ function ReadPanel(props: Props) {
       (![401, 403, 404].includes(cause.status) && !isArchivedInstance(cause))
     )
       return;
+    if (cause.status === 401) props.onAuthenticationRequired?.();
     clearPrivatePreview();
     // Current content can be withdrawn while the owner still has audit access.
     // A denial of the audit scope or session invalidates both metadata requests.

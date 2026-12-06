@@ -88,18 +88,13 @@ function ChangeStatus({
     'pending' | 'saved' | 'done' | 'failed' | 'read-failed' | undefined;
   if (readFailed) phase = 'read-failed';
   else if (change) {
-    if (batchPending && change.confirmed && change.enabled !== checked)
-      phase = 'saved';
-    else if (
-      change.confirmed === undefined ||
-      (reading &&
-        !change.confirmed &&
-        (unconfirmed || change.enabled !== checked))
-    )
-      phase = 'pending';
-    else if (unconfirmed || (!change.confirmed && change.enabled !== checked))
+    const matches = change.enabled === checked;
+    if (change.confirmed === undefined) phase = 'pending';
+    else if (unconfirmed || (!change.confirmed && (reading || !matches)))
       phase = 'failed';
-    else if (change.enabled === checked) phase = 'done';
+    else if (change.confirmed && !matches && (batchPending || reading))
+      phase = 'saved';
+    else if (matches) phase = 'done';
   }
   const message =
     phase &&

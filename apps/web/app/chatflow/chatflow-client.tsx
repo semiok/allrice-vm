@@ -486,6 +486,11 @@ export function ChatFlowClient({
       : undefined;
   const currentSettingsScope = useRef(settingsScope);
   currentSettingsScope.current = settingsScope;
+  const requireEmployeeSignIn = useCallback(() => {
+    if (currentSettingsScope.current !== settingsScope) return;
+    memoryDrafts.requireSignIn();
+    requireChatflowSignIn();
+  }, [memoryDrafts, settingsScope]);
   const imageScope = `${settingsScope}/${activeId}`;
   const messageImages = useMemo(
     () => ({
@@ -3893,11 +3898,7 @@ export function ChatFlowClient({
         onCreateScene={() => openEmployeeScene()}
         onPrepare={prepareEmployeeDraft}
         onProfileUpdated={registerEmployeeInstance}
-        onAuthenticationRequired={() => {
-          if (currentSettingsScope.current !== settingsScope) return;
-          memoryDrafts.requireSignIn();
-          requireChatflowSignIn();
-        }}
+        onAuthenticationRequired={requireEmployeeSignIn}
         onOpenMemory={(instanceId) => {
           if (instanceId !== detailsAssignmentId) return;
           requestWorkbenchModule('experience', {

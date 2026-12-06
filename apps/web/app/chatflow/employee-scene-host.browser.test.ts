@@ -3423,6 +3423,45 @@ suite('U1 mounted employee Workflow host', () => {
     });
   });
 
+  it('requires sign-in if the historical employee Workflow audit receives a 401', async () => {
+    await inFixture({ session: true }, async (f) => {
+      const instance = `**/api/v1/employee-instances/${id(17)}`;
+      await f.page.route(`${instance}/content?*`, (route) =>
+        route.fulfill({
+          status: 403,
+          json: { error: { code: 'AUTHORIZATION_DENIED' } },
+        }),
+      );
+      await f.page.route(`${instance}/scene-skills/reads?*`, (route) =>
+        route.fulfill({
+          status: 401,
+          json: { error: { code: 'AUTHENTICATION_REQUIRED' } },
+        }),
+      );
+      await f.page.route(/\/login\?/, (route) =>
+        route.fulfill({ body: '登录' }),
+      );
+      await f.page
+        .getByRole('button', { name: '查看流程哥详情', exact: true })
+        .click();
+      const historical = f.page.getByRole('dialog', {
+        name: '流程哥员工详情',
+        exact: true,
+      });
+      await Promise.all([
+        f.page.waitForURL(
+          (url) =>
+            url.pathname === '/login' &&
+            url.searchParams.get('next') === '/chatflow',
+        ),
+        historical
+          .getByText('本人 Workflow · 目录与读取记录', { exact: true })
+          .click(),
+      ]);
+      expect(f.state.writes).toEqual([]);
+    });
+  });
+
   it('employee details and top directory share one catalog, return to the viewed employee, and prepare that exact employee draft', async () => {
     await inFixture({ session: true }, async (f) => {
       const input = f.page.getByRole('textbox', {
