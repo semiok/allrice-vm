@@ -475,6 +475,31 @@ function connectionFailure(code: string, syscall: string) {
   });
 }
 
+it('lets a fixed-model turn wait for its binding past the model-selection budget', async () => {
+  vi.useFakeTimers();
+  const send = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        setTimeout(
+          () => resolve(Response.json(accountTurnBindingPending)),
+          3_500,
+        );
+      }),
+  );
+  try {
+    const caller = new AbortController();
+    const reader = createAccountGuestTurnReader(accountReverse, z);
+    const read = reader.readDispatch('session', caller.signal);
+    await vi.advanceTimersByTimeAsync(3_500);
+    await expect(read).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+  } finally {
+    send.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it('retries only one confirmed TCP refusal before a dispatch was sent', async () => {
   const send = vi.spyOn(globalThis, 'fetch');
   const refused = connectionFailure('ECONNREFUSED', 'connect');

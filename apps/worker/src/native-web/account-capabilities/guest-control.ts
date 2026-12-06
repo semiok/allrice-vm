@@ -106,14 +106,20 @@ export function createAccountGuestTurnReader(
   ) {
     // The model budget starts before sending and includes the one allowed
     // connect retry, headers and receipt decoding.
-    const deadline = new AbortController();
+    const deadline = model ? new AbortController() : undefined;
     const timeout = Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-    const expiresAt = performance.now() + accountModelReadTimeoutMs;
-    const timer = setTimeout(
-      () => deadline.abort(timeout),
-      accountModelReadTimeoutMs,
-    ).unref();
-    const active = AbortSignal.any([caller, deadline.signal]);
+    const expiresAt = deadline
+      ? performance.now() + accountModelReadTimeoutMs
+      : Number.POSITIVE_INFINITY;
+    const timer = deadline
+      ? setTimeout(
+          () => deadline.abort(timeout),
+          accountModelReadTimeoutMs,
+        ).unref()
+      : undefined;
+    const active = deadline
+      ? AbortSignal.any([caller, deadline.signal])
+      : caller;
     const send = () => {
       active.throwIfAborted();
       if (performance.now() >= expiresAt) throw timeout;

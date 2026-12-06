@@ -104,7 +104,6 @@ export function readAccountModelForGuest(
   adapter: NativeWebModelAdapter | undefined,
   signal: AbortSignal,
   verifyRetry: (signal: AbortSignal) => Promise<void>,
-  verifyBinding?: Parameters<typeof withDatabaseShortRead<unknown>>[1],
 ) {
   if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
     return null;
@@ -117,11 +116,9 @@ export function readAccountModelForGuest(
         async () => {
           if (attempted) await verifyRetry(active);
           attempted = true;
-          return withDatabaseShortRead(active, async (tx, checking) => {
-            const result = await readAccountModelForRoot(binding, adapter, tx);
-            await verifyBinding?.(tx, checking);
-            return result;
-          });
+          return withDatabaseShortRead(active, (tx) =>
+            readAccountModelForRoot(binding, adapter, tx),
+          );
         },
         (error) =>
           !accountVmShortReadPoolBusy(error) &&

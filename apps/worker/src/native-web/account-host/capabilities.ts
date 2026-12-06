@@ -29,6 +29,7 @@ import {
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
   waitForDEntryAccountRead,
+  withDatabaseShortRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -37,7 +38,10 @@ import {
   PersonVmError,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
-import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
+import {
+  accountAuthorityTemporarilyUnavailable,
+  awaitAccountVmShortRead,
+} from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountTurnBindingPending,
   accountTurnPrepFallback,
@@ -271,7 +275,9 @@ export function createAccountHostCapabilityHandler(
               context.requestId,
               checking,
               assertCurrent,
-            ).catch((error: unknown): typeof accountTurnPrepFallback => {
+            ).catch((error: unknown): typeof accountTurnPrepFallback | null => {
+              if (preparing && error instanceof DEntryA2WriteFrozenError)
+                return null;
               if (preparing && error instanceof AccountTurnPrepUnavailable)
                 return accountTurnPrepFallback;
               throw error;
@@ -280,6 +286,27 @@ export function createAccountHostCapabilityHandler(
             ? null
             : accountTurnBindingPending;
         await assertCurrent(checking);
+        if (
+          origin &&
+          projection &&
+          projection !== accountTurnPrepFallback &&
+          !('status' in projection)
+        ) {
+          try {
+            // Open a fresh snapshot after the model and final Host reads.
+            // A configured repeatable-read default cannot retain old A2.
+            await withDatabaseShortRead(checking, (tx) =>
+              assertDEntryA2WriteOpen(tx, origin.binding),
+            );
+          } catch (error) {
+            if (!preparing) throw error;
+            const frozen = error instanceof DEntryA2WriteFrozenError;
+            if (!frozen && !accountAuthorityTemporarilyUnavailable(error))
+              throw error;
+            await assertCurrent(checking);
+            return frozen ? null : accountTurnPrepFallback;
+          }
+        }
         return projection;
       };
       const value = await withLinkedAbortSignal(
@@ -361,7 +388,7 @@ export function createAccountHostCapabilityHandler(
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
       const binding = origin.binding;
-      const value = await getDatabase().begin((tx) =>
+      const value = await withDatabaseShortRead(active, (tx) =>
         readGuestBrandMediaGrant(tx, binding),
       );
       await verify(active);
@@ -775,6 +802,12 @@ export function createAccountHostCapabilityHandler(
           throw denied();
       };
       assertBinding(origin);
+      const assertA2 = (signal: AbortSignal) =>
+        value.parentNativeSessionId === null
+          ? withDatabaseShortRead(signal, (tx) =>
+              assertDEntryA2WriteOpen(tx, value),
+            )
+          : undefined;
       const selected = await readAccountModelForGuest(
         value,
         entry.adapter,
@@ -782,14 +815,11 @@ export function createAccountHostCapabilityHandler(
         async (active) => {
           await verify(active, true);
           assertBinding(await currentOrigin(entry, id, active));
-        },
-        async (tx, active) => {
-          assertBinding(
-            await currentOrigin(entry, id, active, { transaction: tx }),
-          );
+          await assertA2(active);
         },
       );
       await verify(checking, true);
+      await assertA2(checking);
       checking.throwIfAborted();
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify(selected));

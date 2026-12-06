@@ -217,7 +217,9 @@ export function createAccountHostReverseService(
           pluginGrantRead ||
           sessionRead ||
           body.command === 'watch-tool-grants';
-        const modelRead = body.command === 'read-model';
+        const shortProjection =
+          body.command === 'read-model' ||
+          body.command === 'read-brand-media-grant';
         function logGuestReadFailure(
           stage:
             | 'exact-host'
@@ -335,7 +337,7 @@ export function createAccountHostReverseService(
               throw guestReadFailure(error);
             });
           }
-          if (modelRead && !delivering) {
+          if (shortProjection && !delivering) {
             using checkingLink = createLinkedAbortSignal([
               active,
               entry.stop.signal,
@@ -348,7 +350,7 @@ export function createAccountHostReverseService(
             );
           }
           if (!finishing)
-            return modelRead
+            return shortProjection
               ? assertExact(entry, active, true, undefined, { shortRead: true })
               : assertExact(entry, active, true);
           // Receipt-only access survives business freeze and Host retirement
@@ -395,7 +397,7 @@ export function createAccountHostReverseService(
               ? waitForDEntryAccountRead(found, reading)
               : found;
           }
-          if (modelRead) {
+          if (shortProjection) {
             using checkingLink = createLinkedAbortSignal([
               signal,
               entry.stop.signal,

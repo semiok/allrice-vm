@@ -940,8 +940,15 @@ suite('production account idle ownership', () => {
             );
             void reading.catch(() => {});
             try {
-              await blockedBackend(blocked, 'model selection before A2 revoke');
+              const first = await blockedBackend(
+                blocked,
+                'model selection before A2 revoke',
+              );
               await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              expect(await blocked()).toContainEqual({
+                pid: first.pid,
+                started: first.started,
+              });
               // The first model statement succeeds after the lock is freed.
               // No model retry is needed to discover the changed A2 root.
               release();
@@ -957,6 +964,7 @@ suite('production account idle ownership', () => {
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
             ['read-model', 'allrice_d_entry_account_model_selections'],
             ['read-session', 'allrice_d_entry_a2_revocation_freezes'],
+            ['read-brand-media-grant', 'allrice_employee_versions'],
             ['read-turn-prep', 'allrice_audit_events'],
             ['read-turn-prep', 'allrice_personal_skill_bindings'],
           ] as const) {

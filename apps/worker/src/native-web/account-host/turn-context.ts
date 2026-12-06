@@ -153,21 +153,20 @@ export function readAccountTurnContext(
           ? null
           : accountTurnBindingPending;
 
+      const verifyBeforeModelRetry = async (signal: AbortSignal) => {
+        await verifyModelRetry(signal);
+        await withDatabaseShortRead(signal, readBinding);
+      };
+      const model = body.args.model
+        ? readAccountModelForGuest(
+            binding,
+            adapter,
+            active,
+            verifyBeforeModelRetry,
+          )
+        : null;
       if (body.command === 'read-turn-dispatch') {
-        const modelRoute = body.args.model
-          ? await readAccountModelForGuest(
-              binding,
-              adapter,
-              active,
-              async (signal) => {
-                await verifyModelRetry(signal);
-                await withDatabaseShortRead(signal, readBinding);
-              },
-              // The first successful model read can have waited on SQL.
-              // Recheck A2 after selection, with a fresh statement snapshot.
-              readBinding,
-            )
-          : null;
+        const modelRoute = await model;
         active.throwIfAborted();
         return { sessionBinding, modelRoute };
       }
@@ -175,16 +174,7 @@ export function readAccountTurnContext(
       // Begin each domain's projection only once A2 is ready.
       const reads = [
         readPreparedVocational(binding, adapter, requestId, active),
-        Promise.resolve(
-          body.args.model
-            ? readAccountModelForGuest(
-                binding,
-                adapter,
-                active,
-                verifyModelRetry,
-              )
-            : null,
-        ).catch((error: unknown) => {
+        Promise.resolve(model).catch((error: unknown) => {
           active.throwIfAborted();
           if (
             error instanceof AccountModelReadTimeout ||
@@ -203,10 +193,12 @@ export function readAccountTurnContext(
       ] as const;
       try {
         const [vocational, modelRoute, grant] = await Promise.all(reads);
-        const current = await withDatabaseShortRead(active, readBinding);
         active.throwIfAborted();
         return {
-          sessionBinding: { ...current, ...(vocational && { vocational }) },
+          sessionBinding: {
+            ...sessionBinding,
+            ...(vocational && { vocational }),
+          },
           modelRoute,
           brandMediaGrant: grant === projectionUnavailable ? null : grant,
         };
