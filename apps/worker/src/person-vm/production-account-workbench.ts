@@ -19,6 +19,7 @@ import {
   PersonVmAccountAttestationFailed,
   PersonVmError,
   PersonVmHostCapacityUnavailable,
+  PostgresPersonVmStore,
   type PersonVmBinding,
   type PersonVmService,
   type PersonVmStore,
@@ -168,7 +169,7 @@ export function createProductionAccountWorkbench(input: {
     assertAuthority: (signal: AbortSignal) => Promise<void>,
     retainedOnly?: true,
   ) {
-    const row = await input.vm.store.read(context.actor.id);
+    const row = await input.vm.store.read(context.actor.id, signal);
     if (row && row.organizationId !== context.organizationId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
     const restoreEgress = input.restoreEgress;
@@ -327,7 +328,9 @@ export function createProductionAccountWorkbench(input: {
         )
           throw error;
       }
-      const predecessor = await input.vm.store.read(identity.personId);
+      const predecessor = await PostgresPersonVmStore.withDedicatedReads(() =>
+        input.vm.store.read(identity.personId, signal),
+      );
       const host = await input.store.read(identity.personId);
       if (
         !predecessor?.instanceId ||

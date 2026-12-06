@@ -2171,7 +2171,7 @@ export class PersonVmService
         selectedEmployee && { employee: selectedEmployee, editor, firstDisk },
         foregroundOpen,
       );
-    const row = await this.options.store.read(identity.personId);
+    const row = await this.options.store.read(identity.personId, signal);
     if (row) this.checkOrganization(row, identity.organizationId);
     const takeover = this.upgradePrewarms.get(identity.personId);
     if (takeover) {
@@ -2201,7 +2201,10 @@ export class PersonVmService
         exact?.vmId === target.vmId &&
         exact.leaseEpoch === target.leaseEpoch
       ) {
-        const current = await this.options.store.read(identity.personId);
+        const current = await this.options.store.read(
+          identity.personId,
+          signal,
+        );
         const joinedTarget = { ...target, instanceId: exact.instanceId };
         this.assertPrewarmTarget(current, joinedTarget);
         if (
@@ -2770,7 +2773,7 @@ export class PersonVmService
       const state = await this.options.native.status(binding, signal);
       if (state !== 'stopped' && state !== 'absent') return false;
     } else if (this.options.store instanceof PostgresPersonVmStore) {
-      const row = await this.options.store.read(binding.personId);
+      const row = await this.readPhysicalStopSnapshot(binding.personId, signal);
       if (row?.phase === 'stopped' && row.leaseOwner && !row.egressReceipt) {
         await authorize(signal);
         await this.releaseJoinedMaintenanceStopLease(binding, signal);
@@ -2846,7 +2849,7 @@ export class PersonVmService
     signal: AbortSignal,
   ) {
     signal.throwIfAborted();
-    const row = await this.options.store.read(binding.personId);
+    const row = await this.readPhysicalStopSnapshot(binding.personId, signal);
     signal.throwIfAborted();
     if (!row || row.organizationId !== binding.organizationId)
       throw new PersonVmError('LEASE_LOST');
@@ -2991,7 +2994,10 @@ export class PersonVmService
           if (!host) return;
           await host.recoverJoinedPermits(identity.personId, signal, true);
           if (!host.hasStoppedRosterRecovery(identity.personId)) return;
-          const row = await this.options.store.read(identity.personId);
+          const row = await this.readPhysicalStopSnapshot(
+            identity.personId,
+            signal,
+          );
           if (
             !row?.instanceId ||
             row.organizationId !== identity.organizationId
@@ -3304,7 +3310,7 @@ export class PersonVmService
     return store
       .releaseJoinedMaintenanceStopLease(binding, signal)
       .catch(async (error: unknown) => {
-        const current = await store.read(binding.personId);
+        const current = await this.readPhysicalStopSnapshot(binding.personId);
         if (
           !current?.instanceId ||
           !sameVmBinding(bindingOf(current), binding) ||
@@ -3315,6 +3321,11 @@ export class PersonVmService
           throw error;
         return true;
       });
+  }
+  private readPhysicalStopSnapshot(personId: string, signal?: AbortSignal) {
+    return PostgresPersonVmStore.withDedicatedReads(() =>
+      this.options.store.read(personId, signal),
+    );
   }
   async stopRunningForUpgrade(
     binding: PersonVmBinding,
@@ -3335,8 +3346,10 @@ export class PersonVmService
       signal,
       true,
     );
-    const store = this.options.store;
-    const snapshot = await store.read(binding.personId);
+    const snapshot = await this.readPhysicalStopSnapshot(
+      binding.personId,
+      signal,
+    );
     if (!snapshot?.instanceId || !sameVmBinding(bindingOf(snapshot), binding))
       throw new PersonVmError('LEASE_LOST');
     if (
@@ -3877,13 +3890,15 @@ export class PersonVmService
     if (this.admissionHost) {
       const identity = await this.identity(context, 'stop', signal);
       const row = this.required(
-        await this.options.store.read(identity.personId),
+        await this.options.store.read(identity.personId, signal),
       );
       this.checkOrganization(row, identity.organizationId);
       if (row.phase === 'running') {
         await this.admissionHost.reconcileIdle(context, bindingOf(row), signal);
         return view(
-          this.required(await this.options.store.read(identity.personId)),
+          this.required(
+            await this.readPhysicalStopSnapshot(identity.personId, signal),
+          ),
         );
       }
     }
@@ -4103,7 +4118,9 @@ export class PersonVmService
     if (!(store instanceof PostgresPersonVmStore)) return false;
     const attempt = await store.idleStopReceipt(binding);
     if (!attempt) return false;
-    const persisted = this.required(await store.read(binding.personId));
+    const persisted = this.required(
+      await this.readPhysicalStopSnapshot(binding.personId, signal),
+    );
     if (!persisted.instanceId || !sameVmBinding(bindingOf(persisted), binding))
       throw new PersonVmError('LEASE_LOST');
     if (
@@ -4153,7 +4170,7 @@ export class PersonVmService
   async recoverExpired(context: RequestContext, signal: AbortSignal) {
     const identity = await this.identity(context, 'stop', signal);
     const before = this.required(
-      await this.options.store.read(identity.personId),
+      await this.readPhysicalStopSnapshot(identity.personId, signal),
     );
     this.checkOrganization(before, identity.organizationId);
     let idleStopped: PersonVmBinding | undefined;

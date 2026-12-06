@@ -1942,7 +1942,7 @@ export class PersonVmAdmissionHost
     try {
       candidate = await this.readIdleCandidate(
         binding,
-        await this.options.store.read(binding.personId),
+        await this.options.store.read(binding.personId, signal),
         this.idle.get(binding.personId),
         signal,
         'inspection',
