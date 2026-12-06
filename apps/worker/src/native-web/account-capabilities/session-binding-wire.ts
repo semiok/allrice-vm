@@ -1,1 +1,1 @@
-export { dEntryEmployeeSessionSchemas } from '@allrice/contracts/d-entry-employee-session-wire';
+export { dEntryEmployeeSessionSchemas } from '@allrice/contracts';
