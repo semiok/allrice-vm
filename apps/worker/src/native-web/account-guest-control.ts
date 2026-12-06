@@ -307,8 +307,8 @@ export async function apply(ctx: Context, config: Configuration) {
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         assertNativeEmployeeAgent(ctx, agent, binding);
       },
-      readPrep: (id, signal) =>
-        turnReader.readPrep(id, signal, Boolean(config.brandMedia)),
+      readPrep: (id, signal, caller) =>
+        turnReader.readPrep(id, signal, Boolean(config.brandMedia), caller),
       readDispatch: turnReader.readDispatch,
       async readLegacyBinding(id, signal) {
         const session = await readSession(id, signal);

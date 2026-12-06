@@ -1,6 +1,8 @@
-import { accountTurnModelPhaseHeader } from '../src/native-web/account-capabilities/turn-context-wire.js';
+import { accountTurnClockHeader } from '../src/native-web/account-capabilities/turn-context-wire.js';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { DEntryAccountHostKey } from '@allrice/contracts';
 import {
   createDedicatedDatabase,
@@ -309,20 +311,28 @@ export async function openBrandMediaControlFixture(
         },
       );
       const transportHeaders = Object.fromEntries(
-        [accountTurnModelPhaseHeader, 'x-allrice-account-retry'].flatMap(
-          (name) => {
-            const value = upstream.headers.get(name);
-            return value === null ? [] : [[name, value]];
-          },
-        ),
+        [accountTurnClockHeader, 'x-allrice-account-retry'].flatMap((name) => {
+          const value = upstream.headers.get(name);
+          return value === null ? [] : [[name, value]];
+        }),
       );
-      const body = Buffer.from(await upstream.arrayBuffer());
       response.writeHead(upstream.status, {
         ...transportHeaders,
         'content-type':
           upstream.headers.get('content-type') ?? 'application/json',
       });
-      response.end(body);
+      response.flushHeaders();
+      if (!upstream.body) {
+        response.end();
+        return;
+      }
+      await pipeline(
+        Readable.fromWeb(
+          upstream.body as Parameters<typeof Readable.fromWeb>[0],
+        ),
+        response,
+        { signal: active },
+      );
     },
     async request(
       command:

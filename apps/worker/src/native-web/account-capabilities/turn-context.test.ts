@@ -41,6 +41,13 @@ function fixture() {
     },
     brandMediaGrant: { grant: null },
   };
+  const dispatchValue: AccountTurnDispatch = {
+    sessionBinding: {
+      binding: value.sessionBinding.binding,
+      peerEmployeeIds: value.sessionBinding.peerEmployeeIds,
+    },
+    modelRoute: { ...value.modelRoute!, model: 'changed' },
+  };
   const readPrep = vi.fn<
     (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
   >(async () => value);
@@ -49,10 +56,7 @@ function fixture() {
       id: string,
       signal: AbortSignal,
     ) => Promise<AccountTurnDispatch | undefined>
-  >(async () => ({
-    ...value,
-    modelRoute: { ...value.modelRoute!, model: 'changed' },
-  }));
+  >(async () => dispatchValue);
   const readLegacyBinding = vi.fn(async () => value.sessionBinding.binding);
   const authority = createGuestTurnContext({
     lifetime: lifetime.signal,
@@ -66,6 +70,7 @@ function fixture() {
     agent,
     context,
     value,
+    dispatchValue,
     turn,
     lifetime,
     authority,
@@ -111,7 +116,7 @@ it('reads the dispatch route after native configuration and fences only that req
         ),
       ).toBe(false);
       f.readDispatch.mockResolvedValueOnce({
-        ...f.value,
+        ...f.dispatchValue,
         modelRoute: {
           ...f.value.modelRoute!,
           model: 'selected while configuring',
@@ -202,13 +207,18 @@ it.each(['prep', 'dispatch'] as const)(
     const owner = new AbortController();
     const reason = Error('owner retired after the response');
     const reader = phase === 'prep' ? f.readPrep : f.readDispatch;
-    let deliver!: (value: AccountTurnDispatch) => void;
-    reader.mockImplementationOnce(
-      () =>
-        new Promise<AccountTurnDispatch>((resolve) => {
-          deliver = resolve;
-        }),
-    );
+    let deliver!: () => void;
+    function waitForDelivery<T>(receipt: T) {
+      return new Promise<T>((resolve) => {
+        deliver = () => resolve(receipt);
+      });
+    }
+    if (phase === 'prep')
+      f.readPrep.mockImplementationOnce(() => waitForDelivery(f.value));
+    else
+      f.readDispatch.mockImplementationOnce(() =>
+        waitForDelivery(f.dispatchValue),
+      );
     const publish = vi.fn();
     const pending =
       phase === 'prep'
@@ -221,7 +231,7 @@ it.each(['prep', 'dispatch'] as const)(
             owner.signal,
           );
     await vi.waitFor(() => expect(reader).toHaveBeenCalledOnce());
-    deliver({ ...f.value, modelRoute: f.value.modelRoute ?? null });
+    deliver();
     owner.abort(reason);
     await expect(pending).rejects.toBe(reason);
     expect(publish).not.toHaveBeenCalled();

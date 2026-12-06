@@ -44,7 +44,7 @@ import {
   createAccountModelReadBudget,
 } from '../account-model-selection.js';
 import {
-  accountTurnModelPhaseHeader,
+  accountTurnClockHeader,
   accountTurnPrepFallback,
 } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
@@ -77,6 +77,8 @@ import {
   streamAccountToolGrants,
   touchAccountToolGrants,
 } from './team-lease.js';
+
+const accountTurnClockId = randomUUID();
 
 function sendAccountGuestWriteFrozen(response: ServerResponse) {
   response
@@ -268,11 +270,11 @@ export function createAccountHostCapabilityHandler(
         'content-type': 'application/json',
         'cache-control': 'no-store',
       };
+      const received = accountTurnClockId + ';' + String(Math.ceil(receivedAt));
       const phaseHeaders = () => ({
         ...headers,
-        [accountTurnModelPhaseHeader]: String(
-          Math.floor(performance.now() - receivedAt),
-        ),
+        [accountTurnClockHeader]:
+          received + ';' + String(Math.floor(performance.now())),
       });
       const beginModel = () => {
         if (modelBudget.started()) return;
@@ -340,8 +342,9 @@ export function createAccountHostCapabilityHandler(
       if (value === accountTurnPrepFallback) {
         response
           .writeHead(503, {
+            ...headers,
+            [accountTurnClockHeader]: received,
             'x-allrice-account-retry': accountTurnPrepFallback,
-            'cache-control': 'no-store',
           })
           .end();
         return;
@@ -350,7 +353,14 @@ export function createAccountHostCapabilityHandler(
       if (!modelBudget.started()) {
         const selectionEnabled =
           body.command === 'read-turn-dispatch' && body.args.model;
-        response.writeHead(200, selectionEnabled ? phaseHeaders() : headers);
+        response.writeHead(
+          200,
+          selectionEnabled
+            ? phaseHeaders()
+            : body.command === 'read-turn-prep'
+              ? { ...headers, [accountTurnClockHeader]: received }
+              : headers,
+        );
       }
       response.end(JSON.stringify(value));
       return;

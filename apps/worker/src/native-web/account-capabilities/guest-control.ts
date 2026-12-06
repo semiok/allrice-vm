@@ -27,7 +27,8 @@ import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import {
   accountLegacyTurnProtocol,
   accountTurnContextReceipts,
-  accountTurnModelPhaseHeader,
+  accountTurnClockHeader,
+  parseAccountTurnClock,
   accountTurnPrepFallback,
 } from './turn-context-wire.js';
 import {
@@ -98,11 +99,16 @@ export function createAccountGuestTurnReader(
 ) {
   const receipts = accountTurnContextReceipts(z);
   const model = config.modelSelection === true;
+  const clockSamples = new WeakMap<
+    AbortSignal,
+    { id: string; clock: string; offsetUpper: number }
+  >();
   async function read<T>(
     command: 'read-turn-prep' | 'read-turn-dispatch',
     args: { id: string; brandMedia?: boolean },
     caller: AbortSignal,
     schema: Zod.ZodType<T>,
+    turn?: AbortSignal,
   ): Promise<T | typeof accountLegacyTurnProtocol | undefined> {
     const preparing = command === 'read-turn-prep';
     const dynamicDispatch = model && !preparing;
@@ -121,23 +127,37 @@ export function createAccountGuestTurnReader(
           { ...args, model },
           active,
         );
+        const stamp = parseAccountTurnClock(
+          response.headers.get(accountTurnClockHeader),
+        );
+        if (preparing && turn && stamp) {
+          clockSamples.set(turn, {
+            id: args.id,
+            clock: stamp.clock,
+            offsetUpper: stamp.receivedAt - sentAt,
+          });
+        }
         if (response.ok) {
-          const phase = response.headers.get(accountTurnModelPhaseHeader);
-          const elapsed =
-            phase !== null && /^\d+$/u.test(phase) ? Number(phase) : Number.NaN;
-          if (dynamicDispatch && !Number.isSafeInteger(elapsed)) {
+          if (dynamicDispatch && stamp?.modelStartedAt === undefined) {
             await response.body?.cancel().catch(() => {});
             throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
           }
-          // The Guest sends before the Host starts its local clock. Adding
-          // the Host's receive-to-model duration to our send time yields a
-          // conservative deadline without synchronizing the two clocks.
           const now = performance.now();
-          const expiresAt = dynamicDispatch
-            ? sentAt + elapsed + accountModelReadTimeoutMs
-            : preparing
-              ? now + 3_000
-              : Number.POSITIVE_INFINITY;
+          let expiresAt = preparing ? now + 3_000 : Number.POSITIVE_INFINITY;
+          if (dynamicDispatch && stamp?.modelStartedAt !== undefined) {
+            // Either request's send precedes the corresponding Host receive.
+            // A same-turn prep sample keeps dispatch's ingress wait outside
+            // the model budget, while either bound rejects late receipts.
+            const sample = turn && clockSamples.get(turn);
+            const offsetUpper = Math.min(
+              stamp.receivedAt - sentAt,
+              sample?.clock === stamp.clock && sample.id === args.id
+                ? sample.offsetUpper
+                : Number.POSITIVE_INFINITY,
+            );
+            expiresAt =
+              stamp.modelStartedAt - offsetUpper + accountModelReadTimeoutMs;
+          }
           const remaining = Math.ceil(expiresAt - now);
           const timeout = () => Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
           if (remaining <= 0) {
@@ -157,7 +177,9 @@ export function createAccountGuestTurnReader(
             caller.throwIfAborted();
             if (
               preparing &&
-              (deadline?.signal.aborted || performance.now() >= expiresAt)
+              (deadline?.signal.aborted ||
+                performance.now() >= expiresAt ||
+                accountGuestReadTransportFailed(error))
             )
               return undefined;
             throw error;
@@ -203,16 +225,28 @@ export function createAccountGuestTurnReader(
     }
   }
   return {
-    readPrep(id: string, active: AbortSignal, brandMedia: boolean) {
-      return read('read-turn-prep', { id, brandMedia }, active, receipts.prep);
+    readPrep(
+      id: string,
+      active: AbortSignal,
+      brandMedia: boolean,
+      turn?: AbortSignal,
+    ) {
+      return read(
+        'read-turn-prep',
+        { id, brandMedia },
+        active,
+        receipts.prep,
+        turn,
+      );
     },
-    async readDispatch(id: string, active: AbortSignal) {
+    async readDispatch(id: string, active: AbortSignal, turn?: AbortSignal) {
       active.throwIfAborted();
       const value = await read(
         'read-turn-dispatch',
         { id },
         active,
         receipts.dispatchReply,
+        turn,
       );
       if (value === accountLegacyTurnProtocol)
         throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');

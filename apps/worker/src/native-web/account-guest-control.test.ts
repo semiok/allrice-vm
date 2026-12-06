@@ -30,7 +30,10 @@ import {
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
 import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
-import { accountLegacyTurnProtocol } from './account-capabilities/turn-context-wire.js';
+import {
+  accountLegacyTurnProtocol,
+  accountTurnClockHeader,
+} from './account-capabilities/turn-context-wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
@@ -218,6 +221,8 @@ it('retries transient turn reads and uses legacy reads for an older Worker', asy
   }
 });
 
+const turnClock = '11111111-1111-4111-8111-111111111111';
+
 it('starts the selection deadline after the binding wait and never retries a started reply', async () => {
   let now = 0;
   const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
@@ -227,16 +232,18 @@ it('starts the selection deadline after the binding wait and never retries a sta
     { ...accountReverse, modelSelection: true },
     z,
   );
-  const response = (phase = '0') =>
+  const response = (received: number, started: number) =>
     new Response(null, {
-      headers: { 'x-allrice-account-turn-model-phase': phase },
+      headers: {
+        [accountTurnClockHeader]: `${turnClock};${received};${started}`,
+      },
     });
-  const denied = response('3999');
+  const denied = response(0, 3999);
   vi.spyOn(denied, 'json').mockImplementation(async () => {
     now = 4_001;
     return { failure: 'denied' };
   });
-  const late = response();
+  const late = response(4_000, 4_000);
   vi.spyOn(late, 'json').mockImplementation(async () => {
     now = 7_001;
     return { failure: 'denied' };
@@ -261,7 +268,7 @@ it('starts the selection deadline after the binding wait and never retries a sta
     );
     expect(send).toHaveBeenCalledTimes(2);
     now = 0;
-    const delayedHeaders = response();
+    const delayedHeaders = response(0, 0);
     const body = vi.spyOn(delayedHeaders, 'json');
     send.mockImplementationOnce(async () => {
       now = 3_500;
@@ -276,6 +283,52 @@ it('starts the selection deadline after the binding wait and never retries a sta
       'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
     expect(send).toHaveBeenCalledTimes(4);
+  } finally {
+    clock.mockRestore();
+    send.mockRestore();
+  }
+});
+
+it('keeps dispatch ingress delay out of the model deadline with the same turn prep stamp', async () => {
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const turn = new AbortController().signal;
+  const reader = createAccountGuestTurnReader(
+    { ...accountReverse, modelSelection: true },
+    z,
+  );
+  const send = vi.spyOn(globalThis, 'fetch');
+  const delayedDispatch = async () => {
+    now = 3_201;
+    return Response.json(
+      { failure: 'denied' },
+      { headers: { [accountTurnClockHeader]: `${turnClock};3150;3170` } },
+    );
+  };
+  try {
+    send.mockResolvedValueOnce(
+      new Response(null, {
+        status: 503,
+        headers: {
+          [accountTurnClockHeader]: `${turnClock};10`,
+          'x-allrice-account-retry': 'turn-prep-fallback',
+        },
+      }),
+    );
+    await expect(
+      reader.readPrep('session', turn, true, turn),
+    ).resolves.toBeUndefined();
+    now = 50;
+    send.mockImplementationOnce(delayedDispatch);
+    await expect(reader.readDispatch('session', turn, turn)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    );
+
+    now = 50;
+    send.mockImplementationOnce(delayedDispatch);
+    await expect(reader.readDispatch('other', turn, turn)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
+    );
   } finally {
     clock.mockRestore();
     send.mockRestore();
@@ -308,6 +361,25 @@ it('bounds a slow prep receipt after the independent Host projection wait', asyn
     expect(send).toHaveBeenCalledOnce();
   } finally {
     clock.mockRestore();
+    send.mockRestore();
+  }
+});
+
+it('does not repeat prep after a successful reply starts delivering', async () => {
+  const reply = new Response(null);
+  vi.spyOn(reply, 'json').mockRejectedValue(
+    new TypeError('body interrupted', {
+      cause: Object.assign(Error('socket failed'), { code: 'UND_ERR_SOCKET' }),
+    }),
+  );
+  const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(reply);
+  try {
+    const reader = createAccountGuestTurnReader(accountReverse, z);
+    await expect(
+      reader.readPrep('session', new AbortController().signal, true),
+    ).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledOnce();
+  } finally {
     send.mockRestore();
   }
 });
