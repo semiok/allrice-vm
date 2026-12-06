@@ -49,6 +49,11 @@
   scale: 0.98;
 }
 
+.button[data-variant='ghost'] {
+  --ar-workbench-fill: transparent;
+  --ar-workbench-edge: transparent;
+}
+
 .button[data-variant='installed'] {
   --ar-workbench-fill: var(--dsw-alias-button-ghost-active-fill);
   --ar-workbench-hover: var(--dsw-alias-button-ghost-active-hover);
@@ -214,6 +219,12 @@
 
 .backdrop:is([data-starting-style], [data-ending-style]) {
   opacity: 0;
+}
+
+@media (min-width: 768px) and (prefers-reduced-transparency: no-preference) {
+  .backdrop[data-tone='soft'] {
+    backdrop-filter: blur(var(--ar-space-1));
+  }
 }
 
 .dialog {

@@ -530,6 +530,7 @@ export function registerVocationalCatalogTests() {
           const bulkPeerRequested = Promise.withResolvers<void>();
           const bulkPeerReady = Promise.withResolvers<void>();
           let loseBrandReplyFor: string | undefined;
+          let heldBrandWrite: Promise<void> | undefined;
           let loseTeamBeforeSave = false;
           let lostTeamRequests = 0;
           let holdTeamRetry = false;
@@ -856,6 +857,7 @@ export function registerVocationalCatalogTests() {
               expect(body.expectedRevision).toBe(binding.revision);
               expect(body.release).toEqual(brandMediaRelease);
               writes.push(body);
+              await heldBrandWrite;
               const changed = {
                 ...binding,
                 revision: binding.revision + 1,
@@ -1309,13 +1311,28 @@ export function registerVocationalCatalogTests() {
           await capture(page, shelf, out, 'plugins', { columns: 3 });
           await detail('品牌自媒体').click();
           await capture(page, plugin, out, 'plugin-detail', {
-            dialogWidth: 560,
+            dialogWidth: 432,
           });
           const brandToggle = plugin.getByRole('switch', {
             name: '小 A',
             exact: true,
           });
-          await brandToggle.click();
+          const brandWrite = Promise.withResolvers<void>();
+          heldBrandWrite = brandWrite.promise;
+          try {
+            await brandToggle.click();
+            await plugin
+              .getByRole('status')
+              .filter({ hasText: '正在更新' })
+              .waitFor();
+            expect(await brandToggle.getAttribute('aria-checked')).toBe('true');
+            await capture(page, plugin, out, 'plugin-updating', {
+              dialogWidth: 432,
+            });
+          } finally {
+            heldBrandWrite = undefined;
+            brandWrite.resolve();
+          }
           await expect
             .poll(() => brandToggle.getAttribute('aria-checked'))
             .toBe('false');
@@ -1327,6 +1344,10 @@ export function registerVocationalCatalogTests() {
           expect(
             grants.get(target.employeeInstanceId)?.revokedAt,
           ).not.toBeNull();
+          await plugin
+            .getByRole('status')
+            .filter({ hasText: '已更新' })
+            .waitFor();
           await page.keyboard.press('Escape');
           await plugin.waitFor({ state: 'hidden' });
           await media.getByText(/已安装 · 未启用/).waitFor();
@@ -1551,6 +1572,11 @@ export function registerVocationalCatalogTests() {
           await capture(page, shelf, out, 'employee-controls', { columns: 2 });
           await a.click();
           await expect.poll(() => a.getAttribute('aria-checked')).toBe('false');
+          await a
+            .locator('..')
+            .getByRole('status')
+            .filter({ hasText: '已更新' })
+            .waitFor();
           expect(await b.getAttribute('aria-checked')).toBe('true');
           expect(writes).toHaveLength(6);
           const peerBrand = shelf.getByRole('switch', {
@@ -1594,6 +1620,11 @@ export function registerVocationalCatalogTests() {
           });
           await currentBrand.click();
           await brandReconcile.waitFor();
+          await currentBrand
+            .locator('..')
+            .getByRole('status')
+            .filter({ hasText: '更新未确认' })
+            .waitFor();
           expect(lostBrand?.request).toMatchObject({
             instanceId: target.employeeInstanceId,
             enabled: true,

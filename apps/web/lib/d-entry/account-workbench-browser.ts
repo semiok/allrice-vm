@@ -1253,6 +1253,25 @@ export function createAccountWorkbenchBrowser(
           return Promise.resolve(new Response(null, { status: 403 }));
         if (endpoint.data === 'schedule/catalog')
           return readScheduleCatalog(init.body, init.signal);
+        if (endpoint.data === 'session/prompt') {
+          const root = knownRoot(catalogSelection);
+          // rc.2 restores the draft on rejection. Never buffer a prompt across
+          // a pending selection or send a detached draft from the old root.
+          if (openingThread || !root || root !== hostRoot)
+            return Promise.resolve(new Response(null, { status: 409 }));
+          try {
+            const envelope = dEntryNativeRequestEnvelope.parse(
+              JSON.parse(init.body),
+            );
+            const request = z
+              .object({ sessionId: z.string() })
+              .parse(envelope.payload.args.request);
+            if (request.sessionId !== root.target.nativeSessionId)
+              return Promise.resolve(new Response(null, { status: 409 }));
+          } catch {
+            return Promise.resolve(new Response(null, { status: 403 }));
+          }
+        }
         const fields = {
           endpoint: endpoint.data,
           envelope:

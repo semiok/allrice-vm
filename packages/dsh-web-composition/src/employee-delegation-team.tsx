@@ -248,6 +248,11 @@ export function bindEmployeeDelegationTeam(
     const trigger = useRef<HTMLButtonElement>(null);
     const label = useRef<HTMLSpanElement>(null);
     const panel = useRef<HTMLDivElement>(null);
+    const footprint = useRef<{
+      owner: EmployeeAccountActiveRoot;
+      height: number;
+      compact: boolean;
+    }>(undefined);
     const [roomBelow, setRoomBelow] = useState<number>();
     useLayoutEffect(() => {
       if (!open) return;
@@ -361,7 +366,28 @@ export function bindEmployeeDelegationTeam(
     }
 
     const members = view ? teamMembers(view, threadId) : [];
-    const compact = members.length === 1 && view?.tasks.length === 0;
+    const previous =
+      footprint.current?.owner === owner ? footprint.current : undefined;
+    const compact = view
+      ? members.length === 1 && view.tasks.length === 0
+      : previous?.compact;
+    useLayoutEffect(() => {
+      const node = panel.current;
+      if (!open || !view || !node) return;
+      const measure = () => {
+        footprint.current = {
+          owner,
+          height: node.getBoundingClientRect().height,
+          compact: !!compact,
+        };
+      };
+      measure();
+      const observer = new ResizeObserver(measure);
+      observer.observe(node);
+      return () => observer.disconnect();
+    }, [open, view, owner, compact]);
+    const maxHeight =
+      roomBelow === undefined ? undefined : Math.min(680, roomBelow);
     return (
       <div className={css.root} ref={root} onMouseLeave={scheduleClose}>
         <Button
@@ -394,10 +420,11 @@ export function bindEmployeeDelegationTeam(
               ref={panel}
               style={{
                 ...(position ?? { visibility: 'hidden', left: 0, top: 0 }),
-                maxBlockSize:
-                  roomBelow === undefined
-                    ? undefined
-                    : Math.min(680, roomBelow),
+                maxBlockSize: maxHeight,
+                minBlockSize:
+                  !view && previous
+                    ? Math.min(previous.height, maxHeight ?? previous.height)
+                    : undefined,
               }}
               role="dialog"
               tabIndex={-1}
@@ -406,73 +433,76 @@ export function bindEmployeeDelegationTeam(
               onMouseLeave={scheduleClose}
             >
               <div className={css.body}>
-                {failed ? (
-                  <div className={css.notice} role="alert">
-                    <StateDot state="error" /> 暂时无法读取团队进展。
-                    <Button
-                      size="sm"
-                      onClick={() => setRetry((value) => value + 1)}
-                    >
-                      重试
-                    </Button>
-                  </div>
-                ) : view ? (
-                  <>
-                    <section>
-                      <h3>
-                        成员{' '}
-                        {members.length > 1 && <span>{members.length}</span>}
-                      </h3>
-                      <div className={css.roster}>
-                        {members.map(({ member, label, dot }) => (
-                          <MemberCard
-                            key={member.threadId}
-                            member={member}
-                            label={label}
-                            dot={dot}
-                            current={member.threadId === threadId}
-                            highlight={
-                              member.threadId === threadId && members.length > 1
-                            }
-                            accent={
-                              member.threadId === threadId
-                                ? employeeAccent(member.employeeInstanceId)
-                                : undefined
-                            }
-                            disabled={!sidebar.canOpen(member)}
-                            onOpen={() => openConversation(member)}
-                          />
-                        ))}
-                      </div>
-                    </section>
-                    <section>
-                      {view.tasks.length ? (
-                        <>
-                          <h3>
-                            共享任务 <span>{view.tasks.length}</span>
-                          </h3>
-                          <div className={css.tasks}>
-                            {view.tasks.map((task) => (
-                              <TaskCard
-                                key={task.id}
-                                task={task}
-                                disabled={!sidebar.canOpen(task)}
-                                onOpen={() => openConversation(task)}
-                              />
-                            ))}
-                          </div>
-                        </>
-                      ) : (
-                        <p className={css.emptyNotice}>
-                          暂无共享任务，可以通过对话创建
-                        </p>
-                      )}
-                    </section>
-                  </>
-                ) : (
-                  <div className={css.notice} role="status">
-                    <StateDot state="ongoing" /> 正在加载团队…
-                  </div>
+                <section>
+                  <h3>
+                    成员 {members.length > 1 && <span>{members.length}</span>}
+                  </h3>
+                  {failed ? (
+                    <div className={css.notice} role="alert">
+                      <StateDot state="error" /> 暂时无法读取团队进展。
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          panel.current?.focus();
+                          setReceipt(undefined);
+                          setRetry((value) => value + 1);
+                        }}
+                      >
+                        重试
+                      </Button>
+                    </div>
+                  ) : view ? (
+                    <div className={css.roster}>
+                      {members.map(({ member, label, dot }) => (
+                        <MemberCard
+                          key={member.threadId}
+                          member={member}
+                          label={label}
+                          dot={dot}
+                          current={member.threadId === threadId}
+                          highlight={
+                            member.threadId === threadId && members.length > 1
+                          }
+                          accent={
+                            member.threadId === threadId
+                              ? employeeAccent(member.employeeInstanceId)
+                              : undefined
+                          }
+                          disabled={!sidebar.canOpen(member)}
+                          onOpen={() => openConversation(member)}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className={css.notice} role="status">
+                      <StateDot state="ongoing" /> 正在加载团队…
+                    </div>
+                  )}
+                </section>
+                {view && (
+                  <section>
+                    {view.tasks.length ? (
+                      <>
+                        <h3>
+                          共享任务 <span>{view.tasks.length}</span>
+                        </h3>
+                        <div className={css.tasks}>
+                          {view.tasks.map((task) => (
+                            <TaskCard
+                              key={task.id}
+                              task={task}
+                              disabled={!sidebar.canOpen(task)}
+                              onOpen={() => openConversation(task)}
+                            />
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <p className={css.emptyNotice}>
+                        暂无共享任务，可以通过对话创建
+                      </p>
+                    )}
+                  </section>
                 )}
               </div>
             </div>,

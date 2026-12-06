@@ -37,6 +37,7 @@ export function EmployeeSidebarView({
   workspace,
   sessions,
   activeId,
+  pendingSessionId,
   showSelection = true,
   pendingEmployeeAssignmentId,
   onNewSession,
@@ -59,13 +60,14 @@ export function EmployeeSidebarView({
   workspace: Workspace;
   sessions: Session[];
   activeId: string | null;
+  pendingSessionId?: string;
   showSelection?: boolean;
   pendingEmployeeAssignmentId?: string | null;
   onNewSession?: (assignmentId: string) => void;
   nativeReads?: Record<string, NativeSubagentRead>;
   onVisibleSessionsChange?: (ids: string[]) => void;
   collapsed: boolean;
-  onSelectSession: (id: string) => void;
+  onSelectSession: (id: string) => void | Promise<boolean>;
   onEmployeeNavigate?: (instanceId: string) => void;
   onPrepareSession?: (id: string) => void;
   onDetails?: (assignmentId: string, returnFocus?: HTMLButtonElement) => void;
@@ -80,6 +82,26 @@ export function EmployeeSidebarView({
   const [expansion, setExpansion] = useState(() => readEmployeeExpansion(key));
   const [all, setAll] = useState<Record<string, boolean>>({});
   const [rail, setRail] = useState<string | null>(null);
+  const latestSelection = useRef(0);
+  function selectSession(id: string, launcher?: HTMLElement) {
+    const order = ++latestSelection.current;
+    const row =
+      launcher ??
+      root.current?.querySelector<HTMLElement>(
+        `[data-row-key="session:${CSS.escape(id)}"]`,
+      );
+    const selection = onSelectSession(id);
+    if (!selection) {
+      setRail(null);
+      return;
+    }
+    void selection.then((opened) => {
+      if (order !== latestSelection.current) return;
+      if (opened) setRail(null);
+      else if (row?.isConnected && document.activeElement === document.body)
+        row.focus({ preventScroll: true });
+    });
+  }
   const activeGroup = activeSession
     ? sessionEmployeeKey(activeSession)
     : undefined;
@@ -201,25 +223,20 @@ export function EmployeeSidebarView({
         );
         const color = employee?.currentVersion.manifest.appearance?.accentColor;
         const accent = employeeAccent(group.label, color);
-        const history = sessions.filter(
-          (session) =>
-            sessionEmployeeKey(session) === group.key &&
-            (archive?.filter === 'show' ||
-              (archive?.filter === 'only'
-                ? !!session.archivedAt
-                : !session.archivedAt)),
-        );
-        const preview = employeeSessionPreview(group.sessions, activeId);
-        const rows = all[group.key] ? group.sessions : preview.rows;
-        const pagination = archive?.employeePages?.[group.key];
-        const needsPreview =
-          !!archive &&
-          group.sessions.length <
-            Math.min(employeeSessionPreviewLimit, group.sessionCount) &&
-          (!pagination || pagination.loading || !!pagination.error);
-        const hasMore = archive?.hasMore(group.key);
-        const remaining = Math.max(0, group.sessionCount - rows.length);
-        if (collapsed)
+        if (collapsed) {
+          const history: Session[] = [];
+          if (rail === group.key) {
+            for (const session of sessions) {
+              if (
+                sessionEmployeeKey(session) !== group.key ||
+                (archive?.filter !== 'show' &&
+                  !!session.archivedAt !== (archive?.filter === 'only'))
+              )
+                continue;
+              history.push(session);
+              if (history.length === 3) break;
+            }
+          }
           return (
             <div
               className={css.railItem}
@@ -266,19 +283,23 @@ export function EmployeeSidebarView({
                       和 {group.label} 开新会话
                     </Button>
                   )}
-                  {history.slice(0, 3).map((session) => (
+                  {history.map((session) => (
                     <Button
                       size="sm"
                       type="button"
                       key={session.id}
                       onPointerEnter={() => onPrepareSession?.(session.id)}
                       onFocus={() => onPrepareSession?.(session.id)}
-                      onClick={() => {
-                        setRail(null);
-                        onSelectSession(session.id);
-                      }}
+                      onClick={(event) =>
+                        selectSession(session.id, event.currentTarget)
+                      }
                     >
                       {session.title}
+                      {pendingSessionId === session.id && (
+                        <span className={css.openingStatus} role="status">
+                          打开中
+                        </span>
+                      )}
                     </Button>
                   ))}
                   {onDetails && hasDetails && (
@@ -299,6 +320,17 @@ export function EmployeeSidebarView({
               )}
             </div>
           );
+        }
+        const preview = employeeSessionPreview(group.sessions, activeId);
+        const rows = all[group.key] ? group.sessions : preview.rows;
+        const pagination = archive?.employeePages?.[group.key];
+        const needsPreview =
+          !!archive &&
+          group.sessions.length <
+            Math.min(employeeSessionPreviewLimit, group.sessionCount) &&
+          (!pagination || pagination.loading || !!pagination.error);
+        const hasMore = archive?.hasMore(group.key);
+        const remaining = Math.max(0, group.sessionCount - rows.length);
         return (
           <section
             key={group.key}
@@ -402,54 +434,60 @@ export function EmployeeSidebarView({
                   </div>
                 )}
                 {rows.map((node) => (
-                  <SessionNodeItem
-                    key={node.id}
-                    node={node}
-                    leading={
-                      renderSessionLeading?.(node.id) ??
-                      (scheduledSessions?.has(node.id) ? (
-                        <span
-                          title="有启用中的自动化任务"
-                          aria-label="有启用中的自动化任务"
-                        >
-                          <IconClockOutlineRegular size={14} />
-                        </span>
-                      ) : undefined)
-                    }
-                    currentId={
-                      showSelection ? (activeId ?? undefined) : undefined
-                    }
-                    now={Date.now()}
-                    onOpen={onSelectSession}
-                    renderSlot={
-                      sessions.some(
-                        (s) =>
-                          s.id === node.id &&
-                          s.ownerId &&
-                          s.ownerId !== workspace.viewerId,
-                      )
-                        ? undefined
-                        : archive?.renderActions
-                    }
-                    t={(key, params) => {
-                      const label = employeeTranslate(key, params);
-                      const read = reads[node.id];
-                      const notice =
-                        read === 'error'
-                          ? '子智能体状态读取失败'
-                          : nativeSubagentActivityUnknown(read)
-                            ? node.runningSubagentCount > 0
-                              ? '部分子智能体当前活动状态未知'
-                              : '子智能体当前活动状态未知'
-                            : '';
-                      return notice &&
-                        ((key.startsWith('status.') &&
-                          !key.startsWith('status.compact.')) ||
-                          key === 'row.archived')
-                        ? `${key.startsWith('status.subagentsRunning.') ? '至少 ' : ''}${label} · ${notice}`
-                        : label;
-                    }}
-                  />
+                  <div key={node.id} className={css.sessionChoice}>
+                    <SessionNodeItem
+                      node={node}
+                      leading={
+                        renderSessionLeading?.(node.id) ??
+                        (scheduledSessions?.has(node.id) ? (
+                          <span
+                            title="有启用中的自动化任务"
+                            aria-label="有启用中的自动化任务"
+                          >
+                            <IconClockOutlineRegular size={14} />
+                          </span>
+                        ) : undefined)
+                      }
+                      currentId={
+                        showSelection ? (activeId ?? undefined) : undefined
+                      }
+                      now={Date.now()}
+                      onOpen={selectSession}
+                      renderSlot={
+                        sessions.some(
+                          (s) =>
+                            s.id === node.id &&
+                            s.ownerId &&
+                            s.ownerId !== workspace.viewerId,
+                        )
+                          ? undefined
+                          : archive?.renderActions
+                      }
+                      t={(key, params) => {
+                        const label = employeeTranslate(key, params);
+                        const read = reads[node.id];
+                        const notice =
+                          read === 'error'
+                            ? '子智能体状态读取失败'
+                            : nativeSubagentActivityUnknown(read)
+                              ? node.runningSubagentCount > 0
+                                ? '部分子智能体当前活动状态未知'
+                                : '子智能体当前活动状态未知'
+                              : '';
+                        return notice &&
+                          ((key.startsWith('status.') &&
+                            !key.startsWith('status.compact.')) ||
+                            key === 'row.archived')
+                          ? `${key.startsWith('status.subagentsRunning.') ? '至少 ' : ''}${label} · ${notice}`
+                          : label;
+                      }}
+                    />
+                    {pendingSessionId === node.id && (
+                      <span className={css.openingStatus} role="status">
+                        打开中
+                      </span>
+                    )}
+                  </div>
                 ))}
                 {group.sessionCount === 0 &&
                   (activeId || pendingEmployeeAssignmentId !== group.key) && (

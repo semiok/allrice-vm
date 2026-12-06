@@ -51,6 +51,8 @@ export function useVocationalEscapeGuard() {
 export function EmployeeVocationalDialog({
   title,
   description,
+  icon,
+  pluginDetail,
   size = 'default',
   onClose,
   blocked,
@@ -61,6 +63,8 @@ export function EmployeeVocationalDialog({
 }: {
   title: string;
   description?: string;
+  icon?: ReactNode;
+  pluginDetail?: boolean;
   size?: ComponentProps<typeof DialogContent>['size'];
   onClose(): void;
   blocked?: boolean;
@@ -90,19 +94,33 @@ export function EmployeeVocationalDialog({
         ref={popup}
         aria-modal="true"
         size={size}
+        backdrop={pluginDetail ? 'soft' : undefined}
         initialFocus={initialFocus}
         finalFocus={returnFocus}
       >
         <DialogHeader className={css.dialogHeading}>
           <div>
-            <DialogTitle>{title}</DialogTitle>
+            <DialogTitle
+              className={pluginDetail ? css.pluginDetailTitle : undefined}
+            >
+              {icon}
+              {title}
+            </DialogTitle>
             {description && (
-              <DialogDescription>{description}</DialogDescription>
+              <DialogDescription
+                className={pluginDetail ? css.pluginDetailSource : undefined}
+              >
+                {description}
+              </DialogDescription>
             )}
           </div>
           <DialogClose
             render={
-              <IconButton disabled={blocked} aria-label="关闭">
+              <IconButton
+                variant={pluginDetail ? 'ghost' : undefined}
+                disabled={blocked}
+                aria-label="关闭"
+              >
                 <IconCloseOutlineRegular size={16} />
               </IconButton>
             }

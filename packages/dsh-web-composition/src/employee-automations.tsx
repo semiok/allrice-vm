@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -54,6 +55,7 @@ type NativeProps = {
   onOpenSession(sessionId: string): void;
   onNewTask?(): void;
   onRetry(): Promise<void>;
+  t(key: string, ...values: unknown[]): string;
 };
 
 function showEmployeeLabels(
@@ -119,9 +121,22 @@ function wrapSchedule(
     const picker = useEmployeeDialogLayer(() => setChoosing(false), choosing);
     const [failure, setFailure] = useState(false);
     const [managerReadFinished, setManagerReadFinished] = useState(false);
+    const [readingEmployees, setReadingEmployees] = useState(false);
     const container = useRef<HTMLDivElement>(null);
     const firstChoice = useRef<HTMLButtonElement>(null);
     const newTaskPending = useRef<AbortController | null>(null);
+    const directoryRead = useRef<Promise<void>>(undefined);
+    const readDirectory = useCallback(() => {
+      if (directoryRead.current) return directoryRead.current;
+      const pending = Promise.resolve()
+        .then(props.onRetry)
+        .finally(() => {
+          if (directoryRead.current === pending)
+            directoryRead.current = undefined;
+        });
+      directoryRead.current = pending;
+      return pending;
+    }, [props.onRetry]);
     const sessions = props.useSessions((value) => value);
     const catalog = props.useCatalog((value) => value);
     const employees = new Map(
@@ -168,7 +183,7 @@ function wrapSchedule(
       // once the manager is mounted even when its first response is pending.
       queueMicrotask(() => {
         if (mounted)
-          void props.onRetry().then(
+          void readDirectory().then(
             () => {
               if (mounted) setManagerReadFinished(true);
             },
@@ -180,26 +195,34 @@ function wrapSchedule(
       return () => {
         mounted = false;
       };
-    }, [props.onRetry]);
+    }, [readDirectory]);
 
     useEffect(() => () => newTaskPending.current?.abort(), []);
     function start() {
-      newTaskPending.current?.abort();
+      if (newTaskPending.current) return;
       const intent = new AbortController();
       newTaskPending.current = intent;
-      const ready = directory ? Promise.resolve() : props.onRetry();
-      void ready.then(
-        () => {
+      const ready =
+        directoryRead.current ?? (directory ? undefined : readDirectory());
+      if (ready) setReadingEmployees(true);
+      void (ready ?? Promise.resolve())
+        .then(
+          () => {
+            if (intent.signal.aborted) return;
+            const people = getScheduleDirectory()?.employees ?? [];
+            setFailure(people.length === 0);
+            if (people.length === 1) navigation.create(people[0]!);
+            else if (people.length > 1) setChoosing(true);
+          },
+          () => {
+            if (!intent.signal.aborted) setFailure(true);
+          },
+        )
+        .finally(() => {
           if (intent.signal.aborted) return;
-          const people = getScheduleDirectory()?.employees ?? [];
-          setFailure(people.length === 0);
-          if (people.length === 1) navigation.create(people[0]!);
-          else if (people.length > 1) setChoosing(true);
-        },
-        () => {
-          if (!intent.signal.aborted) setFailure(true);
-        },
-      );
+          newTaskPending.current = null;
+          setReadingEmployees(false);
+        });
     }
 
     const offline = directory?.employees.filter(
@@ -231,7 +254,14 @@ function wrapSchedule(
             navigation.open(employee, link.threadId);
           else setFailure(true);
         }}
-        {...(manager && { onNewTask: start })}
+        {...(manager && {
+          onNewTask: start,
+          onRetry: readDirectory,
+          t: (key: string, ...values: unknown[]) =>
+            readingEmployees && (key === 'new.action' || key === 'empty.action')
+              ? '正在读取员工…'
+              : props.t(key, ...values),
+        })}
       />
     );
 
@@ -265,7 +295,7 @@ function wrapSchedule(
                     variant="outline"
                     onClick={() => {
                       setFailure(false);
-                      void props.onRetry().catch(() => setFailure(true));
+                      void readDirectory().catch(() => setFailure(true));
                     }}
                   >
                     重试

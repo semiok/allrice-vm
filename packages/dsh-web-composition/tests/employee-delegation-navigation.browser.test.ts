@@ -285,7 +285,7 @@ async function assertTeamSidebar(
   const menu = page.getByRole('dialog', { name: '智能体团队' });
   const show = async () => {
     await trigger.click();
-    await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+    await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
     expect(await trigger.getAttribute('aria-expanded')).toBe('true');
   };
   const theme = async (mode: 'light' | 'dark') => {
@@ -348,7 +348,7 @@ async function assertTeamSidebar(
   // The stock hover gesture is available while the trigger label fits.
   // With the right panel open the native compact icon is click-only.
   await trigger.hover();
-  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+  await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
   await trigger.click();
   await trigger.click();
   expect(await menu.isVisible()).toBe(true);
@@ -643,6 +643,7 @@ type TeamReads = {
   hold?: Promise<void>;
   removeColleague: boolean;
   failNext?: boolean;
+  failing?: boolean;
 };
 
 async function assertTeamRestored(
@@ -819,7 +820,7 @@ async function assertTeamRestored(
     reads.hold = undefined;
     reads.removeColleague = true;
     await trigger.click();
-    await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+    await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
     expect(reads.sources.length - before).toBe(2);
     expect(await menu.getByRole('button', { name: /^数据分析/ }).count()).toBe(
       0,
@@ -912,8 +913,33 @@ async function assertTeamRestored(
       read.resolve();
     }
 
-    await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+    await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
     expect(reads.sources.slice(before)).toEqual([first.threadId]);
+    const size = (await menu.boundingBox())!;
+    reads.failing = true;
+    try {
+      const alert = menu
+        .getByRole('alert')
+        .filter({ hasText: '暂时无法读取团队进展。' });
+      await alert.waitFor();
+      expect(
+        await menu
+          .getByRole('heading', { name: '成员', exact: true })
+          .isVisible(),
+      ).toBe(true);
+      expect(
+        await menu.getByRole('button', { name: /^数据分析|查看会话/ }).count(),
+      ).toBe(0);
+      const failedSize = (await menu.boundingBox())!;
+      expect(failedSize.width).toBeCloseTo(size.width, 0);
+      expect(failedSize.height).toBeCloseTo(size.height, 0);
+      await capture('team-refresh-failed-1440-' + mode);
+      reads.failing = false;
+      await alert.getByRole('button', { name: '重试', exact: true }).click();
+      await menu.getByRole('button', { name: /^数据分析/ }).waitFor();
+    } finally {
+      reads.failing = false;
+    }
     await closeMenu();
     await tab.waitFor();
     await reply.waitFor();
@@ -959,7 +985,7 @@ async function assertTeamRestored(
   await back();
   await status(unavailable);
   await trigger.click();
-  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+  await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
   await closeMenu();
   await reply.waitFor();
 
@@ -1032,7 +1058,7 @@ async function assertTeamRestored(
     reads.hold = undefined;
     newRoster.resolve();
   }
-  await menu.getByRole('heading', { name: /^成员/ }).waitFor();
+  await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
   expect(await listedColleague.count()).toBe(0);
   await closeMenu();
   await status(unavailable);
@@ -1349,7 +1375,7 @@ suite(
                       if (restoring) {
                         expect(serverThread).toBe(first.threadId);
                         reads.sources.push(request.threadId);
-                        if (reads.failNext) {
+                        if (reads.failNext || reads.failing) {
                           reads.failNext = false;
                           await route.fulfill({ json: {} });
                           return;

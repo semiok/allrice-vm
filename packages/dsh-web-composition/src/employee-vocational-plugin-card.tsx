@@ -9,6 +9,7 @@ import {
   EmployeeVocationalDialog,
   EmployeeVocationalQuickDialog,
 } from './employee-vocational-dialog';
+import css from './employee-vocational-catalog.module.css';
 
 export type VocationalPlugin = Readonly<{
   id: string;
@@ -180,7 +181,11 @@ export function EmployeeVocationalPluginDialog({
               .filter(Boolean)
               .join(' · ')
       }
-      size={removing ? 'confirm' : 'default'}
+      size={
+        removing ? 'confirm' : plugin.kind === 'panel' ? 'compact' : 'default'
+      }
+      pluginDetail={!removing}
+      icon={removing ? undefined : plugin.icon}
       onClose={close}
       blocked={plugin.saving && !plugin.opening}
       returnFocus={returnFocus}
@@ -210,7 +215,7 @@ export function EmployeeVocationalPluginDialog({
           <>
             {plugin.installed && plugin.remove && plugin.canManage && (
               <Button
-                variant="outline"
+                variant="ghost"
                 disabled={plugin.saving}
                 onClick={() => setRemoveRevision(plugin.revision)}
               >
@@ -252,17 +257,19 @@ export function EmployeeVocationalPluginDialog({
         </>
       ) : (
         <>
-          <p>{plugin.description}</p>
-          {plugin.guide}
+          <p className={css.pluginDetailSummary}>{plugin.description}</p>
           {plugin.installed && (
             <VocationalEmployeePicker
               choices={plugin.choices}
-              disabled={!plugin.canManage || plugin.saving}
+              disabled={!plugin.canManage || plugin.opening}
+              busy={plugin.saving}
               bulkDisabled={bulkDisabled}
-              onChange={(ids, enabled) =>
-                void plugin.setEmployees(ids, enabled)
-              }
+              commit={plugin.setEmployees}
+              flat
             />
+          )}
+          {plugin.guide && (
+            <div className={css.pluginDetailGuide}>{plugin.guide}</div>
           )}
         </>
       )}

@@ -158,6 +158,18 @@
 .sessions [role='treeitem'] > [role='img'] {
   color: var(--ar-text-tertiary);
 }
+.sessionChoice:has(> .openingStatus) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--ar-space-1);
+}
+.openingStatus {
+  padding-inline-end: var(--ar-space-2);
+  color: var(--ar-text-secondary);
+  font: var(--dsw-font-xxs-12);
+  white-space: nowrap;
+}
 .empty {
   display: block;
   color: var(--dsw-alias-label-secondary);

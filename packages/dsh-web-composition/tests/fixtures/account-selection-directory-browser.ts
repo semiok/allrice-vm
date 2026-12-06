@@ -50,6 +50,12 @@ export async function buildF0BrowserFixture() {
           publish(bootstrap.directory);
           window.__f0Document = {
             publish,
+            async prompt(body) {
+              const reply = await profileTransport.transport.fetch('api/session/prompt', {
+                method: 'POST', body,
+              });
+              return reply.status;
+            },
             reconnect: () => account.close(1006),
             admitReplacement: (directory) => {
               account = connect();

@@ -834,18 +834,11 @@ suite('production settings owner in the installed rc.2 workbench', () => {
           );
         }, value);
       }
-      await publishDirectory(directory);
       const schedule = sidebar.getByRole('button', {
         name: '自动化任务',
         exact: true,
       });
-      await schedule.click();
-      await conversation.waitFor({ state: 'hidden' });
       const taskManager = page.getByTestId('task-manager-page');
-      await taskManager
-        .getByText('侧栏定时任务', { exact: true })
-        .first()
-        .waitFor();
       const createTask = taskManager.getByRole('button', {
         name: '新建',
         exact: true,
@@ -854,6 +847,44 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         name: '选择员工',
         exact: true,
       });
+      const directoryRead = Promise.withResolvers<void>();
+      let directoryReads = 0;
+      const scheduleCatalog = '**/api/schedule/catalog';
+      await page.route(scheduleCatalog, async (route) => {
+        directoryReads++;
+        await directoryRead.promise;
+        await route.continue();
+      });
+      try {
+        await schedule.click();
+        await conversation.waitFor({ state: 'hidden' });
+        await createTask.click();
+        const reading = taskManager
+          .getByRole('button', {
+            name: '正在读取员工…',
+            exact: true,
+          })
+          .first();
+        await reading.waitFor();
+        await reading.click();
+        await expect.poll(() => directoryReads).toBe(1);
+        expect(await employeePicker.count()).toBe(0);
+        await page.screenshot({
+          path: join(target, 'automation-reading-employees.png'),
+          animations: 'disabled',
+        });
+        await publishDirectory(directory);
+      } finally {
+        directoryRead.resolve();
+      }
+      await employeePicker.waitFor();
+      await page.keyboard.press('Escape');
+      await employeePicker.waitFor({ state: 'hidden' });
+      await page.unroute(scheduleCatalog);
+      await taskManager
+        .getByText('侧栏定时任务', { exact: true })
+        .first()
+        .waitFor();
       const setTheme = (mode: 'light' | 'dark') =>
         page.evaluate((theme) => {
           const fixture = window as unknown as {

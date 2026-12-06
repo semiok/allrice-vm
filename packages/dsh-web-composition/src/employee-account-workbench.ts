@@ -349,6 +349,7 @@ export function bindEmployeeAccountWorkbench(
       function publish() {
         const workspace = port.getDirectory()?.workspace;
         const { sessions, nativeSessionIds } = sidebarStatus.getSnapshot();
+        const activeId = getSelected()?.root.target.threadId ?? '';
         const preview = request?.signal.aborted ? undefined : request?.preview;
         const previewId =
           preview &&
@@ -371,17 +372,19 @@ export function bindEmployeeAccountWorkbench(
                 tree: {
                   workspace,
                   sessions,
-                  activeId:
-                    previewId ??
-                    (selected && !selected.signal.aborted
-                      ? selected.root.target.threadId
-                      : ''),
+                  activeId,
+                  pendingSessionId:
+                    previewId !== activeId ? previewId : undefined,
                   onSelectSession(threadId) {
                     const thread = sessions.find(
                       (thread) => thread.id === threadId,
                     );
                     if (thread)
-                      choose(sessionEmployeeKey(thread), threadId, false);
+                      return choose(
+                        sessionEmployeeKey(thread),
+                        threadId,
+                        false,
+                      )?.then(Boolean);
                   },
                   onEmployeeNavigate(employeeInstanceId) {
                     const candidates = sessions.filter(
@@ -409,7 +412,7 @@ export function bindEmployeeAccountWorkbench(
           if (!workspace || port.getDirectory()?.workspace !== workspace)
             return;
           if (!employeeChoice(workspace, employeeInstanceId)) return;
-          select(
+          return select(
             {
               workspaceId: workspace.workspaceId,
               employeeInstanceId,
@@ -815,16 +818,21 @@ export function bindEmployeeAccountWorkbench(
           }
           error = '暂时无法打开会话。';
           current.abort();
-          const retained = source === 'history' && activeRoot();
+          const retained =
+            (source === 'history' || (source === 'user' && dispatched)) &&
+            currentIntent() &&
+            activeRoot();
           if (retained) {
             const { workspaceId, employeeInstanceId, threadId } =
               retained.target;
             observeFocus(
               retained,
-              port.onSelectionCommitted?.(
-                { workspaceId, employeeInstanceId, threadId },
-                true,
-              ),
+              source === 'history'
+                ? port.onSelectionCommitted?.(
+                    { workspaceId, employeeInstanceId, threadId },
+                    true,
+                  )
+                : port.onSelectionFocused?.(retained.target),
             );
           }
           publish();

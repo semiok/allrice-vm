@@ -43,6 +43,7 @@ import type {
 } from './employee-panels-port';
 
 const source = 'allrice-panel-reference';
+const deliverableSource = 'allrice-deliverable-reference-search';
 const selectionPin = pin.extend({
   manifestDigest: ReferenceSelectionSchema.shape.digest.optional(),
 });
@@ -346,7 +347,7 @@ export function apply(ctx: Context) {
         | {
             sessionId: string;
             employees: readonly InputTriggerCandidate[];
-            references?: readonly InputTriggerCandidate[];
+            references: ReadonlyMap<string, readonly InputTriggerCandidate[]>;
           }
         | undefined;
       if (account)
@@ -389,15 +390,15 @@ export function apply(ctx: Context) {
               menu.hit.query,
             );
             if (!rows) return;
-            const references = menu.groups.find(
-              (group) => group.source === source && group.status === 'ready',
-            );
-            // Refresh invokes the public sources synchronously before they settle.
-            // Reuse ready references for this unchanged query and keep their indexes.
+            // Unchanged ready groups keep the native (source, index) cursor.
             mentionRefresh = {
               sessionId,
               employees: rows,
-              references: references?.items,
+              references: new Map(
+                menu.groups
+                  .filter(({ status }) => status === 'ready')
+                  .map(({ source, items }) => [source, items]),
+              ),
             };
             try {
               controller.refreshOpenMenu();
@@ -410,6 +411,66 @@ export function apply(ctx: Context) {
             unregister();
           };
         });
+      function cachedCandidates(id: SessionIdOf, name: string) {
+        return mentionRefresh?.sessionId === id
+          ? mentionRefresh.references.get(name)
+          : undefined;
+      }
+
+      function panelQuery(id: SessionIdOf, signal: AbortSignal) {
+        const binding = current(id);
+        const owner = resolveOwner(id);
+        const target = currentPanelOwner(id);
+        const threadId = target?.snapshot.publicationManagement?.threadId;
+        if (!binding || !owner || !target || !threadId) return;
+        const attempt = AbortSignal.any([
+          signal,
+          active,
+          owner.signal,
+          target.bound.signal,
+        ]);
+        return {
+          catalog: dataClient(owner, threadId),
+          workspaceId: owner.selection.workspaceId,
+          viewerId: owner.viewerId,
+          attempt,
+          valid: () =>
+            !attempt.aborted &&
+            current(id) === binding &&
+            sameOwner(id, target),
+          encode: (value: MentionTarget) =>
+            JSON.stringify({
+              version: 2,
+              target: value,
+              sessionId: id,
+              documentId,
+              ownerEpoch: target.bound.epoch,
+            }),
+        };
+      }
+
+      function pickFile(id: SessionIdOf, value: string | undefined) {
+        if (!value || !current(id)) return;
+        const menu = mentionOccurrence.safeParse(JSON.parse(value));
+        const target = currentPanelOwner(id);
+        if (
+          !target ||
+          !menu.success ||
+          menu.data.sessionId !== id ||
+          menu.data.ownerEpoch !== target.bound.epoch ||
+          menu.data.documentId !== documentId
+        )
+          return;
+        return {
+          insert: {
+            source,
+            ref: value,
+            appearance: 'file' as const,
+            label: menu.data.target.fileName,
+            clipboardText: '@' + menu.data.target.fileName,
+          },
+        };
+      }
       native.effect(() =>
         native.inputTriggers.registerSource({
           trigger: '@',
@@ -425,163 +486,73 @@ export function apply(ctx: Context) {
                   { label: materialFolder, value: folderCrumb, current: true },
                 ]
               : undefined,
-          async candidates(session, { query, quoted, signal }) {
-            const id = session.sessionId;
-            const binding = current(id);
-            const owner = resolveOwner(id);
-            if (!binding || !owner) return [];
-            if (mentionRefresh?.sessionId === id && mentionRefresh.references)
-              return mentionRefresh.references;
-            const {
-              viewerId,
-              selection: { workspaceId },
-            } = owner;
-            const target = currentPanelOwner(id);
-            const threadId = target?.snapshot.publicationManagement?.threadId;
-            const inFolder = isMaterialMentionPath(query);
-            const candidates: InputTriggerCandidate[] = [];
-            const attempt = AbortSignal.any(
-              target
-                ? [signal, active, owner.signal, target.bound.signal]
-                : [signal, active, owner.signal],
-            );
-            const catalog =
-              target && threadId ? dataClient(owner, threadId) : undefined;
-            const encode = (value: MentionTarget) =>
-              JSON.stringify({
-                version: 2,
-                target: value,
-                sessionId: id,
-                documentId,
-                ownerEpoch: target?.bound.epoch,
-              });
-            if (inFolder) {
-              if (!catalog || !target) return [];
-              const choices = await mentionChoices<
-                InputTriggerCandidate,
-                NonNullable<
-                  z.input<typeof ReferencePublicationQuerySchema>['cursor']
-                >
-              >(async (cursor) => {
-                const result = await catalog.queryMaterials(
-                  {
-                    workspaceId,
-                    query: {
-                      category: 'all',
-                      query: query.slice(
-                        materialPath.length,
-                        materialPath.length + 200,
-                      ),
-                      limit: 50,
-                      cursor,
+          async candidates({ sessionId: id }, { query, quoted, signal }) {
+            if (signal.aborted || !current(id) || !currentPanelOwner(id))
+              return [];
+            if (!isMaterialMentionPath(query)) {
+              return !query || materialFolder.includes(query)
+                ? [
+                    {
+                      name: materialFolder,
+                      icon: 'folder',
+                      section: filesSection,
+                      drill: true,
+                      value: quoted ? quotedFolderCrumb : folderCrumb,
                     },
-                  },
-                  attempt,
-                );
-                if (
-                  attempt.aborted ||
-                  current(id) !== binding ||
-                  !sameOwner(id, target) ||
-                  result.viewerId !== viewerId ||
-                  result.options.workspaceId !== workspaceId
-                )
-                  return { choices: [], next: null };
-                return {
-                  choices: result.references
-                    .filter(
-                      (row) =>
-                        row.status === 'active' &&
-                        row.processing !== 'uploading' &&
-                        (row.readCapabilities?.archive ||
-                          supportsEmployeeFileMentionText(row)),
-                    )
-                    .map((row) => ({
-                      name: row.fileName,
-                      icon: 'file',
-                      value: encode(materialTarget(row)),
-                    })),
-                  next: result.nextCursor,
-                };
-              }, attempt);
-              return current(id) === binding &&
-                sameOwner(id, target) &&
-                !attempt.aborted
-                ? choices
+                  ]
                 : [];
             }
-            const [files, sessions] = await Promise.allSettled([
-              catalog && target
-                ? mentionChoices<InputTriggerCandidate, string>(
-                    async (cursor) => {
-                      const result = await catalog.listDeliverables(
-                        {
-                          workspaceId,
-                          category: 'artifact',
-                          mention: true,
-                          query: query.slice(0, 200),
-                          cursor,
-                        },
-                        attempt,
-                      );
-                      if (
-                        !sameOwner(id, target) ||
-                        result.viewerId !== viewerId
-                      )
-                        return { choices: [], next: null };
-                      const quotable = new Set(result.quotableFileIds);
-                      return {
-                        choices: result.files
-                          .filter(
-                            (file) =>
-                              file.ownedByMe &&
-                              file.origin === 'business-deliverable' &&
-                              quotable.has(file.objectId),
-                          )
-                          .map((file) => ({
-                            name: file.fileName,
-                            icon: 'file',
-                            section: filesSection,
-                            value: encode({
-                              fileName: file.fileName,
-                              pin: {
-                                kind: 'deliverable',
-                                objectId: file.objectId,
-                                checksum: file.checksum,
-                              },
-                            }),
-                          })),
-                        next: result.nextCursor,
-                      };
-                    },
-                    attempt,
-                  )
-                : undefined,
-              quoted ? undefined : lookupConversations?.(id, query, attempt),
-            ]);
-            if (attempt.aborted || current(id) !== binding) return [];
-            if (target && sameOwner(id, target)) {
-              if (!query || materialFolder.includes(query))
-                candidates.push({
-                  name: materialFolder,
-                  icon: 'folder',
-                  section: filesSection,
-                  drill: true,
-                  value: quoted ? quotedFolderCrumb : folderCrumb,
-                });
-              if (files.status === 'fulfilled' && files.value)
-                candidates.push(...files.value);
-            }
-            if (sessions.status === 'fulfilled' && sessions.value?.ok) {
-              const listed = native.sessions.list.getSnapshot().byId;
-              candidates.push(
-                ...sessions.value.value
-                  .filter((row) => mayReference(id, row.sessionId))
-                  .map((row) =>
-                    conversationCandidate(row, listed[row.sessionId]?.title),
-                  ),
+            const scope = panelQuery(id, signal);
+            if (!scope?.valid()) return [];
+            const { catalog, workspaceId, viewerId, attempt, valid, encode } =
+              scope;
+            const cached = cachedCandidates(id, source);
+            if (cached) return cached;
+            const choices = await mentionChoices<
+              InputTriggerCandidate,
+              NonNullable<
+                z.input<typeof ReferencePublicationQuerySchema>['cursor']
+              >
+            >(async (cursor) => {
+              const result = await catalog.queryMaterials(
+                {
+                  workspaceId,
+                  query: {
+                    category: 'all',
+                    query: query.slice(
+                      materialPath.length,
+                      materialPath.length + 200,
+                    ),
+                    limit: 50,
+                    cursor,
+                  },
+                },
+                attempt,
               );
-            }
-            return candidates;
+              if (
+                !valid() ||
+                result.viewerId !== viewerId ||
+                result.options.workspaceId !== workspaceId
+              )
+                return { choices: [], next: null };
+              return {
+                choices: result.references
+                  .filter(
+                    (row) =>
+                      row.status === 'active' &&
+                      row.processing !== 'uploading' &&
+                      (row.readCapabilities?.archive ||
+                        supportsEmployeeFileMentionText(row)),
+                  )
+                  .map((row) => ({
+                    name: row.fileName,
+                    icon: 'file',
+                    value: encode(materialTarget(row)),
+                  })),
+                next: result.nextCursor,
+              };
+            }, attempt);
+            return valid() ? choices : [];
           },
           onPick({ session, candidate }) {
             if (!current(session.sessionId) || !candidate.value) return;
@@ -606,47 +577,7 @@ export function apply(ctx: Context) {
                 };
               return;
             }
-            const value: unknown = JSON.parse(candidate.value);
-            const conversation = conversationPick.safeParse(value);
-            if (conversation.success) {
-              if (
-                !mayReference(
-                  session.sessionId,
-                  conversation.data.nativeSessionId,
-                )
-              )
-                return;
-              return {
-                insert: {
-                  source: sessionReferenceSource,
-                  ref: account
-                    ? JSON.stringify(conversation.data)
-                    : conversation.data.mention,
-                  appearance: 'session',
-                  label: candidate.name,
-                  clipboardText: conversation.data.mention,
-                },
-              };
-            }
-            const menu = mentionOccurrence.safeParse(value);
-            const target = currentPanelOwner(session.sessionId);
-            if (
-              !target ||
-              !menu.success ||
-              menu.data.sessionId !== session.sessionId ||
-              menu.data.ownerEpoch !== target.bound.epoch ||
-              menu.data.documentId !== documentId
-            )
-              return;
-            return {
-              insert: {
-                source,
-                ref: candidate.value,
-                appearance: 'file',
-                label: menu.data.target.fileName,
-                clipboardText: '@' + menu.data.target.fileName,
-              },
-            };
+            return pickFile(session.sessionId, candidate.value);
           },
           codec: {
             clipboardText: (raw) => {
@@ -745,15 +676,119 @@ export function apply(ctx: Context) {
           },
         }),
       );
+      native.effect(() =>
+        native.inputTriggers.registerSource({
+          trigger: '@',
+          name: deliverableSource,
+          order: 2,
+          showGroupTitle: false,
+          async candidates({ sessionId: id }, { query, signal }) {
+            if (isMaterialMentionPath(query)) return [];
+            const scope = panelQuery(id, signal);
+            if (!scope?.valid()) return [];
+            const { catalog, workspaceId, viewerId, attempt, valid, encode } =
+              scope;
+            const cached = cachedCandidates(id, deliverableSource);
+            if (cached) return cached;
+            const choices = await mentionChoices<InputTriggerCandidate, string>(
+              async (cursor) => {
+                const result = await catalog.listDeliverables(
+                  {
+                    workspaceId,
+                    category: 'artifact',
+                    mention: true,
+                    query: query.slice(0, 200),
+                    cursor,
+                  },
+                  attempt,
+                );
+                if (!valid() || result.viewerId !== viewerId)
+                  return { choices: [], next: null };
+                const quotable = new Set(result.quotableFileIds);
+                return {
+                  choices: result.files
+                    .filter(
+                      (file) =>
+                        file.ownedByMe &&
+                        file.origin === 'business-deliverable' &&
+                        quotable.has(file.objectId),
+                    )
+                    .map((file) => ({
+                      name: file.fileName,
+                      icon: 'file',
+                      section: '文件',
+                      value: encode({
+                        fileName: file.fileName,
+                        pin: {
+                          kind: 'deliverable',
+                          objectId: file.objectId,
+                          checksum: file.checksum,
+                        },
+                      }),
+                    })),
+                  next: result.nextCursor,
+                };
+              },
+              attempt,
+            );
+            return valid() ? choices : [];
+          },
+          onPick: ({ session, candidate }) =>
+            pickFile(session.sessionId, candidate.value),
+        }),
+      );
       // Keep serialization for restored native chips. The profile no longer
       // registers the native source that discovers arbitrary guest files.
       native.effect(() =>
         native.inputTriggers.registerSource({
           trigger: '@',
           name: sessionReferenceSource,
+          order: 1,
           showGroupTitle: false,
-          candidates: async () => [],
-          onPick: () => undefined,
+          async candidates({ sessionId: id }, { query, quoted, signal }) {
+            if (signal.aborted || quoted || isMaterialMentionPath(query))
+              return [];
+            const binding = current(id);
+            const owner = resolveOwner(id);
+            if (!binding || !owner || !lookupConversations) return [];
+            const cached = cachedCandidates(id, sessionReferenceSource);
+            if (cached) return cached;
+            const attempt = AbortSignal.any([signal, active, owner.signal]);
+            const result = await lookupConversations(id, query, attempt);
+            if (!result.ok || attempt.aborted || current(id) !== binding)
+              return [];
+            const listed = native.sessions.list.getSnapshot().byId;
+            return result.value
+              .filter((row) => mayReference(id, row.sessionId))
+              .map((row) =>
+                conversationCandidate(row, listed[row.sessionId]?.title),
+              );
+          },
+          onPick({ session, candidate }) {
+            if (!current(session.sessionId) || !candidate.value) return;
+            const conversation = conversationPick.safeParse(
+              JSON.parse(candidate.value),
+            );
+            if (
+              !conversation.success ||
+              !mayReference(
+                session.sessionId,
+                conversation.data.nativeSessionId,
+              )
+            )
+              return;
+            return {
+              insert: {
+                source: sessionReferenceSource,
+                ref: account
+                  ? JSON.stringify(conversation.data)
+                  : conversation.data.mention,
+                appearance: 'session',
+                label: candidate.name,
+                clipboardText: conversation.data.mention,
+              },
+            };
+          },
           codec: {
             clipboardText: (ref) =>
               account ? conversationPick.parse(JSON.parse(ref)).mention : ref,

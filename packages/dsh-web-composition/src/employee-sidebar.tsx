@@ -207,9 +207,16 @@ export function EmployeeSidebar({
                 closeMobile();
               }}
               onSelectSession={(id) => {
-                closePanel();
-                snapshot.tree.onSelectSession(id);
-                closeMobile();
+                const selection = snapshot.tree.onSelectSession(id);
+                if (!selection) {
+                  closePanel();
+                  closeMobile();
+                  return;
+                }
+                return selection.then((opened) => {
+                  if (opened) closeMobile();
+                  return opened;
+                });
               }}
               onEmployeeNavigate={(id) => {
                 closePanel();

@@ -5,7 +5,6 @@ import {
   Button,
   CapabilityGrid,
   StatusNotice,
-  Switch,
   Tabs,
   TabsContent,
   TabsList,
@@ -80,6 +79,7 @@ import {
 import {
   useCurrentEmployeeIds,
   VocationalEmployeePicker,
+  VocationalBindingSwitch,
   VocationalSelectAll,
 } from './employee-vocational-controls';
 import {
@@ -907,12 +907,13 @@ function VocationalView({
         </span>
       );
     return (
-      <Switch
+      <VocationalBindingSwitch
         label={`${employee.name} · ${skillLabel}`}
         checked={checked}
         disabled={disabled}
-        onCheckedChange={(next) =>
-          void submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
+        reading={readBusy}
+        onChange={(next) =>
+          submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
         }
       />
     );
@@ -1540,7 +1541,7 @@ function VocationalView({
                                 >
                                   {plugin.title}
                                 </Button>
-                                <Switch
+                                <VocationalBindingSwitch
                                   label={`${employee.name} · ${plugin.title}`}
                                   checked={choice.checked}
                                   disabled={
@@ -1549,11 +1550,8 @@ function VocationalView({
                                     !plugin.canManage ||
                                     employeeBatch
                                   }
-                                  onCheckedChange={(next) =>
-                                    void plugin.setEmployees(
-                                      [employee.id],
-                                      next,
-                                    )
+                                  onChange={(next) =>
+                                    plugin.setEmployees([employee.id], next)
                                   }
                                 />
                               </li>
@@ -1805,9 +1803,11 @@ function VocationalView({
           installedSkill,
           enabledEmployeesFor(installedSkill),
         )}
-        disabled={!catalog?.canManage || busy || !!uncertain}
-        onChange={(ids, enabled) =>
-          void submit(skillEmployeeWrites(installedSkill, ids, () => enabled))
+        disabled={!catalog?.canManage || !!uncertain}
+        busy={busy}
+        reading={readBusy}
+        commit={(ids, enabled) =>
+          submit(skillEmployeeWrites(installedSkill, ids, () => enabled))
         }
       />
     );
