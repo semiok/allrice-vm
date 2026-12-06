@@ -47,7 +47,7 @@ type Props = {
   loading?: boolean;
   error?: string;
   drafts?: EmployeeMemoryDraftPort;
-  onReload: () => void;
+  onReload?: () => void;
   onReadDetail: (
     row: MemorySidebarRow,
     signal: AbortSignal,
@@ -415,9 +415,11 @@ function Sidebar(props: Props) {
         ) : props.error ? (
           <p role="alert" className={css.message}>
             {props.error}{' '}
-            <button type="button" onClick={props.onReload}>
-              重试
-            </button>
+            {props.onReload && (
+              <button type="button" onClick={props.onReload}>
+                重试
+              </button>
+            )}
           </p>
         ) : (
           <>

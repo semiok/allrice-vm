@@ -317,7 +317,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     if (available() && !props.listSource)
       await load(undefined, { silent: false });
   }
-  if (props.ownerSignal?.aborted) return null;
+  const signedOut = props.ownerSignal?.aborted === true;
   return (
     <div
       role="region"
@@ -325,16 +325,18 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       style={{ height: '100%', minHeight: 0 }}
     >
       <EmployeeMemorySidebar
-        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${accessRevision}`}
+        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${signedOut ? 'signed-out' : accessRevision}`}
         drafts={drafts}
-        active={props.active !== false && !recheckingAccess}
+        active={!signedOut && props.active !== false && !recheckingAccess}
         employeeName={props.employeeName ?? 'AI 员工'}
         employeeColor={props.employeeColor}
-        rows={page ? [...page.pending, ...page.active] : []}
-        loading={loading || (recheckingAccess && revalidating)}
+        rows={page && !signedOut ? [...page.pending, ...page.active] : []}
+        loading={!signedOut && (loading || (recheckingAccess && revalidating))}
         revalidating={revalidating}
-        error={error}
-        onReload={() => void load(undefined, { silent: false })}
+        error={signedOut ? '登录已失效，请重新登录。' : error}
+        onReload={
+          signedOut ? undefined : () => void load(undefined, { silent: false })
+        }
         onReadSource={readSource}
         onReadDetail={async (row, signal) => {
           try {
