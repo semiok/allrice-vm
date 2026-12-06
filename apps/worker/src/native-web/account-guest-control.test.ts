@@ -223,6 +223,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   } satisfies DEntryEmployeeSessionBinding;
   const agent = {
     id: binding.nativeSessionId,
+    options: {},
     session: {
       id: binding.nativeSessionId,
       header: { id: binding.nativeSessionId, cwd: binding.cwd },
