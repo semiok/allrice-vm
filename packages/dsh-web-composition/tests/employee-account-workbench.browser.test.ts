@@ -695,7 +695,13 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             creation.abandoned!.resolve('reference-a');
             await creation.abandoned!.promise;
           });
-          expect(await editor(a.nativeSessionId).isVisible()).toBe(true);
+          const pendingComposer = page.locator(
+            `[data-conversation-session="${a.nativeSessionId}"] [data-composer-input]`,
+          );
+          await pendingComposer.waitFor();
+          expect(await pendingComposer.getAttribute('aria-disabled')).toBe(
+            'true',
+          );
           expect(await editor(a.referenceNativeSessionId).isVisible()).toBe(
             false,
           );
@@ -8121,7 +8127,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     previousSelection.requested,
                   );
                   onlyOriginalHistory();
-                  await draft.waitFor();
+                  const pendingComposer = page.locator(
+                    `[data-conversation-session="${pendingB.nativeSessionId}"] [data-composer-input]`,
+                  );
+                  await pendingComposer.waitFor();
+                  expect(
+                    await pendingComposer.getAttribute('aria-disabled'),
+                  ).toBe('true');
                   await openDetails('数据分析');
                   if (outcome === 'preflight-back') {
                     const checks = await inventory();

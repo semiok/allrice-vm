@@ -797,7 +797,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           ),
         });
         await originalConversation
-          .getByRole('button', { name: '移除 cold.png' })
+          .getByRole('button', { name: '移除图片 cold.png' })
           .waitFor();
         await page.evaluate(() => {
           const read = FileReader.prototype.readAsDataURL;
@@ -844,7 +844,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await expect
           .poll(() => editor.getAttribute('aria-disabled'))
           .toBe('true');
-        await editor.press('Enter');
+        await editor.evaluate((input: HTMLElement) => {
+          input.tabIndex = -1;
+          input.focus();
+        });
+        await page.keyboard.press('Enter');
         expect(requests).toEqual([]);
         expect(forwarded).toBe(0);
         await expect.poll(() => editor.innerText()).toBe(draft);
@@ -868,7 +872,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(forwarded).toBe(0);
         expect(await editor.innerText()).toBe(draft);
         await originalConversation
-          .getByRole('button', { name: '移除 cold.png' })
+          .getByRole('button', { name: '移除图片 cold.png' })
           .waitFor();
         expect(await current.getAttribute('aria-selected')).toBe('true');
         expect(await opening(third.root.threadId).count()).toBe(0);
