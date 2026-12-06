@@ -1222,6 +1222,8 @@ suite('production account idle ownership', () => {
             }
           }
           const readBinding = accountSessions.readAccountGuestSession;
+          const boundSocket = deferred();
+          const loseSocket = deferred();
           let disconnectedBinding:
             Awaited<ReturnType<typeof blockedBackend>> | undefined;
           const bindingAttempt = vi
@@ -1236,6 +1238,8 @@ suite('production account idle ownership', () => {
               if (!backend || !socket)
                 throw Error('Missing the turn binding socket');
               disconnectedBinding = { ...backend, socket };
+              boundSocket.resolve();
+              await loseSocket.promise;
               socket.destroy();
               return readBinding(request, tx);
             });
@@ -1243,6 +1247,86 @@ suite('production account idle ownership', () => {
             accountModelSelection,
             'readAccountModelForGuest',
           );
+          const recoveringBinding = guestRead(
+            'read-turn-dispatch',
+            AbortSignal.timeout(3_000),
+            undefined,
+            200,
+            true,
+          );
+          void recoveringBinding.catch(boundSocket.reject);
+          try {
+            await boundSocket.promise;
+            await underReadLock(async (blocked, release) => {
+              loseSocket.resolve();
+              await blockedBackend(
+                blocked,
+                'Host proof after binding disconnected',
+              );
+              await delay(750);
+              expect(selectAfterRetry).not.toHaveBeenCalled();
+              release();
+              await expect(recoveringBinding).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+                modelRoute: null,
+              });
+            }, 'allrice_d_entry_account_hosts');
+            expect(bindingAttempt).toHaveBeenCalledTimes(2);
+            expect(selectAfterRetry).toHaveBeenCalledOnce();
+            if (!disconnectedBinding)
+              throw Error('Binding did not use PostgreSQL');
+            await expectJoined(disconnectedBinding);
+          } finally {
+            loseSocket.resolve();
+            await recoveringBinding.catch(() => {});
+            bindingAttempt.mockRestore();
+            selectAfterRetry.mockRestore();
+          }
+          const shortRead = trusted.shortRead!;
+          const choose = accountModelSelection.readAccountModelForGuest;
+          const denyRetry = vi
+            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .mockImplementationOnce(
+              async (binding, adapter, caller, verify) => {
+                const losingRollback = vi.fn();
+                const reader = vi
+                  .spyOn(trusted, 'shortRead')
+                  .mockImplementation(async (active, read, options) => {
+                    try {
+                      return await shortRead(active, read, options);
+                    } catch (error) {
+                      expect(error).toMatchObject({
+                        code: 'authorization_denied',
+                      });
+                      losingRollback();
+                      await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+                      throw Object.assign(
+                        Error('Connection closed during rollback'),
+                        {
+                          code: 'CONNECTION_CLOSED',
+                        },
+                      );
+                    }
+                  })
+                  .mockRejectedValueOnce(
+                    Object.assign(Error('Model lock timed out'), {
+                      code: '55P03',
+                    }),
+                  );
+                const recheck = vi.fn(async (active: AbortSignal) => {
+                  if (recheck.mock.calls.length === 1)
+                    await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+                  await verify(active);
+                });
+                try {
+                  return await choose(binding, adapter, caller, recheck);
+                } finally {
+                  reader.mockRestore();
+                  expect(recheck).toHaveBeenCalledOnce();
+                  expect(losingRollback).toHaveBeenCalledOnce();
+                }
+              },
+            );
           try {
             await expect(
               guestRead(
@@ -1252,21 +1336,12 @@ suite('production account idle ownership', () => {
                 200,
                 true,
               ),
-            ).resolves.toMatchObject({
-              sessionBinding: { binding: root },
-              modelRoute: null,
-            });
-            expect(bindingAttempt).toHaveBeenCalledTimes(2);
-            expect(selectAfterRetry).toHaveBeenCalledOnce();
-            if (!disconnectedBinding)
-              throw Error('Binding did not use PostgreSQL');
-            await expectJoined(disconnectedBinding);
+            ).rejects.toMatchObject({ code: 'DENIED' });
+            expect(denyRetry).toHaveBeenCalledOnce();
           } finally {
-            bindingAttempt.mockRestore();
-            selectAfterRetry.mockRestore();
+            denyRetry.mockRestore();
+            await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
           }
-          const shortRead = trusted.shortRead!;
-          const choose = accountModelSelection.readAccountModelForGuest;
           const denySelection = vi
             .spyOn(accountModelSelection, 'readAccountModelForGuest')
             .mockImplementationOnce(async (...args) => {

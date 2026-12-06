@@ -354,8 +354,10 @@ export function createAccountHostCapabilityHandler(
         stage = 'projection';
         const assertCurrent = (signal: AbortSignal) =>
           assertExact(entry, signal, true, job.jobId, { shortRead: true });
+        const verifyCurrentHost = (signal: AbortSignal) =>
+          readWithCurrentHost(signal, assertCurrent);
         await (body.args.model
-          ? readWithCurrentHost(checking, assertCurrent)
+          ? verifyCurrentHost(checking)
           : assertCurrent(checking));
         // Resolution permits an absent origin only when its probe blocked.
         // Egress and the exact Host still have to admit this empty receipt.
@@ -366,7 +368,7 @@ export function createAccountHostCapabilityHandler(
               body,
               context.requestId,
               checking,
-              assertCurrent,
+              verifyCurrentHost,
               request.receivedAt,
             )
           : accountTurnBindingPending;
@@ -877,8 +879,10 @@ export function createAccountHostCapabilityHandler(
       };
       assertBinding(origin);
       const assertCurrentModelHost = (signal: AbortSignal) =>
-        assertExact(entry, signal, true, job.jobId, { shortRead: true });
-      await readWithCurrentHost(checking, assertCurrentModelHost);
+        readWithCurrentHost(signal, (active) =>
+          assertExact(entry, active, true, job.jobId, { shortRead: true }),
+        );
+      await assertCurrentModelHost(checking);
       const selected = await readAccountModelForGuest(
         value,
         entry.adapter,

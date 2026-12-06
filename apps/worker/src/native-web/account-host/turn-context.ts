@@ -26,16 +26,13 @@ export type AccountTurnContextCommand = Extract<
 
 export const accountTurnBindingBlocked = Symbol('account turn binding blocked');
 
-export async function probeAccountTurnBinding<T>(
+async function readBindingDecision<T>(
   signal: AbortSignal,
   read: (tx: Transaction, active: AbortSignal) => Promise<T>,
-): Promise<T | typeof accountTurnBindingBlocked> {
+) {
   let rejected: { error: unknown } | undefined;
   try {
     return await withDatabaseShortRead(signal, async (tx, active) => {
-      // A2 uses unlocked reads. An incompatible relation lock should hand
-      // off to read-session, even during the initial origin lookup.
-      await tx`set local lock_timeout = '1ms'`;
       try {
         return await read(tx, active);
       } catch (error) {
@@ -43,9 +40,26 @@ export async function probeAccountTurnBinding<T>(
         throw error;
       }
     });
-  } catch (failure) {
+  } catch (error) {
     signal.throwIfAborted();
-    const error = rejected ? rejected.error : failure;
+    // A connection failure during rollback cannot undo an A2 decision.
+    throw rejected ? rejected.error : error;
+  }
+}
+
+export async function probeAccountTurnBinding<T>(
+  signal: AbortSignal,
+  read: (tx: Transaction, active: AbortSignal) => Promise<T>,
+): Promise<T | typeof accountTurnBindingBlocked> {
+  try {
+    return await readBindingDecision(signal, async (tx, active) => {
+      // A2 uses unlocked reads. An incompatible relation lock should hand
+      // off to read-session, even during the initial origin lookup.
+      await tx`set local lock_timeout = '1ms'`;
+      return read(tx, active);
+    });
+  } catch (error) {
+    signal.throwIfAborted();
     if (
       error instanceof DEntryA2WriteFrozenError ||
       (error instanceof Error && 'code' in error && error.code === '55P03')
@@ -129,7 +143,7 @@ export function readAccountTurnContext(
   body: AccountTurnContextCommand,
   requestId: string,
   signal: AbortSignal,
-  verifyModelRetry: (signal: AbortSignal) => Promise<void>,
+  verifyCurrentHost: (signal: AbortSignal) => Promise<void>,
   receivedAt = performance.now(),
 ) {
   if (
@@ -145,7 +159,7 @@ export function readAccountTurnContext(
       const readBinding = turnBindingRead(binding, requestId);
       let probed = false;
       const sessionBinding = await awaitAccountVmShortRead(active, async () => {
-        if (probed) await verifyModelRetry(active);
+        if (probed) await verifyCurrentHost(active);
         probed = true;
         return probeAccountTurnBinding(active, readBinding);
       });
@@ -153,8 +167,8 @@ export function readAccountTurnContext(
         return accountTurnBindingPending;
 
       const verifyBeforeModelRetry = async (signal: AbortSignal) => {
-        await verifyModelRetry(signal);
-        await withDatabaseShortRead(signal, readBinding);
+        await verifyCurrentHost(signal);
+        await readBindingDecision(signal, readBinding);
       };
       const model = body.args.model
         ? readAccountModelForGuest(
