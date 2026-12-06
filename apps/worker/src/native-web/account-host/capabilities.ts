@@ -68,6 +68,7 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
+import { modelForRoot } from './tasks.js';
 import {
   AccountTurnPrepUnavailable,
   readAccountTurnContext,
@@ -95,12 +96,7 @@ export function createAccountHostCapabilityHandler(
   native: AccountHostNative,
   delegate: AccountHostDelegate,
 ): AccountHostCapabilityHandler {
-  const {
-    assertExact,
-    withAccountSessionAuthority,
-    goalRuntime,
-    modelForRoot,
-  } = native;
+  const { assertExact, withAccountSessionAuthority, goalRuntime } = native;
   const terminalRegistrationMs = 120_000;
   const terminalClockSkewMs = 30_000;
   function terminalAdmissions(entry: Entry) {
