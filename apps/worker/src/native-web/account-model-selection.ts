@@ -203,7 +203,19 @@ export async function resolveAccountModelRoute(
       ? null
       : readDEntryAccountModelSelection(target, sql),
   ]);
-  if (models.status === 'rejected') throw models.reason;
+  if (models.status === 'rejected') {
+    const reason: unknown = models.reason;
+    // A failed selection query can abort the shared transaction while the
+    // channel list is still reading. Keep the originating query's error.
+    if (
+      selection.status === 'rejected' &&
+      reason instanceof Error &&
+      'code' in reason &&
+      reason.code === '25P02'
+    )
+      throw selection.reason;
+    throw reason;
+  }
   if (selection.status === 'rejected') throw selection.reason;
   const authorized = models.value;
   const saved = selection.value;
