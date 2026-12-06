@@ -653,6 +653,21 @@ suite('production account idle ownership', () => {
         try {
           await expect(
             guestRead(
+              'read-turn-dispatch',
+              signal,
+              () =>
+                db`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+              where person_id=${host.personId} and generation=${host.generation}`,
+            ),
+          ).rejects.toMatchObject({ code: 'DENIED' });
+        } finally {
+          await db`update allrice_d_entry_account_hosts set job_id=${jobId}
+            where person_id=${host.personId} and generation=${host.generation}`;
+        }
+
+        try {
+          await expect(
+            guestRead(
               'read-model',
               signal,
               () => db`
@@ -720,6 +735,32 @@ suite('production account idle ownership', () => {
               where pid=${backend.pid} and backend_start::text=${backend.started}`,
             ).toHaveLength(0);
           });
+        await underReadLock(async (blocked, release) => {
+          const reading = guestRead(
+            'read-turn-dispatch',
+            AbortSignal.timeout(4_000),
+          );
+          void reading.catch(() => {});
+          try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              await blockedBackend(
+                blocked,
+                'turn dispatch waiting on current A2 authorization',
+              );
+              await vi.waitFor(
+                async () => expect(await blocked()).toHaveLength(0),
+                { interval: 10 },
+              );
+            }
+            release();
+            await expect(reading).resolves.toMatchObject({
+              sessionBinding: { binding: root },
+            });
+          } finally {
+            release();
+            await reading.catch(() => {});
+          }
+        }, 'allrice_d_entry_a2_revocation_freezes');
         for (const relation of [
           'person_virtual_machines',
           'allrice_chat_sessions',
