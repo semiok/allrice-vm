@@ -25,10 +25,12 @@ export function createGuestTurnContext(input: {
   readPrep(
     id: string,
     active: AbortSignal,
+    model?: boolean,
   ): Promise<AccountTurnPrep | typeof accountLegacyTurnProtocol | undefined>;
   readDispatch(
     id: string,
     active: AbortSignal,
+    model?: boolean,
   ): Promise<AccountTurnDispatch | undefined>;
   readLegacyBinding(id: string, active: AbortSignal): Promise<Binding | null>;
 }) {
@@ -68,6 +70,7 @@ export function createGuestTurnContext(input: {
       context: Assembly,
       assemble: (model?: ModelRoute) => Promise<T>,
       owner?: AbortSignal,
+      wantsModel?: boolean,
     ) {
       const { agent, scope, signal } = context;
       if (!agent || scope !== agent || !signal || !input.eligible(agent))
@@ -80,7 +83,11 @@ export function createGuestTurnContext(input: {
         return assemble(enclosing.value?.modelRoute);
       }
       const turn = begin(agent, signal, owner);
-      const receipt = await input.readPrep(turn.session.id, turn.active);
+      const receipt = await input.readPrep(
+        turn.session.id,
+        turn.active,
+        wantsModel,
+      );
       assertAssembly(turn, context);
       const legacy = receipt === accountLegacyTurnProtocol;
       const value = legacy ? undefined : receipt;
@@ -120,6 +127,7 @@ export function createGuestTurnContext(input: {
       configure: () => Promise<T>,
       finish: (config: T, model?: ModelRoute) => R | Promise<R>,
       owner?: AbortSignal,
+      wantsModel?: boolean,
     ) {
       if (!input.eligible(agent)) return finish(await configure());
       const turn = { ...begin(agent, signal, owner), configuring: true };
@@ -136,7 +144,7 @@ export function createGuestTurnContext(input: {
       const outcome =
         legacy?.agent === agent && legacy.session === turn.session
           ? undefined
-          : await input.readDispatch(turn.session.id, turn.active);
+          : await input.readDispatch(turn.session.id, turn.active, wantsModel);
       assertTurn(turn);
       const binding = outcome
         ? outcome.sessionBinding.binding

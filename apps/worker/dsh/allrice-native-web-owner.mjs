@@ -2289,8 +2289,8 @@ function managedModelRoute(
 }
 
 function accountModelOwner(select, rules, session, isManagedSubagent) {
-  if (session.header.origin !== 'subagent') return session.id;
-  if (!isManagedSubagent?.(session.id)) return undefined;
+  const child = session.header.origin === 'subagent';
+  if (child && !isManagedSubagent?.(session.id)) return undefined;
   const pin = managedModelRoute(
     select,
     rules,
@@ -2298,7 +2298,8 @@ function accountModelOwner(select, rules, session, isManagedSubagent) {
     session,
     isManagedSubagent,
   );
-  return pin.provider ? undefined : session.header.parentSession;
+  if (pin.provider) return undefined;
+  return child ? session.header.parentSession : session.id;
 }
 
 export function managedModelRequest(
@@ -2347,7 +2348,17 @@ export function managedModelRequest(
     const finish = (config, prepared) =>
       configure(agent, signal, config, prepared);
     return withTurnDispatch && isNativeOrdinaryRoot(agent.session.header)
-      ? withTurnDispatch(agent, signal, next, finish, lifetime)
+      ? withTurnDispatch(
+          agent,
+          signal,
+          next,
+          finish,
+          lifetime,
+          Boolean(
+            readAccountModel &&
+            accountModelOwner(select, rules, agent.session, isManagedSubagent),
+          ),
+        )
       : finish(await next());
   };
 }
@@ -2405,6 +2416,15 @@ export function managedModelPrompt(
           context,
           (prepared) => assemble(context, next, prepared),
           lifetime,
+          Boolean(
+            readAccountModel &&
+            accountModelOwner(
+              select,
+              rules,
+              context.agent.session,
+              isManagedSubagent,
+            ),
+          ),
         )
       : assemble(context, next);
 }

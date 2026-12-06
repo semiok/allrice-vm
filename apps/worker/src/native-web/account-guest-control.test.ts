@@ -488,11 +488,17 @@ it('lets a fixed-model turn wait for its binding past the model-selection budget
   );
   try {
     const caller = new AbortController();
-    const reader = createAccountGuestTurnReader(accountReverse, z);
-    const read = reader.readDispatch('session', caller.signal);
+    const reader = createAccountGuestTurnReader(
+      { ...accountReverse, modelSelection: true },
+      z,
+    );
+    const read = reader.readDispatch('session', caller.signal, false);
     await vi.advanceTimersByTimeAsync(3_500);
     await expect(read).resolves.toBeUndefined();
     expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toMatchObject({
+      args: { model: false },
+    });
     expect(send.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
   } finally {
     send.mockRestore();

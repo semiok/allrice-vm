@@ -83,7 +83,7 @@ async function currentWriteTarget(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
   lockedEmployeeId?: string,
-  options?: { pinRoot: true; signal?: AbortSignal },
+  options?: { pinRoot: true; publication?: true; signal?: AbortSignal },
 ) {
   // A bounded grant publication additionally pins the session until delivery.
   // A2 registration repeats these reads under its matching scope locks.
@@ -97,6 +97,20 @@ async function currentWriteTarget(
   signal?.throwIfAborted();
   if (lockedEmployeeId !== undefined && lockedEmployeeId !== employeeId)
     return denied();
+
+  if (options?.publication) {
+    const keys = writeScopes(binding, employeeId).map(orderingKey).sort();
+    // An in-flight revocation either finishes first or prevents publication.
+    // Use try-locks to preserve the writer order and avoid holding Host
+    // locks while another employee's authorization is changing.
+    const scopes = await tx<{ locked: boolean }[]>`
+      select pg_try_advisory_xact_lock_shared(hashtextextended(key, 0)) as locked
+      from unnest(${keys}::text[]) with ordinality as scope(key, position)
+      order by position`;
+    signal?.throwIfAborted();
+    if (scopes.some(({ locked }) => !locked))
+      throw new DEntryA2WriteFrozenError();
+  }
 
   const [frozen] =
     await tx`select 1 from allrice_d_entry_a2_revocation_freezes f
@@ -142,7 +156,7 @@ async function currentWriteTarget(
     tx,
     binding,
     binding.employeeInstanceId,
-    false,
+    options?.publication ? 'dispatch' : false,
     signal,
   );
   if (employee?.workspaceId !== binding.workspaceId) return denied();
@@ -153,7 +167,7 @@ async function currentWriteTarget(
 export async function assertDEntryA2WriteOpen(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
-  options?: { pinRoot: true; signal?: AbortSignal },
+  options?: { pinRoot: true; publication?: true; signal?: AbortSignal },
 ): Promise<void> {
   await currentWriteTarget(tx, binding, undefined, options);
 }

@@ -691,11 +691,15 @@ suite('production account idle ownership', () => {
             release: () => void,
           ) => Promise<void>,
           relation = 'person_virtual_machines',
+          row?: { key: string; value: string },
         ) => {
           const locked = deferred<number>();
           const release = deferred();
           const blocker = db.begin(async (tx) => {
-            await tx`lock table ${tx(relation)} in access exclusive mode`;
+            if (row)
+              await tx`select 1 from ${tx(relation)}
+                where ${tx(row.key)}=${row.value} for update`;
+            else await tx`lock table ${tx(relation)} in access exclusive mode`;
             const [backend] = await tx<
               { pid: number }[]
             >`select pg_backend_pid() as pid`;
@@ -742,6 +746,68 @@ suite('production account idle ownership', () => {
               where pid=${backend.pid} and backend_start::text=${backend.started}`,
             ).toHaveLength(0);
           });
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead('read-turn-dispatch', signal);
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(blocked, 'Host row before turn publication');
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              release();
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+            }
+          },
+          'allrice_d_entry_account_hosts',
+          { key: 'person_id', value: host.personId },
+        );
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead('read-turn-dispatch', signal);
+            void reading.catch(() => {});
+            const changing = deferred<number>();
+            let changingJob: Promise<unknown> | undefined;
+            try {
+              const publication = await blockedBackend(
+                blocked,
+                'A2 row during turn publication',
+              );
+              changingJob = db.begin(async (tx) => {
+                const [row] = await tx<
+                  { pid: number }[]
+                >`select pg_backend_pid() as pid`;
+                changing.resolve(row!.pid);
+                await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+                where person_id=${host.personId}`;
+              });
+              void changingJob.catch(changing.reject);
+              const writer = await changing.promise;
+              await vi.waitFor(
+                async () => {
+                  const [row] = await db<
+                    { blockers: number[] }[]
+                  >`select pg_blocking_pids(${writer}::int) as blockers`;
+                  expect(row?.blockers).toContain(publication.pid);
+                },
+                { interval: 10, timeout: 300 },
+              );
+              release();
+              await expect(reading).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+              });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await changingJob?.catch(() => {});
+              await setJob(jobId);
+            }
+          },
+          'allrice_chat_sessions',
+          { key: 'id', value: thread.id },
+        );
         for (const relation of [
           'person_virtual_machines',
           'allrice_chat_sessions',

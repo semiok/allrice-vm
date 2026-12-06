@@ -1598,6 +1598,39 @@ it('uses the current scoped model in the native prompt without mutating the reta
   });
 });
 
+it('requests binding only for a pinned model in both native turn hooks', async () => {
+  const signal = new AbortController().signal;
+  const route = { provider: 'openai', model: 'pinned' };
+  const rules = [{ ...route, sessionId: 'fixed', scope: 'root' }];
+  const context = { agent: { session: { id: 'fixed', header: {} } }, signal };
+  const readAccountModel = vi.fn();
+  const prep = vi.fn(async (_context, next) => next());
+  const dispatch = vi.fn(async (_agent, _signal, next, finish) =>
+    finish(await next()),
+  );
+  await managedModelPrompt(
+    selectScopedModel,
+    rules,
+    route,
+    signal,
+    readAccountModel,
+    undefined,
+    prep,
+  )(null, context, async () => ({ variables: {} }));
+  await managedModelRequest(
+    selectScopedModel,
+    rules,
+    route,
+    signal,
+    readAccountModel,
+    undefined,
+    dispatch,
+  )(context, async () => route);
+  expect(prep.mock.calls[0]?.[3]).toBe(false);
+  expect(dispatch.mock.calls[0]?.[5]).toBe(false);
+  expect(readAccountModel).not.toHaveBeenCalled();
+});
+
 it.each(['request', 'prompt'])(
   'does not return a model selection from a retired owner during %s',
   async (mode) => {
