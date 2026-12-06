@@ -1356,7 +1356,9 @@ suite('production account idle ownership', () => {
   it.each([undefined, 300_000, 600_000])(
     'fences idle stop (%s ms)',
     checkIdle,
-    30_000,
+    // This fixture deliberately waits through several real PostgreSQL locks
+    // and verifies retirement before unblocking each relation.
+    45_000,
   );
 
   async function checkIdle(configured: number | undefined) {
