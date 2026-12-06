@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   DEntryDelegationOriginSchema,
@@ -12,6 +13,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryBusinessRunOrigin,
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
   lockBrandMediaAiSettlement,
@@ -29,6 +31,7 @@ import {
   readDEntryEmployeeSessionRoot,
   readDEntryLoginDispatchDeadline,
   readPersonVmWakeRoster,
+  requireCurrentWorkspaceWriteAuthority,
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
   type DEntryBusinessRequest,
@@ -65,6 +68,7 @@ import {
   boundBusinessFirstWrite,
   createProductionDEntryBusiness,
   type BusinessTransaction,
+  type NativeModelBusinessAdmission,
 } from '../production-dentry-business.js';
 import {
   assertOwnerSchedule,
@@ -96,6 +100,13 @@ const enabledTeamPreference = z.looseObject({
   enabled: z.literal(true),
   revision: z.int().nonnegative(),
 });
+
+export type AccountModelEvidenceReader = <T>(
+  bound: NativeModelBusinessAdmission,
+  signal: AbortSignal,
+  persisted: boolean,
+  read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
+) => Promise<T>;
 
 /** Model ingress uses native attempt/recipient proof and the account's A1/A3/A4
  * evidence before passing the same immutable source to A5 and the gateway. */
@@ -163,12 +174,23 @@ export function createProductionAccountModel(
     using activeLink = createLinkedAbortSignal([caller, guest.revoked]);
     const active = activeLink.signal;
     active.throwIfAborted();
+    let ordinaryHuman = false;
+    function assertLocalHostLifetime(signal: AbortSignal) {
+      guest.revoked.throwIfAborted();
+      taskRuntimeRevoked?.throwIfAborted();
+      signal.throwIfAborted();
+    }
     const proofSessions: typeof sessions = {
       ...sessions,
       inspect(id, workspaceId, signal) {
-        return readProof(signal, () =>
-          sessions.inspect(id, workspaceId, signal),
-        );
+        // Ordinary A5 preflight is already bracketed by the caller's
+        // Host/task proof and the locked A5 recheck. The read-only native
+        // preset observation needs the live Host signal between them.
+        return ordinaryHuman
+          ? sessions.inspect(id, workspaceId, signal, async (current) =>
+              assertLocalHostLifetime(current),
+            )
+          : readProof(signal, () => sessions.inspect(id, workspaceId, signal));
       },
     };
     markStage?.('account_session');
@@ -216,17 +238,11 @@ export function createProductionAccountModel(
       authenticatedAt: new Date().toISOString(),
     };
 
-    async function assertHostCurrent(
+    async function assertReadyHost(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
       guest.revoked.throwIfAborted();
-      if (tx) {
-        // The captured Guest is fenced on replacement. A locked proof must
-        // use its own connection or concurrent calls can exhaust the pool
-        // with transactions waiting for a second connection to resolve it.
-        await assertDEntryAccountHostWriter(tx, key, true);
-      }
       const now = await currentModel(signal, tx);
       if (
         !sameDEntryAccountHost(now.key, key) ||
@@ -234,8 +250,36 @@ export function createProductionAccountModel(
         now.taskRuntimeRevoked !== taskRuntimeRevoked
       )
         return denied();
-      guest.revoked.throwIfAborted();
-      signal.throwIfAborted();
+      assertLocalHostLifetime(signal);
+    }
+
+    async function assertHostCurrent(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      if (!tx) {
+        if (!ordinaryHuman) return assertReadyHost(signal);
+        return readHostEvidence(signal, async () => {});
+      }
+      // The VM and Host rows, followed by the exact local job, use the
+      // caller's locked transaction. There is no nested connection checkout.
+      await assertDEntryAccountHostWriter(tx, key, true);
+      await assertReadyHost(signal, tx);
+    }
+
+    function readHostEvidence<T>(
+      signal: AbortSignal,
+      read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
+    ) {
+      return withDatabaseShortRead(
+        signal,
+        async (tx, active) => {
+          await assertReadyHost(active, tx);
+          return read(tx, active);
+        },
+        getDatabase(),
+        { repeatableRead: true },
+      );
     }
 
     function readAttempt(
@@ -1064,6 +1108,16 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx?: BusinessTransaction,
     ) {
+      if (ordinaryHuman && !tx) {
+        signal.throwIfAborted();
+        await getDatabase().begin(async (tx) => {
+          await boundBusinessFirstWrite(tx);
+          await assertHostCurrent(signal, tx);
+          await assertTask(signal, tx);
+        });
+        assertLocalHostLifetime(signal);
+        return;
+      }
       await assertHostCurrent(signal, tx);
       await assertTask(signal, tx);
     }
@@ -1123,7 +1177,9 @@ export function createProductionAccountModel(
             selected.nativeSessionId !== session.nativeSessionId
           )
             return denied();
-          await assertAdmission(signal, tx);
+          // The ordinary path did this before reading the native preset
+          // and repeats it under locks before using the result.
+          if (!ordinaryHuman || tx) await assertAdmission(signal, tx);
           if (messages)
             await assertOwnerSchedule(
               guest,
@@ -1148,6 +1204,107 @@ export function createProductionAccountModel(
         },
       },
     });
+    ordinaryHuman =
+      kind === 'assistant' &&
+      request.source.kind === 'human' &&
+      !parent &&
+      !rootRelay &&
+      !messages &&
+      !teamReturnTask &&
+      !wanted.teamGrantEpoch &&
+      !wanted.teamHistorySubjects &&
+      !wanted.teamHistoryReturns &&
+      !wanted.subagentGrantEpoch &&
+      !wanted.brandMediaGrant;
+    const admitted = new WeakSet<NativeModelBusinessAdmission>();
+    const sessionGate = createDEntryEmployeeSessionGate(proofSessions);
+
+    async function withModelEvidence<T>(
+      bound: NativeModelBusinessAdmission,
+      signal: AbortSignal,
+      persisted: boolean,
+      read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
+    ) {
+      if (!admitted.has(bound)) return denied();
+      using proof = createLinkedAbortSignal([signal, guest.revoked]);
+      const active = proof.signal;
+      // Check the live native preset before entering PG. Inside the
+      // transaction the canonical A5 gate must reproduce its exact binding.
+      await assertHostCurrent(active);
+      await sessionGate.assertPreset(session, active);
+      const value = await withDEntryBusinessAuthority(
+        request,
+        active,
+        async (scope, tx, current) => {
+          if (
+            !isDeepStrictEqual(scope.origin.session, session) ||
+            scope.origin.rootNativeSessionId !==
+              bound.root.rootNativeSessionId ||
+            scope.currentEmployeeRelease !== bound.call.employeeRelease
+          )
+            return denied();
+          await assertAdmission(current, tx);
+          if (persisted)
+            await assertDEntryBusinessRunOrigin(
+              tx,
+              scope,
+              bound.call.execution.runId,
+              request.source,
+            );
+          const value = await read(tx, current);
+          current.throwIfAborted();
+          return value;
+        },
+      );
+      assertLocalHostLifetime(active);
+      return value;
+    }
+
+    async function readAttemptWithModelEvidence(
+      bound: NativeModelBusinessAdmission,
+      signal: AbortSignal,
+      read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<void>,
+    ) {
+      await withModelEvidence(bound, signal, true, read);
+      // The enclosing authorization must pair this current recipient read
+      // with a fresh Host and login snapshot after revalidating the route.
+      return guest.readNativeAttemptFor(
+        bound.call.context,
+        address,
+        signal,
+        kind,
+        async (active) => assertLocalHostLifetime(active),
+      );
+    }
+
+    async function assertAttemptHostAndLogin(signal: AbortSignal) {
+      await readHostEvidence(signal, async (tx, active) => {
+        await requireCurrentWorkspaceWriteAuthority(
+          context,
+          session.workspaceId,
+          tx,
+        );
+        assertLocalHostLifetime(active);
+      });
+    }
+
+    async function bind(call: ModelCallBinding, signal: AbortSignal) {
+      const original = await business.bindModel(request, call, signal);
+      if (!ordinaryHuman) return original;
+      const bound: NativeModelBusinessAdmission = {
+        ...original,
+        async assertCanIssue(active) {
+          await withModelEvidence(bound, active, false, async () => {});
+        },
+        async assertCurrent(active, transaction) {
+          if (transaction) return original.assertCurrent(active, transaction);
+          await withModelEvidence(bound, active, true, async () => {});
+        },
+      };
+      admitted.add(bound);
+      return bound;
+    }
+
     active.throwIfAborted();
     return {
       identity,
@@ -1209,6 +1366,13 @@ export function createProductionAccountModel(
           ? withTeamFirstWrite
           : undefined,
       readAttempt: recheckAttempt,
+      withModelEvidence: ordinaryHuman ? withModelEvidence : undefined,
+      ordinaryAttemptEvidence: ordinaryHuman
+        ? {
+            read: readAttemptWithModelEvidence,
+            assertHostAndLogin: assertAttemptHostAndLogin,
+          }
+        : undefined,
       memoryPrompt:
         kind === 'assistant' &&
         origin.kind === 'human' &&
@@ -1223,8 +1387,7 @@ export function createProductionAccountModel(
         runId,
         executionId: scheduledRunId([runId, kind, attempt.id]),
       },
-      bind: (call: ModelCallBinding, signal: AbortSignal) =>
-        business.bindModel(request, call, signal),
+      bind,
     };
   };
 }

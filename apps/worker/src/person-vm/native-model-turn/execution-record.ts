@@ -2,6 +2,7 @@ import type {
   BusinessTransaction,
   NativeModelBusinessAdmission,
 } from '../production-dentry-business.js';
+import type { AccountModelEvidenceReader } from '../model-authorization/account-model.js';
 import { isDeepStrictEqual } from 'node:util';
 import { type DEntryGoalModelReceipt } from '@allrice/contracts';
 import {
@@ -360,27 +361,44 @@ function assertExecutionProjection(
 /** Observe the committed Run/step on the connection holding fresh A5
  * authority. The old two independent short-read transactions were needed
  * when the authority check happened between them on a separate connection. */
-export function readAccountExecutionProjection(
+export async function readAccountExecutionInTransaction(
+  call: ModelCallBinding,
+  tx: BusinessTransaction,
+  signal: AbortSignal,
+) {
+  const projection = await readDEntryNativeExecution(
+    call.context,
+    call.execution,
+    signal,
+    undefined,
+    async (active) => active.throwIfAborted(),
+    tx,
+  );
+  assertExecutionProjection(call, projection);
+  return projection;
+}
+
+export async function readAccountExecutionProjection(
   call: ModelCallBinding,
   business: NativeModelBusinessAdmission,
   signal: AbortSignal,
+  evidenceReader?: AccountModelEvidenceReader,
 ) {
-  return business.withDispatch(signal, async (tx, active) => {
-    const projection = await readDEntryNativeExecution(
-      call.context,
-      call.execution,
-      active,
-      undefined,
-      async (checking) => checking.throwIfAborted(),
+  const read = async (tx: BusinessTransaction, active: AbortSignal) => {
+    const projection = await readAccountExecutionInTransaction(
+      call,
       tx,
+      active,
     );
-    assertExecutionProjection(call, projection);
     const loginDeadline = await readDEntryLoginDispatchDeadline(
       tx,
       call.context,
     );
     return { projection, loginDeadline };
-  });
+  };
+  return evidenceReader
+    ? evidenceReader(business, signal, true, read)
+    : business.withDispatch(signal, read);
 }
 
 /** Every Gateway check proves the exact durable Run and step under fresh A5
@@ -391,8 +409,18 @@ export function assertAccountExecutionProjection(
   business: NativeModelBusinessAdmission,
   signal: AbortSignal,
 ) {
-  return business.withDispatch(signal, async (tx, active) => {
-    const [row] = await tx`select 1
+  return business.withDispatch(signal, (tx, active) =>
+    assertAccountExecutionInTransaction(call, projection, tx, active),
+  );
+}
+
+export async function assertAccountExecutionInTransaction(
+  call: ModelCallBinding,
+  projection: NativeExecutionProjection,
+  tx: BusinessTransaction,
+  signal: AbortSignal,
+) {
+  const [row] = await tx`select 1
       from allrice_runs r
       join allrice_run_events e on e.run_id=r.id and e.id=${call.execution.executionId}
         and e.event_type='step.started'
@@ -400,9 +428,8 @@ export function assertAccountExecutionProjection(
         and r.workspace_id=${call.context.workspaceId} and r.owner_id=${call.vm.personId}
         and r.state='running' and r.execution_spec=${tx.json(projection.prompt)}
         and e.payload=${tx.json(projection.attempt)}`;
-    active.throwIfAborted();
-    if (!row) return reject();
-  });
+  signal.throwIfAborted();
+  if (!row) return reject();
 }
 
 export type EvidenceReceipt = NonNullable<
