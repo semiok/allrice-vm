@@ -122,6 +122,52 @@ it('keeps the account guard isolated to its owning Cordis scope', async () => {
   }
 });
 
+it('bounds optional vocational assembly while keeping the caller live', async () => {
+  const { ctx } = await createToolRuntime();
+  const caller = new AbortController();
+  const agent = {
+    id: 'native-root',
+    session: { header: {} },
+  } as unknown as Agent;
+  const refresh = vi.fn(async (_agent: Agent, signal: AbortSignal) => {
+    await delay(60_000, undefined, { signal });
+    return false;
+  });
+  try {
+    await ctx.plugin({
+      inject: ['tools', 'systemPrompt'],
+      apply(scope) {
+        installAccountEmployeeToolGuard(scope, {
+          admitted: () => new Map(),
+          delegationDepthOf: () => 0,
+          readCurrent: async () => {
+            throw Error('Unexpected tool execution');
+          },
+          current: new AsyncLocalStorage(),
+          lifetime: caller.signal,
+          preparedVocational: () => 'projection',
+          vocational: {
+            refresh,
+            definition: () => undefined,
+            definitions: () => [],
+          },
+        });
+      },
+    });
+    await expect(
+      ctx.systemPrompt.assemble({ scope: agent, agent, signal: caller.signal }),
+    ).resolves.toMatchObject({ tools: [] });
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(refresh.mock.calls[0]?.[1].reason).toMatchObject({
+      name: 'TimeoutError',
+    });
+    expect(caller.signal.aborted).toBe(false);
+  } finally {
+    caller.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
 it('projects human-only tool bodies and their native reminder out of an automated request', async () => {
   const { ctx } = await createToolRuntime();
   const signal = new AbortController().signal;

@@ -8,6 +8,7 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { accountTeamToolHistorySchema } from '../account-capabilities/team-lease-wire.js';
+import { accountTurnContextCommands } from '../account-capabilities/turn-context-wire.js';
 
 export const nativeId = z.string().min(1).max(256);
 export const inboxFacts = z.strictObject({
@@ -23,11 +24,15 @@ const reverseWriteArgs = z.strictObject({
 export const AccountGuestReadSessionRequestSchema = z.strictObject({
   command: z.literal('read-session'),
   generation: z.uuid(),
-  args: z.strictObject({
-    id: nativeId,
-    peers: z.array(z.uuid()).optional(),
-    vocational: z.literal(true).optional(),
-  }),
+  args: z
+    .strictObject({
+      id: nativeId,
+      peers: z.array(z.uuid()).optional(),
+      vocational: z
+        .union([z.literal(true), z.literal('projection')])
+        .optional(),
+    })
+    .refine(({ peers, vocational }) => vocational !== 'projection' || !peers),
 });
 const brandMediaOptionalToolFields = new Set([
   'articleId',
@@ -81,6 +86,7 @@ export const reverseRequest = z.discriminatedUnion('command', [
     }),
   }),
   AccountGuestReadSessionRequestSchema,
+  ...accountTurnContextCommands(z),
   z.strictObject({
     command: z.literal('watch-tool-grants'),
     generation: z.uuid(),

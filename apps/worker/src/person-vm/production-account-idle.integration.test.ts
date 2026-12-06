@@ -27,6 +27,7 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   revokeSession,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import {
   PERSON_VM_IDLE_MS,
@@ -38,6 +39,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import * as currentEmployees from '../../../../packages/database/src/capabilities/person-vm-scheduled-wake.ts';
+import * as vocationalSkillState from '../../../../packages/database/src/employees/vocational-skill-state.ts';
 import {
   createRuntimeFixtureDatabase,
   runFixture,
@@ -55,12 +58,17 @@ import {
 } from '../d-entry/account-workbench-http.js';
 import { createStageAAccountWorkbenchOwner } from '../d-entry/account-workbench-owner.js';
 import { createAccountHostCapabilityHandler } from '../native-web/account-host/capabilities.js';
+import * as accountBrandMediaGrants from '../native-web/account-host/brand-media-grant.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
+import { accountTurnProtocolHeader } from '../native-web/account-capabilities/turn-context-wire.js';
 import { createAccountHostDocument } from '../native-web/account-host/document.js';
 import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
 import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
 import { createAccountHostNative } from '../native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../native-web/account-host/reverse-envelope.js';
+import * as accountModelSelection from '../native-web/account-model-selection.js';
+import * as accountSessions from '../native-web/account-host/sessions.js';
+import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
   AccountHostInput,
   AccountHostUploads,
@@ -553,9 +561,18 @@ suite('production account idle ownership', () => {
         });
         const service = bindProductionAccountControl(reverse, current, egress);
         const guestRead = async (
-          command: 'read-session' | 'read-model',
+          command:
+            | 'read-session'
+            | 'read-model'
+            | 'read-turn-prep'
+            | 'read-turn-dispatch'
+            | 'read-brand-media-grant',
           active: AbortSignal,
           beforeDispatch?: () => Promise<unknown>,
+          status = 200,
+          model = false,
+          vocational: boolean | 'projection' = false,
+          peers?: readonly string[],
         ): Promise<unknown> => {
           const request = new IncomingMessage(new Socket());
           request.headers = { 'x-allrice-account-control': entry.secret };
@@ -563,12 +580,22 @@ suite('production account idle ownership', () => {
             JSON.stringify({
               command,
               generation: host.generation,
-              args: { id: root.nativeSessionId },
+              args: {
+                id: root.nativeSessionId,
+                ...(command === 'read-turn-prep' && {
+                  brandMedia: true,
+                  model,
+                }),
+                ...(command === 'read-turn-dispatch' && { model }),
+                ...(command === 'read-session' && vocational && { vocational }),
+                ...(command === 'read-session' && peers && { peers }),
+              },
             }),
           );
           request.push(null);
           const reply = new ServerResponse(request);
           const body = vi.spyOn(reply, 'end');
+          const headers = vi.spyOn(reply, 'writeHead');
           try {
             const authorization = await service.resolve!(request, host, active);
             try {
@@ -588,11 +615,21 @@ suite('production account idle ownership', () => {
             } finally {
               await authorization.close?.();
             }
-            expect(reply.statusCode).toBe(200);
+            expect(reply.statusCode).toBe(status);
             expect(body).toHaveBeenCalledOnce();
-            return JSON.parse(String(body.mock.calls[0]?.[0]));
+            if (command === 'read-session' && status === 200)
+              expect(headers).toHaveBeenCalledWith(
+                200,
+                expect.objectContaining({
+                  [accountTurnProtocolHeader]: '1',
+                }),
+              );
+            return status === 200
+              ? JSON.parse(String(body.mock.calls[0]?.[0]))
+              : status;
           } finally {
             body.mockRestore();
+            headers.mockRestore();
             request.socket.destroy();
           }
         };
@@ -614,6 +651,55 @@ suite('production account idle ownership', () => {
         for (let i = 0; i < 5; i++)
           await expect(readModel(signal)).resolves.toBeNull();
         expect(opened - beforeModel).toBe(0);
+        await expect(
+          guestRead('read-turn-prep', signal),
+        ).resolves.toMatchObject({
+          sessionBinding: { binding: root, vocational: [] },
+          brandMediaGrant: { grant: null },
+          modelRoute: null,
+        });
+        await expect(
+          guestRead('read-turn-dispatch', signal),
+        ).resolves.toMatchObject({
+          sessionBinding: { binding: root },
+          modelRoute: null,
+        });
+        const saturated = vi.spyOn(accountSessions, 'currentOrigin');
+        saturated.mockRejectedValueOnce(
+          Object.assign(Error('DATABASE_SHORT_READ_POOL_BUSY'), {
+            code: '53300',
+          }),
+        );
+        try {
+          await expect(
+            guestRead('read-turn-prep', signal),
+          ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+        } finally {
+          saturated.mockRestore();
+        }
+        try {
+          await expect(
+            guestRead(
+              'read-turn-dispatch',
+              signal,
+              () => db`
+              update allrice_chat_sessions set archived_at=now() where id=${thread.id}`,
+            ),
+          ).rejects.toMatchObject({ code: 'DENIED' });
+        } finally {
+          await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+        }
+
+        const setJob = (id: string) =>
+          db`update allrice_d_entry_account_hosts set job_id=${id}
+            where person_id=${host.personId} and generation=${host.generation}`;
+        try {
+          await expect(
+            guestRead('read-turn-dispatch', signal, () => setJob(randomUUID())),
+          ).rejects.toMatchObject({ code: 'DENIED' });
+        } finally {
+          await setJob(jobId);
+        }
 
         try {
           await expect(
@@ -634,11 +720,15 @@ suite('production account idle ownership', () => {
             release: () => void,
           ) => Promise<void>,
           relation = 'person_virtual_machines',
+          row?: { key: string; value: string },
         ) => {
           const locked = deferred<number>();
           const release = deferred();
           const blocker = db.begin(async (tx) => {
-            await tx`lock table ${tx(relation)} in access exclusive mode`;
+            if (row)
+              await tx`select 1 from ${tx(relation)}
+                where ${tx(row.key)}=${row.value} for update`;
+            else await tx`lock table ${tx(relation)} in access exclusive mode`;
             const [backend] = await tx<
               { pid: number }[]
             >`select pg_backend_pid() as pid`;
@@ -661,14 +751,15 @@ suite('production account idle ownership', () => {
         };
         const blockedBackend = (
           blocked: () => Promise<readonly { pid: number; started: string }[]>,
+          label: string,
         ) =>
           vi.waitFor(
             async () => {
               const waiting = await blocked();
-              expect(waiting).toHaveLength(1);
+              expect(waiting, label).toHaveLength(1);
               const backend = waiting[0]!;
               const socket = backendClients.get(backend.pid);
-              expect(socket).toBeDefined();
+              expect(socket, label).toBeDefined();
               return { ...backend, socket: socket! };
             },
             { interval: 10 },
@@ -684,18 +775,153 @@ suite('production account idle ownership', () => {
               where pid=${backend.pid} and backend_start::text=${backend.started}`,
             ).toHaveLength(0);
           });
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead('read-turn-dispatch', signal);
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(blocked, 'employee publication row');
+              release();
+              await expect(reading).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+              });
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
+          },
+          'allrice_employee_instances',
+          { key: 'id', value: root.employeeInstanceId },
+        );
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+            );
+            const settled = vi.fn();
+            void reading.then(settled, settled);
+            try {
+              await blockedBackend(blocked, 'binding publication');
+              // The first short transaction times out before this row is
+              // released. A binding-only read must continue waiting.
+              await delay(750);
+              expect(settled).not.toHaveBeenCalled();
+              release();
+              await expect(reading).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+              });
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
+          },
+          'allrice_employee_instances',
+          { key: 'id', value: root.employeeInstanceId },
+        );
+        // The host writer in a Goal command can hold this row until the
+        // Guest's legacy session read has completed.
+        await underReadLock(
+          async () => {
+            await expect(
+              guestRead('read-session', AbortSignal.timeout(1_000)),
+            ).resolves.toMatchObject({ binding: root });
+          },
+          'allrice_d_entry_account_hosts',
+          { key: 'person_id', value: host.personId },
+        );
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead('read-turn-dispatch', signal);
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(blocked, 'Host row before turn publication');
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              release();
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+            }
+          },
+          'allrice_d_entry_account_hosts',
+          { key: 'person_id', value: host.personId },
+        );
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead('read-turn-dispatch', signal);
+            void reading.catch(() => {});
+            const changing = deferred<number>();
+            let changingJob: Promise<unknown> | undefined;
+            try {
+              const publication = await blockedBackend(
+                blocked,
+                'A2 row during turn publication',
+              );
+              changingJob = db.begin(async (tx) => {
+                const [row] = await tx<
+                  { pid: number }[]
+                >`select pg_backend_pid() as pid`;
+                changing.resolve(row!.pid);
+                await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+                where person_id=${host.personId}`;
+              });
+              void changingJob.catch(changing.reject);
+              const writer = await changing.promise;
+              await vi.waitFor(
+                async () => {
+                  const [row] = await db<
+                    { blockers: number[] }[]
+                  >`select pg_blocking_pids(${writer}::int) as blockers`;
+                  expect(row?.blockers).toContain(publication.pid);
+                },
+                { interval: 10, timeout: 300 },
+              );
+              release();
+              await expect(reading).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+              });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await changingJob?.catch(() => {});
+              await setJob(jobId);
+            }
+          },
+          'allrice_chat_sessions',
+          { key: 'id', value: thread.id },
+        );
         for (const relation of [
           'person_virtual_machines',
           'allrice_chat_sessions',
+          'allrice_d_entry_a2_revocation_freezes',
         ]) {
           const caller = new AbortController();
           const cancelled = Error('Guest session read cancelled during SQL');
           await underReadLock(async (blocked) => {
+            if (relation !== 'person_virtual_machines') {
+              await expect(
+                guestRead('read-turn-dispatch', AbortSignal.timeout(1_000)),
+              ).resolves.toEqual({ status: 'binding_pending' });
+              expect(await blocked()).toHaveLength(0);
+            }
+            if (relation === 'allrice_chat_sessions') {
+              try {
+                await expect(
+                  guestRead('read-turn-dispatch', signal, () =>
+                    setJob(randomUUID()),
+                  ),
+                ).rejects.toMatchObject({ code: 'DENIED' });
+              } finally {
+                await setJob(jobId);
+              }
+            }
             const pendingSession = readSession(caller.signal).catch(
               (error: unknown) => error,
             );
             try {
-              const backend = await blockedBackend(blocked);
+              const backend = await blockedBackend(blocked, relation);
               caller.abort(cancelled);
               await expect(pendingSession).resolves.toBe(cancelled);
               await expectJoined(backend);
@@ -704,6 +930,852 @@ suite('production account idle ownership', () => {
               await pendingSession;
             }
           }, relation);
+        }
+
+        const turnOrigin = await accountSessions.currentOrigin(
+          entry,
+          root.nativeSessionId,
+          signal,
+        );
+        if (!turnOrigin)
+          throw Error('Missing bound root for cancellation checks');
+        const previousAdapter = entry.adapter;
+        entry.adapter = {
+          origin: 'http://127.0.0.1',
+          capability: 'fixture',
+          provider: 'openai-codex',
+          model: 'gpt-6.2-sol',
+          modelInfo: {
+            provider: 'openai-codex',
+            id: 'gpt-6.2-sol',
+            name: 'gpt-6.2-sol',
+          },
+          accountModelSelection: { connectionId: randomUUID() },
+          vocationalTools: [
+            {
+              ref: 'skill.author',
+              name: 'fixture_author',
+              version: '1',
+              description: 'Fixture author',
+              parameters: {},
+            },
+          ],
+        };
+        try {
+          const catalogEntered = deferred();
+          const releaseAiCatalog = deferred();
+          const brand = vi
+            .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
+            .mockImplementationOnce(async () => {
+              await catalogEntered.promise;
+              return { grant: null, aiRoot: true };
+            });
+          const unnecessaryCatalog = vi
+            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
+            .mockImplementationOnce(async (_adapter, active) => {
+              catalogEntered.resolve();
+              await releaseAiCatalog.promise;
+              active.throwIfAborted();
+              throw Error('BrandMedia AI has no vocational tools');
+            });
+          try {
+            await expect(
+              guestRead('read-turn-prep', AbortSignal.timeout(3_000)),
+            ).resolves.toMatchObject({
+              sessionBinding: { binding: root, vocational: [] },
+              brandMediaGrant: { aiRoot: true },
+            });
+            expect(brand).toHaveBeenCalledOnce();
+            const optionalRead = unnecessaryCatalog.mock.calls[0]?.[1];
+            expect(optionalRead?.aborted).toBe(true);
+            expect(typeof optionalRead?.reason).toBe('symbol');
+          } finally {
+            releaseAiCatalog.resolve();
+            unnecessaryCatalog.mockRestore();
+            brand.mockRestore();
+          }
+          const releaseBrand = deferred();
+          const slowBrand = vi
+            .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
+            .mockImplementationOnce(async () => {
+              await releaseBrand.promise;
+              return { grant: null };
+            });
+          const vocation = vi
+            .spyOn(accountSessions, 'readAccountGuestVocational')
+            .mockResolvedValueOnce(['skill.author']);
+          const readyCatalog = vi
+            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
+            .mockResolvedValueOnce(async () => ({
+              read: async () => Buffer.alloc(0),
+              managedNames: new Set<string>(),
+              skills: [],
+            }));
+          const reading = guestRead(
+            'read-turn-prep',
+            AbortSignal.timeout(3_000),
+          );
+          void reading.catch(() => {});
+          try {
+            await vi.waitFor(
+              () => expect(readyCatalog).toHaveBeenCalledOnce(),
+              {
+                timeout: 500,
+              },
+            );
+            releaseBrand.resolve();
+            await expect(reading).resolves.toMatchObject({
+              sessionBinding: { binding: root, vocational: ['skill.author'] },
+              brandMediaGrant: { grant: null },
+            });
+            expect(vocation).toHaveBeenCalledOnce();
+          } finally {
+            releaseBrand.resolve();
+            await reading.catch(() => {});
+            readyCatalog.mockRestore();
+            vocation.mockRestore();
+            slowBrand.mockRestore();
+          }
+          const catalog = deferred();
+          const catalogRead = vi
+            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
+            .mockImplementationOnce(async (_adapter, active) => {
+              await catalog.promise;
+              active.throwIfAborted();
+              throw Error('Expected the optional catalog deadline');
+            });
+          try {
+            const prep = await guestRead(
+              'read-turn-prep',
+              AbortSignal.timeout(3_000),
+              undefined,
+              200,
+              true,
+            );
+            expect(prep).toMatchObject({
+              sessionBinding: { binding: root },
+              modelRoute: null,
+            });
+            expect(prep).not.toHaveProperty('sessionBinding.vocational');
+            expect(catalogRead).toHaveBeenCalledOnce();
+            expect(catalogRead.mock.calls[0]?.[1].aborted).toBe(true);
+          } finally {
+            catalog.resolve();
+            catalogRead.mockRestore();
+          }
+          const skippedBrand = vi.spyOn(
+            accountBrandMediaGrants,
+            'readGuestBrandMediaGrant',
+          );
+          const skippedCatalog = vi.spyOn(
+            accountSessions,
+            'prepareAccountGuestVocationalRead',
+          );
+          try {
+            const prep = await guestRead(
+              'read-turn-prep',
+              AbortSignal.timeout(3_000),
+              () => delay(1_300),
+              200,
+              true,
+            );
+            expect(prep).toMatchObject({
+              sessionBinding: { binding: root },
+              modelRoute: null,
+            });
+            expect(prep).not.toHaveProperty('sessionBinding.vocational');
+            expect(skippedBrand).not.toHaveBeenCalled();
+            expect(skippedCatalog).not.toHaveBeenCalled();
+          } finally {
+            skippedCatalog.mockRestore();
+            skippedBrand.mockRestore();
+          }
+          for (const [relation, holdMs] of [
+            ['allrice_employee_versions', 750],
+            ['allrice_d_entry_employee_presets', 1_150],
+          ] as const) {
+            await underReadLock(async (blocked, release) => {
+              const reading = guestRead(
+                'read-brand-media-grant',
+                AbortSignal.timeout(3_000),
+              );
+              const settled = vi.fn();
+              void reading.then(settled, settled);
+              try {
+                await blockedBackend(
+                  blocked,
+                  'BrandMedia disclosure on ' + relation,
+                );
+                await delay(holdMs);
+                expect(settled).not.toHaveBeenCalled();
+                release();
+                await expect(reading).resolves.toEqual({ grant: null });
+              } finally {
+                release();
+                await reading.catch(() => {});
+              }
+            }, relation);
+          }
+          const slowDisclosure = vi.fn<
+            Awaited<
+              ReturnType<
+                typeof vocationalSkillState.prepareActiveOfficialSkillRead
+              >
+            >
+          >(async (_context, _instanceId, _active, tx) => {
+            if (!tx) throw Error('Missing vocational disclosure transaction');
+            await tx`select pg_sleep(3.2)`;
+            return {
+              read: async () => Buffer.alloc(0),
+              managedNames: new Set<string>(),
+              skills: [],
+            };
+          });
+          const standaloneCatalog = vi
+            .spyOn(vocationalSkillState, 'prepareActiveOfficialSkillRead')
+            .mockResolvedValueOnce(slowDisclosure);
+          try {
+            await expect(
+              guestRead(
+                'read-session',
+                AbortSignal.timeout(5_500),
+                undefined,
+                200,
+                false,
+                true,
+              ),
+            ).resolves.toMatchObject({ binding: root, vocational: [] });
+            expect(slowDisclosure).toHaveBeenCalledOnce();
+          } finally {
+            standaloneCatalog.mockRestore();
+          }
+          const peer = randomUUID();
+          let peerReads = 0;
+          const readEmployee = currentEmployees.readCurrentPersonVmWakeEmployee;
+          const peers = vi
+            .spyOn(currentEmployees, 'readCurrentPersonVmWakeEmployee')
+            .mockImplementation(async (...args) => {
+              if (args[2] === peer) {
+                peerReads++;
+                await args[0]`select pg_sleep(4.2)`;
+              }
+              return readEmployee(...args);
+            });
+          try {
+            await expect(
+              guestRead(
+                'read-session',
+                AbortSignal.timeout(7_000),
+                undefined,
+                200,
+                false,
+                false,
+                [peer],
+              ),
+            ).resolves.toMatchObject({ binding: root, peerEmployeeIds: [] });
+            expect(peerReads).toBe(1);
+          } finally {
+            peers.mockRestore();
+          }
+          for (const command of ['read-turn-dispatch', 'read-model'] as const) {
+            const admitted = deferred();
+            const dispatch = deferred();
+            const preselection = vi.spyOn(
+              accountModelSelection,
+              'readAccountModelForGuest',
+            );
+            const selecting = guestRead(
+              command,
+              AbortSignal.timeout(3_000),
+              async () => {
+                admitted.resolve();
+                await dispatch.promise;
+              },
+              200,
+              true,
+            );
+            void selecting.catch(admitted.reject);
+            try {
+              await admitted.promise;
+              await underReadLock(async (blocked, release) => {
+                dispatch.resolve();
+                await blockedBackend(
+                  blocked,
+                  command + ' Host proof before selecting a model',
+                );
+                await delay(750);
+                expect(preselection).not.toHaveBeenCalled();
+                release();
+                const route = await selecting;
+                if (command === 'read-model') expect(route).toBeNull();
+                else
+                  expect(route).toMatchObject({
+                    sessionBinding: { binding: root },
+                    modelRoute: null,
+                  });
+                expect(preselection).toHaveBeenCalledOnce();
+              }, 'allrice_d_entry_account_hosts');
+            } finally {
+              dispatch.resolve();
+              await selecting.catch(() => {});
+              preselection.mockRestore();
+            }
+          }
+          const readBinding = accountSessions.readAccountGuestSession;
+          const boundSocket = deferred();
+          const loseSocket = deferred();
+          let disconnectedBinding:
+            Awaited<ReturnType<typeof blockedBackend>> | undefined;
+          const bindingAttempt = vi
+            .spyOn(accountSessions, 'readAccountGuestSession')
+            .mockImplementationOnce(async (request, tx) => {
+              if (!tx)
+                throw Error('Expected the turn binding short transaction');
+              const [backend] = await tx<{ pid: number; started: string }[]>`
+                select pid, backend_start::text as started from pg_stat_activity
+                where pid=pg_backend_pid()`;
+              const socket = backend && backendClients.get(backend.pid);
+              if (!backend || !socket)
+                throw Error('Missing the turn binding socket');
+              disconnectedBinding = { ...backend, socket };
+              boundSocket.resolve();
+              await loseSocket.promise;
+              socket.destroy();
+              return readBinding(request, tx);
+            });
+          const selectAfterRetry = vi.spyOn(
+            accountModelSelection,
+            'readAccountModelForGuest',
+          );
+          const recoveringBinding = guestRead(
+            'read-turn-dispatch',
+            AbortSignal.timeout(3_000),
+            undefined,
+            200,
+            true,
+          );
+          void recoveringBinding.catch(boundSocket.reject);
+          try {
+            await boundSocket.promise;
+            await underReadLock(async (blocked, release) => {
+              loseSocket.resolve();
+              await blockedBackend(
+                blocked,
+                'Host proof after binding disconnected',
+              );
+              await delay(750);
+              expect(selectAfterRetry).not.toHaveBeenCalled();
+              release();
+              await expect(recoveringBinding).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+                modelRoute: null,
+              });
+            }, 'allrice_d_entry_account_hosts');
+            expect(bindingAttempt).toHaveBeenCalledTimes(2);
+            expect(selectAfterRetry).toHaveBeenCalledOnce();
+            if (!disconnectedBinding)
+              throw Error('Binding did not use PostgreSQL');
+            await expectJoined(disconnectedBinding);
+          } finally {
+            loseSocket.resolve();
+            await recoveringBinding.catch(() => {});
+            bindingAttempt.mockRestore();
+            selectAfterRetry.mockRestore();
+          }
+          const shortRead = trusted.shortRead!;
+          const choose = accountModelSelection.readAccountModelForGuest;
+          const denyRetry = vi
+            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .mockImplementationOnce(
+              async (binding, adapter, caller, verify) => {
+                const losingRollback = vi.fn();
+                const reader = vi
+                  .spyOn(trusted, 'shortRead')
+                  .mockImplementation(async (active, read, options) => {
+                    try {
+                      return await shortRead(active, read, options);
+                    } catch (error) {
+                      expect(error).toMatchObject({
+                        code: 'authorization_denied',
+                      });
+                      losingRollback();
+                      await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+                      throw Object.assign(
+                        Error('Connection closed during rollback'),
+                        {
+                          code: 'CONNECTION_CLOSED',
+                        },
+                      );
+                    }
+                  })
+                  .mockRejectedValueOnce(
+                    Object.assign(Error('Model lock timed out'), {
+                      code: '55P03',
+                    }),
+                  );
+                const recheck = vi.fn(async (active: AbortSignal) => {
+                  if (recheck.mock.calls.length === 1)
+                    await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+                  await verify(active);
+                });
+                try {
+                  return await choose(binding, adapter, caller, recheck);
+                } finally {
+                  reader.mockRestore();
+                  expect(recheck).toHaveBeenCalledOnce();
+                  expect(losingRollback).toHaveBeenCalledOnce();
+                }
+              },
+            );
+          try {
+            await expect(
+              guestRead(
+                'read-turn-dispatch',
+                AbortSignal.timeout(3_000),
+                undefined,
+                200,
+                true,
+              ),
+            ).rejects.toMatchObject({ code: 'DENIED' });
+            expect(denyRetry).toHaveBeenCalledOnce();
+          } finally {
+            denyRetry.mockRestore();
+            await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+          }
+          const denySelection = vi
+            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .mockImplementationOnce(async (...args) => {
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              const losingRollback = vi
+                .spyOn(trusted, 'shortRead')
+                .mockImplementationOnce(async (active, read, options) => {
+                  await expect(
+                    shortRead(active, read, options),
+                  ).rejects.toMatchObject({ code: 'authorization_denied' });
+                  await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+                  throw Object.assign(
+                    Error('Connection closed during rollback'),
+                    { code: 'CONNECTION_CLOSED' },
+                  );
+                });
+              try {
+                return await choose(...args);
+              } finally {
+                expect(losingRollback).toHaveBeenCalledOnce();
+                losingRollback.mockRestore();
+              }
+            });
+          try {
+            await expect(
+              guestRead(
+                'read-turn-dispatch',
+                AbortSignal.timeout(3_000),
+                undefined,
+                200,
+                true,
+              ),
+            ).rejects.toMatchObject({ code: 'DENIED' });
+            expect(denySelection).toHaveBeenCalledOnce();
+          } finally {
+            denySelection.mockRestore();
+            await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+          }
+          const selectingRevoked = vi
+            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .mockImplementationOnce(async (...args) => {
+              const route = await choose(...args);
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              return route;
+            });
+          const finishRevoked = vi
+            .spyOn(trusted, 'shortRead')
+            .mockImplementation(async (active, read, options) => {
+              if (!options?.publication)
+                return shortRead(active, read, options);
+              try {
+                return await shortRead(active, read, options);
+              } catch (error) {
+                expect(error).toMatchObject({ code: 'authorization_denied' });
+                // The authority really failed in PostgreSQL. Model a deadline
+                // beating that error back through the driver's rollback.
+                await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+                throw new DOMException(
+                  'Rollback crossed deadline',
+                  'TimeoutError',
+                );
+              }
+            });
+          try {
+            await expect(
+              guestRead(
+                'read-turn-dispatch',
+                AbortSignal.timeout(3_000),
+                undefined,
+                200,
+                true,
+              ),
+            ).rejects.toMatchObject({ code: 'DENIED' });
+            expect(selectingRevoked).toHaveBeenCalledOnce();
+            expect(
+              finishRevoked.mock.calls.filter(
+                ([, , options]) => options?.publication,
+              ),
+            ).toHaveLength(1);
+          } finally {
+            finishRevoked.mockRestore();
+            selectingRevoked.mockRestore();
+            await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+          }
+          for (const command of [
+            'read-model',
+            'read-turn-prep',
+            'read-turn-dispatch',
+          ] as const) {
+            await underReadLock(
+              async (blocked, release) => {
+                const select = vi.spyOn(
+                  accountModelSelection,
+                  'readAccountModelForGuest',
+                );
+                const reading = guestRead(
+                  command,
+                  AbortSignal.timeout(3_000),
+                  undefined,
+                  200,
+                  true,
+                );
+                const settled = vi.fn();
+                void reading.then(settled, settled);
+                try {
+                  await blockedBackend(blocked, command + ' model publication');
+                  await delay(750);
+                  expect(settled).not.toHaveBeenCalled();
+                  release();
+                  const receipt = await reading;
+                  if (command === 'read-model') expect(receipt).toBeNull();
+                  else
+                    expect(receipt).toMatchObject({
+                      sessionBinding: { binding: root },
+                      modelRoute: null,
+                    });
+                  expect(select).toHaveBeenCalledOnce();
+                } finally {
+                  release();
+                  await reading.catch(() => {});
+                  select.mockRestore();
+                }
+              },
+              'allrice_d_entry_account_hosts',
+              { key: 'person_id', value: host.personId },
+            );
+          }
+          await underReadLock(
+            async (hostBlocked, releaseHost) => {
+              await underReadLock(
+                async (employeeBlocked, releaseEmployee) => {
+                  const select = vi.spyOn(
+                    accountModelSelection,
+                    'readAccountModelForGuest',
+                  );
+                  const reading = guestRead(
+                    'read-turn-dispatch',
+                    AbortSignal.timeout(3_000),
+                    undefined,
+                    200,
+                    true,
+                  );
+                  void reading.catch(() => {});
+                  try {
+                    const publisher = await blockedBackend(
+                      hostBlocked,
+                      'first turn publication lock',
+                    );
+                    await delay(350);
+                    releaseHost();
+                    const waiting = await blockedBackend(
+                      employeeBlocked,
+                      'second turn publication lock',
+                    );
+                    expect(waiting.pid).toBe(publisher.pid);
+                    await expectJoined(publisher);
+                    releaseEmployee();
+                    await expect(reading).resolves.toMatchObject({
+                      sessionBinding: { binding: root },
+                      modelRoute: null,
+                    });
+                    expect(select).toHaveBeenCalledOnce();
+                  } finally {
+                    releaseHost();
+                    releaseEmployee();
+                    await reading.catch(() => {});
+                    select.mockRestore();
+                  }
+                },
+                'allrice_employee_instances',
+                { key: 'id', value: root.employeeInstanceId },
+              );
+            },
+            'allrice_d_entry_account_hosts',
+            { key: 'person_id', value: host.personId },
+          );
+          await underReadLock(async (blocked) => {
+            // A retained Guest without model selection ignores the current
+            // Host adapter's new capability, even when its table is locked.
+            await expect(
+              guestRead('read-turn-dispatch', signal),
+            ).resolves.toMatchObject({ modelRoute: null });
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(3_800),
+              undefined,
+              200,
+              true,
+            );
+            void reading.catch(() => {});
+            await blockedBackend(
+              blocked,
+              'turn model route waiting on its own SQL lock',
+            );
+            // The model deadline answers while the relation remains locked.
+            await expect(reading).rejects.toThrow(
+              'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
+            );
+          }, 'allrice_d_entry_account_model_selections');
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+              undefined,
+              200,
+              true,
+            );
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(
+                blocked,
+                'turn model route waiting before the Host job changes',
+              );
+              await setJob(randomUUID());
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await setJob(jobId);
+            }
+          }, 'allrice_d_entry_account_model_selections');
+          await db`insert into allrice_d_entry_a2_revocation_freezes
+              (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+              values (${root.organizationId},'instance',${root.workspaceId},
+                ${root.employeeInstanceId},1,clock_timestamp()+interval '1 minute')`;
+          try {
+            await underReadLock(async () => {
+              // Pending must return even while the model table is locked.
+              await expect(
+                guestRead(
+                  'read-turn-dispatch',
+                  AbortSignal.timeout(1_000),
+                  undefined,
+                  200,
+                  true,
+                ),
+              ).resolves.toEqual({ status: 'binding_pending' });
+              await expect(
+                guestRead(
+                  'read-turn-prep',
+                  AbortSignal.timeout(1_000),
+                  undefined,
+                  200,
+                  true,
+                ),
+              ).resolves.toEqual({ status: 'binding_pending' });
+              await expect(
+                guestRead('read-session', signal, undefined, 503),
+              ).resolves.toBe(503);
+              await underReadLock(
+                async (blocked, release) => {
+                  const reading = guestRead(
+                    'read-turn-dispatch',
+                    AbortSignal.timeout(3_000),
+                    undefined,
+                    200,
+                    true,
+                  );
+                  const settled = vi.fn();
+                  void reading.then(settled, settled);
+                  try {
+                    await blockedBackend(blocked, 'pending publication');
+                    await delay(750);
+                    expect(settled).not.toHaveBeenCalled();
+                    release();
+                    await expect(reading).resolves.toEqual({
+                      status: 'binding_pending',
+                    });
+                  } finally {
+                    release();
+                    await reading.catch(() => {});
+                  }
+                },
+                'allrice_d_entry_account_hosts',
+                { key: 'person_id', value: host.personId },
+              );
+            }, 'allrice_d_entry_account_model_selections');
+            // A retained Guest can choose a route during a write drain.
+            await expect(
+              guestRead('read-model', AbortSignal.timeout(1_500)),
+            ).resolves.toBeNull();
+            await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+            try {
+              await expect(
+                guestRead('read-model', signal),
+              ).rejects.toMatchObject({
+                code: 'authorization_denied',
+              });
+            } finally {
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+            }
+          } finally {
+            await db`delete from allrice_d_entry_a2_revocation_freezes
+                where organization_id=${root.organizationId} and scope_kind='instance'
+                and workspace_id=${root.workspaceId} and subject_id=${root.employeeInstanceId}`;
+          }
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+              undefined,
+              200,
+              true,
+            );
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(
+                blocked,
+                'model retry waits on its SQL lock',
+              );
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+            }
+          }, 'allrice_d_entry_account_model_selections');
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead('read-model', AbortSignal.timeout(3_000));
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(blocked, 'legacy model: first SQL wait');
+              await vi.waitFor(
+                async () => expect(await blocked()).toHaveLength(0),
+                { interval: 10 },
+              );
+              release();
+              await expect(reading).resolves.toBeNull();
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
+          }, 'allrice_d_entry_account_model_selections');
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+              undefined,
+              200,
+              true,
+            );
+            void reading.catch(() => {});
+            try {
+              const first = await blockedBackend(
+                blocked,
+                'model selection before A2 revoke',
+              );
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              expect(await blocked()).toContainEqual({
+                pid: first.pid,
+                started: first.started,
+              });
+              // The first model statement succeeds after the lock is freed.
+              // No model retry is needed to discover the changed A2 root.
+              release();
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+            }
+          }, 'allrice_d_entry_account_model_selections');
+          for (const [command, relation] of [
+            ['read-turn-prep', 'allrice_d_entry_account_model_selections'],
+            ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
+            ['read-model', 'allrice_d_entry_account_model_selections'],
+            ['read-session', 'allrice_d_entry_a2_revocation_freezes'],
+            ['read-session', 'allrice_personal_skill_bindings'],
+            ['read-turn-prep', 'allrice_audit_events'],
+            ['read-turn-prep', 'allrice_personal_skill_bindings'],
+          ] as const) {
+            // Aborted transactions may quarantine their slots after the
+            // backend exits. Observe a reusable slot before blocking SQL again.
+            await withDatabaseShortRead(signal, (tx) => tx`select 1`);
+            await underReadLock(async (blocked) => {
+              const caller = new AbortController();
+              const cancelled = Error('Guest canceled domain projection');
+              // The audit relation is also used by the earlier Host proof.
+              // Put its barrier directly at the domain projection boundary.
+              const reading =
+                relation === 'allrice_audit_events'
+                  ? readAccountTurnContext(
+                      entry,
+                      turnOrigin.binding,
+                      {
+                        command: 'read-turn-prep',
+                        generation: host.generation,
+                        args: {
+                          id: root.nativeSessionId,
+                          brandMedia: true,
+                          model: false,
+                        },
+                      },
+                      'brand-media-cancellation',
+                      caller.signal,
+                      (active) =>
+                        native.assertExact(entry, active, true, jobId, {
+                          shortRead: true,
+                        }),
+                    )
+                  : guestRead(
+                      command,
+                      caller.signal,
+                      undefined,
+                      200,
+                      relation === 'allrice_d_entry_account_model_selections',
+                      command === 'read-session' &&
+                        relation === 'allrice_personal_skill_bindings' &&
+                        'projection',
+                    );
+              const pending = reading.catch((error: unknown) => error);
+              try {
+                const backend = await Promise.race([
+                  blockedBackend(blocked, `${command}: ${relation}`),
+                  pending.then((error) => {
+                    throw Error(
+                      `${command} ended before blocking on ${relation}`,
+                      { cause: error },
+                    );
+                  }),
+                ]);
+                caller.abort(cancelled);
+                await expect(pending).resolves.toBe(cancelled);
+                // The lock stays held until the exact projection backend exits.
+                await expectJoined(backend);
+              } finally {
+                caller.abort();
+                await pending;
+              }
+            }, relation);
+          }
+        } finally {
+          entry.adapter = previousAdapter;
         }
 
         await checkDefaultProof(signal);
@@ -755,12 +1827,17 @@ suite('production account idle ownership', () => {
           await underReadLock(async (blocked) => {
             const caller = new AbortController();
             const reason = Error('Dedicated observation cancelled');
+            // Takeover checks cutover on the shared short-read pool before
+            // opening the dedicated physical connection. Warm that separate
+            // preflight after the projection cancellation cases above.
+            if (check === readTakeover)
+              await assertDEntryCutoverOpen('account', signal);
             const beforeDedicatedProof = opened;
             const pending = check(caller.signal).catch(
               (error: unknown) => error,
             );
             try {
-              const backend = await blockedBackend(blocked);
+              const backend = await blockedBackend(blocked, label);
               expect(opened - beforeDedicatedProof, label).toBe(1);
               caller.abort(reason);
               await expect(pending).resolves.toBe(reason);
@@ -811,7 +1888,10 @@ suite('production account idle ownership', () => {
           const pending = readModel(AbortSignal.timeout(3_000));
           void pending.catch(() => {});
           try {
-            await blockedBackend(blocked);
+            await blockedBackend(
+              blocked,
+              'legacy selection under the session lock',
+            );
             // Observe the first lock wait end before releasing the table.
             await vi.waitFor(
               async () => expect(await blocked()).toHaveLength(0),
@@ -833,7 +1913,10 @@ suite('production account idle ownership', () => {
           const pending = control.get(host, jobId, signal, { shortRead: true });
           void pending.catch(() => {});
           try {
-            const backend = await blockedBackend(blocked);
+            const backend = await blockedBackend(
+              blocked,
+              'retired Guest proof',
+            );
             retiredGuest.abort(Error('Guest owner retired'));
             await expect(pending).resolves.toBeNull();
             await expectJoined(backend);
@@ -1146,7 +2229,9 @@ suite('production account idle ownership', () => {
         });
       }
     }
-  }, 30_000);
+    // The shared fixture runs the lock barriers and the long legacy SQL read
+    // serially. Each request still enforces its own cancellation deadline.
+  }, 70_000);
 
   it.each([undefined, 300_000, 600_000])(
     'fences idle stop (%s ms)',

@@ -32,6 +32,10 @@ import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import type { AccountHostNative } from './native.js';
 import { currentOrigin } from './sessions.js';
 import { denied, unavailable, type Entry } from './state.js';
+import {
+  accountTurnBindingBlocked,
+  probeAccountTurnBinding,
+} from './turn-context.js';
 import { reverseRequest, type AccountHostReverseCommand } from './wire.js';
 
 const brandMediaReadRejected = '[person-vm] account BrandMedia read rejected';
@@ -197,7 +201,10 @@ export function createAccountHostReverseService(
         throw denied();
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
-      const sessionRead = body.command === 'read-session';
+      const turnRead =
+        body.command === 'read-turn-prep' ||
+        body.command === 'read-turn-dispatch';
+      const sessionRead = turnRead || body.command === 'read-session';
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
@@ -210,7 +217,7 @@ export function createAccountHostReverseService(
           pluginGrantRead ||
           sessionRead ||
           body.command === 'watch-tool-grants';
-        const modelRead = body.command === 'read-model';
+        const shortProjection = body.command === 'read-model';
         function logGuestReadFailure(
           stage:
             | 'exact-host'
@@ -245,6 +252,8 @@ export function createAccountHostReverseService(
           return new EgressError('DENIED');
         }
         function guestReadFailure(error: unknown) {
+          if (turnRead && accountVmShortReadPoolBusy(error))
+            return new EgressError('LIMIT_EXCEEDED');
           if (
             (error instanceof PersonVmError &&
               error.code === 'AUTHORIZATION_DENIED') ||
@@ -328,7 +337,7 @@ export function createAccountHostReverseService(
               throw guestReadFailure(error);
             });
           }
-          if (modelRead && !delivering) {
+          if (shortProjection && !delivering) {
             using checkingLink = createLinkedAbortSignal([
               active,
               entry.stop.signal,
@@ -341,7 +350,7 @@ export function createAccountHostReverseService(
             );
           }
           if (!finishing)
-            return modelRead
+            return shortProjection
               ? assertExact(entry, active, true, undefined, { shortRead: true })
               : assertExact(entry, active, true);
           // Receipt-only access survives business freeze and Host retirement
@@ -351,7 +360,7 @@ export function createAccountHostReverseService(
             throw denied();
         };
         try {
-          await verify(signal);
+          if (!turnRead) await verify(signal);
         } catch (error) {
           if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
           throw error;
@@ -373,12 +382,22 @@ export function createAccountHostReverseService(
         const lookup = async () => {
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
-            const found = readWithCurrentHost(reading, lookupOrigin);
+            const found = readWithCurrentHost(reading, async (checking) => {
+              if (turnRead) {
+                await assertExact(entry, checking, true, job.jobId, {
+                  shortRead: true,
+                });
+                return probeAccountTurnBinding(checking, (tx, active) =>
+                  currentOrigin(entry, id, active, { transaction: tx }),
+                );
+              }
+              return lookupOrigin(checking);
+            });
             return grantBudget
               ? waitForDEntryAccountRead(found, reading)
               : found;
           }
-          if (modelRead) {
+          if (shortProjection) {
             using checkingLink = createLinkedAbortSignal([
               signal,
               entry.stop.signal,
@@ -390,13 +409,15 @@ export function createAccountHostReverseService(
           }
           return currentOrigin(entry, id);
         };
-        const origin = finishing
+        const lookupResult = finishing
           ? null
           : await lookup().catch((error: unknown) => {
               logGuestReadFailure('root-origin', error, signal);
               throw waitsForReadAuthority ? guestReadFailure(error) : error;
             });
-        if (!finishing && !origin) {
+        const bindingPending = lookupResult === accountTurnBindingBlocked;
+        const origin = bindingPending ? null : lookupResult;
+        if (!finishing && !origin && !bindingPending) {
           if (brandRead) logBrandMediaReadFailure('root-origin');
           if (waitsForReadAuthority) throw rejectGuestRead('root-origin');
           throw denied();
@@ -410,6 +431,20 @@ export function createAccountHostReverseService(
           memberships: [],
           authenticatedAt: new Date().toISOString(),
         };
+        let admissionProof: Promise<void> | undefined;
+        const assertAdmission = async (active: AbortSignal) => {
+          active.throwIfAborted();
+          signal.throwIfAborted();
+          // The VM and egress gates use this same HTTP request's Host proof.
+          // The capability still checks the live Host before starting SQL and
+          // independently again before delivering the read.
+          await (admissionProof ??= verify(active));
+          active.throwIfAborted();
+          signal.throwIfAborted();
+          entry.stop.signal.throwIfAborted();
+          if (entries.get(personId) !== entry || entry.job !== job)
+            throw denied();
+        };
         transferred = true;
         return {
           context,
@@ -419,7 +454,7 @@ export function createAccountHostReverseService(
               grantBudget.dispose();
             },
           }),
-          assertCurrent: verify,
+          assertCurrent: turnRead ? assertAdmission : verify,
           ...((brandRead || waitsForReadAuthority) && {
             onAuthorizationFailure(
               error: unknown,

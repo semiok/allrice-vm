@@ -90,13 +90,15 @@ async function invocableSkillNames(
   instanceId: string,
   signal: AbortSignal,
 ) {
-  const [ordinary, scenes] = await Promise.all([
+  const [ordinary, scenes] = await Promise.allSettled([
     readEnabledPersonalSkillNames(tx, context, instanceId, true),
     readDEntryWorkflowSkills(context, instanceId, signal, undefined, tx),
   ]);
+  if (ordinary.status === 'rejected') throw ordinary.reason;
+  if (scenes.status === 'rejected') throw scenes.reason;
   return new Set([
-    ...ordinary.map(({ name }) => name),
-    ...scenes.flatMap(({ name, userInvocable, modelInvocable }) =>
+    ...ordinary.value.map(({ name }) => name),
+    ...scenes.value.flatMap(({ name, userInvocable, modelInvocable }) =>
       userInvocable || modelInvocable ? [name] : [],
     ),
   ]);
@@ -147,10 +149,33 @@ export async function readActiveOfficialSkills(
   tx?: ContentTx,
   registeredTools?: ReadonlySet<string>,
 ) {
-  const { skills, read } = await readOfficialSkillSources(
-    signal,
-    registeredTools,
-  );
+  const read = await prepareActiveOfficialSkillRead(signal, registeredTools);
+  return read(context, instanceId, signal, tx);
+}
+
+/** Read the sealed assets before a caller checks out a SQL-only connection. */
+export async function prepareActiveOfficialSkillRead(
+  signal: AbortSignal,
+  registeredTools?: ReadonlySet<string>,
+) {
+  const sources = await readOfficialSkillSources(signal, registeredTools);
+  return (
+    context: ContentIdentity & Pick<RequestContext, 'requestId'>,
+    instanceId: string,
+    active: AbortSignal,
+    tx?: ContentTx,
+  ) => readActiveOfficialSkillState(context, instanceId, active, tx, sources);
+}
+
+async function readActiveOfficialSkillState(
+  context: ContentIdentity & Pick<RequestContext, 'requestId'>,
+  instanceId: string,
+  signal: AbortSignal,
+  tx: ContentTx | undefined,
+  sources: Awaited<ReturnType<typeof readOfficialSkillSources>>,
+) {
+  const { skills, read } = sources;
+  signal.throwIfAborted();
   const select = async (transaction: ContentTx) => {
     if ((await readDEntryCutoverState(transaction)) !== 'new-open') return null;
     const states = await readSelections(transaction, context);

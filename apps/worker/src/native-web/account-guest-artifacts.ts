@@ -54,6 +54,7 @@ export async function readStageAAccountGuestFiles(
   const workerModules = [
     'account-ant-collab.js',
     'account-brand-media.js',
+    'account-capabilities/brand-media-wire.js',
     'account-capabilities/guest-control.js',
     'account-capabilities/native-proof.js',
     'account-capabilities/registry.js',
@@ -61,6 +62,9 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/team-lease-wire.js',
     'account-capabilities/team-lease.js',
     'account-capabilities/tool-disclosure.js',
+    'account-capabilities/model-wire.js',
+    'account-capabilities/turn-context-wire.js',
+    'account-capabilities/turn-context.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
@@ -82,6 +86,14 @@ export async function readStageAAccountGuestFiles(
     },
     ...(hostDirectory
       ? [
+          {
+            path: directory + '/account-capabilities/session-binding-wire.js',
+            contents: await readFile(
+              require.resolve('@allrice/contracts/d-entry-employee-session-wire'),
+              'utf8',
+            ),
+            mode: 0o600,
+          },
           {
             path: directory + '/account-delegation-wire.js',
             contents: await readFile(

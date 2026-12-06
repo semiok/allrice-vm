@@ -10,6 +10,7 @@ import {
 import {
   assertDEntryA2WriteOpen,
   getDatabase,
+  prepareActiveOfficialSkillRead,
   readActiveOfficialSkills,
   readCurrentPersonVmWakeEmployee,
   readDEntryEmployeeSessionOrigin,
@@ -146,16 +147,25 @@ export function readAccountGuestSubagentGrant(
   return transaction ? read(transaction) : getDatabase().begin(read);
 }
 
-export async function readAccountGuestSession(input: {
+type SessionRead = {
   session: DEntryEmployeeSessionBinding;
   request: z.infer<typeof AccountGuestReadSessionRequestSchema>['args'];
   adapter?: Pick<NativeWebModelAdapter, 'vocationalTools'>;
   requestId: string;
   signal: AbortSignal;
-}) {
+  readVocational?: Awaited<ReturnType<typeof prepareActiveOfficialSkillRead>>;
+};
+
+export async function readAccountGuestSession(
+  input: SessionRead,
+  transaction?: Transaction,
+) {
   const { session, request, signal } = input;
   if (session.nativeSessionId !== request.id) throw denied();
-  return getDatabase().begin(async (tx) => {
+  const read = async (
+    tx: Transaction,
+    readVocational = input.readVocational,
+  ) => {
     await assertDEntryA2WriteOpen(tx, session);
     const currentPeers = await Promise.all(
       [...new Set(request.peers)]
@@ -167,47 +177,86 @@ export async function readAccountGuestSession(input: {
     );
     const binding = session;
     if (!request.vocational) return { binding, peerEmployeeIds };
-    if (
-      !input.adapter?.vocationalTools?.length ||
-      session.parentNativeSessionId !== null
-    )
-      return { binding, peerEmployeeIds, vocational: [] };
-    // These managed tools require a directly adopted human prompt. A queued
-    // colleague turn uses its own narrower authority and must not advertise them.
-    if (await hasActiveDelegation(tx, session))
-      return { binding, peerEmployeeIds, vocational: [] };
-    const { skills } = await readActiveOfficialSkills(
-      // The authenticated Host already proved the native session. Project
-      // the owner's enabled tools without fabricating a browser login.
-      {
-        actor: { type: 'user', id: session.personId },
-        organizationId: session.organizationId,
-        workspaceId: session.workspaceId,
-        requestId: input.requestId,
-      },
-      session.employeeInstanceId,
-      signal,
-      tx,
-      vocationalManagedTools,
-    );
     return {
       binding,
       peerEmployeeIds,
-      vocational: [
-        ...new Set(
-          skills.flatMap(({ source }) =>
-            accountVocationalToolRefs(source).filter(
-              (ref) =>
-                ref !== employeeSkillAuthorRef ||
-                input.adapter?.vocationalTools?.some(
-                  (tool) => tool.ref === ref,
-                ),
-            ),
-          ),
-        ),
-      ],
+      vocational: await readAccountGuestVocational(
+        { ...input, readVocational },
+        tx,
+      ),
     };
-  });
+  };
+  if (transaction) return read(transaction);
+  // Load files before the SQL-only checkout. A catalog failure only matters
+  // if the live binding is allowed to project vocational tools.
+  const catalog =
+    input.readVocational ??
+    (request.vocational && session.parentNativeSessionId === null
+      ? await prepareAccountGuestVocationalRead(input.adapter, signal)?.catch(
+          (error: unknown) => {
+            signal.throwIfAborted();
+            return () => {
+              throw error;
+            };
+          },
+        )
+      : undefined);
+  // Standalone disclosure and multi-employee authorization keep their own
+  // SQL budget. The cancellable read must use the same account database.
+  const db = getDatabase();
+  if (request.vocational === true || request.peers?.length)
+    return db.begin((tx) => read(tx, catalog));
+  return withDatabaseShortRead(signal, (tx) => read(tx, catalog), db);
+}
+
+export async function readAccountGuestVocational(
+  input: Omit<SessionRead, 'request'>,
+  tx: Transaction,
+) {
+  const { session, adapter, signal, requestId } = input;
+  if (
+    !adapter?.vocationalTools?.length ||
+    session.parentNativeSessionId !== null
+  )
+    return [];
+  // These managed tools require a directly adopted human prompt. A queued
+  // colleague turn uses its own narrower authority and must not advertise them.
+  if (await hasActiveDelegation(tx, session)) return [];
+  const readVocational = input.readVocational ?? readActiveOfficialSkills;
+  const { skills } = await readVocational(
+    // The authenticated Host already proved the native session. Project
+    // the owner's enabled tools without fabricating a browser login.
+    {
+      actor: { type: 'user', id: session.personId },
+      organizationId: session.organizationId,
+      workspaceId: session.workspaceId,
+      requestId,
+    },
+    session.employeeInstanceId,
+    signal,
+    tx,
+    vocationalManagedTools,
+  );
+  return [
+    ...new Set(
+      skills.flatMap(({ source }) =>
+        accountVocationalToolRefs(source).filter(
+          (ref) =>
+            ref !== employeeSkillAuthorRef ||
+            adapter.vocationalTools?.some((tool) => tool.ref === ref),
+        ),
+      ),
+    ),
+  ];
+}
+
+export function prepareAccountGuestVocationalRead(
+  adapter: Pick<NativeWebModelAdapter, 'vocationalTools'> | undefined,
+  signal: AbortSignal,
+) {
+  return adapter?.vocationalTools?.length
+    ? prepareActiveOfficialSkillRead(signal, vocationalManagedTools)
+    : undefined;
 }
 
 export function currentOrigin(

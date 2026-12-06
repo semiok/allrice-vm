@@ -354,6 +354,7 @@ export async function prepareNativeWebLaunch(
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,
+        turnContext: true,
         ...(modelAdapter.accountModelSelection && { modelSelection: true }),
         ...(modelAdapter.accountModelSelection?.openAiSolHigh?.() &&
           modelAdapter.scoped?.models.some(

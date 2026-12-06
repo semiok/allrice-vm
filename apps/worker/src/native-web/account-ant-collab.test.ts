@@ -1628,12 +1628,15 @@ async function verifyNativeDelegationGrants(leased: boolean) {
     );
     let authorAllowed = true;
     let nextVocationalRead: Promise<unknown> | undefined;
+    let waitForVocationalRead:
+      ((signal: AbortSignal) => Promise<never>) | undefined;
     const authored = vi.fn();
     const vocational = createAccountVocationalTools(
       toolContext,
       composition.resolve('@deepseek-ai/dsh/package.json'),
       lifetime.signal,
-      async (agent) => {
+      async (agent, signal) => {
+        if (waitForVocationalRead) return waitForVocationalRead(signal);
         const delayed = nextVocationalRead;
         nextVocationalRead = undefined;
         return (
@@ -2867,6 +2870,37 @@ async function verifyNativeDelegationGrants(leased: boolean) {
         ctx.llm.stream(stale)[Symbol.asyncIterator]().next(),
       ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
       expect(calls).toHaveLength(priorCalls);
+      const retiringOwner = new AbortController();
+      const retired = Error('model owner retired during vocational disclosure');
+      waitForVocationalRead = (active) =>
+        new Promise<never>((_, reject) =>
+          active.addEventListener('abort', () => reject(active.reason), {
+            once: true,
+          }),
+        );
+      const disclosure = vocational.tools.prepareVocationalModelRequest(
+        { ...lastNativeRequest, signal: lifetime.signal },
+        true,
+        retiringOwner.signal,
+      );
+      retiringOwner.abort(retired);
+      await expect(disclosure).rejects.toBe(retired);
+      expect(lifetime.signal.aborted).toBe(false);
+      waitForVocationalRead = undefined;
+      const liveVocationalRead = deferred<unknown>();
+      nextVocationalRead = liveVocationalRead.promise;
+      const revokedDisclosure = vocational.tools.prepareVocationalModelRequest(
+        { ...lastNativeRequest, signal: lifetime.signal },
+        true,
+      );
+      await vocational.registration.refresh(owner.agent, lifetime.signal, [
+        employeeSkillAuthorRef,
+      ]);
+      expect(ctx.tools.get(employeeSkillAuthorTool, owner.agent)).toBeDefined();
+      liveVocationalRead.resolve([]);
+      await expect(revokedDisclosure).rejects.toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+      );
       authorAllowed = false;
       if (!lastNativeRequest) throw Error('Missing native tool snapshot');
       expect(lastNativeRequest.tools?.map(({ name }) => name)).toContain(

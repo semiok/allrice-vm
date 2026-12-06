@@ -9,6 +9,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
 import {
   projectedBrandRequests,
   readAccountToolDisclosure,
@@ -59,6 +60,7 @@ type AccountBrandMediaAuthority = {
     agent: Agent,
     signal: AbortSignal,
     phase: 'assembly' | 'dispatch',
+    prepared?: AccountBrandMediaGrantReceipt,
   ): Promise<string | null>;
   read(
     agent: Agent,
@@ -246,13 +248,22 @@ export function createAccountBrandMedia(
       )
         return mounted.get(agent);
     },
-    async observe(agent: Agent, signal?: AbortSignal, readGrant = true) {
+    async observe(
+      agent: Agent,
+      signal?: AbortSignal,
+      readGrant = true,
+      prepared?: AccountBrandMediaGrantReceipt,
+      assemblySignal?: AbortSignal,
+    ) {
       if (signal) {
         assembled.delete(signal);
         permitted.delete(signal);
         aiApprovals.delete(signal);
       }
-      const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+      const readSignal = assemblySignal ?? signal;
+      const active = readSignal
+        ? AbortSignal.any([readSignal, lifetime])
+        : lifetime;
       active.throwIfAborted();
       const previous = listening.get(agent);
       listening.delete(agent);
@@ -273,7 +284,7 @@ export function createAccountBrandMedia(
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
-      const grant = await authority.grant(agent, active, 'assembly');
+      const grant = await authority.grant(agent, active, 'assembly', prepared);
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
       if (signal) assembled.set(signal, { agent, grant });
@@ -325,6 +336,7 @@ export function createAccountBrandMedia(
       request: GenerateOptions,
       join: typeof joinContextSections,
       automationInputId?: string,
+      dispatchSignal?: AbortSignal,
     ) {
       if (request.signal) {
         permitted.delete(request.signal);
@@ -332,9 +344,8 @@ export function createAccountBrandMedia(
       }
       const proof =
         !request.purpose && request.signal && assembled.get(request.signal);
-      const signal = request.signal
-        ? AbortSignal.any([request.signal, lifetime])
-        : lifetime;
+      const caller = dispatchSignal ?? request.signal;
+      const signal = caller ? AbortSignal.any([caller, lifetime]) : lifetime;
       const input = proof ? authority.input(proof.agent) : undefined;
       const currentInput = input
         ? request.messages.findIndex(
