@@ -219,4 +219,9 @@ export const reviewedUnresolvedCalls: readonly {
     target: 'packages/database/src/employee-memory-port.ts source',
     reason: `The port selects getPersonalEmployeeMemorySource or getAdminEmployeeMemorySource based on the parsed organizationId. The personal branch checks current access before and after the owner read, whose scope uses the default write=false. ${EMPLOYEE_MEMORY_SOURCE_GET_REVIEW}`,
   },
+  {
+    target: 'packages/person-vm/src/linked-abort-signal.ts dispose',
+    reason:
+      'createLinkedAbortSignal supplies either a no-op or a callback that clears its local timer and removes its Node abort listeners. Neither callback runs SQL. Re-review if the callbacks change.',
+  },
 ];
