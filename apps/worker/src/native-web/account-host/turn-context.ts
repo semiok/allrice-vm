@@ -1,6 +1,7 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { withDatabaseShortRead } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
+import { accountAuthorityTemporarilyUnavailable } from '../../person-vm/model-authorization/authority-read.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
@@ -22,31 +23,49 @@ export class AccountTurnPrepUnavailable extends Error {
   }
 }
 
-async function readOptionalPrep<T>(
+const projectionUnavailable = Symbol('turn projection unavailable');
+async function optionalProjection<T>(
   signal: AbortSignal,
   read: () => Promise<T>,
-) {
+): Promise<T | typeof projectionUnavailable> {
   try {
     return await read();
-  } catch (error) {
+  } catch {
     signal.throwIfAborted();
-    throw new AccountTurnPrepUnavailable(error);
+    return projectionUnavailable;
   }
 }
 
-async function readSessionProjection(
+function readTurnBinding(
+  binding: DEntryEmployeeSessionBinding,
+  requestId: string,
+  signal: AbortSignal,
+) {
+  return withDatabaseShortRead(signal, (tx, active) =>
+    readAccountGuestSession(
+      {
+        session: binding,
+        request: { id: binding.nativeSessionId },
+        requestId,
+        signal: active,
+      },
+      tx,
+    ),
+  );
+}
+
+async function readPreparedSession(
   session: DEntryEmployeeSessionBinding,
   adapter: Entry['adapter'],
   requestId: string,
-  prep: boolean,
   signal: AbortSignal,
 ) {
-  const readVocational = prep
-    ? await readOptionalPrep(signal, async () =>
-        prepareAccountGuestVocationalRead(adapter, signal),
-      )
-    : undefined;
-  return withDatabaseShortRead(
+  const catalog = await optionalProjection(signal, async () =>
+    prepareAccountGuestVocationalRead(adapter, signal),
+  );
+  if (catalog === projectionUnavailable)
+    return readTurnBinding(session, requestId, signal);
+  const projection = await withDatabaseShortRead(
     signal,
     async (tx, active) => {
       const input = {
@@ -54,7 +73,7 @@ async function readSessionProjection(
         adapter,
         requestId,
         signal: active,
-        readVocational,
+        readVocational: catalog,
       };
       const binding = await readAccountGuestSession(
         {
@@ -63,15 +82,26 @@ async function readSessionProjection(
         },
         tx,
       );
-      if (!prep) return binding;
-      const vocational = await readOptionalPrep(active, () =>
-        readAccountGuestVocational(input, tx),
-      );
-      return { ...binding, vocational };
+      try {
+        return {
+          ...binding,
+          vocational: await readAccountGuestVocational(input, tx),
+        };
+      } catch (error) {
+        active.throwIfAborted();
+        throw new AccountTurnPrepUnavailable(error);
+      }
     },
     undefined,
     { repeatableRead: true },
-  );
+  ).catch((error: unknown): typeof projectionUnavailable => {
+    if (error instanceof AccountTurnPrepUnavailable)
+      return projectionUnavailable;
+    throw error;
+  });
+  return projection === projectionUnavailable
+    ? readTurnBinding(session, requestId, signal)
+    : projection;
 }
 
 export function readAccountTurnContext(
@@ -80,6 +110,7 @@ export function readAccountTurnContext(
   body: AccountTurnContextCommand,
   requestId: string,
   signal: AbortSignal,
+  verifyModelRetry: (signal: AbortSignal) => Promise<void>,
 ) {
   if (
     binding.nativeSessionId !== body.args.id ||
@@ -90,15 +121,36 @@ export function readAccountTurnContext(
   return withLinkedAbortSignal(
     [signal, entry.stop.signal, siblings.signal],
     async (active) => {
-      const prep = body.command === 'read-turn-prep';
       const adapter = entry.adapter;
-      // Every domain owns a bounded SQL-only read of the same exact binding.
-      // One domain's query timeout cannot poison another domain's transaction.
+      const readModel = () =>
+        readAccountModelForGuest(binding, adapter, active, verifyModelRetry);
+      if (body.command === 'read-turn-dispatch') {
+        // Dispatch resolves the route after the binding has settled, matching
+        // the order of the separate reads before the DSH header is written.
+        const sessionBinding = await readTurnBinding(
+          binding,
+          requestId,
+          active,
+        );
+        const modelRoute = await readModel();
+        active.throwIfAborted();
+        return { sessionBinding, modelRoute };
+      }
+
+      // Prepare independent assembly projections concurrently. An unavailable
+      // optional projection can be reacquired by its original Guest reader.
       const reads = [
-        readSessionProjection(binding, adapter, requestId, prep, active),
-        readAccountModelForGuest(binding, adapter, active),
-        prep && body.args.brandMedia
-          ? readOptionalPrep(active, () =>
+        readPreparedSession(binding, adapter, requestId, active).catch(
+          (error: unknown) => {
+            active.throwIfAborted();
+            if (accountAuthorityTemporarilyUnavailable(error))
+              throw new AccountTurnPrepUnavailable(error);
+            throw error;
+          },
+        ),
+        readModel(),
+        body.args.brandMedia
+          ? optionalProjection(active, () =>
               withDatabaseShortRead(active, (tx) =>
                 readGuestBrandMediaGrant(tx, binding),
               ),
@@ -106,10 +158,13 @@ export function readAccountTurnContext(
           : null,
       ] as const;
       try {
-        const [sessionBinding, modelRoute, brandMediaGrant] =
-          await Promise.all(reads);
+        const [sessionBinding, modelRoute, grant] = await Promise.all(reads);
         active.throwIfAborted();
-        return { sessionBinding, modelRoute, ...(prep && { brandMediaGrant }) };
+        return {
+          sessionBinding,
+          modelRoute,
+          brandMediaGrant: grant === projectionUnavailable ? null : grant,
+        };
       } catch (error) {
         siblings.abort(error);
         await Promise.allSettled(reads);

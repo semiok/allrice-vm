@@ -102,18 +102,23 @@ export function readAccountModelForGuest(
   binding: DEntryEmployeeSessionBinding,
   adapter: NativeWebModelAdapter | undefined,
   signal: AbortSignal,
+  verifyRetry: (signal: AbortSignal) => Promise<void>,
 ) {
   if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
     return null;
+  let attempted = false;
   return withLinkedAbortSignal(
     [signal],
     (active) =>
       awaitAccountAuthorityRead(
         active,
-        () =>
-          withDatabaseShortRead(active, (tx) =>
+        async () => {
+          if (attempted) await verifyRetry(active);
+          attempted = true;
+          return withDatabaseShortRead(active, (tx) =>
             readAccountModelForRoot(binding, adapter, tx),
-          ),
+          );
+        },
         (error) =>
           !accountVmShortReadPoolBusy(error) &&
           accountAuthorityTemporarilyUnavailable(error),

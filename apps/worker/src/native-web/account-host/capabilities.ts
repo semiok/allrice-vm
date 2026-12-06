@@ -264,6 +264,10 @@ export function createAccountHostCapabilityHandler(
           body,
           context.requestId,
           checking,
+          (modelSignal) =>
+            assertExact(entry, modelSignal, true, job.jobId, {
+              shortRead: true,
+            }),
         );
         // If delivery must retry, re-read the domain facts for that attempt.
         await assertCurrent();
@@ -377,7 +381,9 @@ export function createAccountHostCapabilityHandler(
         );
         await assertCurrent();
         return grant;
-      }).catch(guestReadFailure);
+      }).catch((error: unknown) => {
+        throw guestReadFailure(error);
+      });
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
       response.writeHead(200, {
@@ -792,6 +798,8 @@ export function createAccountHostCapabilityHandler(
         value,
         entry.adapter,
         checking,
+        (modelSignal) =>
+          assertExact(entry, modelSignal, true, job.jobId, { shortRead: true }),
       );
       await verify(checking, true);
       checking.throwIfAborted();

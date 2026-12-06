@@ -560,7 +560,8 @@ suite('production account idle ownership', () => {
             | 'read-session'
             | 'read-model'
             | 'read-turn-prep'
-            | 'read-turn-dispatch',
+            | 'read-turn-dispatch'
+            | 'read-brand-media-grant',
           active: AbortSignal,
           beforeDispatch?: () => Promise<unknown>,
           status = 200,
@@ -653,19 +654,20 @@ suite('production account idle ownership', () => {
           await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
         }
 
-        try {
-          await expect(
-            guestRead(
-              'read-turn-dispatch',
-              signal,
-              () =>
-                db`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
-              where person_id=${host.personId} and generation=${host.generation}`,
-            ),
-          ).rejects.toMatchObject({ code: 'DENIED' });
-        } finally {
-          await db`update allrice_d_entry_account_hosts set job_id=${jobId}
+        const setJob = (id: string) =>
+          db`update allrice_d_entry_account_hosts set job_id=${id}
             where person_id=${host.personId} and generation=${host.generation}`;
+        for (const command of [
+          'read-turn-dispatch',
+          'read-brand-media-grant',
+        ] as const) {
+          try {
+            await expect(
+              guestRead(command, signal, () => setJob(randomUUID())),
+            ).rejects.toMatchObject({ code: 'DENIED' });
+          } finally {
+            await setJob(jobId);
+          }
         }
 
         try {
@@ -775,14 +777,12 @@ suite('production account idle ownership', () => {
               blocked,
               'turn dispatch waiting before the Host job changes',
             );
-            await db`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
-              where person_id=${host.personId} and generation=${host.generation}`;
+            await setJob(randomUUID());
             await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
           } finally {
             release();
             await reading.catch(() => {});
-            await db`update allrice_d_entry_account_hosts set job_id=${jobId}
-              where person_id=${host.personId} and generation=${host.generation}`;
+            await setJob(jobId);
           }
         }, 'allrice_d_entry_a2_revocation_freezes');
         for (const relation of [
@@ -852,6 +852,25 @@ suite('production account idle ownership', () => {
             // The model deadline answers while the relation remains locked.
             await expect(reading).resolves.toBe(503);
           }, 'allrice_d_entry_account_model_selections');
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+            );
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(
+                blocked,
+                'turn model route waiting before the Host job changes',
+              );
+              await setJob(randomUUID());
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await setJob(jobId);
+            }
+          }, 'allrice_d_entry_account_model_selections');
           for (const [command, relation] of [
             ['read-turn-prep', 'allrice_d_entry_account_model_selections'],
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
@@ -878,6 +897,10 @@ suite('production account idle ownership', () => {
                       },
                       'brand-media-cancellation',
                       caller.signal,
+                      (active) =>
+                        native.assertExact(entry, active, true, jobId, {
+                          shortRead: true,
+                        }),
                     )
                   : guestRead(command, caller.signal);
               const pending = reading.catch((error: unknown) => error);
