@@ -256,12 +256,14 @@ export function createAccountHostCapabilityHandler(
     ) {
       if (!origin) throw denied();
       await verify(active);
-      const value = await readAccountTurnContext(
-        entry,
-        origin.binding,
-        body,
-        context.requestId,
-        active,
+      const value = await readWithCurrentHost(active, (checking) =>
+        readAccountTurnContext(
+          entry,
+          origin.binding,
+          body,
+          context.requestId,
+          checking,
+        ),
       ).catch((error: unknown) => {
         if (error instanceof DEntryA2WriteFrozenError) return null;
         if (error instanceof AccountTurnPrepUnavailable)

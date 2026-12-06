@@ -132,9 +132,9 @@ export function createAccountGuestTurnReader(
             retried = true;
             continue;
           }
-          // An unavailable optional projection cannot disable native chat.
-          // Re-enter the original independent authority reads without a prep.
-          if (command === 'read-turn-prep') return undefined;
+          // A retained Guest may be talking to an older Worker. Read each
+          // authority afresh through the original commands.
+          return undefined;
         }
         if (response.status >= 500)
           throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');

@@ -41,17 +41,19 @@ function fixture() {
     (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
   >(async () => value);
   const readDispatch = vi.fn<
-    (id: string, signal: AbortSignal) => Promise<AccountTurnPrep>
+    (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
   >(async () => ({
     ...value,
     modelRoute: { ...value.modelRoute!, model: 'changed' },
   }));
+  const readLegacyBinding = vi.fn(async () => value.sessionBinding.binding);
   const authority = createGuestTurnContext({
     lifetime: lifetime.signal,
     eligible: (subject) => subject === agent,
     assertBinding: vi.fn(),
     readPrep,
     readDispatch,
+    readLegacyBinding,
   });
   return {
     agent,
@@ -62,6 +64,7 @@ function fixture() {
     authority,
     readPrep,
     readDispatch,
+    readLegacyBinding,
   };
 }
 
@@ -79,22 +82,49 @@ it('shares a single prep across native reassembly and retires it at the decision
   expect(f.readPrep).toHaveBeenCalledOnce();
 });
 
-it('reads a fresh dispatch route and lends the binding only to the same request', async () => {
+it('reads the dispatch route after native configuration and fences only that request', async () => {
   const f = fixture();
   await f.authority.withPrep(f.context, async () => {
-    expect(f.authority.dispatchFor(f.agent, f.turn.signal)).toBeUndefined();
-  });
-  await f.authority.withDispatch(f.agent, f.turn.signal, async (route) => {
-    expect(route?.model).toBe('changed');
-    expect(f.authority.dispatchFor(f.agent, f.turn.signal)).toBe(
-      f.value.sessionBinding.binding,
+    expect(f.authority.finishesDispatchBinding(f.agent, f.turn.signal)).toBe(
+      false,
     );
-    expect(
-      f.authority.dispatchFor(f.agent, new AbortController().signal),
-    ).toBeUndefined();
   });
-  expect(f.authority.dispatchFor(f.agent, f.turn.signal)).toBeUndefined();
+  await f.authority.withDispatch(
+    f.agent,
+    f.turn.signal,
+    async () => {
+      expect(f.readDispatch).not.toHaveBeenCalled();
+      expect(f.authority.finishesDispatchBinding(f.agent, f.turn.signal)).toBe(
+        true,
+      );
+      expect(
+        f.authority.finishesDispatchBinding(
+          f.agent,
+          new AbortController().signal,
+        ),
+      ).toBe(false);
+      f.readDispatch.mockResolvedValueOnce({
+        ...f.value,
+        modelRoute: {
+          ...f.value.modelRoute!,
+          model: 'selected while configuring',
+        },
+      });
+      return 'original';
+    },
+    (config, route) => {
+      expect(config).toBe('original');
+      expect(route?.model).toBe('selected while configuring');
+      expect(f.authority.finishesDispatchBinding(f.agent, f.turn.signal)).toBe(
+        false,
+      );
+    },
+  );
+  expect(f.authority.finishesDispatchBinding(f.agent, f.turn.signal)).toBe(
+    false,
+  );
   expect(f.readDispatch).toHaveBeenCalledOnce();
+  expect(f.readLegacyBinding).not.toHaveBeenCalled();
 });
 
 it('aborts the envelope and refuses delivery after the turn is canceled', async () => {
@@ -145,10 +175,11 @@ it.each(['prep', 'dispatch'] as const)(
         : f.authority.withDispatch(
             f.agent,
             f.turn.signal,
+            async () => 'configured',
             resume,
             owner.signal,
           );
-    expect(reader).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(reader).toHaveBeenCalledOnce());
     owner.abort(reason);
     await expect(pending).rejects.toBe(reason);
     expect(resume).not.toHaveBeenCalled();
@@ -156,6 +187,70 @@ it.each(['prep', 'dispatch'] as const)(
     expect(f.lifetime.signal.aborted).toBe(false);
   },
 );
+
+it.each(['prep', 'dispatch'] as const)(
+  'checks retirement between the %s response and delivering it to the native callback',
+  async (phase) => {
+    const f = fixture();
+    const owner = new AbortController();
+    const reason = Error('owner retired after the response');
+    const reader = phase === 'prep' ? f.readPrep : f.readDispatch;
+    let deliver!: (value: AccountTurnPrep) => void;
+    reader.mockImplementationOnce(
+      () =>
+        new Promise<AccountTurnPrep>((resolve) => {
+          deliver = resolve;
+        }),
+    );
+    const publish = vi.fn();
+    const pending =
+      phase === 'prep'
+        ? f.authority.withPrep(f.context, publish, owner.signal)
+        : f.authority.withDispatch(
+            f.agent,
+            f.turn.signal,
+            async () => 'configured',
+            publish,
+            owner.signal,
+          );
+    await vi.waitFor(() => expect(reader).toHaveBeenCalledOnce());
+    deliver(f.value);
+    owner.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(publish).not.toHaveBeenCalled();
+  },
+);
+
+it('re-enters the legacy authority reads when a retained Guest talks to an older Worker', async () => {
+  const f = fixture();
+  f.readDispatch.mockResolvedValueOnce(undefined);
+  const finish = vi.fn(
+    (_config: string, route?: AccountTurnPrep['modelRoute']) => route,
+  );
+  await expect(
+    f.authority.withDispatch(
+      f.agent,
+      f.turn.signal,
+      async () => 'old model',
+      finish,
+    ),
+  ).resolves.toBeUndefined();
+  expect(f.readLegacyBinding).toHaveBeenCalledOnce();
+  expect(finish).toHaveBeenCalledExactlyOnceWith('old model', undefined);
+
+  f.readDispatch.mockRejectedValueOnce(Error('D_ENTRY_ACCOUNT_GUEST_REVOKED'));
+  finish.mockClear();
+  await expect(
+    f.authority.withDispatch(
+      f.agent,
+      f.turn.signal,
+      async () => 'old model',
+      finish,
+    ),
+  ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(f.readLegacyBinding).toHaveBeenCalledOnce();
+  expect(finish).not.toHaveBeenCalled();
+});
 
 it('uses the independent assembly reads if the prep has no optional projection', async () => {
   const f = fixture();

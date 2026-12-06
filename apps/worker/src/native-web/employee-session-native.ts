@@ -197,10 +197,7 @@ export function installNativeEmployeeExecutionAuthority(
       nativeSessionId: string,
       signal: AbortSignal,
     ): Promise<DEntryEmployeeSessionBinding | null>;
-    preparedBinding?(
-      agent: Agent,
-      caller: AbortSignal,
-    ): DEntryEmployeeSessionBinding | undefined;
+    finishesDispatchBinding?(agent: Agent, caller: AbortSignal): boolean;
   },
 ) {
   const closeChild = ctx.on('agent/created', async ({ agent, signal }) => {
@@ -222,9 +219,10 @@ export function installNativeEmployeeExecutionAuthority(
     async ({ agent, signal }, next) => {
       const active = AbortSignal.any([input.lifetime, signal]);
       active.throwIfAborted();
-      const binding =
-        input.preparedBinding?.(agent, signal) ??
-        (await input.readCurrent(agent.id, active));
+      // The enclosing request hook checks this binding before returning the
+      // DSH configuration. Without it the original preflight stays in force.
+      if (input.finishesDispatchBinding?.(agent, signal)) return next();
+      const binding = await input.readCurrent(agent.id, active);
       active.throwIfAborted();
       assertNativeEmployeeAgent(ctx, agent, binding);
       return next();

@@ -2310,8 +2310,7 @@ export function managedModelRequest(
   isManagedSubagent,
   withTurnDispatch,
 ) {
-  async function configure(agent, signal, next, prepared) {
-    const config = await next();
+  async function configure(agent, signal, config, prepared) {
     const active =
       signal === lifetime
         ? signal
@@ -2344,15 +2343,13 @@ export function managedModelRequest(
         : config
       : route;
   }
-  return ({ agent, signal }, next) =>
-    withTurnDispatch && isNativeOrdinaryRoot(agent.session.header)
-      ? withTurnDispatch(
-          agent,
-          signal,
-          (prepared) => configure(agent, signal, next, prepared),
-          lifetime,
-        )
-      : configure(agent, signal, next);
+  return async ({ agent, signal }, next) => {
+    const finish = (config, prepared) =>
+      configure(agent, signal, config, prepared);
+    return withTurnDispatch && isNativeOrdinaryRoot(agent.session.header)
+      ? withTurnDispatch(agent, signal, next, finish, lifetime)
+      : finish(await next());
+  };
 }
 
 export function managedModelPrompt(
@@ -3426,9 +3423,15 @@ export function applyNativeWebOwner(
                         !request.purpose && request.sessionId
                           ? delegations.automationInput(request.sessionId)
                           : undefined,
+                        request.signal
+                          ? globalThis.AbortSignal.any([request.signal, signal])
+                          : signal,
                       )),
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? async (request) => {
+                        const active = request.signal
+                          ? globalThis.AbortSignal.any([request.signal, signal])
+                          : signal;
                         const session = currentSession(request.sessionId);
                         const turn = session && delegations.turn(session);
                         const readVocational =
@@ -3452,13 +3455,14 @@ export function applyNativeWebOwner(
                             turn,
                             request.purpose ?? 'assistant',
                             delegations,
-                            request.signal ?? signal,
+                            active,
                           ));
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
                             request,
                             !!readVocational &&
                               promptFacts.hasVocationalClaim(session, adopted),
+                            active,
                           )) ?? request;
                         return (
                           (await account.prepareTeamModelRequest(
@@ -3573,9 +3577,8 @@ export function applyNativeWebOwner(
               ),
               scope.on(
                 'agent/request',
-                (request, next) => {
-                  const configure = async () => {
-                    const config = await next();
+                async (request, next) => {
+                  const configure = (config) => {
                     request.signal.throwIfAborted();
                     signal.throwIfAborted();
                     if (
@@ -3595,10 +3598,11 @@ export function applyNativeWebOwner(
                     ? account.withTurnDispatch(
                         request.agent,
                         request.signal,
+                        next,
                         configure,
                         signal,
                       )
-                    : configure();
+                    : configure(await next());
                 },
                 outer,
               ),

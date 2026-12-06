@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {
   AccountTurnDispatch,
@@ -7,22 +8,19 @@ import type {
 
 type Assembly = { agent?: Agent; scope?: unknown; signal?: AbortSignal };
 type ModelRoute = AccountTurnDispatch['modelRoute'];
-type Decision<T> = {
+type Turn = {
   agent: Agent;
   session: Agent['session'];
   caller: AbortSignal;
   active: AbortSignal;
-  value: T;
-  live: boolean;
 };
+type Preparation = Turn & { value: AccountTurnPrep };
+type Dispatch = Turn & { configuring: boolean };
 
 export function createGuestTurnContext(input: {
   lifetime: AbortSignal;
   eligible(agent: Agent): boolean;
-  assertBinding(
-    agent: Agent,
-    binding: AccountTurnDispatch['sessionBinding']['binding'],
-  ): void;
+  assertBinding(agent: Agent, binding: Binding): void;
   readPrep(
     id: string,
     active: AbortSignal,
@@ -31,55 +29,33 @@ export function createGuestTurnContext(input: {
     id: string,
     active: AbortSignal,
   ): Promise<AccountTurnDispatch | undefined>;
+  readLegacyBinding(id: string, active: AbortSignal): Promise<Binding | null>;
 }) {
-  const prep = new WeakMap<Assembly, Decision<AccountTurnPrep>>();
-  const dispatch = new AsyncLocalStorage<Decision<AccountTurnDispatch>>();
+  const prep = new WeakMap<Assembly, Preparation>();
+  const dispatch = new AsyncLocalStorage<Dispatch>();
 
-  function assertDecision<T extends AccountTurnDispatch>(
-    decision: Decision<T>,
-    agent: Agent,
-  ) {
-    decision.active.throwIfAborted();
-    if (
-      !decision.live ||
-      decision.agent !== agent ||
-      decision.session !== agent.session
-    )
+  function assertTurn(turn: Turn) {
+    turn.active.throwIfAborted();
+    if (turn.session !== turn.agent.session)
       throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    input.assertBinding(agent, decision.value.sessionBinding.binding);
   }
 
-  function assertAssembly(
-    decision: Decision<AccountTurnPrep>,
-    context: Assembly,
-  ) {
+  function assertAssembly(turn: Turn, context: Assembly) {
+    assertTurn(turn);
     if (
-      context.agent !== decision.agent ||
-      context.scope !== decision.agent ||
-      context.signal !== decision.caller
+      context.agent !== turn.agent ||
+      context.scope !== turn.agent ||
+      context.signal !== turn.caller
     )
       throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    assertDecision(decision, decision.agent);
   }
 
-  async function read<T extends AccountTurnDispatch>(
-    agent: Agent,
-    caller: AbortSignal,
-    load: (id: string, active: AbortSignal) => Promise<T | undefined>,
-    owner?: AbortSignal,
-  ): Promise<Decision<T> | undefined> {
+  function begin(agent: Agent, caller: AbortSignal, owner?: AbortSignal): Turn {
     const active = AbortSignal.any(
       owner ? [caller, input.lifetime, owner] : [caller, input.lifetime],
     );
     active.throwIfAborted();
-    const session = agent.session;
-    const value = await load(session.id, active);
-    active.throwIfAborted();
-    if (agent.session !== session) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    if (!value) return;
-    const decision = { agent, session, caller, active, value, live: true };
-    assertDecision(decision, agent);
-    return decision;
+    return { agent, session: agent.session, caller, active };
   }
 
   return {
@@ -94,17 +70,21 @@ export function createGuestTurnContext(input: {
       const enclosing = prep.get(context);
       if (enclosing) {
         assertAssembly(enclosing, context);
+        input.assertBinding(agent, enclosing.value.sessionBinding.binding);
         return assemble(enclosing.value.modelRoute);
       }
-      const outcome = await read(agent, signal, input.readPrep, owner);
-      if (!outcome) return assemble();
-      prep.set(context, outcome);
+      const turn = begin(agent, signal, owner);
+      const value = await input.readPrep(turn.session.id, turn.active);
+      assertAssembly(turn, context);
+      if (!value) return assemble();
+      input.assertBinding(agent, value.sessionBinding.binding);
+      prep.set(context, { ...turn, value });
       try {
-        const result = await assemble(outcome.value.modelRoute);
-        assertAssembly(outcome, context);
+        const result = await assemble(value.modelRoute);
+        assertAssembly(turn, context);
+        input.assertBinding(agent, value.sessionBinding.binding);
         return result;
       } finally {
-        outcome.live = false;
         prep.delete(context);
       }
     },
@@ -112,37 +92,46 @@ export function createGuestTurnContext(input: {
       const outcome = prep.get(context);
       if (!outcome) return;
       assertAssembly(outcome, context);
+      input.assertBinding(outcome.agent, outcome.value.sessionBinding.binding);
       return outcome.value;
     },
-    async withDispatch<T>(
+    async withDispatch<T, R>(
       agent: Agent,
       signal: AbortSignal,
-      run: (model?: ModelRoute) => Promise<T>,
+      configure: () => Promise<T>,
+      finish: (config: T, model?: ModelRoute) => R | Promise<R>,
       owner?: AbortSignal,
     ) {
-      if (!input.eligible(agent)) return run();
-      const outcome = await read(agent, signal, input.readDispatch, owner);
-      if (!outcome) return run();
+      if (!input.eligible(agent)) return finish(await configure());
+      const turn = { ...begin(agent, signal, owner), configuring: true };
+      let config: T;
       try {
-        const result = await dispatch.run(outcome, () =>
-          run(outcome.value.modelRoute),
-        );
-        assertDecision(outcome, agent);
-        return result;
+        config = await dispatch.run(turn, configure);
       } finally {
-        outcome.live = false;
+        turn.configuring = false;
       }
+      // DSH publishes the request header after this waterfall returns.
+      // Complete binding and model authorization after inner configuration.
+      assertTurn(turn);
+      const outcome = await input.readDispatch(turn.session.id, turn.active);
+      assertTurn(turn);
+      const binding = outcome
+        ? outcome.sessionBinding.binding
+        : await input.readLegacyBinding(turn.session.id, turn.active);
+      assertTurn(turn);
+      if (!binding) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      input.assertBinding(agent, binding);
+      const result = await finish(config, outcome?.modelRoute);
+      assertTurn(turn);
+      input.assertBinding(agent, binding);
+      return result;
     },
-    dispatchFor(agent: Agent, caller: AbortSignal) {
-      const outcome = dispatch.getStore();
-      if (
-        outcome?.agent !== agent ||
-        outcome.caller !== caller ||
-        !outcome.live
-      )
-        return;
-      assertDecision(outcome, agent);
-      return outcome.value.sessionBinding.binding;
+    finishesDispatchBinding(agent: Agent, caller: AbortSignal) {
+      const turn = dispatch.getStore();
+      if (turn?.agent !== agent || turn.caller !== caller || !turn.configuring)
+        return false;
+      assertTurn(turn);
+      return true;
     },
   };
 }

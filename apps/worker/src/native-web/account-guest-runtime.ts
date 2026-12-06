@@ -13,9 +13,9 @@ import {
   installNativeEmployeeExecutionAuthority,
 } from './employee-session-native.js';
 
-type PreparedBinding = Parameters<
+type DispatchBinding = Parameters<
   typeof installNativeEmployeeExecutionAuthority
->[1]['preparedBinding'];
+>[1]['finishesDispatchBinding'];
 
 /** Private Host control. Browser traffic never receives this handle. */
 export function accountGuestHistory(ctx: Context) {
@@ -68,7 +68,7 @@ export async function createStageAAccountGuest(
     plugins: PresetDefinition['plugins'];
     /** Roster selected by the Host and provisioned on the same physical boot. */
     employees: readonly AccountWorkspaceIdentity[];
-    preparedBinding?: PreparedBinding;
+    finishesDispatchBinding?: DispatchBinding;
     registerChild(
       parentId: string,
       childId: string,
@@ -88,7 +88,7 @@ export async function createStageAAccountGuest(
   const closeAdmission = installNativeEmployeeExecutionAuthority(ctx, {
     lifetime,
     registerChild: input.registerChild,
-    preparedBinding: input.preparedBinding,
+    finishesDispatchBinding: input.finishesDispatchBinding,
     async readCurrent(id, signal) {
       const result = await input.authority.readSession(id, signal);
       if (!result || result.revoked.aborted) return null;

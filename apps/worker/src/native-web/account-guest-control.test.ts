@@ -166,7 +166,7 @@ const accountReverse = {
   egressCapability: 'fixture',
 };
 
-it('retries transient turn reads and only downgrades an unavailable prep to independent reads', async () => {
+it('retries transient turn reads and uses legacy reads for an older Worker', async () => {
   const reader = createAccountGuestTurnReader(accountReverse, z);
   const signal = new AbortController().signal;
   const send = vi.spyOn(globalThis, 'fetch');
@@ -201,10 +201,15 @@ it('retries transient turn reads and only downgrades an unavailable prep to inde
     send
       .mockResolvedValueOnce(unavailable())
       .mockResolvedValueOnce(unavailable());
-    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
-    );
+    await expect(
+      reader.readDispatch('session', signal),
+    ).resolves.toBeUndefined();
     expect(send).toHaveBeenCalledTimes(6);
+    send.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    );
+    expect(send).toHaveBeenCalledTimes(7);
   } finally {
     send.mockRestore();
   }

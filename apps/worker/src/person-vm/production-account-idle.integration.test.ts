@@ -695,14 +695,15 @@ suite('production account idle ownership', () => {
         };
         const blockedBackend = (
           blocked: () => Promise<readonly { pid: number; started: string }[]>,
+          label: string,
         ) =>
           vi.waitFor(
             async () => {
               const waiting = await blocked();
-              expect(waiting).toHaveLength(1);
+              expect(waiting, label).toHaveLength(1);
               const backend = waiting[0]!;
               const socket = backendClients.get(backend.pid);
-              expect(socket).toBeDefined();
+              expect(socket, label).toBeDefined();
               return { ...backend, socket: socket! };
             },
             { interval: 10 },
@@ -729,7 +730,7 @@ suite('production account idle ownership', () => {
               (error: unknown) => error,
             );
             try {
-              const backend = await blockedBackend(blocked);
+              const backend = await blockedBackend(blocked, relation);
               caller.abort(cancelled);
               await expect(pendingSession).resolves.toBe(cancelled);
               await expectJoined(backend);
@@ -798,7 +799,7 @@ suite('production account idle ownership', () => {
               const pending = reading.catch((error: unknown) => error);
               try {
                 const backend = await Promise.race([
-                  blockedBackend(blocked),
+                  blockedBackend(blocked, `${command}: ${relation}`),
                   pending.then((error) => {
                     throw Error(
                       `${command} ended before blocking on ${relation}`,
@@ -873,7 +874,7 @@ suite('production account idle ownership', () => {
               (error: unknown) => error,
             );
             try {
-              const backend = await blockedBackend(blocked);
+              const backend = await blockedBackend(blocked, label);
               expect(opened - beforeDedicatedProof, label).toBe(1);
               caller.abort(reason);
               await expect(pending).resolves.toBe(reason);
@@ -924,7 +925,10 @@ suite('production account idle ownership', () => {
           const pending = readModel(AbortSignal.timeout(3_000));
           void pending.catch(() => {});
           try {
-            await blockedBackend(blocked);
+            await blockedBackend(
+              blocked,
+              'legacy selection under the session lock',
+            );
             // Observe the first lock wait end before releasing the table.
             await vi.waitFor(
               async () => expect(await blocked()).toHaveLength(0),
@@ -946,7 +950,10 @@ suite('production account idle ownership', () => {
           const pending = control.get(host, jobId, signal, { shortRead: true });
           void pending.catch(() => {});
           try {
-            const backend = await blockedBackend(blocked);
+            const backend = await blockedBackend(
+              blocked,
+              'retired Guest proof',
+            );
             retiredGuest.abort(Error('Guest owner retired'));
             await expect(pending).resolves.toBeNull();
             await expectJoined(backend);

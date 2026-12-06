@@ -309,6 +309,10 @@ export async function apply(ctx: Context, config: Configuration) {
       readPrep: (id, signal) =>
         turnReader.readPrep(id, signal, Boolean(config.brandMedia)),
       readDispatch: turnReader.readDispatch,
+      async readLegacyBinding(id, signal) {
+        const session = await readSession(id, signal);
+        return session && !session.revoked.aborted ? session.binding : null;
+      },
     });
   const { appendPluginRecord } = (await import(
     pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session')).href
@@ -331,7 +335,7 @@ export async function apply(ctx: Context, config: Configuration) {
     linux,
     plugins: accountEmployeePresetTools(config.plugins),
     employees: config.employees,
-    preparedBinding: turnContext ? turnContext.dispatchFor : undefined,
+    finishesDispatchBinding: turnContext?.finishesDispatchBinding,
     authority: {
       readSession,
       // Employee directories are real A2 roots. This bridge grants no virtual
@@ -1467,7 +1471,14 @@ export async function apply(ctx: Context, config: Configuration) {
       prepareBrandMediaModelRequest: (
         request: GenerateOptions,
         automationInputId?: string,
-      ) => brandMedia.prepare(request, joinContextSections, automationInputId),
+        active?: AbortSignal,
+      ) =>
+        brandMedia.prepare(
+          request,
+          joinContextSections,
+          automationInputId,
+          active,
+        ),
       brandMediaSearchGrant: brandMedia.searchGrant,
     }),
     setAntProof(

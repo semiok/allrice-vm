@@ -397,6 +397,7 @@ export function createAccountVocationalTools(
       async prepareVocationalModelRequest(
         request: GenerateOptions,
         eligible: boolean,
+        active?: AbortSignal,
       ) {
         const names = new Set([...catalog.values()].map(({ name }) => name));
         if (!names.size) return request;
@@ -407,7 +408,10 @@ export function createAccountVocationalTools(
         if (announced.length && !request.purpose && eligible) {
           if (!scopes || !request.signal)
             throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-          await vocationalRegistration.refresh(scopes, request.signal);
+          await vocationalRegistration.refresh(
+            scopes,
+            active ?? request.signal,
+          );
           if (
             announced.some(({ name, description, parameters }) => {
               const definition = vocationalRegistration.definition(
