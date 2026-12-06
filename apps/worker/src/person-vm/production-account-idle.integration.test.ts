@@ -634,6 +634,18 @@ suite('production account idle ownership', () => {
           sessionBinding: { binding: root },
           modelRoute: null,
         });
+        try {
+          await expect(
+            guestRead(
+              'read-turn-dispatch',
+              signal,
+              () => db`
+              update allrice_chat_sessions set archived_at=now() where id=${thread.id}`,
+            ),
+          ).rejects.toMatchObject({ code: 'DENIED' });
+        } finally {
+          await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+        }
 
         try {
           await expect(
@@ -732,11 +744,22 @@ suite('production account idle ownership', () => {
           model: 'gpt-6.2-sol',
           modelInfo: {},
           accountModelSelection: { connectionId: randomUUID() },
+          vocationalTools: [
+            {
+              ref: 'skill.author',
+              name: 'fixture_author',
+              version: '1',
+              description: 'Fixture author',
+              parameters: {},
+            },
+          ],
         } as NonNullable<Entry['adapter']>;
         try {
-          for (const command of [
-            'read-turn-prep',
-            'read-turn-dispatch',
+          for (const [command, relation] of [
+            ['read-turn-prep', 'allrice_d_entry_account_model_selections'],
+            ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
+            ['read-turn-prep', 'allrice_audit_events'],
+            ['read-turn-prep', 'allrice_personal_skill_bindings'],
           ] as const)
             await underReadLock(async (blocked) => {
               const caller = new AbortController();
@@ -754,7 +777,7 @@ suite('production account idle ownership', () => {
                 caller.abort();
                 await pending;
               }
-            }, 'allrice_d_entry_account_model_selections');
+            }, relation);
         } finally {
           entry.adapter = previousAdapter;
         }

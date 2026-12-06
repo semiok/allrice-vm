@@ -118,3 +118,16 @@ it('refuses to commit a preparation after the lifetime changes inside assembly',
   ).rejects.toBe(reason);
   expect(f.authority.prepFor(f.context)).toBeUndefined();
 });
+
+it('refuses to reuse assembly evidence when the same object is assigned a different turn', async () => {
+  const f = fixture();
+  await expect(
+    f.authority.withPrep(f.context, async () => {
+      f.context.signal = new AbortController().signal;
+      expect(() => f.authority.prepFor(f.context)).toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+      );
+    }),
+  ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(f.authority.prepFor(f.context)).toBeUndefined();
+});

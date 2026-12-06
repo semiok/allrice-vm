@@ -43,6 +43,19 @@ export function createGuestTurnContext(input: {
     input.assertBinding(agent, decision.value.sessionBinding.binding);
   }
 
+  function assertAssembly(
+    decision: Decision<AccountTurnPrep>,
+    context: Assembly,
+  ) {
+    if (
+      context.agent !== decision.agent ||
+      context.scope !== decision.agent ||
+      context.signal !== decision.caller
+    )
+      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    assertDecision(decision, decision.agent);
+  }
+
   async function read<T extends AccountTurnDispatch>(
     agent: Agent,
     caller: AbortSignal,
@@ -67,14 +80,14 @@ export function createGuestTurnContext(input: {
         return assemble();
       const enclosing = prep.get(context);
       if (enclosing) {
-        assertDecision(enclosing, agent);
+        assertAssembly(enclosing, context);
         return assemble(enclosing.value.modelRoute);
       }
       const outcome = await read(agent, signal, input.readPrep);
       prep.set(context, outcome);
       try {
         const result = await assemble(outcome.value.modelRoute);
-        assertDecision(outcome, agent);
+        assertAssembly(outcome, context);
         return result;
       } finally {
         outcome.live = false;
@@ -83,8 +96,8 @@ export function createGuestTurnContext(input: {
     },
     prepFor(context: Assembly) {
       const outcome = prep.get(context);
-      if (!outcome || !context.agent) return;
-      assertDecision(outcome, context.agent);
+      if (!outcome) return;
+      assertAssembly(outcome, context);
       return outcome.value;
     },
     async withDispatch<T>(

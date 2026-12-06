@@ -147,10 +147,33 @@ export async function readActiveOfficialSkills(
   tx?: ContentTx,
   registeredTools?: ReadonlySet<string>,
 ) {
-  const { skills, read } = await readOfficialSkillSources(
-    signal,
-    registeredTools,
-  );
+  const read = await prepareActiveOfficialSkillRead(signal, registeredTools);
+  return read(context, instanceId, signal, tx);
+}
+
+/** Read the sealed assets before a caller checks out a SQL-only connection. */
+export async function prepareActiveOfficialSkillRead(
+  signal: AbortSignal,
+  registeredTools?: ReadonlySet<string>,
+) {
+  const sources = await readOfficialSkillSources(signal, registeredTools);
+  return (
+    context: ContentIdentity & Pick<RequestContext, 'requestId'>,
+    instanceId: string,
+    active: AbortSignal,
+    tx?: ContentTx,
+  ) => readActiveOfficialSkillState(context, instanceId, active, tx, sources);
+}
+
+async function readActiveOfficialSkillState(
+  context: ContentIdentity & Pick<RequestContext, 'requestId'>,
+  instanceId: string,
+  signal: AbortSignal,
+  tx: ContentTx | undefined,
+  sources: Awaited<ReturnType<typeof readOfficialSkillSources>>,
+) {
+  const { skills, read } = sources;
+  signal.throwIfAborted();
   const select = async (transaction: ContentTx) => {
     if ((await readDEntryCutoverState(transaction)) !== 'new-open') return null;
     const states = await readSelections(transaction, context);

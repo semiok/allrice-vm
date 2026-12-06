@@ -3,7 +3,10 @@ import { withDatabaseShortRead } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
 import { readAccountModelForRoot } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
-import { readAccountGuestSession } from './sessions.js';
+import {
+  prepareAccountGuestVocationalRead,
+  readAccountGuestSession,
+} from './sessions.js';
 import { denied, type Entry } from './state.js';
 import type { AccountHostReverseCommand } from './wire.js';
 
@@ -24,11 +27,14 @@ export function readAccountTurnContext(
     binding.parentNativeSessionId !== null
   )
     throw denied();
-  return withLinkedAbortSignal([signal, entry.stop.signal], (active) =>
-    withDatabaseShortRead(
+  return withLinkedAbortSignal([signal, entry.stop.signal], async (active) => {
+    const prep = body.command === 'read-turn-prep';
+    const readVocational = prep
+      ? await prepareAccountGuestVocationalRead(entry.adapter, active)
+      : undefined;
+    return await withDatabaseShortRead(
       active,
       async (tx, readSignal) => {
-        const prep = body.command === 'read-turn-prep';
         // The domains share one bounded read snapshot. Each retains its own
         // authorization and receives the transaction, never the business pool.
         const reads = [
@@ -39,6 +45,7 @@ export function readAccountTurnContext(
               adapter: entry.adapter,
               requestId,
               signal: readSignal,
+              readVocational,
             },
             tx,
           ),
@@ -64,6 +71,6 @@ export function readAccountTurnContext(
       },
       undefined,
       { repeatableRead: true },
-    ),
-  );
+    );
+  });
 }

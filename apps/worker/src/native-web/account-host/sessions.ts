@@ -10,6 +10,7 @@ import {
 import {
   assertDEntryA2WriteOpen,
   getDatabase,
+  prepareActiveOfficialSkillRead,
   readActiveOfficialSkills,
   readCurrentPersonVmWakeEmployee,
   readDEntryEmployeeSessionOrigin,
@@ -153,6 +154,7 @@ export async function readAccountGuestSession(
     adapter?: Pick<NativeWebModelAdapter, 'vocationalTools'>;
     requestId: string;
     signal: AbortSignal;
+    readVocational?: Awaited<ReturnType<typeof prepareActiveOfficialSkillRead>>;
   },
   transaction?: Transaction,
 ) {
@@ -179,7 +181,9 @@ export async function readAccountGuestSession(
     // colleague turn uses its own narrower authority and must not advertise them.
     if (await hasActiveDelegation(tx, session))
       return { binding, peerEmployeeIds, vocational: [] };
-    const { skills } = await readActiveOfficialSkills(
+    const readVocational: typeof readActiveOfficialSkills =
+      input.readVocational ?? readActiveOfficialSkills;
+    const { skills } = await readVocational(
       // The authenticated Host already proved the native session. Project
       // the owner's enabled tools without fabricating a browser login.
       {
@@ -212,6 +216,15 @@ export async function readAccountGuestSession(
     };
   };
   return transaction ? read(transaction) : getDatabase().begin(read);
+}
+
+export function prepareAccountGuestVocationalRead(
+  adapter: Pick<NativeWebModelAdapter, 'vocationalTools'> | undefined,
+  signal: AbortSignal,
+) {
+  return adapter?.vocationalTools?.length
+    ? prepareActiveOfficialSkillRead(signal, vocationalManagedTools)
+    : undefined;
 }
 
 export function currentOrigin(
