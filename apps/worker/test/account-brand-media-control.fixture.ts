@@ -1,8 +1,5 @@
-import { accountTurnClockHeader } from '../src/native-web/account-capabilities/turn-context-wire.js';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { DEntryAccountHostKey } from '@allrice/contracts';
 import {
   createDedicatedDatabase,
@@ -310,29 +307,14 @@ export async function openBrandMediaControlFixture(
           signal: active,
         },
       );
-      const transportHeaders = Object.fromEntries(
-        [accountTurnClockHeader, 'x-allrice-account-retry'].flatMap((name) => {
-          const value = upstream.headers.get(name);
-          return value === null ? [] : [[name, value]];
-        }),
-      );
+      const body = Buffer.from(await upstream.arrayBuffer());
+      const retry = upstream.headers.get('x-allrice-account-retry');
       response.writeHead(upstream.status, {
-        ...transportHeaders,
+        ...(retry && { 'x-allrice-account-retry': retry }),
         'content-type':
           upstream.headers.get('content-type') ?? 'application/json',
       });
-      response.flushHeaders();
-      if (!upstream.body) {
-        response.end();
-        return;
-      }
-      await pipeline(
-        Readable.fromWeb(
-          upstream.body as Parameters<typeof Readable.fromWeb>[0],
-        ),
-        response,
-        { signal: active },
-      );
+      response.end(body);
     },
     async request(
       command:

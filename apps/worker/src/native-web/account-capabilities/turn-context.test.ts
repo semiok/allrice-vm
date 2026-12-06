@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { createGuestTurnContext } from './turn-context.js';
 import {
   accountLegacyTurnProtocol,
+  accountTurnContextReceipts,
   type AccountTurnDispatch,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
@@ -12,22 +15,23 @@ function fixture() {
   const turn = new AbortController();
   const lifetime = new AbortController();
   const context = { agent, scope: agent, signal: turn.signal };
-  const value: AccountTurnPrep = {
+  const receipts = accountTurnContextReceipts(z);
+  const value = receipts.prep.parse({
     sessionBinding: {
       binding: {
-        organizationId: 'org',
-        personId: 'person',
-        workspaceId: 'work',
-        employeeInstanceId: 'employee',
-        vmId: 'vm',
-        threadId: 'thread',
+        organizationId: randomUUID(),
+        personId: randomUUID(),
+        workspaceId: randomUUID(),
+        employeeInstanceId: randomUUID(),
+        vmId: randomUUID(),
+        threadId: randomUUID(),
         cwd: '/work',
         nativeWorkspaceId: 'native',
         nativeSessionId: 'session',
         parentNativeSessionId: null,
         preset: {
           employeeRevision: 1,
-          employeeVersionId: 'version',
+          employeeVersionId: randomUUID(),
           agentPreset: 'preset',
         },
       },
@@ -40,14 +44,14 @@ function fixture() {
       reasoningEffort: 'high',
     },
     brandMediaGrant: { grant: null },
-  };
-  const dispatchValue: AccountTurnDispatch = {
+  });
+  const dispatchValue = receipts.dispatch.parse({
     sessionBinding: {
       binding: value.sessionBinding.binding,
       peerEmployeeIds: value.sessionBinding.peerEmployeeIds,
     },
     modelRoute: { ...value.modelRoute!, model: 'changed' },
-  };
+  });
   const readPrep = vi.fn<
     (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
   >(async () => value);
@@ -238,22 +242,33 @@ it.each(['prep', 'dispatch'] as const)(
   },
 );
 
-it('re-enters the legacy authority reads when a retained Guest talks to an older Worker', async () => {
+it('waits for a pending A2 binding before handing off to the separate model read', async () => {
   const f = fixture();
-  f.readDispatch.mockResolvedValueOnce(undefined);
-  const finish = vi.fn(
-    (_config: string, route?: AccountTurnPrep['modelRoute']) => route,
-  );
-  await expect(
-    f.authority.withDispatch(
+  vi.useFakeTimers();
+  const finish = vi.fn();
+  try {
+    f.readDispatch.mockResolvedValueOnce(undefined);
+    f.readLegacyBinding.mockImplementationOnce(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve(f.value.sessionBinding.binding), 5_000),
+        ),
+    );
+    const pending = f.authority.withDispatch(
       f.agent,
       f.turn.signal,
-      async () => 'old model',
+      async () => 'configured',
       finish,
-    ),
-  ).resolves.toBeUndefined();
-  expect(f.readLegacyBinding).toHaveBeenCalledOnce();
-  expect(finish).toHaveBeenCalledExactlyOnceWith('old model', undefined);
+    );
+    await vi.advanceTimersByTimeAsync(3_001);
+    expect(f.readLegacyBinding).toHaveBeenCalledOnce();
+    expect(finish).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_999);
+    await pending;
+    expect(finish).toHaveBeenCalledExactlyOnceWith('configured', undefined);
+  } finally {
+    vi.useRealTimers();
+  }
 
   f.readDispatch.mockRejectedValueOnce(Error('D_ENTRY_ACCOUNT_GUEST_REVOKED'));
   finish.mockClear();

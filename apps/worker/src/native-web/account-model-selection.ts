@@ -99,42 +99,14 @@ export class AccountModelReadTimeout extends Error {
   }
 }
 
-export function createAccountModelReadBudget() {
-  const deadline = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let expiresAt = Number.POSITIVE_INFINITY;
-  return {
-    signal: deadline.signal,
-    start() {
-      if (timer) return;
-      expiresAt = performance.now() + accountModelReadTimeoutMs;
-      timer = setTimeout(
-        () => deadline.abort(new AccountModelReadTimeout()),
-        accountModelReadTimeoutMs,
-      ).unref();
-    },
-    started() {
-      return timer !== undefined;
-    },
-    expired() {
-      return performance.now() >= expiresAt || deadline.signal.aborted;
-    },
-    [Symbol.dispose]() {
-      clearTimeout(timer);
-    },
-  };
-}
-
 export function readAccountModelForGuest(
   binding: DEntryEmployeeSessionBinding,
   adapter: NativeWebModelAdapter | undefined,
   signal: AbortSignal,
   verifyRetry: (signal: AbortSignal) => Promise<void>,
-  startBudget?: () => void,
 ) {
   if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
     return null;
-  startBudget?.();
   let attempted = false;
   return withLinkedAbortSignal(
     [signal],

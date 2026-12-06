@@ -1,11 +1,15 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
-import { withDatabaseShortRead } from '@allrice/database';
+import {
+  DEntryA2WriteFrozenError,
+  withDatabaseShortRead,
+} from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
 import { accountAuthorityTemporarilyUnavailable } from '../../person-vm/model-authorization/authority-read.js';
 import {
   AccountModelReadTimeout,
   readAccountModelForGuest,
 } from '../account-model-selection.js';
+import { accountTurnBindingPending } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
   prepareAccountGuestVocationalRead,
@@ -43,9 +47,13 @@ function readTurnBinding(
   binding: DEntryEmployeeSessionBinding,
   requestId: string,
   signal: AbortSignal,
+  failIfLocked = false,
 ) {
-  return withDatabaseShortRead(signal, (tx, active) =>
-    readAccountGuestSession(
+  return withDatabaseShortRead(signal, async (tx, active) => {
+    // Plain A2 reads do not take row locks. An incompatible relation lock
+    // should hand off to read-session instead of taking the model budget.
+    if (failIfLocked) await tx`set local lock_timeout = '1ms'`;
+    return readAccountGuestSession(
       {
         session: binding,
         request: { id: binding.nativeSessionId },
@@ -53,8 +61,8 @@ function readTurnBinding(
         signal: active,
       },
       tx,
-    ),
-  );
+    );
+  });
 }
 
 async function readPreparedSession(
@@ -114,7 +122,6 @@ export function readAccountTurnContext(
   requestId: string,
   signal: AbortSignal,
   verifyModelRetry: (signal: AbortSignal) => Promise<void>,
-  startModelBudget?: () => void,
 ) {
   if (
     binding.nativeSessionId !== body.args.id ||
@@ -128,22 +135,28 @@ export function readAccountTurnContext(
       const adapter = entry.adapter;
       const readModel = (verify = verifyModelRetry) =>
         body.args.model
-          ? readAccountModelForGuest(
-              binding,
-              adapter,
-              active,
-              verify,
-              startModelBudget,
-            )
+          ? readAccountModelForGuest(binding, adapter, active, verify)
           : null;
       if (body.command === 'read-turn-dispatch') {
-        // Binding has its own wait policy. Start the model phase only
-        // after the native session and current A2 scope are verified.
+        // Only this initial A2 check can request the legacy wait. Errors
+        // from model selection or its rechecks must not start another read.
         const sessionBinding = await readTurnBinding(
           binding,
           requestId,
           active,
-        );
+          true,
+        ).catch((error: unknown) => {
+          active.throwIfAborted();
+          if (
+            error instanceof DEntryA2WriteFrozenError ||
+            (error instanceof Error &&
+              'code' in error &&
+              error.code === '55P03')
+          )
+            return null;
+          throw error;
+        });
+        if (!sessionBinding) return accountTurnBindingPending;
         const modelRoute = await readModel(async (signal) => {
           await verifyModelRetry(signal);
           await readTurnBinding(binding, requestId, signal);

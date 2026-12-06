@@ -740,50 +740,11 @@ suite('production account idle ownership', () => {
               where pid=${backend.pid} and backend_start::text=${backend.started}`,
             ).toHaveLength(0);
           });
-        await underReadLock(async (blocked, release) => {
-          const reading = guestRead(
-            'read-turn-dispatch',
-            AbortSignal.timeout(4_000),
-          );
-          void reading.catch(() => {});
-          try {
-            for (let attempt = 0; attempt < 2; attempt++) {
-              await blockedBackend(
-                blocked,
-                'turn dispatch waiting on current A2 authorization',
-              );
-              await vi.waitFor(
-                async () => expect(await blocked()).toHaveLength(0),
-                { interval: 10 },
-              );
-            }
-            release();
-            await expect(reading).resolves.toMatchObject({
-              sessionBinding: { binding: root },
-            });
-          } finally {
-            release();
-            await reading.catch(() => {});
-          }
-        }, 'allrice_d_entry_a2_revocation_freezes');
-        await underReadLock(async (blocked, release) => {
-          const reading = guestRead(
-            'read-turn-dispatch',
-            AbortSignal.timeout(4_000),
-          );
-          void reading.catch(() => {});
-          try {
-            await blockedBackend(
-              blocked,
-              'turn dispatch waiting before the Host job changes',
-            );
-            await setJob(randomUUID());
-            await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
-          } finally {
-            release();
-            await reading.catch(() => {});
-            await setJob(jobId);
-          }
+        await underReadLock(async (blocked) => {
+          await expect(
+            guestRead('read-turn-dispatch', AbortSignal.timeout(1_000)),
+          ).resolves.toEqual({ status: 'binding_pending' });
+          expect(await blocked()).toHaveLength(0);
         }, 'allrice_d_entry_a2_revocation_freezes');
         for (const relation of [
           'person_virtual_machines',
@@ -856,7 +817,9 @@ suite('production account idle ownership', () => {
               'turn model route waiting on its own SQL lock',
             );
             // The model deadline answers while the relation remains locked.
-            await expect(reading).resolves.toEqual({ failure: 'unavailable' });
+            await expect(reading).rejects.toThrow(
+              'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
+            );
           }, 'allrice_d_entry_account_model_selections');
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(
@@ -873,42 +836,39 @@ suite('production account idle ownership', () => {
                 'turn model route waiting before the Host job changes',
               );
               await setJob(randomUUID());
-              await expect(reading).resolves.toEqual({ failure: 'denied' });
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
             } finally {
               release();
               await reading.catch(() => {});
               await setJob(jobId);
             }
           }, 'allrice_d_entry_account_model_selections');
-          await underReadLock(async (blocked, release) => {
-            const reading = guestRead(
-              'read-turn-dispatch',
-              AbortSignal.timeout(4_000),
-              undefined,
-              200,
-              true,
-            );
-            void reading.catch(() => {});
+          await underReadLock(async () => {
+            // A pending A2 binding must return even if the model table
+            // would keep a selection blocked. A denial remains a denial.
+            await db`insert into allrice_d_entry_a2_revocation_freezes
+              (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+              values (${root.organizationId},'instance',${root.workspaceId},
+                ${root.employeeInstanceId},0,clock_timestamp()+interval '1 minute')`;
             try {
-              for (let attempt = 0; attempt < 2; attempt++) {
-                await blockedBackend(
-                  blocked,
-                  'A2 waits before selecting a model',
-                );
-                await vi.waitFor(
-                  async () => expect(await blocked()).toHaveLength(0),
-                  { interval: 10 },
-                );
-              }
-              release();
-              await expect(reading).resolves.toMatchObject({
-                sessionBinding: { binding: root },
-              });
+              await expect(
+                guestRead(
+                  'read-turn-dispatch',
+                  AbortSignal.timeout(1_000),
+                  undefined,
+                  200,
+                  true,
+                ),
+              ).resolves.toEqual({ status: 'binding_pending' });
+              await expect(
+                guestRead('read-session', signal, undefined, 503),
+              ).resolves.toBe(503);
             } finally {
-              release();
-              await reading.catch(() => {});
+              await db`delete from allrice_d_entry_a2_revocation_freezes
+                where organization_id=${root.organizationId} and scope_kind='instance'
+                and workspace_id=${root.workspaceId} and subject_id=${root.employeeInstanceId}`;
             }
-          }, 'allrice_d_entry_a2_revocation_freezes');
+          }, 'allrice_d_entry_account_model_selections');
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(
               'read-turn-dispatch',
@@ -924,7 +884,7 @@ suite('production account idle ownership', () => {
                 'model retry waits on its SQL lock',
               );
               await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
-              await expect(reading).resolves.toEqual({ failure: 'denied' });
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
             } finally {
               release();
               await reading.catch(() => {});

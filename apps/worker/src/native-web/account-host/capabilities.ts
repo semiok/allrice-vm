@@ -39,14 +39,7 @@ import {
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
-import {
-  AccountModelReadTimeout,
-  createAccountModelReadBudget,
-} from '../account-model-selection.js';
-import {
-  accountTurnClockHeader,
-  accountTurnPrepFallback,
-} from '../account-capabilities/turn-context-wire.js';
+import { accountTurnPrepFallback } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -77,8 +70,6 @@ import {
   streamAccountToolGrants,
   touchAccountToolGrants,
 } from './team-lease.js';
-
-const accountTurnClockId = randomUUID();
 
 function sendAccountGuestWriteFrozen(response: ServerResponse) {
   response
@@ -148,7 +139,6 @@ export function createAccountHostCapabilityHandler(
       id,
       personId,
       organizationId,
-      receivedAt,
       grantBudget,
       readWithCurrentHost,
       logGuestReadFailure,
@@ -265,104 +255,55 @@ export function createAccountHostCapabilityHandler(
       body.command === 'read-turn-dispatch'
     ) {
       if (!origin) throw denied();
-      using modelBudget = createAccountModelReadBudget();
-      const headers = {
-        'content-type': 'application/json',
-        'cache-control': 'no-store',
+      const preparing = body.command === 'read-turn-prep';
+      const read = async (checking: AbortSignal) => {
+        const assertCurrent = (signal: AbortSignal) =>
+          assertExact(entry, signal, true, job.jobId, { shortRead: true });
+        await assertCurrent(checking);
+        const projection = await readAccountTurnContext(
+          entry,
+          origin.binding,
+          body,
+          context.requestId,
+          checking,
+          assertCurrent,
+        );
+        await assertCurrent(checking);
+        return projection;
       };
-      const received = accountTurnClockId + ';' + String(Math.ceil(receivedAt));
-      const phaseHeaders = () => ({
-        ...headers,
-        [accountTurnClockHeader]:
-          received + ';' + String(Math.floor(performance.now())),
-      });
-      const beginModel = () => {
-        if (modelBudget.started()) return;
-        const started = phaseHeaders();
-        modelBudget.start();
-        // This phase marker carries no scope or model data. It lets Guest
-        // receipt reading use the model deadline after the binding wait.
-        response.writeHead(200, started);
-        response.flushHeaders();
-      };
-      const value = await withLinkedAbortSignal(
-        [active, modelBudget.signal],
-        (caller) =>
-          readWithCurrentHost(caller, async (checking) => {
-            const assertCurrent = () =>
-              assertExact(entry, checking, true, job.jobId, {
-                shortRead: true,
-              });
-            await assertCurrent();
-            const projection = await readAccountTurnContext(
-              entry,
-              origin.binding,
-              body,
-              context.requestId,
-              checking,
-              (modelSignal) =>
-                assertExact(entry, modelSignal, true, job.jobId, {
-                  shortRead: true,
-                }),
-              body.command === 'read-turn-dispatch' ? beginModel : undefined,
-            );
-            // If delivery must retry, re-read the domain facts for that attempt.
-            await assertCurrent();
-            return projection;
-          }),
+      const value = await (
+        preparing
+          ? readWithCurrentHost(active, read)
+          : withLinkedAbortSignal([active, entry.stop.signal], read)
       ).catch((error: unknown) => {
-        const failure = guestReadFailure(error);
-        if (modelBudget.started()) {
-          if (!(error instanceof AccountModelReadTimeout))
-            logGuestReadFailure('projection', error, active);
-          return {
-            failure:
-              failure instanceof EgressError && failure.code === 'DENIED'
-                ? 'denied'
-                : 'unavailable',
-          } as const;
-        }
-        if (error instanceof DEntryA2WriteFrozenError) return null;
-        if (error instanceof AccountTurnPrepUnavailable)
+        if (preparing && error instanceof DEntryA2WriteFrozenError) return null;
+        if (preparing && error instanceof AccountTurnPrepUnavailable)
           return accountTurnPrepFallback;
         logGuestReadFailure('projection', error, active);
-        throw failure;
+        throw guestReadFailure(error);
       });
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
       if (entries.get(personId) !== entry || entry.job !== job) throw denied();
-      if (modelBudget.started() && modelBudget.expired()) {
-        response.end(JSON.stringify({ failure: 'unavailable' }));
-        return;
-      }
       if (!value) {
         sendAccountGuestWriteFrozen(response);
         return;
       }
+      const headers = {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+      };
       if (value === accountTurnPrepFallback) {
         response
           .writeHead(503, {
             ...headers,
-            [accountTurnClockHeader]: received,
             'x-allrice-account-retry': accountTurnPrepFallback,
           })
           .end();
         return;
       }
-      if (!('failure' in value)) touchAccountToolGrants(entry, id);
-      if (!modelBudget.started()) {
-        const selectionEnabled =
-          body.command === 'read-turn-dispatch' && body.args.model;
-        response.writeHead(
-          200,
-          selectionEnabled
-            ? phaseHeaders()
-            : body.command === 'read-turn-prep'
-              ? { ...headers, [accountTurnClockHeader]: received }
-              : headers,
-        );
-      }
-      response.end(JSON.stringify(value));
+      if (!('status' in value)) touchAccountToolGrants(entry, id);
+      response.writeHead(200, headers).end(JSON.stringify(value));
       return;
     }
     if (body.command === 'read-session') {

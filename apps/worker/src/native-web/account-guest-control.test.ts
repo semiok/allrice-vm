@@ -1,4 +1,7 @@
-import { getEventListeners } from 'node:events';
+import { getEventListeners, once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,7 +10,14 @@ import { pathToFileURL } from 'node:url';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   DEntryDelegationToolInputSchema,
+  type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
+import { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   createAssistantMessage,
@@ -32,24 +42,30 @@ import { accountModelAdapterForGuest } from './account-model-selection.js';
 import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
 import {
   accountLegacyTurnProtocol,
-  accountTurnClockHeader,
+  accountTurnBindingPending,
+  accountTurnContextCommands,
 } from './account-capabilities/turn-context-wire.js';
+import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+
+async function stageAccountGuest(directory: string) {
+  const files = await readStageAAccountGuestFiles(directory);
+  await Promise.all(
+    files.map(async ({ path, contents, mode }) => {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, contents, { mode });
+    }),
+  );
+}
 
 it('loads the sealed account Guest with the staged files and no Worker packages', async () => {
   const directory = await mkdtemp(
     join(tmpdir(), 'allrice-account-guest-seal-'),
   );
   try {
-    const files = await readStageAAccountGuestFiles(directory);
-    await Promise.all(
-      files.map(async ({ path, contents, mode }) => {
-        await mkdir(dirname(path), { recursive: true });
-        await writeFile(path, contents, { mode });
-      }),
-    );
+    await stageAccountGuest(directory);
     execFileSync(process.execPath, [
       '--input-type=module',
       '--eval',
@@ -170,6 +186,201 @@ const accountReverse = {
   egressCapability: 'fixture',
 };
 
+it('mounts the production Guest and resolves both turn hooks over HTTP', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'allrice-account-turn-'));
+  const ctx = new Context();
+  const host = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    generation: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const binding = {
+    organizationId: host.organizationId,
+    personId: host.personId,
+    vmId: host.vmId,
+    employeeInstanceId: randomUUID(),
+    workspaceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    cwd: '/work',
+    parentNativeSessionId: null,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const agent = {
+    id: binding.nativeSessionId,
+    session: {
+      id: binding.nativeSessionId,
+      header: { id: binding.nativeSessionId, cwd: binding.cwd },
+    },
+  } as Agent;
+  const commands = z.discriminatedUnion(
+    'command',
+    accountTurnContextCommands(z),
+  );
+  const route = {
+    provider: 'openai-codex',
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'high',
+  };
+  const secret = 'a'.repeat(64);
+  const seen: string[] = [];
+  const reverse = createServer(async (request, reply) => {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const body = commands.parse(JSON.parse(Buffer.concat(chunks).toString()));
+      expect(request.url).toBe('/v1/account-control');
+      expect(request.headers['x-allrice-account-control']).toBe(secret);
+      expect(body.generation).toBe(host.generation);
+      expect(body.args).toMatchObject({
+        id: binding.nativeSessionId,
+        model: true,
+      });
+      seen.push(body.command);
+      const dispatch = {
+        sessionBinding: { binding, peerEmployeeIds: [] },
+        modelRoute: route,
+      };
+      reply
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(
+          JSON.stringify(
+            body.command === 'read-turn-prep'
+              ? { ...dispatch, brandMediaGrant: null }
+              : dispatch,
+          ),
+        );
+    } catch {
+      reply.writeHead(403).end();
+    }
+  });
+  try {
+    reverse.listen(0, '127.0.0.1');
+    await once(reverse, 'listening');
+    const address = reverse.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing TCP port');
+    await stageAccountGuest(directory);
+    const require = createRequire(import.meta.url);
+    const terminal = require(
+      join(directory, 'account-terminal-provider.js'),
+    ) as typeof import('./account-terminal-provider.js');
+    const control = require(
+      join(directory, 'account-guest-control.js'),
+    ) as typeof import('./account-guest-control.js');
+
+    // Supply native services at the Cordis boundary. The staged Guest and
+    // its terminal guard, tool plugins and HTTP readers run unmodified.
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SkillRegistry, {});
+    await ctx.plugin(ToolRuntime, {});
+    vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
+      binding.preset.agentPreset,
+    );
+    const services = {
+      agentPresets: { composedPreset: () => binding.preset.agentPreset },
+      agents: { get: (id: string) => (id === agent.id ? agent : undefined) },
+      attachments: { publish() {} },
+      connection: { fetch: { register() {} } },
+      shellEnv: { collect: () => ({}) },
+      workingDirectory: { ensure: async () => binding.cwd },
+      sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+      storageDomain: {
+        async open() {
+          return { table: () => new Map(), async close() {} };
+        },
+      },
+      subagents: {
+        getProvider: () => ({
+          name: 'spawn',
+          capabilities: { depthLimit: true },
+        }),
+        resolveMaxDepth: () => 1,
+      },
+    };
+    for (const name of control.inject) {
+      if (name !== 'subprocess' && !ctx.get(name))
+        ctx.provide(name, services[name as keyof typeof services] ?? {});
+    }
+    const cliPath = import.meta.filename;
+    await ctx.plugin(terminal, { cliPath });
+    await ctx.plugin(control, {
+      host,
+      seal: { runtimeDigest: 'fixture', bwrapSha256: 'fixture' },
+      employees: [],
+      presets: [],
+      plugins: [
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-tool-ask-user' },
+        {
+          name: '@deepseek-ai/dsh-tool-todo',
+          config: { allowParallelInProgress: true },
+        },
+        { name: '@deepseek-ai/dsh-tool-skill' },
+      ],
+      cliPath,
+      reverseOrigin: 'http://127.0.0.1:' + address.port,
+      secret,
+      egressCapability: 'fixture',
+      attachmentUploadMaxBytes: 1024,
+      previewMaxBytes: 1024,
+      turnContext: true,
+      modelSelection: true,
+    });
+    type TurnHooks = ReturnType<typeof createGuestTurnContext>;
+    const ready = ctx.get('allriceAccountGuestReady') as {
+      withTurnPrep: TurnHooks['withPrep'];
+      withTurnDispatch: TurnHooks['withDispatch'];
+      setAntProof(...args: unknown[]): void;
+    };
+    ready.setAntProof(
+      () => null,
+      () => ({ busy: false, revision: 0 }),
+      undefined,
+      undefined,
+      () => null,
+      () => 'human',
+    );
+    const signal = new AbortController().signal;
+    await expect(
+      ready.withTurnPrep(
+        { agent, scope: agent, signal },
+        async (model) => model,
+      ),
+    ).resolves.toEqual(route);
+    await expect(
+      ready.withTurnDispatch(
+        agent,
+        signal,
+        async () => 'configured',
+        (config, model) => ({ config, model }),
+      ),
+    ).resolves.toEqual({ config: 'configured', model: route });
+    expect(seen).toEqual(['read-turn-prep', 'read-turn-dispatch']);
+  } finally {
+    try {
+      await ctx.fiber.dispose();
+    } finally {
+      if (reverse.listening) {
+        const closed = once(reverse, 'close');
+        reverse.close();
+        reverse.closeAllConnections();
+        await closed;
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+});
+
 it('retries transient turn reads and uses legacy reads for an older Worker', async () => {
   const reader = createAccountGuestTurnReader(accountReverse, z);
   const signal = new AbortController().signal;
@@ -204,133 +415,101 @@ it('retries transient turn reads and uses legacy reads for an older Worker', asy
       'D_ENTRY_ACCOUNT_GUEST_REVOKED',
     );
     expect(send).toHaveBeenCalledTimes(4);
-    send
-      .mockResolvedValueOnce(unavailable())
-      .mockResolvedValueOnce(unavailable());
-    await expect(
-      reader.readDispatch('session', signal),
-    ).resolves.toBeUndefined();
-    expect(send).toHaveBeenCalledTimes(6);
     send.mockResolvedValueOnce(new Response(null, { status: 403 }));
     await expect(reader.readDispatch('session', signal)).rejects.toThrow(
       'D_ENTRY_ACCOUNT_GUEST_REVOKED',
     );
-    expect(send).toHaveBeenCalledTimes(7);
+    expect(send).toHaveBeenCalledTimes(5);
   } finally {
     send.mockRestore();
   }
 });
 
-const turnClock = '11111111-1111-4111-8111-111111111111';
+it.each(['headers', 'body'])(
+  'bounds dispatch from before transmission even when %s never arrive',
+  async (blocked) => {
+    vi.useFakeTimers();
+    const send = vi.spyOn(globalThis, 'fetch');
+    const reader = createAccountGuestTurnReader(
+      { ...accountReverse, modelSelection: true },
+      z,
+    );
+    const signal = new AbortController().signal;
+    const waiting = (active: AbortSignal) =>
+      new Promise<never>((_, reject) =>
+        active.addEventListener('abort', () => reject(active.reason), {
+          once: true,
+        }),
+      );
+    send.mockImplementationOnce(async (_url, options) => {
+      const active = options!.signal!;
+      if (blocked === 'headers') return waiting(active);
+      const reply = new Response(null);
+      vi.spyOn(reply, 'json').mockImplementationOnce(() => waiting(active));
+      return reply;
+    });
+    try {
+      const read = reader.readDispatch('session', signal);
+      const failed = expect(read).rejects.toThrow(
+        'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
+      );
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(send.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await failed;
+      expect(send).toHaveBeenCalledOnce();
+      expect(signal.aborted).toBe(false);
+    } finally {
+      send.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
 
-it('starts the selection deadline after the binding wait and never retries a started reply', async () => {
-  let now = 0;
-  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+function connectionFailure(code: string, syscall: string) {
+  return new TypeError('fetch failed', {
+    cause: Object.assign(Error('connection failed'), { code, syscall }),
+  });
+}
+
+it('retries only one confirmed TCP refusal before a dispatch was sent', async () => {
   const send = vi.spyOn(globalThis, 'fetch');
+  const refused = connectionFailure('ECONNREFUSED', 'connect');
   const signal = new AbortController().signal;
   const reader = createAccountGuestTurnReader(
     { ...accountReverse, modelSelection: true },
     z,
   );
-  const response = (received: number, started: number) =>
-    new Response(null, {
-      headers: {
-        [accountTurnClockHeader]: `${turnClock};${received};${started}`,
-      },
-    });
-  const denied = response(0, 3999);
-  vi.spyOn(denied, 'json').mockImplementation(async () => {
-    now = 4_001;
-    return { failure: 'denied' };
-  });
-  const late = response(4_000, 4_000);
-  vi.spyOn(late, 'json').mockImplementation(async () => {
-    now = 7_001;
-    return { failure: 'denied' };
-  });
   try {
     send
-      .mockImplementationOnce(async () => {
-        now = 4_000;
-        return denied;
-      })
-      .mockResolvedValueOnce(late);
-    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+      .mockRejectedValueOnce(refused)
+      .mockResolvedValueOnce(Response.json(accountTurnBindingPending));
+    await expect(
+      reader.readDispatch('session', signal),
+    ).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[0]?.[1]?.signal).toBe(
+      send.mock.calls[1]?.[1]?.signal,
     );
     expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toMatchObject({
       args: { id: 'session', model: true },
     });
-    expect(send.mock.calls[0]?.[1]?.signal).not.toBe(signal);
-    now = 4_000;
-    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
-    );
+
+    send.mockReset().mockRejectedValue(refused);
+    await expect(reader.readDispatch('session', signal)).rejects.toBe(refused);
     expect(send).toHaveBeenCalledTimes(2);
-    now = 0;
-    const delayedHeaders = response(0, 0);
-    const body = vi.spyOn(delayedHeaders, 'json');
-    send.mockImplementationOnce(async () => {
-      now = 3_500;
-      return delayedHeaders;
-    });
-    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
-    );
-    expect(body).not.toHaveBeenCalled();
-    send.mockResolvedValueOnce(new Response(null, { status: 502 }));
-    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
-    );
-    expect(send).toHaveBeenCalledTimes(4);
-  } finally {
-    clock.mockRestore();
-    send.mockRestore();
-  }
-});
 
-it('keeps dispatch ingress delay out of the model deadline with the same turn prep stamp', async () => {
-  let now = 0;
-  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
-  const turn = new AbortController().signal;
-  const reader = createAccountGuestTurnReader(
-    { ...accountReverse, modelSelection: true },
-    z,
-  );
-  const send = vi.spyOn(globalThis, 'fetch');
-  const delayedDispatch = async () => {
-    now = 3_201;
-    return Response.json(
-      { failure: 'denied' },
-      { headers: { [accountTurnClockHeader]: `${turnClock};3150;3170` } },
-    );
-  };
-  try {
-    send.mockResolvedValueOnce(
-      new Response(null, {
-        status: 503,
-        headers: {
-          [accountTurnClockHeader]: `${turnClock};10`,
-          'x-allrice-account-retry': 'turn-prep-fallback',
-        },
-      }),
-    );
-    await expect(
-      reader.readPrep('session', turn, true, turn),
-    ).resolves.toBeUndefined();
-    now = 50;
-    send.mockImplementationOnce(delayedDispatch);
-    await expect(reader.readDispatch('session', turn, turn)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
-    );
+    const reset = connectionFailure('ECONNRESET', 'read');
+    send.mockReset().mockRejectedValueOnce(reset);
+    await expect(reader.readDispatch('session', signal)).rejects.toBe(reset);
+    expect(send).toHaveBeenCalledOnce();
 
-    now = 50;
-    send.mockImplementationOnce(delayedDispatch);
-    await expect(reader.readDispatch('other', turn, turn)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
-    );
+    const reply = new Response(null);
+    vi.spyOn(reply, 'json').mockRejectedValueOnce(refused);
+    send.mockReset().mockResolvedValueOnce(reply);
+    await expect(reader.readDispatch('session', signal)).rejects.toBe(refused);
+    expect(send).toHaveBeenCalledOnce();
   } finally {
-    clock.mockRestore();
     send.mockRestore();
   }
 });

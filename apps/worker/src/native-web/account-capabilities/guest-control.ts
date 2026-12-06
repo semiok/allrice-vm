@@ -27,8 +27,6 @@ import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import {
   accountLegacyTurnProtocol,
   accountTurnContextReceipts,
-  accountTurnClockHeader,
-  parseAccountTurnClock,
   accountTurnPrepFallback,
 } from './turn-context-wire.js';
 import {
@@ -99,166 +97,135 @@ export function createAccountGuestTurnReader(
 ) {
   const receipts = accountTurnContextReceipts(z);
   const model = config.modelSelection === true;
-  const clockSamples = new WeakMap<
-    AbortSignal,
-    { id: string; clock: string; offsetUpper: number }
-  >();
-  async function read<T>(
-    command: 'read-turn-prep' | 'read-turn-dispatch',
-    args: { id: string; brandMedia?: boolean },
+  async function readPrep(
+    id: string,
     caller: AbortSignal,
-    schema: Zod.ZodType<T>,
-    turn?: AbortSignal,
-  ): Promise<T | typeof accountLegacyTurnProtocol | undefined> {
-    const preparing = command === 'read-turn-prep';
-    const dynamicDispatch = model && !preparing;
-    const deadline =
-      preparing || dynamicDispatch ? new AbortController() : undefined;
-    const active = deadline
-      ? AbortSignal.any([caller, deadline.signal])
-      : caller;
+    brandMedia: boolean,
+  ) {
+    const deadline = new AbortController();
+    const active = AbortSignal.any([caller, deadline.signal]);
     let retried = false;
     for (;;) {
+      let response: Response;
       try {
-        const sentAt = performance.now();
-        const response = await postAccountGuestControl(
+        response = await postAccountGuestControl(
           config,
-          command,
-          { ...args, model },
+          'read-turn-prep',
+          { id, brandMedia, model },
           active,
         );
-        const stamp = parseAccountTurnClock(
-          response.headers.get(accountTurnClockHeader),
-        );
-        if (preparing && turn && stamp) {
-          clockSamples.set(turn, {
-            id: args.id,
-            clock: stamp.clock,
-            offsetUpper: stamp.receivedAt - sentAt,
-          });
-        }
-        if (response.ok) {
-          if (dynamicDispatch && stamp?.modelStartedAt === undefined) {
-            await response.body?.cancel().catch(() => {});
-            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
-          }
-          const now = performance.now();
-          let expiresAt = preparing ? now + 3_000 : Number.POSITIVE_INFINITY;
-          if (dynamicDispatch && stamp?.modelStartedAt !== undefined) {
-            // Either request's send precedes the corresponding Host receive.
-            // A same-turn prep sample keeps dispatch's ingress wait outside
-            // the model budget, while either bound rejects late receipts.
-            const sample = turn && clockSamples.get(turn);
-            const offsetUpper = Math.min(
-              stamp.receivedAt - sentAt,
-              sample?.clock === stamp.clock && sample.id === args.id
-                ? sample.offsetUpper
-                : Number.POSITIVE_INFINITY,
-            );
-            expiresAt =
-              stamp.modelStartedAt - offsetUpper + accountModelReadTimeoutMs;
-          }
-          const remaining = Math.ceil(expiresAt - now);
-          const timeout = () => Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-          if (remaining <= 0) {
-            deadline?.abort(timeout());
-            throw timeout();
-          }
-          const timer = deadline
-            ? setTimeout(() => deadline?.abort(timeout()), remaining).unref()
-            : undefined;
-          try {
-            const value = schema.parse(await response.json());
-            active.throwIfAborted();
-            if (performance.now() >= expiresAt)
-              throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-            return value;
-          } catch (error) {
-            caller.throwIfAborted();
-            if (
-              preparing &&
-              (deadline?.signal.aborted ||
-                performance.now() >= expiresAt ||
-                accountGuestReadTransportFailed(error))
-            )
-              return undefined;
-            throw error;
-          } finally {
-            clearTimeout(timer);
-          }
-        }
-        await response.body?.cancel().catch(() => {});
-        active.throwIfAborted();
-        if (isAccountGuestWriteFrozen(response)) {
-          await waitForAccountGuestControlRetry(active);
-          continue;
-        }
-        if (
-          command === 'read-turn-prep' &&
-          response.status === 503 &&
-          response.headers.get('x-allrice-account-retry') ===
-            accountTurnPrepFallback
-        )
-          return undefined;
-        if (response.status === 502 && !dynamicDispatch) {
-          if (!retried) {
-            retried = true;
-            continue;
-          }
-          // Only prep detects a retained Guest's older Worker. Dispatch
-          // never interprets an ambiguous failure as a new selection budget.
-          return preparing ? accountLegacyTurnProtocol : undefined;
-        }
-        if (response.status >= 500)
-          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
-        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       } catch (error) {
-        active.throwIfAborted();
-        if (
-          dynamicDispatch ||
-          retried ||
-          !accountGuestReadTransportFailed(error)
-        )
-          throw error;
+        caller.throwIfAborted();
+        if (retried || !accountGuestReadTransportFailed(error)) throw error;
         retried = true;
+        continue;
       }
+      if (response.ok) {
+        const expiresAt = performance.now() + 3_000;
+        const timer = setTimeout(() => deadline.abort(), 3_000).unref();
+        try {
+          const body: unknown = await response.json();
+          caller.throwIfAborted();
+          if (deadline.signal.aborted || performance.now() >= expiresAt) return;
+          return receipts.prep.parse(body);
+        } catch (error) {
+          caller.throwIfAborted();
+          if (deadline.signal.aborted || accountGuestReadTransportFailed(error))
+            return;
+          throw error;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      await response.body?.cancel().catch(() => {});
+      caller.throwIfAborted();
+      if (isAccountGuestWriteFrozen(response)) {
+        await waitForAccountGuestControlRetry(caller);
+        continue;
+      }
+      if (
+        response.status === 503 &&
+        response.headers.get('x-allrice-account-retry') ===
+          accountTurnPrepFallback
+      )
+        return;
+      if (response.status === 502) {
+        if (retried) return accountLegacyTurnProtocol;
+        retried = true;
+        continue;
+      }
+      throwAccountTurnReadFailure(response);
     }
   }
-  return {
-    readPrep(
-      id: string,
-      active: AbortSignal,
-      brandMedia: boolean,
-      turn?: AbortSignal,
-    ) {
-      return read(
-        'read-turn-prep',
-        { id, brandMedia },
-        active,
-        receipts.prep,
-        turn,
-      );
-    },
-    async readDispatch(id: string, active: AbortSignal, turn?: AbortSignal) {
-      active.throwIfAborted();
-      const value = await read(
+
+  async function readDispatch(id: string, caller: AbortSignal) {
+    // Start the same local budget before sending as the separate model read.
+    // An explicit pending binding returns before any model query can run.
+    const deadline = new AbortController();
+    const timeout = Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    const expiresAt = performance.now() + accountModelReadTimeoutMs;
+    const timer = setTimeout(
+      () => deadline.abort(timeout),
+      accountModelReadTimeoutMs,
+    ).unref();
+    const active = AbortSignal.any([caller, deadline.signal]);
+    const send = () =>
+      postAccountGuestControl(
+        config,
         'read-turn-dispatch',
-        { id },
+        { id, model },
         active,
-        receipts.dispatchReply,
-        turn,
       );
-      if (value === accountLegacyTurnProtocol)
-        throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
-      if (value && 'failure' in value)
-        throw Error(
-          value.failure === 'denied'
-            ? 'D_ENTRY_ACCOUNT_GUEST_REVOKED'
-            : 'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
-        );
-      return value;
-    },
-  };
+    try {
+      const response = await send().catch((error: unknown) => {
+        active.throwIfAborted();
+        if (performance.now() >= expiresAt) throw timeout;
+        if (!accountGuestConnectRefused(error)) throw error;
+        // Only a failed TCP connect proves no request could have reached Host.
+        return send();
+      });
+      active.throwIfAborted();
+      if (performance.now() >= expiresAt) {
+        await response.body?.cancel().catch(() => {});
+        throw timeout;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        active.throwIfAborted();
+        throwAccountTurnReadFailure(response);
+      }
+      const value = receipts.dispatchReply.parse(await response.json());
+      active.throwIfAborted();
+      if (performance.now() >= expiresAt) throw timeout;
+      return 'status' in value ? undefined : value;
+    } catch (error) {
+      active.throwIfAborted();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { readPrep, readDispatch };
+}
+
+function accountGuestConnectRefused(error: unknown) {
+  const cause = error instanceof TypeError ? error.cause : undefined;
+  return (
+    cause instanceof Error &&
+    'code' in cause &&
+    cause.code === 'ECONNREFUSED' &&
+    'syscall' in cause &&
+    cause.syscall === 'connect'
+  );
+}
+
+function throwAccountTurnReadFailure(response: Response): never {
+  throw Error(
+    response.status >= 500
+      ? 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE'
+      : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+  );
 }
 
 function accountGuestReadTransportFailed(error: unknown) {
