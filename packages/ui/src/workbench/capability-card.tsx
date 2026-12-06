@@ -18,16 +18,32 @@ type CapabilityAction =
     }
   | { mode?: Mode; status: 'unavailable'; actions?: never };
 
-export type CapabilityCardProps = CapabilityAction & {
+type CapabilityCardContent = {
   title: string;
   description: string;
   meta?: ReactNode;
   media?: ReactNode;
-  onDetails?: Action;
   /** Busy follows the owning business request or accepted write receipt. */
   busy?: boolean;
   'aria-label'?: string;
 };
+
+type StandardCapabilityCardProps = CapabilityCardContent &
+  CapabilityAction & {
+    layout?: never;
+    onDetails?: Action;
+  };
+
+type DirectoryCapabilityCardProps = CapabilityCardContent & {
+  layout: 'directory';
+  status?: 'available' | 'installed' | 'builtin';
+  disabled?: boolean;
+  onDetails: Action;
+  onManage?: Action;
+};
+
+export type CapabilityCardProps =
+  StandardCapabilityCardProps | DirectoryCapabilityCardProps;
 
 const statusLabel = {
   available: '未安装',
@@ -36,7 +52,13 @@ const statusLabel = {
   unavailable: '暂不可用',
 } as const;
 
-function primaryAction(card: CapabilityCardProps) {
+const directoryActionLabel = {
+  available: '安装',
+  installed: '已安装',
+  builtin: '已内置',
+} as const;
+
+function primaryAction(card: StandardCapabilityCardProps) {
   if (card.status === 'unavailable')
     return (
       <Button variant="outline" disabled>
@@ -79,7 +101,72 @@ function primaryAction(card: CapabilityCardProps) {
   );
 }
 
+function DirectoryCapabilityCard({
+  title,
+  description,
+  meta,
+  media,
+  status,
+  disabled,
+  busy,
+  onDetails,
+  onManage,
+  'aria-label': label,
+}: DirectoryCapabilityCardProps) {
+  return (
+    <div className={styles.directoryCardShell}>
+      <article
+        aria-label={label ?? title}
+        className={classes(styles.card, styles.directoryCard)}
+        data-slot="workbench-capability-card"
+        data-mode="catalog"
+      >
+        <header className={styles.directoryCardHeader}>
+          {media != null && (
+            <span className={styles.directoryCardMedia} aria-hidden="true">
+              {media}
+            </span>
+          )}
+          <h3>{title}</h3>
+        </header>
+        <p>{description}</p>
+        <footer className={styles.directoryCardFooter}>
+          <span className={styles.directoryCardMeta}>{meta}</span>
+          {status &&
+            (onManage && status !== 'builtin' ? (
+              <Button
+                className={styles.directoryCardAction}
+                variant={status === 'available' ? 'outline' : 'installed'}
+                disabled={disabled}
+                loading={busy}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onManage(event);
+                }}
+              >
+                {directoryActionLabel[status]}
+              </Button>
+            ) : (
+              <span className={styles.directoryCardMeta}>
+                {directoryActionLabel[status]}
+              </span>
+            ))}
+        </footer>
+        <Button
+          className={styles.directoryCardTarget}
+          variant="outline"
+          aria-label={`查看${title}详情`}
+          onClick={onDetails}
+        />
+      </article>
+    </div>
+  );
+}
+
 export function CapabilityCard(props: CapabilityCardProps) {
+  if (props.layout === 'directory')
+    return <DirectoryCapabilityCard {...props} />;
+
   const { title, description, meta, media, onDetails, status } = props;
   return (
     <article

@@ -1,4 +1,5 @@
 import {
+  Button,
   Dialog,
   DialogBody,
   DialogClose,
@@ -13,8 +14,12 @@ import {
   IconCloseOutlineRegular,
   observeComposition,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, type ComponentProps, type ReactNode } from 'react';
 import { useEmployeeDialogLayer } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
+import {
+  VocationalEmployeePicker,
+  type VocationalChoice,
+} from './employee-vocational-controls';
 import css from './employee-vocational-catalog.module.css';
 
 export function useVocationalEscapeGuard() {
@@ -56,7 +61,7 @@ export function EmployeeVocationalDialog({
 }: {
   title: string;
   description?: string;
-  size?: 'confirm' | 'default' | 'wide';
+  size?: ComponentProps<typeof DialogContent>['size'];
   onClose(): void;
   blocked?: boolean;
   initialFocus?: () => HTMLElement | null;
@@ -107,5 +112,67 @@ export function EmployeeVocationalDialog({
         {footer && <DialogFooter>{footer}</DialogFooter>}
       </DialogContent>
     </Dialog>
+  );
+}
+
+export function EmployeeVocationalQuickDialog({
+  title,
+  installing,
+  choices,
+  pending,
+  blocked,
+  bulkDisabled,
+  canSave,
+  onClose,
+  onDetails,
+  onChange,
+  onSave,
+  returnFocus,
+  children,
+}: {
+  title: string;
+  installing: boolean;
+  choices: readonly VocationalChoice[];
+  pending?: boolean;
+  blocked?: boolean;
+  bulkDisabled?: boolean;
+  canSave: boolean;
+  onClose(): void;
+  onDetails(): void;
+  onChange(ids: readonly string[], enabled: boolean): void;
+  onSave(): void;
+  returnFocus?: () => HTMLElement | null;
+  children?: ReactNode;
+}) {
+  return (
+    <EmployeeVocationalDialog
+      size="compact"
+      title={installing ? `安装${title}` : title}
+      blocked={pending}
+      onClose={onClose}
+      returnFocus={returnFocus}
+      footer={
+        <>
+          <Button variant="outline" disabled={pending} onClick={onDetails}>
+            查看详情
+          </Button>
+          <Button
+            loading={pending}
+            disabled={!canSave || blocked}
+            onClick={onSave}
+          >
+            {installing ? '确认安装' : '保存'}
+          </Button>
+        </>
+      }
+    >
+      <VocationalEmployeePicker
+        choices={choices}
+        disabled={pending || blocked}
+        bulkDisabled={bulkDisabled}
+        onChange={onChange}
+      />
+      {children}
+    </EmployeeVocationalDialog>
   );
 }

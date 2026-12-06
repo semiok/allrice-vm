@@ -1,74 +1,272 @@
-import { Badge, Button, type ButtonProps } from '@allrice/ui/workbench';
-import type { ReactNode } from 'react';
+import { Button, StatusNotice } from '@allrice/ui/workbench';
+import { useEffect, useState, type ReactNode } from 'react';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
+import {
+  VocationalEmployeePicker,
+  type VocationalChoice,
+} from './employee-vocational-controls';
+import {
+  EmployeeVocationalDialog,
+  EmployeeVocationalQuickDialog,
+} from './employee-vocational-dialog';
 
-type CardAction = {
-  kind: 'open' | 'install' | 'configure' | 'enable';
-  label: string;
-  onClick: NonNullable<ButtonProps['onClick']>;
-  disabled?: boolean;
-};
-
-export function EmployeeVocationalPluginCard({
-  title,
-  description,
-  icon,
-  status,
-  actions,
-  onDetails,
-  children,
-}: {
+export type VocationalPlugin = Readonly<{
+  id: string;
   title: string;
   description: string;
   icon: ReactNode;
-  status?: string;
-  actions: readonly CardAction[];
-  onDetails(): void;
-  children?: ReactNode;
+  kind: 'panel' | 'conversation';
+  version?: string;
+  installed: boolean | undefined;
+  choices: readonly (VocationalChoice & { revision: string | undefined })[];
+  canManage: boolean;
+  revision: string;
+  saving: boolean;
+  reading?: boolean;
+  denied: boolean;
+  opening?: boolean;
+  requiresEmployees?: boolean;
+  guide?: ReactNode;
+  feedback?: ReactNode;
+  setEmployees(
+    ids: readonly string[],
+    enabled: boolean,
+    expectedRevision?: string,
+  ): Promise<boolean>;
+  saveSelection(
+    ids: readonly string[],
+    expectedRevision: string,
+  ): Promise<boolean>;
+  remove?: (expectedRevision: string) => Promise<boolean>;
+  entry?: { label: string; open(launcher: HTMLElement): Promise<void> };
+  cancelEntry(): void;
+}>;
+
+export function EmployeeVocationalPluginCard({
+  plugin,
+  onDetails,
+  onManage,
+}: {
+  plugin: VocationalPlugin;
+  onDetails(launcher: HTMLElement): void;
+  onManage(launcher: HTMLElement): void;
 }) {
-  const open = actions.find(({ kind }) => kind === 'open');
-  const install = actions.find(({ kind }) => kind === 'install');
-  const configure = actions.find(({ kind }) => kind === 'configure');
-  const primary = open ?? install ?? configure;
-  const action = primary
-    ? {
-        status: open
-          ? ('enabled' as const)
-          : install
-            ? ('available' as const)
-            : ('installed' as const),
-        run: primary.onClick,
-        busy: primary.disabled,
-      }
-    : undefined;
+  const enabled = plugin.choices.filter(({ checked }) => checked).length;
+  const unknown = plugin.choices.some(({ revision }) => revision === undefined);
   return (
     <EmployeeVocationalCatalogCard
-      title={title}
-      description={description}
-      source={
-        <>
-          <span>AllRice 官方</span>
-          {configure && !open && status && <Badge>{status}</Badge>}
-          {actions
-            .filter((item) => item !== primary)
-            .map(({ kind, label, disabled, onClick }) => (
-              <Button
-                key={kind}
-                variant="outline"
-                disabled={disabled}
-                onClick={onClick}
-              >
-                {label}
-              </Button>
-            ))}
-        </>
+      title={plugin.title}
+      description={plugin.description}
+      icon={plugin.icon}
+      meta={
+        plugin.installed
+          ? unknown
+            ? '已安装 · 启用状态待确认'
+            : enabled
+              ? `已启 ${enabled} 位员工`
+              : '已安装 · 未启用'
+          : 'AllRice 官方'
       }
-      statusLabel={status}
-      icon={icon}
-      action={action}
+      state={
+        plugin.installed
+          ? 'installed'
+          : plugin.installed === false || plugin.canManage
+            ? 'available'
+            : undefined
+      }
+      busy={plugin.saving}
       onDetails={onDetails}
+      onManage={plugin.canManage ? onManage : undefined}
+    />
+  );
+}
+
+export function EmployeeVocationalPluginDialog({
+  plugin,
+  initialMode,
+  onClose,
+  returnFocus,
+}: {
+  plugin: VocationalPlugin;
+  initialMode: 'details' | 'manage';
+  onClose(): void;
+  returnFocus(): HTMLElement | null;
+}) {
+  const [mode, setMode] = useState(initialMode);
+  const [removeRevision, setRemoveRevision] = useState<string>();
+  const [draft, setDraft] = useState(() => ({
+    revision: plugin.revision,
+    employeeIds: plugin.choices
+      .filter(({ checked }) => checked)
+      .map(({ id }) => id),
+  }));
+  useEffect(() => {
+    if (plugin.denied) onClose();
+  }, [plugin.denied, onClose]);
+
+  const changed = draft.revision !== plugin.revision;
+  const bulkDisabled = plugin.choices.some(
+    ({ revision }) => revision === undefined,
+  );
+  function manage() {
+    setDraft({
+      revision: plugin.revision,
+      employeeIds: plugin.choices
+        .filter(({ checked }) => checked)
+        .map(({ id }) => id),
+    });
+    setMode('manage');
+  }
+  function close() {
+    plugin.cancelEntry();
+    onClose();
+  }
+  if (mode === 'manage') {
+    const installing = plugin.installed !== true;
+    return (
+      <EmployeeVocationalQuickDialog
+        title={plugin.title}
+        installing={installing}
+        choices={plugin.choices.map((choice) => ({
+          ...choice,
+          checked: draft.employeeIds.includes(choice.id),
+        }))}
+        pending={plugin.saving}
+        blocked={!plugin.canManage || changed}
+        bulkDisabled={bulkDisabled}
+        canSave={
+          !plugin.requiresEmployees ||
+          !installing ||
+          draft.employeeIds.length > 0
+        }
+        onClose={close}
+        onDetails={() => setMode('details')}
+        onChange={(ids, enabled) => {
+          setDraft((current) => ({
+            ...current,
+            employeeIds: enabled
+              ? [...new Set([...current.employeeIds, ...ids])]
+              : current.employeeIds.filter((id) => !ids.includes(id)),
+          }));
+        }}
+        onSave={async () => {
+          if (await plugin.saveSelection(draft.employeeIds, draft.revision))
+            setMode('details');
+        }}
+        returnFocus={returnFocus}
+      >
+        {changed && !plugin.saving && (
+          <StatusNotice tone="danger">
+            员工设置已变化，请重新打开后再保存。
+          </StatusNotice>
+        )}
+        {plugin.requiresEmployees && installing && (
+          <p>选择至少一位要启用的员工。</p>
+        )}
+        {plugin.feedback}
+      </EmployeeVocationalQuickDialog>
+    );
+  }
+
+  const removing = removeRevision !== undefined;
+  const removeConflict = removing && removeRevision !== plugin.revision;
+  return (
+    <EmployeeVocationalDialog
+      title={removing ? `卸载${plugin.title}？` : plugin.title}
+      description={
+        removing
+          ? undefined
+          : ['应用插件', 'AllRice 官方', plugin.version]
+              .filter(Boolean)
+              .join(' · ')
+      }
+      size={removing ? 'confirm' : 'default'}
+      onClose={close}
+      blocked={plugin.saving && !plugin.opening}
+      returnFocus={returnFocus}
+      footer={
+        removing ? (
+          <>
+            <Button
+              variant="outline"
+              disabled={plugin.saving}
+              onClick={() => setRemoveRevision(undefined)}
+            >
+              取消
+            </Button>
+            <Button
+              tone="danger"
+              loading={plugin.saving}
+              disabled={!plugin.canManage || removeConflict}
+              onClick={async () => {
+                if (removing && (await plugin.remove?.(removeRevision)))
+                  setRemoveRevision(undefined);
+              }}
+            >
+              确认卸载
+            </Button>
+          </>
+        ) : (
+          <>
+            {plugin.installed && plugin.remove && plugin.canManage && (
+              <Button
+                variant="outline"
+                disabled={plugin.saving}
+                onClick={() => setRemoveRevision(plugin.revision)}
+              >
+                卸载
+              </Button>
+            )}
+            {plugin.installed !== true && plugin.canManage && (
+              <Button
+                variant="outline"
+                disabled={plugin.saving}
+                onClick={manage}
+              >
+                安装
+              </Button>
+            )}
+            {plugin.entry && (
+              <Button
+                loading={plugin.opening}
+                disabled={plugin.saving}
+                onClick={(event) =>
+                  void plugin.entry?.open(event.currentTarget)
+                }
+              >
+                {plugin.entry.label}
+              </Button>
+            )}
+          </>
+        )
+      }
     >
-      {children}
-    </EmployeeVocationalCatalogCard>
+      {removing ? (
+        <>
+          <p>卸载后，账号下所有员工将停用{plugin.title}。</p>
+          {removeConflict && (
+            <StatusNotice tone="danger">
+              员工授权已变化，请返回详情核对后再卸载。
+            </StatusNotice>
+          )}
+        </>
+      ) : (
+        <>
+          <p>{plugin.description}</p>
+          {plugin.guide}
+          {plugin.installed && (
+            <VocationalEmployeePicker
+              choices={plugin.choices}
+              disabled={!plugin.canManage || plugin.saving}
+              bulkDisabled={bulkDisabled}
+              onChange={(ids, enabled) =>
+                void plugin.setEmployees(ids, enabled)
+              }
+            />
+          )}
+        </>
+      )}
+      {plugin.feedback}
+    </EmployeeVocationalDialog>
   );
 }
