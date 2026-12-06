@@ -64,8 +64,10 @@ import {
   type Entry,
 } from './state.js';
 import {
+  AccountTurnModelReadTimeout,
   AccountTurnPrepUnavailable,
   readAccountTurnContext,
+  readCurrentAccountTurnContext,
 } from './turn-context.js';
 import {
   streamAccountToolGrants,
@@ -255,19 +257,26 @@ export function createAccountHostCapabilityHandler(
       body.command === 'read-turn-dispatch'
     ) {
       if (!origin) throw denied();
-      await verify(active);
-      const value = await readWithCurrentHost(active, (checking) =>
-        readAccountTurnContext(
-          entry,
-          origin.binding,
-          body,
-          context.requestId,
-          checking,
-        ),
+      const value = await readCurrentAccountTurnContext(
+        active,
+        readWithCurrentHost,
+        async (checking) => {
+          await assertExact(entry, checking, true, job.jobId, {
+            shortRead: true,
+          });
+          return readAccountTurnContext(
+            entry,
+            origin.binding,
+            body,
+            context.requestId,
+            checking,
+          );
+        },
       ).catch((error: unknown) => {
         if (error instanceof DEntryA2WriteFrozenError) return null;
         if (error instanceof AccountTurnPrepUnavailable)
           return accountTurnPrepFallback;
+        if (error instanceof AccountTurnModelReadTimeout) return error;
         logGuestReadFailure('projection', error, active);
         throw guestReadFailure(error);
       });
@@ -277,6 +286,10 @@ export function createAccountHostCapabilityHandler(
       if (entries.get(personId) !== entry || entry.job !== job) throw denied();
       if (!value) {
         sendAccountGuestWriteFrozen(response);
+        return;
+      }
+      if (value instanceof AccountTurnModelReadTimeout) {
+        response.writeHead(503, { 'cache-control': 'no-store' }).end();
         return;
       }
       if (value === accountTurnPrepFallback) {

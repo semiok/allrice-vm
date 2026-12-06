@@ -563,6 +563,7 @@ suite('production account idle ownership', () => {
             | 'read-turn-dispatch',
           active: AbortSignal,
           beforeDispatch?: () => Promise<unknown>,
+          status = 200,
         ): Promise<unknown> => {
           const request = new IncomingMessage(new Socket());
           request.headers = { 'x-allrice-account-control': entry.secret };
@@ -598,9 +599,11 @@ suite('production account idle ownership', () => {
             } finally {
               await authorization.close?.();
             }
-            expect(reply.statusCode).toBe(200);
+            expect(reply.statusCode).toBe(status);
             expect(body).toHaveBeenCalledOnce();
-            return JSON.parse(String(body.mock.calls[0]?.[0]));
+            return status === 200
+              ? JSON.parse(String(body.mock.calls[0]?.[0]))
+              : status;
           } finally {
             body.mockRestore();
             request.socket.destroy();
@@ -761,6 +764,27 @@ suite('production account idle ownership', () => {
             await reading.catch(() => {});
           }
         }, 'allrice_d_entry_a2_revocation_freezes');
+        await underReadLock(async (blocked, release) => {
+          const reading = guestRead(
+            'read-turn-dispatch',
+            AbortSignal.timeout(4_000),
+          );
+          void reading.catch(() => {});
+          try {
+            await blockedBackend(
+              blocked,
+              'turn dispatch waiting before the Host job changes',
+            );
+            await db`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+              where person_id=${host.personId} and generation=${host.generation}`;
+            await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+          } finally {
+            release();
+            await reading.catch(() => {});
+            await db`update allrice_d_entry_account_hosts set job_id=${jobId}
+              where person_id=${host.personId} and generation=${host.generation}`;
+          }
+        }, 'allrice_d_entry_a2_revocation_freezes');
         for (const relation of [
           'person_virtual_machines',
           'allrice_chat_sessions',
@@ -813,6 +837,21 @@ suite('production account idle ownership', () => {
           ],
         };
         try {
+          await underReadLock(async (blocked) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(3_800),
+              undefined,
+              503,
+            );
+            void reading.catch(() => {});
+            await blockedBackend(
+              blocked,
+              'turn model route waiting on its own SQL lock',
+            );
+            // The model deadline answers while the relation remains locked.
+            await expect(reading).resolves.toBe(503);
+          }, 'allrice_d_entry_account_model_selections');
           for (const [command, relation] of [
             ['read-turn-prep', 'allrice_d_entry_account_model_selections'],
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
