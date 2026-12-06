@@ -16,7 +16,8 @@ export type NativeTaskQueueScope = Readonly<{
 
 type Result = {
   view: DEntryTaskQueueView | null;
-  error: { kind: 'read' | 'cancel' | 'permission'; message: string } | null;
+  error: { kind: 'cancel' | 'permission'; message: string } | null;
+  readFailed: boolean;
   retrying: boolean;
   cancelling: string | null;
   loadingMore: boolean;
@@ -25,6 +26,7 @@ type Result = {
 const empty: Result = {
   view: null,
   error: null,
+  readFailed: false,
   retrying: false,
   cancelling: null,
   loadingMore: false,
@@ -92,6 +94,7 @@ export function useNativeTaskQueue(
       version++;
       show({
         view: null,
+        readFailed: false,
         error: {
           kind: 'permission',
           message: '登录或权限已变化，请刷新工作台。',
@@ -132,15 +135,11 @@ export function useNativeTaskQueue(
           if (permitted && requestVersion === version)
             show({
               view: { ...first, tasks, nextCursor },
-              error: current.error?.kind === 'read' ? null : current.error,
+              readFailed: false,
             });
         } catch {
-          if (
-            permitted &&
-            requestVersion === version &&
-            current.error?.kind !== 'cancel'
-          )
-            show({ error: { kind: 'read', message: '任务队列读取失败' } });
+          if (permitted && requestVersion === version)
+            show({ readFailed: true });
         } finally {
           pending = undefined;
         }
@@ -153,7 +152,7 @@ export function useNativeTaskQueue(
         signal.aborted ||
         cancellation ||
         current.retrying ||
-        current.error?.kind !== 'read'
+        !current.readFailed
       )
         return;
       show({ retrying: true });
@@ -222,10 +221,12 @@ export function useNativeTaskQueue(
           await response.json(),
         );
         if (!permitted || signal.aborted) return;
-        if (outcome === 'already_started')
+        if (outcome === 'already_started') {
+          removeTask(id);
           show({
             error: { kind: 'cancel', message: '任务已开始，无法从队列取消。' },
           });
+        }
         if (outcome === 'cancelled') removeTask(id);
       } catch {
         if (permitted)

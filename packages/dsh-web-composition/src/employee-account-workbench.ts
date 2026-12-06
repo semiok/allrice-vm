@@ -218,6 +218,7 @@ export function bindEmployeeAccountWorkbench(
       'workspaces',
       'uiWorkspace',
       'uiSession',
+      'conversation',
       'sidebarRight',
       'sidebarRightTabs',
       'layout',
@@ -518,16 +519,26 @@ export function bindEmployeeAccountWorkbench(
           .ids.find((id) => id === nativeSessionId);
         if (!id) return 'pending';
         if (authorized && !authorized()) return 'recheck';
-        const confirmSelection = (signal: AbortSignal) => {
+        const confirmSelection = (
+          signal: AbortSignal,
+          retainViewOnTemporaryFailure?: true,
+        ) => {
           if (!current() || signal.aborted || activeRoot() !== root) return;
           const { workspaceId, employeeInstanceId, threadId } = root.target;
           const target = { workspaceId, employeeInstanceId, threadId };
+          const options = retainViewOnTemporaryFailure && {
+            retainViewOnTemporaryFailure,
+          };
           const acknowledgement =
             source === 'restore'
               ? restoreFocus(target, restoreAddress)
               : source === 'plugin'
-                ? port.onSelectionFocused?.(target)
-                : port.onSelectionCommitted?.(target, source !== 'user');
+                ? port.onSelectionFocused?.(target, options)
+                : port.onSelectionCommitted?.(
+                    target,
+                    source !== 'user',
+                    options,
+                  );
           observeFocus(root, acknowledgement);
         };
         const previousId = selected?.root.target.nativeSessionId;
@@ -563,10 +574,10 @@ export function bindEmployeeAccountWorkbench(
           !selected.signal.aborted &&
           nativeSelection.selected() === id
         ) {
-          if (continuation) confirmSelection(selected.signal);
+          if (continuation) confirmSelection(selected.signal, true);
           reveal(() => native.layout.selectPanel(null));
           // A cancelled navigation may already have changed the Host selection.
-          if (!continuation) confirmSelection(selected.signal);
+          if (!continuation) confirmSelection(selected.signal, true);
           return 'committed';
         }
         const previous = { selected, clearSelected, withdrawn };
@@ -810,6 +821,33 @@ export function bindEmployeeAccountWorkbench(
         }
         if (signal.aborted) return completion;
         error = undefined;
+        const previous = activeRoot();
+        const previousId = nativeSelection.selected();
+        if (
+          previousId &&
+          previous?.target.nativeSessionId === previousId &&
+          (create || previous.target.threadId !== selection.threadId)
+        ) {
+          const { blocks } = native.conversation;
+          const store = blocks.storeFor(previousId);
+          const notice = { reason: '正在打开会话…' };
+          const block = () => {
+            if (!store.getSnapshot()) blocks.set(previousId, notice);
+          };
+          const off = store.subscribe(block);
+          signal.addEventListener(
+            'abort',
+            () => {
+              off();
+              if (store.getSnapshot() === notice)
+                blocks.set(previousId, undefined);
+            },
+            { once: true },
+          );
+          // Block the gesture before native attachment encoding can detach it
+          // from this navigation. The transport still checks the Host root.
+          block();
+        }
         const failed = () => {
           if (signal.aborted) return;
           if (source === 'restore') {

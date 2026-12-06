@@ -206,6 +206,16 @@ function wrapSchedule(
       const navigationSignal = beginNavigation();
       const isCurrent = () => !navigationSignal.aborted;
       newTaskPending.current = intent;
+      const complete = () => {
+        if (newTaskPending.current !== intent) return;
+        newTaskPending.current = null;
+        setReadingEmployees(false);
+      };
+      const superseded = () => {
+        intent.abort();
+        complete();
+      };
+      navigationSignal.addEventListener('abort', superseded, { once: true });
       const ready =
         directoryRead.current ?? (directory ? undefined : readDirectory());
       if (ready) setReadingEmployees(true);
@@ -226,9 +236,8 @@ function wrapSchedule(
           },
         )
         .finally(() => {
-          if (intent.signal.aborted) return;
-          newTaskPending.current = null;
-          setReadingEmployees(false);
+          navigationSignal.removeEventListener('abort', superseded);
+          if (!intent.signal.aborted) complete();
         });
     }
 

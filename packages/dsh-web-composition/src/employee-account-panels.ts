@@ -34,6 +34,10 @@ export function bindEmployeeAccountPanels(
   selection: EmployeeAccountSelection,
 ) {
   const { signal, loginSessionId } = workbench;
+  const requireSignIn = () => {
+    if (loginSessionId && !signal.aborted)
+      workbench.confirmLogout?.(loginSessionId);
+  };
   const listeners = new Set<() => void>();
   let selected: EmployeeAccountActiveRoot | null = null;
   let snapshot: EmployeePanelsSnapshot | null = null;
@@ -266,8 +270,10 @@ export function bindEmployeeAccountPanels(
       try {
         return await client.list(reader);
       } catch (cause) {
-        if (!reader?.aborted && cause instanceof MemoryAccessLost)
+        if (!reader?.aborted && cause instanceof MemoryAccessLost) {
+          if (cause.status === 401) requireSignIn();
           drafts.clear();
+        }
         throw cause;
       }
     }, active);
@@ -275,6 +281,8 @@ export function bindEmployeeAccountPanels(
       if (change.type === 'revoked') memory.clear();
       if (change.type === 'recheck-access')
         void memory.refresh(undefined, { recheckAccess: true });
+      if (change.type === 'refresh')
+        void memory.refresh(undefined, { silent: false });
     });
     active.addEventListener('abort', stopMemoryAccess, { once: true });
     window.addEventListener(
@@ -335,6 +343,7 @@ export function bindEmployeeAccountPanels(
           employeeName,
           employeeColor: manifest.appearance?.accentColor,
           ownerSignal: signal,
+          onSignInRequired: requireSignIn,
           drafts,
           writes,
           listSource: memory,

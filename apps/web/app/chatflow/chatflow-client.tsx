@@ -1,6 +1,7 @@
 'use client';
 import { ReferenceLibrary } from './reference-library';
 import type { MemoryWriteStore } from '../../lib/memory/employee-memory-client';
+import type { EmployeeMemoryDrafts } from '../../lib/memory/employee-memory-drafts';
 import {
   EmptyNativeSubagentDirectory,
   NativeSubagentDirectory,
@@ -397,6 +398,19 @@ export function ChatFlowClient({
     workspace?.sessions.find((s) => s.id === activeId)?.archivedAt,
   );
   const settingsScope = `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}`;
+  const memoryDrafts = useMemo(
+    () => ({
+      scope: settingsScope,
+      employees: new Map<string, EmployeeMemoryDrafts>(),
+    }),
+    [settingsScope],
+  );
+  useLayoutEffect(
+    () => () => {
+      for (const drafts of memoryDrafts.employees.values()) drafts.clear();
+    },
+    [memoryDrafts],
+  );
   const unavailableReferenceRevisionIds =
     referenceFailure?.scope === settingsScope &&
     referenceFailure.sessionId === activeId
@@ -3604,6 +3618,7 @@ export function ChatFlowClient({
                 (memoryInstanceId ?? activeEmployee?.instanceId) ? (
                 <WorkbenchExperiencePanel
                   memoryWrites={memoryWrites.current}
+                  memoryDrafts={memoryDrafts.employees}
                   memoryRequest={{
                     instanceId: (memoryInstanceId ??
                       activeEmployee?.instanceId)!,
@@ -3613,7 +3628,7 @@ export function ChatFlowClient({
                         ? currentMemoryRequest.revision
                         : 0,
                   }}
-                  scopeId={settingsScope}
+                  scopeId={memoryDrafts.scope}
                   workspaceId={workspace.workspaceId}
                   employees={employeeChoices(workspace).flatMap((employee) =>
                     employee.instanceId

@@ -43,6 +43,7 @@ type Props = {
   refreshKey?: string;
   lifetimeSignal?: AbortSignal;
   ownerSignal?: AbortSignal;
+  onSignInRequired?: () => void;
   assertCurrent?: () => void;
   active?: boolean;
   writes?: MemoryWriteStore;
@@ -104,12 +105,20 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         try {
           return await client.list(signal);
         } catch (cause) {
-          if (!signal?.aborted && cause instanceof MemoryAccessLost)
+          if (!signal?.aborted && cause instanceof MemoryAccessLost) {
+            if (cause.status === 401) props.onSignInRequired?.();
             clearDrafts();
+          }
           throw cause;
         }
       }, props.lifetimeSignal),
-    [client, props.listSource, props.lifetimeSignal, clearDrafts],
+    [
+      client,
+      props.listSource,
+      props.lifetimeSignal,
+      props.onSignInRequired,
+      clearDrafts,
+    ],
   );
   const {
     page,
@@ -146,12 +155,12 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     () =>
       ownedDrafts.subscribeDrafts((change) => {
         if (change.type === 'revoked' && !props.listSource) list.clear();
-        if (
-          change.type === 'recheck-access' &&
-          !props.listSource &&
-          available()
-        )
-          void list.refresh(undefined, { recheckAccess: true });
+        if (!props.listSource && available()) {
+          if (change.type === 'recheck-access')
+            void list.refresh(undefined, { recheckAccess: true });
+          else if (change.type === 'refresh')
+            void list.refresh(undefined, { silent: false });
+        }
       }),
     [available, list, ownedDrafts, props.listSource],
   );
@@ -200,6 +209,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   );
   const recheckItemAccess = useCallback(
     (cause: MemoryAccessLost, item = true) => {
+      if (cause.status === 401) props.onSignInRequired?.();
       // Item denials also cover vanished sources. Recheck the employee list
       // before clearing a draft, even if the writing conversation was closed.
       if (item && (cause.status === 403 || cause.status === 404))
@@ -207,7 +217,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       else if (available()) clearPrivate();
       else clearDrafts();
     },
-    [available, clearDrafts, clearPrivate, ownedDrafts],
+    [available, clearDrafts, clearPrivate, ownedDrafts, props.onSignInRequired],
   );
   const readSource = useCallback<MemorySourceRead>(
     async (row, signal) => {
@@ -272,6 +282,11 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         )
       )
         await load(undefined, { silent: false });
+      else if (
+        cause instanceof MemoryClientError &&
+        cause.reason === 'cas_conflict'
+      )
+        ownedDrafts.refresh();
       throw cause;
     }
     // The document owns write receipts across tab visits. A newer tab in the
@@ -290,6 +305,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
           },
         }),
       );
+    else if (!props.pageWrites && !props.ownerSignal?.aborted)
+      ownedDrafts.refresh();
     // A failed read after acknowledged success is a read error, never a new write.
     if (available() && !props.listSource)
       await load(undefined, { silent: false });

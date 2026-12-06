@@ -1,6 +1,12 @@
 import { Switch } from '@allrice/ui/workbench';
 import { Checkbox } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import css from './employee-vocational-catalog.module.css';
 
 export type VocationalChoice = Readonly<{
@@ -9,18 +15,26 @@ export type VocationalChoice = Readonly<{
   checked: boolean;
   disabled?: boolean;
   reading?: boolean;
+  unconfirmed?: boolean;
   media?: ReactNode;
 }>;
 
-type EmployeeChange = {
-  ids: readonly string[];
+export type EmployeeBindingChange = {
   enabled: boolean;
   confirmed?: boolean;
 };
 
 function useEmployeeChange() {
   const pending = useRef(false);
-  const [change, setChange] = useState<EmployeeChange>();
+  const [changes, setChanges] = useState<
+    ReadonlyMap<string, EmployeeBindingChange>
+  >(() => new Map());
+  const publish = (ids: readonly string[], change: EmployeeBindingChange) =>
+    setChanges((previous) => {
+      const next = new Map(previous);
+      for (const id of ids) next.set(id, change);
+      return next;
+    });
   async function save(
     ids: readonly string[],
     enabled: boolean,
@@ -28,36 +42,44 @@ function useEmployeeChange() {
   ) {
     if (pending.current || !ids.length) return;
     pending.current = true;
-    setChange({ ids, enabled });
+    publish(ids, { enabled });
     let confirmed = false;
     try {
       confirmed = await apply();
     } catch {
       // An uncertain write stays on the last confirmed value until re-read.
     } finally {
-      setChange({ ids, enabled, confirmed });
+      publish(ids, { enabled, confirmed });
       pending.current = false;
     }
   }
-  return { change, save };
+  const saving = [...changes.values()].some(
+    ({ confirmed }) => confirmed === undefined,
+  );
+  return { changes, save, saving };
 }
 
 function ChangeStatus({
   change,
   id,
+  label,
   checked,
   reading,
   unconfirmed,
 }: {
-  change?: EmployeeChange;
+  change?: EmployeeBindingChange;
   id: string;
+  label: string;
   checked: boolean;
   reading?: boolean;
   unconfirmed?: boolean;
 }) {
   let phase: 'pending' | 'done' | 'failed' | undefined;
-  if (change?.ids.includes(id)) {
-    if (change.confirmed === undefined || (change.confirmed && reading))
+  if (change) {
+    if (
+      change.confirmed === undefined ||
+      (reading && (unconfirmed || change.enabled !== checked))
+    )
       phase = 'pending';
     else if (unconfirmed || (!change.confirmed && change.enabled !== checked))
       phase = 'failed';
@@ -68,8 +90,10 @@ function ChangeStatus({
     { pending: '正在更新', done: '已更新', failed: '更新未确认' }[phase];
   return (
     <span
+      id={id}
       className={css.changeStatus}
       role="status"
+      aria-label={message ? `${label} · ${message}` : undefined}
       data-failed={phase === 'failed' || undefined}
     >
       {message}
@@ -83,6 +107,8 @@ export function VocationalBindingSwitch({
   disabled,
   reading,
   unconfirmed,
+  batchChange,
+  onDirectChange,
   onChange,
 }: {
   label: string;
@@ -90,15 +116,19 @@ export function VocationalBindingSwitch({
   disabled: boolean;
   reading?: boolean;
   unconfirmed?: boolean;
+  batchChange?: EmployeeBindingChange;
+  onDirectChange?(): void;
   onChange(enabled: boolean): Promise<boolean>;
 }) {
-  const { change, save } = useEmployeeChange();
-  const saving = !!change && change.confirmed === undefined;
+  const { changes, save, saving } = useEmployeeChange();
+  const statusId = useId();
+  const change = batchChange ?? changes.get(label);
   return (
     <span className={css.bindingControl}>
       <ChangeStatus
         change={change}
-        id={label}
+        id={statusId}
+        label={label}
         checked={checked}
         reading={reading}
         unconfirmed={unconfirmed}
@@ -108,9 +138,11 @@ export function VocationalBindingSwitch({
         checked={checked}
         disabled={disabled || saving}
         aria-busy={saving || undefined}
-        onCheckedChange={(enabled) =>
-          void save([label], enabled, () => onChange(enabled))
-        }
+        aria-describedby={statusId}
+        onCheckedChange={(enabled) => {
+          onDirectChange?.();
+          void save([label], enabled, () => onChange(enabled));
+        }}
       />
     </span>
   );
@@ -184,9 +216,9 @@ export function VocationalEmployeePicker({
   reading?: boolean;
   unconfirmed?: boolean;
 }) {
-  const { change, save } = useEmployeeChange();
-  const saving = !!change && change.confirmed === undefined;
-  if (!available && !change) return null;
+  const { changes, save, saving } = useEmployeeChange();
+  const statusIds = useId();
+  if (!available && !changes.size) return null;
   function update(ids: readonly string[], enabled: boolean) {
     if (!available || disabled || busy || saving) return;
     if (commit) void save(ids, enabled, () => commit(ids, enabled));
@@ -200,8 +232,9 @@ export function VocationalEmployeePicker({
           choices={choices.filter(
             (choice) =>
               !choice.disabled ||
-              ((saving || (choice.reading ?? reading)) &&
-                change?.ids.includes(choice.id)),
+              ((choice.reading ?? reading) && changes.has(choice.id)) ||
+              (changes.has(choice.id) &&
+                changes.get(choice.id)?.confirmed === undefined),
           )}
           disabled={!available || disabled || bulkDisabled || busy || saving}
           onChange={update}
@@ -216,17 +249,19 @@ export function VocationalEmployeePicker({
             checked,
             disabled: locked,
             reading: rowReading,
+            unconfirmed: rowUnconfirmed,
           }) => (
             <li key={id}>
               {media}
               <span className={css.pickerName}>{label}</span>
               {commit && (
                 <ChangeStatus
-                  change={change}
-                  id={id}
+                  change={changes.get(id)}
+                  id={`${statusIds}-${id}`}
+                  label={label}
                   checked={checked}
                   reading={rowReading ?? reading}
-                  unconfirmed={unconfirmed || locked}
+                  unconfirmed={rowUnconfirmed ?? (unconfirmed || locked)}
                 />
               )}
               <Switch
@@ -235,7 +270,12 @@ export function VocationalEmployeePicker({
                 checked={checked}
                 disabled={!available || disabled || locked}
                 {...((busy || saving) && { 'aria-disabled': true })}
-                aria-busy={(saving && change.ids.includes(id)) || undefined}
+                aria-describedby={commit ? `${statusIds}-${id}` : undefined}
+                aria-busy={
+                  (changes.has(id) &&
+                    changes.get(id)?.confirmed === undefined) ||
+                  undefined
+                }
                 onCheckedChange={(enabled) => update([id], enabled)}
               />
             </li>

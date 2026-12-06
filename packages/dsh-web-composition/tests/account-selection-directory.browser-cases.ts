@@ -782,11 +782,38 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const opening = (id: string) =>
           sidebar.locator(`[data-session-opening="${id}"]`);
         const current = row(first.root.threadId);
-        const editor = page.locator(
-          `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+        const originalConversation = page.locator(
+          `[data-conversation-session="${first.root.nativeSessionId}"]`,
         );
+        const editor = originalConversation.locator('[data-composer-input]');
         const draft = '切换时保留这条未发送的草稿';
         await editor.fill(draft);
+        await originalConversation.locator('input[type="file"]').setInputFiles({
+          name: 'cold.png',
+          mimeType: 'image/png',
+          buffer: Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1v8AAAAASUVORK5CYII=',
+            'base64',
+          ),
+        });
+        await originalConversation
+          .getByRole('button', { name: '移除 cold.png' })
+          .waitFor();
+        await page.evaluate(() => {
+          const read = FileReader.prototype.readAsDataURL;
+          FileReader.prototype.readAsDataURL = function (file) {
+            if (file instanceof File && file.name === 'cold.png') {
+              document.documentElement.dataset.coldImageEncoding = 'started';
+              window.addEventListener(
+                'release-test-image-encoding',
+                () => {
+                  read.call(this, file);
+                },
+                { once: true },
+              );
+            } else read.call(this, file);
+          };
+        });
         for (const employee of [name.b, name.c]) {
           const group = sidebar.getByRole('region', {
             name: employee,
@@ -814,8 +841,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             animations: 'disabled',
           });
         }
+        await expect
+          .poll(() => editor.getAttribute('aria-disabled'))
+          .toBe('true');
         await editor.press('Enter');
-        await expect.poll(() => requests).toEqual([409]);
+        expect(requests).toEqual([]);
         expect(forwarded).toBe(0);
         await expect.poll(() => editor.innerText()).toBe(draft);
         await row(third.root.threadId).focus();
@@ -823,11 +853,23 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await sidebar
           .getByText('暂时无法打开会话。', { exact: true })
           .waitFor();
+        await expect
+          .poll(() =>
+            editor.evaluate((element) => element === document.activeElement),
+          )
+          .toBe(true);
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event('release-test-image-encoding')),
+        );
         expect(
-          await row(third.root.threadId).evaluate(
-            (element) => element === document.activeElement,
-          ),
-        ).toBe(true);
+          await page.locator('html').getAttribute('data-cold-image-encoding'),
+        ).toBeNull();
+        expect(requests).toEqual([]);
+        expect(forwarded).toBe(0);
+        expect(await editor.innerText()).toBe(draft);
+        await originalConversation
+          .getByRole('button', { name: '移除 cold.png' })
+          .waitFor();
         expect(await current.getAttribute('aria-selected')).toBe('true');
         expect(await opening(third.root.threadId).count()).toBe(0);
         denyC = false;

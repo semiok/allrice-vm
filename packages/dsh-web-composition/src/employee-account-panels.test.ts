@@ -52,6 +52,12 @@ function fixture() {
   } as unknown as Context;
   const workbench = {
     signal: owner.signal,
+    loginSessionId: id(19),
+    confirmLogout(sessionId: string) {
+      if (sessionId !== id(19)) return false;
+      owner.abort();
+      return true;
+    },
     getDirectory: () => ({
       workspace: {
         organizationId,
@@ -152,6 +158,31 @@ it('purges employee drafts on a real denied list response through the account pa
     await memory.listSource?.refresh();
     expect(memory.listSource?.getSnapshot().accessRevision).toBe(1);
     expect(memory.drafts?.readDraft()).toBeNull();
+  } finally {
+    f.close();
+  }
+});
+
+it('clears the current employee after a retired conversation confirms sign-in is required', () => {
+  const f = fixture();
+  try {
+    const previous = f.open(firstEmployee, id(11));
+    previous.drafts?.writeDraft({
+      row: null,
+      summary: '旧员工草稿',
+      details: '',
+    });
+    const current = f.open(secondEmployee, id(12));
+    current.drafts?.writeDraft({
+      row: null,
+      summary: '当前员工草稿',
+      details: '',
+    });
+    previous.onSignInRequired?.();
+    expect(current.ownerSignal?.aborted).toBe(true);
+    expect(previous.drafts?.readDraft()).toBeNull();
+    expect(current.drafts?.readDraft()).toBeNull();
+    expect(current.listSource?.getSnapshot().page).toBeNull();
   } finally {
     f.close();
   }

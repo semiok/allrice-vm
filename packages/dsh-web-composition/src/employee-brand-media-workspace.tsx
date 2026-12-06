@@ -856,6 +856,7 @@ function BrandMediaWorkspaceContent({
   const [month, setMonth] = useState(initialMonth);
   const [filter, setFilter] = useState<(typeof filters)[number]>('all');
   const [cursor, setCursor] = useState<Cursor>();
+  const tabCursors = useRef<Partial<Record<Tab, Cursor>>>({});
   type ArticleView = { id: string; lifetime: AbortController };
   const [visibleArticle, setVisibleArticle] = useState<ArticleView>();
   const [deniedArticle, setDeniedArticle] = useState<{
@@ -1206,9 +1207,10 @@ function BrandMediaWorkspaceContent({
 
   function changeTab(next: Tab) {
     rememberPosition();
+    tabCursors.current[tab] = cursor;
     setTab(next);
     setSelected(undefined);
-    setCursor(undefined);
+    setCursor(tabCursors.current[next]);
     setNotice('');
     setSavedTopic(undefined);
     pendingTopicFocus.current = undefined;
@@ -1218,7 +1220,8 @@ function BrandMediaWorkspaceContent({
     rememberPosition();
     if (trigger) focusArticle.current = trigger;
     if (tab !== 'articles') {
-      setCursor(undefined);
+      tabCursors.current[tab] = cursor;
+      setCursor(tabCursors.current.articles);
       setTab('articles');
     }
     setSelected(id);

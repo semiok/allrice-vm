@@ -462,7 +462,14 @@ export function createAccountWorkbenchBrowser(
       if (reply.status >= 500)
         throw new TemporarySelectionFailure('Session unavailable');
       if (!reply.ok) throw Error('Session unavailable');
-      const receipt = accountSelectReceiptSchema.parse(await reply.json());
+      const body = await reply.json().catch((error: unknown) => {
+        if (error instanceof TypeError && !active.aborted)
+          throw new TemporarySelectionFailure('Session unavailable', {
+            cause: error,
+          });
+        throw error;
+      });
+      const receipt = accountSelectReceiptSchema.parse(body);
       active.throwIfAborted();
       const roots = receipt.directory.roots.filter(
         (root) => root.threadId === receipt.threadId,

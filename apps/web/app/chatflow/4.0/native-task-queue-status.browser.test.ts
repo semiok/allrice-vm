@@ -224,8 +224,9 @@ suite('A4 queue display with the real hook and native button', () => {
         .getByRole('alert')
         .getByText('暂时无法确认任务是否取消。');
       await uncertain.waitFor();
+      await queue.getByRole('button', { name: '重试' }).waitFor();
       readState = 'empty';
-      await page.clock.fastForward(4_001);
+      await queue.getByRole('button', { name: '重试' }).click();
       await queue.getByRole('list').waitFor({ state: 'detached' });
       expect(await uncertain.isVisible()).toBe(true);
     } finally {

@@ -20,31 +20,35 @@ export function NativeTaskQueueStatus({
       task.threadId === threadId &&
       (task.state === 'queued' || task.state === 'uncertain'),
   );
-  if (!tasks?.length && !queue.error && !queue.view?.nextCursor) return null;
-  const canRetry = queue.error?.kind === 'read';
+  if (
+    !tasks?.length &&
+    !queue.error &&
+    !queue.readFailed &&
+    !queue.view?.nextCursor
+  )
+    return null;
   return (
     <div className={styles.root} role="group" aria-label="任务队列">
-      {queue.error && (
-        <StatusNotice
-          className={styles.notice}
-          tone={canRetry ? 'neutral' : 'danger'}
-        >
+      {queue.readFailed && (
+        <StatusNotice className={styles.notice} tone="neutral">
           <IconClockOutlineRegular size={14} aria-hidden="true" />
           <span>
-            {queue.retrying && canRetry
-              ? '正在读取任务队列…'
-              : queue.error.message}
+            {queue.retrying ? '正在读取任务队列…' : '任务队列读取失败'}
           </span>
-          {canRetry && (
-            <WorkbenchButton
-              variant="ghost"
-              loading={queue.retrying}
-              disabled={queue.cancelling !== null}
-              onClick={() => void queue.retryRead()}
-            >
-              重试
-            </WorkbenchButton>
-          )}
+          <WorkbenchButton
+            variant="ghost"
+            loading={queue.retrying}
+            disabled={queue.cancelling !== null}
+            onClick={() => void queue.retryRead()}
+          >
+            重试
+          </WorkbenchButton>
+        </StatusNotice>
+      )}
+      {queue.error && (
+        <StatusNotice className={styles.notice} tone="danger">
+          <IconClockOutlineRegular size={14} aria-hidden="true" />
+          <span>{queue.error.message}</span>
         </StatusNotice>
       )}
       {tasks?.length ? (

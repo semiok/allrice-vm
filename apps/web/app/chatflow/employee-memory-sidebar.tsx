@@ -25,97 +25,18 @@ import {
 import { EmployeeAvatar } from './employee-persona-card';
 import { EmployeeMemorySource } from './employee-memory-source';
 import type { EmployeeMemoryDraft } from '../../lib/memory/employee-memory-page-writes';
+import {
+  createEmployeeMemoryDrafts,
+  type EmployeeMemoryDraftPort,
+} from '../../lib/memory/employee-memory-drafts';
+export { createEmployeeMemoryDrafts } from '../../lib/memory/employee-memory-drafts';
+export type { EmployeeMemoryDraftPort } from '../../lib/memory/employee-memory-drafts';
 import { DshTextarea } from '../../components/dsh-textarea';
 import css from './employee-memory-sidebar.module.css';
 
 export type MemorySidebarRow = MemoryRow;
 export type MemorySidebarDetail = EmployeeMemoryRecord;
 export type MemorySidebarInput = MemoryPair;
-type DraftChange =
-  | { type: 'saved'; draft: EmployeeMemoryDraft }
-  | { type: 'save-failed'; draft: EmployeeMemoryDraft; message: string }
-  | { type: 'write-state' }
-  | { type: 'recheck-access' }
-  | { type: 'revoked' };
-export type EmployeeMemoryDraftPort = {
-  readDraft?(row?: MemoryRow | null): EmployeeMemoryDraft | null;
-  writeDraft?(draft: EmployeeMemoryDraft | null, row?: MemoryRow | null): void;
-  confirmDraft?(draft: EmployeeMemoryDraft): void;
-  failDraft?(draft: EmployeeMemoryDraft, message: string): void;
-  readDraftError?(draft: EmployeeMemoryDraft): string | undefined;
-  isSaving?(row: MemoryRow | null): boolean;
-  beginSave?(draft: EmployeeMemoryDraft): (() => void) | null;
-  subscribeDrafts?(listener: (change: DraftChange) => void): () => void;
-};
-
-/** One in-memory store per authorized employee. Each draft keeps its own CAS. */
-export function createEmployeeMemoryDrafts() {
-  const drafts = new Map<string | null, EmployeeMemoryDraft>();
-  const failures = new WeakMap<EmployeeMemoryDraft, string>();
-  const pending = new Map<string | null, symbol>();
-  const listeners = new Set<(change: DraftChange) => void>();
-  const notify = (change: DraftChange) =>
-    listeners.forEach((listener) => listener(change));
-  return {
-    readDraft(row?: MemoryRow | null) {
-      return row === undefined
-        ? ([...drafts.values()].at(-1) ?? null)
-        : (drafts.get(row?.id ?? null) ?? null);
-    },
-    writeDraft(draft: EmployeeMemoryDraft | null, row?: MemoryRow | null) {
-      const key = (draft ? draft.row : row)?.id ?? null;
-      drafts.delete(key);
-      if (draft) drafts.set(key, draft);
-    },
-    confirmDraft(draft: EmployeeMemoryDraft) {
-      const key = draft.row?.id ?? null;
-      if (drafts.get(key) !== draft) return;
-      drafts.delete(key);
-      notify({ type: 'saved', draft });
-    },
-    failDraft(draft: EmployeeMemoryDraft, message: string) {
-      if (drafts.get(draft.row?.id ?? null) !== draft) return;
-      failures.set(draft, message);
-      notify({ type: 'save-failed', draft, message });
-    },
-    readDraftError: (draft: EmployeeMemoryDraft) => failures.get(draft),
-    isSaving(row: MemoryRow | null) {
-      return pending.has(row?.id ?? null);
-    },
-    beginSave(draft: EmployeeMemoryDraft) {
-      const key = draft.row?.id ?? null;
-      if (drafts.get(key) !== draft || pending.has(key)) return null;
-      failures.delete(draft);
-      const lock = Symbol();
-      pending.set(key, lock);
-      notify({ type: 'write-state' });
-      return () => {
-        if (pending.get(key) !== lock) return;
-        pending.delete(key);
-        notify({ type: 'write-state' });
-      };
-    },
-    subscribeDrafts(listener: (change: DraftChange) => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    recheckAccess() {
-      notify({ type: 'recheck-access' });
-    },
-    pruneDrafts(visible: ReadonlySet<string>) {
-      for (const id of drafts.keys())
-        if (id !== null && !visible.has(id)) drafts.delete(id);
-    },
-    clear() {
-      drafts.clear();
-      pending.clear();
-      notify({ type: 'revoked' });
-    },
-  };
-}
-
 type Props = {
   targetKey: string;
   employeeName: string;
@@ -270,8 +191,13 @@ function Sidebar(props: Props) {
   useLayoutEffect(
     () =>
       drafts.subscribeDrafts?.((change) => {
-        if (change.type === 'save-failed' && editDraft.current === change.draft)
+        if (
+          change.type === 'save-failed' &&
+          editDraft.current === change.draft
+        ) {
           setError(change.message);
+          if (change.conflict) setDraftConflict(true);
+        }
         if (
           change.type === 'saved' &&
           editDraft.current === change.draft &&
@@ -638,6 +564,8 @@ function Sidebar(props: Props) {
                         cause instanceof MemoryClientError
                           ? cause.message
                           : memoryUnknown,
+                        cause instanceof MemoryClientError &&
+                          cause.reason === 'cas_conflict',
                       );
                     throw cause;
                   } finally {
