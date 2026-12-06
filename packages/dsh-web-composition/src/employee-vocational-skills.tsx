@@ -912,11 +912,14 @@ function VocationalView({
         checked={checked}
         disabled={disabled}
         reading={readBusy}
-        unconfirmed={uncertain?.writes.some(
-          (write) =>
+        unconfirmed={uncertain?.writes.some((write) => {
+          const instanceId =
+            'instanceId' in write ? write.instanceId : undefined;
+          return (
             write.installationId === item.id &&
-            (!write.instanceId || write.instanceId === employee.id),
-        )}
+            (!instanceId || instanceId === employee.id)
+          );
+        })}
         onChange={(next) =>
           submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
         }

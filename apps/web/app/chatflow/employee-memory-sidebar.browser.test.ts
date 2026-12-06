@@ -1023,6 +1023,10 @@ suite('MET251 v10 memory sidebar presentation', () => {
         .locator('#release-memory-write')
         .evaluate((button: HTMLButtonElement) => button.click());
       await f.page.getByText('还没有记忆', { exact: true }).waitFor();
+      await f.page
+        .getByRole('alert')
+        .getByText('这条记忆已无法查看。')
+        .waitFor();
       expect(await editor.count()).toBe(0);
       expect(await f.rows.count()).toBe(0);
     } finally {

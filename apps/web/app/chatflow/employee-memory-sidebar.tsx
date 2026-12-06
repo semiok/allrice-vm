@@ -256,7 +256,7 @@ function Sidebar(props: Props) {
     }
   }, [deleting, props.active]);
 
-  const dismiss = useCallback(() => {
+  const dismiss = useCallback((message = '') => {
     readController.current?.abort();
     editDraft.current = null;
     setSelected(null);
@@ -264,7 +264,8 @@ function Sidebar(props: Props) {
     setEditing(false);
     setDraftConflict(false);
     setReading(false);
-    setError('');
+    setDeleting(null);
+    setError(message);
   }, []);
   useLayoutEffect(
     () =>
@@ -287,7 +288,7 @@ function Sidebar(props: Props) {
       selected &&
       !props.rows.some(({ id }) => id === selected.id)
     )
-      dismiss();
+      dismiss(pendingWrite.current ? '' : '这条记忆已无法查看。');
   }, [available, dismiss, props.active, props.rows, selected]);
 
   function close() {
