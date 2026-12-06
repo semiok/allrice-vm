@@ -2870,7 +2870,7 @@ async function verifyNativeDelegationGrants(leased: boolean) {
         ctx.llm.stream(stale)[Symbol.asyncIterator]().next(),
       ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
       expect(calls).toHaveLength(priorCalls);
-      const owner = new AbortController();
+      const retiringOwner = new AbortController();
       const retired = Error('model owner retired during vocational disclosure');
       waitForVocationalRead = (active) =>
         new Promise<never>((_, reject) =>
@@ -2881,9 +2881,9 @@ async function verifyNativeDelegationGrants(leased: boolean) {
       const disclosure = vocational.tools.prepareVocationalModelRequest(
         { ...lastNativeRequest, signal: lifetime.signal },
         true,
-        owner.signal,
+        retiringOwner.signal,
       );
-      owner.abort(retired);
+      retiringOwner.abort(retired);
       await expect(disclosure).rejects.toBe(retired);
       expect(lifetime.signal.aborted).toBe(false);
       waitForVocationalRead = undefined;

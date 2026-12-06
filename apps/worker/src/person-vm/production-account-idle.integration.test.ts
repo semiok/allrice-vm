@@ -27,6 +27,7 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   revokeSession,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import {
   PERSON_VM_IDLE_MS,
@@ -776,7 +777,10 @@ suite('production account idle ownership', () => {
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
             ['read-turn-prep', 'allrice_audit_events'],
             ['read-turn-prep', 'allrice_personal_skill_bindings'],
-          ] as const)
+          ] as const) {
+            // Aborted transactions may quarantine their slots after the
+            // backend exits. Observe a reusable slot before blocking SQL again.
+            await withDatabaseShortRead(signal, (tx) => tx`select 1`);
             await underReadLock(async (blocked) => {
               const caller = new AbortController();
               const cancelled = Error('Guest canceled domain projection');
@@ -816,6 +820,7 @@ suite('production account idle ownership', () => {
                 await pending;
               }
             }, relation);
+          }
         } finally {
           entry.adapter = previousAdapter;
         }
