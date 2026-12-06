@@ -48,6 +48,7 @@ export async function probeAccountTurnBinding<T>(
 }
 
 const projectionUnavailable = Symbol('turn projection unavailable');
+const vocationalNotNeeded = Symbol('vocational tools unused');
 // Preserve the existing independent readers when a projection cannot finish
 // promptly. Optional scope must not consume the model selection's deadline.
 const optionalTurnProjectionMs = 1_200;
@@ -151,34 +152,43 @@ export function readAccountTurnContext(
         return { sessionBinding, modelRoute };
       }
 
+      const stopVocational = new AbortController();
+      const vocation = optionalProjection(
+        AbortSignal.any([active, stopVocational.signal]),
+        (checking) =>
+          readPreparedVocational(binding, adapter, requestId, checking),
+      ).catch((error: unknown) => {
+        if (error !== vocationalNotNeeded) throw error;
+        return projectionUnavailable;
+      });
       const brand = body.args.brandMedia
         ? optionalProjection(active, (checking) =>
             withDatabaseShortRead(checking, (tx) =>
               readGuestBrandMediaGrant(tx, binding),
             ),
-          )
+          ).then((grant) => {
+            // A BrandMedia writer uses its own tools. End any speculative
+            // vocational lookup as soon as the root is identified.
+            if (grant !== projectionUnavailable && grant?.aiRoot)
+              stopVocational.abort(vocationalNotNeeded);
+            return grant;
+          })
         : null;
-      // A BrandMedia writer uses its own tools. The optional preparation
-      // budget includes determining whether the vocational lookup is needed.
-      const vocation = optionalProjection(active, async (checking) => {
-        const grant = await waitForDEntryAccountRead(
-          Promise.resolve(brand),
-          checking,
-        );
-        if (grant !== projectionUnavailable && grant?.aiRoot) return [];
-        return readPreparedVocational(binding, adapter, requestId, checking);
-      });
       const reads = [vocation, model, brand] as const;
       try {
         const [vocational, modelRoute, grant] = await Promise.all(reads);
         active.throwIfAborted();
+        const brandMediaGrant = grant === projectionUnavailable ? null : grant;
         return {
           sessionBinding: {
             ...sessionBinding,
-            vocational: vocational === projectionUnavailable ? [] : vocational,
+            vocational:
+              brandMediaGrant?.aiRoot || vocational === projectionUnavailable
+                ? []
+                : vocational,
           },
           modelRoute,
-          brandMediaGrant: grant === projectionUnavailable ? null : grant,
+          brandMediaGrant,
         };
       } catch (error) {
         siblings.abort(error);

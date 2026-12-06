@@ -395,13 +395,13 @@ export function createAccountHostCapabilityHandler(
       if (!origin) throw denied();
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
       let projectionFailure: unknown;
-      await readWithCurrentHost(active, async (checking) => {
+      const projection = await readWithCurrentHost(active, async (checking) => {
         stage = 'exact-host';
         await assertExact(entry, checking, true, job.jobId, {
           shortRead: true,
         });
         stage = 'projection';
-        const projection = await readAccountGuestSession({
+        const result = await readAccountGuestSession({
           session: origin.binding,
           request: body.args,
           adapter: entry.adapter,
@@ -412,32 +412,32 @@ export function createAccountHostCapabilityHandler(
           if (error !== checking.reason) projectionFailure = error;
           throw error;
         });
-        const payload = projection && JSON.stringify(projection);
         stage = 'delivery';
-        await publishAccountRead(
-          request,
-          checking,
-          projection ? origin.binding : undefined,
-          (frozen) => {
-            if (frozen || !projection)
-              return sendAccountGuestWriteFrozen(response);
-            touchAccountToolGrants(entry, id);
-            response
-              .writeHead(200, {
-                'content-type': 'application/json',
-                [accountTurnProtocolHeader]: '1',
-              })
-              .end(payload);
-          },
-          'report-frozen',
-        );
+        // Goal commands can query the session from Guest while their Host
+        // writer owns the row. Keep this legacy query reentrant.
+        await assertExact(entry, checking, true, job.jobId, {
+          shortRead: true,
+        });
+        return result;
       }).catch((error: unknown) => {
-        if (response.headersSent) return;
         if (projectionFailure !== undefined && projectionFailure !== error)
           logGuestReadFailure('projection', projectionFailure, active);
         logGuestReadFailure(stage, error, active);
         throw guestReadFailure(error);
       });
+      entry.stop.signal.throwIfAborted();
+      active.throwIfAborted();
+      if (!projection) {
+        sendAccountGuestWriteFrozen(response);
+        return;
+      }
+      touchAccountToolGrants(entry, id);
+      response
+        .writeHead(200, {
+          'content-type': 'application/json',
+          [accountTurnProtocolHeader]: '1',
+        })
+        .end(JSON.stringify(projection));
       return;
     }
     await verify(active);

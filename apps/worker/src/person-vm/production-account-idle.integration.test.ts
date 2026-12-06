@@ -788,33 +788,43 @@ suite('production account idle ownership', () => {
           'allrice_employee_instances',
           { key: 'id', value: root.employeeInstanceId },
         );
-        for (const command of ['read-turn-dispatch', 'read-session'] as const) {
-          await underReadLock(
-            async (blocked, release) => {
-              const reading = guestRead(command, AbortSignal.timeout(4_000));
-              const settled = vi.fn();
-              void reading.then(settled, settled);
-              try {
-                await blockedBackend(blocked, command + ' publication');
-                // The first short transaction times out before this row is
-                // released. A binding-only read must continue waiting.
-                await delay(750);
-                expect(settled).not.toHaveBeenCalled();
-                release();
-                await expect(reading).resolves.toMatchObject(
-                  command === 'read-session'
-                    ? { binding: root }
-                    : { sessionBinding: { binding: root } },
-                );
-              } finally {
-                release();
-                await reading.catch(() => {});
-              }
-            },
-            'allrice_employee_instances',
-            { key: 'id', value: root.employeeInstanceId },
-          );
-        }
+        await underReadLock(
+          async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+            );
+            const settled = vi.fn();
+            void reading.then(settled, settled);
+            try {
+              await blockedBackend(blocked, 'binding publication');
+              // The first short transaction times out before this row is
+              // released. A binding-only read must continue waiting.
+              await delay(750);
+              expect(settled).not.toHaveBeenCalled();
+              release();
+              await expect(reading).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+              });
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
+          },
+          'allrice_employee_instances',
+          { key: 'id', value: root.employeeInstanceId },
+        );
+        // The host writer in a Goal command can hold this row until the
+        // Guest's legacy session read has completed.
+        await underReadLock(
+          async () => {
+            await expect(
+              guestRead('read-session', AbortSignal.timeout(1_000)),
+            ).resolves.toMatchObject({ binding: root });
+          },
+          'allrice_d_entry_account_hosts',
+          { key: 'person_id', value: host.personId },
+        );
         await underReadLock(
           async (blocked, release) => {
             const reading = guestRead('read-turn-dispatch', signal);
@@ -947,13 +957,22 @@ suite('production account idle ownership', () => {
           ],
         };
         try {
+          const catalogEntered = deferred();
+          const releaseAiCatalog = deferred();
           const brand = vi
             .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
-            .mockResolvedValueOnce({ grant: null, aiRoot: true });
-          const unnecessaryCatalog = vi.spyOn(
-            accountSessions,
-            'prepareAccountGuestVocationalRead',
-          );
+            .mockImplementationOnce(async () => {
+              await catalogEntered.promise;
+              return { grant: null, aiRoot: true };
+            });
+          const unnecessaryCatalog = vi
+            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
+            .mockImplementationOnce(async (_adapter, active) => {
+              catalogEntered.resolve();
+              await releaseAiCatalog.promise;
+              active.throwIfAborted();
+              throw Error('BrandMedia AI has no vocational tools');
+            });
           try {
             await expect(
               guestRead('read-turn-prep', AbortSignal.timeout(3_000)),
@@ -962,10 +981,47 @@ suite('production account idle ownership', () => {
               brandMediaGrant: { aiRoot: true },
             });
             expect(brand).toHaveBeenCalledOnce();
-            expect(unnecessaryCatalog).not.toHaveBeenCalled();
+            const optionalRead = unnecessaryCatalog.mock.calls[0]?.[1];
+            expect(optionalRead?.aborted).toBe(true);
+            expect(typeof optionalRead?.reason).toBe('symbol');
           } finally {
+            releaseAiCatalog.resolve();
             unnecessaryCatalog.mockRestore();
             brand.mockRestore();
+          }
+          const releaseBrand = deferred();
+          const slowBrand = vi
+            .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
+            .mockImplementationOnce(async () => {
+              await releaseBrand.promise;
+              return { grant: null };
+            });
+          const vocation = vi
+            .spyOn(accountSessions, 'readAccountGuestVocational')
+            .mockResolvedValueOnce(['skill.author']);
+          const readyCatalog = vi
+            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
+            .mockResolvedValueOnce(async () => []);
+          const reading = guestRead(
+            'read-turn-prep',
+            AbortSignal.timeout(3_000),
+          );
+          void reading.catch(() => {});
+          try {
+            await vi.waitFor(() => expect(vocation).toHaveBeenCalledOnce(), {
+              timeout: 500,
+            });
+            releaseBrand.resolve();
+            await expect(reading).resolves.toMatchObject({
+              sessionBinding: { binding: root, vocational: ['skill.author'] },
+              brandMediaGrant: { grant: null },
+            });
+          } finally {
+            releaseBrand.resolve();
+            await reading.catch(() => {});
+            readyCatalog.mockRestore();
+            vocation.mockRestore();
+            slowBrand.mockRestore();
           }
           const catalog = deferred();
           const catalogRead = vi
@@ -1104,7 +1160,7 @@ suite('production account idle ownership', () => {
               await expect(
                 guestRead('read-model', signal),
               ).rejects.toMatchObject({
-                code: 'DENIED',
+                code: 'authorization_denied',
               });
             } finally {
               await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
