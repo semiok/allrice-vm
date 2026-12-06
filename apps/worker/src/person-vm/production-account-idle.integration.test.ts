@@ -61,6 +61,7 @@ import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
 import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
 import { createAccountHostNative } from '../native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../native-web/account-host/reverse-envelope.js';
+import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
   AccountHostInput,
   AccountHostUploads,
@@ -770,9 +771,23 @@ suite('production account idle ownership', () => {
             await underReadLock(async (blocked) => {
               const caller = new AbortController();
               const cancelled = Error('Guest canceled domain projection');
-              const pending = guestRead(command, caller.signal).catch(
-                (error: unknown) => error,
-              );
+              // The audit relation is also used by the earlier Host proof.
+              // Put its barrier directly at the domain projection boundary.
+              const reading =
+                relation === 'allrice_audit_events'
+                  ? readAccountTurnContext(
+                      entry,
+                      root,
+                      {
+                        command: 'read-turn-prep',
+                        generation: host.generation,
+                        args: { id: root.nativeSessionId, brandMedia: true },
+                      },
+                      'brand-media-cancellation',
+                      caller.signal,
+                    )
+                  : guestRead(command, caller.signal);
+              const pending = reading.catch((error: unknown) => error);
               try {
                 const backend = await Promise.race([
                   blockedBackend(blocked),
