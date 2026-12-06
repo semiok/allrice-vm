@@ -1389,7 +1389,11 @@ it.each([
               ) {
                 const lease = await observed;
                 if (!lease) throw Error('missing account delivery proof');
-                await lease.deliver(write, active);
+                // Frame delivery itself waits for renewal before it can write.
+                if (slowRenewal && !lease.canDispatch())
+                  pendingDelivery.resolve();
+                // Only forward the guard; the lease also reports a wait flag.
+                await lease.deliver((guard) => write(guard), active);
               },
             }),
             async close() {
@@ -1416,7 +1420,7 @@ it.each([
             legacy ? undefined : { modelDelivery: true },
           );
           const lease = await observed;
-          if (slowRenewal && lease.pending()) pendingDelivery.resolve();
+          if (slowRenewal && !lease.canDispatch()) pendingDelivery.resolve();
           while (lease.pending()) await lease.pending();
           signal.throwIfAborted();
           lease.assertCurrent();
