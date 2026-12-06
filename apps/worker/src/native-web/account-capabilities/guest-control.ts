@@ -28,6 +28,7 @@ import {
   accountLegacyTurnProtocol,
   accountTurnContextReceipts,
   accountTurnPrepFallback,
+  type AccountTurnPrep,
 } from './turn-context-wire.js';
 import {
   accountTeamResultMeta,
@@ -97,70 +98,14 @@ export function createAccountGuestTurnReader(
 ) {
   const receipts = accountTurnContextReceipts(z);
   const model = config.modelSelection === true;
-  async function readPrep(
-    id: string,
+  async function read<T>(
+    command: 'read-turn-prep' | 'read-turn-dispatch',
+    args: { id: string; brandMedia?: boolean },
     caller: AbortSignal,
-    brandMedia: boolean,
+    decode: (response: Response) => Promise<T>,
   ) {
-    const deadline = new AbortController();
-    const active = AbortSignal.any([caller, deadline.signal]);
-    let retried = false;
-    for (;;) {
-      let response: Response;
-      try {
-        response = await postAccountGuestControl(
-          config,
-          'read-turn-prep',
-          { id, brandMedia, model },
-          active,
-        );
-      } catch (error) {
-        caller.throwIfAborted();
-        if (retried || !accountGuestReadTransportFailed(error)) throw error;
-        retried = true;
-        continue;
-      }
-      if (response.ok) {
-        const expiresAt = performance.now() + 3_000;
-        const timer = setTimeout(() => deadline.abort(), 3_000).unref();
-        try {
-          const body: unknown = await response.json();
-          caller.throwIfAborted();
-          if (deadline.signal.aborted || performance.now() >= expiresAt) return;
-          return receipts.prep.parse(body);
-        } catch (error) {
-          caller.throwIfAborted();
-          if (deadline.signal.aborted || accountGuestReadTransportFailed(error))
-            return;
-          throw error;
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-      await response.body?.cancel().catch(() => {});
-      caller.throwIfAborted();
-      if (isAccountGuestWriteFrozen(response)) {
-        await waitForAccountGuestControlRetry(caller);
-        continue;
-      }
-      if (
-        response.status === 503 &&
-        response.headers.get('x-allrice-account-retry') ===
-          accountTurnPrepFallback
-      )
-        return;
-      if (response.status === 502) {
-        if (retried) return accountLegacyTurnProtocol;
-        retried = true;
-        continue;
-      }
-      throwAccountTurnReadFailure(response);
-    }
-  }
-
-  async function readDispatch(id: string, caller: AbortSignal) {
-    // Start the same local budget before sending as the separate model read.
-    // An explicit pending binding returns before any model query can run.
+    // The model budget starts before sending and includes the one allowed
+    // connect retry, headers and receipt decoding.
     const deadline = new AbortController();
     const timeout = Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
     const expiresAt = performance.now() + accountModelReadTimeoutMs;
@@ -169,17 +114,18 @@ export function createAccountGuestTurnReader(
       accountModelReadTimeoutMs,
     ).unref();
     const active = AbortSignal.any([caller, deadline.signal]);
-    const send = () =>
-      postAccountGuestControl(
+    const send = () => {
+      active.throwIfAborted();
+      if (performance.now() >= expiresAt) throw timeout;
+      return postAccountGuestControl(
         config,
-        'read-turn-dispatch',
-        { id, model },
+        command,
+        { ...args, model },
         active,
       );
+    };
     try {
       const response = await send().catch((error: unknown) => {
-        active.throwIfAborted();
-        if (performance.now() >= expiresAt) throw timeout;
         if (!accountGuestConnectRefused(error)) throw error;
         // Only a failed TCP connect proves no request could have reached Host.
         return send();
@@ -189,15 +135,11 @@ export function createAccountGuestTurnReader(
         await response.body?.cancel().catch(() => {});
         throw timeout;
       }
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        active.throwIfAborted();
-        throwAccountTurnReadFailure(response);
-      }
-      const value = receipts.dispatchReply.parse(await response.json());
+      if (!response.ok) await response.body?.cancel().catch(() => {});
+      const value = await decode(response);
       active.throwIfAborted();
       if (performance.now() >= expiresAt) throw timeout;
-      return 'status' in value ? undefined : value;
+      return value;
     } catch (error) {
       active.throwIfAborted();
       throw error;
@@ -206,7 +148,31 @@ export function createAccountGuestTurnReader(
     }
   }
 
-  return { readPrep, readDispatch };
+  return {
+    readPrep(id: string, caller: AbortSignal, brandMedia: boolean) {
+      return read<
+        AccountTurnPrep | typeof accountLegacyTurnProtocol | undefined
+      >('read-turn-prep', { id, brandMedia }, caller, async (response) => {
+        if (response.ok) return receipts.prep.parse(await response.json());
+        if (response.status === 502 || isAccountGuestWriteFrozen(response))
+          return accountLegacyTurnProtocol;
+        if (
+          response.status === 503 &&
+          response.headers.get('x-allrice-account-retry') ===
+            accountTurnPrepFallback
+        )
+          return undefined;
+        throwAccountTurnReadFailure(response);
+      });
+    },
+    readDispatch(id: string, caller: AbortSignal) {
+      return read('read-turn-dispatch', { id }, caller, async (response) => {
+        if (!response.ok) throwAccountTurnReadFailure(response);
+        const value = receipts.dispatchReply.parse(await response.json());
+        return 'status' in value ? undefined : value;
+      });
+    },
+  };
 }
 
 function accountGuestConnectRefused(error: unknown) {

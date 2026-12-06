@@ -49,6 +49,8 @@ import type { createGuestTurnContext } from './account-capabilities/turn-context
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+import type * as ProductionGuest from './account-guest-control.js';
+import type * as AccountTerminalProvider from './account-terminal-provider.js';
 
 async function stageAccountGuest(directory: string) {
   const files = await readStageAAccountGuestFiles(directory);
@@ -272,10 +274,10 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
     const require = createRequire(import.meta.url);
     const terminal = require(
       join(directory, 'account-terminal-provider.js'),
-    ) as typeof import('./account-terminal-provider.js');
+    ) as typeof AccountTerminalProvider;
     const control = require(
       join(directory, 'account-guest-control.js'),
-    ) as typeof import('./account-guest-control.js');
+    ) as typeof ProductionGuest;
 
     // Supply native services at the Cordis boundary. The staged Guest and
     // its terminal guard, tool plugins and HTTP readers run unmodified.
@@ -381,53 +383,51 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   }
 });
 
-it('retries transient turn reads and uses legacy reads for an older Worker', async () => {
+it('hands a frozen prep to legacy reads without replaying the envelope', async () => {
   const reader = createAccountGuestTurnReader(accountReverse, z);
   const signal = new AbortController().signal;
   const send = vi.spyOn(globalThis, 'fetch');
-  const unavailable = () => new Response(null, { status: 502 });
-  const frozen = () =>
-    new Response(null, {
-      status: 503,
-      headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
-    });
-  const optional = () =>
-    new Response(null, {
-      status: 503,
-      headers: { 'x-allrice-account-retry': 'turn-prep-fallback' },
-    });
   try {
-    send
-      .mockResolvedValueOnce(frozen())
-      .mockResolvedValueOnce(unavailable())
-      .mockResolvedValueOnce(optional());
+    send.mockResolvedValueOnce(
+      new Response(null, {
+        status: 503,
+        headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
+      }),
+    );
+    await expect(reader.readPrep('session', signal, true)).resolves.toBe(
+      accountLegacyTurnProtocol,
+    );
+    expect(send).toHaveBeenCalledOnce();
+
+    send.mockResolvedValueOnce(
+      new Response(null, {
+        status: 503,
+        headers: { 'x-allrice-account-retry': 'turn-prep-fallback' },
+      }),
+    );
     await expect(
       reader.readPrep('session', signal, true),
     ).resolves.toBeUndefined();
-    expect(send).toHaveBeenCalledTimes(3);
-    const prepSignal = send.mock.calls[0]?.[1]?.signal;
-    expect(prepSignal).toBeDefined();
-    expect(
-      send.mock.calls.every(([, options]) => options?.signal === prepSignal),
-    ).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+
     send.mockResolvedValueOnce(new Response(null, { status: 403 }));
     await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
       'D_ENTRY_ACCOUNT_GUEST_REVOKED',
     );
-    expect(send).toHaveBeenCalledTimes(4);
-    send.mockResolvedValueOnce(new Response(null, { status: 403 }));
-    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
-    );
-    expect(send).toHaveBeenCalledTimes(5);
+    expect(send).toHaveBeenCalledTimes(3);
   } finally {
     send.mockRestore();
   }
 });
 
-it.each(['headers', 'body'])(
-  'bounds dispatch from before transmission even when %s never arrive',
-  async (blocked) => {
+it.each([
+  ['prep', 'headers'],
+  ['prep', 'body'],
+  ['dispatch', 'headers'],
+  ['dispatch', 'body'],
+])(
+  'bounds %s from before transmission even when its %s never arrive',
+  async (command, blocked) => {
     vi.useFakeTimers();
     const send = vi.spyOn(globalThis, 'fetch');
     const reader = createAccountGuestTurnReader(
@@ -449,7 +449,10 @@ it.each(['headers', 'body'])(
       return reply;
     });
     try {
-      const read = reader.readDispatch('session', signal);
+      const read =
+        command === 'prep'
+          ? reader.readPrep('session', signal, true)
+          : reader.readDispatch('session', signal);
       const failed = expect(read).rejects.toThrow(
         'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
       );
@@ -514,54 +517,29 @@ it('retries only one confirmed TCP refusal before a dispatch was sent', async ()
   }
 });
 
-it('bounds a slow prep receipt after the independent Host projection wait', async () => {
-  let now = 0;
-  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
-  const reply = new Response(null);
-  const readBody = vi.spyOn(reply, 'json').mockImplementation(async () => {
-    now = 63_001;
-    return {};
-  });
-  const send = vi
-    .spyOn(globalThis, 'fetch')
-    .mockImplementationOnce(async () => {
-      now = 60_000;
-      return reply;
-    });
-  const reader = createAccountGuestTurnReader(
-    { ...accountReverse, modelSelection: true },
-    z,
-  );
-  try {
-    await expect(
-      reader.readPrep('session', new AbortController().signal, true),
-    ).resolves.toBeUndefined();
-    expect(readBody).toHaveBeenCalledOnce();
-    expect(send).toHaveBeenCalledOnce();
-  } finally {
-    clock.mockRestore();
-    send.mockRestore();
-  }
-});
-
-it('does not repeat prep after a successful reply starts delivering', async () => {
-  const reply = new Response(null);
-  vi.spyOn(reply, 'json').mockRejectedValue(
-    new TypeError('body interrupted', {
-      cause: Object.assign(Error('socket failed'), { code: 'UND_ERR_SOCKET' }),
-    }),
-  );
-  const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(reply);
-  try {
-    const reader = createAccountGuestTurnReader(accountReverse, z);
-    await expect(
-      reader.readPrep('session', new AbortController().signal, true),
-    ).resolves.toBeUndefined();
-    expect(send).toHaveBeenCalledOnce();
-  } finally {
-    send.mockRestore();
-  }
-});
+it.each(['headers', 'body'])(
+  'never replays a prep when its %s could have been lost after send',
+  async (phase) => {
+    const failure = connectionFailure('ECONNRESET', 'read');
+    const send = vi.spyOn(globalThis, 'fetch');
+    if (phase === 'headers') {
+      send.mockRejectedValueOnce(failure);
+    } else {
+      const reply = new Response(null);
+      vi.spyOn(reply, 'json').mockRejectedValueOnce(failure);
+      send.mockResolvedValueOnce(reply);
+    }
+    try {
+      const reader = createAccountGuestTurnReader(accountReverse, z);
+      await expect(
+        reader.readPrep('session', new AbortController().signal, true),
+      ).rejects.toBe(failure);
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      send.mockRestore();
+    }
+  },
+);
 
 it('identifies an older Worker during prep without retrying a dynamic dispatch failure', async () => {
   const send = vi.spyOn(globalThis, 'fetch');
@@ -571,18 +549,16 @@ it('identifies an older Worker during prep without retrying a dynamic dispatch f
     z,
   );
   try {
-    send
-      .mockResolvedValueOnce(new Response(null, { status: 502 }))
-      .mockResolvedValueOnce(new Response(null, { status: 502 }));
+    send.mockResolvedValueOnce(new Response(null, { status: 502 }));
     await expect(reader.readPrep('session', signal, true)).resolves.toBe(
       accountLegacyTurnProtocol,
     );
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledOnce();
     send.mockResolvedValueOnce(new Response(null, { status: 502 }));
     await expect(reader.readDispatch('session', signal)).rejects.toThrow(
       'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
-    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledTimes(2);
   } finally {
     send.mockRestore();
   }

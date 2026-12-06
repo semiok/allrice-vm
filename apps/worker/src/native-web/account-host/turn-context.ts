@@ -19,6 +19,8 @@ import {
 import { denied, type Entry } from './state.js';
 import type { AccountHostReverseCommand } from './wire.js';
 
+type Transaction = Parameters<typeof readAccountGuestVocational>[1];
+
 export type AccountTurnContextCommand = Extract<
   AccountHostReverseCommand,
   { command: 'read-turn-prep' | 'read-turn-dispatch' }
@@ -27,6 +29,30 @@ export type AccountTurnContextCommand = Extract<
 export class AccountTurnPrepUnavailable extends Error {
   constructor(cause: unknown) {
     super('D_ENTRY_ACCOUNT_TURN_PREP_UNAVAILABLE', { cause });
+  }
+}
+
+export const accountTurnBindingBlocked = Symbol('account turn binding blocked');
+
+export async function probeAccountTurnBinding<T>(
+  signal: AbortSignal,
+  read: (tx: Transaction, active: AbortSignal) => Promise<T>,
+): Promise<T | typeof accountTurnBindingBlocked> {
+  try {
+    return await withDatabaseShortRead(signal, async (tx, active) => {
+      // A2 uses unlocked reads. An incompatible relation lock should hand
+      // off to read-session, even during the initial origin lookup.
+      await tx`set local lock_timeout = '1ms'`;
+      return read(tx, active);
+    });
+  } catch (error) {
+    signal.throwIfAborted();
+    if (
+      error instanceof DEntryA2WriteFrozenError ||
+      (error instanceof Error && 'code' in error && error.code === '55P03')
+    )
+      return accountTurnBindingBlocked;
+    throw error;
   }
 }
 
@@ -43,17 +69,12 @@ async function optionalProjection<T>(
   }
 }
 
-function readTurnBinding(
+function turnBindingRead(
   binding: DEntryEmployeeSessionBinding,
   requestId: string,
-  signal: AbortSignal,
-  failIfLocked = false,
 ) {
-  return withDatabaseShortRead(signal, async (tx, active) => {
-    // Plain A2 reads do not take row locks. An incompatible relation lock
-    // should hand off to read-session instead of taking the model budget.
-    if (failIfLocked) await tx`set local lock_timeout = '1ms'`;
-    return readAccountGuestSession(
+  return (tx: Transaction, active: AbortSignal) =>
+    readAccountGuestSession(
       {
         session: binding,
         request: { id: binding.nativeSessionId },
@@ -62,7 +83,6 @@ function readTurnBinding(
       },
       tx,
     );
-  });
 }
 
 async function readPreparedSession(
@@ -74,8 +94,9 @@ async function readPreparedSession(
   const catalog = await optionalProjection(signal, async () =>
     prepareAccountGuestVocationalRead(adapter, signal),
   );
+  const readBinding = turnBindingRead(session, requestId);
   if (catalog === projectionUnavailable)
-    return readTurnBinding(session, requestId, signal);
+    return withDatabaseShortRead(signal, readBinding);
   const projection = await withDatabaseShortRead(
     signal,
     async (tx, active) => {
@@ -111,7 +132,7 @@ async function readPreparedSession(
     throw error;
   });
   return projection === projectionUnavailable
-    ? readTurnBinding(session, requestId, signal)
+    ? withDatabaseShortRead(signal, readBinding)
     : projection;
 }
 
@@ -140,26 +161,16 @@ export function readAccountTurnContext(
       if (body.command === 'read-turn-dispatch') {
         // Only this initial A2 check can request the legacy wait. Errors
         // from model selection or its rechecks must not start another read.
-        const sessionBinding = await readTurnBinding(
-          binding,
-          requestId,
+        const readBinding = turnBindingRead(binding, requestId);
+        const sessionBinding = await probeAccountTurnBinding(
           active,
-          true,
-        ).catch((error: unknown) => {
-          active.throwIfAborted();
-          if (
-            error instanceof DEntryA2WriteFrozenError ||
-            (error instanceof Error &&
-              'code' in error &&
-              error.code === '55P03')
-          )
-            return null;
-          throw error;
-        });
-        if (!sessionBinding) return accountTurnBindingPending;
+          readBinding,
+        );
+        if (sessionBinding === accountTurnBindingBlocked)
+          return accountTurnBindingPending;
         const modelRoute = await readModel(async (signal) => {
           await verifyModelRetry(signal);
-          await readTurnBinding(binding, requestId, signal);
+          await withDatabaseShortRead(signal, readBinding);
         });
         active.throwIfAborted();
         return { sessionBinding, modelRoute };

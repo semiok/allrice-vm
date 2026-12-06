@@ -740,19 +740,31 @@ suite('production account idle ownership', () => {
               where pid=${backend.pid} and backend_start::text=${backend.started}`,
             ).toHaveLength(0);
           });
-        await underReadLock(async (blocked) => {
-          await expect(
-            guestRead('read-turn-dispatch', AbortSignal.timeout(1_000)),
-          ).resolves.toEqual({ status: 'binding_pending' });
-          expect(await blocked()).toHaveLength(0);
-        }, 'allrice_d_entry_a2_revocation_freezes');
         for (const relation of [
           'person_virtual_machines',
           'allrice_chat_sessions',
+          'allrice_d_entry_a2_revocation_freezes',
         ]) {
           const caller = new AbortController();
           const cancelled = Error('Guest session read cancelled during SQL');
           await underReadLock(async (blocked) => {
+            if (relation !== 'person_virtual_machines') {
+              await expect(
+                guestRead('read-turn-dispatch', AbortSignal.timeout(1_000)),
+              ).resolves.toEqual({ status: 'binding_pending' });
+              expect(await blocked()).toHaveLength(0);
+            }
+            if (relation === 'allrice_chat_sessions') {
+              try {
+                await expect(
+                  guestRead('read-turn-dispatch', signal, () =>
+                    setJob(randomUUID()),
+                  ),
+                ).rejects.toMatchObject({ code: 'DENIED' });
+              } finally {
+                await setJob(jobId);
+              }
+            }
             const pendingSession = readSession(caller.signal).catch(
               (error: unknown) => error,
             );
@@ -849,7 +861,7 @@ suite('production account idle ownership', () => {
             await db`insert into allrice_d_entry_a2_revocation_freezes
               (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
               values (${root.organizationId},'instance',${root.workspaceId},
-                ${root.employeeInstanceId},0,clock_timestamp()+interval '1 minute')`;
+                ${root.employeeInstanceId},1,clock_timestamp()+interval '1 minute')`;
             try {
               await expect(
                 guestRead(
@@ -894,6 +906,7 @@ suite('production account idle ownership', () => {
           for (const [command, relation] of [
             ['read-turn-prep', 'allrice_d_entry_account_model_selections'],
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
+            ['read-model', 'allrice_d_entry_account_model_selections'],
             ['read-turn-prep', 'allrice_audit_events'],
             ['read-turn-prep', 'allrice_personal_skill_bindings'],
           ] as const) {

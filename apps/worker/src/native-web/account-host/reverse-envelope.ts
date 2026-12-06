@@ -32,6 +32,10 @@ import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import type { AccountHostNative } from './native.js';
 import { currentOrigin } from './sessions.js';
 import { denied, unavailable, type Entry } from './state.js';
+import {
+  accountTurnBindingBlocked,
+  probeAccountTurnBinding,
+} from './turn-context.js';
 import { reverseRequest, type AccountHostReverseCommand } from './wire.js';
 
 const brandMediaReadRejected = '[person-vm] account BrandMedia read rejected';
@@ -377,10 +381,14 @@ export function createAccountHostReverseService(
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
             const found = readWithCurrentHost(reading, async (checking) => {
-              if (turnRead)
+              if (turnRead) {
                 await assertExact(entry, checking, true, job.jobId, {
                   shortRead: true,
                 });
+                return probeAccountTurnBinding(checking, (tx, active) =>
+                  currentOrigin(entry, id, active, { transaction: tx }),
+                );
+              }
               return lookupOrigin(checking);
             });
             return grantBudget
@@ -399,13 +407,15 @@ export function createAccountHostReverseService(
           }
           return currentOrigin(entry, id);
         };
-        const origin = finishing
+        const lookupResult = finishing
           ? null
           : await lookup().catch((error: unknown) => {
               logGuestReadFailure('root-origin', error, signal);
               throw waitsForReadAuthority ? guestReadFailure(error) : error;
             });
-        if (!finishing && !origin) {
+        const bindingPending = lookupResult === accountTurnBindingBlocked;
+        const origin = bindingPending ? null : lookupResult;
+        if (!finishing && !origin && !bindingPending) {
           if (brandRead) logBrandMediaReadFailure('root-origin');
           if (waitsForReadAuthority) throw rejectGuestRead('root-origin');
           throw denied();

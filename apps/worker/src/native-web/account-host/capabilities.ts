@@ -1,6 +1,5 @@
 import { TeamTaskPluginConflict } from '@allrice/database/team-task-plugin';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
-import { EgressError } from '@allrice/egress-gateway';
 import { createHmac, randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
@@ -30,6 +29,7 @@ import {
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
   waitForDEntryAccountRead,
+  withDatabaseShortRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -39,7 +39,11 @@ import {
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
-import { accountTurnPrepFallback } from '../account-capabilities/turn-context-wire.js';
+import {
+  accountTurnBindingPending,
+  accountTurnPrepFallback,
+} from '../account-capabilities/turn-context-wire.js';
+import { readAccountModelForRoot } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -61,7 +65,6 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
-import { modelForRoot } from './tasks.js';
 import {
   AccountTurnPrepUnavailable,
   readAccountTurnContext,
@@ -254,12 +257,14 @@ export function createAccountHostCapabilityHandler(
       body.command === 'read-turn-prep' ||
       body.command === 'read-turn-dispatch'
     ) {
-      if (!origin) throw denied();
       const preparing = body.command === 'read-turn-prep';
       const read = async (checking: AbortSignal) => {
         const assertCurrent = (signal: AbortSignal) =>
           assertExact(entry, signal, true, job.jobId, { shortRead: true });
         await assertCurrent(checking);
+        // Resolution permits an absent origin only when its probe blocked.
+        // Egress and the exact Host still have to admit this empty receipt.
+        if (!origin) return preparing ? null : accountTurnBindingPending;
         const projection = await readAccountTurnContext(
           entry,
           origin.binding,
@@ -271,10 +276,9 @@ export function createAccountHostCapabilityHandler(
         await assertCurrent(checking);
         return projection;
       };
-      const value = await (
-        preparing
-          ? readWithCurrentHost(active, read)
-          : withLinkedAbortSignal([active, entry.stop.signal], read)
+      const value = await withLinkedAbortSignal(
+        [active, entry.stop.signal],
+        read,
       ).catch((error: unknown) => {
         if (preparing && error instanceof DEntryA2WriteFrozenError) return null;
         if (preparing && error instanceof AccountTurnPrepUnavailable)
@@ -316,13 +320,20 @@ export function createAccountHostCapabilityHandler(
           shortRead: true,
         });
         stage = 'projection';
-        const result = await readAccountGuestSession({
+        const input = {
           session: origin.binding,
           request: body.args,
           adapter: entry.adapter,
           requestId: context.requestId,
           signal: checking,
-        }).catch((error: unknown) => {
+        };
+        const result = await (
+          body.args.vocational
+            ? readAccountGuestSession(input)
+            : withDatabaseShortRead(checking, (tx) =>
+                readAccountGuestSession(input, tx),
+              )
+        ).catch((error: unknown) => {
           if (error instanceof DEntryA2WriteFrozenError) return null;
           if (error !== checking.reason) projectionFailure = error;
           throw error;
@@ -765,7 +776,9 @@ export function createAccountHostCapabilityHandler(
         origin.binding.parentNativeSessionId !== value.parentNativeSessionId
       )
         throw denied();
-      const selected = await modelForRoot(entry, value);
+      const selected = await withDatabaseShortRead(checking, (tx) =>
+        readAccountModelForRoot(value, entry.adapter, tx),
+      );
       await verify(checking, true);
       checking.throwIfAborted();
       response.writeHead(200, { 'content-type': 'application/json' });
