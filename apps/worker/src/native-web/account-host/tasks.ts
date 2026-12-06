@@ -7,6 +7,7 @@ import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-me
 import {
   DEntryDelegationOriginSchema,
   BrandMediaAiTicketSchema,
+  sameDEntryAccountVm,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
 } from '@allrice/contracts';
@@ -54,11 +55,11 @@ import {
   type EmployeeInboxTransaction,
 } from '../employee-session-authority.js';
 import {
+  assertEmployeeInboxClaim,
   retryAccountPromptPreparation,
   type DEntryTaskNativeInbox,
 } from '../employee-task-queue.js';
 import type { NativeWebOwner } from '../owner.js';
-import { waitForPromptFact } from '../prompt-observation.js';
 import type { AccountHostNative } from './native.js';
 import { delegationStatus, resolveAccountTeamReturn } from './delegation.js';
 import { currentOrigin } from './sessions.js';
@@ -114,11 +115,10 @@ const modelSelection = z.object({
   next: projectedModel,
 });
 
-export async function promptModelAlreadySelected(
+export async function readPromptModelSelection(
   scope: Pick<DEntryPrincipalControlScope, 'invoke'>,
   scopeId: string,
   sessionId: string,
-  selected: z.infer<typeof projectedModel>,
   signal: AbortSignal,
 ) {
   const method = TYPERT_REMOTE.methods['session/projections'];
@@ -147,13 +147,20 @@ export async function promptModelAlreadySelected(
     projection?.endpoint !== 'session/projections' ||
     projection.value?.kind !== 'sequenced'
   )
-    return false;
+    return null;
   const observed = modelSelection.safeParse(
     projection.value.values.modelSelection,
   );
+  return observed.success ? observed.data : null;
+}
+
+export function promptModelMatches(
+  observed: Awaited<ReturnType<typeof readPromptModelSelection>>,
+  selected: z.infer<typeof projectedModel>,
+) {
   return (
-    observed.success &&
-    [observed.data.lastUsed, observed.data.next].every(
+    observed !== null &&
+    [observed.lastUsed, observed.next].every(
       (choice) =>
         choice.provider === selected.provider &&
         choice.model === selected.model &&
@@ -227,10 +234,25 @@ export function createAccountHostTaskRuntime(
     owner.revoked.throwIfAborted();
     if (entry.owner !== owner) throw unavailable();
     if (entry.tasks) return entry.tasks;
+    const job = entry.job;
+    if (!job) throw unavailable();
+    const assertAttached = async (signal: AbortSignal) => {
+      signal.throwIfAborted();
+      entry.stop.signal.throwIfAborted();
+      owner.revoked.throwIfAborted();
+      owner.jobExited.throwIfAborted();
+      if (
+        entries.get(entry.host.personId) !== entry ||
+        entry.owner !== owner ||
+        entry.job !== job
+      )
+        throw unavailable();
+    };
     const authority = createEmployeeSessionAuthority(
       guest.sessions,
       entry.host,
       true,
+      { jobId: job.jobId, readHost: input.store.read, assertAttached },
     );
     const assertRecoveryHostCurrent = (
       active: AbortSignal,
@@ -469,7 +491,11 @@ export function createAccountHostTaskRuntime(
           AbortSignal.timeout(nativePromptPreparationMs),
         ]);
         try {
-          if (!owner.modelAdapterId || !authority?.withInboxAuthority)
+          if (
+            !owner.modelAdapterId ||
+            !authority?.withInboxAuthority ||
+            !authority.binding
+          )
             throw denied();
           if (
             source === 'delegation' &&
@@ -477,11 +503,16 @@ export function createAccountHostTaskRuntime(
           )
             throw denied();
           const withInboxAuthority = authority.withInboxAuthority;
-          stage = 'session-origin';
-          const { binding } = await waitForPromptFact(
-            taskOrigin(entry, task),
-            preparing,
-          );
+          const { binding } = authority;
+          if (
+            !sameDEntryAccountVm(entry.host, { ...task, ...attempt }) ||
+            binding.threadId !== task.threadId ||
+            binding.employeeInstanceId !== task.employeeInstanceId ||
+            binding.workspaceId !== task.workspaceId ||
+            binding.nativeSessionId !== task.nativeSessionId ||
+            binding.parentNativeSessionId !== null
+          )
+            throw denied();
           touchAccountToolGrants(
             entry,
             binding.nativeSessionId,
@@ -521,6 +552,7 @@ export function createAccountHostTaskRuntime(
                     },
                     preparing,
                     owner,
+                    assertAttached,
                   ),
                 );
                 if (!staged) break;
@@ -591,22 +623,38 @@ export function createAccountHostTaskRuntime(
                     }
                   : prompt,
               } as const;
+              // Compare a read-only observation with the route pinned at
+              // offer time. A changed route still takes the sync path.
+              const observedModel =
+                authority.sessionStarted === true &&
+                source === 'prompt' &&
+                task.input.brandMediaAi === undefined &&
+                accountModelSelectionEnabled(
+                  entry.adapter,
+                  binding.nativeSessionId,
+                ) &&
+                prompt.request.content.every((part) => part.type === 'text')
+                  ? await readPromptModelSelection(
+                      scope,
+                      scopeId,
+                      binding.nativeSessionId,
+                      preparing,
+                    ).catch((error: unknown) => {
+                      signal.throwIfAborted();
+                      // A slow optional projection still has the original
+                      // model synchronization path under current authority.
+                      if (
+                        error === preparing.reason &&
+                        error instanceof DOMException &&
+                        error.name === 'TimeoutError'
+                      )
+                        return null;
+                      throw error;
+                    })
+                  : null;
               stage = 'inbox-authority';
               await withInboxAuthority(async (active, tx) => {
-                const job = entry.job;
-                if (!job || entry.owner !== owner) throw unavailable();
-                const assertPinnedHost = async (current: AbortSignal) => {
-                  // The inbox transaction pins the physical VM and Host.
-                  // A nested connection can deadlock behind a DDL wait.
-                  current.throwIfAborted();
-                  entry.stop.signal.throwIfAborted();
-                  owner.revoked.throwIfAborted();
-                  if (
-                    entries.get(entry.host.personId) !== entry ||
-                    entry.owner !== owner
-                  )
-                    throw unavailable();
-                };
+                await assertEmployeeInboxClaim(tx, entry.host, task, active);
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
                     tx,
@@ -627,23 +675,7 @@ export function createAccountHostTaskRuntime(
                 // fence. Text admission uses the authorized model again at
                 // A5. Attachments can inspect the live model during admission
                 // and continue to receive a synchronized selection.
-                const alreadySelected =
-                  selected &&
-                  'sessionStarted' in authority &&
-                  authority.sessionStarted === true &&
-                  source === 'prompt' &&
-                  task.input.brandMediaAi === undefined &&
-                  prompt.request.content.every(
-                    (part) => part.type === 'text',
-                  ) &&
-                  (await promptModelAlreadySelected(
-                    scope,
-                    scopeId,
-                    binding.nativeSessionId,
-                    selected,
-                    active,
-                  ));
-                if (selected && !alreadySelected) {
+                if (selected && !promptModelMatches(observedModel, selected)) {
                   stage = 'sync-model';
                   await readCurrentWorkspaceWriteContext(
                     authority.context,
@@ -657,7 +689,7 @@ export function createAccountHostTaskRuntime(
                     { id: binding.nativeSessionId, selected },
                     active,
                     owner,
-                    assertPinnedHost,
+                    assertAttached,
                   );
                 }
                 stage = 'inbox-authority';
@@ -696,11 +728,12 @@ export function createAccountHostTaskRuntime(
                         },
                         active,
                         owner,
-                        assertPinnedHost,
+                        assertAttached,
                       ),
                   );
                 }
                 stage = 'inbox-offer';
+                await assertAttached(active);
                 const offering = beginInboxOffer(active);
                 offered = true;
                 await scope
@@ -746,7 +779,7 @@ export function createAccountHostTaskRuntime(
                     throw error;
                   });
                 markInboxAccepted();
-              });
+              }, 'exact-job');
               stage = 'inbox-receipt';
               const messageId = await observer
                 .readInsertedMessageId(signal)
@@ -761,17 +794,24 @@ export function createAccountHostTaskRuntime(
                   );
                   return undefined;
                 });
-              const fact = await readInbox(
-                entry,
-                task.nativeSessionId,
-                {
-                  requestId: task.requestId,
-                  messageId,
-                  source,
-                  scopeId,
-                },
-                signal,
-                owner,
+              // This fact only reconciles the already offered attempt. Its
+              // durable acceptance still goes through the current A3/A4
+              // writer. The private read needs the exact original Guest.
+              const fact = inboxFacts.nullable().parse(
+                await call(
+                  entry,
+                  'read-inbox',
+                  {
+                    id: task.nativeSessionId,
+                    requestId: task.requestId,
+                    messageId,
+                    source,
+                    scopeId,
+                  },
+                  signal,
+                  owner,
+                  assertAttached,
+                ),
               );
               if (
                 !fact ||
@@ -807,10 +847,12 @@ export function createAccountHostTaskRuntime(
               reason instanceof DOMException && reason.name === 'TimeoutError',
           );
           const diagnostic = accountControlDiagnostic(error, signal);
+          // A joined shutdown before a native offer leaves the original
+          // ticket eligible for the next Host. A lost ACK took the branch above.
           const retryable =
             !offered &&
             (timedOut ||
-              retryAccountPromptPreparation(error) ||
+              retryAccountPromptPreparation(error, signal) ||
               (task.input.teamReturnToLead === true &&
                 error instanceof DEntryA2WriteFrozenError));
           // The scope is still tracked independently if its join failed.
