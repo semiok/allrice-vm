@@ -2887,6 +2887,20 @@ async function verifyNativeDelegationGrants(leased: boolean) {
       await expect(disclosure).rejects.toBe(retired);
       expect(lifetime.signal.aborted).toBe(false);
       waitForVocationalRead = undefined;
+      const liveVocationalRead = deferred<unknown>();
+      nextVocationalRead = liveVocationalRead.promise;
+      const revokedDisclosure = vocational.tools.prepareVocationalModelRequest(
+        { ...lastNativeRequest, signal: lifetime.signal },
+        true,
+      );
+      await vocational.registration.refresh(owner.agent, lifetime.signal, [
+        employeeSkillAuthorRef,
+      ]);
+      expect(ctx.tools.get(employeeSkillAuthorTool, owner.agent)).toBeDefined();
+      liveVocationalRead.resolve([]);
+      await expect(revokedDisclosure).rejects.toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+      );
       authorAllowed = false;
       if (!lastNativeRequest) throw Error('Missing native tool snapshot');
       expect(lastNativeRequest.tools?.map(({ name }) => name)).toContain(

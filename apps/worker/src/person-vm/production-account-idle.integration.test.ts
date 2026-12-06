@@ -565,6 +565,7 @@ suite('production account idle ownership', () => {
           active: AbortSignal,
           beforeDispatch?: () => Promise<unknown>,
           status = 200,
+          model = false,
         ): Promise<unknown> => {
           const request = new IncomingMessage(new Socket());
           request.headers = { 'x-allrice-account-control': entry.secret };
@@ -574,7 +575,11 @@ suite('production account idle ownership', () => {
               generation: host.generation,
               args: {
                 id: root.nativeSessionId,
-                ...(command === 'read-turn-prep' && { brandMedia: true }),
+                ...(command === 'read-turn-prep' && {
+                  brandMedia: true,
+                  model,
+                }),
+                ...(command === 'read-turn-dispatch' && { model }),
               },
             }),
           );
@@ -604,7 +609,7 @@ suite('production account idle ownership', () => {
             expect(body).toHaveBeenCalledOnce();
             return status === 200
               ? JSON.parse(String(body.mock.calls[0]?.[0]))
-              : status;
+              : { status, retry: reply.getHeader('x-allrice-account-retry') };
           } finally {
             body.mockRestore();
             request.socket.destroy();
@@ -657,17 +662,12 @@ suite('production account idle ownership', () => {
         const setJob = (id: string) =>
           db`update allrice_d_entry_account_hosts set job_id=${id}
             where person_id=${host.personId} and generation=${host.generation}`;
-        for (const command of [
-          'read-turn-dispatch',
-          'read-brand-media-grant',
-        ] as const) {
-          try {
-            await expect(
-              guestRead(command, signal, () => setJob(randomUUID())),
-            ).rejects.toMatchObject({ code: 'DENIED' });
-          } finally {
-            await setJob(jobId);
-          }
+        try {
+          await expect(
+            guestRead('read-turn-dispatch', signal, () => setJob(randomUUID())),
+          ).rejects.toMatchObject({ code: 'DENIED' });
+        } finally {
+          await setJob(jobId);
         }
 
         try {
@@ -838,11 +838,17 @@ suite('production account idle ownership', () => {
         };
         try {
           await underReadLock(async (blocked) => {
+            // A retained Guest without model selection ignores the current
+            // Host adapter's new capability, even when its table is locked.
+            await expect(
+              guestRead('read-turn-dispatch', signal),
+            ).resolves.toMatchObject({ modelRoute: null });
             const reading = guestRead(
               'read-turn-dispatch',
               AbortSignal.timeout(3_800),
               undefined,
               503,
+              true,
             );
             void reading.catch(() => {});
             await blockedBackend(
@@ -850,12 +856,18 @@ suite('production account idle ownership', () => {
               'turn model route waiting on its own SQL lock',
             );
             // The model deadline answers while the relation remains locked.
-            await expect(reading).resolves.toBe(503);
+            await expect(reading).resolves.toEqual({
+              status: 503,
+              retry: undefined,
+            });
           }, 'allrice_d_entry_account_model_selections');
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(
               'read-turn-dispatch',
               AbortSignal.timeout(4_000),
+              undefined,
+              200,
+              true,
             );
             void reading.catch(() => {});
             try {
@@ -869,6 +881,43 @@ suite('production account idle ownership', () => {
               release();
               await reading.catch(() => {});
               await setJob(jobId);
+            }
+          }, 'allrice_d_entry_account_model_selections');
+          await underReadLock(async (blocked) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+              undefined,
+              503,
+              true,
+            );
+            void reading.catch(() => {});
+            await blockedBackend(blocked, 'A2 waits before selecting a model');
+            await expect(reading).resolves.toEqual({
+              status: 503,
+              retry: 'turn-binding-fallback',
+            });
+          }, 'allrice_d_entry_a2_revocation_freezes');
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+              undefined,
+              200,
+              true,
+            );
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(
+                blocked,
+                'model retry waits on its SQL lock',
+              );
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
             }
           }, 'allrice_d_entry_account_model_selections');
           for (const [command, relation] of [
@@ -893,7 +942,11 @@ suite('production account idle ownership', () => {
                       {
                         command: 'read-turn-prep',
                         generation: host.generation,
-                        args: { id: root.nativeSessionId, brandMedia: true },
+                        args: {
+                          id: root.nativeSessionId,
+                          brandMedia: true,
+                          model: false,
+                        },
                       },
                       'brand-media-cancellation',
                       caller.signal,
@@ -902,7 +955,13 @@ suite('production account idle ownership', () => {
                           shortRead: true,
                         }),
                     )
-                  : guestRead(command, caller.signal);
+                  : guestRead(
+                      command,
+                      caller.signal,
+                      undefined,
+                      200,
+                      relation === 'allrice_d_entry_account_model_selections',
+                    );
               const pending = reading.catch((error: unknown) => error);
               try {
                 const backend = await Promise.race([

@@ -1,5 +1,9 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
-import { withDatabaseShortRead } from '@allrice/database';
+import {
+  DEntryA2WriteFrozenError,
+  isDEntryAccountReadConflict,
+  withDatabaseShortRead,
+} from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
 import { accountAuthorityTemporarilyUnavailable } from '../../person-vm/model-authorization/authority-read.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
@@ -17,9 +21,9 @@ export type AccountTurnContextCommand = Extract<
   { command: 'read-turn-prep' | 'read-turn-dispatch' }
 >;
 
-export class AccountTurnPrepUnavailable extends Error {
+export class AccountTurnBindingUnavailable extends Error {
   constructor(cause: unknown) {
-    super('D_ENTRY_ACCOUNT_TURN_PREP_UNAVAILABLE', { cause });
+    super('D_ENTRY_ACCOUNT_TURN_BINDING_UNAVAILABLE', { cause });
   }
 }
 
@@ -89,13 +93,13 @@ async function readPreparedSession(
         };
       } catch (error) {
         active.throwIfAborted();
-        throw new AccountTurnPrepUnavailable(error);
+        throw new AccountTurnBindingUnavailable(error);
       }
     },
     undefined,
     { repeatableRead: true },
   ).catch((error: unknown): typeof projectionUnavailable => {
-    if (error instanceof AccountTurnPrepUnavailable)
+    if (error instanceof AccountTurnBindingUnavailable)
       return projectionUnavailable;
     throw error;
   });
@@ -123,23 +127,37 @@ export function readAccountTurnContext(
     [signal, entry.stop.signal, siblings.signal],
     async (active) => {
       const adapter = entry.adapter;
-      const readModel = () =>
-        readAccountModelForGuest(
-          binding,
-          adapter,
-          active,
-          verifyModelRetry,
-          startModelBudget,
-        );
+      const readModel = (verify = verifyModelRetry) =>
+        body.args.model
+          ? readAccountModelForGuest(
+              binding,
+              adapter,
+              active,
+              verify,
+              startModelBudget,
+            )
+          : null;
       if (body.command === 'read-turn-dispatch') {
-        // Dispatch resolves the route after the binding has settled, matching
-        // the order of the separate reads before the DSH header is written.
+        // Resolve the current binding before starting a model lookup. A
+        // classified binding wait can use the old independently bounded
+        // model command, but a started lookup must not trigger that fallback.
         const sessionBinding = await readTurnBinding(
           binding,
           requestId,
           active,
-        );
-        const modelRoute = await readModel();
+        ).catch((error: unknown) => {
+          if (
+            body.args.model &&
+            (error instanceof DEntryA2WriteFrozenError ||
+              isDEntryAccountReadConflict(error))
+          )
+            throw new AccountTurnBindingUnavailable(error);
+          throw error;
+        });
+        const modelRoute = await readModel(async (signal) => {
+          await verifyModelRetry(signal);
+          await readTurnBinding(binding, requestId, signal);
+        });
         active.throwIfAborted();
         return { sessionBinding, modelRoute };
       }
@@ -151,7 +169,7 @@ export function readAccountTurnContext(
           (error: unknown) => {
             active.throwIfAborted();
             if (accountAuthorityTemporarilyUnavailable(error))
-              throw new AccountTurnPrepUnavailable(error);
+              throw new AccountTurnBindingUnavailable(error);
             throw error;
           },
         ),

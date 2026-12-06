@@ -6,7 +6,6 @@ import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
 import {
   DEntryDelegationOriginSchema,
   DEntryEmployeeSessionBindingSchema,
-  sameDEntryEmployeeSessionTarget,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -31,7 +30,6 @@ import {
   waitForDEntryAccountRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
-  withDatabaseShortRead,
 } from '@allrice/database';
 import {
   createLinkedAbortSignal,
@@ -44,7 +42,7 @@ import {
   createAccountModelReadBudget,
   readAccountModelForGuest,
 } from '../account-model-selection.js';
-import { accountTurnPrepFallback } from '../account-capabilities/turn-context-wire.js';
+import { accountTurnBindingFallback } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -54,9 +52,7 @@ import {
   type BrandMediaReadStage,
 } from './reverse-envelope.js';
 import {
-  currentOrigin,
   hasActiveDelegation,
-  prepareAccountGuestVocationalRead,
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
@@ -68,7 +64,7 @@ import {
   type Entry,
 } from './state.js';
 import {
-  AccountTurnPrepUnavailable,
+  AccountTurnBindingUnavailable,
   readAccountTurnContext,
 } from './turn-context.js';
 import {
@@ -83,29 +79,6 @@ function sendAccountGuestWriteFrozen(response: ServerResponse) {
       'cache-control': 'no-store',
     })
     .end();
-}
-
-class AccountOptionalReadTimeout extends Error {}
-
-async function readOptionalGuestSql<T>(
-  active: AbortSignal,
-  read: () => Promise<T>,
-) {
-  try {
-    return await read();
-  } catch (error) {
-    active.throwIfAborted();
-    if (
-      error instanceof Error &&
-      (error.message === 'DATABASE_SHORT_READ_DEADLINE' ||
-        ('code' in error && (error.code === '57014' || error.code === '25P04')))
-    )
-      throw new AccountOptionalReadTimeout(
-        'D_ENTRY_ACCOUNT_GUEST_PROJECTION_UNAVAILABLE',
-        { cause: error },
-      );
-    throw error;
-  }
 }
 
 function sendReadTimeout(response: ServerResponse) {
@@ -316,9 +289,12 @@ export function createAccountHostCapabilityHandler(
             return projection;
           }),
       ).catch((error: unknown) => {
+        if (error instanceof AccountTurnBindingUnavailable) {
+          return modelBudget.started()
+            ? new AccountModelReadTimeout()
+            : accountTurnBindingFallback;
+        }
         if (error instanceof DEntryA2WriteFrozenError) return null;
-        if (error instanceof AccountTurnPrepUnavailable)
-          return accountTurnPrepFallback;
         if (error instanceof AccountModelReadTimeout) return error;
         logGuestReadFailure('projection', error, active);
         throw guestReadFailure(error);
@@ -334,10 +310,10 @@ export function createAccountHostCapabilityHandler(
         sendAccountGuestWriteFrozen(response);
         return;
       }
-      if (value === accountTurnPrepFallback) {
+      if (value === accountTurnBindingFallback) {
         response
           .writeHead(503, {
-            'x-allrice-account-retry': accountTurnPrepFallback,
+            'x-allrice-account-retry': accountTurnBindingFallback,
             'cache-control': 'no-store',
           })
           .end();
@@ -361,33 +337,13 @@ export function createAccountHostCapabilityHandler(
           shortRead: true,
         });
         stage = 'projection';
-        const wanted = {
+        const result = await readAccountGuestSession({
           session: origin.binding,
           request: body.args,
           adapter: entry.adapter,
           requestId: context.requestId,
           signal: checking,
-        };
-        const read = async () => {
-          if (!body.args.vocational) return readAccountGuestSession(wanted);
-          const readVocational = await prepareAccountGuestVocationalRead(
-            entry.adapter,
-            checking,
-          );
-          return readOptionalGuestSql(checking, () =>
-            withDatabaseShortRead(
-              checking,
-              (tx, signal) =>
-                readAccountGuestSession(
-                  { ...wanted, signal, readVocational },
-                  tx,
-                ),
-              undefined,
-              { repeatableRead: true },
-            ),
-          );
-        };
-        const result = await read().catch((error: unknown) => {
+        }).catch((error: unknown) => {
           if (error instanceof DEntryA2WriteFrozenError) return null;
           if (error !== checking.reason) projectionFailure = error;
           throw error;
@@ -401,15 +357,10 @@ export function createAccountHostCapabilityHandler(
         if (projectionFailure !== undefined && projectionFailure !== error)
           logGuestReadFailure('projection', projectionFailure, active);
         logGuestReadFailure(stage, error, active);
-        if (error instanceof AccountOptionalReadTimeout) return error;
         throw guestReadFailure(error);
       });
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
-      if (projection instanceof AccountOptionalReadTimeout) {
-        sendReadTimeout(response);
-        return;
-      }
       if (!projection) {
         sendAccountGuestWriteFrozen(response);
         return;
@@ -419,49 +370,15 @@ export function createAccountHostCapabilityHandler(
       response.end(JSON.stringify(projection));
       return;
     }
+    await verify(active);
     if (body.command === 'read-brand-media-grant') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
-      const value = await readWithCurrentHost(active, async (checking) => {
-        const assertCurrent = () =>
-          assertExact(entry, checking, true, job.jobId, { shortRead: true });
-        await assertCurrent();
-        const assertRoot = (
-          renewed: Awaited<ReturnType<typeof currentOrigin>>,
-        ) => {
-          if (
-            !renewed ||
-            renewed.binding.parentNativeSessionId !== null ||
-            !sameDEntryEmployeeSessionTarget(renewed.binding, origin.binding)
-          )
-            throw denied();
-          return renewed.binding;
-        };
-        const grant = await readOptionalGuestSql(checking, () =>
-          withDatabaseShortRead(checking, async (tx, signal) => {
-            const binding = assertRoot(
-              await currentOrigin(entry, id, signal, { transaction: tx }),
-            );
-            return readGuestBrandMediaGrant(tx, binding);
-          }),
-        );
-        await assertCurrent();
-        assertRoot(
-          await readOptionalGuestSql(checking, () =>
-            currentOrigin(entry, id, checking),
-          ),
-        );
-        return grant;
-      }).catch((error: unknown) => {
-        if (error instanceof AccountOptionalReadTimeout) return error;
-        throw guestReadFailure(error);
-      });
-      entry.stop.signal.throwIfAborted();
-      active.throwIfAborted();
-      if (value instanceof AccountOptionalReadTimeout) {
-        sendReadTimeout(response);
-        return;
-      }
+      const binding = origin.binding;
+      const value = await getDatabase().begin((tx) =>
+        readGuestBrandMediaGrant(tx, binding),
+      );
+      await verify(active);
       response.writeHead(200, {
         'content-type': 'application/json',
         'cache-control': 'no-store',
@@ -469,7 +386,6 @@ export function createAccountHostCapabilityHandler(
       response.end(JSON.stringify(value));
       return;
     }
-    await verify(active);
     if (body.command === 'brand-media-ai') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();

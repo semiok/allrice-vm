@@ -16,6 +16,7 @@ import {
   accountVmShortReadPoolBusy,
   awaitAccountAuthorityRead,
 } from '../person-vm/model-authorization/authority-read.js';
+import { accountModelReadTimeoutMs } from './account-capabilities/turn-context-wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 
 const unpinned = { provider: '', model: '' };
@@ -98,8 +99,6 @@ export class AccountModelReadTimeout extends Error {
   }
 }
 
-const accountModelReadMs = 3_000;
-
 export function createAccountModelReadBudget() {
   const deadline = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -108,11 +107,14 @@ export function createAccountModelReadBudget() {
     signal: deadline.signal,
     start() {
       if (timer) return;
-      expiresAt = performance.now() + accountModelReadMs;
+      expiresAt = performance.now() + accountModelReadTimeoutMs;
       timer = setTimeout(
         () => deadline.abort(new AccountModelReadTimeout()),
-        accountModelReadMs,
+        accountModelReadTimeoutMs,
       ).unref();
+    },
+    started() {
+      return timer !== undefined;
     },
     expired() {
       return performance.now() >= expiresAt || deadline.signal.aborted;
@@ -151,7 +153,7 @@ export function readAccountModelForGuest(
           accountAuthorityTemporarilyUnavailable(error),
       ),
     {
-      timeoutMs: accountModelReadMs,
+      timeoutMs: accountModelReadTimeoutMs,
       timeoutReason: new AccountModelReadTimeout(),
     },
   );

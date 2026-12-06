@@ -179,7 +179,7 @@ it('retries transient turn reads and uses legacy reads for an older Worker', asy
   const optional = () =>
     new Response(null, {
       status: 503,
-      headers: { 'x-allrice-account-retry': 'turn-prep-fallback' },
+      headers: { 'x-allrice-account-retry': 'turn-binding-fallback' },
     });
   try {
     send
@@ -211,6 +211,49 @@ it('retries transient turn reads and uses legacy reads for an older Worker', asy
     );
     expect(send).toHaveBeenCalledTimes(7);
   } finally {
+    send.mockRestore();
+  }
+});
+
+it('limits dynamic selection through receipt decoding and never retries a late receipt', async () => {
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const send = vi.spyOn(globalThis, 'fetch');
+  const signal = new AbortController().signal;
+  const reader = createAccountGuestTurnReader(
+    { ...accountReverse, modelSelection: true },
+    z,
+  );
+  const reply = new Response(null);
+  vi.spyOn(reply, 'json').mockImplementation(async () => {
+    now = 3_001;
+    throw new TypeError('reconnect', {
+      cause: Object.assign(Error('socket closed'), { code: 'ECONNRESET' }),
+    });
+  });
+  try {
+    send.mockResolvedValueOnce(reply);
+    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
+    );
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toMatchObject({
+      args: { id: 'session', model: true },
+    });
+    expect(send.mock.calls[0]?.[1]?.signal).not.toBe(signal);
+    now = 0;
+    send.mockResolvedValueOnce(
+      new Response(null, {
+        status: 503,
+        headers: { 'x-allrice-account-retry': 'turn-binding-fallback' },
+      }),
+    );
+    await expect(
+      reader.readDispatch('session', signal),
+    ).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    clock.mockRestore();
     send.mockRestore();
   }
 });

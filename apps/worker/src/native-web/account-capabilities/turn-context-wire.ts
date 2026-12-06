@@ -2,7 +2,8 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { z as Zod } from 'zod';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 
-export const accountTurnPrepFallback = 'turn-prep-fallback';
+export const accountTurnBindingFallback = 'turn-binding-fallback';
+export const accountModelReadTimeoutMs = 3_000;
 
 export function accountTurnContextCommands(z: typeof Zod) {
   const id = z.string().min(1).max(256);
@@ -10,12 +11,12 @@ export function accountTurnContextCommands(z: typeof Zod) {
     z.strictObject({
       command: z.literal('read-turn-prep'),
       generation: z.uuid(),
-      args: z.strictObject({ id, brandMedia: z.boolean() }),
+      args: z.strictObject({ id, brandMedia: z.boolean(), model: z.boolean() }),
     }),
     z.strictObject({
       command: z.literal('read-turn-dispatch'),
       generation: z.uuid(),
-      args: z.strictObject({ id }),
+      args: z.strictObject({ id, model: z.boolean() }),
     }),
   ] as const;
 }

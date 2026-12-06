@@ -201,10 +201,6 @@ export function createAccountHostReverseService(
         body.command === 'read-turn-prep' ||
         body.command === 'read-turn-dispatch';
       const sessionRead = turnRead || body.command === 'read-session';
-      const checksReadAtDispatch =
-        turnRead ||
-        body.command === 'read-brand-media-grant' ||
-        (body.command === 'read-session' && body.args.vocational === true);
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
@@ -216,7 +212,6 @@ export function createAccountHostReverseService(
         const waitsForReadAuthority =
           pluginGrantRead ||
           sessionRead ||
-          body.command === 'read-brand-media-grant' ||
           body.command === 'watch-tool-grants';
         const modelRead = body.command === 'read-model';
         function logGuestReadFailure(
@@ -359,7 +354,7 @@ export function createAccountHostReverseService(
             throw denied();
         };
         try {
-          if (!checksReadAtDispatch) await verify(signal);
+          if (!turnRead) await verify(signal);
         } catch (error) {
           if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
           throw error;
@@ -382,7 +377,7 @@ export function createAccountHostReverseService(
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
             const found = readWithCurrentHost(reading, async (checking) => {
-              if (checksReadAtDispatch)
+              if (turnRead)
                 await assertExact(entry, checking, true, job.jobId, {
                   shortRead: true,
                 });
@@ -447,7 +442,7 @@ export function createAccountHostReverseService(
               grantBudget.dispose();
             },
           }),
-          assertCurrent: checksReadAtDispatch ? assertAdmission : verify,
+          assertCurrent: turnRead ? assertAdmission : verify,
           ...((brandRead || waitsForReadAuthority) && {
             onAuthorizationFailure(
               error: unknown,

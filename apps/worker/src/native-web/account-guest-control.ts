@@ -73,6 +73,7 @@ import {
   type BrandMediaOrigin,
   type NativeHumanOrigin,
 } from './account-capabilities/guest-control.js';
+import { accountModelReadTimeoutMs } from './account-capabilities/turn-context-wire.js';
 import {
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -230,7 +231,7 @@ export async function apply(ctx: Context, config: Configuration) {
   }
 
   async function readModel(id: string, signal?: AbortSignal) {
-    const deadline = AbortSignal.timeout(3_000);
+    const deadline = AbortSignal.timeout(accountModelReadTimeoutMs);
     const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const response = await reverse('read-model', { id }, active);
     if (!response.ok) {

@@ -25,7 +25,8 @@ import { nativeDelegationIssuer } from './native-proof.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import {
   accountTurnContextReceipts,
-  accountTurnPrepFallback,
+  accountModelReadTimeoutMs,
+  accountTurnBindingFallback,
 } from './turn-context-wire.js';
 import {
   accountTeamResultMeta,
@@ -90,41 +91,61 @@ function waitForAccountGuestControlRetry(signal: AbortSignal, waitMs = 100) {
 }
 
 export function createAccountGuestTurnReader(
-  config: AccountGuestReverse,
+  config: AccountGuestReverse & { modelSelection?: true },
   z: typeof Zod,
 ) {
   const receipts = accountTurnContextReceipts(z);
+  const model = config.modelSelection === true;
   async function read<T>(
     command: 'read-turn-prep' | 'read-turn-dispatch',
     args: { id: string; brandMedia?: boolean },
     caller: AbortSignal,
     schema: Zod.ZodType<T>,
   ) {
+    // One budget covers retries and receipt decoding when this Guest uses
+    // dynamic model selection. Only a known pre-model binding wait can
+    // return to the separately budgeted legacy read.
+    const expiresAt = model
+      ? performance.now() + accountModelReadTimeoutMs
+      : Number.POSITIVE_INFINITY;
+    const active = model
+      ? AbortSignal.any([
+          caller,
+          AbortSignal.timeout(accountModelReadTimeoutMs),
+        ])
+      : caller;
+    const check = () => {
+      active.throwIfAborted();
+      if (performance.now() >= expiresAt)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    };
     let retried = false;
+    let interrupted = false;
     for (;;) {
+      check();
       try {
         const response = await postAccountGuestControl(
           config,
           command,
-          args,
-          caller,
+          { ...args, model },
+          active,
         );
         if (response.ok) {
           const value = schema.parse(await response.json());
-          caller.throwIfAborted();
+          check();
           return value;
         }
         await response.body?.cancel().catch(() => {});
-        caller.throwIfAborted();
+        check();
         if (isAccountGuestWriteFrozen(response)) {
-          await waitForAccountGuestControlRetry(caller);
+          await waitForAccountGuestControlRetry(active);
           continue;
         }
         if (
-          command === 'read-turn-prep' &&
           response.status === 503 &&
+          (!model || !interrupted) &&
           response.headers.get('x-allrice-account-retry') ===
-            accountTurnPrepFallback
+            accountTurnBindingFallback
         )
           return undefined;
         if (response.status === 502) {
@@ -132,17 +153,19 @@ export function createAccountGuestTurnReader(
             retried = true;
             continue;
           }
-          // A retained Guest may be talking to an older Worker. Read each
-          // authority afresh through the original commands.
-          return undefined;
+          // A retained Guest may be talking to an older Worker. A transport
+          // interruption could instead have interrupted a started model
+          // read, so it must not unlock a fresh selection budget.
+          if (!model || !interrupted) return undefined;
         }
         if (response.status >= 500)
           throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       } catch (error) {
-        caller.throwIfAborted();
+        check();
         if (retried || !accountGuestReadTransportFailed(error)) throw error;
         retried = true;
+        interrupted = true;
       }
     }
   }
