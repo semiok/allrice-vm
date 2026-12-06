@@ -912,6 +912,7 @@ function VocationalView({
         checked={checked}
         disabled={disabled}
         reading={readBusy}
+        unconfirmed={!!uncertain}
         onChange={(next) =>
           submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
         }
@@ -1544,6 +1545,7 @@ function VocationalView({
                                 <VocationalBindingSwitch
                                   label={`${employee.name} · ${plugin.title}`}
                                   checked={choice.checked}
+                                  unconfirmed={choice.revision === undefined}
                                   disabled={
                                     choice.disabled ||
                                     plugin.saving ||
@@ -1806,6 +1808,7 @@ function VocationalView({
         disabled={!catalog?.canManage || !!uncertain}
         busy={busy}
         reading={readBusy}
+        unconfirmed={!!uncertain}
         commit={(ids, enabled) =>
           submit(skillEmployeeWrites(installedSkill, ids, () => enabled))
         }

@@ -1627,13 +1627,16 @@ export function registerVocationalCatalogTests() {
             name: '小 A · 品牌自媒体',
             exact: true,
           });
+          const currentBrandStatus = currentBrand
+            .locator('xpath=ancestor::li[1]')
+            .getByRole('status');
           await currentBrand.click();
           await brandReconcile.waitFor();
-          await currentBrand
-            .locator('xpath=ancestor::li[1]')
-            .getByRole('status')
-            .filter({ hasText: '更新未确认' })
-            .waitFor();
+          await currentBrandStatus.filter({ hasText: '更新未确认' }).waitFor();
+          await page.screenshot({
+            path: join(out, 'employee-update-unconfirmed-1440-dark.png'),
+            animations: 'disabled',
+          });
           expect(lostBrand?.request).toMatchObject({
             instanceId: target.employeeInstanceId,
             enabled: true,
@@ -1641,6 +1644,7 @@ export function registerVocationalCatalogTests() {
           await expect.poll(() => readyBulk.isEnabled()).toBe(true);
           expect(await currentBulk.isDisabled()).toBe(true);
           await brandReconcile.click();
+          await currentBrandStatus.filter({ hasText: '已更新' }).waitFor();
           await expect
             .poll(() => currentBrand.getAttribute('aria-checked'))
             .toBe('true');

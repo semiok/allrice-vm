@@ -46,16 +46,18 @@ function ChangeStatus({
   id,
   checked,
   reading,
+  unconfirmed,
 }: {
   change?: EmployeeChange;
   id: string;
   checked: boolean;
   reading?: boolean;
+  unconfirmed?: boolean;
 }) {
   const phase = change?.ids.includes(id)
     ? change.confirmed === undefined || (change.confirmed && reading)
       ? 'pending'
-      : change.enabled === checked
+      : change.enabled === checked && (change.confirmed || !unconfirmed)
         ? 'done'
         : 'failed'
     : undefined;
@@ -78,12 +80,14 @@ export function VocationalBindingSwitch({
   checked,
   disabled,
   reading,
+  unconfirmed,
   onChange,
 }: {
   label: string;
   checked: boolean;
   disabled: boolean;
   reading?: boolean;
+  unconfirmed?: boolean;
   onChange(enabled: boolean): Promise<boolean>;
 }) {
   const { change, save } = useEmployeeChange();
@@ -95,6 +99,7 @@ export function VocationalBindingSwitch({
         id={label}
         checked={checked}
         reading={reading}
+        unconfirmed={unconfirmed}
       />
       <Switch
         label={label}
@@ -164,6 +169,7 @@ export function VocationalEmployeePicker({
   available = true,
   busy,
   reading,
+  unconfirmed,
 }: {
   choices: readonly VocationalChoice[];
   disabled?: boolean;
@@ -174,6 +180,7 @@ export function VocationalEmployeePicker({
   available?: boolean;
   busy?: boolean;
   reading?: boolean;
+  unconfirmed?: boolean;
 }) {
   const { change, save } = useEmployeeChange();
   const saving = !!change && change.confirmed === undefined;
@@ -208,6 +215,7 @@ export function VocationalEmployeePicker({
                 id={id}
                 checked={checked}
                 reading={reading}
+                unconfirmed={unconfirmed || locked}
               />
             )}
             <Switch
