@@ -572,7 +572,8 @@ export class PersonVmService
   }
   async read(context: RequestContext, signal: AbortSignal) {
     const identity = await this.identity(context, 'read', signal);
-    const row = await this.options.store.read(identity.personId);
+    const row = await this.options.store.read(identity.personId, signal);
+    signal.throwIfAborted();
     if (!row) return null;
     this.checkOrganization(row, identity.organizationId);
     return view(row); // A persisted running flag is not a readiness assertion.
@@ -1255,7 +1256,7 @@ export class PersonVmService
       );
       if (selectedStartup?.editor) {
         const row = this.required(
-          await this.options.store.read(binding.personId),
+          await this.options.store.read(binding.personId, signal),
         );
         if (!sameVmBinding(bindingOf(row), binding))
           throw new PersonVmError('LEASE_LOST');
@@ -1276,7 +1277,7 @@ export class PersonVmService
     const check = async (active: AbortSignal) => {
       await assertAccess(active);
       const current = this.required(
-        await this.options.store.read(binding.personId),
+        await this.options.store.read(binding.personId, active),
       );
       if (
         current.phase !== 'running' ||
@@ -2088,7 +2089,9 @@ export class PersonVmService
     webSlots?: PersonVmWebEndpointReceipt,
   ) {
     const identity = await this.identity(context, 'start', signal);
-    const row = this.required(await this.options.store.read(identity.personId));
+    const row = this.required(
+      await this.options.store.read(identity.personId, signal),
+    );
     this.checkOrganization(row, identity.organizationId);
     if (
       row.phase !== 'running' ||
@@ -3990,7 +3993,7 @@ export class PersonVmService
     const row = this.required(
       ownLease
         ? ownLease.row
-        : await this.options.store.read(identity.personId),
+        : await this.options.store.read(identity.personId, signal),
     );
     this.checkOrganization(row, identity.organizationId);
     // A stopped instance can still have a pending stop receipt. Renew only

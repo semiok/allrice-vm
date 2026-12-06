@@ -295,7 +295,7 @@ export function createProductionAccountIdle(input: {
       const started = monotonic();
       const [scope, physical] = await Promise.all([
         input.account.read(personId),
-        input.store.read(personId),
+        input.store.read(personId, signal),
       ]);
       if (
         !scope ||

@@ -39,6 +39,7 @@ import {
   type withDEntryBusinessAuthority,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { z } from 'zod';
 import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
 import type { createAccountTaskRuntime } from '../account-task-runtime.js';
@@ -623,13 +624,19 @@ export function delegationStatus(
   signal: AbortSignal,
   forTeamReturn = false,
 ) {
-  return readAccountDelegationStatus(entry.host, context, id, signal, {
-    forTeamReturn,
-    assertCurrent: (active) => assertExact(entry, active, true),
-    readResult: (request, active) =>
-      call(entry, 'read-delegation-result', request, active, owner),
-    ...(!forTeamReturn && { cache: (entry.delegationResults ??= new Map()) }),
-  });
+  const read = () =>
+    readAccountDelegationStatus(entry.host, context, id, signal, {
+      forTeamReturn,
+      assertCurrent: (active) => assertExact(entry, active, true),
+      readResult: (request, active) =>
+        call(entry, 'read-delegation-result', request, active, owner),
+      ...(!forTeamReturn && { cache: (entry.delegationResults ??= new Map()) }),
+    });
+  // A return can inspect the whole team concurrently. Keep its original
+  // dedicated reads so one delivery cannot exhaust the short-read queue.
+  return forTeamReturn
+    ? PostgresPersonVmStore.withDedicatedReads(read)
+    : read();
 }
 
 export type AccountHostDelegate = ReturnType<typeof createAccountHostDelegate>;

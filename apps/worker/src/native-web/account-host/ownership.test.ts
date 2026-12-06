@@ -129,6 +129,85 @@ it('does not start a Host short read after cancellation races a busy VM read', a
   expect(readHost).not.toHaveBeenCalled();
 });
 
+it('revokes the default Guest proof while its shared VM reader is waiting', async () => {
+  const current = entry();
+  const started = deferred<AbortSignal>();
+  const finished = deferred<null>();
+  const readHost = vi.fn();
+  const native = createAccountHostNative(
+    {
+      vmStore: {
+        read(_personId: string, active: AbortSignal) {
+          started.resolve(active);
+          return finished.promise;
+        },
+      },
+      store: { read: readHost },
+    } as unknown as AccountHostInput,
+    new Map([[current.host.personId, current]]),
+  );
+  const caller = new AbortController();
+  const owner: Pick<NativeWebOwner, 'revoked' | 'readAccountControl'> = {
+    revoked: caller.signal,
+    async readAccountControl(_secret, _body, check, active) {
+      await check(active);
+      throw Error('Guest should not be reached');
+    },
+  };
+  const pending = native.call(
+    current,
+    'read-title',
+    {},
+    caller.signal,
+    owner as NativeWebOwner,
+  );
+  const reason = Error('Host generation retired');
+  try {
+    const active = await started.promise;
+    current.stop.abort(reason);
+    expect(active.reason).toBe(reason);
+    expect(caller.signal.aborted).toBe(false);
+    await expect(pending).rejects.toBe(reason);
+    expect(readHost).not.toHaveBeenCalled();
+  } finally {
+    finished.resolve(null);
+    caller.abort();
+    await pending.catch(() => {});
+  }
+});
+
+it('keeps a nested dedicated read owner active after its parent settles', async () => {
+  const personId = randomUUID();
+  const signal = new AbortController().signal;
+  const resume = deferred<void>();
+  let child!: Promise<void>;
+  await PostgresPersonVmStore.withDedicatedReads(async () => {
+    child = PostgresPersonVmStore.withDedicatedReads(async () => {
+      await resume.promise;
+      await PostgresPersonVmStore.withProofReadSignal(
+        personId,
+        signal,
+        async () => {
+          expect(
+            PostgresPersonVmStore.proofReadSignalFor(personId),
+          ).toBeUndefined();
+        },
+      );
+    });
+  });
+  resume.resolve();
+  await child;
+  await PostgresPersonVmStore.withProofReadSignal(
+    personId,
+    signal,
+    async () => {
+      expect(PostgresPersonVmStore.proofReadSignalFor(personId)?.aborted).toBe(
+        false,
+      );
+    },
+  );
+});
+
 it('cleans up just the old entry when its confirmed job join returns after replacement', async () => {
   const old = entry();
   const replacement = entry(old.host);
@@ -247,6 +326,49 @@ it.each([
     expect(dispatch).not.toHaveBeenCalled();
   },
 );
+
+it('keeps a reverse grant proof off the short-read queue during its Team preference write', async () => {
+  const current = entry();
+  const marker = { rootId: 'native-root' };
+  const writes = (current.teamPreferenceWrites = new Set([marker]));
+  const rejected = Error('stop after selecting the proof reader');
+  const dedicated: boolean[] = [];
+  const assertExact = vi.fn(async () => {
+    dedicated.push(PostgresPersonVmStore.usesDedicatedReads() === true);
+    throw rejected;
+  });
+  const service = createAccountHostReverseService(
+    new Map([[current.host.personId, current]]),
+    { assertExact },
+    vi.fn(),
+  );
+  const signal = new AbortController().signal;
+  async function grant(id: string, forExecution?: true) {
+    const request = new IncomingMessage(new Socket());
+    request.headers = { 'x-allrice-account-control': current.secret };
+    request.push(
+      JSON.stringify({
+        command: 'read-ant-collab-grant',
+        generation: current.host.generation,
+        args: { id, forExecution },
+      }),
+    );
+    request.push(null);
+    try {
+      await expect(service.resolve(request, current.host, signal)).rejects.toBe(
+        rejected,
+      );
+    } finally {
+      request.socket.destroy();
+    }
+  }
+  await grant(marker.rootId);
+  await grant('other-root');
+  await grant(marker.rootId, true);
+  writes.delete(marker);
+  await grant(marker.rootId);
+  expect(dedicated).toEqual([true, false, false, false]);
+});
 
 it('rejects a pooled model proof when the Host is revoked while the read is pending', async () => {
   const current = entry();

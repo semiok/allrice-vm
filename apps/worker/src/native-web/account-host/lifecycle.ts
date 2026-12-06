@@ -16,6 +16,7 @@ import {
 import {
   PersonVmAccountAttestationFailed,
   PersonVmError,
+  PostgresPersonVmStore,
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import { z } from 'zod';
@@ -129,7 +130,7 @@ export function createAccountHostLifecycle(
     active: AbortSignal,
   ) {
     const host = entry.host;
-    const exact = () => assertExact(entry, active, true);
+    const exact = () => native.assertOpening(entry, active);
     const owner = await openNativeWebOwner({
       account: true,
       retainedAccountJob: true,
@@ -170,7 +171,14 @@ export function createAccountHostLifecycle(
       throw error;
     });
     try {
-      const evidence = await call(entry, 'prove', {}, active, owner);
+      const evidence = await call(
+        entry,
+        'prove',
+        {},
+        active,
+        owner,
+        (checking) => native.assertOpening(entry, checking),
+      );
       if (!evidence || typeof evidence !== 'object' || !('host' in evidence))
         throw unavailable();
       if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
@@ -696,7 +704,10 @@ export function createAccountHostLifecycle(
       if (!entry || !owner || !sameDEntryAccountHost(entry.host, host))
         throw unavailable();
       const current = async (active: AbortSignal) => {
-        if (!frozen) return assertExact(entry, active);
+        if (!frozen)
+          return assertExact(entry, active, false, undefined, {
+            shortRead: true,
+          });
         owner.revoked.throwIfAborted();
         const [vm, row] = await Promise.all([
           input.vmStore.read(host.personId),
@@ -814,14 +825,35 @@ export function createAccountHostLifecycle(
       entry.tasks.revoked.throwIfAborted();
       return { ...entry.model, taskRuntimeRevoked: entry.tasks.revoked };
     }
+    const proof = { shortRead: true as const };
     for (;;) {
-      await assertExact(entry, active, true);
-      if (entry.failure || entry.owner?.revoked.aborted) throw denied();
-      const current = await input.store.read(binding.personId);
-      if (entry.model && current?.phase === 'running') {
-        const { guest, owner } = entry;
-        if (!guest || !owner) throw denied();
-        await assertExact(entry, active);
+      const current = await native.readExact(
+        entry,
+        active,
+        true,
+        undefined,
+        proof,
+      );
+      active.throwIfAborted();
+      if (
+        entries.get(binding.personId) !== entry ||
+        entry.failure ||
+        entry.owner?.revoked.aborted
+      )
+        throw denied();
+      if (entry.model && current.phase === 'running') {
+        // The Host query can race with a new physical lease. Recheck before
+        // starting the task observer or returning the usable model owner.
+        await assertExact(entry, active, false, undefined, proof);
+        const { model, guest, owner } = entry;
+        if (
+          !model ||
+          !guest ||
+          !owner ||
+          model.guest !== owner ||
+          entry.failure
+        )
+          throw denied();
         // A scheduled turn may reach the gateway without ever opening a
         // page. Its accepted task needs a live owner for terminal release.
         const { revoked: taskRuntimeRevoked } = taskRuntime(
@@ -830,7 +862,7 @@ export function createAccountHostLifecycle(
           owner,
         );
         taskRuntimeRevoked.throwIfAborted();
-        return { ...entry.model, taskRuntimeRevoked };
+        return { ...model, taskRuntimeRevoked };
       }
       await delay(25, undefined, { signal: active, ref: false });
     }
@@ -920,7 +952,7 @@ export function createAccountHostLifecycle(
     )
       return null;
     const ensure = (active: AbortSignal) =>
-      assertExact(entry, AbortSignal.any([active, owner.revoked]), true);
+      native.assertOpening(entry, AbortSignal.any([active, owner.revoked]));
     const teamBefore = await antActivity(
       entry,
       owner,
@@ -929,7 +961,7 @@ export function createAccountHostLifecycle(
       ensure,
     );
     if (teamBefore.busy) return null;
-    const native = await owner.readNativeActivity(
+    const activity = await owner.readNativeActivity(
       ensure,
       signal,
       prior.nativeSessionId,
@@ -942,8 +974,8 @@ export function createAccountHostLifecycle(
       ensure,
     );
     if (
-      !native.complete ||
-      native.work.size ||
+      !activity.complete ||
+      activity.work.size ||
       teamAfter.busy ||
       teamBefore.revision !== teamAfter.revision
     )
@@ -983,5 +1015,12 @@ export function createAccountHostLifecycle(
       );
   }
 
-  return { control, currentModel, runJournalOwners, recover, close };
+  return {
+    control,
+    currentModel,
+    runJournalOwners,
+    recover: (...args: Parameters<typeof recover>) =>
+      PostgresPersonVmStore.withDedicatedReads(() => recover(...args)),
+    close,
+  };
 }

@@ -804,8 +804,11 @@ suite('short reads on real PostgreSQL', () => {
   it.each(['caller cancellation', 'deadline'])(
     'joins injected transaction setup after %s and preserves the original pool',
     async (reason) => {
-      const proxy = await pauseStatement(fixtureUrl(), (sql) =>
-        sql.includes('set local statement_timeout'),
+      const proxy = await pauseStatement(
+        fixtureUrl(),
+        (sql) =>
+          sql.includes('pg_catalog.set_config(') &&
+          sql.includes("'statement_timeout'"),
       );
       const source = postgres(proxy.endpoint.href, { max: 1 });
       const caller = new AbortController();
@@ -1284,13 +1287,23 @@ suite('short reads on real PostgreSQL', () => {
       for (const name of [first, next]) {
         await admin`create schema ${admin(name)}`;
         await admin`create table ${admin(name)}.person_virtual_machines (
-          person_id uuid, gateway_ports integer[]
+          person_id uuid, gateway_ports integer[], last_activity_at timestamptz default now(),
+          lease_expires_at timestamptz, stopped_at timestamptz, idle_since timestamptz,
+          activity_observed_at timestamptz
         )`;
       }
       await expect(store.read(randomUUID(), signal)).resolves.toBeNull();
       await admin`drop schema ${admin(first)} cascade`;
       schema = next;
       await expect(store.read(randomUUID(), signal)).resolves.toBeNull();
+      const personId = randomUUID();
+      await admin`insert into ${admin(next)}.person_virtual_machines
+        (person_id, gateway_ports) values (${personId}, array[6123,6124])`;
+      await expect(
+        PostgresPersonVmStore.withDedicatedReads(() =>
+          store.read(personId, signal),
+        ),
+      ).resolves.toMatchObject({ gatewayPorts: [6123, 6124] });
     } finally {
       try {
         await admin`drop schema if exists ${admin(first)}, ${admin(next)} cascade`;
@@ -1817,6 +1830,428 @@ suite('short reads on real PostgreSQL', () => {
       }
     }
   });
+
+  it.each([undefined, 'read-write'] as const)(
+    'cancels a cold dedicated reader without detached discovery (target %s)',
+    async (target) => {
+      const expected = target
+        ? 'select pg_catalog.pg_is_in_recovery()'
+        : 'begin read only';
+      const proxy = await pauseStatement(fixtureUrl(), (sql) =>
+        [expected, 'pg_catalog.pg_type', 'show transaction_read_only'].some(
+          (query) => sql.includes(query),
+        ),
+      );
+      const source = postgres(proxy.endpoint.href, {
+        max: 1,
+        target_session_attrs: target,
+      });
+      const caller = new AbortController();
+      const cancelled = Error('quit while starting the dedicated reader');
+      const read = vi.fn(readOnlyProbe);
+      const outcome = PostgresPersonVmStore.readDedicatedSql(
+        source.options,
+        caller.signal,
+        read,
+      ).catch((error: unknown) => error);
+      try {
+        const firstStatement = await Promise.race([
+          proxy.statement,
+          outcome.then(() => {
+            throw Error('Dedicated reader stopped before its expected query');
+          }),
+        ]);
+        expect(firstStatement).toContain(expected);
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+        await proxy.released;
+        expect(proxy.accepted).toHaveBeenCalledOnce();
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        caller.abort(cancelled);
+        await Promise.all([outcome, source.end({ timeout: 0 }), proxy.close()]);
+      }
+    },
+    12_000,
+  );
+
+  it.each([undefined, 'read-write'] as const)(
+    'cancels a dedicated reader before its socket factory hands off the connection (target %s)',
+    async (target) => {
+      const url = fixtureUrl();
+      const source = postgres(url.href, { target_session_attrs: target });
+      const reached = deferred<Socket>();
+      const handoff = deferred();
+      let socket: Socket | undefined;
+      Reflect.set(source.options, 'socket', async () => {
+        socket = createConnection({
+          host: url.hostname,
+          port: Number(url.port),
+        });
+        await once(socket, 'connect');
+        reached.resolve(socket);
+        await handoff.promise;
+        return socket;
+      });
+      const caller = new AbortController();
+      const cancelled = Error('quit before handing off the dedicated socket');
+      const read = vi.fn(readOnlyProbe);
+      const outcome = PostgresPersonVmStore.readDedicatedSql(
+        source.options,
+        caller.signal,
+        read,
+      ).catch((error: unknown) => error);
+      try {
+        const raw = await Promise.race([
+          reached.promise,
+          outcome.then(() => {
+            throw Error('Dedicated reader stopped before the delegated dial');
+          }),
+        ]);
+        const closed = once(raw, 'close').then(() => 'closed');
+        caller.abort(cancelled);
+        await expect(
+          Promise.race([
+            outcome,
+            delay(1_500, 'waiting for handoff', { ref: false }),
+          ]),
+        ).resolves.toBe(cancelled);
+        handoff.resolve();
+        await expect(
+          Promise.race([
+            closed,
+            delay(1_500, 'still connected', { ref: false }),
+          ]),
+        ).resolves.toBe('closed');
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        caller.abort(cancelled);
+        handoff.resolve();
+        socket?.destroy();
+        await Promise.all([outcome, source.end({ timeout: 0 })]);
+      }
+    },
+  );
+
+  it.each([
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
+      extraStartup: {},
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: true,
+      extraStartup: {},
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
+      extraStartup: { options: '-c idle_session_timeout=0.001min' },
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
+      extraStartup: { options: '-c idle_session_timeout=0x0.0p1024ms' },
+    },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.set_config(',
+      forwarded: false,
+      extraStartup: { idle_session_timeout: 6000, IDLE_SESSION_TIMEOUT: '0' },
+    },
+    { target: undefined, statement: 'begin read only', forwarded: false },
+    { target: 'read-write', statement: 'begin read only', forwarded: false },
+    { target: 'read-write', statement: 'begin read only', forwarded: true },
+    {
+      target: 'read-write',
+      statement: 'pg_catalog.pg_is_in_recovery()',
+      forwarded: false,
+    },
+  ] as const)(
+    'tries the next dedicated endpoint after $statement stalls (target $target, forwarded $forwarded)',
+    async (probe) => {
+      const { target, statement, forwarded } = probe;
+      const url = fixtureUrl();
+      const application = 'dedicated_read_' + randomUUID().replaceAll('-', '');
+      const proxy = await pauseStatement(
+        url,
+        (sql) => sql.includes(statement),
+        {
+          keepUpstream: true,
+          forwardStatement: forwarded,
+        },
+      );
+      const source = postgres(
+        proxy.endpoint.href.replace(
+          `@${proxy.endpoint.host}/`,
+          `@${proxy.endpoint.host},${url.host}/`,
+        ),
+        {
+          target_session_attrs: target,
+          connection: {
+            application_name: application,
+            options:
+              '-c idle_session_timeout=0 -c idle_in_transaction_session_timeout=0 -c transaction_timeout=0',
+            ...('extraStartup' in probe && probe.extraStartup),
+          },
+        },
+      );
+      const admin = postgres(url.href, { max: 1 });
+      const caller = new AbortController();
+      const read = vi.fn(readOnlyProbe);
+      const outcome = PostgresPersonVmStore.readDedicatedSql(
+        source.options,
+        caller.signal,
+        read,
+      );
+      try {
+        const firstStatement = await Promise.race([proxy.statement, outcome]);
+        expect(firstStatement).toContain(statement);
+        const [original] = await admin`select pid from pg_stat_activity
+          where application_name = ${application}`;
+        expect(original?.pid).toBeTypeOf('number');
+        await expect(outcome).resolves.toEqual({ ready: 1, mode: 'on' });
+        await proxy.released;
+        await vi.waitFor(
+          async () => {
+            await expect(admin`select pid from pg_stat_activity
+            where application_name = ${application} and pid = ${original!.pid}`).resolves.toHaveLength(
+              0,
+            );
+          },
+          { timeout: 4_800 },
+        );
+        expect(proxy.accepted).toHaveBeenCalledOnce();
+        expect(read).toHaveBeenCalledOnce();
+      } finally {
+        caller.abort();
+        await Promise.allSettled([
+          outcome,
+          source.end({ timeout: 0 }),
+          admin.end({ timeout: 0 }),
+          proxy.close(),
+        ]);
+      }
+    },
+    12_000,
+  );
+
+  it('reaps a dedicated read behind a stalled rollback while preserving a stricter database timeout', async () => {
+    const url = fixtureUrl();
+    const admin = postgres(url.href, { max: 1 });
+    const name = 'dedicated_read_' + randomUUID().replaceAll('-', '');
+    try {
+      await admin`create database ${admin(name)} template template0`;
+      await admin`alter database ${admin(name)} set transaction_timeout = '500ms'`;
+      url.pathname = '/' + name;
+      const proxy = await pauseStatement(url, (sql) => sql === 'rollback', {
+        keepUpstream: true,
+      });
+      const source = postgres(proxy.endpoint.href, {
+        target_session_attrs: 'read-write',
+        connection: { options: '-c idle_session_timeout=1.5s' },
+      });
+      const caller = new AbortController();
+      const cancelled = Error('withdraw while the proxy holds ROLLBACK');
+      type Settings = {
+        pid: number;
+        lifetime: string;
+        idle_tx: string;
+        idle_session: string;
+      };
+      const observed: { settings?: Settings } = {};
+      const outcome = PostgresPersonVmStore.readDedicatedSql(
+        source.options,
+        caller.signal,
+        async (tx) => {
+          const [settings] = await tx<
+            Settings[]
+          >`select pg_catalog.pg_backend_pid() as pid,
+            current_setting('transaction_timeout') as lifetime,
+            current_setting('idle_in_transaction_session_timeout') as idle_tx,
+            current_setting('idle_session_timeout') as idle_session`;
+          observed.settings = settings;
+          await tx`select 1 / 0`;
+        },
+      ).catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          proxy.statement,
+          outcome.then((error) => {
+            throw Error('Reader stopped before ROLLBACK', { cause: error });
+          }),
+        ]);
+        expect(observed.settings).toMatchObject({
+          lifetime: '500ms',
+          idle_tx: '499ms',
+          idle_session: '1500ms',
+        });
+        const pid = observed.settings!.pid;
+        caller.abort(cancelled);
+        await expect(outcome).resolves.toBe(cancelled);
+        await proxy.released;
+        await vi.waitFor(
+          async () => {
+            await expect(admin`select pid from pg_stat_activity
+            where datname = ${name} and pid = ${pid}`).resolves.toHaveLength(0);
+          },
+          { timeout: 2_000 },
+        );
+      } finally {
+        caller.abort(cancelled);
+        await Promise.all([outcome, source.end({ timeout: 0 }), proxy.close()]);
+      }
+    } finally {
+      try {
+        await admin`drop database if exists ${admin(name)} with (force)`;
+      } finally {
+        await admin.end({ timeout: 0 });
+      }
+    }
+  }, 12_000);
+
+  it('keeps the same strict startup idle timeout as PostgreSQL at a hex rounding boundary', async () => {
+    const url = fixtureUrl();
+    const value = '0x1.0000000000000fp-1';
+    const reference = postgres(url.href, { max: 1 });
+    try {
+      await expect(
+        reference.begin('read only', async (tx) => {
+          const [row] = await tx<{ timeout: string }[]>`
+            select pg_catalog.set_config('idle_session_timeout', ${value}, true) as timeout
+          `;
+          return row!.timeout;
+        }),
+      ).resolves.toBe('1ms');
+    } finally {
+      await reference.end({ timeout: 0 });
+    }
+    const source = postgres(url.href, {
+      target_session_attrs: 'read-write',
+      connection: { options: `-c idle_session_timeout=${value}` },
+    });
+
+    const caller = new AbortController();
+    const cancelled = Error('finish before the one-millisecond idle budget');
+    const inspect = vi.fn((options: typeof source.options) => {
+      caller.abort(cancelled);
+      return options.connection.idle_session_timeout;
+    });
+    Reflect.set(source.options, 'socket', (options: typeof source.options) => {
+      inspect(options);
+      throw cancelled;
+    });
+    const read = vi.fn(readOnlyProbe);
+    // Compare the actual startup parameter with PostgreSQL's interpretation
+    // without a wall-clock race against a one-millisecond idle socket.
+    try {
+      await expect(
+        PostgresPersonVmStore.readDedicatedSql(
+          source.options,
+          caller.signal,
+          read,
+        ),
+      ).rejects.toBe(cancelled);
+      expect(inspect).toHaveReturnedWith(1);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      await source.end({ timeout: 0 });
+    }
+  });
+
+  it('tries each verified primary when a dedicated prefer-standby reader falls back', async () => {
+    const url = fixtureUrl();
+    const proxy = await pauseStatement(url, () => false);
+    const first = Number(proxy.endpoint.port);
+    const second = Number(url.port);
+    const source = postgres(
+      proxy.endpoint.href.replace(
+        `@${proxy.endpoint.host}/`,
+        `@${proxy.endpoint.host},${url.host}/`,
+      ),
+      { target_session_attrs: 'prefer-standby' },
+    );
+    const ports: number[] = [];
+    Reflect.set(
+      source.options,
+      'socket',
+      async (options: typeof source.options) => {
+        const port = options.port[0]!;
+        ports.push(port);
+        if (port === first && ports.length > 1)
+          throw Object.assign(Error('Fixture first primary has gone away'), {
+            code: 'ECONNREFUSED',
+          });
+        const socket = createConnection({ host: options.host[0]!, port });
+        await once(socket, 'connect');
+        return socket;
+      },
+    );
+    const read = vi.fn(readOnlyProbe);
+    try {
+      await expect(
+        PostgresPersonVmStore.readDedicatedSql(
+          source.options,
+          new AbortController().signal,
+          read,
+        ),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+      expect(ports).toEqual([first, second, first, second]);
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      await Promise.all([source.end({ timeout: 0 }), proxy.close()]);
+    }
+  });
+
+  it.each([
+    {
+      connection: { lock_timeout: 100, statement_timeout: 1500 },
+      lock: 100,
+      statement: 1500,
+    },
+    {
+      connection: { options: '-c lock_timeout=0.1s -c statement_timeout=1.5s' },
+      lock: 100,
+      statement: 1500,
+    },
+    {
+      connection: { lock_timeout: 0, statement_timeout: 6000 },
+      lock: 500,
+      statement: 3000,
+    },
+    { connection: {}, lock: 500, statement: 3000 },
+  ])(
+    'preserves effective PostgreSQL timeouts of $lock ms and $statement ms in dedicated and pooled reads',
+    async ({ connection, lock, statement }) => {
+      const source = postgres(fixtureUrl().href, {
+        target_session_attrs: 'read-write',
+        connection,
+      });
+      try {
+        const signal = new AbortController().signal;
+        const read = async (tx: TransactionSql) =>
+          tx`select name, setting::integer as ms from pg_catalog.pg_settings
+            where name in ('lock_timeout', 'statement_timeout') order by name`;
+        const timeouts = [
+          { name: 'lock_timeout', ms: lock },
+          { name: 'statement_timeout', ms: statement },
+        ];
+        await expect(
+          PostgresPersonVmStore.readDedicatedSql(source.options, signal, read),
+        ).resolves.toEqual(timeouts);
+        await expect(
+          withDatabaseShortRead(signal, read, source),
+        ).resolves.toEqual(timeouts);
+      } finally {
+        await source.end({ timeout: 0 });
+      }
+    },
+  );
 
   it.each([false, true])(
     'joins legacy reader with custom socket=%s while BEGIN is silent',

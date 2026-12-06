@@ -4,7 +4,10 @@ import {
   requireDEntryNativeIdentity,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import type { PersonVmManagedJob } from '@allrice/person-vm';
+import {
+  PostgresPersonVmStore,
+  type PersonVmManagedJob,
+} from '@allrice/person-vm';
 import { z } from 'zod';
 import type { StageAAccountGuestControl } from '../account-runtime.js';
 import type { NativeWebOwner } from '../owner.js';
@@ -121,13 +124,12 @@ export function createAccountHostInbox(
           if (!profile) throw denied();
           active.throwIfAborted();
           const workspace = nativeId.parse(
-            await invoke(
-              'workspace-enroll',
-              {
-                employeeInstanceId,
-                workspaceId,
-              },
-              active,
+            await PostgresPersonVmStore.withDedicatedReads(() =>
+              invoke(
+                'workspace-enroll',
+                { employeeInstanceId, workspaceId },
+                active,
+              ),
             ),
           );
           active.throwIfAborted();

@@ -15,16 +15,18 @@ const activityRead = new AsyncLocalStorage<{
   pending: Promise<unknown>[];
 }>();
 
-export async function sampleAccountUpgrade<T>(
+export function sampleAccountUpgrade<T>(
   signal: AbortSignal,
   run: () => Promise<T>,
 ) {
-  const pending: Promise<unknown>[] = [];
-  try {
-    return await activityRead.run({ signal, pending }, run);
-  } finally {
-    await Promise.allSettled(pending);
-  }
+  return PostgresPersonVmStore.withDedicatedReads(async () => {
+    const pending: Promise<unknown>[] = [];
+    try {
+      return await activityRead.run({ signal, pending }, run);
+    } finally {
+      await Promise.allSettled(pending);
+    }
+  });
 }
 
 export async function withAccountUpgradeDatabase<T>(
@@ -93,6 +95,22 @@ export function createAccountUpgradeReaders(
         return read(
           () => account.read(personId),
           (sql) => createDEntryAccountHostStore(sql).read(personId),
+        );
+      },
+      async withDedicatedRead<T>(
+        signal: AbortSignal,
+        check: (tx: BusinessTransaction) => Promise<T>,
+      ) {
+        const find = (sql: Sql) =>
+          sql.begin('read only', async (tx) => ({ value: await check(tx) }));
+        return read(
+          () =>
+            PostgresPersonVmStore.readDedicatedSql(
+              database.options,
+              signal,
+              check,
+            ),
+          async (sql) => (await find(sql)).value,
         );
       },
     },
