@@ -2,6 +2,7 @@
 import { createRoot } from 'react-dom/client';
 import { useCallback, useRef, useState } from 'react';
 import {
+  createEmployeeMemoryDrafts,
   EmployeeMemorySidebar,
   type MemorySidebarDetail,
   type MemorySidebarInput,
@@ -11,6 +12,7 @@ import { EmployeeMemoryManager } from '../app/chatflow/employee-memory-manager';
 import {
   MemoryAccessLost,
   type MemorySourceRead,
+  type MemoryWriteStore,
 } from '../lib/memory/employee-memory-client';
 import { setAppearance } from '../lib/theme/appearance';
 import '../app/dsh-upstream/design-platform.css';
@@ -248,6 +250,101 @@ if (query.has('manager-source-denied')) {
         : { schemaVersion: 2, memory },
     );
 }
+function ManagerReceiptFixture() {
+  const [drafts] = useState(createEmployeeMemoryDrafts);
+  const [writes] = useState<MemoryWriteStore>(() => new Map());
+  const [owner] = useState(() => new AbortController());
+  const [view, setView] = useState(() => ({
+    key: 0,
+    controller: new AbortController(),
+  }));
+  const [count, setCount] = useState(0);
+  const workspaceId = '00000000-0000-4000-8000-000000000001';
+  const instanceId = '00000000-0000-4000-8000-000000000002';
+  const [http] = useState(() => {
+    const first = {
+      ...initial[1]!,
+      id: '00000000-0000-4000-8000-000000000003',
+    };
+    const active = [first];
+    let release = () => {};
+    let denied = false;
+    window.fetch = async (input, init) => {
+      if (init?.method === 'POST') {
+        setCount((value) => value + 1);
+        await new Promise<void>((done) => (release = done));
+        if (query.get('manager-late') === 'deny') {
+          denied = true;
+          return new Response(null, { status: 403 });
+        }
+        const pair = JSON.parse(String(init.body)) as MemorySidebarInput;
+        const memory = {
+          ...first,
+          id: '00000000-0000-4000-8000-000000000004',
+          summary: pair.summary,
+          details: pair.details,
+          hasDetails: pair.details !== null,
+        };
+        active.push(memory);
+        return Response.json(
+          {
+            schemaVersion: 2,
+            memory,
+            counts: { active: active.length, pending: 0, maxActive: 100 },
+          },
+          { status: 201 },
+        );
+      }
+      if (denied) return new Response(null, { status: 403 });
+      if (!String(input).includes('/manage?'))
+        return Response.json({ schemaVersion: 2, memory: first });
+      return Response.json({
+        schemaVersion: 2,
+        workspaceId,
+        instanceId,
+        active: active.map((row) => ({ ...row, details: undefined })),
+        pending: [],
+        counts: { active: active.length, pending: 0, maxActive: 100 },
+      });
+    };
+    return { release: () => release() };
+  });
+  return (
+    <>
+      <button
+        id="switch-memory-session"
+        onClick={() => {
+          view.controller.abort();
+          setView({ key: view.key + 1, controller: new AbortController() });
+        }}
+      >
+        切换会话
+      </button>
+      <button id="release-memory-write" onClick={http.release}>
+        释放回执
+      </button>
+      <output aria-label="写请求次数">{count}</output>
+      <EmployeeMemoryManager
+        key={view.key}
+        scopeId="synthetic-owner"
+        workspaceId={workspaceId}
+        instanceId={instanceId}
+        headers={{}}
+        drafts={drafts}
+        writes={writes}
+        ownerSignal={owner.signal}
+        lifetimeSignal={view.controller.signal}
+        employeeName="Rice"
+      />
+    </>
+  );
+}
 createRoot(document.getElementById('root')!).render(
-  query.has('manager-source-denied') ? <ManagerSourceFixture /> : <Fixture />,
+  query.has('manager-source-denied') ? (
+    <ManagerSourceFixture />
+  ) : query.has('manager-late') ? (
+    <ManagerReceiptFixture />
+  ) : (
+    <Fixture />
+  ),
 );

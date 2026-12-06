@@ -932,32 +932,20 @@ suite('U1 employee details personal-memory entry', () => {
           name: '删除',
           exact: true,
         });
+        const modal = await detail.elementHandle();
+        const layerCount = await f.page.locator('[role="dialog"]').count();
         await deleteButton.click();
-        const confirmation = f.page.getByRole('dialog', {
-          name: '确认删除这条记忆？',
-          exact: true,
-        });
+        const confirmation = detail.filter({ hasText: '确认删除这条记忆？' });
         await confirmation.waitFor();
-        expect(await detail.locator('..').getAttribute('aria-hidden')).toBe(
-          'true',
+        expect(await f.page.locator('[role="dialog"]').count()).toBe(
+          layerCount,
         );
-        expect(
-          await detail
-            .locator('..')
-            .evaluate((node) => node instanceof HTMLElement && node.inert),
-        ).toBe(true);
+        expect(await modal?.evaluate((node) => node.isConnected)).toBe(true);
         await confirmation
           .getByRole('button', { name: '取消', exact: true })
           .click();
         await confirmation.waitFor({ state: 'detached' });
-        expect(
-          await detail.locator('..').getAttribute('aria-hidden'),
-        ).toBeNull();
-        expect(
-          await detail
-            .locator('..')
-            .evaluate((node) => node instanceof HTMLElement && node.inert),
-        ).toBe(false);
+        expect(await modal?.evaluate((node) => node.isConnected)).toBe(true);
         expect(
           await deleteButton.evaluate(
             (node) => node === document.activeElement,
