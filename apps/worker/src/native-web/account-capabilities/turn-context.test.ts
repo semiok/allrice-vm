@@ -1,9 +1,10 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { expect, it, vi } from 'vitest';
 import { createGuestTurnContext } from './turn-context.js';
-import type {
-  AccountTurnDispatch,
-  AccountTurnPrep,
+import {
+  accountLegacyTurnProtocol,
+  type AccountTurnDispatch,
+  type AccountTurnPrep,
 } from './turn-context-wire.js';
 
 function fixture() {
@@ -201,10 +202,10 @@ it.each(['prep', 'dispatch'] as const)(
     const owner = new AbortController();
     const reason = Error('owner retired after the response');
     const reader = phase === 'prep' ? f.readPrep : f.readDispatch;
-    let deliver!: (value: AccountTurnPrep) => void;
+    let deliver!: (value: AccountTurnDispatch) => void;
     reader.mockImplementationOnce(
       () =>
-        new Promise<AccountTurnPrep>((resolve) => {
+        new Promise<AccountTurnDispatch>((resolve) => {
           deliver = resolve;
         }),
     );
@@ -220,7 +221,7 @@ it.each(['prep', 'dispatch'] as const)(
             owner.signal,
           );
     await vi.waitFor(() => expect(reader).toHaveBeenCalledOnce());
-    deliver(f.value);
+    deliver({ ...f.value, modelRoute: f.value.modelRoute ?? null });
     owner.abort(reason);
     await expect(pending).rejects.toBe(reason);
     expect(publish).not.toHaveBeenCalled();
@@ -305,4 +306,35 @@ it('refuses to reuse assembly evidence when the same object is assigned a differ
     }),
   ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
   expect(f.authority.prepFor(f.context)).toBeUndefined();
+});
+
+it('limits an older Worker observation to the root that made it', async () => {
+  const f = fixture();
+  const other = { session: { id: 'other' } } as Agent;
+  const otherSignal = new AbortController().signal;
+  const legacy = vi.fn(async () => ({
+    ...f.value.sessionBinding.binding,
+    nativeSessionId: 'other',
+  }));
+  const authority = createGuestTurnContext({
+    lifetime: f.lifetime.signal,
+    eligible: () => true,
+    assertBinding: vi.fn(),
+    readPrep: async (id) =>
+      id === 'other' ? accountLegacyTurnProtocol : f.value,
+    readDispatch: f.readDispatch,
+    readLegacyBinding: legacy,
+  });
+  const configure = async () => 'configured';
+  const finish = vi.fn();
+  await authority.withPrep(f.context, configure);
+  await authority.withPrep(
+    { agent: other, scope: other, signal: otherSignal },
+    configure,
+  );
+  await authority.withDispatch(f.agent, f.turn.signal, configure, finish);
+  expect(f.readDispatch).toHaveBeenCalledOnce();
+  await authority.withDispatch(other, otherSignal, configure, finish);
+  expect(f.readDispatch).toHaveBeenCalledOnce();
+  expect(legacy).toHaveBeenCalledWith('other', expect.any(AbortSignal));
 });

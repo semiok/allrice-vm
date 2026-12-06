@@ -25,6 +25,7 @@ import { nativeDelegationIssuer } from './native-proof.js';
 import { accountModelReadTimeoutMs } from './model-wire.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import {
+  accountLegacyTurnProtocol,
   accountTurnContextReceipts,
   accountTurnModelPhaseHeader,
   accountTurnPrepFallback,
@@ -97,13 +98,12 @@ export function createAccountGuestTurnReader(
 ) {
   const receipts = accountTurnContextReceipts(z);
   const model = config.modelSelection === true;
-  let legacyProtocol = false;
   async function read<T>(
     command: 'read-turn-prep' | 'read-turn-dispatch',
     args: { id: string; brandMedia?: boolean },
     caller: AbortSignal,
     schema: Zod.ZodType<T>,
-  ) {
+  ): Promise<T | typeof accountLegacyTurnProtocol | undefined> {
     const preparing = command === 'read-turn-prep';
     const dynamicDispatch = model && !preparing;
     const deadline =
@@ -122,7 +122,6 @@ export function createAccountGuestTurnReader(
           active,
         );
         if (response.ok) {
-          if (command === 'read-turn-prep') legacyProtocol = false;
           const phase = response.headers.get(accountTurnModelPhaseHeader);
           const elapsed =
             phase !== null && /^\d+$/u.test(phase) ? Number(phase) : Number.NaN;
@@ -177,10 +176,8 @@ export function createAccountGuestTurnReader(
           response.status === 503 &&
           response.headers.get('x-allrice-account-retry') ===
             accountTurnPrepFallback
-        ) {
-          legacyProtocol = false;
+        )
           return undefined;
-        }
         if (response.status === 502 && !dynamicDispatch) {
           if (!retried) {
             retried = true;
@@ -188,8 +185,7 @@ export function createAccountGuestTurnReader(
           }
           // Only prep detects a retained Guest's older Worker. Dispatch
           // never interprets an ambiguous failure as a new selection budget.
-          if (command === 'read-turn-prep') legacyProtocol = true;
-          return undefined;
+          return preparing ? accountLegacyTurnProtocol : undefined;
         }
         if (response.status >= 500)
           throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
@@ -212,13 +208,14 @@ export function createAccountGuestTurnReader(
     },
     async readDispatch(id: string, active: AbortSignal) {
       active.throwIfAborted();
-      if (legacyProtocol) return;
       const value = await read(
         'read-turn-dispatch',
         { id },
         active,
         receipts.dispatchReply,
       );
+      if (value === accountLegacyTurnProtocol)
+        throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
       if (value && 'failure' in value)
         throw Error(
           value.failure === 'denied'

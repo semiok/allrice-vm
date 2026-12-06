@@ -3,6 +3,7 @@ import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import { accountSelectedModelReceipt } from './model-wire.js';
 import { dEntryEmployeeSessionSchemas } from './session-binding-wire.js';
 
+export const accountLegacyTurnProtocol = Symbol('account legacy turn protocol');
 export const accountTurnPrepFallback = 'turn-prep-fallback';
 export const accountTurnModelPhaseHeader = 'x-allrice-account-turn-model-phase';
 
@@ -24,12 +25,12 @@ export function accountTurnContextCommands(z: typeof Zod) {
 
 export function accountTurnContextReceipts(z: typeof Zod) {
   const { binding } = dEntryEmployeeSessionSchemas(z);
+  const sessionBinding = z.strictObject({
+    binding: binding.extend({ parentNativeSessionId: z.null() }),
+    peerEmployeeIds: z.array(z.uuid()),
+  });
   const dispatch = z.strictObject({
-    sessionBinding: z.strictObject({
-      binding: binding.extend({ parentNativeSessionId: z.null() }),
-      peerEmployeeIds: z.array(z.uuid()),
-      vocational: z.array(z.string()).optional(),
-    }),
+    sessionBinding,
     modelRoute: accountSelectedModelReceipt(z).nullable(),
   });
   return {
@@ -39,6 +40,9 @@ export function accountTurnContextReceipts(z: typeof Zod) {
       z.strictObject({ failure: z.enum(['denied', 'unavailable']) }),
     ]),
     prep: dispatch.extend({
+      sessionBinding: sessionBinding.extend({
+        vocational: z.array(z.string()).optional(),
+      }),
       brandMediaGrant: accountBrandMediaGrantReceipt(z).nullable(),
       modelRoute: dispatch.shape.modelRoute.optional(),
     }),

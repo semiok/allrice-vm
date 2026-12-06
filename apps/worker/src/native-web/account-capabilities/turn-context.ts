@@ -1,9 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type {
-  AccountTurnDispatch,
-  AccountTurnPrep,
+import {
+  accountLegacyTurnProtocol,
+  type AccountTurnDispatch,
+  type AccountTurnPrep,
 } from './turn-context-wire.js';
 
 type Assembly = { agent?: Agent; scope?: unknown; signal?: AbortSignal };
@@ -24,7 +25,7 @@ export function createGuestTurnContext(input: {
   readPrep(
     id: string,
     active: AbortSignal,
-  ): Promise<AccountTurnPrep | undefined>;
+  ): Promise<AccountTurnPrep | typeof accountLegacyTurnProtocol | undefined>;
   readDispatch(
     id: string,
     active: AbortSignal,
@@ -32,6 +33,10 @@ export function createGuestTurnContext(input: {
   readLegacyBinding(id: string, active: AbortSignal): Promise<Binding | null>;
 }) {
   const prep = new WeakMap<Assembly, Preparation>();
+  const legacyTurns = new WeakMap<
+    AbortSignal,
+    Pick<Turn, 'agent' | 'session'>
+  >();
   const dispatch = new AsyncLocalStorage<Dispatch>();
 
   function assertTurn(turn: Turn) {
@@ -75,8 +80,12 @@ export function createGuestTurnContext(input: {
         return assemble(enclosing.value?.modelRoute);
       }
       const turn = begin(agent, signal, owner);
-      const value = await input.readPrep(turn.session.id, turn.active);
+      const receipt = await input.readPrep(turn.session.id, turn.active);
       assertAssembly(turn, context);
+      const legacy = receipt === accountLegacyTurnProtocol;
+      const value = legacy ? undefined : receipt;
+      if (legacy) legacyTurns.set(signal, { agent, session: turn.session });
+      else legacyTurns.delete(signal);
       if (value) input.assertBinding(agent, value.sessionBinding.binding);
       prep.set(context, { ...turn, value });
       try {
@@ -123,7 +132,11 @@ export function createGuestTurnContext(input: {
       // DSH publishes the request header after this waterfall returns.
       // Complete binding and model authorization after inner configuration.
       assertTurn(turn);
-      const outcome = await input.readDispatch(turn.session.id, turn.active);
+      const legacy = legacyTurns.get(signal);
+      const outcome =
+        legacy?.agent === agent && legacy.session === turn.session
+          ? undefined
+          : await input.readDispatch(turn.session.id, turn.active);
       assertTurn(turn);
       const binding = outcome
         ? outcome.sessionBinding.binding

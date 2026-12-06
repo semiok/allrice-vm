@@ -308,10 +308,17 @@ export async function openBrandMediaControlFixture(
           signal: active,
         },
       );
-      const phase = upstream.headers.get(accountTurnModelPhaseHeader);
+      const transportHeaders = Object.fromEntries(
+        [accountTurnModelPhaseHeader, 'x-allrice-account-retry'].flatMap(
+          (name) => {
+            const value = upstream.headers.get(name);
+            return value === null ? [] : [[name, value]];
+          },
+        ),
+      );
       const body = Buffer.from(await upstream.arrayBuffer());
       response.writeHead(upstream.status, {
-        ...(phase !== null && { [accountTurnModelPhaseHeader]: phase }),
+        ...transportHeaders,
         'content-type':
           upstream.headers.get('content-type') ?? 'application/json',
       });

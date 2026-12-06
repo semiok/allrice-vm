@@ -30,6 +30,7 @@ import {
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
 import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
+import { accountLegacyTurnProtocol } from './account-capabilities/turn-context-wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
@@ -311,7 +312,7 @@ it('bounds a slow prep receipt after the independent Host projection wait', asyn
   }
 });
 
-it('detects older Worker support during prep before legacy dynamic dispatch', async () => {
+it('identifies an older Worker during prep without retrying a dynamic dispatch failure', async () => {
   const send = vi.spyOn(globalThis, 'fetch');
   const signal = new AbortController().signal;
   const reader = createAccountGuestTurnReader(
@@ -322,28 +323,15 @@ it('detects older Worker support during prep before legacy dynamic dispatch', as
     send
       .mockResolvedValueOnce(new Response(null, { status: 502 }))
       .mockResolvedValueOnce(new Response(null, { status: 502 }));
-    await expect(
-      reader.readPrep('session', signal, true),
-    ).resolves.toBeUndefined();
-    await expect(
-      reader.readDispatch('session', signal),
-    ).resolves.toBeUndefined();
-    expect(send).toHaveBeenCalledTimes(2);
-    send
-      .mockResolvedValueOnce(
-        new Response(null, {
-          status: 503,
-          headers: { 'x-allrice-account-retry': 'turn-prep-fallback' },
-        }),
-      )
-      .mockResolvedValueOnce(new Response(null, { status: 403 }));
-    await expect(
-      reader.readPrep('session', signal, true),
-    ).resolves.toBeUndefined();
-    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    await expect(reader.readPrep('session', signal, true)).resolves.toBe(
+      accountLegacyTurnProtocol,
     );
-    expect(send).toHaveBeenCalledTimes(4);
+    expect(send).toHaveBeenCalledTimes(2);
+    send.mockResolvedValueOnce(new Response(null, { status: 502 }));
+    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+    );
+    expect(send).toHaveBeenCalledTimes(3);
   } finally {
     send.mockRestore();
   }
