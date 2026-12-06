@@ -20,7 +20,7 @@ import {
   type DEntryTeamReturn,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
-import { PersonVmError } from '@allrice/person-vm';
+import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
@@ -153,7 +153,10 @@ export function createAccountTaskRuntime(input: {
   ): Promise<DEntryEmployeeSessionBinding>;
 }) {
   const closing = new AbortController();
-  const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const lifetime = createLinkedAbortSignal([
+    input.lifetime,
+    closing.signal,
+  ]).signal;
   const queue = createDEntryTaskQueue(undefined, input.store, {
     requireCutover: true,
   });
@@ -501,10 +504,10 @@ export function createAccountTaskRuntime(input: {
         for (const delivery of ready) {
           lifetime.throwIfAborted();
           try {
-            const signal = AbortSignal.any([
-              lifetime,
-              AbortSignal.timeout(10_000),
-            ]);
+            using signalLink = createLinkedAbortSignal([lifetime], {
+              timeoutMs: 10_000,
+            });
+            const signal = signalLink.signal;
             const result = await resolveTeamReturn(delivery, signal);
             if (result)
               await queue.enqueueTeamReturn(
@@ -541,7 +544,7 @@ export function createAccountTaskRuntime(input: {
     business,
     finish: (...args: Parameters<typeof dispatcher.finish>) =>
       write(() => dispatcher.finish(...args)),
-    enqueueDelegation(
+    async enqueueDelegation(
       sessionId: string,
       command: DEntryTaskEnqueue,
       signal: AbortSignal,
@@ -551,15 +554,20 @@ export function createAccountTaskRuntime(input: {
         >[4]
       >,
     ) {
-      return queue.enqueueDelegation(
+      using active = createLinkedAbortSignal([signal, lifetime]);
+      return await queue.enqueueDelegation(
         input.host,
         address(sessionId),
         command,
-        AbortSignal.any([signal, lifetime]),
+        active.signal,
         authorizeIssuer,
       );
     },
-    async close(signal = AbortSignal.timeout(10_000)) {
+    async close(caller?: AbortSignal) {
+      using cleanup = caller
+        ? undefined
+        : createLinkedAbortSignal([], { timeoutMs: 10_000 });
+      const signal = caller ?? cleanup!.signal;
       closing.abort();
       releaseFeed[Symbol.dispose]();
       // Join the revoked dispatcher and observers before disposal.
@@ -587,13 +595,14 @@ export function createAccountTaskRuntime(input: {
         throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
       }
     },
-    enqueueSchedule(
+    async enqueueSchedule(
       sessionId: string,
       command: DEntryTaskEnqueue,
       signal: AbortSignal,
     ) {
-      const active = AbortSignal.any([signal, lifetime]);
-      return queue.enqueueSchedule(
+      using operation = createLinkedAbortSignal([signal, lifetime]);
+      const active = operation.signal;
+      return await queue.enqueueSchedule(
         address(sessionId),
         command,
         (tx, binding, occurrenceId) =>
@@ -611,7 +620,8 @@ export function createAccountTaskRuntime(input: {
       envelope: string,
       signal: AbortSignal,
     ) {
-      const active = AbortSignal.any([signal, lifetime]);
+      using activeLink = createLinkedAbortSignal([signal, lifetime]);
+      const active = activeLink.signal;
       const message = clientRequestSchema.parse(JSON.parse(envelope));
       if (message.method !== 'session/prompt') throw denied();
       const invocation = parseDEntryNativeInvocation(

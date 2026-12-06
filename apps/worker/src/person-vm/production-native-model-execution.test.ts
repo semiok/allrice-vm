@@ -351,12 +351,17 @@ async function setup(
   const bindReference = vi.fn();
   const current = createProductionPersonVmAuthority(lifetime.signal);
   const reserveNativeModelCall = vi.fn();
-  const issueCall = vi.fn(() => 'recovered-reference');
+  const issueCall = vi.fn<Parameters<Attach>[1]['issueCall']>(
+    async () => 'recovered-reference',
+  );
+  const joinedIssue = vi.fn(async () => {});
   const issueReference: NonNullable<
     Parameters<Attach>[0]['issueReference']
   > = async (call, active, issue) => {
     await current.authority.authorize(call.context, 'read', active);
-    return issue(active);
+    const reference = await issue(active);
+    await joinedIssue();
+    return reference;
   };
   const attached = await createProductionNativeModelExecution(
     undefined,
@@ -399,6 +404,7 @@ async function setup(
     bindReference,
     current,
     issueCall,
+    joinedIssue,
     reserveNativeModelCall,
     bindWebSearch,
     observeNativeSearchCallFor,
@@ -459,9 +465,14 @@ async function setup(
   };
 }
 
-it.each(['resume', 'resumed child', 'scheduled child'] as const)(
-  'admits %s from the account Host without an in-memory prompt or a refreshed login',
-  async (source) => {
+it.each([
+  ['resume', false],
+  ['resumed child', false],
+  ['scheduled child', false],
+  ['resume', true],
+] as const)(
+  'handles %s from a retained account Host (issuance join fails: %s)',
+  async (source, failsAfterIssue) => {
     const child = source !== 'resume';
     const revoke = new AbortController();
     const context = login();
@@ -647,6 +658,23 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
         },
       });
       const response = { writeHead: vi.fn(), end: vi.fn() };
+      if (failsAfterIssue) {
+        const failure = Error('reference permit finish failed');
+        f.joinedIssue.mockRejectedValueOnce(failure);
+        await expect(
+          selected!.dispatch(
+            response as unknown as ServerResponse,
+            revoke.signal,
+          ),
+        ).rejects.toBe(failure);
+        expect(f.issueCall).toHaveBeenCalledOnce();
+        expect(f.issueCall.mock.lastCall?.[1].reason).toBe(failure);
+        expect(response.end).not.toHaveBeenCalled();
+        await expect(
+          f.current.authority.authorize(call.context, 'read', revoke.signal),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        return;
+      }
       await selected!.dispatch(
         response as unknown as ServerResponse,
         revoke.signal,

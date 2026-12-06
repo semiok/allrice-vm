@@ -122,6 +122,7 @@ export type NativeTurnCall = {
   call: ModelCallBinding;
   scope: PromptOwner;
   revoke(): void;
+  releaseDelivery?: () => void;
   revokedAt: AbortSignal;
   redeemed: boolean;
   route: AbortSignal;

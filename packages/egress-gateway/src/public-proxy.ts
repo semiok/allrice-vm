@@ -1,3 +1,7 @@
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   createServer,
@@ -149,11 +153,18 @@ async function open(
   signal: AbortSignal,
   allowHalfOpen = false,
 ) {
-  const overall = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  using connecting = createLinkedAbortSignal([signal], { timeoutMs: 10_000 });
+  const overall = connecting.signal;
   for (const address of addresses) {
-    const attempt = AbortSignal.any([overall, AbortSignal.timeout(2_500)]);
+    using attempt = createLinkedAbortSignal([overall], { timeoutMs: 2_500 });
     try {
-      return await openPinned(address, port, signal, attempt, allowHalfOpen);
+      return await openPinned(
+        address,
+        port,
+        signal,
+        attempt.signal,
+        allowHalfOpen,
+      );
     } catch (error) {
       overall.throwIfAborted();
       if (error instanceof EgressError && error.code === 'DENIED') throw error;
@@ -381,14 +392,15 @@ async function relayTls(
   signal: AbortSignal,
 ) {
   const close = new AbortController();
-  const active = AbortSignal.any([signal, close.signal]);
+  using relay = createLinkedAbortSignal([signal, close.signal]);
+  const active = relay.signal;
   const stop = addAbortListener(active, () => {
     client.destroy();
     peer.destroy();
   });
-  const firstFlight = AbortSignal.timeout(10_000);
-  const handshakeDeadline = addAbortListener(firstFlight, () =>
-    close.abort(firstFlight.reason),
+  using handshake = createLinkedAbortSignal([], { timeoutMs: 10_000 });
+  const handshakeDeadline = addAbortListener(handshake.signal, () =>
+    close.abort(handshake.signal.reason),
   );
   let serverHello: boolean | undefined;
   let serverFlight!: (serverHello: boolean) => void;
@@ -400,7 +412,10 @@ async function relayTls(
       if (!first) return;
       const hello = record[0] === 22 && record[5] === 2;
       if (!hello && record[0] !== 21) throw denied();
-      if (hello) handshakeDeadline[Symbol.dispose]();
+      if (hello) {
+        handshakeDeadline[Symbol.dispose]();
+        handshake.dispose();
+      }
       serverHello = hello;
       serverFlight(hello);
     }),
@@ -529,8 +544,6 @@ export function createVmPublicProxy(
     );
   }
   const challenge = { 'proxy-authenticate': 'Basic realm="VM egress"' };
-  const setup = (signal: AbortSignal) =>
-    AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   return {
     counts,
     authorizationUrl(origin: string) {
@@ -548,7 +561,8 @@ export function createVmPublicProxy(
       const disconnected = new AbortController();
       const cancel = () => disconnected.abort();
       res.once('close', cancel);
-      const signal = AbortSignal.any([owner, disconnected.signal]);
+      using request = createLinkedAbortSignal([owner, disconnected.signal]);
+      const signal = request.signal;
       const joinResponse = () =>
         finished(res, { cleanup: true }).catch(() => {});
       async function fail(error: unknown, active: AbortSignal) {
@@ -566,9 +580,10 @@ export function createVmPublicProxy(
           try {
             assertActive();
             const target = publicProxyTarget(req.url ?? '', false);
-            const addresses = await resolveTarget(
-              target.hostname,
-              setup(active),
+            const addresses = await withLinkedAbortSignal(
+              [active],
+              (setup) => resolveTarget(target.hostname, setup),
+              { timeoutMs: 10_000 },
             );
             assertActive();
             await relayHttp(req, res, target, addresses, active);
@@ -599,7 +614,8 @@ export function createVmPublicProxy(
       });
       client.on('error', () => {});
       client.pause();
-      const signal = AbortSignal.any([owner, disconnected.signal]);
+      using request = createLinkedAbortSignal([owner, disconnected.signal]);
+      const signal = request.signal;
       const cancel = addAbortListener(owner, () => client.destroy());
       let upstream: Awaited<ReturnType<typeof open>> | undefined;
       let established = false;
@@ -641,17 +657,23 @@ export function createVmPublicProxy(
           try {
             assertActive();
             const target = publicProxyTarget(req.url ?? '', true);
-            const budget = setup(active);
-            const addresses = await resolveTarget(target.hostname, budget);
-            assertActive();
-            budget.throwIfAborted();
-            established = true;
-            client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-            const initial = await firstBytes(
-              client,
-              head,
-              target.hostname,
-              budget,
+            const { addresses, initial } = await withLinkedAbortSignal(
+              [active],
+              async (budget) => {
+                const addresses = await resolveTarget(target.hostname, budget);
+                assertActive();
+                budget.throwIfAborted();
+                established = true;
+                client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+                const initial = await firstBytes(
+                  client,
+                  head,
+                  target.hostname,
+                  budget,
+                );
+                return { addresses, initial };
+              },
+              { timeoutMs: 10_000 },
             );
             assertActive();
             counts.connect++;

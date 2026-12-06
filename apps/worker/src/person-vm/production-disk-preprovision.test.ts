@@ -446,18 +446,26 @@ it('subscribes before scanning, pages serially, and gives the foreground lease p
 it('reserves bytes above the floor and defers rather than calling the port at low space', async () => {
   const f = fixture();
   f.input.availableBytes.mockResolvedValue(89n);
-  f.start();
-  await vi.waitFor(() =>
-    expect(f.input.observe).toHaveBeenCalledExactlyOnceWith(
-      'capacity-deferred',
-    ),
-  );
-  expect(f.input.port.prepare).not.toHaveBeenCalled();
-  f.subscribers[0]?.changed(hint('allrice_settings'));
-  await vi.waitFor(() => expect(f.input.readRoster).toHaveBeenCalledTimes(2), {
-    timeout: 2_500,
-  });
-  expect(f.input.availableBytes).toHaveBeenCalledOnce(); // respects retry backoff
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+  const jitter = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  const owner = f.start(false);
+  try {
+    await vi.waitFor(() =>
+      expect(f.input.observe).toHaveBeenCalledExactlyOnceWith(
+        'capacity-deferred',
+      ),
+    );
+    expect(f.input.port.prepare).not.toHaveBeenCalled();
+    // The next scan is allowed at 11,000, before retry becomes due at 11,500.
+    clock.mockReturnValue(11_000);
+    f.subscribers[0]?.changed(hint('allrice_settings'));
+    await vi.waitFor(() => expect(f.input.readRoster).toHaveBeenCalledTimes(2));
+    expect(f.input.availableBytes).toHaveBeenCalledOnce();
+  } finally {
+    await owner.close();
+    clock.mockRestore();
+    jitter.mockRestore();
+  }
 });
 
 it('rejects a changed revision before dispatch and never treats notification data as a grant', async () => {

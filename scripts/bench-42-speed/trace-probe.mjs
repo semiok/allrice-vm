@@ -224,7 +224,7 @@ function egressSource(source) {
   const route = 'const service = services.find(';
   const resolved = 'if (service) {';
   const fail =
-    'await sendError(res, error, AbortSignal.any([disconnect.signal, state.controller.signal]));';
+    'await withLinkedAbortSignal([disconnect.signal, state.controller.signal],';
   handler = replaceObservation(
     handler,
     fail,

@@ -1,3 +1,7 @@
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
@@ -430,7 +434,9 @@ export async function holdReleasedProfile(
   signal: AbortSignal,
   manifestSha256?: string,
 ) {
-  const active = AbortSignal.any([signal, source.revoked]);
+  const sources = [signal, source.revoked];
+  using setup = createLinkedAbortSignal(sources);
+  const active = setup.signal;
   const {
     frozenRoot,
     digest: manifestDigest,
@@ -508,14 +514,16 @@ export async function holdReleasedProfile(
   ])
     if (!files.has(pathname)) throw new DEntryNativeUnavailable();
 
-  async function assertCurrent(caller: AbortSignal) {
-    const current = AbortSignal.any([active, caller]);
+  async function assertGraph(current: AbortSignal) {
     current.throwIfAborted();
     const actual = DEntryProfileGraphSchema.parse(
       await source.readImmutableGraph(current),
     );
     current.throwIfAborted();
     if (!isDeepStrictEqual(actual, graph)) throw new DEntryNativeUnavailable();
+  }
+  function assertCurrent(caller: AbortSignal) {
+    return withLinkedAbortSignal([...sources, caller], assertGraph);
   }
   async function readBytes(
     row: z.infer<typeof bytesEntry>,
@@ -531,10 +539,11 @@ export async function holdReleasedProfile(
   async function read(path: string | undefined, caller: AbortSignal) {
     const row = path && files.get(path);
     if (!row) throw new DataAccessError('not_found');
-    const current = AbortSignal.any([active, caller]);
-    await assertCurrent(current);
+    using proof = createLinkedAbortSignal([...sources, caller]);
+    const current = proof.signal;
+    await assertGraph(current);
     const result = await readBytes(row, current);
-    await assertCurrent(current);
+    await assertGraph(current);
     // The wire consumer must not be able to mutate the release snapshot.
     return { ...result, data: Buffer.from(result.data) };
   }
@@ -713,7 +722,7 @@ export async function holdReleasedProfile(
   for (const file of files.values()) {
     if (isStatic(file.path)) await readBytes(file, active);
   }
-  await assertCurrent(active);
+  await assertGraph(active);
   const injections = [
     bootInjections[0],
     ...graph.batches
@@ -745,8 +754,9 @@ export async function holdReleasedProfile(
       const entry = checked.get(reference) ?? chunks.get(reference);
       if (!entry || revision !== entry.rev)
         throw new DataAccessError('not_found');
-      const current = AbortSignal.any([active, caller]);
-      await assertCurrent(current);
+      using checking = createLinkedAbortSignal([...sources, caller]);
+      const current = checking.signal;
+      await assertGraph(current);
       const result =
         'row' in entry
           ? await readBytes(entry.row, current).then(({ data, media }) => ({
@@ -758,7 +768,7 @@ export async function holdReleasedProfile(
               rc2Resource(entry.entries, entry.rev, true),
               current,
             );
-      await assertCurrent(current);
+      await assertGraph(current);
       return { data: result.data, media: result.media };
     },
     readStatic(path: string, caller: AbortSignal) {

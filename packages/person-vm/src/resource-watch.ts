@@ -1,4 +1,8 @@
 import { PersonVmError } from './contract.ts';
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from './linked-abort-signal.ts';
 import type { PersonVmBinding } from './contract.ts';
 import type {
   PersonVmNativeResourceFacts,
@@ -41,7 +45,8 @@ export function createPersonVmResourcePort(input: {
       const binding = Object.freeze({ ...bindingInput });
       const bindingKey = key(binding);
       const owned = new AbortController();
-      const watching = AbortSignal.any([signal, owned.signal]);
+      const watchingLink = createLinkedAbortSignal([signal, owned.signal]);
+      const watching = watchingLink.signal;
       let lifecycle: PersonVmResourceLifecycleWatch | undefined;
       let native: PersonVmNativeResourceSubscription | undefined;
       let closed = false;
@@ -102,6 +107,7 @@ export function createPersonVmResourcePort(input: {
             ...disposals.values(),
             ...work,
           ]);
+          watchingLink.dispose();
           const failure = results.find(
             (result) => result.status === 'rejected',
           );
@@ -200,9 +206,9 @@ export function createPersonVmResourcePort(input: {
             const controller = new AbortController();
             reading = controller;
             try {
-              const facts = await input.native.read(
-                binding,
-                AbortSignal.any([watching, controller.signal]),
+              const facts = await withLinkedAbortSignal(
+                [watching, controller.signal],
+                (active) => input.native.read(binding, active),
               );
               if (
                 !closed &&

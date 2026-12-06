@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { connect, type Socket } from 'node:net';
@@ -187,21 +188,28 @@ export function createOwnedModelTransport(
   ) => {
     observeOwnedModelDispatch();
     if (closing) throw new ModelGatewayError('ADMISSION_CLOSED');
-    const signal = AbortSignal.any([
+    return fetchInLane(
+      fetch,
+      request,
+      init,
       init.signal ?? request.signal,
-      stop.signal,
-    ]);
-    return fetchInLane(fetch, request, init, signal, authority);
+      authority,
+    );
   };
 
   async function fetchInLane(
     fetch: typeof globalThis.fetch,
     request: Request,
     init: RequestInit,
-    signal: AbortSignal,
+    caller: AbortSignal,
     authority: ModelDispatchAuthority | undefined,
   ) {
-    const lane = await acquire(signal);
+    const lifetime = createLinkedAbortSignal([caller, stop.signal]);
+    const signal = lifetime.signal;
+    const lane = await acquire(signal).catch((error: unknown) => {
+      lifetime.dispose();
+      throw error;
+    });
     const cancellation = new AbortController();
     lane.signal = cancellation.signal;
     let resolveSettled!: () => void;
@@ -265,7 +273,10 @@ export function createOwnedModelTransport(
           else if (submitted && needsUploadJoin?.())
             await retire(lane, new Error('MODEL_REQUEST_BODY_UNCONFIRMED'));
         })
-        .finally(() => abort[Symbol.dispose]())
+        .finally(() => {
+          abort[Symbol.dispose]();
+          lifetime.dispose();
+        })
         .then(() => {
           lane.signal = undefined;
           lane.settled = undefined;

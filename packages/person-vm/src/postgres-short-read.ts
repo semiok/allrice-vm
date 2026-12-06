@@ -2,6 +2,10 @@ import { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { TLSSocket } from 'node:tls';
 import postgres from 'postgres';
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from './linked-abort-signal.ts';
 
 type Read<T> = (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>;
 export type PostgresShortReadOptions = { repeatableRead?: true };
@@ -194,18 +198,27 @@ function withShortReadDeadline<T>(
   signals: AbortSignal[],
   run: (active: AbortSignal) => Promise<T>,
 ) {
-  const deadline = AbortSignal.timeout(shortReadTimeoutMs);
-  const active = AbortSignal.any([...signals, deadline]);
-  return run(active).catch((error: unknown) => {
-    // Long-lived VM observers already retry a transient database timeout.
-    // Keep the caller's own abort reason intact.
-    if (deadline.aborted && error === deadline.reason)
-      throw Object.assign(
-        Error('DATABASE_SHORT_READ_DEADLINE', { cause: error }),
-        { code: 'CONNECT_TIMEOUT' },
-      );
-    throw error;
-  });
+  const timeout = new DOMException(
+    'The operation was aborted due to timeout',
+    'TimeoutError',
+  );
+  return withLinkedAbortSignal(
+    signals,
+    async (active) => {
+      try {
+        return await run(active);
+      } catch (error) {
+        // Only the local deadline is classified as a transient database timeout.
+        if (error === timeout)
+          throw Object.assign(
+            Error('DATABASE_SHORT_READ_DEADLINE', { cause: error }),
+            { code: 'CONNECT_TIMEOUT' },
+          );
+        throw error;
+      }
+    },
+    { timeoutMs: shortReadTimeoutMs, timeoutReason: timeout },
+  );
 }
 
 async function joinDialWhileActive(ending: Promise<void>, active: AbortSignal) {
@@ -519,7 +532,8 @@ async function readAtDedicatedEndpoint<T>(
     dedicated: true,
   });
   const startup = new AbortController();
-  const endpointActive = AbortSignal.any([active, startup.signal]);
+  using endpointLink = createLinkedAbortSignal([active, startup.signal]);
+  const endpointActive = endpointLink.signal;
   const timer =
     startupTimeout === undefined
       ? undefined

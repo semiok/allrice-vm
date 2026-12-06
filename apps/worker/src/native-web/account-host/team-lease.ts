@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { ServerResponse } from 'node:http';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -183,7 +184,12 @@ export async function streamAccountToolGrants(
   if (binding?.nativeSessionId !== id || binding.parentNativeSessionId !== null)
     throw denied();
   const stop = new AbortController();
-  const signal = AbortSignal.any([active, entry.stop.signal, stop.signal]);
+  using signalLink = createLinkedAbortSignal([
+    active,
+    entry.stop.signal,
+    stop.signal,
+  ]);
+  const signal = signalLink.signal;
   let revision = 0;
   let initialized = false;
   let wake: AbortController | undefined;
@@ -265,7 +271,8 @@ export async function streamAccountToolGrants(
     response.flushHeaders();
     async function sleep(ms: number) {
       wake = new AbortController();
-      const sleeping = AbortSignal.any([signal, wake.signal]);
+      using sleepingLink = createLinkedAbortSignal([signal, wake.signal]);
+      const sleeping = sleepingLink.signal;
       try {
         await delay(ms, undefined, { signal: sleeping, ref: false });
       } catch (error) {
@@ -282,11 +289,11 @@ export async function streamAccountToolGrants(
         await sleep(accountToolLeaseHeartbeatMs);
         continue;
       }
-      const current = AbortSignal.any([
-        signal,
-        AbortSignal.timeout(accountToolLeaseMs),
-      ]);
-      const budget = createDEntryAccountReadBudget(current);
+      using currentLink = createLinkedAbortSignal([signal], {
+        timeoutMs: accountToolLeaseMs,
+      });
+      const current = currentLink.signal;
+      using budget = createDEntryAccountReadBudget(current);
       await withDEntryAccountReadPublication(
         getDatabase(),
         current,

@@ -50,6 +50,7 @@ import {
   type ModelDispatchRetryBudget,
 } from '@allrice/model-gateway';
 import {
+  createLinkedAbortSignal,
   PostgresPersonVmStore,
   type PersonVmBinding,
 } from '@allrice/person-vm';
@@ -159,7 +160,8 @@ export function createProductionAccountModel(
       guest.modelAdapterId !== wanted.adapterId
     )
       return denied();
-    const active = AbortSignal.any([caller, guest.revoked]);
+    using activeLink = createLinkedAbortSignal([caller, guest.revoked]);
+    const active = activeLink.signal;
     active.throwIfAborted();
     const proofSessions: typeof sessions = {
       ...sessions,
@@ -393,7 +395,10 @@ export function createProductionAccountModel(
         active,
         true,
       );
-      const evidence = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
+      using evidenceLink = createLinkedAbortSignal([active], {
+        timeoutMs: 5_000,
+      });
+      const evidence = evidenceLink.signal;
       const accepted: DEntryTaskScheduleTurn['messages'][number][] = [];
       for (const message of messages) {
         const native = await readProof(evidence, () =>
@@ -482,7 +487,10 @@ export function createProductionAccountModel(
     };
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
-    const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
+    using receivingLink = createLinkedAbortSignal([active], {
+      timeoutMs: 5_000,
+    });
+    const receiving = receivingLink.signal;
     async function readOriginalAcceptance() {
       receiving.throwIfAborted();
       try {
@@ -626,7 +634,8 @@ export function createProductionAccountModel(
       if (tx && (wanted.teamGrantEpoch || messages || teamReturnTask)) {
         const pinned = firstWrite.getStore();
         if (pinned?.attempt === attempt) {
-          const active = AbortSignal.any([signal, pinned.signal]);
+          using activeLink = createLinkedAbortSignal([signal, pinned.signal]);
+          const active = activeLink.signal;
           await assertHostCurrent(active, tx);
           return attempt;
         }
@@ -665,7 +674,10 @@ export function createProductionAccountModel(
         };
       }
       if (wanted.teamGrantEpoch && readTeamReturnPreference?.checkReady) {
-        const preparing = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+        using preparingLink = createLinkedAbortSignal([signal], {
+          timeoutMs: 2_500,
+        });
+        const preparing = preparingLink.signal;
         const read = warm
           ? readTeamReturnPreference
           : readTeamReturnPreference.checkReady;
@@ -698,7 +710,8 @@ export function createProductionAccountModel(
         async (fenced) => {
           if (!fenced) return write();
           const scope = new AbortController();
-          const active = AbortSignal.any([fenced, scope.signal]);
+          using activeLink = createLinkedAbortSignal([fenced, scope.signal]);
+          const active = activeLink.signal;
           try {
             await firstWrite.run(
               { attempt: attempt!, signal: active, teamPreferenceRevision },
@@ -884,7 +897,11 @@ export function createProductionAccountModel(
       let written: Promise<void> | undefined;
       let retrying = false;
       const canceled = new AbortController();
-      const responseSignal = AbortSignal.any([signal, canceled.signal]);
+      using responseSignalLink = createLinkedAbortSignal([
+        signal,
+        canceled.signal,
+      ]);
+      const responseSignal = responseSignalLink.signal;
       try {
         await awaitAccountAuthorityRead(signal, async () => {
           if (written) return denied();
@@ -895,11 +912,12 @@ export function createProductionAccountModel(
             async () => {
               const disconnected = new AbortController();
               const pinned = firstWrite.getStore()?.signal;
-              const active = AbortSignal.any(
+              using activeLink = createLinkedAbortSignal(
                 pinned
                   ? [signal, disconnected.signal, pinned]
                   : [signal, disconnected.signal],
               );
+              const active = activeLink.signal;
               let locked: Promise<void> | undefined;
               try {
                 await getDatabase().begin((tx) => (locked = authorize(tx)));
@@ -969,7 +987,10 @@ export function createProductionAccountModel(
           pinned?.attempt === attempt &&
           readTeamReturnPreference?.checkReady
         ) {
-          const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+          using checkingLink = createLinkedAbortSignal([signal], {
+            timeoutMs: 500,
+          });
+          const checking = checkingLink.signal;
           const raw = await readTeamReturnPreference.checkReady(
             teamEmployee.nativeSessionId,
             wanted.teamGrantEpoch,
@@ -992,7 +1013,10 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx: BusinessTransaction,
     ) {
-      const checking = AbortSignal.any([signal, AbortSignal.timeout(1_000)]);
+      using checkingLink = createLinkedAbortSignal([signal], {
+        timeoutMs: 1_000,
+      });
+      const checking = checkingLink.signal;
       const current = await recheckAttempt(context, checking, tx);
       checking.throwIfAborted();
       if (
@@ -1049,7 +1073,8 @@ export function createProductionAccountModel(
     ) {
       // Keep the exact admitted task and Guest pinned on this transaction.
       // The original model recipient may already be released by tool time.
-      const active = AbortSignal.any([signal, guest.revoked]);
+      using activeLink = createLinkedAbortSignal([signal, guest.revoked]);
+      const active = activeLink.signal;
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertTask(active, tx);
@@ -1064,9 +1089,16 @@ export function createProductionAccountModel(
       return assertCurrent;
     }
     async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
-      const active = AbortSignal.any([signal, guest.revoked]);
+      using authorization = createLinkedAbortSignal([signal, guest.revoked]);
+      const active = authorization.signal;
       await lockVocationalAdmission(active, tx);
-      return lockPluginModelDispatch(active, tx);
+      const assertCurrent = await lockPluginModelDispatch(active, tx);
+      if (!assertCurrent) return;
+      return () => {
+        signal.throwIfAborted();
+        guest.revoked.throwIfAborted();
+        assertCurrent();
+      };
     }
     const business = createProductionDEntryBusiness({
       host: binding,

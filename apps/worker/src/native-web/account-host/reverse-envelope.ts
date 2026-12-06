@@ -13,6 +13,7 @@ import {
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
 import {
+  createLinkedAbortSignal,
   PersonVmError,
   PostgresPersonVmStore,
   type PersonVmManagedJob,
@@ -201,237 +202,266 @@ export function createAccountHostReverseService(
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
       const grantBudget = pluginGrantRead
-        ? createDEntryAccountReadBudget(
-            AbortSignal.any([signal, entry.stop.signal]),
-          )
+        ? createDEntryAccountReadBudget(signal, [entry.stop.signal])
         : undefined;
-      const waitsForReadAuthority =
-        pluginGrantRead || sessionRead || body.command === 'watch-tool-grants';
-      const modelRead = body.command === 'read-model';
-      function logGuestReadFailure(
-        stage:
-          | 'exact-host'
-          | 'root-origin'
-          | 'egress-admission'
-          | 'projection'
-          | 'delivery',
-        error: unknown,
-        active: AbortSignal,
-        transaction?: { elapsedMs: number; deadlineMs: number },
-      ) {
-        if (!waitsForReadAuthority) return;
-        console.warn(
-          sessionRead
-            ? '[person-vm] account Guest session read failed'
-            : '[person-vm] account Guest plugin grant read failed',
-          {
-            stage,
-            command: body.command,
-            elapsedMs: Math.round(performance.now() - received),
-            ...accountControlDiagnostic(error, active),
-            ...(transaction && { transaction }),
-          },
-        );
-      }
-      function rejectGuestRead(stage: 'exact-host' | 'root-origin') {
-        logGuestReadFailure(
-          stage,
-          new PersonVmError('AUTHORIZATION_DENIED'),
-          signal,
-        );
-        return new EgressError('DENIED');
-      }
-      function guestReadFailure(error: unknown) {
-        if (
-          (error instanceof PersonVmError &&
-            error.code === 'AUTHORIZATION_DENIED') ||
-          (error instanceof DataAccessError &&
-            !(error instanceof DEntryA2WriteFrozenError) &&
-            error.code === 'authorization_denied') ||
-          (error instanceof EmployeeInstanceError &&
-            error.code === 'instance_archived') ||
-          (error instanceof DEntryAccountHostFenceError &&
-            !accountAuthorityTemporarilyUnavailable(error))
-        )
-          return new EgressError('DENIED');
-        return error;
-      }
-      if (body.generation !== entry.host.generation) {
-        if (brandRead) logBrandMediaReadFailure('guest-generation');
-        if (waitsForReadAuthority) throw rejectGuestRead('exact-host');
-        throw denied();
-      }
-      if (!job) {
-        if (brandRead) logBrandMediaReadFailure('guest-generation');
-        if (waitsForReadAuthority) {
-          const failure = unavailable();
-          logGuestReadFailure('exact-host', failure, signal);
-          throw failure;
-        }
-        throw denied();
-      }
-      const finishing =
-        body.command === 'finish-a2-write' ||
-        body.command === 'finish-ant-collab' ||
-        body.command === 'discard-terminal-a2-write' ||
-        body.command === 'finish-attachment' ||
-        body.command === 'record-goal-mutation';
-      const readWithCurrentHost = <T>(
-        active: AbortSignal,
-        read: (checking: AbortSignal) => Promise<T>,
-      ) => {
-        const checking = AbortSignal.any([active, entry.stop.signal]);
-        const lockedPreference =
-          body.command === 'read-ant-collab-grant' &&
-          !body.args.forExecution &&
-          entry.teamPreferenceWrites &&
-          [...entry.teamPreferenceWrites].some(
-            ({ rootId }) => rootId === body.args.id,
-          );
-        const authorize = () =>
-          awaitAccountAuthorityRead(
-            checking,
-            () => read(checking),
-            (error) =>
-              !accountVmShortReadPoolBusy(error) &&
-              accountAuthorityTemporarilyUnavailable(error),
-          );
-        return lockedPreference
-          ? PostgresPersonVmStore.withDedicatedReads(authorize)
-          : authorize();
-      };
-      const verify = async (active: AbortSignal, delivering?: true) => {
-        if (waitsForReadAuthority) {
-          const reading = grantBudget
-            ? AbortSignal.any([active, grantBudget.signal])
-            : active;
-          const proof = readWithCurrentHost(reading, (checking) =>
-            assertExact(entry, checking, true, job.jobId, {
-              shortRead: true,
-              ...(body.command === 'watch-tool-grants' && {
-                toolLeaseId: body.args.id,
-              }),
-            }),
-          );
-          return (
-            grantBudget ? waitForDEntryAccountRead(proof, reading) : proof
-          ).catch((error: unknown) => {
-            logGuestReadFailure('exact-host', error, active);
-            throw guestReadFailure(error);
-          });
-        }
-        if (modelRead && !delivering) {
-          const checking = AbortSignal.any([active, entry.stop.signal]);
-          return awaitAccountVmShortRead(checking, () =>
-            assertExact(entry, checking, true, undefined, { shortRead: true }),
-          );
-        }
-        if (!finishing)
-          return modelRead
-            ? assertExact(entry, active, true, undefined, { shortRead: true })
-            : assertExact(entry, active, true);
-        // Receipt-only access survives business freeze and Host retirement
-        // while the original Guest can still reach its authenticated egress.
-        active.throwIfAborted();
-        if (entries.get(entry.host.personId) !== entry || entry.job !== job)
-          throw denied();
-      };
+      let transferred = false;
       try {
-        await verify(signal);
-      } catch (error) {
-        if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
-        throw error;
-      }
-      const id =
-        'scope' in body.args
-          ? body.args.scope.nativeSessionId
-          : body.command === 'register-child'
-            ? body.args.parent
-            : body.args.id;
-      const { personId, organizationId } = entry.host;
-      const lookupOrigin = (checking: AbortSignal) =>
-        currentOrigin(
-          entry,
-          id,
-          checking,
-          grantBudget && { businessPool: true },
-        );
-      const lookup = () => {
-        if (waitsForReadAuthority) {
-          const reading = grantBudget?.signal ?? signal;
-          const found = readWithCurrentHost(reading, lookupOrigin);
-          return grantBudget ? waitForDEntryAccountRead(found, reading) : found;
-        }
-        if (modelRead) {
-          const checking = AbortSignal.any([signal, entry.stop.signal]);
-          return awaitAccountVmShortRead(checking, () =>
-            lookupOrigin(checking),
-          );
-        }
-        return currentOrigin(entry, id);
-      };
-      const origin = finishing
-        ? null
-        : await lookup().catch((error: unknown) => {
-            logGuestReadFailure('root-origin', error, signal);
-            throw waitsForReadAuthority ? guestReadFailure(error) : error;
-          });
-      if (!finishing && !origin) {
-        if (brandRead) logBrandMediaReadFailure('root-origin');
-        if (waitsForReadAuthority) throw rejectGuestRead('root-origin');
-        throw denied();
-      }
-      const context: RequestContext = {
-        requestId: randomUUID(),
-        sessionId: randomUUID(),
-        actor: { type: 'user', id: personId },
-        organizationId,
-        workspaceId: origin?.binding.workspaceId ?? null,
-        memberships: [],
-        authenticatedAt: new Date().toISOString(),
-      };
-      return {
-        context,
-        ...(grantBudget && { deadline: grantBudget.signal }),
-        assertCurrent: verify,
-        ...((brandRead || waitsForReadAuthority) && {
-          onAuthorizationFailure(
-            error: unknown,
-            active: AbortSignal,
-          ): 'DENIED' | void {
-            if (brandRead) logBrandMediaReadFailure('egress-admission', error);
-            logGuestReadFailure('egress-admission', error, active);
-            if (
-              waitsForReadAuthority &&
-              error instanceof PersonVmError &&
-              error.code === 'AUTHORIZATION_DENIED'
-            )
-              return 'DENIED';
-          },
-        }),
-        dispatch(response, active) {
-          return dispatchCapability(
+        const waitsForReadAuthority =
+          pluginGrantRead ||
+          sessionRead ||
+          body.command === 'watch-tool-grants';
+        const modelRead = body.command === 'read-model';
+        function logGuestReadFailure(
+          stage:
+            | 'exact-host'
+            | 'root-origin'
+            | 'egress-admission'
+            | 'projection'
+            | 'delivery',
+          error: unknown,
+          active: AbortSignal,
+          transaction?: { elapsedMs: number; deadlineMs: number },
+        ) {
+          if (!waitsForReadAuthority) return;
+          console.warn(
+            sessionRead
+              ? '[person-vm] account Guest session read failed'
+              : '[person-vm] account Guest plugin grant read failed',
             {
-              entry,
-              job,
-              body,
-              origin,
-              context,
-              id,
-              personId,
-              organizationId,
-              receivedAt: received,
-              grantBudget,
-              readWithCurrentHost,
-              logGuestReadFailure,
-              guestReadFailure,
-              verify,
+              stage,
+              command: body.command,
+              elapsedMs: Math.round(performance.now() - received),
+              ...accountControlDiagnostic(error, active),
+              ...(transaction && { transaction }),
             },
-            response,
-            active,
           );
-        },
-      };
+        }
+        function rejectGuestRead(stage: 'exact-host' | 'root-origin') {
+          logGuestReadFailure(
+            stage,
+            new PersonVmError('AUTHORIZATION_DENIED'),
+            signal,
+          );
+          return new EgressError('DENIED');
+        }
+        function guestReadFailure(error: unknown) {
+          if (
+            (error instanceof PersonVmError &&
+              error.code === 'AUTHORIZATION_DENIED') ||
+            (error instanceof DataAccessError &&
+              !(error instanceof DEntryA2WriteFrozenError) &&
+              error.code === 'authorization_denied') ||
+            (error instanceof EmployeeInstanceError &&
+              error.code === 'instance_archived') ||
+            (error instanceof DEntryAccountHostFenceError &&
+              !accountAuthorityTemporarilyUnavailable(error))
+          )
+            return new EgressError('DENIED');
+          return error;
+        }
+        if (body.generation !== entry.host.generation) {
+          if (brandRead) logBrandMediaReadFailure('guest-generation');
+          if (waitsForReadAuthority) throw rejectGuestRead('exact-host');
+          throw denied();
+        }
+        if (!job) {
+          if (brandRead) logBrandMediaReadFailure('guest-generation');
+          if (waitsForReadAuthority) {
+            const failure = unavailable();
+            logGuestReadFailure('exact-host', failure, signal);
+            throw failure;
+          }
+          throw denied();
+        }
+        const finishing =
+          body.command === 'finish-a2-write' ||
+          body.command === 'finish-ant-collab' ||
+          body.command === 'discard-terminal-a2-write' ||
+          body.command === 'finish-attachment' ||
+          body.command === 'record-goal-mutation';
+        const readWithCurrentHost = async <T>(
+          active: AbortSignal,
+          read: (checking: AbortSignal) => Promise<T>,
+        ) => {
+          using checkingLink = createLinkedAbortSignal([
+            active,
+            entry.stop.signal,
+          ]);
+          const checking = checkingLink.signal;
+          const lockedPreference =
+            body.command === 'read-ant-collab-grant' &&
+            !body.args.forExecution &&
+            entry.teamPreferenceWrites &&
+            [...entry.teamPreferenceWrites].some(
+              ({ rootId }) => rootId === body.args.id,
+            );
+          const authorize = () =>
+            awaitAccountAuthorityRead(
+              checking,
+              () => read(checking),
+              (error) =>
+                !accountVmShortReadPoolBusy(error) &&
+                accountAuthorityTemporarilyUnavailable(error),
+            );
+          return await (lockedPreference
+            ? PostgresPersonVmStore.withDedicatedReads(authorize)
+            : authorize());
+        };
+        const verify = async (active: AbortSignal, delivering?: true) => {
+          if (waitsForReadAuthority) {
+            using readingLink = grantBudget
+              ? createLinkedAbortSignal([active, grantBudget.signal])
+              : undefined;
+            const reading = readingLink?.signal ?? active;
+            const proof = readWithCurrentHost(reading, (checking) =>
+              assertExact(entry, checking, true, job.jobId, {
+                shortRead: true,
+                ...(body.command === 'watch-tool-grants' && {
+                  toolLeaseId: body.args.id,
+                }),
+              }),
+            );
+            return await (
+              grantBudget ? waitForDEntryAccountRead(proof, reading) : proof
+            ).catch((error: unknown) => {
+              logGuestReadFailure('exact-host', error, active);
+              throw guestReadFailure(error);
+            });
+          }
+          if (modelRead && !delivering) {
+            using checkingLink = createLinkedAbortSignal([
+              active,
+              entry.stop.signal,
+            ]);
+            const checking = checkingLink.signal;
+            return await awaitAccountVmShortRead(checking, () =>
+              assertExact(entry, checking, true, undefined, {
+                shortRead: true,
+              }),
+            );
+          }
+          if (!finishing)
+            return modelRead
+              ? assertExact(entry, active, true, undefined, { shortRead: true })
+              : assertExact(entry, active, true);
+          // Receipt-only access survives business freeze and Host retirement
+          // while the original Guest can still reach its authenticated egress.
+          active.throwIfAborted();
+          if (entries.get(entry.host.personId) !== entry || entry.job !== job)
+            throw denied();
+        };
+        try {
+          await verify(signal);
+        } catch (error) {
+          if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
+          throw error;
+        }
+        const id =
+          'scope' in body.args
+            ? body.args.scope.nativeSessionId
+            : body.command === 'register-child'
+              ? body.args.parent
+              : body.args.id;
+        const { personId, organizationId } = entry.host;
+        const lookupOrigin = (checking: AbortSignal) =>
+          currentOrigin(
+            entry,
+            id,
+            checking,
+            grantBudget && { businessPool: true },
+          );
+        const lookup = async () => {
+          if (waitsForReadAuthority) {
+            const reading = grantBudget?.signal ?? signal;
+            const found = readWithCurrentHost(reading, lookupOrigin);
+            return grantBudget
+              ? waitForDEntryAccountRead(found, reading)
+              : found;
+          }
+          if (modelRead) {
+            using checkingLink = createLinkedAbortSignal([
+              signal,
+              entry.stop.signal,
+            ]);
+            const checking = checkingLink.signal;
+            return await awaitAccountVmShortRead(checking, () =>
+              lookupOrigin(checking),
+            );
+          }
+          return currentOrigin(entry, id);
+        };
+        const origin = finishing
+          ? null
+          : await lookup().catch((error: unknown) => {
+              logGuestReadFailure('root-origin', error, signal);
+              throw waitsForReadAuthority ? guestReadFailure(error) : error;
+            });
+        if (!finishing && !origin) {
+          if (brandRead) logBrandMediaReadFailure('root-origin');
+          if (waitsForReadAuthority) throw rejectGuestRead('root-origin');
+          throw denied();
+        }
+        const context: RequestContext = {
+          requestId: randomUUID(),
+          sessionId: randomUUID(),
+          actor: { type: 'user', id: personId },
+          organizationId,
+          workspaceId: origin?.binding.workspaceId ?? null,
+          memberships: [],
+          authenticatedAt: new Date().toISOString(),
+        };
+        transferred = true;
+        return {
+          context,
+          ...(grantBudget && {
+            deadline: grantBudget.signal,
+            async close() {
+              grantBudget.dispose();
+            },
+          }),
+          assertCurrent: verify,
+          ...((brandRead || waitsForReadAuthority) && {
+            onAuthorizationFailure(
+              error: unknown,
+              active: AbortSignal,
+            ): 'DENIED' | void {
+              if (brandRead)
+                logBrandMediaReadFailure('egress-admission', error);
+              logGuestReadFailure('egress-admission', error, active);
+              if (
+                waitsForReadAuthority &&
+                error instanceof PersonVmError &&
+                error.code === 'AUTHORIZATION_DENIED'
+              )
+                return 'DENIED';
+            },
+          }),
+          dispatch(response, active) {
+            return dispatchCapability(
+              {
+                entry,
+                job,
+                body,
+                origin,
+                context,
+                id,
+                personId,
+                organizationId,
+                receivedAt: received,
+                grantBudget,
+                readWithCurrentHost,
+                logGuestReadFailure,
+                guestReadFailure,
+                verify,
+              },
+              response,
+              active,
+            );
+          },
+        };
+      } finally {
+        if (!transferred) grantBudget?.dispose();
+      }
     },
   };
 }

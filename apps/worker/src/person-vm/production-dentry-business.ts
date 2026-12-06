@@ -37,7 +37,7 @@ import type {
   ModelDispatchAuthority,
 } from '@allrice/model-gateway';
 import type { PersonVmBinding } from '@allrice/person-vm';
-import { sameVmBinding } from '@allrice/person-vm';
+import { createLinkedAbortSignal, sameVmBinding } from '@allrice/person-vm';
 
 export type BusinessTransaction = Parameters<
   Parameters<typeof withDEntryBusinessAuthority>[2]
@@ -66,7 +66,8 @@ export async function withAccountModelDispatchTransaction(
   signal.throwIfAborted();
   if (transaction || !scheduled) return dispatch(transaction, signal);
   const disconnected = new AbortController();
-  const active = AbortSignal.any([signal, disconnected.signal]);
+  using activeLink = createLinkedAbortSignal([signal, disconnected.signal]);
+  const active = activeLink.signal;
   let writer: Promise<void> | undefined;
   try {
     await getDatabase().begin((tx) => {
@@ -214,7 +215,8 @@ export function createProductionDEntryBusiness(input: {
     )
       return deny();
     const { transaction, withTransaction, liveAttempt } = options;
-    const active = AbortSignal.any([input.lifetime, signal]);
+    using activeLink = createLinkedAbortSignal([input.lifetime, signal]);
+    const active = activeLink.signal;
     // First-write context already holds a connection. Carry it through the
     // preliminary Host, session and A4 checks as well as the locked proof.
     active.throwIfAborted();
@@ -243,7 +245,7 @@ export function createProductionDEntryBusiness(input: {
         active,
         transaction,
       );
-    return withDEntryBusinessAuthority(
+    return await withDEntryBusinessAuthority(
       request,
       active,
       async (scope, tx, locked) => {
@@ -412,7 +414,8 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) {
       if (!sameVmBinding(binding, host)) return deny();
-      const active = AbortSignal.any([signal, input.lifetime]);
+      using activeLink = createLinkedAbortSignal([signal, input.lifetime]);
+      const active = activeLink.signal;
       active.throwIfAborted();
       // Lookup during startup is a locator. The subsequent scheduled binding
       // establishes current readiness and authority before any model call.

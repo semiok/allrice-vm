@@ -1,4 +1,9 @@
 export * from './contract.ts';
+export {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+  type LinkedAbortSignal,
+} from './linked-abort-signal.ts';
 export type {
   PersonVmWebRoster,
   PersonVmWakeStartup,

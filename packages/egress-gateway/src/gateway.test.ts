@@ -582,6 +582,7 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
       const report = vi.fn(() => (translate ? ('DENIED' as const) : undefined));
       const dispatch = vi.fn();
       const close = vi.fn(async () => {});
+      let resolvedSignal: AbortSignal | undefined;
       const f = await fixture({
         vm: {
           async assertAdmissionBinding() {
@@ -594,7 +595,8 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
             path: '/managed-search',
             method: 'POST',
             admissionOwner: 'service',
-            async resolve() {
+            async resolve(_request, _binding, active) {
+              resolvedSignal = active;
               return {
                 context: {} as RequestContext,
                 onAuthorizationFailure: report,
@@ -613,8 +615,35 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
       );
       expect(dispatch).not.toHaveBeenCalled();
       expect(close).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(resolvedSignal?.aborted).toBe(true));
     },
   );
+
+  it('retires the resolution signal after a successful managed response closes', async () => {
+    let resolvedSignal: AbortSignal | undefined;
+    const f = await fixture({
+      services: [
+        {
+          id: 'native-model',
+          path: '/model',
+          method: 'POST',
+          admissionOwner: 'service',
+          async resolve(_request, _binding, active) {
+            resolvedSignal = active;
+            return {
+              context: {} as RequestContext,
+              async dispatch(response) {
+                setImmediate(() => response.writeHead(200).end('done'));
+              },
+            };
+          },
+        },
+      ],
+    });
+    const response = await f.read('/model', { method: 'POST' });
+    expect(await response.text()).toBe('done');
+    await vi.waitFor(() => expect(resolvedSignal?.aborted).toBe(true));
+  });
 
   it('terminates a failed native stream without writing a second response or hanging drain', async () => {
     let cancelled!: () => void;

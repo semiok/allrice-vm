@@ -2,7 +2,11 @@ import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { UuidSchema } from '@allrice/contracts';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+  PersonVmError,
+} from '@allrice/person-vm';
 import { z } from 'zod';
 import type { nativeWebTransport } from './transport.js';
 
@@ -171,9 +175,12 @@ export function observeNativePrompt(
   onTool?: (fact: NativeToolObservation) => void,
   onMemoryCall?: PublishNativeMemoryCall,
   vocational = false,
+  owner?: AbortSignal,
 ) {
   const close = new AbortController();
-  const current = AbortSignal.any([signal, close.signal]);
+  const sources = owner
+    ? [owner, signal, close.signal]
+    : [signal, close.signal];
   const request = { ...source, id: randomUUID() };
   const ready = deferredPromptFact<void>();
   const insertion = deferredPromptFact<string>();
@@ -210,11 +217,10 @@ export function observeNativePrompt(
     const stop = new AbortController();
     const managed =
       vocational && frame.fact.name.startsWith('mcp__allrice__vocational_');
-    const active = AbortSignal.any([
-      current,
-      stop.signal,
-      AbortSignal.timeout(managed ? 670_000 : 30_000),
-    ]);
+    const work = createLinkedAbortSignal([...sources, stop.signal], {
+      timeoutMs: managed ? 670_000 : 30_000,
+    });
+    const active = work.signal;
     const done = Promise.resolve()
       .then(async () => {
         active.throwIfAborted();
@@ -239,6 +245,7 @@ export function observeNativePrompt(
         // A lost result cannot authorize the waiting tool body.
       })
       .finally(() => {
+        work.dispose();
         memoryCalls.delete(frame.ticket);
       });
     memoryCalls.set(frame.ticket, { stop, done });
@@ -249,11 +256,10 @@ export function observeNativePrompt(
     insertion.resolve(messageId);
   }
   async function readInsertedMessageId(active: AbortSignal) {
-    const checking = AbortSignal.any([
-      active,
-      current,
-      AbortSignal.timeout(setupTimeoutMs),
-    ]);
+    using budget = createLinkedAbortSignal([active, ...sources], {
+      timeoutMs: setupTimeoutMs,
+    });
+    const checking = budget.signal;
     checking.throwIfAborted();
     if (insertedMessageId) return insertedMessageId;
     const response = await transport.readManagedModelProof(
@@ -263,12 +269,13 @@ export function observeNativePrompt(
     checking.throwIfAborted();
     // The observer disappears at terminal, but its original stream still
     // carries the insertion ahead of that terminal.
-    if (!response) return waitForPromptFact(insertion.promise, checking);
+    if (!response) return await waitForPromptFact(insertion.promise, checking);
     const outcome = insertedOutcome.safeParse(JSON.parse(response));
     if (!outcome.success) throw failed();
     if (outcome.data.messageId) recordInsertion(outcome.data.messageId);
     return insertedMessageId;
   }
+  const observation = createLinkedAbortSignal(sources);
   const settled = transport
     .readManagedModelProof(
       JSON.stringify({
@@ -276,7 +283,7 @@ export function observeNativePrompt(
         action: 'observe-prompt',
         ...(onMemoryCall && { memoryCalls: true }),
       }),
-      current,
+      observation.signal,
       false,
       (chunk) => {
         const records = (tail + decoder.decode(chunk, { stream: true })).split(
@@ -344,9 +351,13 @@ export function observeNativePrompt(
       return terminal;
     })
     .finally(async () => {
-      const pending = [...memoryCalls.values()];
-      for (const call of pending) call.stop.abort();
-      await Promise.all(pending.map(({ done }) => done));
+      try {
+        const pending = [...memoryCalls.values()];
+        for (const call of pending) call.stop.abort();
+        await Promise.all(pending.map(({ done }) => done));
+      } finally {
+        observation.dispose();
+      }
     });
   void settled.catch((error: unknown) => {
     ready.reject(error);
@@ -355,12 +366,12 @@ export function observeNativePrompt(
   });
   void insertion.promise.catch(() => {});
   void claim.promise.catch(() => {});
-  const readySignal = AbortSignal.any([
-    current,
-    AbortSignal.timeout(setupTimeoutMs),
-  ]);
   return {
-    ready: waitForPromptFact(ready.promise, readySignal),
+    ready: withLinkedAbortSignal(
+      sources,
+      (active) => waitForPromptFact(ready.promise, active),
+      { timeoutMs: setupTimeoutMs },
+    ),
     settled,
     async close() {
       close.abort();
@@ -375,9 +386,9 @@ export function observeNativePrompt(
       active: AbortSignal,
       expected?: NativePromptOccurrence,
     ) {
-      const adopted = await waitForPromptFact(
-        claim.promise,
-        AbortSignal.any([active, current]),
+      const adopted = await withLinkedAbortSignal(
+        [active, ...sources],
+        (current) => waitForPromptFact(claim.promise, current),
       );
       if (
         expected &&
@@ -393,7 +404,7 @@ export function observeNativePrompt(
     /** Called only after a verified successful native prompt reply. The
      * native RPC commits any new inbox occurrence before acknowledging it. */
     async confirmedReplay() {
-      return (await readInsertedMessageId(current)) === undefined;
+      return (await readInsertedMessageId(signal)) === undefined;
     },
   };
 }

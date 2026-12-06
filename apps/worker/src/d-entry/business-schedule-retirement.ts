@@ -2,7 +2,10 @@ import {
   sameDEntryAccountHost,
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
-import type { PersonVmBinding } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import {
   subscribeDEntryEmployeeArchive,
   withDEntryScheduleRetirement,
@@ -102,7 +105,11 @@ export async function installDEntryBusinessScheduleRetirement(input: {
   reportFailure(error: unknown): void;
 }) {
   const stopped = new AbortController();
-  const signal = AbortSignal.any([stopped.signal, input.lifetime]);
+  const subscription = createLinkedAbortSignal([
+    stopped.signal,
+    input.lifetime,
+  ]);
+  const signal = subscription.signal;
   const sweep = createDEntryBusinessScheduleRetirement({
     host: input.host,
     native: input.native,
@@ -149,7 +156,10 @@ export async function installDEntryBusinessScheduleRetirement(input: {
     },
     signal,
     notify,
-  );
+  ).catch((error: unknown) => {
+    subscription.dispose();
+    throw error;
+  });
   async function close() {
     stopped.abort();
     clearTimeout(retry);
@@ -210,7 +220,8 @@ export function createAccountScheduleRetirementOwner(input: {
   return {
     async ready(source: Source, signal: AbortSignal) {
       const { host, jobId, revoked, native } = source;
-      const caller = AbortSignal.any([lifetime, revoked, signal]);
+      using access = createLinkedAbortSignal([lifetime, revoked, signal]);
+      const caller = access.signal;
       caller.throwIfAborted();
       const row = await input.store.read(host.personId);
       caller.throwIfAborted();
@@ -233,9 +244,14 @@ export function createAccountScheduleRetirementOwner(input: {
       }
       const predecessor = previous && retire(previous);
       const stop = new AbortController();
-      const active = AbortSignal.any([lifetime, revoked, stop.signal]);
+      const active = createLinkedAbortSignal([
+        lifetime,
+        revoked,
+        stop.signal,
+      ]).signal;
       async function assertHostCurrent(signal: AbortSignal) {
-        const checking = AbortSignal.any([active, signal]);
+        using proof = createLinkedAbortSignal([active, signal]);
+        const checking = proof.signal;
         checking.throwIfAborted();
         const row = await input.store.read(host.personId);
         if (

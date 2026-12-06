@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { getEventListeners, once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createConnection, createServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -285,6 +285,58 @@ suite('short reads on real PostgreSQL', () => {
     } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it('ends the proof before notifying borrowers and leaves inherited async work free to read', async () => {
+    const source = postgres(fixtureUrl().href, { max: 1 });
+    const personId = randomUUID();
+    const caller = new AbortController();
+    const later = deferred();
+    const initialListeners = getEventListeners(caller.signal, 'abort').length;
+    let proved: AbortSignal | undefined;
+    let whenAborted: AbortSignal | undefined;
+    try {
+      const { continuing } = await PostgresPersonVmStore.withProofReadSignal(
+        personId,
+        caller.signal,
+        async () => {
+          proved = PostgresPersonVmStore.proofReadSignalFor(personId);
+          expect(proved?.aborted).toBe(false);
+          proved!.addEventListener(
+            'abort',
+            () => {
+              whenAborted = PostgresPersonVmStore.proofReadSignalFor(personId);
+            },
+            { once: true },
+          );
+          expect(
+            await withDatabaseShortRead(proved!, readOnlyProbe, source),
+          ).toEqual({ ready: 1, mode: 'on' });
+          return {
+            continuing: later.promise.then(() => {
+              expect(
+                PostgresPersonVmStore.proofReadSignalFor(personId),
+              ).toBeUndefined();
+              return withDatabaseShortRead(
+                caller.signal,
+                readOnlyProbe,
+                source,
+              );
+            }),
+          };
+        },
+      );
+      expect(proved?.aborted).toBe(true);
+      expect(whenAborted).toBeUndefined();
+      expect(getEventListeners(caller.signal, 'abort')).toHaveLength(
+        initialListeners,
+      );
+      later.resolve();
+      await expect(continuing).resolves.toEqual({ ready: 1, mode: 'on' });
+    } finally {
+      caller.abort();
+      await source.end({ timeout: 2 });
     }
   });
 

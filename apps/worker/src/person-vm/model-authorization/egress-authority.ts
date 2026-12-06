@@ -20,6 +20,7 @@ import {
   type ModelGatewayAuthority,
 } from '@allrice/model-gateway';
 import {
+  createLinkedAbortSignal,
   PersonVmError,
   sameVmBinding,
   type PersonVmBinding,
@@ -141,11 +142,12 @@ export function createProductionEgressAuthority(input: {
           binding,
           call.employeeInstanceId,
         );
-        const active = AbortSignal.any([
+        using activeLink = createLinkedAbortSignal([
           input.lifetime,
           signal,
           selected.revoked,
         ]);
+        const active = activeLink.signal;
         active.throwIfAborted();
         const { endpoint } = selected;
         if (

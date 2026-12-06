@@ -6,7 +6,11 @@ import {
   type DEntryAccountHostStore,
   type getDatabase,
 } from '@allrice/database';
-import { PostgresPersonVmStore, type PersonVmStore } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PostgresPersonVmStore,
+  type PersonVmStore,
+} from '@allrice/person-vm';
 import type { BusinessTransaction } from '../production-dentry-business.js';
 
 type Sql = ReturnType<typeof getDatabase>;
@@ -35,7 +39,8 @@ export async function withAccountUpgradeDatabase<T>(
   read: (sql: Sql) => Promise<T>,
   max = 1,
 ) {
-  const active = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+  using budget = createLinkedAbortSignal([signal], { timeoutMs: 2500 });
+  const active = budget.signal;
   active.throwIfAborted();
   const sql = createDedicatedDatabase(database, {
     max,

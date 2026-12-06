@@ -2596,6 +2596,51 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     30_000,
   );
 
+  it('keeps caller cancellation attached to a detached native task observation', async () => {
+    const f = await setup();
+    const ticket = await f.prompt(f.a);
+    const worker = f.worker();
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    const caller = new AbortController();
+    const started = deferred();
+    const finish = deferred();
+    const reason = Error('fixture observer request closed');
+    let observing: AbortSignal | undefined;
+    let joined: Promise<void> | undefined;
+    f.observe.mockImplementationOnce(async (_task, active) => {
+      observing = active;
+      started.resolve();
+      await finish.promise;
+      active.throwIfAborted();
+      return { kind: 'unknown' };
+    });
+    try {
+      expect(
+        await worker.observeRunning(
+          caller.signal,
+          [ticket.id],
+          undefined,
+          (id, observe) => {
+            expect(id).toBe(ticket.id);
+            joined = observe();
+            void joined.catch(() => {});
+          },
+        ),
+      ).toBe(true);
+      await started.promise;
+      expect(observing?.aborted).toBe(false);
+      caller.abort(reason);
+      expect(observing?.reason).toBe(reason);
+      finish.resolve();
+      await expect(joined).rejects.toBe(reason);
+      expect(await f.state(ticket.id)).toBe('running');
+    } finally {
+      caller.abort(reason);
+      finish.resolve();
+      await joined?.catch(() => {});
+    }
+  });
+
   it('settles consecutive tool turns in PG with an open browser PTY on the same native root', async () => {
     const f = await setup({ productionFence: true });
     const { db } = isolated;

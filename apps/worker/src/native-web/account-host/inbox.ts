@@ -5,6 +5,7 @@ import {
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
+  createLinkedAbortSignal,
   PostgresPersonVmStore,
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
@@ -96,11 +97,10 @@ export function createAccountHostInbox(
           context.workspaceId !== identity.workspaceId)
       )
         throw denied();
-      const active = AbortSignal.any([
-        signal,
-        owner.revoked,
-        AbortSignal.timeout(3_000),
-      ]);
+      using enrollment = createLinkedAbortSignal([signal, owner.revoked], {
+        timeoutMs: 3_000,
+      });
+      const active = enrollment.signal;
       const { employeeInstanceId, workspaceId } = identity;
       const enrolled = await input.store.withWriter(
         entry.host,

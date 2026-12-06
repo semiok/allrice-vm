@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -602,15 +603,19 @@ export class PostgresPersonVmStore implements PersonVmStore {
     signal.throwIfAborted();
     if (PostgresPersonVmStore.usesDedicatedReads()) return read();
     const done = new AbortController();
+    const forwarding = addAbortListener(signal, () =>
+      done.abort(signal.reason),
+    );
     const scope: ProofReadScope = {
       personId,
-      signal: AbortSignal.any([signal, done.signal]),
+      signal: done.signal,
     };
     try {
       return await proofRead.run(scope, read);
     } finally {
       scope.signal = undefined;
       done.abort();
+      forwarding[Symbol.dispose]();
     }
   }
 
@@ -684,7 +689,8 @@ export class PostgresPersonVmStore implements PersonVmStore {
         signal.throwIfAborted();
         const session = new VmSqlSession(this.openSql(), cancelReadOnAbort);
         const sql = session.client;
-        const active = AbortSignal.any([signal, session.signal]);
+        using activeLink = createLinkedAbortSignal([signal, session.signal]);
+        const active = activeLink.signal;
         const key = `person-vm:disk-pool:${kind}:${namespace}`;
         const interrupted = () => cancelReadOnAbort && signal.aborted;
         // Only the inventory observation may end its connection to cancel
@@ -908,7 +914,8 @@ export class PostgresPersonVmStore implements PersonVmStore {
   ): Promise<T> {
     signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql());
-    const active = AbortSignal.any([signal, session.signal]);
+    using activeLink = createLinkedAbortSignal([signal, session.signal]);
+    const active = activeLink.signal;
     const sql = session.client;
     const personId = binding.personId.toLowerCase();
     const read = async () => {
@@ -982,7 +989,12 @@ export class PostgresPersonVmStore implements PersonVmStore {
     const sql = session.client;
     const leaseOwner = randomUUID();
     const scopeEnded = new AbortController();
-    const active = AbortSignal.any([signal, session.signal, scopeEnded.signal]);
+    using activeLink = createLinkedAbortSignal([
+      signal,
+      session.signal,
+      scopeEnded.signal,
+    ]);
+    const active = activeLink.signal;
     let lockHeld = false;
     let cleanupUnknown = false;
     const select = (
@@ -1090,8 +1102,10 @@ export class PostgresPersonVmStore implements PersonVmStore {
     const marker =
       preparation &&
       `person-vm:offline-preparation:${personId}:${preparation.organizationId}`;
-    const active =
-      preparation && AbortSignal.any([preparation.signal, session.signal]);
+    using preparationLink =
+      preparation &&
+      createLinkedAbortSignal([preparation.signal, session.signal]);
+    const active = preparationLink?.signal;
     const token = randomUUID();
     let locked = false;
     let joinedOfflinePreparation = false;

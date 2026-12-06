@@ -1,4 +1,8 @@
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
+import {
   createHmac,
   randomBytes,
   randomUUID,
@@ -484,7 +488,10 @@ export function createProductionAccountCarrier(
       terminalScopesByOwner.get(native.revoked) ?? new Map();
     terminalScopesByOwner.set(native.revoked, terminalScopes);
     const closing = new AbortController();
-    const revoked = AbortSignal.any([native.revoked, closing.signal]);
+    const revoked = createLinkedAbortSignal([
+      native.revoked,
+      closing.signal,
+    ]).signal;
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
     const teamProofKey = randomBytes(32);
@@ -519,7 +526,8 @@ export function createProductionAccountCarrier(
     }
     const stop = () => closing.abort(input.signal.reason);
     input.signal.addEventListener('abort', stop, { once: true });
-    const verify = AbortSignal.any([input.signal, revoked]);
+    const verification = createLinkedAbortSignal([input.signal, revoked]);
+    const verify = verification.signal;
     let held: Awaited<ReturnType<typeof holdReleasedProfile>>;
     try {
       const seal = await readWorkerEmployeeWebSeal(verify, 'account');
@@ -547,6 +555,7 @@ export function createProductionAccountCarrier(
       throw error;
     } finally {
       input.signal.removeEventListener('abort', stop);
+      verification.dispose();
     }
 
     function own<T>(operation: Promise<T>) {
@@ -604,7 +613,8 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
       targetThreadId: string,
     ) {
-      const active = AbortSignal.any([signal, focus]);
+      using activeLink = createLinkedAbortSignal([signal, focus]);
+      const active = activeLink.signal;
       const team = await readDEntryDelegationTeam(
         context,
         native.host,
@@ -1139,17 +1149,13 @@ export function createProductionAccountCarrier(
           };
           let sweep: Promise<void> | undefined;
           timer = setInterval(() => {
-            sweep ??= record
-              .sweep(
-                AbortSignal.any([
-                  authority.revoked,
-                  live.revoked,
-                  AbortSignal.timeout(5_000),
-                ]),
-              )
-              .finally(() => {
-                sweep = undefined;
-              });
+            sweep ??= withLinkedAbortSignal(
+              [authority.revoked, live.revoked],
+              record.sweep,
+              { timeoutMs: 5_000 },
+            ).finally(() => {
+              sweep = undefined;
+            });
           }, 30_000).unref();
           return record;
         } catch (error) {
@@ -1290,7 +1296,13 @@ export function createProductionAccountCarrier(
       if (!source) return reply;
       accountResponseGuard.set(reply, {
         async publish(write, signal) {
-          const active = AbortSignal.any([caller, signal, source]);
+          using activeLink = createLinkedAbortSignal([
+            caller,
+            revoked,
+            signal,
+            source,
+          ]);
+          const active = activeLink.signal;
           const { resource } = await invocation(
             context,
             endpoint,
@@ -1346,10 +1358,8 @@ export function createProductionAccountCarrier(
       const activity = native.owner.acquirePrincipal(issue, signal, context);
       try {
         const scope = await activity.run(signal);
-        return await run(
-          scope,
-          issue.scopeId,
-          AbortSignal.any([scope.revoked, signal]),
+        return await withLinkedAbortSignal([scope.revoked, signal], (active) =>
+          run(scope, issue.scopeId, active),
         );
       } finally {
         await activity.close();
@@ -1423,10 +1433,8 @@ export function createProductionAccountCarrier(
       ...(native.delegationStatus && {
         delegationStatus: (context, id, signal) =>
           own(
-            native.delegationStatus(
-              context,
-              id,
-              AbortSignal.any([signal, revoked]),
+            withLinkedAbortSignal([signal, revoked], (active) =>
+              native.delegationStatus!(context, id, active),
             ),
           ),
       }),
@@ -1436,9 +1444,10 @@ export function createProductionAccountCarrier(
             const source = selection;
             const focus = goalSelection.signal;
             if (source.threadId !== threadId) throw denied();
-            const budget = createDEntryAccountReadBudget(
-              AbortSignal.any([caller, revoked, focus]),
-            );
+            using budget = createDEntryAccountReadBudget(caller, [
+              revoked,
+              focus,
+            ]);
             const scoped = budget.signal;
             const publish = (team: Team, assertLive: () => void) => {
               scoped.throwIfAborted();
@@ -1517,22 +1526,19 @@ export function createProductionAccountCarrier(
       },
       bundle: ({ reference, revision }, signal) =>
         own(
-          held
-            .readReference(
-              reference,
-              revision,
-              AbortSignal.any([signal, revoked]),
-            )
-            .then(({ data }) => data),
+          withLinkedAbortSignal(
+            [signal, revoked],
+            async (active) =>
+              (await held.readReference(reference, revision, active)).data,
+          ),
         ),
       uploadAttachment: (context, request, body, caller) =>
         own(
           (async () => {
-            const signal = AbortSignal.any([
-              caller,
-              revoked,
-              AbortSignal.timeout(120_000),
-            ]);
+            using signalLink = createLinkedAbortSignal([caller, revoked], {
+              timeoutMs: 120_000,
+            });
+            const signal = signalLink.signal;
             const target = await authorize(context, request.sessionId, signal);
             if (target.nativeSessionId !== target.rootNativeSessionId)
               throw denied();
@@ -1558,7 +1564,8 @@ export function createProductionAccountCarrier(
       rpc: (context, request, caller) =>
         own(
           (async () => {
-            const signal = AbortSignal.any([caller, revoked]);
+            using signalLink = createLinkedAbortSignal([caller, revoked]);
+            const signal = signalLink.signal;
             const message = clientRequestSchema.parse(
               JSON.parse(request.envelope),
             );
@@ -1940,7 +1947,11 @@ export function createProductionAccountCarrier(
                 if (owner) {
                   const record = await owner;
                   const { scope, scopeId } = record;
-                  const active = AbortSignal.any([signal, scope.revoked]);
+                  using activeLink = createLinkedAbortSignal([
+                    signal,
+                    scope.revoked,
+                  ]);
+                  const active = activeLink.signal;
                   record.operations++;
                   record.revision++;
                   const creating = method === 'terminal/create' && terminalId;
@@ -2012,7 +2023,12 @@ export function createProductionAccountCarrier(
                 const result = accountPreviewResult(rpcId, preview, snapshot);
                 accountResponseGuard.set(result, {
                   verify: async (active) => {
-                    const final = AbortSignal.any([active, signal]);
+                    using finalLink = createLinkedAbortSignal([
+                      active,
+                      caller,
+                      revoked,
+                    ]);
+                    const final = finalLink.signal;
                     const next = await native.authorizePreview(
                       context,
                       target.rootNativeSessionId,
@@ -2138,12 +2154,13 @@ export function createProductionAccountCarrier(
               : checked
                 ? checked.resource.proof
                 : await pin(context, selectedRoot, signal);
-            return use(
+            using team = checked?.resource.teamSource
+              ? createLinkedAbortSignal([signal, checked.resource.teamSource])
+              : undefined;
+            return await use(
               context,
               facts,
-              checked?.resource.teamSource
-                ? AbortSignal.any([signal, checked.resource.teamSource])
-                : signal,
+              team?.signal ?? signal,
               async (scope, scopeId, active) => {
                 try {
                   if (method === 'session/attachment' && checked) {
@@ -2172,7 +2189,7 @@ export function createProductionAccountCarrier(
                       method,
                       payload,
                       checked,
-                      signal,
+                      caller,
                       request.teamThreadId,
                     );
                   }
@@ -2214,7 +2231,7 @@ export function createProductionAccountCarrier(
                       method,
                       payload,
                       checked,
-                      signal,
+                      caller,
                       request.teamThreadId,
                     );
                   const team = teamCatalog;
@@ -2226,14 +2243,16 @@ export function createProductionAccountCarrier(
                   )
                     accountResponseGuard.set(reply, {
                       async publish(write, final) {
-                        const budget = createDEntryAccountReadBudget(
-                          AbortSignal.any([signal, final]),
-                        );
+                        using budget = createDEntryAccountReadBudget(caller, [
+                          revoked,
+                          final,
+                        ]);
                         const active = budget.signal;
-                        const focused = AbortSignal.any([
+                        using focusedLink = createLinkedAbortSignal([
                           active,
                           selectedFocus,
                         ]);
+                        const focused = focusedLink.signal;
                         let published = false;
                         const publish = (
                           ordinary: DEntryAccountDirectory['roots'],
@@ -2360,11 +2379,12 @@ export function createProductionAccountCarrier(
         own(
           (async () => {
             const stop = new AbortController();
-            const signal = AbortSignal.any([
+            using signalLink = createLinkedAbortSignal([
               socket.signal,
               revoked,
               stop.signal,
             ]);
+            const signal = signalLink.signal;
             type Stream = {
               stop: AbortController;
               cancel: AbortController;
@@ -2413,7 +2433,11 @@ export function createProductionAccountCarrier(
                 if (streams.has(streamId) || streams.size >= 64) throw denied();
                 const streamStop = new AbortController();
                 const browserCancel = new AbortController();
-                const child = AbortSignal.any([signal, streamStop.signal]);
+                const childLink = createLinkedAbortSignal([
+                  signal,
+                  streamStop.signal,
+                ]);
+                const child = childLink.signal;
                 const record: Stream = {
                   stop: streamStop,
                   cancel: browserCancel,
@@ -2502,9 +2526,10 @@ export function createProductionAccountCarrier(
                             { kind: 'page', scopeId, endpoint, args },
                             active,
                           );
-                          const delivery = stream.failed
-                            ? AbortSignal.any([active, stream.failed])
-                            : active;
+                          using deliveryLink = stream.failed
+                            ? createLinkedAbortSignal([active, stream.failed])
+                            : undefined;
+                          const delivery = deliveryLink?.signal ?? active;
                           if (record.uplink) {
                             record.input = async (frame) => {
                               try {
@@ -2640,9 +2665,10 @@ export function createProductionAccountCarrier(
                             },
                             active,
                           );
-                          const delivery = rows.failed
-                            ? AbortSignal.any([active, rows.failed])
-                            : active;
+                          using deliveryLink = rows.failed
+                            ? createLinkedAbortSignal([active, rows.failed])
+                            : undefined;
+                          const delivery = deliveryLink?.signal ?? active;
                           for await (const item of rows) {
                             if (item.scopeId !== scopeId) throw denied();
                             const value = projectAccountJobRows(
@@ -2691,14 +2717,18 @@ export function createProductionAccountCarrier(
                   const facts = checked
                     ? checked.resource.proof
                     : await pin(context, selection, child);
+                  using team = checked?.resource.teamSource
+                    ? createLinkedAbortSignal([
+                        child,
+                        checked.resource.teamSource,
+                      ])
+                    : undefined;
                   const authority =
                     checked &&
                     (await openAccountStreamAuthority(
                       facts.identity,
                       context.sessionId,
-                      checked.resource.teamSource
-                        ? AbortSignal.any([child, checked.resource.teamSource])
-                        : child,
+                      team?.signal ?? child,
                       async (signal) => {
                         const current = await socket.current(signal, {
                           observe: true,
@@ -2774,7 +2804,7 @@ export function createProductionAccountCarrier(
                               },
                               active,
                             );
-                      const delivery = AbortSignal.any([
+                      using deliveryLink = createLinkedAbortSignal([
                         active,
                         ...('revoked' in stream && stream.revoked
                           ? [stream.revoked]
@@ -2783,6 +2813,7 @@ export function createProductionAccountCarrier(
                           ? [stream.failed]
                           : []),
                       ]);
+                      const delivery = deliveryLink.signal;
                       const projectedModels = new Map<string, JsonValue>();
                       const modelHistory = new Map<string, JsonValue>();
                       const modelProjection = (sessionId: string) => ({
@@ -2996,16 +3027,20 @@ export function createProductionAccountCarrier(
                                 },
                                 checked?.resource.teamSource && teamThreadId
                                   ? (write) =>
-                                      publishTeamHistory(
-                                        context,
-                                        checked.resource,
-                                        teamThreadId,
-                                        AbortSignal.any([
+                                      withLinkedAbortSignal(
+                                        [
                                           delivery,
                                           browserCancel.signal,
                                           checked.resource.teamSource!,
-                                        ]),
-                                        write,
+                                        ],
+                                        (active) =>
+                                          publishTeamHistory(
+                                            context,
+                                            checked.resource,
+                                            teamThreadId,
+                                            active,
+                                            write,
+                                          ),
                                       )
                                   : undefined,
                               );
@@ -3191,6 +3226,7 @@ export function createProductionAccountCarrier(
                   })
                   .finally(async () => {
                     streamStop.abort();
+                    childLink.dispose();
                     await record.uplink?.join();
                   });
                 record.joined = joined;

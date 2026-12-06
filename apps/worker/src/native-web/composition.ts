@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { addAbortListener, once } from 'node:events';
 import type {
   PersonVmBinding,
   PersonVmBootstrapScope,
@@ -15,6 +15,7 @@ import type {
   ReadonlyCommandMemoryDirectory,
 } from '@allrice/person-vm';
 import {
+  createLinkedAbortSignal,
   NativeWebGuestLaunchUnacknowledged,
   PersonVmError,
   sameVmBinding,
@@ -228,6 +229,18 @@ export function createAssignedNativeWebStartup(input: {
     return operation;
   }
   type RunningGroup = NonNullable<ReturnType<typeof running.get>>;
+  type ObservedGroup = {
+    owners: readonly AbortSignal[];
+    signal: AbortSignal;
+  };
+  const groupLifetimes = new WeakMap<RunningGroup, Set<ObservedGroup>>();
+  const ownerLifetimes = new WeakMap<
+    NativeWebOwner,
+    {
+      group: RunningGroup;
+      signal: AbortSignal;
+    }
+  >();
   function update<T>(group: RunningGroup, work: () => Promise<T>) {
     const previous = group.updating;
     const operation = track(async () => {
@@ -278,7 +291,12 @@ export function createAssignedNativeWebStartup(input: {
           const exits = [...group.owners].flatMap(([id, owner]) =>
             group.blockedEmployees.has(id) ? [] : [owner.jobExited],
           );
-          const wake = AbortSignal.any([signal, changed, ...exits]);
+          using capacityWait = createLinkedAbortSignal([
+            signal,
+            changed,
+            ...exits,
+          ]);
+          const wake = capacityWait.signal;
           if (!wake.aborted) await once(wake, 'abort');
         }
       } finally {
@@ -917,7 +935,8 @@ export function createAssignedNativeWebStartup(input: {
     ) {
       return track(async () => {
         const web = current(binding, startup);
-        signal = AbortSignal.any([signal, lifetime]);
+        using planning = createLinkedAbortSignal([signal, lifetime]);
+        signal = planning.signal;
         signal.throwIfAborted();
         const cold = coldEmployees(web, signal);
         signal.throwIfAborted();
@@ -1204,11 +1223,26 @@ export function createAssignedNativeWebStartup(input: {
         )
       )
         throw new PersonVmError('RUNTIME_NOT_READY');
-      return AbortSignal.any([
+      const owners = [...group.owners.values()].map((owner) => owner.revoked);
+      const scopes = groupLifetimes.get(group) ?? new Set<ObservedGroup>();
+      for (const existing of scopes) {
+        if (
+          existing.owners.length === owners.length &&
+          existing.owners.every((owner, index) => owner === owners[index])
+        )
+          return existing.signal;
+      }
+      // Each observation follows its exact owners until one of them retires.
+      const scope = createLinkedAbortSignal([
         lifetime,
         group.revoked.signal,
-        ...[...group.owners.values()].map((owner) => owner.revoked),
+        ...owners,
       ]);
+      const observed = { owners, signal: scope.signal };
+      scopes.add(observed);
+      groupLifetimes.set(group, scopes);
+      addAbortListener(scope.signal, () => scopes.delete(observed));
+      return scope.signal;
     },
     assertAuthenticatedEntry(
       binding: PersonVmBinding,
@@ -1454,7 +1488,12 @@ export function createAssignedNativeWebStartup(input: {
       const guest = input.hotGuest;
       if (!guest || !sameVmBinding(group.binding, binding))
         throw new PersonVmError('ACTIVITY_UNKNOWN');
-      const signal = AbortSignal.any([caller, lifetime, group.revoked.signal]);
+      using rosterCheck = createLinkedAbortSignal([
+        caller,
+        lifetime,
+        group.revoked.signal,
+      ]);
+      const signal = rosterCheck.signal;
       const assertGroup = () => {
         signal.throwIfAborted();
         if (
@@ -1564,7 +1603,11 @@ export function createAssignedNativeWebStartup(input: {
         )
           throw new PersonVmError('RUNTIME_NOT_READY');
         const selected = this.catalog(binding, employeeInstanceId);
-        const active = AbortSignal.any([caller, selected.revoked]);
+        using verification = createLinkedAbortSignal([
+          caller,
+          selected.revoked,
+        ]);
+        const active = verification.signal;
         active.throwIfAborted();
         const previous = group.verifiedEmployees.get(employeeInstanceId);
         if (previous && !previous.aborted && !modelAdapter) return previous;
@@ -1625,15 +1668,23 @@ export function createAssignedNativeWebStartup(input: {
       );
       if (!owner || !endpoint || !owner.controlReady())
         throw new PersonVmError('RUNTIME_NOT_READY');
+      let observed = ownerLifetimes.get(owner);
+      if (observed?.group !== group) {
+        observed = {
+          group,
+          signal: createLinkedAbortSignal([
+            lifetime,
+            group.revoked.signal,
+            owner.revoked,
+          ]).signal,
+        };
+        ownerLifetimes.set(owner, observed);
+      }
       return Object.freeze({
         receipt,
         endpoint,
         bindingRef: group.bindingRef,
-        revoked: AbortSignal.any([
-          lifetime,
-          group.revoked.signal,
-          owner.revoked,
-        ]),
+        revoked: observed.signal,
         owner,
       });
     },

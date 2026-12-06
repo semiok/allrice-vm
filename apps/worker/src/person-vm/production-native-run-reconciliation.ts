@@ -18,8 +18,10 @@ import {
   publishDEntryNativeRunTerminal,
 } from '@allrice/database';
 import {
+  createLinkedAbortSignal,
   PersonVmError,
   PostgresPersonVmStore,
+  withLinkedAbortSignal,
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import type { NativeWebOwner } from '../native-web/owner.js';
@@ -78,7 +80,8 @@ async function reconcileDeliveries(
   );
   for (const offer of offers) {
     signal.throwIfAborted();
-    const active = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
+    using budget = createLinkedAbortSignal([signal], { timeoutMs: 45_000 });
+    const active = budget.signal;
     try {
       const { candidates } = await listDEntryNativeRunCandidates(
         scope,
@@ -181,10 +184,11 @@ export async function reconcileNativeDeliveries(
           active.get(owner) ?? new Map<string, Promise<void>>();
         if (activeScopes.has(scope.employeeInstanceId)) continue;
         active.set(owner, activeScopes);
-        const current = AbortSignal.any([signal, revoked]);
         activeScopes.set(
           scope.employeeInstanceId,
-          reconcileDeliveries(owner, scope, storage, current, sql)
+          withLinkedAbortSignal([signal, revoked], (current) =>
+            reconcileDeliveries(owner, scope, storage, current, sql),
+          )
             .catch(() => {})
             .finally(() => {
               activeScopes.delete(scope.employeeInstanceId);
@@ -299,7 +303,8 @@ export async function reconcileNativeRunTerminals(
           continue;
         scan.revision = revision;
         scan.inFlight = true;
-        const active = AbortSignal.any([signal, revoked]);
+        const observation = createLinkedAbortSignal([signal, revoked]);
+        const active = observation.signal;
         const task = (async () => {
           scan.nextAt = Date.now() + 1_000;
           const database = (sql ??= createDedicatedDatabase(getDatabase(), {
@@ -336,6 +341,7 @@ export async function reconcileNativeRunTerminals(
             // A transient PostgreSQL read gets a new attempt at the same cursor.
           })
           .finally(() => {
+            observation.dispose();
             scan.inFlight = false;
             pending.delete(task);
           });
@@ -369,10 +375,10 @@ export async function reconcileRetiredNativeGoalRuns(
       for (const { candidate, owner } of page.candidates) {
         if (signal.aborted) break;
         try {
-          const deadline = AbortSignal.any([
-            signal,
-            AbortSignal.timeout(5_000),
-          ]);
+          using budget = createLinkedAbortSignal([signal], {
+            timeoutMs: 5_000,
+          });
+          const deadline = budget.signal;
           const { key, guest } = await PostgresPersonVmStore.withDedicatedReads(
             () =>
               account.currentModel(
@@ -387,7 +393,11 @@ export async function reconcileRetiredNativeGoalRuns(
               ),
           );
           if (!guest.readPersistedRunTerminalFor) continue;
-          const active = AbortSignal.any([deadline, guest.revoked]);
+          using observation = createLinkedAbortSignal([
+            deadline,
+            guest.revoked,
+          ]);
+          const active = observation.signal;
           const reader = { host: key, jobId: guest.nativeInstanceId };
           const end = await guest.readPersistedRunTerminalFor(
             dEntryNativeRunJournalSelection(candidate),

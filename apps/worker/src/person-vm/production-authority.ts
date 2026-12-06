@@ -18,6 +18,7 @@ import {
 } from '@allrice/database';
 import {
   PersonVmError,
+  withLinkedAbortSignal,
   type PersonVmAction,
   type PersonVmAuthority,
   type PersonVmBinding,
@@ -70,13 +71,12 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
   const stopped = new AbortController();
   const pending = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
-  const active = (signal: AbortSignal, operation?: Operation) =>
-    AbortSignal.any([
-      stopped.signal,
-      signal,
-      ...(lifetime ? [lifetime] : []),
-      ...(operation ? [operation.signal] : []),
-    ]);
+  const sources = (signal: AbortSignal, operation?: Operation) => [
+    stopped.signal,
+    signal,
+    ...(lifetime ? [lifetime] : []),
+    ...(operation ? [operation.signal] : []),
+  ];
   function own<T>(work: () => Promise<T>, operation?: Operation) {
     const task = Promise.resolve().then(work);
     pending.add(task);
@@ -156,56 +156,63 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
       signal: AbortSignal,
     ) {
       const operation = operations.getStore();
-      return own(async () => {
-        const stop = active(signal, operation);
-        stop.throwIfAborted();
-        if (operation) guard(operation, stop);
-        const scope = user(context);
-        const modelRead = modelReads.get(scope.requestId);
-        if (modelRead) {
-          if (
-            action !== 'read' ||
-            JSON.stringify(scope) !== JSON.stringify(modelRead.context)
-          )
-            denied();
-          const caller = AbortSignal.any([stop, modelRead.signal]);
-          caller.throwIfAborted();
-          await modelRead.verify(caller);
-          caller.throwIfAborted();
-          return {
-            personId: scope.actor.id,
-            organizationId: scope.organizationId,
-          };
-        }
-        if (action === 'read') {
-          const principal = await readContentPrincipal(scope);
-          stop.throwIfAborted();
-          if (operation) guard(operation, stop);
-          if (
-            !principal ||
-            principal.userId !== scope.actor.id ||
-            principal.organizationId !== scope.organizationId
-          )
-            denied();
-          return {
-            personId: principal.userId,
-            organizationId: principal.organizationId,
-          };
-        }
-        // No new public stop/delete permission. Existing internal owner cleanup
-        // does not obtain authority by pretending to be a read/start request.
-        if (action !== 'create' && action !== 'start') denied();
-        if (
-          !operation ||
-          !operation.active ||
-          operation.context.sessionId !== scope.sessionId ||
-          operation.context.actor.id !== scope.actor.id ||
-          operation.context.organizationId !== scope.organizationId ||
-          operation.context.workspaceId !== scope.workspaceId
-        )
-          denied();
-        return current(operation, stop);
-      }, operation);
+      return own(
+        () =>
+          withLinkedAbortSignal(sources(signal, operation), async (stop) => {
+            stop.throwIfAborted();
+            if (operation) guard(operation, stop);
+            const scope = user(context);
+            const modelRead = modelReads.get(scope.requestId);
+            if (modelRead) {
+              if (
+                action !== 'read' ||
+                JSON.stringify(scope) !== JSON.stringify(modelRead.context)
+              )
+                denied();
+              await withLinkedAbortSignal(
+                [stop, modelRead.signal],
+                async (caller) => {
+                  caller.throwIfAborted();
+                  await modelRead.verify(caller);
+                  caller.throwIfAborted();
+                },
+              );
+              return {
+                personId: scope.actor.id,
+                organizationId: scope.organizationId,
+              };
+            }
+            if (action === 'read') {
+              const principal = await readContentPrincipal(scope);
+              stop.throwIfAborted();
+              if (operation) guard(operation, stop);
+              if (
+                !principal ||
+                principal.userId !== scope.actor.id ||
+                principal.organizationId !== scope.organizationId
+              )
+                denied();
+              return {
+                personId: principal.userId,
+                organizationId: principal.organizationId,
+              };
+            }
+            // No new public stop/delete permission. Existing internal owner cleanup
+            // does not obtain authority by pretending to be a read/start request.
+            if (action !== 'create' && action !== 'start') denied();
+            if (
+              !operation ||
+              !operation.active ||
+              operation.context.sessionId !== scope.sessionId ||
+              operation.context.actor.id !== scope.actor.id ||
+              operation.context.organizationId !== scope.organizationId ||
+              operation.context.workspaceId !== scope.workspaceId
+            )
+              denied();
+            return current(operation, stop);
+          }),
+        operation,
+      );
     },
   });
   return Object.freeze({
@@ -218,7 +225,7 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
       verify: (active: AbortSignal) => Promise<unknown>,
     ) {
       const scope = user(context);
-      active(signal).throwIfAborted();
+      for (const source of sources(signal)) source.throwIfAborted();
       if (modelReads.has(scope.requestId)) denied();
       modelReads.set(scope.requestId, { context: scope, signal, verify });
       return () => {
@@ -241,15 +248,17 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
             scope.workspaceId !== identity.workspaceId)
         )
           denied();
-        return run(
-          {
-            context: scope,
-            expected: Object.freeze(identity),
-            signal: active(signal),
-            active: true,
-            pending: new Set(),
-          },
-          work,
+        return withLinkedAbortSignal(sources(signal), (active) =>
+          run(
+            {
+              context: scope,
+              expected: Object.freeze(identity),
+              signal: active,
+              active: true,
+              pending: new Set(),
+            },
+            work,
+          ),
         );
       });
     },
@@ -259,14 +268,16 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
       work: () => Promise<T>,
     ) {
       return own(() =>
-        run(
-          {
-            context: user(context),
-            signal: active(signal),
-            active: true,
-            pending: new Set(),
-          },
-          work,
+        withLinkedAbortSignal(sources(signal), (active) =>
+          run(
+            {
+              context: user(context),
+              signal: active,
+              active: true,
+              pending: new Set(),
+            },
+            work,
+          ),
         ),
       );
     },
@@ -284,60 +295,67 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
       dispatch: () => Promise<void>,
     ) {
       const operation = operations.getStore();
-      return own(async () => {
-        const checking = active(signal, operation);
-        if (
-          !operation ||
-          !operation.expected ||
-          !sameDEntryIdentity(operation.expected, expected) ||
-          operation.context.sessionId !== context.sessionId ||
-          context.actor.type !== 'user' ||
-          context.actor.id !== binding.personId ||
-          expected.personId !== binding.personId ||
-          expected.organizationId !== binding.organizationId
-        )
-          denied();
-        guard(operation, checking);
-        await withOwnedPersonVmAuthorityTransaction(
-          getDatabase(),
-          'isolation level read committed',
-          checking,
-          async (tx, locked) => {
-            await tx`set local statement_timeout = '3000ms'`;
-            const roster = await readPersonVmWakeRoster(
-              tx,
-              binding,
-              [expected],
-              true,
-            );
-            if (!roster) denied();
-            const [session] = await tx`select s.id from allrice_sessions s
+      return own(
+        () =>
+          withLinkedAbortSignal(
+            sources(signal, operation),
+            async (checking) => {
+              if (
+                !operation ||
+                !operation.expected ||
+                !sameDEntryIdentity(operation.expected, expected) ||
+                operation.context.sessionId !== context.sessionId ||
+                context.actor.type !== 'user' ||
+                context.actor.id !== binding.personId ||
+                expected.personId !== binding.personId ||
+                expected.organizationId !== binding.organizationId
+              )
+                denied();
+              guard(operation, checking);
+              await withOwnedPersonVmAuthorityTransaction(
+                getDatabase(),
+                'isolation level read committed',
+                checking,
+                async (tx, locked) => {
+                  await tx`set local statement_timeout = '3000ms'`;
+                  const roster = await readPersonVmWakeRoster(
+                    tx,
+                    binding,
+                    [expected],
+                    true,
+                  );
+                  if (!roster) denied();
+                  const [session] = await tx`select s.id from allrice_sessions s
               where s.id=${context.sessionId} and s.user_id=${binding.personId}
                 and s.revoked_at is null and s.expires_at > clock_timestamp()
               for share of s nowait`;
-            if (!session) denied();
-            if (expected.threadId) {
-              const [thread] = await tx`select t.id from allrice_chat_sessions t
+                  if (!session) denied();
+                  if (expected.threadId) {
+                    const [thread] =
+                      await tx`select t.id from allrice_chat_sessions t
                 where t.id=${expected.threadId} and t.workspace_id=${expected.workspaceId}
                   and t.organization_id=${binding.organizationId} and t.owner_id=${binding.personId}
                   and t.execution_generation='4.0' and t.archived_at is null
                   and coalesce(t.employee_instance_id,t.employee_assignment_id)=${expected.employeeInstanceId}
                 for share of t nowait`;
-              if (!thread) denied();
-            }
-            await tx`select m.id from allrice_memberships m
+                    if (!thread) denied();
+                  }
+                  await tx`select m.id from allrice_memberships m
               where m.user_id=${binding.personId} and m.organization_id=${binding.organizationId}
                 and m.active and m.role in ('admin','member')
                 and (m.workspace_id is null or m.workspace_id=${expected.workspaceId})
               order by m.id for share of m nowait`;
-            await assertTicket(tx, locked);
-            guard(operation, locked);
-            // The authorization connection orders revocation against dispatch.
-            // The native command has its own physical lease and bounded join.
-            await dispatch();
-          },
-        );
-      }, operation);
+                  await assertTicket(tx, locked);
+                  guard(operation, locked);
+                  // The authorization connection orders revocation against dispatch.
+                  // The native command has its own physical lease and bounded join.
+                  await dispatch();
+                },
+              );
+            },
+          ),
+        operation,
+      );
     },
     close() {
       if (closing) return closing;

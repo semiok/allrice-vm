@@ -13,7 +13,10 @@ import type {
   DEntryAccountHostRecord,
   DEntryAccountHostStore,
 } from '@allrice/database';
-import type { PersonVmManagedJob } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  type PersonVmManagedJob,
+} from '@allrice/person-vm';
 
 type ReadyProcess = Readonly<{
   kind: 'ready';
@@ -269,7 +272,8 @@ export function createAccountHostSupervisor(input: {
     retryAfterStop = true,
     firstAccount?: RequestContext,
   ): Promise<Admission> {
-    const checking = AbortSignal.any([lifetime, signal]);
+    using acquisition = createLinkedAbortSignal([lifetime, signal]);
+    const checking = acquisition.signal;
     checking.throwIfAborted();
     const reservation = await store.reserve(vm);
     const { record } = reservation;
@@ -299,9 +303,8 @@ export function createAccountHostSupervisor(input: {
     if (status) return status;
     // This foreground/schedule demand is still outstanding. Consume the
     // confirmed predecessor and retry once under the current physical VM.
-    return retryAfterStop
-      ? acquire(vm, checking, false, firstAccount)
-      : { kind: 'waiting', host: record.key };
+    if (retryAfterStop) return await acquire(vm, checking, false, firstAccount);
+    return { kind: 'waiting', host: record.key };
   }
 
   async function stopIdle(
@@ -359,7 +362,8 @@ export function createAccountHostSupervisor(input: {
     signal: AbortSignal,
     stage?: (stage: AccountHostReconciliationStage) => void,
   ): Promise<Admission> {
-    const checking = AbortSignal.any([lifetime, signal]);
+    using reconciliation = createLinkedAbortSignal([lifetime, signal]);
+    const checking = reconciliation.signal;
     checking.throwIfAborted();
     async function afterCrash() {
       if (port.canRelaunch && !(await port.canRelaunch(vm, checking)))
@@ -369,7 +373,7 @@ export function createAccountHostSupervisor(input: {
     stage?.('host-record');
     const row = await store.read(vm.personId);
     if (!row || row.phase === 'stopped') {
-      if (row?.stopReason === 'crash') return afterCrash();
+      if (row?.stopReason === 'crash') return await afterCrash();
       return { kind: 'wake-required' };
     }
     stage?.('native-job');
@@ -381,12 +385,12 @@ export function createAccountHostSupervisor(input: {
       // An idle Host stays asleep until explicit foreground/scheduler demand.
       if (after && after.phase !== 'stopped')
         return { kind: 'waiting', host: after.key };
-      if (after?.stopReason === 'crash') return afterCrash();
+      if (after?.stopReason === 'crash') return await afterCrash();
       return { kind: 'wake-required' };
     }
     if (row.phase === 'running' && status.kind === 'ready') {
       stage?.('idle-sample');
-      return stopIdle(row, checking);
+      return await stopIdle(row, checking);
     }
     return status;
   }

@@ -371,7 +371,7 @@ it.each(['first account', 'retained employee account'] as const)(
       f.identity,
     );
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const timeout = vi.spyOn(globalThis, 'setTimeout');
     try {
       await expect(prepare(original.signal)).resolves.toEqual({
         state: 'preparing',
@@ -381,7 +381,7 @@ it.each(['first account', 'retained employee account'] as const)(
         state: 'preparing',
       });
       expect(f.start).not.toHaveBeenCalled();
-      expect(timeout).not.toHaveBeenCalledWith(300_000);
+      expect(timeout.mock.calls.some(([, ms]) => ms === 300_000)).toBe(false);
       pressure = 'normal';
       await expect
         .poll(() => f.start.mock.calls.length, { timeout: 5_000 })
@@ -488,13 +488,7 @@ it.each(['native inspection', 'gateway fence'] as const)(
       }
       return delay(3_600_000, false, { signal, ref: false });
     });
-    const timeout = new AbortController();
-    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
-    const clock = vi
-      .spyOn(AbortSignal, 'timeout')
-      .mockImplementation((ms) =>
-        ms === 300_000 ? timeout.signal : nativeTimeout(ms),
-      );
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     f.resolve.mockRejectedValue(new EgressError('STALE_BINDING'));
     vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
       f.identity,
@@ -514,21 +508,18 @@ it.each(['native inspection', 'gateway fence'] as const)(
     try {
       await expect(prepare()).resolves.toEqual({ state: 'preparing' });
       const attempt = await entered.promise;
-      expect(clock).toHaveBeenCalledWith(300_000);
-      const reason = new DOMException(
-        'Native inspection deadline',
-        'TimeoutError',
-      );
-      timeout.abort(reason);
-      expect(attempt.reason).toBe(reason);
+      await vi.advanceTimersByTimeAsync(299_999);
+      expect(attempt.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(attempt.reason).toMatchObject({ name: 'TimeoutError' });
       joined.resolve();
+      vi.useRealTimers();
       await expect.poll(prepare).toEqual({ state: 'failed' });
       expect(wait).not.toHaveBeenCalled();
       expect(f.start).not.toHaveBeenCalled();
     } finally {
-      timeout.abort();
       joined.resolve();
-      clock.mockRestore();
+      vi.useRealTimers();
       vi.mocked(database.requireDEntryNativeIdentity).mockReset();
       await f.owner.close();
     }

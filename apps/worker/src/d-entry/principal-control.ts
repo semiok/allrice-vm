@@ -1,6 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { dEntryStartupTiming } from './startup-timing.js';
 import { sameDEntryIdentity } from '@allrice/contracts';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller/types';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
@@ -415,6 +416,17 @@ export function createDEntryPrincipalControl(
   const shutdown = new AbortController();
   let stopped = false,
     closing: Promise<void> | undefined;
+  function openCleanupWire<T>(open: (signal: AbortSignal) => T) {
+    // rc.2 combines the caller signal for each invocation. The cleanup
+    // carrier must remain live for its own close acknowledgement.
+    const wire = createLinkedAbortSignal([input.carrier], { ownSignal: true });
+    try {
+      return { handle: open(wire.signal), dispose: wire.dispose };
+    } catch (error) {
+      wire.dispose();
+      throw error;
+    }
+  }
   const control = {
     acquire(
       value: DEntryScopeIssue,
@@ -545,20 +557,31 @@ export function createDEntryPrincipalControl(
           if (joined || revoked.signal.aborted)
             return Promise.reject(Error('PRINCIPAL_SCOPE_CLOSED'));
           if (running) return running;
-          const business = AbortSignal.any([caller, signal, revoked.signal]);
+          const scope = createLinkedAbortSignal([
+            caller,
+            signal,
+            revoked.signal,
+          ]);
+          const business = scope.signal;
           const cancelled = () => {
             void activity.close().catch(() => {});
           };
           business.addEventListener('abort', cancelled, { once: true });
-          detachRun = () => business.removeEventListener('abort', cancelled);
+          detachRun = () => {
+            business.removeEventListener('abort', cancelled);
+            scope.dispose();
+          };
           running = Promise.resolve().then(async () => {
             business.throwIfAborted();
             if (stopped) throw Error('PRINCIPAL_CONTROL_CLOSED');
             started = true;
             const timing = dEntryStartupTiming('principal-wire');
-            const handle = TYPERT_REMOTE.methods[
-              'allricePrincipal/openScope'
-            ].invoke(root.remote, { issue }, input.carrier);
+            const opening = TYPERT_REMOTE.methods['allricePrincipal/openScope'];
+            const openingResult = opening.result.create();
+            const wire = openCleanupWire((signal) =>
+              opening.invoke(root.remote, { issue }, signal),
+            );
+            const { handle } = wire;
             let skillWatch:
               ReturnType<NonNullable<typeof skillSource>['watch']> | undefined;
             let catalog: string | undefined;
@@ -625,9 +648,7 @@ export function createDEntryPrincipalControl(
               handle,
               issue.scopeId,
               input.cleanupTimeoutMs,
-              TYPERT_REMOTE.methods[
-                'allricePrincipal/openScope'
-              ].result.create(),
+              openingResult,
               (frame) => {
                 if (frame.type === 'skill-cancel') {
                   skillReads.get(frame.id)?.abort();
@@ -637,7 +658,11 @@ export function createDEntryPrincipalControl(
                   if (!published || skillReads.has(frame.id)) throw unknown();
                   if (business.aborted) return false;
                   const stop = new AbortController();
-                  const active = AbortSignal.any([business, stop.signal]);
+                  const readLink = createLinkedAbortSignal([
+                    business,
+                    stop.signal,
+                  ]);
+                  const active = readLink.signal;
                   const { id, read } = frame;
                   skillReads.set(id, stop);
                   const task = Promise.resolve()
@@ -687,7 +712,10 @@ export function createDEntryPrincipalControl(
                         handle.send({ type: 'skill-result', id, result });
                       }
                     })
-                    .finally(() => skillReads.delete(id));
+                    .finally(() => {
+                      readLink.dispose();
+                      skillReads.delete(id);
+                    });
                   trackSkill(task);
                   return false;
                 }
@@ -738,6 +766,7 @@ export function createDEntryPrincipalControl(
                 ? shutdown.signal
                 : undefined,
             );
+            void relay.done.then(wire.dispose, wire.dispose);
             if (business.aborted || joined) void relay.close().catch(() => {});
             const first = await timing.run(
               'openScope-first-frame',
@@ -762,96 +791,103 @@ export function createDEntryPrincipalControl(
               const previous = terminalKey
                 ? terminalOperations.get(terminalKey)
                 : undefined;
-              const invocationSignal = AbortSignal.any([active, business]);
-              const task = Promise.resolve().then(async () => {
-                if (previous)
-                  await waitForTerminalOperation(previous, invocationSignal);
-                invocationSignal.throwIfAborted();
-                const protectedCall =
-                  'kind' in call ? pageModelInput(call) : call;
-                const observation =
-                  protectedCall &&
-                  (await beforeInvoke?.(protectedCall, invocationSignal));
-                try {
-                  business.throwIfAborted();
-                  active.throwIfAborted();
-                } catch (error) {
-                  await observation?.undispatched();
-                  throw error;
-                }
-                const terminalCreate =
-                  'kind' in call &&
-                  issue.access === 'page' &&
-                  issue.terminalOwner &&
-                  call.endpoint === 'terminal/create'
-                    ? reserveTerminal(terminalIdentity)
-                    : undefined;
-                const closeKey =
-                  'kind' in call && call.endpoint === 'terminal/close'
-                    ? terminalKey
-                    : undefined;
-                const terminalClosures = closeKey
-                  ? [...activities].map((entry) =>
-                      entry.prepareTerminalClose(closeKey),
-                    )
-                  : [];
-                let known = false;
-                let terminalSettlement: TerminalCreateSettlement =
-                  'unconfirmed';
-                try {
-                  const result = await TYPERT_REMOTE.methods[
-                    'allricePrincipal/invokeScoped'
-                  ].invoke(root.remote, { call }, invocationSignal);
-                  if (!result.ok) {
-                    const code = String(result.error?.code);
-                    if (terminalCreateUnallocated(result.error))
-                      terminalSettlement = 'unallocated';
-                    // rc.2 can reject a tombstoned identity after native
-                    // allocation. Its settled reply permits an inventory
-                    // check, while a lost reply still requires scope join.
-                    if (code === 'terminal/unavailable')
-                      terminalSettlement = 'possibly-allocated';
-                    // These rc.2 prompt-specific failures precede inbox
-                    // admission. Generic gateway failures prove no outcome.
-                    if (
-                      protectedCall &&
-                      isCertainNativePromptRejection(protectedCall, code)
-                    ) {
-                      known = true;
-                      await observation?.undispatched();
-                    }
-                    throw result.error;
-                  }
-                  const value = TYPERT_REMOTE.methods[
-                    'allricePrincipal/invokeScoped'
-                  ].result
-                    .create()
-                    .parse(result.value);
-                  if (value.endpoint !== call.endpoint)
-                    throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
-                  terminalSettlement = 'possibly-allocated';
-                  for (const confirm of terminalClosures) confirm?.();
-                  if (protectedCall?.endpoint === 'subagents/prompt') {
-                    if (!('kind' in value) || !observation?.assertInserted)
-                      throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
-                    const receipt = Subagents.methods['subagents/prompt'].result
-                      .create()
-                      .parse(value.value);
-                    await observation.assertInserted(
-                      receipt.messageId,
-                      invocationSignal,
-                    );
-                  }
-                  known = true;
-                  observation?.accepted();
-                  business.throwIfAborted();
-                  active.throwIfAborted();
-                  return value;
-                } finally {
-                  terminalCreate?.(terminalSettlement);
-                  if (!known) observation?.unknown();
-                }
+              const invocation = createLinkedAbortSignal([active, business], {
+                ownSignal: true,
               });
+              const invocationSignal = invocation.signal;
+              const task = Promise.resolve()
+                .then(async () => {
+                  if (previous)
+                    await waitForTerminalOperation(previous, invocationSignal);
+                  invocationSignal.throwIfAborted();
+                  const protectedCall =
+                    'kind' in call ? pageModelInput(call) : call;
+                  const observation =
+                    protectedCall &&
+                    (await beforeInvoke?.(protectedCall, invocationSignal));
+                  try {
+                    business.throwIfAborted();
+                    active.throwIfAborted();
+                  } catch (error) {
+                    await observation?.undispatched();
+                    throw error;
+                  }
+                  const terminalCreate =
+                    'kind' in call &&
+                    issue.access === 'page' &&
+                    issue.terminalOwner &&
+                    call.endpoint === 'terminal/create'
+                      ? reserveTerminal(terminalIdentity)
+                      : undefined;
+                  const closeKey =
+                    'kind' in call && call.endpoint === 'terminal/close'
+                      ? terminalKey
+                      : undefined;
+                  const terminalClosures = closeKey
+                    ? [...activities].map((entry) =>
+                        entry.prepareTerminalClose(closeKey),
+                      )
+                    : [];
+                  let known = false;
+                  let terminalSettlement: TerminalCreateSettlement =
+                    'unconfirmed';
+                  try {
+                    const result = await TYPERT_REMOTE.methods[
+                      'allricePrincipal/invokeScoped'
+                    ].invoke(root.remote, { call }, invocationSignal);
+                    if (!result.ok) {
+                      const code = String(result.error?.code);
+                      if (terminalCreateUnallocated(result.error))
+                        terminalSettlement = 'unallocated';
+                      // rc.2 can reject a tombstoned identity after native
+                      // allocation. Its settled reply permits an inventory
+                      // check, while a lost reply still requires scope join.
+                      if (code === 'terminal/unavailable')
+                        terminalSettlement = 'possibly-allocated';
+                      // These rc.2 prompt-specific failures precede inbox
+                      // admission. Generic gateway failures prove no outcome.
+                      if (
+                        protectedCall &&
+                        isCertainNativePromptRejection(protectedCall, code)
+                      ) {
+                        known = true;
+                        await observation?.undispatched();
+                      }
+                      throw result.error;
+                    }
+                    const value = TYPERT_REMOTE.methods[
+                      'allricePrincipal/invokeScoped'
+                    ].result
+                      .create()
+                      .parse(result.value);
+                    if (value.endpoint !== call.endpoint)
+                      throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+                    terminalSettlement = 'possibly-allocated';
+                    for (const confirm of terminalClosures) confirm?.();
+                    if (protectedCall?.endpoint === 'subagents/prompt') {
+                      if (!('kind' in value) || !observation?.assertInserted)
+                        throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+                      const receipt = Subagents.methods[
+                        'subagents/prompt'
+                      ].result
+                        .create()
+                        .parse(value.value);
+                      await observation.assertInserted(
+                        receipt.messageId,
+                        invocationSignal,
+                      );
+                    }
+                    known = true;
+                    observation?.accepted();
+                    business.throwIfAborted();
+                    active.throwIfAborted();
+                    return value;
+                  } finally {
+                    terminalCreate?.(terminalSettlement);
+                    if (!known) observation?.unknown();
+                  }
+                })
+                .finally(invocation.dispose);
               if (terminalKey) {
                 // A close receipt can only clear its own allocation. Order
                 // creates and closes for that key across all login scopes.
@@ -884,18 +920,29 @@ export function createDEntryPrincipalControl(
               active.throwIfAborted();
               if (call.scopeId !== issue.scopeId)
                 throw Error('PRINCIPAL_SCOPE_MISMATCH');
-              const handle = TYPERT_REMOTE.methods[
-                'allricePrincipal/streamScoped'
-              ].invoke(root.remote, { call }, input.carrier);
-              const current = AbortSignal.any([business, active]);
+              const method =
+                TYPERT_REMOTE.methods['allricePrincipal/streamScoped'];
+              const result = method.result.create();
+              const link = createLinkedAbortSignal([business, active]);
+              const current = link.signal;
+              let wire: ReturnType<
+                typeof openCleanupWire<ReturnType<typeof method.invoke>>
+              >;
+              try {
+                wire = openCleanupWire((signal) =>
+                  method.invoke(root.remote, { call }, signal),
+                );
+              } catch (error) {
+                link.dispose();
+                throw error;
+              }
+              const { handle } = wire;
               const failed = new AbortController();
               const child = new Relay(
                 handle,
                 issue.scopeId,
                 input.cleanupTimeoutMs,
-                TYPERT_REMOTE.methods[
-                  'allricePrincipal/streamScoped'
-                ].result.create(),
+                result,
                 (frame) => {
                   if (frame.type === 'page-error') failed.abort(frame.error);
                   if (!current.aborted && frame.type === 'item')
@@ -909,20 +956,26 @@ export function createDEntryPrincipalControl(
                 void child.close().catch(() => {});
               };
               current.addEventListener('abort', cancelled, { once: true });
+              const release = () => {
+                current.removeEventListener('abort', cancelled);
+                link.dispose();
+                wire.dispose();
+              };
               void child.done.then(
                 () => {
                   children.delete(child);
-                  current.removeEventListener('abort', cancelled);
+                  release();
                 },
                 (error: unknown) => {
-                  current.removeEventListener('abort', cancelled);
                   failed.abort(error);
+                  release();
                 },
               );
               if (current.aborted) cancelled();
               let taken = false;
               let buffered = false;
               return {
+                done: child.done,
                 failed: failed.signal,
                 isBuffered: () => buffered,
                 close: () => child.close(),
@@ -987,14 +1040,23 @@ export function createDEntryPrincipalControl(
               streamPage(call, active) {
                 const followId = call.followId;
                 const stop = followId ? new AbortController() : undefined;
-                const current = stop
-                  ? AbortSignal.any([active, stop.signal, business])
-                  : active;
+                const watching =
+                  stop &&
+                  createLinkedAbortSignal([active, stop.signal, business]);
+                const current = watching?.signal ?? active;
                 const follow: FollowDelivery | undefined = stop && {
                   stop,
                 };
-                const child = stream(call, current);
-                const delivery = AbortSignal.any([current, child.failed]);
+                let child: ReturnType<typeof stream>;
+                try {
+                  child = stream(call, current);
+                } catch (error) {
+                  watching?.dispose();
+                  throw error;
+                }
+                const deliveryLink =
+                  follow && createLinkedAbortSignal([current, child.failed]);
+                const delivery = deliveryLink?.signal ?? current;
                 const finishCheck = () => {
                   follow?.check?.reject(delivery.reason ?? unknown());
                 };
@@ -1028,6 +1090,19 @@ export function createDEntryPrincipalControl(
                     once: true,
                   });
                 }
+                let iterating = false;
+                function release() {
+                  if (followId && follows.get(followId) === follow)
+                    follows.delete(followId);
+                  delivery.removeEventListener('abort', finishCheck);
+                  finishCheck();
+                  deliveryLink?.dispose();
+                  watching?.dispose();
+                }
+                const releaseUnused = () => {
+                  if (!iterating) release();
+                };
+                void child.done.then(releaseUnused, releaseUnused);
                 return {
                   revoked: follow?.stop.signal,
                   failed: child.failed,
@@ -1040,6 +1115,7 @@ export function createDEntryPrincipalControl(
                       : undefined,
                   send: child.send,
                   async *[Symbol.asyncIterator]() {
+                    iterating = true;
                     try {
                       let failure: DEntryPageNativeError['error'] | undefined;
                       for await (const frame of child) {
@@ -1057,9 +1133,7 @@ export function createDEntryPrincipalControl(
                       }
                       if (failure) throw failure;
                     } finally {
-                      if (followId) follows.delete(followId);
-                      delivery.removeEventListener('abort', finishCheck);
-                      finishCheck();
+                      release();
                     }
                   },
                 };
@@ -1075,7 +1149,7 @@ export function createDEntryPrincipalControl(
           void running.then(
             () => {},
             () => {
-              business.removeEventListener('abort', cancelled);
+              detachRun();
             },
           );
           return running;
