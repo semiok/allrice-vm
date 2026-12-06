@@ -201,9 +201,10 @@ export async function readAccountGuestSession(
           },
         )
       : undefined);
-  // A standalone vocational read is also the final disclosure guard. Keep
-  // its existing SQL budget independent of the optional prep projection.
-  if (request.vocational) return getDatabase().begin((tx) => read(tx, catalog));
+  // Standalone disclosure and multi-employee authorization keep their own
+  // SQL budget. The binding probe only needs the current session.
+  if (request.vocational || request.peers?.length)
+    return getDatabase().begin((tx) => read(tx, catalog));
   return withDatabaseShortRead(signal, (tx) => read(tx, catalog));
 }
 

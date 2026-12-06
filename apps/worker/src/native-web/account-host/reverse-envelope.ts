@@ -217,9 +217,7 @@ export function createAccountHostReverseService(
           pluginGrantRead ||
           sessionRead ||
           body.command === 'watch-tool-grants';
-        const shortProjection =
-          body.command === 'read-model' ||
-          body.command === 'read-brand-media-grant';
+        const shortProjection = body.command === 'read-model';
         function logGuestReadFailure(
           stage:
             | 'exact-host'

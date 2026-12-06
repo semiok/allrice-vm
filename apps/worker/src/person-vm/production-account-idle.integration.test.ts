@@ -39,6 +39,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import * as currentEmployees from '../../../../packages/database/src/capabilities/person-vm-scheduled-wake.ts';
 import * as vocationalSkillState from '../../../../packages/database/src/employees/vocational-skill-state.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -571,6 +572,7 @@ suite('production account idle ownership', () => {
           status = 200,
           model = false,
           vocational = false,
+          peers?: readonly string[],
         ): Promise<unknown> => {
           const request = new IncomingMessage(new Socket());
           request.headers = { 'x-allrice-account-control': entry.secret };
@@ -586,6 +588,7 @@ suite('production account idle ownership', () => {
                 }),
                 ...(command === 'read-turn-dispatch' && { model }),
                 ...(command === 'read-session' && vocational && { vocational }),
+                ...(command === 'read-session' && peers && { peers }),
               },
             }),
           );
@@ -1060,24 +1063,32 @@ suite('production account idle ownership', () => {
             catalog.resolve();
             catalogRead.mockRestore();
           }
-          await underReadLock(async (blocked, release) => {
-            const reading = guestRead(
-              'read-brand-media-grant',
-              AbortSignal.timeout(3_000),
-            );
-            const settled = vi.fn();
-            void reading.then(settled, settled);
-            try {
-              await blockedBackend(blocked, 'standalone BrandMedia disclosure');
-              await delay(750);
-              expect(settled).not.toHaveBeenCalled();
-              release();
-              await expect(reading).resolves.toEqual({ grant: null });
-            } finally {
-              release();
-              await reading.catch(() => {});
-            }
-          }, 'allrice_employee_versions');
+          for (const [relation, holdMs] of [
+            ['allrice_employee_versions', 750],
+            ['allrice_d_entry_employee_presets', 1_150],
+          ] as const) {
+            await underReadLock(async (blocked, release) => {
+              const reading = guestRead(
+                'read-brand-media-grant',
+                AbortSignal.timeout(3_000),
+              );
+              const settled = vi.fn();
+              void reading.then(settled, settled);
+              try {
+                await blockedBackend(
+                  blocked,
+                  'BrandMedia disclosure on ' + relation,
+                );
+                await delay(holdMs);
+                expect(settled).not.toHaveBeenCalled();
+                release();
+                await expect(reading).resolves.toEqual({ grant: null });
+              } finally {
+                release();
+                await reading.catch(() => {});
+              }
+            }, relation);
+          }
           const slowDisclosure = vi.fn<
             Awaited<
               ReturnType<
@@ -1110,6 +1121,34 @@ suite('production account idle ownership', () => {
             expect(slowDisclosure).toHaveBeenCalledOnce();
           } finally {
             standaloneCatalog.mockRestore();
+          }
+          const peer = randomUUID();
+          let peerReads = 0;
+          const readEmployee = currentEmployees.readCurrentPersonVmWakeEmployee;
+          const peers = vi
+            .spyOn(currentEmployees, 'readCurrentPersonVmWakeEmployee')
+            .mockImplementation(async (...args) => {
+              if (args[2] === peer) {
+                peerReads++;
+                await args[0]`select pg_sleep(4.2)`;
+              }
+              return readEmployee(...args);
+            });
+          try {
+            await expect(
+              guestRead(
+                'read-session',
+                AbortSignal.timeout(7_000),
+                undefined,
+                200,
+                false,
+                false,
+                [peer],
+              ),
+            ).resolves.toMatchObject({ binding: root, peerEmployeeIds: [] });
+            expect(peerReads).toBe(1);
+          } finally {
+            peers.mockRestore();
           }
           for (const command of [
             'read-model',
@@ -1154,6 +1193,55 @@ suite('production account idle ownership', () => {
               { key: 'person_id', value: host.personId },
             );
           }
+          await underReadLock(
+            async (hostBlocked, releaseHost) => {
+              await underReadLock(
+                async (employeeBlocked, releaseEmployee) => {
+                  const select = vi.spyOn(
+                    accountModelSelection,
+                    'readAccountModelForGuest',
+                  );
+                  const reading = guestRead(
+                    'read-turn-dispatch',
+                    AbortSignal.timeout(3_000),
+                    undefined,
+                    200,
+                    true,
+                  );
+                  void reading.catch(() => {});
+                  try {
+                    const publisher = await blockedBackend(
+                      hostBlocked,
+                      'first turn publication lock',
+                    );
+                    await delay(350);
+                    releaseHost();
+                    const waiting = await blockedBackend(
+                      employeeBlocked,
+                      'second turn publication lock',
+                    );
+                    expect(waiting.pid).toBe(publisher.pid);
+                    await expectJoined(publisher);
+                    releaseEmployee();
+                    await expect(reading).resolves.toMatchObject({
+                      sessionBinding: { binding: root },
+                      modelRoute: null,
+                    });
+                    expect(select).toHaveBeenCalledOnce();
+                  } finally {
+                    releaseHost();
+                    releaseEmployee();
+                    await reading.catch(() => {});
+                    select.mockRestore();
+                  }
+                },
+                'allrice_employee_instances',
+                { key: 'id', value: root.employeeInstanceId },
+              );
+            },
+            'allrice_d_entry_account_hosts',
+            { key: 'person_id', value: host.personId },
+          );
           await underReadLock(async (blocked) => {
             // A retained Guest without model selection ignores the current
             // Host adapter's new capability, even when its table is locked.
