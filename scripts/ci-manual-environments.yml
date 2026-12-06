@@ -119,6 +119,7 @@ files:
     - scripts/acceptance/public-greenfield/greenfield.browser.test.mjs
     - packages/dsh-web-composition/tests/stage-a-contract.browser.test.ts
     - packages/dsh-web-composition/tests/installed-profile.browser.test.ts
+    - packages/dsh-web-composition/tests/employee-brand-media-workspace.browser.test.ts
     - packages/dsh-web-composition/tests/employee-delegation-navigation.browser.test.ts
     - packages/dsh-web-composition/tests/employee-session-keepalive.browser.test.ts
     - packages/dsh-web-composition/tests/employee-plugin-carrier.browser.test.ts
