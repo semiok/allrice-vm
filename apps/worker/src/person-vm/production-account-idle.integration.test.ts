@@ -1394,6 +1394,11 @@ suite('production account idle ownership', () => {
           await underReadLock(async (blocked) => {
             const caller = new AbortController();
             const reason = Error('Dedicated observation cancelled');
+            // Takeover checks cutover on the shared short-read pool before
+            // opening the dedicated physical connection. Warm that separate
+            // preflight after the projection cancellation cases above.
+            if (check === readTakeover)
+              await assertDEntryCutoverOpen('account', signal);
             const beforeDedicatedProof = opened;
             const pending = check(caller.signal).catch(
               (error: unknown) => error,
