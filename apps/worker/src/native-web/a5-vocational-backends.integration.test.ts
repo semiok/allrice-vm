@@ -1146,14 +1146,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 throw Error('Missing Run lock holder');
               }),
             ]);
-            // The fixture keeps the exact Run row locked until its validation
-            // read is observed, including on a loaded PostgreSQL runner.
+            // A heartbeat can queue ahead of staging on the same Run row.
+            // Follow staging's blockers back to the fixture's lock holder.
             await expect
               .poll(
-                () => db`select pid from pg_stat_activity
+                () => db`with recursive blockers(waiter, blocker) as (
+                  select pid, unnest(pg_blocking_pids(pid))
+                  from pg_stat_activity
                   where datname=current_database() and wait_event_type='Lock'
-                    and ${pid}=any(pg_blocking_pids(pid))
-                    and query like '%select execution_spec from allrice_runs%'`,
+                    and query like '%select execution_spec from allrice_runs%'
+                  union
+                  select waiter, unnest(pg_blocking_pids(blocker)) from blockers
+                )
+                select distinct waiter as pid from blockers where blocker=${pid}`,
                 { timeout: 5_000, interval: 50 },
               )
               .toHaveLength(1);
