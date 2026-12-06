@@ -1,27 +1,44 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
+import { SessionSeq } from '@deepseek-ai/dsh-session';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
   authenticateSession,
+  closeDEntryAuthorityFeeds,
   createChatSession,
   createDedicatedDatabase,
+  createDEntryAccountHostStore,
+  createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
 } from '@allrice/database';
 import {
   createModelGateway,
+  createNativeModelCallReferences,
+  createOwnedModelTransport,
   createPostgresModelGatewayStore,
   MODEL_GATEWAY_CONTRACT_VERSION,
   ModelGatewayError,
   type ModelAttemptStart,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
-import { PersonVmService, PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  createDedicatedPostgresClient,
+  createPostgresShortReadPool,
+  PersonVmService,
+  PostgresPersonVmStore,
+  type PersonVmSqlFactory,
+} from '@allrice/person-vm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../../packages/database/src/runtime.fixture.ts';
+import {
+  MODEL_CALL_RECIPIENT_HEADER,
+  MODEL_CALL_REFERENCE_HEADER,
+} from '../../../../../packages/model-gateway/src/contract.ts';
 import {
   closeServer,
   deferred,
@@ -32,8 +49,20 @@ import {
 import { unknownUsage } from '../../../../../packages/model-gateway/src/usage.ts';
 import { harness } from '../../../../../packages/person-vm/src/test-support.ts';
 import { createEmployeeSessionAuthority } from '../../native-web/employee-session-authority.js';
+import { createAccountHostNative } from '../../native-web/account-host/native.js';
+import type {
+  Entry,
+  AccountHostInput,
+} from '../../native-web/account-host/state.js';
+import type {
+  AccountNativeModelGuest,
+  ProductionAccountModelOwner,
+} from '../model-authorization/contracts.js';
+import { createProductionEgressAuthority } from '../production-egress-authority.js';
 import { createProductionPersonVmAuthority } from '../production-authority.js';
+import { createProductionAccountModelDispatch } from '../production-sources.js';
 import { createProductionDEntryBusiness } from '../production-dentry-business.js';
+import { createProductionNativeModelExecution } from './execution.js';
 import {
   assertAccountExecutionProjection,
   persistExecution,
@@ -251,6 +280,7 @@ suite(
       const ledger = () => db`select binding from allrice_model_gateway_calls
        where person_id=${f.user} and organization_id=${f.org}`;
       return {
+        address,
         db,
         bind,
         issue,
@@ -258,11 +288,447 @@ suite(
         reserve,
         ledger,
         proposed,
+        session,
         pauseSource(next: () => Promise<void>) {
           onSource = next;
         },
       };
     }
+
+    it('issues and redeems one ordinary human model reference with current PG evidence', async () => {
+      const f = await account();
+      const { db } = f;
+      const lifetime = new AbortController();
+      const active = lifetime.signal;
+      const cleanup: (() => void | Promise<void>)[] = [];
+      const failures: unknown[] = [];
+      try {
+        const key = { ...f.proposed.vm, generation: randomUUID() };
+        const jobId = randomUUID();
+        await db`insert into allrice_settings(scope_type,key,value)
+        values ('system','d_entry_account_cutover',${db.json({
+          state: 'new-open',
+          cutoverId: randomUUID(),
+          fence: 'test',
+          plan: 'a'.repeat(64),
+          activation: 'b'.repeat(64),
+          generation: '1',
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+        await db`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${key.personId},${key.organizationId},${key.vmId},${key.instanceId},${key.leaseEpoch},
+          ${key.generation},'running',${jobId},clock_timestamp())`;
+        const hostStore = createDEntryAccountHostStore(db, undefined, {
+          requireCutover: true,
+        });
+        const queue = createDEntryTaskQueue(db, hostStore, {
+          requireCutover: true,
+        });
+        const requestId = randomUUID();
+        const text = 'Check the ordinary model turn';
+        const task = await queue.enqueuePrompt(
+          f.proposed.context,
+          f.address,
+          { requestId, input: { text } },
+          active,
+        );
+        const claim = await queue.reserve(key);
+        expect(claim?.id).toBe(task.id);
+        const armed = (await queue.arm(key, claim!, 'dispatch'))!;
+        const messageId = armed.attempt!.attemptId;
+        const cursor = SessionSeq(7);
+        expect(
+          await queue.accepted(key, armed, {
+            receiptId: randomUUID(),
+            messageId,
+            cursor,
+          }),
+        ).toBe(true);
+
+        type Sample = { start: number; sql: number; shortReads: number };
+        const samples = new AsyncLocalStorage<Sample>();
+        const observed = createDedicatedPostgresClient(
+          {
+            ...db.options,
+            debug() {
+              const sample = samples.getStore();
+              if (sample) sample.sql++;
+            },
+          },
+          { max: 10, lockTimeoutMs: 500, statementTimeoutMs: 1_500 },
+        );
+        cleanup.push(() => observed.end());
+        const pool = createPostgresShortReadPool(observed.options, {
+          max: 4,
+          retain: true,
+        });
+        cleanup.push(() => pool.close());
+        const shortRead: NonNullable<
+          ReturnType<PersonVmSqlFactory>['shortRead']
+        > = (signal, read, options) =>
+          pool.read(
+            signal,
+            (tx, current) => {
+              const sample = samples.getStore();
+              if (sample) sample.shortReads++;
+              return read(tx, current);
+            },
+            undefined,
+            options,
+          );
+        const instrumented = Object.assign(observed, { shortRead });
+        vi.mocked(database.getDatabase).mockReturnValue(instrumented);
+        cleanup.push(closeDEntryAuthorityFeeds);
+        const openSql = () =>
+          Object.assign(createDedicatedDatabase(instrumented), { shortRead });
+        const vmStore = new PostgresPersonVmStore(openSql);
+        const current = createProductionPersonVmAuthority(active);
+        cleanup.push(() => current.close());
+        const vmBinding = f.proposed.vm;
+        const vmFixture = harness(vmStore).options;
+        const egressReceipt = await vmFixture.egress!.prepare(
+          vmBinding,
+          { gatewayPorts: [38990], mount: '/work' },
+          active,
+        );
+        await db`update person_virtual_machines set egress_receipt=${db.json(egressReceipt)}
+        where vm_id=${vmBinding.vmId}`;
+        const vm = new PersonVmService({
+          ...vmFixture,
+          authority: current.authority,
+        });
+        const admission = vm.createAdmissionHost({ openSql });
+        const entry = { host: key, stop: lifetime, job: { jobId } } as Entry;
+        const native = createAccountHostNative(
+          {
+            vmStore,
+            store: createDEntryAccountHostStore(instrumented),
+          } as unknown as AccountHostInput,
+          new Map([[key.personId, entry]]),
+        );
+        const recipient = 'e'.repeat(43);
+        let recipientLive = true;
+        let afterPreset: (() => void) | undefined;
+        let afterAttempt: (() => Promise<void>) | undefined;
+        const guest: AccountNativeModelGuest = {
+          nativeInstanceId: jobId,
+          modelAdapterId: 'a'.repeat(64),
+          revoked: active,
+          async readNativeAttemptFor(_context, _address, signal, _kind, check) {
+            await check?.(signal);
+            if (!recipientLive) return null;
+            const attempt = {
+              kind: 'assistant' as const,
+              id: messageId,
+              turn: 1,
+              cursor,
+              sourceTurn: 1,
+              rootSessionId: f.address.nativeSessionId,
+              delegated: false,
+              inheritedPromptIndexes: [],
+              observation: null,
+              recipient,
+              prompts: [
+                {
+                  sessionId: f.address.nativeSessionId,
+                  scopeId: messageId,
+                  requestId,
+                  messageId,
+                  turn: 1,
+                },
+              ],
+              promptIds: [],
+              scheduled: undefined,
+            };
+            await check?.(signal);
+            await afterAttempt?.();
+            return attempt;
+          },
+          async readScheduleCatalog() {
+            return [];
+          },
+          async readScheduleDelivery() {
+            return undefined;
+          },
+          async readManagedModelImageFor() {
+            throw Error('No image expected');
+          },
+        };
+        const owner: ProductionAccountModelOwner = {
+          runJournalOwners: () => [],
+          async currentModel(_key, signal, tx) {
+            const options = tx
+              ? { transaction: tx }
+              : { shortRead: true as const };
+            await native.readExact(entry, signal, false, undefined, options);
+            if (!tx)
+              await native.readExact(entry, signal, false, undefined, options);
+            return {
+              key,
+              guest,
+              sessions: {
+                ...f.session,
+                async inspect(id, workspaceId, active, check) {
+                  const verify =
+                    check ??
+                    (() =>
+                      native.assertExact(entry, active, false, undefined, {
+                        shortRead: true,
+                      }));
+                  await verify(active);
+                  const observed = await f.session.inspect(
+                    id,
+                    workspaceId,
+                    active,
+                  );
+                  await verify(active);
+                  afterPreset?.();
+                  return observed;
+                },
+              },
+              async readAcceptedMessage() {
+                return null;
+              },
+            };
+          },
+        };
+        const execution = createProductionNativeModelExecution();
+        const references = createNativeModelCallReferences(
+          execution.authority,
+          active,
+        );
+        const route = {
+          provider: 'deepseek',
+          model: 'fixture',
+          transport: 'sse' as const,
+          classify: () => ({
+            kind: 'model' as const,
+            protocol: 'openai-chat-completions' as const,
+          }),
+        };
+        const egress = createProductionEgressAuthority({
+          startup: {
+            catalog() {
+              throw Error('Unexpected legacy model');
+            },
+          },
+          modelAuthority: execution.authority,
+          modelRoute: route,
+          accountHost: true,
+          lifetime: active,
+        });
+        const upstream = await upstreamFixture();
+        cleanup.push(() => upstream.close());
+        const transport = createOwnedModelTransport('account-evidence-fixture');
+        cleanup.push(() => transport.close());
+        const store = createPostgresModelGatewayStore(instrumented);
+        let firstFetch: ReturnType<typeof summarize> | undefined;
+        const summarize = (sample: Sample) => ({
+          ms: performance.now() - sample.start,
+          sql: sample.sql,
+          shortReads: sample.shortReads,
+        });
+        const measure = <T>(run: () => Promise<T>) =>
+          samples.run({ start: performance.now(), sql: 0, shortReads: 0 }, run);
+        const gateway = createModelGateway({
+          ownerId: randomUUID(),
+          admission: {
+            boundary: admission,
+            participant: admission.participant('gateway'),
+          },
+          store,
+          authority: {
+            ...execution.authority,
+            withAccountModelDispatch: createProductionAccountModelDispatch(
+              execution.authority,
+              { matches: () => true, accountModelSelection: undefined },
+            ),
+          },
+          provider: {
+            classify: route.classify,
+            fetchOwned(...args) {
+              const sample = samples.getStore();
+              if (sample) firstFetch ??= summarize(sample);
+              return transport.fetchOwned(...args);
+            },
+            requireTransportProof: true,
+            async *stream(_call, _input, signal) {
+              const reply = await fetch(upstream.url + '/v1/chat/completions', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: route.model }),
+                signal,
+              });
+              await reply.text();
+              yield { type: 'text-delta', index: 0, text: 'Fixture answer' };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            },
+          },
+        });
+        cleanup.push(() => gateway.close());
+        let issuedCall: ModelCallBinding | undefined;
+        const attached = await execution.attach(
+          {
+            lifetime: active,
+            current,
+            issueReference: gateway.issueReference,
+            reserveNativeModelCall: store.reserveNativeCall!,
+            providers: {
+              applicationBuild: { manifestDigest: 'fixture-build' },
+            },
+            account: owner,
+          } as unknown as Parameters<typeof execution.attach>[0],
+          {
+            route,
+            routeRevoked: active,
+            assertRouteCurrent: async () => active,
+            readModelMetadata: vi.fn(),
+            confirmTransportStopped: vi.fn(),
+            bindReference(call, signal) {
+              issuedCall = call;
+              egress.bindModelCall(call, signal, 'model-reference');
+            },
+            issueCall: references.issue,
+          },
+        );
+        cleanup.push(() => attached.close());
+        let issuance: ReturnType<typeof summarize> | undefined;
+        const stream: { binding?: ModelCallBinding } = {};
+        const referenceRoute = attached.references![0]!;
+        const server = createServer((request, response) => {
+          const resolve = async (request: IncomingMessage) => {
+            if (request.url === '/v1/reference')
+              return measure(async () => {
+                const resolved = await referenceRoute.resolve!(
+                  request,
+                  vmBinding,
+                  active,
+                  () => {},
+                );
+                await vm.assertAdmissionBinding(
+                  resolved.context,
+                  vmBinding,
+                  active,
+                );
+                await egress.authority.allow(
+                  resolved.context,
+                  vmBinding,
+                  'model-reference',
+                  active,
+                );
+                await resolved.dispatch(response, active);
+                issuance = summarize(samples.getStore()!);
+              });
+            const call = stream.binding;
+            if (!call) throw Error('Missing stream binding');
+            await measure(() =>
+              gateway.handle(request, response, call, active),
+            );
+          };
+          void resolve(request).catch((error: unknown) => {
+            if (response.headersSent) response.destroy(error as Error);
+            else response.writeHead(403).end(String(error));
+          });
+        });
+        cleanup.push(() => closeServer(server));
+        const url = await listen(server);
+        const issued = await fetch(url + '/v1/reference', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: f.address.nativeSessionId,
+            adapterId: guest.modelAdapterId,
+            provider: route.provider,
+            model: route.model,
+            recipient,
+          }),
+        });
+        expect(issued.status, await issued.clone().text()).toBe(200);
+        const { reference } = (await issued.json()) as { reference: string };
+        const headers = {
+          [MODEL_CALL_REFERENCE_HEADER]: reference,
+          [MODEL_CALL_RECIPIENT_HEADER]: recipient,
+        };
+        console.info('A5_ISSUE_WORKER_PG', JSON.stringify(issuance));
+        stream.binding = await references.resolveCall(
+          headers,
+          vmBinding,
+          active,
+        );
+        await attached.redeem!(stream.binding, active);
+        const result = await fetch(url + '/v1/stream', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-allrice-model-contract': String(MODEL_GATEWAY_CONTRACT_VERSION),
+          },
+          body: JSON.stringify({
+            messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+          }),
+        });
+        const body = await result.text();
+        expect(result.status, body).toBe(200);
+        expect(body).toContain('Fixture answer');
+        expect(upstream.requests).toHaveLength(1);
+        await expect(
+          references.resolveCall(headers, vmBinding, active),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(issuance?.sql).toBeGreaterThan(0);
+        expect(firstFetch?.sql).toBeGreaterThan(0);
+        console.info(
+          'A5_EVIDENCE_WORKER_PG',
+          JSON.stringify({ issuance, firstFetch }),
+        );
+        // A subsequent authority snapshot must see a revocation even when
+        // native identity, recipient, and persisted step have not changed.
+        await expect(
+          execution.authority.assertCall(issuedCall!, active),
+        ).resolves.toBeUndefined();
+        await db`update allrice_d_entry_account_hosts set generation=${randomUUID()}
+          where person_id=${key.personId} and generation=${key.generation}`;
+        await expect(
+          execution.authority.assertCall(issuedCall!, active),
+        ).rejects.toBeInstanceOf(Error);
+        await db`update allrice_d_entry_account_hosts set generation=${key.generation}
+          where person_id=${key.personId}`;
+        afterPreset = () => {
+          afterPreset = undefined;
+          recipientLive = false;
+        };
+        await expect(
+          execution.authority.assertCall(issuedCall!, active),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        recipientLive = true;
+        afterAttempt = async () => {
+          afterAttempt = undefined;
+          await db`update allrice_sessions set revoked_at=clock_timestamp()
+            where id=${f.proposed.context.sessionId}`;
+        };
+        await expect(
+          execution.authority.assertCall(issuedCall!, active),
+        ).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+      } catch (error) {
+        failures.push(error);
+      } finally {
+        lifetime.abort();
+        for (const close of cleanup.reverse()) {
+          try {
+            await close();
+          } catch (error) {
+            failures.push(error);
+          }
+        }
+        vi.mocked(database.getDatabase).mockReturnValue(db);
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1)
+        throw new AggregateError(
+          failures,
+          'Fixture failed during its run or cleanup',
+        );
+    }, 45_000);
 
     it('gives a competing native attempt exactly one committed reservation and rejects a changed execution or VM epoch', async () => {
       const f = await account();

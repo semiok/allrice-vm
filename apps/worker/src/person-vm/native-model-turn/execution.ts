@@ -88,6 +88,7 @@ import {
 } from '../production-native-execution-evidence.js';
 import { createTurnDelivery } from './delivery.js';
 import {
+  assertAccountExecutionInTransaction,
   assertAccountExecutionProjection,
   assertPersistedExecution,
   persistExecution,
@@ -1515,24 +1516,44 @@ export function createProductionNativeModelExecution(
             JSON.stringify(call) !== JSON.stringify(owned.call)
           )
             return reject();
-          await assertCallRoute(call, active, transaction);
-          if (!transaction && owned.executionProjection && owned.business)
-            await assertAccountExecutionProjection(
-              call,
-              owned.executionProjection,
-              owned.business,
-              active,
-            );
-          else if (owned.persisted)
-            await assertPersistedExecution(
-              call,
-              active,
-              owned.scope.scheduled,
-              owned.business,
-              owned.account?.scheduleTurn,
-              owned.account?.goal,
-              transaction,
-            );
+          const pinned = owned.business;
+          const projection = owned.executionProjection;
+          const evidence =
+            !transaction && owned.account?.ordinaryAttemptEvidence;
+          const readAttempt =
+            evidence && pinned && projection
+              ? (active: AbortSignal) =>
+                  evidence.read(pinned, active, (tx, current) =>
+                    assertAccountExecutionInTransaction(
+                      call,
+                      projection,
+                      tx,
+                      current,
+                    ),
+                  )
+              : undefined;
+          if (readAttempt) {
+            owned.route.throwIfAborted();
+          } else {
+            await assertCallRoute(call, active, transaction);
+            if (!transaction && projection && pinned)
+              await assertAccountExecutionProjection(
+                call,
+                projection,
+                pinned,
+                active,
+              );
+            else if (owned.persisted)
+              await assertPersistedExecution(
+                call,
+                active,
+                owned.scope.scheduled,
+                pinned,
+                owned.account?.scheduleTurn,
+                owned.account?.goal,
+                transaction,
+              );
+          }
           const { resource, profile, attempt } = owned.account
             ? {
                 resource: {
@@ -1548,11 +1569,13 @@ export function createProductionNativeModelExecution(
                   revoked: owned.account.guest.revoked,
                   endpoint: undefined,
                 },
-                attempt: await owned.account.readAttempt(
-                  call.context,
-                  active,
-                  transaction,
-                ),
+                attempt: readAttempt
+                  ? await readAttempt(active)
+                  : await owned.account.readAttempt(
+                      call.context,
+                      active,
+                      transaction,
+                    ),
               }
             : owned.scope.scheduled
               ? await readScheduledAttempt(
@@ -1617,7 +1640,9 @@ export function createProductionNativeModelExecution(
             final.throwIfAborted();
           }
           const account = owned.account;
-          if (account?.loginSessionId) {
+          if (readAttempt && evidence) {
+            await evidence.assertHostAndLogin(active);
+          } else if (account?.loginSessionId) {
             const readLogin = (tx: BusinessTransaction) =>
               requireCurrentWorkspaceWriteAuthority(
                 account.context,
@@ -1627,6 +1652,7 @@ export function createProductionNativeModelExecution(
             if (transaction) await readLogin(transaction);
             else await withDatabaseShortRead(active, readLogin, getDatabase());
           }
+          route.throwIfAborted();
           active.throwIfAborted();
           return { owner: profile.owner, attempt, profile, owned, route };
         });
@@ -2561,6 +2587,7 @@ export function createProductionNativeModelExecution(
                           entry.business,
                         );
                         entry.persisted = true;
+                        const business = entry.business;
                         const ordinaryAccount =
                           accountAdmission?.loginSessionId &&
                           !accountAdmission.goal &&
@@ -2568,8 +2595,8 @@ export function createProductionNativeModelExecution(
                           !accountAdmission.teamRootRelay &&
                           !accountAdmission.toolDelegation &&
                           !accountAdmission.brandMediaAi &&
-                          entry.business &&
-                          !entry.business.recovering &&
+                          business &&
+                          !business.recovering &&
                           call.native.parentSessionId === null &&
                           call.native.sessionId === call.native.rootSessionId &&
                           !delegated &&
@@ -2578,8 +2605,9 @@ export function createProductionNativeModelExecution(
                           kind === 'assistant'
                             ? await readAccountExecutionProjection(
                                 call,
-                                entry.business,
+                                business,
                                 admitted,
+                                accountAdmission?.withModelEvidence,
                               )
                             : undefined;
                         if (ordinaryAccount)
