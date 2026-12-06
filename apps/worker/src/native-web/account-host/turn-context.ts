@@ -1,11 +1,7 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { withDatabaseShortRead } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
-import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
-import {
-  accountModelSelectionEnabled,
-  readAccountModelForRoot,
-} from '../account-model-selection.js';
+import { readAccountModelForGuest } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
   prepareAccountGuestVocationalRead,
@@ -23,12 +19,6 @@ export type AccountTurnContextCommand = Extract<
 export class AccountTurnPrepUnavailable extends Error {
   constructor(cause: unknown) {
     super('D_ENTRY_ACCOUNT_TURN_PREP_UNAVAILABLE', { cause });
-  }
-}
-
-export class AccountTurnModelReadTimeout extends Error {
-  constructor() {
-    super('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
   }
 }
 
@@ -84,25 +74,6 @@ async function readSessionProjection(
   );
 }
 
-function readModelProjection(
-  binding: DEntryEmployeeSessionBinding,
-  adapter: Entry['adapter'],
-  signal: AbortSignal,
-) {
-  if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
-    return null;
-  return withLinkedAbortSignal(
-    [signal],
-    (active) =>
-      awaitAccountVmShortRead(active, () =>
-        withDatabaseShortRead(active, (tx) =>
-          readAccountModelForRoot(binding, adapter, tx),
-        ),
-      ),
-    { timeoutMs: 3_000, timeoutReason: new AccountTurnModelReadTimeout() },
-  );
-}
-
 export function readAccountTurnContext(
   entry: Pick<Entry, 'adapter' | 'stop'>,
   binding: DEntryEmployeeSessionBinding,
@@ -125,7 +96,7 @@ export function readAccountTurnContext(
       // One domain's query timeout cannot poison another domain's transaction.
       const reads = [
         readSessionProjection(binding, adapter, requestId, prep, active),
-        readModelProjection(binding, adapter, active),
+        readAccountModelForGuest(binding, adapter, active),
         prep && body.args.brandMedia
           ? readOptionalPrep(active, () =>
               withDatabaseShortRead(active, (tx) =>

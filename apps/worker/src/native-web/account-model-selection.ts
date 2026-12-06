@@ -7,8 +7,15 @@ import {
 import {
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import { sameModelRoute, selectScopedModel } from '@allrice/model-gateway';
+import { withLinkedAbortSignal } from '@allrice/person-vm';
+import {
+  accountAuthorityTemporarilyUnavailable,
+  accountVmShortReadPoolBusy,
+  awaitAccountAuthorityRead,
+} from '../person-vm/model-authorization/authority-read.js';
 import type { NativeWebModelAdapter } from './launch.js';
 
 const unpinned = { provider: '', model: '' };
@@ -83,6 +90,36 @@ export async function readAccountModelForRoot(
     sql,
   );
   return route?.selected ?? null;
+}
+
+export class AccountModelReadTimeout extends Error {
+  constructor() {
+    super('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+  }
+}
+
+export function readAccountModelForGuest(
+  binding: DEntryEmployeeSessionBinding,
+  adapter: NativeWebModelAdapter | undefined,
+  signal: AbortSignal,
+) {
+  if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
+    return null;
+  return withLinkedAbortSignal(
+    [signal],
+    (active) =>
+      awaitAccountAuthorityRead(
+        active,
+        () =>
+          withDatabaseShortRead(active, (tx) =>
+            readAccountModelForRoot(binding, adapter, tx),
+          ),
+        (error) =>
+          !accountVmShortReadPoolBusy(error) &&
+          accountAuthorityTemporarilyUnavailable(error),
+      ),
+    { timeoutMs: 3_000, timeoutReason: new AccountModelReadTimeout() },
+  );
 }
 
 export function pinnedAccountModelRoute(

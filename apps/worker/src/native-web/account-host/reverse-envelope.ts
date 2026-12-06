@@ -203,6 +203,7 @@ export function createAccountHostReverseService(
       const sessionRead = turnRead || body.command === 'read-session';
       const checksReadAtDispatch =
         turnRead ||
+        body.command === 'read-brand-media-grant' ||
         (body.command === 'read-session' && body.args.vocational === true);
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||

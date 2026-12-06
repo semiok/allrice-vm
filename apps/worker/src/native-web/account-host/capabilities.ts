@@ -33,13 +33,12 @@ import {
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
 } from '@allrice/database';
-import {
-  createLinkedAbortSignal,
-  PersonVmError,
-  withLinkedAbortSignal,
-} from '@allrice/person-vm';
+import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
-import { readAccountModelForRoot } from '../account-model-selection.js';
+import {
+  AccountModelReadTimeout,
+  readAccountModelForGuest,
+} from '../account-model-selection.js';
 import { accountTurnPrepFallback } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
@@ -64,7 +63,6 @@ import {
   type Entry,
 } from './state.js';
 import {
-  AccountTurnModelReadTimeout,
   AccountTurnPrepUnavailable,
   readAccountTurnContext,
 } from './turn-context.js';
@@ -274,7 +272,7 @@ export function createAccountHostCapabilityHandler(
         if (error instanceof DEntryA2WriteFrozenError) return null;
         if (error instanceof AccountTurnPrepUnavailable)
           return accountTurnPrepFallback;
-        if (error instanceof AccountTurnModelReadTimeout) return error;
+        if (error instanceof AccountModelReadTimeout) return error;
         logGuestReadFailure('projection', error, active);
         throw guestReadFailure(error);
       });
@@ -285,7 +283,7 @@ export function createAccountHostCapabilityHandler(
         sendAccountGuestWriteFrozen(response);
         return;
       }
-      if (value instanceof AccountTurnModelReadTimeout) {
+      if (value instanceof AccountModelReadTimeout) {
         response.writeHead(503, { 'cache-control': 'no-store' }).end();
         return;
       }
@@ -367,18 +365,19 @@ export function createAccountHostCapabilityHandler(
       response.end(JSON.stringify(projection));
       return;
     }
-    await verify(active);
     if (body.command === 'read-brand-media-grant') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
-      const value = await withLinkedAbortSignal(
-        [active, entry.stop.signal],
-        (checking) =>
-          withDatabaseShortRead(checking, (tx) =>
-            readGuestBrandMediaGrant(tx, origin.binding),
-          ),
-      );
-      await verify(active);
+      const value = await readWithCurrentHost(active, async (checking) => {
+        const assertCurrent = () =>
+          assertExact(entry, checking, true, job.jobId, { shortRead: true });
+        await assertCurrent();
+        const grant = await withDatabaseShortRead(checking, (tx) =>
+          readGuestBrandMediaGrant(tx, origin.binding),
+        );
+        await assertCurrent();
+        return grant;
+      }).catch(guestReadFailure);
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
       response.writeHead(200, {
@@ -388,6 +387,7 @@ export function createAccountHostCapabilityHandler(
       response.end(JSON.stringify(value));
       return;
     }
+    await verify(active);
     if (body.command === 'brand-media-ai') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
@@ -788,10 +788,10 @@ export function createAccountHostCapabilityHandler(
         origin.binding.parentNativeSessionId !== value.parentNativeSessionId
       )
         throw denied();
-      const selected = await awaitAccountVmShortRead(checking, () =>
-        withDatabaseShortRead(checking, (tx) =>
-          readAccountModelForRoot(value, entry.adapter, tx),
-        ),
+      const selected = await readAccountModelForGuest(
+        value,
+        entry.adapter,
+        checking,
       );
       await verify(checking, true);
       checking.throwIfAborted();
