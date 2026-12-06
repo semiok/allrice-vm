@@ -589,6 +589,7 @@ export async function apply(ctx: Context, config: Configuration) {
       antCollab: ant,
       brandMedia,
       ...(turnContext && {
+        assemblyReadSignal: turnContext.assemblyReadSignal,
         preparedBrandMedia: (context) =>
           turnContext.prepFor(context)?.brandMediaGrant ?? undefined,
         preparedVocational: (context) =>

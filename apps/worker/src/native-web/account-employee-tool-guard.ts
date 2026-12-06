@@ -917,6 +917,7 @@ type ToolAssemblyContext = NonNullable<
   Parameters<Context['systemPrompt']['assemble']>[0]
 >;
 type AssemblyReads = {
+  assemblyReadSignal?(context: ToolAssemblyContext): AbortSignal | undefined;
   preparedBrandMedia?(
     context: ToolAssemblyContext,
   ): AccountBrandMediaGrantReceipt | undefined;
@@ -1167,6 +1168,7 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
+      const readSignal = options.assemblyReadSignal?.(context);
       const turn = agent && options.readToolTurn?.(agent.id);
       const automated =
         isAutomatedToolTurn(turn) || (agent && goalRound(agent));
@@ -1179,6 +1181,7 @@ export function installAccountEmployeeToolGuard(
           signal,
           !retainBrandReader,
           options.preparedBrandMedia?.(context),
+          readSignal,
         ))
       )
         return ctx.systemPrompt.assemble(context);
@@ -1196,9 +1199,13 @@ export function installAccountEmployeeToolGuard(
         // A lost optional projection hides its tools. The native core and
         // other account capabilities still use their independent grants.
         await options.vocational
-          ?.refresh(agent, active, options.preparedVocational?.(context))
+          ?.refresh(
+            agent,
+            readSignal ?? active,
+            options.preparedVocational?.(context),
+          )
           .catch(() => {
-            active.throwIfAborted();
+            (readSignal ?? active).throwIfAborted();
             return false;
           });
       }
@@ -2306,6 +2313,7 @@ export async function installAccountEmployeeTools(
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
+    assemblyReadSignal: input.assemblyReadSignal,
     preparedBrandMedia: input.preparedBrandMedia,
     preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,

@@ -262,6 +262,32 @@ it('uses the independent assembly reads if the prep has no optional projection',
   expect(f.readPrep).toHaveBeenCalledOnce();
 });
 
+it('links the old assembly reads to the same model owner after fallback', async () => {
+  const f = fixture();
+  const owner = new AbortController();
+  const reason = Error('old assembly read retired');
+  f.readPrep.mockResolvedValueOnce(undefined);
+  await expect(
+    f.authority.withPrep(
+      f.context,
+      async () => {
+        const active = f.authority.assemblyReadSignal(f.context);
+        if (!active) throw Error('Missing fallback assembly read signal');
+        const read = new Promise<never>((_, reject) =>
+          active.addEventListener('abort', () => reject(active.reason), {
+            once: true,
+          }),
+        );
+        owner.abort(reason);
+        await read;
+      },
+      owner.signal,
+    ),
+  ).rejects.toBe(reason);
+  expect(f.turn.signal.aborted).toBe(false);
+  expect(f.authority.assemblyReadSignal(f.context)).toBeUndefined();
+});
+
 it('refuses to reuse assembly evidence when the same object is assigned a different turn', async () => {
   const f = fixture();
   await expect(

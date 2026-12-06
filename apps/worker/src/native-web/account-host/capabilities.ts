@@ -67,7 +67,6 @@ import {
   AccountTurnModelReadTimeout,
   AccountTurnPrepUnavailable,
   readAccountTurnContext,
-  readCurrentAccountTurnContext,
 } from './turn-context.js';
 import {
   streamAccountToolGrants,
@@ -257,22 +256,21 @@ export function createAccountHostCapabilityHandler(
       body.command === 'read-turn-dispatch'
     ) {
       if (!origin) throw denied();
-      const value = await readCurrentAccountTurnContext(
-        active,
-        readWithCurrentHost,
-        async (checking) => {
-          await assertExact(entry, checking, true, job.jobId, {
-            shortRead: true,
-          });
-          return readAccountTurnContext(
-            entry,
-            origin.binding,
-            body,
-            context.requestId,
-            checking,
-          );
-        },
-      ).catch((error: unknown) => {
+      const value = await readWithCurrentHost(active, async (checking) => {
+        const assertCurrent = () =>
+          assertExact(entry, checking, true, job.jobId, { shortRead: true });
+        await assertCurrent();
+        const projection = await readAccountTurnContext(
+          entry,
+          origin.binding,
+          body,
+          context.requestId,
+          checking,
+        );
+        // If delivery must retry, re-read the domain facts for that attempt.
+        await assertCurrent();
+        return projection;
+      }).catch((error: unknown) => {
         if (error instanceof DEntryA2WriteFrozenError) return null;
         if (error instanceof AccountTurnPrepUnavailable)
           return accountTurnPrepFallback;
@@ -280,7 +278,6 @@ export function createAccountHostCapabilityHandler(
         logGuestReadFailure('projection', error, active);
         throw guestReadFailure(error);
       });
-      await verify(active);
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
       if (entries.get(personId) !== entry || entry.job !== job) throw denied();

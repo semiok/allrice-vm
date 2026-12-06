@@ -14,7 +14,7 @@ type Turn = {
   caller: AbortSignal;
   active: AbortSignal;
 };
-type Preparation = Turn & { value: AccountTurnPrep };
+type Preparation = Turn & { value?: AccountTurnPrep };
 type Dispatch = Turn & { configuring: boolean };
 
 export function createGuestTurnContext(input: {
@@ -70,19 +70,19 @@ export function createGuestTurnContext(input: {
       const enclosing = prep.get(context);
       if (enclosing) {
         assertAssembly(enclosing, context);
-        input.assertBinding(agent, enclosing.value.sessionBinding.binding);
-        return assemble(enclosing.value.modelRoute);
+        if (enclosing.value)
+          input.assertBinding(agent, enclosing.value.sessionBinding.binding);
+        return assemble(enclosing.value?.modelRoute);
       }
       const turn = begin(agent, signal, owner);
       const value = await input.readPrep(turn.session.id, turn.active);
       assertAssembly(turn, context);
-      if (!value) return assemble();
-      input.assertBinding(agent, value.sessionBinding.binding);
+      if (value) input.assertBinding(agent, value.sessionBinding.binding);
       prep.set(context, { ...turn, value });
       try {
-        const result = await assemble(value.modelRoute);
+        const result = await assemble(value?.modelRoute);
         assertAssembly(turn, context);
-        input.assertBinding(agent, value.sessionBinding.binding);
+        if (value) input.assertBinding(agent, value.sessionBinding.binding);
         return result;
       } finally {
         prep.delete(context);
@@ -92,8 +92,18 @@ export function createGuestTurnContext(input: {
       const outcome = prep.get(context);
       if (!outcome) return;
       assertAssembly(outcome, context);
-      input.assertBinding(outcome.agent, outcome.value.sessionBinding.binding);
+      if (outcome.value)
+        input.assertBinding(
+          outcome.agent,
+          outcome.value.sessionBinding.binding,
+        );
       return outcome.value;
+    },
+    assemblyReadSignal(context: Assembly) {
+      const turn = prep.get(context);
+      if (!turn) return;
+      assertAssembly(turn, context);
+      return turn.active;
     },
     async withDispatch<T, R>(
       agent: Agent,

@@ -358,7 +358,7 @@ export function createAccountHostReverseService(
             throw denied();
         };
         try {
-          await verify(signal);
+          if (!checksReadAtDispatch) await verify(signal);
         } catch (error) {
           if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
           throw error;
@@ -380,7 +380,13 @@ export function createAccountHostReverseService(
         const lookup = async () => {
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
-            const found = readWithCurrentHost(reading, lookupOrigin);
+            const found = readWithCurrentHost(reading, async (checking) => {
+              if (checksReadAtDispatch)
+                await assertExact(entry, checking, true, job.jobId, {
+                  shortRead: true,
+                });
+              return lookupOrigin(checking);
+            });
             return grantBudget
               ? waitForDEntryAccountRead(found, reading)
               : found;

@@ -253,13 +253,17 @@ export function createAccountBrandMedia(
       signal?: AbortSignal,
       readGrant = true,
       prepared?: AccountBrandMediaGrantReceipt,
+      assemblySignal?: AbortSignal,
     ) {
       if (signal) {
         assembled.delete(signal);
         permitted.delete(signal);
         aiApprovals.delete(signal);
       }
-      const active = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+      const readSignal = assemblySignal ?? signal;
+      const active = readSignal
+        ? AbortSignal.any([readSignal, lifetime])
+        : lifetime;
       active.throwIfAborted();
       const previous = listening.get(agent);
       listening.delete(agent);

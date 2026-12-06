@@ -1,11 +1,16 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { withDatabaseShortRead } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
-import { readAccountModelForRoot } from '../account-model-selection.js';
+import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
+import {
+  accountModelSelectionEnabled,
+  readAccountModelForRoot,
+} from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
   prepareAccountGuestVocationalRead,
   readAccountGuestSession,
+  readAccountGuestVocational,
 } from './sessions.js';
 import { denied, type Entry } from './state.js';
 import type { AccountHostReverseCommand } from './wire.js';
@@ -21,59 +26,9 @@ export class AccountTurnPrepUnavailable extends Error {
   }
 }
 
-class AccountTurnModelReadFailure extends Error {
-  constructor(
-    cause: unknown,
-    readonly startedAt: number,
-  ) {
-    super('D_ENTRY_ACCOUNT_TURN_MODEL_READ_FAILED', { cause });
-  }
-}
-
 export class AccountTurnModelReadTimeout extends Error {
   constructor() {
     super('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-  }
-}
-
-function transactionAlreadyAborted(error: unknown) {
-  const reason =
-    error instanceof AccountTurnPrepUnavailable ? error.cause : error;
-  return reason instanceof Error && 'code' in reason && reason.code === '25P02';
-}
-
-export async function readCurrentAccountTurnContext(
-  signal: AbortSignal,
-  readWithCurrentHost: <T>(
-    signal: AbortSignal,
-    read: (checking: AbortSignal) => Promise<T>,
-  ) => Promise<T>,
-  read: (checking: AbortSignal) => ReturnType<typeof readAccountTurnContext>,
-) {
-  const budget = new AbortController();
-  const timeout = new AccountTurnModelReadTimeout();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await withLinkedAbortSignal([signal, budget.signal], (active) =>
-      readWithCurrentHost(active, async (checking) => {
-        try {
-          return await read(checking);
-        } catch (error) {
-          if (!(error instanceof AccountTurnModelReadFailure)) throw error;
-          checking.throwIfAborted();
-          if (!timer) {
-            // Start the original model retry budget only for a failure of
-            // that domain. A blocked binding keeps its independent retry.
-            const remaining = 3_000 - (performance.now() - error.startedAt);
-            if (remaining <= 0) throw timeout;
-            timer = setTimeout(() => budget.abort(timeout), remaining).unref();
-          }
-          throw error.cause;
-        }
-      }),
-    );
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -89,6 +44,65 @@ async function readOptionalPrep<T>(
   }
 }
 
+async function readSessionProjection(
+  session: DEntryEmployeeSessionBinding,
+  adapter: Entry['adapter'],
+  requestId: string,
+  prep: boolean,
+  signal: AbortSignal,
+) {
+  const readVocational = prep
+    ? await readOptionalPrep(signal, async () =>
+        prepareAccountGuestVocationalRead(adapter, signal),
+      )
+    : undefined;
+  return withDatabaseShortRead(
+    signal,
+    async (tx, active) => {
+      const input = {
+        session,
+        adapter,
+        requestId,
+        signal: active,
+        readVocational,
+      };
+      const binding = await readAccountGuestSession(
+        {
+          ...input,
+          request: { id: session.nativeSessionId },
+        },
+        tx,
+      );
+      if (!prep) return binding;
+      const vocational = await readOptionalPrep(active, () =>
+        readAccountGuestVocational(input, tx),
+      );
+      return { ...binding, vocational };
+    },
+    undefined,
+    { repeatableRead: true },
+  );
+}
+
+function readModelProjection(
+  binding: DEntryEmployeeSessionBinding,
+  adapter: Entry['adapter'],
+  signal: AbortSignal,
+) {
+  if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
+    return null;
+  return withLinkedAbortSignal(
+    [signal],
+    (active) =>
+      awaitAccountVmShortRead(active, () =>
+        withDatabaseShortRead(active, (tx) =>
+          readAccountModelForRoot(binding, adapter, tx),
+        ),
+      ),
+    { timeoutMs: 3_000, timeoutReason: new AccountTurnModelReadTimeout() },
+  );
+}
+
 export function readAccountTurnContext(
   entry: Pick<Entry, 'adapter' | 'stop'>,
   binding: DEntryEmployeeSessionBinding,
@@ -101,67 +115,35 @@ export function readAccountTurnContext(
     binding.parentNativeSessionId !== null
   )
     throw denied();
-  return withLinkedAbortSignal([signal, entry.stop.signal], async (active) => {
-    const prep = body.command === 'read-turn-prep';
-    const catalog = prep
-      ? await readOptionalPrep(active, async () =>
-          prepareAccountGuestVocationalRead(entry.adapter, active),
-        )
-      : undefined;
-    return await withDatabaseShortRead(
-      active,
-      async (tx, readSignal) => {
-        const readVocational = catalog
-          ? (...args: Parameters<typeof catalog>) =>
-              readOptionalPrep(readSignal, () => catalog(...args))
-          : undefined;
-        // The domains share one bounded read snapshot. Each retains its own
-        // authorization and receives the transaction, never the business pool.
-        const startedAt = performance.now();
-        const [session, model, brand] = await Promise.allSettled([
-          readAccountGuestSession(
-            {
-              session: binding,
-              request: { id: body.args.id, ...(prep && { vocational: true }) },
-              adapter: entry.adapter,
-              requestId,
-              signal: readSignal,
-              readVocational,
-            },
-            tx,
-          ),
-          readAccountModelForRoot(binding, entry.adapter, tx),
-          prep && body.args.brandMedia
-            ? readOptionalPrep(readSignal, () =>
+  const siblings = new AbortController();
+  return withLinkedAbortSignal(
+    [signal, entry.stop.signal, siblings.signal],
+    async (active) => {
+      const prep = body.command === 'read-turn-prep';
+      const adapter = entry.adapter;
+      // Every domain owns a bounded SQL-only read of the same exact binding.
+      // One domain's query timeout cannot poison another domain's transaction.
+      const reads = [
+        readSessionProjection(binding, adapter, requestId, prep, active),
+        readModelProjection(binding, adapter, active),
+        prep && body.args.brandMedia
+          ? readOptionalPrep(active, () =>
+              withDatabaseShortRead(active, (tx) =>
                 readGuestBrandMediaGrant(tx, binding),
-              )
-            : null,
-        ] as const);
-        readSignal.throwIfAborted();
-        // A query in the same snapshot may only be reporting the rollback
-        // caused by a sibling. Preserve the original domain's retry policy.
-        if (
-          session.status === 'rejected' &&
-          !transactionAlreadyAborted(session.reason)
-        )
-          throw session.reason;
-        if (
-          brand.status === 'rejected' &&
-          !transactionAlreadyAborted(brand.reason)
-        )
-          throw brand.reason;
-        if (model.status === 'rejected')
-          throw new AccountTurnModelReadFailure(model.reason, startedAt);
-        if (session.status === 'rejected') throw session.reason;
-        if (brand.status === 'rejected') throw brand.reason;
-        return {
-          sessionBinding: session.value,
-          modelRoute: model.value,
-          ...(prep && { brandMediaGrant: brand.value }),
-        };
-      },
-      undefined,
-      { repeatableRead: true },
-    );
-  });
+              ),
+            )
+          : null,
+      ] as const;
+      try {
+        const [sessionBinding, modelRoute, brandMediaGrant] =
+          await Promise.all(reads);
+        active.throwIfAborted();
+        return { sessionBinding, modelRoute, ...(prep && { brandMediaGrant }) };
+      } catch (error) {
+        siblings.abort(error);
+        await Promise.allSettled(reads);
+        throw error;
+      }
+    },
+  );
 }
