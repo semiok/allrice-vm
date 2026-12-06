@@ -1599,7 +1599,7 @@ it('uses the current scoped model in the native prompt without mutating the reta
 });
 
 it('requests binding only for a pinned model in both native turn hooks', async () => {
-  const signal = new AbortController().signal;
+  const signal = new globalThis.AbortController().signal;
   const route = { provider: 'openai', model: 'pinned' };
   const rules = [{ ...route, sessionId: 'fixed', scope: 'root' }];
   const context = { agent: { session: { id: 'fixed', header: {} } }, signal };
