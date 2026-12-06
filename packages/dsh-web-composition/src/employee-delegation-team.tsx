@@ -248,6 +248,7 @@ export function bindEmployeeDelegationTeam(
     const trigger = useRef<HTMLButtonElement>(null);
     const label = useRef<HTMLSpanElement>(null);
     const panel = useRef<HTMLDivElement>(null);
+    const body = useRef<HTMLDivElement>(null);
     const footprint = useRef<{
       owner: EmployeeAccountActiveRoot;
       height: number;
@@ -372,7 +373,7 @@ export function bindEmployeeDelegationTeam(
       ? members.length === 1 && view.tasks.length === 0
       : previous?.compact;
     useLayoutEffect(() => {
-      const node = panel.current;
+      const node = body.current;
       if (!open || !view || !node) return;
       const measure = () => {
         footprint.current = {
@@ -386,8 +387,6 @@ export function bindEmployeeDelegationTeam(
       observer.observe(node);
       return () => observer.disconnect();
     }, [open, view, owner, compact]);
-    const maxHeight =
-      roomBelow === undefined ? undefined : Math.min(680, roomBelow);
     return (
       <div className={css.root} ref={root} onMouseLeave={scheduleClose}>
         <Button
@@ -420,11 +419,10 @@ export function bindEmployeeDelegationTeam(
               ref={panel}
               style={{
                 ...(position ?? { visibility: 'hidden', left: 0, top: 0 }),
-                maxBlockSize: maxHeight,
-                minBlockSize:
-                  !view && previous
-                    ? Math.min(previous.height, maxHeight ?? previous.height)
-                    : undefined,
+                maxBlockSize:
+                  roomBelow === undefined
+                    ? undefined
+                    : Math.min(680, roomBelow),
               }}
               role="dialog"
               tabIndex={-1}
@@ -432,7 +430,11 @@ export function bindEmployeeDelegationTeam(
               onMouseEnter={stopHover}
               onMouseLeave={scheduleClose}
             >
-              <div className={css.body}>
+              <div
+                ref={body}
+                className={css.body}
+                style={{ flexBasis: view ? undefined : previous?.height }}
+              >
                 <section>
                   <h3>
                     成员 {members.length > 1 && <span>{members.length}</span>}
@@ -442,11 +444,7 @@ export function bindEmployeeDelegationTeam(
                       <StateDot state="error" /> 暂时无法读取团队进展。
                       <Button
                         size="sm"
-                        onClick={() => {
-                          panel.current?.focus();
-                          setReceipt(undefined);
-                          setRetry((value) => value + 1);
-                        }}
+                        onClick={() => setRetry((value) => value + 1)}
                       >
                         重试
                       </Button>

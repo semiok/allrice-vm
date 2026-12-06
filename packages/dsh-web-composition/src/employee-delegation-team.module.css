@@ -57,6 +57,7 @@
   --dsh-scrollbar-track-margin: 8px;
 
   min-block-size: 0;
+  box-sizing: border-box;
   overflow-y: auto;
   scrollbar-gutter: stable;
   padding: 0 9px 16px 14px;

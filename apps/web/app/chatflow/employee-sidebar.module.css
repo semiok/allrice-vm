@@ -167,7 +167,7 @@
 .openingStatus {
   padding-inline-end: var(--ar-space-2);
   color: var(--ar-text-secondary);
-  font: var(--dsw-font-xxs-12);
+  font: var(--ar-font-caption);
   white-space: nowrap;
 }
 .empty {
