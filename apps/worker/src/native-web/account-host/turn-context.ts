@@ -111,6 +111,7 @@ export function readAccountTurnContext(
   requestId: string,
   signal: AbortSignal,
   verifyModelRetry: (signal: AbortSignal) => Promise<void>,
+  startModelBudget?: () => void,
 ) {
   if (
     binding.nativeSessionId !== body.args.id ||
@@ -123,7 +124,13 @@ export function readAccountTurnContext(
     async (active) => {
       const adapter = entry.adapter;
       const readModel = () =>
-        readAccountModelForGuest(binding, adapter, active, verifyModelRetry);
+        readAccountModelForGuest(
+          binding,
+          adapter,
+          active,
+          verifyModelRetry,
+          startModelBudget,
+        );
       if (body.command === 'read-turn-dispatch') {
         // Dispatch resolves the route after the binding has settled, matching
         // the order of the separate reads before the DSH header is written.

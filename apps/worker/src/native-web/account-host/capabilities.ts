@@ -33,10 +33,15 @@ import {
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
 } from '@allrice/database';
-import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PersonVmError,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import {
   AccountModelReadTimeout,
+  createAccountModelReadBudget,
   readAccountModelForGuest,
 } from '../account-model-selection.js';
 import { accountTurnPrepFallback } from '../account-capabilities/turn-context-wire.js';
@@ -79,6 +84,34 @@ function sendAccountGuestWriteFrozen(response: ServerResponse) {
     })
     .end();
 }
+
+class AccountOptionalReadTimeout extends Error {}
+
+async function readOptionalGuestSql<T>(
+  active: AbortSignal,
+  read: () => Promise<T>,
+) {
+  try {
+    return await read();
+  } catch (error) {
+    active.throwIfAborted();
+    if (
+      error instanceof Error &&
+      (error.message === 'DATABASE_SHORT_READ_DEADLINE' ||
+        ('code' in error && (error.code === '57014' || error.code === '25P04')))
+    )
+      throw new AccountOptionalReadTimeout(
+        'D_ENTRY_ACCOUNT_GUEST_PROJECTION_UNAVAILABLE',
+        { cause: error },
+      );
+    throw error;
+  }
+}
+
+function sendReadTimeout(response: ServerResponse) {
+  response.writeHead(503, { 'cache-control': 'no-store' }).end();
+}
+
 export function createAccountHostCapabilityHandler(
   input: AccountHostInput,
   {
@@ -254,25 +287,35 @@ export function createAccountHostCapabilityHandler(
       body.command === 'read-turn-dispatch'
     ) {
       if (!origin) throw denied();
-      const value = await readWithCurrentHost(active, async (checking) => {
-        const assertCurrent = () =>
-          assertExact(entry, checking, true, job.jobId, { shortRead: true });
-        await assertCurrent();
-        const projection = await readAccountTurnContext(
-          entry,
-          origin.binding,
-          body,
-          context.requestId,
-          checking,
-          (modelSignal) =>
-            assertExact(entry, modelSignal, true, job.jobId, {
-              shortRead: true,
-            }),
-        );
-        // If delivery must retry, re-read the domain facts for that attempt.
-        await assertCurrent();
-        return projection;
-      }).catch((error: unknown) => {
+      using modelBudget = createAccountModelReadBudget();
+      const value = await withLinkedAbortSignal(
+        [active, modelBudget.signal],
+        (caller) =>
+          readWithCurrentHost(caller, async (checking) => {
+            const assertCurrent = () =>
+              assertExact(entry, checking, true, job.jobId, {
+                shortRead: true,
+              });
+            await assertCurrent();
+            const projection = await readAccountTurnContext(
+              entry,
+              origin.binding,
+              body,
+              context.requestId,
+              checking,
+              (modelSignal) =>
+                assertExact(entry, modelSignal, true, job.jobId, {
+                  shortRead: true,
+                }),
+              body.command === 'read-turn-dispatch'
+                ? modelBudget.start
+                : undefined,
+            );
+            // If delivery must retry, re-read the domain facts for that attempt.
+            await assertCurrent();
+            return projection;
+          }),
+      ).catch((error: unknown) => {
         if (error instanceof DEntryA2WriteFrozenError) return null;
         if (error instanceof AccountTurnPrepUnavailable)
           return accountTurnPrepFallback;
@@ -283,12 +326,12 @@ export function createAccountHostCapabilityHandler(
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
       if (entries.get(personId) !== entry || entry.job !== job) throw denied();
-      if (!value) {
-        sendAccountGuestWriteFrozen(response);
+      if (value instanceof AccountModelReadTimeout || modelBudget.expired()) {
+        sendReadTimeout(response);
         return;
       }
-      if (value instanceof AccountModelReadTimeout) {
-        response.writeHead(503, { 'cache-control': 'no-store' }).end();
+      if (!value) {
+        sendAccountGuestWriteFrozen(response);
         return;
       }
       if (value === accountTurnPrepFallback) {
@@ -331,15 +374,17 @@ export function createAccountHostCapabilityHandler(
             entry.adapter,
             checking,
           );
-          return withDatabaseShortRead(
-            checking,
-            (tx, signal) =>
-              readAccountGuestSession(
-                { ...wanted, signal, readVocational },
-                tx,
-              ),
-            undefined,
-            { repeatableRead: true },
+          return readOptionalGuestSql(checking, () =>
+            withDatabaseShortRead(
+              checking,
+              (tx, signal) =>
+                readAccountGuestSession(
+                  { ...wanted, signal, readVocational },
+                  tx,
+                ),
+              undefined,
+              { repeatableRead: true },
+            ),
           );
         };
         const result = await read().catch((error: unknown) => {
@@ -356,10 +401,15 @@ export function createAccountHostCapabilityHandler(
         if (projectionFailure !== undefined && projectionFailure !== error)
           logGuestReadFailure('projection', projectionFailure, active);
         logGuestReadFailure(stage, error, active);
+        if (error instanceof AccountOptionalReadTimeout) return error;
         throw guestReadFailure(error);
       });
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
+      if (projection instanceof AccountOptionalReadTimeout) {
+        sendReadTimeout(response);
+        return;
+      }
       if (!projection) {
         sendAccountGuestWriteFrozen(response);
         return;
@@ -376,16 +426,42 @@ export function createAccountHostCapabilityHandler(
         const assertCurrent = () =>
           assertExact(entry, checking, true, job.jobId, { shortRead: true });
         await assertCurrent();
-        const grant = await withDatabaseShortRead(checking, (tx) =>
-          readGuestBrandMediaGrant(tx, origin.binding),
+        const assertRoot = (
+          renewed: Awaited<ReturnType<typeof currentOrigin>>,
+        ) => {
+          if (
+            !renewed ||
+            renewed.binding.parentNativeSessionId !== null ||
+            !sameDEntryEmployeeSessionTarget(renewed.binding, origin.binding)
+          )
+            throw denied();
+          return renewed.binding;
+        };
+        const grant = await readOptionalGuestSql(checking, () =>
+          withDatabaseShortRead(checking, async (tx, signal) => {
+            const binding = assertRoot(
+              await currentOrigin(entry, id, signal, { transaction: tx }),
+            );
+            return readGuestBrandMediaGrant(tx, binding);
+          }),
         );
         await assertCurrent();
+        assertRoot(
+          await readOptionalGuestSql(checking, () =>
+            currentOrigin(entry, id, checking),
+          ),
+        );
         return grant;
       }).catch((error: unknown) => {
+        if (error instanceof AccountOptionalReadTimeout) return error;
         throw guestReadFailure(error);
       });
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
+      if (value instanceof AccountOptionalReadTimeout) {
+        sendReadTimeout(response);
+        return;
+      }
       response.writeHead(200, {
         'content-type': 'application/json',
         'cache-control': 'no-store',

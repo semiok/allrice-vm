@@ -98,14 +98,41 @@ export class AccountModelReadTimeout extends Error {
   }
 }
 
+const accountModelReadMs = 3_000;
+
+export function createAccountModelReadBudget() {
+  const deadline = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiresAt = Number.POSITIVE_INFINITY;
+  return {
+    signal: deadline.signal,
+    start() {
+      if (timer) return;
+      expiresAt = performance.now() + accountModelReadMs;
+      timer = setTimeout(
+        () => deadline.abort(new AccountModelReadTimeout()),
+        accountModelReadMs,
+      ).unref();
+    },
+    expired() {
+      return performance.now() >= expiresAt || deadline.signal.aborted;
+    },
+    [Symbol.dispose]() {
+      clearTimeout(timer);
+    },
+  };
+}
+
 export function readAccountModelForGuest(
   binding: DEntryEmployeeSessionBinding,
   adapter: NativeWebModelAdapter | undefined,
   signal: AbortSignal,
   verifyRetry: (signal: AbortSignal) => Promise<void>,
+  startBudget?: () => void,
 ) {
   if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
     return null;
+  startBudget?.();
   let attempted = false;
   return withLinkedAbortSignal(
     [signal],
@@ -123,7 +150,10 @@ export function readAccountModelForGuest(
           !accountVmShortReadPoolBusy(error) &&
           accountAuthorityTemporarilyUnavailable(error),
       ),
-    { timeoutMs: 3_000, timeoutReason: new AccountModelReadTimeout() },
+    {
+      timeoutMs: accountModelReadMs,
+      timeoutReason: new AccountModelReadTimeout(),
+    },
   );
 }
 
