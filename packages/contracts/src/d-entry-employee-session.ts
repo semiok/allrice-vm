@@ -1,17 +1,11 @@
 import { z } from 'zod';
-import { UuidSchema } from './common.ts';
+import { dEntryEmployeeSessionSchemas } from './d-entry-employee-session-wire.ts';
 
-const nativeId = z.string().min(1).max(256);
-
-export const DEntryEmployeeWorkspaceSchema = z.strictObject({
-  organizationId: UuidSchema,
-  personId: UuidSchema,
-  workspaceId: UuidSchema,
-  employeeInstanceId: UuidSchema,
-  vmId: UuidSchema,
-  nativeWorkspaceId: nativeId,
-  cwd: z.string().min(1),
-});
+export const {
+  workspace: DEntryEmployeeWorkspaceSchema,
+  preset: DEntryEmployeePresetRevisionSchema,
+  binding: DEntryEmployeeSessionBindingSchema,
+} = dEntryEmployeeSessionSchemas(z);
 
 export type DEntryEmployeeWorkspace = Readonly<
   z.infer<typeof DEntryEmployeeWorkspaceSchema>
@@ -42,11 +36,6 @@ export function sameDEntryEmployeeSessionTarget(
   );
 }
 
-export const DEntryEmployeePresetRevisionSchema = z.strictObject({
-  employeeRevision: z.number().int().positive(),
-  employeeVersionId: UuidSchema,
-  agentPreset: nativeId,
-});
 export type DEntryEmployeePresetRevision = Readonly<
   z.infer<typeof DEntryEmployeePresetRevisionSchema>
 >;
@@ -55,13 +44,6 @@ export type DEntryEmployeePresetRevision = Readonly<
 export type DEntryEmployeePresetSnapshot = DEntryEmployeePresetRevision &
   Readonly<{ instructions: string }>;
 
-export const DEntryEmployeeSessionBindingSchema =
-  DEntryEmployeeWorkspaceSchema.extend({
-    threadId: UuidSchema,
-    nativeSessionId: nativeId,
-    parentNativeSessionId: nativeId.nullable(),
-    preset: DEntryEmployeePresetRevisionSchema,
-  });
 /** Durable origin; current actor, lease and dispatch permission are separate. */
 export type DEntryEmployeeSessionBinding = Readonly<
   z.infer<typeof DEntryEmployeeSessionBindingSchema>
@@ -70,10 +52,12 @@ export type DEntryEmployeeSessionBinding = Readonly<
 /** Trusted Web bootstrap address. This is neither a native grant nor a
  * browser-supplied selector. Never include presets, paths or Host credentials. */
 export const DEntryAccountWorkbenchRootSchema =
-  DEntryEmployeeWorkspaceSchema.omit({ cwd: true }).extend({
-    threadId: UuidSchema,
-    nativeSessionId: nativeId,
-  });
+  DEntryEmployeeWorkspaceSchema.omit({ cwd: true }).extend(
+    DEntryEmployeeSessionBindingSchema.pick({
+      threadId: true,
+      nativeSessionId: true,
+    }).shape,
+  );
 export type DEntryAccountWorkbenchRoot = Readonly<
   z.infer<typeof DEntryAccountWorkbenchRootSchema>
 >;

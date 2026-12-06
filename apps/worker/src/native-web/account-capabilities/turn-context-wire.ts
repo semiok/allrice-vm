@@ -1,6 +1,7 @@
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { z as Zod } from 'zod';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
+import { accountSelectedModelReceipt } from './model-wire.js';
+import { dEntryEmployeeSessionSchemas } from './session-binding-wire.js';
 
 export const accountTurnPrepFallback = 'turn-prep-fallback';
 export const accountTurnModelPhaseHeader = 'x-allrice-account-turn-model-phase';
@@ -22,38 +23,14 @@ export function accountTurnContextCommands(z: typeof Zod) {
 }
 
 export function accountTurnContextReceipts(z: typeof Zod) {
-  const nativeId = z.string().min(1).max(256);
-  // The wire is also loaded in the sealed Guest, without the Host package.
-  const binding = z.strictObject({
-    organizationId: z.uuid(),
-    personId: z.uuid(),
-    workspaceId: z.uuid(),
-    employeeInstanceId: z.uuid(),
-    vmId: z.uuid(),
-    threadId: z.uuid(),
-    cwd: z.string().min(1),
-    nativeWorkspaceId: nativeId,
-    nativeSessionId: nativeId,
-    parentNativeSessionId: z.null(),
-    preset: z.strictObject({
-      employeeRevision: z.int().positive(),
-      employeeVersionId: z.uuid(),
-      agentPreset: nativeId,
-    }),
-  }) satisfies Zod.ZodType<DEntryEmployeeSessionBinding>;
+  const { binding } = dEntryEmployeeSessionSchemas(z);
   const dispatch = z.strictObject({
     sessionBinding: z.strictObject({
-      binding,
+      binding: binding.extend({ parentNativeSessionId: z.null() }),
       peerEmployeeIds: z.array(z.uuid()),
       vocational: z.array(z.string()).optional(),
     }),
-    modelRoute: z
-      .strictObject({
-        provider: z.enum(['openai-codex', 'openai']),
-        model: z.string().min(1),
-        reasoningEffort: z.string().min(1),
-      })
-      .nullable(),
+    modelRoute: accountSelectedModelReceipt(z).nullable(),
   });
   return {
     dispatch,

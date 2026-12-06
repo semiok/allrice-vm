@@ -87,6 +87,14 @@ export async function readStageAAccountGuestFiles(
     ...(hostDirectory
       ? [
           {
+            path: directory + '/account-capabilities/session-binding-wire.js',
+            contents: await readFile(
+              require.resolve('@allrice/contracts/d-entry-employee-session-wire'),
+              'utf8',
+            ),
+            mode: 0o600,
+          },
+          {
             path: directory + '/account-delegation-wire.js',
             contents: await readFile(
               require.resolve('@allrice/contracts/d-entry-delegation-tool'),

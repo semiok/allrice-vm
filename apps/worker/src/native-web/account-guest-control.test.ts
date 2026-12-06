@@ -190,8 +190,10 @@ it('retries transient turn reads and uses legacy reads for an older Worker', asy
       reader.readPrep('session', signal, true),
     ).resolves.toBeUndefined();
     expect(send).toHaveBeenCalledTimes(3);
+    const prepSignal = send.mock.calls[0]?.[1]?.signal;
+    expect(prepSignal).toBeDefined();
     expect(
-      send.mock.calls.every(([, options]) => options?.signal === signal),
+      send.mock.calls.every(([, options]) => options?.signal === prepSignal),
     ).toBe(true);
     send.mockResolvedValueOnce(new Response(null, { status: 403 }));
     await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
@@ -273,6 +275,36 @@ it('starts the selection deadline after the binding wait and never retries a sta
       'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
     expect(send).toHaveBeenCalledTimes(4);
+  } finally {
+    clock.mockRestore();
+    send.mockRestore();
+  }
+});
+
+it('bounds a slow prep receipt after the independent Host projection wait', async () => {
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const reply = new Response(null);
+  const readBody = vi.spyOn(reply, 'json').mockImplementation(async () => {
+    now = 63_001;
+    return {};
+  });
+  const send = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(async () => {
+      now = 60_000;
+      return reply;
+    });
+  const reader = createAccountGuestTurnReader(
+    { ...accountReverse, modelSelection: true },
+    z,
+  );
+  try {
+    await expect(
+      reader.readPrep('session', new AbortController().signal, true),
+    ).resolves.toBeUndefined();
+    expect(readBody).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
   } finally {
     clock.mockRestore();
     send.mockRestore();

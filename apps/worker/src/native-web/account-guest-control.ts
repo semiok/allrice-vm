@@ -73,7 +73,11 @@ import {
   type BrandMediaOrigin,
   type NativeHumanOrigin,
 } from './account-capabilities/guest-control.js';
-import { accountModelReadTimeoutMs } from './account-capabilities/model-wire.js';
+import {
+  accountModelReadTimeoutMs,
+  accountSelectedModelReceipt,
+  type AccountSelectedModel as AccountModel,
+} from './account-capabilities/model-wire.js';
 import {
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -179,12 +183,6 @@ type Configuration = {
   brandMedia?: AccountBrandMediaDescriptor;
 };
 
-type AccountModel = {
-  provider: 'openai-codex' | 'openai';
-  model: string;
-  reasoningEffort: string;
-};
-
 function matches(expected: string, supplied: string | null) {
   return (
     supplied !== null &&
@@ -238,7 +236,9 @@ export async function apply(ctx: Context, config: Configuration) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
     }
-    const selected = (await response.json()) as AccountModel | null;
+    const selected = accountSelectedModelReceipt(z)
+      .nullable()
+      .parse(await response.json());
     active.throwIfAborted();
     closing.signal.throwIfAborted();
     return selected;

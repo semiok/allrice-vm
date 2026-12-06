@@ -104,8 +104,10 @@ export function createAccountGuestTurnReader(
     caller: AbortSignal,
     schema: Zod.ZodType<T>,
   ) {
-    const dynamicDispatch = model && command === 'read-turn-dispatch';
-    const deadline = dynamicDispatch ? new AbortController() : undefined;
+    const preparing = command === 'read-turn-prep';
+    const dynamicDispatch = model && !preparing;
+    const deadline =
+      preparing || dynamicDispatch ? new AbortController() : undefined;
     const active = deadline
       ? AbortSignal.any([caller, deadline.signal])
       : caller;
@@ -131,16 +133,19 @@ export function createAccountGuestTurnReader(
           // The Guest sends before the Host starts its local clock. Adding
           // the Host's receive-to-model duration to our send time yields a
           // conservative deadline without synchronizing the two clocks.
+          const now = performance.now();
           const expiresAt = dynamicDispatch
             ? sentAt + elapsed + accountModelReadTimeoutMs
-            : Number.POSITIVE_INFINITY;
-          const remaining = Math.ceil(expiresAt - performance.now());
+            : preparing
+              ? now + 3_000
+              : Number.POSITIVE_INFINITY;
+          const remaining = Math.ceil(expiresAt - now);
           const timeout = () => Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
           if (remaining <= 0) {
             deadline?.abort(timeout());
             throw timeout();
           }
-          const timer = dynamicDispatch
+          const timer = deadline
             ? setTimeout(() => deadline?.abort(timeout()), remaining).unref()
             : undefined;
           try {
@@ -149,6 +154,14 @@ export function createAccountGuestTurnReader(
             if (performance.now() >= expiresAt)
               throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
             return value;
+          } catch (error) {
+            caller.throwIfAborted();
+            if (
+              preparing &&
+              (deadline?.signal.aborted || performance.now() >= expiresAt)
+            )
+              return undefined;
+            throw error;
           } finally {
             clearTimeout(timer);
           }

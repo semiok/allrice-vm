@@ -271,28 +271,16 @@ export async function resolveAccountModelRoute(
   maintenance = false,
   sql?: ModelQuery,
 ) {
-  const [models, selection] = await Promise.allSettled([
-    readAuthorizedAccountModels(target, option, sql),
+  const readModels = () => readAuthorizedAccountModels(target, option, sql);
+  const readSelection = () =>
     maintenance && preferred.provider !== ACCOUNT_OPENAI_SOL_HIGH.provider
       ? null
-      : readDEntryAccountModelSelection(target, sql),
-  ]);
-  if (models.status === 'rejected') {
-    const reason: unknown = models.reason;
-    // A failed selection query can abort the shared transaction while the
-    // channel list is still reading. Keep the originating query's error.
-    if (
-      selection.status === 'rejected' &&
-      reason instanceof Error &&
-      'code' in reason &&
-      reason.code === '25P02'
-    )
-      throw selection.reason;
-    throw reason;
-  }
-  if (selection.status === 'rejected') throw selection.reason;
-  const authorized = models.value;
-  const saved = selection.value;
+      : readDEntryAccountModelSelection(target, sql);
+  // Shared SQL connections must retain the originating error instead of
+  // observing a sibling query's aborted-transaction error.
+  const [authorized, saved] = sql
+    ? [await readModels(), await readSelection()]
+    : await Promise.all([readModels(), readSelection()]);
   const pool = maintenance
     ? authorized
     : ordinaryModels(authorized, selectableAccountModels(authorized));
