@@ -14,6 +14,7 @@ import {
   assertDEntryAccountHostWriter,
   claimDEntryDelegatedEmployeeSessionRoot,
   claimDEntryEmployeeSessionRoot,
+  DataAccessError,
   getDatabase,
   pinDEntryEmployeeSession,
   readCurrentWorkspaceWriteContext,
@@ -92,6 +93,20 @@ export function createEmployeeSessionAuthority(
     );
   }
 
+  async function readLockedOrigin(
+    tx: EmployeeInboxTransaction,
+    target: DEntryEmployeeSessionTarget,
+    nativeSessionId: string,
+  ) {
+    const stored = await readDEntryEmployeeSessionOrigin(
+      { ...target, nativeSessionId },
+      tx,
+    );
+    if (!stored) return deny();
+    requireDEntryEmployeeSessionTarget(target, stored.binding);
+    return stored;
+  }
+
   function read(
     context: RequestContext,
     host: PersonVmBinding,
@@ -99,15 +114,9 @@ export function createEmployeeSessionAuthority(
     nativeSessionId: string,
     signal: AbortSignal,
   ) {
-    return withAuthority(context, host, target, signal, async (tx) => {
-      const stored = await readDEntryEmployeeSessionOrigin(
-        { ...target, nativeSessionId },
-        tx,
-      );
-      if (!stored) return deny();
-      requireDEntryEmployeeSessionTarget(target, stored.binding);
-      return stored;
-    });
+    return withAuthority(context, host, target, signal, (tx) =>
+      readLockedOrigin(tx, target, nativeSessionId),
+    );
   }
 
   function prepare(
@@ -117,8 +126,9 @@ export function createEmployeeSessionAuthority(
     binding: DEntryEmployeeSessionBinding,
     preset: DEntryEmployeePresetSnapshot,
     signal: AbortSignal,
+    preparationGate = gate,
   ) {
-    return gate.beforeDispatch(binding, preset, signal, () =>
+    return preparationGate.beforeDispatch(binding, preset, signal, () =>
       withAuthority(context, host, target, signal, async () => {}),
     );
   }
@@ -297,6 +307,36 @@ export function createEmployeeSessionAuthority(
       );
     },
 
+    /** Admission to the durable queue only needs the business root and the
+     * current Host. Prepare the native preset when the dispatcher owns the
+     * attempt, immediately before it can offer anything to the Guest. */
+    async authorizeEnqueue(
+      context: RequestContext,
+      host: PersonVmBinding,
+      nativeSessionId: string,
+      signal: AbortSignal,
+    ) {
+      const active = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(nativePromptPreparationMs),
+      ]);
+      active.throwIfAborted();
+      const origin = await readDEntryEmployeeSessionOrigin({
+        ...host,
+        nativeSessionId,
+      });
+      if (!origin || origin.binding.parentNativeSessionId !== null)
+        throw new DataAccessError('authorization_denied');
+      const { binding } = await read(
+        context,
+        host,
+        origin.binding,
+        nativeSessionId,
+        active,
+      );
+      return binding;
+    },
+
     /** Prepare the exact principal without retaining a physical or Host pin
      * while the Guest establishes its control scope and observers. */
     async prepareDispatch(
@@ -310,30 +350,51 @@ export function createEmployeeSessionAuthority(
         signal,
         AbortSignal.timeout(nativePromptPreparationMs),
       ]);
-      const { binding, preset } = await read(
-        context,
-        host,
-        target,
-        nativeSessionId,
-        preparing,
-      );
-      await prepare(context, host, target, binding, preset, preparing);
-      const snapshot = await withAuthority(
+      // Capture the preparatory root and current login once. Opening a scope
+      // or an observer cannot offer a prompt. The separately pinned write
+      // below still rechecks the current login, root, revision and Host.
+      const { binding, preset, snapshot } = await withAuthority(
         context,
         host,
         target,
         preparing,
         async (tx, current) => ({
-          ...current,
-          context: await readCurrentWorkspaceWriteContext(
-            context,
-            target.workspaceId,
-            tx,
-          ),
+          ...(await readLockedOrigin(tx, target, nativeSessionId)),
+          snapshot: {
+            ...current,
+            context: await readCurrentWorkspaceWriteContext(
+              context,
+              target.workspaceId,
+              tx,
+            ),
+          },
         }),
+      );
+      let sessionStarted = false;
+      // The existing native read tells the caller whether a previously used
+      // model could exist. A blank root keeps the normal synchronization path.
+      const preparationGate = createDEntryEmployeeSessionGate({
+        ensurePreset: native.ensurePreset.bind(native),
+        create: native.create.bind(native),
+        selectBlankPreset: native.selectBlankPreset.bind(native),
+        async inspect(...args) {
+          const observed = await native.inspect(...args);
+          sessionStarted = observed.started;
+          return observed;
+        },
+      });
+      await prepare(
+        context,
+        host,
+        target,
+        binding,
+        preset,
+        preparing,
+        preparationGate,
       );
       return {
         ...snapshot,
+        sessionStarted,
         async withInboxAuthority<T>(
           send: (
             active: AbortSignal,

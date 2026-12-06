@@ -6,6 +6,7 @@ import {
   joinFailedAccountPrompt,
   withAccountPromptScope,
 } from './account-prompt-scope.js';
+import { deferredPromptFact } from './prompt-observation.js';
 
 it('quarantines the Host and keeps the write fence until a failed job cancellation joins', async () => {
   const lifetime = new AbortController();
@@ -119,3 +120,179 @@ it('retains the accepted native tool scope after PostgreSQL loses the transactio
   }
   await vi.waitFor(() => expect(closeActivity).toHaveBeenCalledOnce());
 });
+
+it.each(['scope', 'observer'] as const)(
+  'opens both preparations and waits for the %s before offering the prompt',
+  async (last) => {
+    const scope = deferredPromptFact<object>();
+    const ready = deferredPromptFact<void>();
+    const terminal = deferredPromptFact<'ended'>();
+    const lifetime = new AbortController();
+    const run = vi.fn(() => scope.promise);
+    const close = vi.fn(async () => {});
+    const observe = vi.fn(() => ({
+      ready: ready.promise,
+      settled: terminal.promise,
+      close,
+    }));
+    const owner = {
+      modelAdapterId: 'fixture-model',
+      revoked: lifetime.signal,
+      acquirePrincipal: () => ({ run, close }),
+      observeAccountPrompt: observe,
+    } as unknown as Parameters<typeof withAccountPromptScope>[0];
+    const send = vi.fn(async () => ({ kind: 'accepted' as const }));
+    const offer = withAccountPromptScope(
+      owner,
+      {
+        access: 'execute',
+        scopeId: 'fixture-scope',
+        root: { nativeSessionId: 'fixture-root' },
+      } as DEntryPrincipalIssue,
+      {} as RequestContext,
+      'fixture-request',
+      { memory: true },
+      lifetime.signal,
+      send,
+    );
+    try {
+      await vi.waitFor(() => {
+        expect(run).toHaveBeenCalledOnce();
+        expect(observe).toHaveBeenCalledOnce();
+      });
+      if (last === 'scope') ready.resolve();
+      else scope.resolve({});
+      await new Promise<void>((done) => setImmediate(done));
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      ready.resolve();
+      scope.resolve({});
+      try {
+        await offer;
+      } finally {
+        terminal.resolve('ended');
+      }
+    }
+    expect(send).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+  },
+);
+
+it('joins the scope and observer on cancelled preparation before offering a prompt', async () => {
+  const scope = deferredPromptFact<object>();
+  const ready = deferredPromptFact<void>();
+  const terminal = deferredPromptFact<'ended'>();
+  const joined = deferredPromptFact<void>();
+  const prepare = new AbortController();
+  const cancelled = Error('fixture preparation cancelled');
+  const lifetime = new AbortController();
+  const closeActivity = vi.fn(() => joined.promise);
+  const closeObserver = vi.fn(async () => {
+    ready.resolve();
+    terminal.resolve('ended');
+  });
+  const run = vi.fn(() => scope.promise);
+  const owner = {
+    modelAdapterId: 'fixture-model',
+    revoked: lifetime.signal,
+    acquirePrincipal: () => ({ run, close: closeActivity }),
+    observeAccountPrompt: () => ({
+      ready: ready.promise,
+      settled: terminal.promise,
+      close: closeObserver,
+    }),
+  } as unknown as Parameters<typeof withAccountPromptScope>[0];
+  const send = vi.fn(async () => ({ kind: 'accepted' as const }));
+  const finished = vi.fn();
+  const offer = withAccountPromptScope(
+    owner,
+    {
+      access: 'execute',
+      scopeId: 'fixture-scope',
+      root: { nativeSessionId: 'fixture-root' },
+    } as DEntryPrincipalIssue,
+    {} as RequestContext,
+    'fixture-request',
+    { memory: true },
+    lifetime.signal,
+    send,
+    prepare.signal,
+  ).finally(finished);
+  const rejected = expect(offer).rejects.toBe(cancelled);
+  try {
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    prepare.abort(cancelled);
+    await vi.waitFor(() => expect(closeActivity).toHaveBeenCalledOnce());
+    expect(closeObserver).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    expect(finished).not.toHaveBeenCalled();
+  } finally {
+    prepare.abort(cancelled);
+    scope.resolve({});
+    joined.resolve();
+  }
+  await rejected;
+});
+
+it.each(['scope opening', 'inbox fence'] as const)(
+  'does not offer after the ready observer disconnects during %s',
+  async (phase) => {
+    const scope = deferredPromptFact<object>();
+    const terminal = deferredPromptFact<'ended'>();
+    const fence = deferredPromptFact<void>();
+    const active = new AbortController();
+    const run = vi.fn(() => scope.promise);
+    const closeActivity = vi.fn(async () => {});
+    const closeObserver = vi.fn(async () => {});
+    const owner = {
+      modelAdapterId: 'fixture-model',
+      revoked: active.signal,
+      acquirePrincipal: () => ({ run, close: closeActivity }),
+      observeAccountPrompt: () => ({
+        ready: Promise.resolve(),
+        settled: terminal.promise,
+        close: closeObserver,
+      }),
+    } as unknown as Parameters<typeof withAccountPromptScope>[0];
+    const invoke = vi.fn();
+    const send = vi.fn<Parameters<typeof withAccountPromptScope>[6]>(
+      async (_scope, _observer, _accepted, beginInboxOffer) => {
+        await fence.promise;
+        invoke(beginInboxOffer(active.signal));
+        return { kind: 'accepted' };
+      },
+    );
+    const offer = withAccountPromptScope(
+      owner,
+      {
+        access: 'execute',
+        scopeId: 'fixture-scope',
+        root: { nativeSessionId: 'fixture-root' },
+      } as DEntryPrincipalIssue,
+      {} as RequestContext,
+      'fixture-request',
+      { memory: true },
+      active.signal,
+      send,
+    );
+    const refused = expect(offer).rejects.toMatchObject({
+      code: 'PROVIDER_FAILED',
+    });
+    try {
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      if (phase === 'inbox fence') {
+        scope.resolve({});
+        await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      }
+      terminal.reject(Error('fixture observer disconnected'));
+    } finally {
+      scope.resolve({});
+      fence.resolve();
+      await refused;
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    expect(closeObserver).toHaveBeenCalledOnce();
+    expect(closeActivity).toHaveBeenCalledOnce();
+    if (phase === 'scope opening') expect(send).not.toHaveBeenCalled();
+  },
+);

@@ -8,6 +8,7 @@ import {
   DEntryDelegationOriginSchema,
   BrandMediaAiTicketSchema,
   type DEntryEmployeeSessionBinding,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
   createDEntryTaskQueue,
@@ -25,7 +26,9 @@ import {
   type DEntryTaskClaim,
 } from '@allrice/database';
 import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
+import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { z } from 'zod';
 import { isCertainNativePromptRejection } from '../../d-entry/principal-control.js';
 import type { StageAAccountGuestControl } from '../account-runtime.js';
@@ -99,6 +102,78 @@ export async function modelForRoot(
     tx,
   );
   return route?.selected ?? null;
+}
+
+const projectedModel = z.object({
+  provider: z.string(),
+  model: z.string(),
+  reasoningEffort: z.string(),
+});
+const modelSelection = z.object({
+  lastUsed: projectedModel,
+  next: projectedModel,
+});
+
+export async function promptModelAlreadySelected(
+  scope: Pick<DEntryPrincipalControlScope, 'invoke'>,
+  scopeId: string,
+  sessionId: string,
+  selected: z.infer<typeof projectedModel>,
+  signal: AbortSignal,
+) {
+  const method = TYPERT_REMOTE.methods['session/projections'];
+  const projection = await scope
+    .invoke(
+      {
+        endpoint: 'session/projections',
+        scopeId,
+        args: method
+          .input({ strict: true })
+          .create()
+          .parse({ request: { sessionId } }),
+      },
+      signal,
+    )
+    .catch((error: unknown) => {
+      signal.throwIfAborted();
+      if (
+        error instanceof RemoteError &&
+        error.code === 'session/projections-unavailable'
+      )
+        return null;
+      throw error;
+    });
+  if (
+    projection?.endpoint !== 'session/projections' ||
+    projection.value?.kind !== 'sequenced'
+  )
+    return false;
+  const observed = modelSelection.safeParse(
+    projection.value.values.modelSelection,
+  );
+  return (
+    observed.success &&
+    [observed.data.lastUsed, observed.data.next].every(
+      (choice) =>
+        choice.provider === selected.provider &&
+        choice.model === selected.model &&
+        choice.reasoningEffort === selected.reasoningEffort,
+    )
+  );
+}
+
+/** An open transaction fences revocation, but the login can expire while
+ * the Guest prepares the delegation. Read the same login again at the offer. */
+export async function prepareDelegatedInboxPrompt(
+  context: RequestContext,
+  workspaceId: string,
+  tx: EmployeeInboxTransaction,
+  active: AbortSignal,
+  prepare: () => Promise<unknown>,
+) {
+  await prepare();
+  await readCurrentWorkspaceWriteContext(context, workspaceId, tx);
+  active.throwIfAborted();
 }
 
 export function createAccountHostTaskRuntime(
@@ -502,7 +577,7 @@ export function createAccountHostTaskRuntime(
                 source === 'prompt' && task.input.brandMediaAi === undefined,
             },
             signal,
-            async (scope, observer, markInboxAccepted) => {
+            async (scope, observer, markInboxAccepted, beginInboxOffer) => {
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
@@ -548,7 +623,27 @@ export function createAccountHostTaskRuntime(
                 stage = 'model-route';
                 const selected = await modelForRoot(entry, binding, tx);
                 active.throwIfAborted();
-                if (selected) {
+                // The model policy and selection stay under this same writer
+                // fence. Text admission uses the authorized model again at
+                // A5. Attachments can inspect the live model during admission
+                // and continue to receive a synchronized selection.
+                const alreadySelected =
+                  selected &&
+                  'sessionStarted' in authority &&
+                  authority.sessionStarted === true &&
+                  source === 'prompt' &&
+                  task.input.brandMediaAi === undefined &&
+                  prompt.request.content.every(
+                    (part) => part.type === 'text',
+                  ) &&
+                  (await promptModelAlreadySelected(
+                    scope,
+                    scopeId,
+                    binding.nativeSessionId,
+                    selected,
+                    active,
+                  ));
+                if (selected && !alreadySelected) {
                   stage = 'sync-model';
                   await readCurrentWorkspaceWriteContext(
                     authority.context,
@@ -579,29 +674,37 @@ export function createAccountHostTaskRuntime(
                   // A4 delegation is a native user prompt too. Mark this exact
                   // offer before the Guest can use a pre-delegation lease.
                   stage = 'delegated-tool-prompt';
-                  await call(
-                    entry,
-                    'prepare-delegated-tool-prompt',
-                    {
-                      binding: {
-                        nativeSessionId: binding.nativeSessionId,
-                        parentNativeSessionId: null,
-                        cwd: binding.cwd,
-                        preset: binding.preset,
-                      },
-                      scopeId,
-                      requestId: task.requestId,
-                      ...(report && { teamReturn: report.history }),
-                    },
+                  await prepareDelegatedInboxPrompt(
+                    authority.context,
+                    binding.workspaceId,
+                    tx,
                     active,
-                    owner,
-                    assertPinnedHost,
+                    () =>
+                      call(
+                        entry,
+                        'prepare-delegated-tool-prompt',
+                        {
+                          binding: {
+                            nativeSessionId: binding.nativeSessionId,
+                            parentNativeSessionId: null,
+                            cwd: binding.cwd,
+                            preset: binding.preset,
+                          },
+                          scopeId,
+                          requestId: task.requestId,
+                          ...(report && { teamReturn: report.history }),
+                        },
+                        active,
+                        owner,
+                        assertPinnedHost,
+                      ),
                   );
                 }
                 stage = 'inbox-offer';
+                const offering = beginInboxOffer(active);
                 offered = true;
                 await scope
-                  .invoke(invocation, active)
+                  .invoke(invocation, offering)
                   .catch(async (error: unknown) => {
                     rejected =
                       !!error &&
@@ -891,18 +994,8 @@ export function createAccountHostTaskRuntime(
           throw denied();
         },
       },
-      async authorizePrompt(context, id, signal) {
-        const origin = await currentOrigin(entry, id);
-        if (!origin) throw denied();
-        await authority.prepareDispatch(
-          context,
-          entry.host,
-          origin.binding,
-          id,
-          signal,
-        );
-        return origin.binding;
-      },
+      authorizePrompt: (context, id, signal) =>
+        authority.authorizeEnqueue(context, entry.host, id, signal),
     });
     return entry.tasks;
   };

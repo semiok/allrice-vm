@@ -14,7 +14,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import { dEntryHttpProblem } from '../d-entry/http.js';
+import { prepareDelegatedInboxPrompt } from './account-host/tasks.js';
+import {
+  createEmployeeSessionAuthority,
+  NativePromptReprepare,
+} from './employee-session-authority.js';
 import { createNativeEmployeeSessionPort } from './employee-session-native.js';
 
 const suite =
@@ -203,6 +208,15 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       const a = await n.authority.open(context, host, targetA, signal);
       const b = await n.authority.open(context, host, targetB, signal);
       expect(a.preset.agentPreset).not.toBe(b.preset.agentPreset);
+      await expect(
+        n.authority.prepareDispatch(
+          context,
+          host,
+          targetB,
+          b.nativeSessionId,
+          signal,
+        ),
+      ).resolves.toMatchObject({ sessionStarted: false });
       expect((await readDEntryEmployeeSessionOrigin(a))?.binding).toEqual(a);
       expect(
         await readDEntryEmployeeSessionOrigin({
@@ -296,6 +310,30 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         signal,
       );
       expect(child.preset).toEqual(a.preset);
+      const nativeInspect = vi.spyOn(n.port, 'inspect');
+      const presetCalls = n.preset.mock.calls.length;
+      await expect(
+        n.authority.authorizeEnqueue(context, host, a.nativeSessionId, signal),
+      ).resolves.toEqual(a);
+      await expect(
+        n.authority.authorizeEnqueue(
+          { ...context, workspaceId: randomUUID() },
+          host,
+          a.nativeSessionId,
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        n.authority.authorizeEnqueue(context, host, childId, signal),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        n.authority
+          .authorizeEnqueue(context, host, randomUUID(), signal)
+          .catch(dEntryHttpProblem),
+      ).resolves.toEqual({ status: 404, code: 'RESOURCE_NOT_FOUND' });
+      expect(n.preset).toHaveBeenCalledTimes(presetCalls);
+      expect(nativeInspect).not.toHaveBeenCalled();
+      nativeInspect.mockRestore();
       await expect(
         db`update allrice_d_entry_employee_sessions set preset_id=${b.preset.agentPreset} where native_session_id=${a.nativeSessionId}`,
       ).rejects.toMatchObject({ code: '23514' });
@@ -473,11 +511,105 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(
         (await readDEntryEmployeeSessionOrigin(newBirth))?.preset.instructions,
       ).toContain('Updated delegation recipient');
+      n.preset.mockImplementationOnce(async () => {
+        await db`update allrice_employee_instances set revision=revision+1
+          where id=${employeeA.id}`;
+      });
+      const beforeRevisionChange = await n.authority.prepareDispatch(
+        context,
+        host,
+        a,
+        a.nativeSessionId,
+        signal,
+      );
+      expect(beforeRevisionChange.sessionStarted).toBe(true);
+      const nativeOffer = vi.fn(async () => ({ kind: 'accepted' }));
+      await expect(
+        beforeRevisionChange.withInboxAuthority(nativeOffer),
+      ).rejects.toBeInstanceOf(NativePromptReprepare);
+      const shortLogin = await createSession(f.user);
+      const shortContext = await authenticateSession(shortLogin.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      });
+      if (!shortContext) throw Error('fixture_short_login');
+      const withExpiringLogin = await n.authority.prepareDispatch(
+        shortContext,
+        host,
+        a,
+        a.nativeSessionId,
+        signal,
+      );
+      const guestPreparation = vi.fn();
+      await expect(
+        withExpiringLogin.withInboxAuthority(async (active, tx) => {
+          await prepareDelegatedInboxPrompt(
+            shortContext,
+            a.workspaceId,
+            tx,
+            active,
+            async () => {
+              guestPreparation();
+              // Expire only after the initial authority checks. The read
+              // after preparation must use this transaction to see the cut.
+              await tx`update allrice_sessions set expires_at=clock_timestamp()
+                where id=${shortContext.sessionId}`;
+            },
+          );
+          return nativeOffer();
+        }),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(guestPreparation).toHaveBeenCalledOnce();
+      expect(nativeOffer).not.toHaveBeenCalled();
+      const prepared = await n.authority.prepareDispatch(
+        context,
+        host,
+        a,
+        a.nativeSessionId,
+        signal,
+      );
+      const replacement = {
+        ...host,
+        instanceId: randomUUID(),
+        leaseEpoch: host.leaseEpoch + 1,
+      };
+      await db`update person_virtual_machines
+        set instance_id=${replacement.instanceId}, lease_epoch=${replacement.leaseEpoch}
+        where vm_id=${host.vmId}`;
+      await expect(
+        prepared.withInboxAuthority(nativeOffer),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(
+        n.authority.authorizeEnqueue(context, host, a.nativeSessionId, signal),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      const current = await n.authority.prepareDispatch(
+        context,
+        replacement,
+        a,
+        a.nativeSessionId,
+        signal,
+      );
       await revokeSession(login.token);
+      await expect(
+        current.withInboxAuthority(nativeOffer),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(nativeOffer).not.toHaveBeenCalled();
+      await expect(
+        n.authority.authorizeEnqueue(
+          context,
+          replacement,
+          a.nativeSessionId,
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
       await expect(
         n.authority.dispatch(
           context,
-          host,
+          replacement,
           targetA,
           a.nativeSessionId,
           signal,
