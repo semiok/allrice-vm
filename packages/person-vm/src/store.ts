@@ -254,11 +254,17 @@ function isConnectionFailure(error: unknown): boolean {
   );
 }
 
-type ShortRead = <T>(
+type ShortRead = (<T>(
   signal: AbortSignal,
   read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
   options?: PostgresShortReadOptions,
-) => Promise<T>;
+) => Promise<T>) & {
+  project?<Rows extends postgres.Row[]>(
+    signal: AbortSignal,
+    query: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
+  ): Promise<postgres.RowList<Rows>>;
+};
+const noCallerDeadline = new AbortController().signal;
 
 type ProofReadScope = {
   personId: string;
@@ -275,6 +281,11 @@ export type PersonVmSqlFactory = () => postgres.Sql & {
 };
 
 const usedClients = new WeakSet<postgres.Sql>();
+function claimNewSqlClient(client: postgres.Sql) {
+  if (usedClients.has(client) || client.options.max !== 1)
+    throw new Error('VM_STORE_REQUIRES_NEW_SINGLE_CONNECTION_CLIENT');
+  usedClients.add(client);
+}
 function lostConnection() {
   return Object.assign(new Error('VM_STORE_CONNECTION_LOST'), {
     code: 'CONNECTION_CLOSED',
@@ -300,9 +311,7 @@ export class VmSqlSession {
     readonly client: postgres.Sql,
     private readonly confirmTransportClose = false,
   ) {
-    if (usedClients.has(client) || client.options.max !== 1)
-      throw new Error('VM_STORE_REQUIRES_NEW_SINGLE_CONNECTION_CLIENT');
-    usedClients.add(client);
+    claimNewSqlClient(client);
     let notifyClosed!: () => void;
     this.closed = new Promise((resolve) => {
       notifyClosed = resolve;
@@ -567,7 +576,6 @@ export class PostgresPersonVmStore implements PersonVmStore {
   // own callback/commands have settled.
   private readonly settledOrphans = new Map<string, string>();
   private readonly activeRecoveries = new Map<string, string>();
-  private shortRead?: ShortRead;
   private legacyShortReads?: ReturnType<typeof createPostgresShortReadPool>;
   static usesDedicatedReads() {
     const scope = proofRead.getStore();
@@ -785,34 +793,39 @@ export class PostgresPersonVmStore implements PersonVmStore {
   ) {
     const active = signal ?? PostgresPersonVmStore.proofReadSignalFor(personId);
     active?.throwIfAborted();
-    const find = async (sql: postgres.Sql | postgres.TransactionSql) => {
-      const [row] = await sql`
+    const selectVm = (sql: postgres.ISql) =>
+      sql`
         select vm.*, to_jsonb(vm.gateway_ports) as gateway_ports
         from person_virtual_machines vm where vm.person_id=${personId}
       `;
-      return row ? fromRow(row) : null;
-    };
+    const decode = ([row]: readonly postgres.Row[]) =>
+      row ? fromRow(row) : null;
+    const find = async (sql: postgres.ISql) => decode(await selectVm(sql));
     if (transaction) {
       const row = await find(transaction);
       active?.throwIfAborted();
       return row;
     }
-    const shortRead = PostgresPersonVmStore.usesDedicatedReads()
-      ? undefined
-      : active;
-    // Only ordinary, cancellable observations may borrow the reader.
-    if (shortRead && this.shortRead) return this.shortRead(shortRead, find);
-
+    const shared = !PostgresPersonVmStore.usesDedicatedReads();
     const sql = this.openSql();
-    if (shortRead && sql.shortRead) {
-      // The lease factory returned an unopened client. Remember only its
-      // reader port and dispose of the unused exclusive handle.
-      await new VmSqlSession(sql).end();
-      this.shortRead = sql.shortRead;
-      return this.shortRead(shortRead, find);
+    const port = sql.shortRead;
+    if (shared && port) {
+      // A factory can supply a dedicated client for particular operations.
+      // Close its unopened handle while borrowing the independently owned port.
+      claimNewSqlClient(sql);
+      const signal = active ?? noCallerDeadline;
+      const [row] = await Promise.all([
+        (async () =>
+          port.project
+            ? decode(await port.project(signal, selectVm))
+            : port(signal, find))(),
+        sql.end({ timeout: 0 }),
+      ]);
+      signal.throwIfAborted();
+      return row;
     }
 
-    if (shortRead) {
+    if (shared && active) {
       // Every checkout uses the factory's current configuration and the same
       // bounded slot, including when an injected database has been rebound.
       const readers = (this.legacyShortReads ??= createPostgresShortReadPool(
@@ -820,7 +833,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
         { max: 1, retain: false },
       ));
       await new VmSqlSession(sql).end();
-      return readers.read(shortRead, find, sql.options);
+      return readers.read(active, find, sql.options);
     }
 
     const session = new VmSqlSession(sql);

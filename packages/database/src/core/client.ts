@@ -146,7 +146,7 @@ export function getDatabase() {
       endpoints,
       pool: createShortReadPool(database, true, startupFences),
     };
-    const shortRead: ShortRead = (signal, read, options) => {
+    function currentPool() {
       const current = shortReads;
       // A retained VM store can follow an explicit reopen of the same
       // database. It must never follow a different connection configuration.
@@ -156,17 +156,23 @@ export function getDatabase() {
         (current.binding !== binding &&
           !isDeepStrictEqual(current.binding, binding))
       )
-        return Promise.reject(Error('DATABASE_SHORT_READS_CLOSED'));
-      return current.pool.read(signal, read, undefined, options);
-    };
+        throw Error('DATABASE_SHORT_READS_CLOSED');
+      return current.pool;
+    }
+    const read: ShortRead = async (signal, query, options) =>
+      currentPool().read(signal, query, undefined, options);
+    const shortRead = Object.assign(read, {
+      project: async (signal, query) => currentPool().project(signal, query),
+    } satisfies Pick<ShortRead, 'project'>);
     client = Object.assign(database, { shortRead });
   }
 
   return client;
 }
 
-/** One short, SQL-only transaction. Pass an existing writer transaction
- * directly. An injected client without a reader port supplies configuration. */
+/** One short, SQL-only transaction. Use SET LOCAL for transaction settings.
+ * Pass an existing writer transaction directly. An injected client without a
+ * reader port supplies configuration. */
 export async function withDatabaseShortRead<T>(
   signal: AbortSignal,
   read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
@@ -186,6 +192,19 @@ export async function withDatabaseShortRead<T>(
     injectedReaders.set(source, reader);
   }
   return reader(signal, read, options);
+}
+
+/** One side-effect-free SELECT with the same deadline and capacity as a read transaction. */
+export async function withDatabaseShortReadProjection<
+  Rows extends postgres.Row[],
+>(
+  signal: AbortSignal,
+  query: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
+  source = getDatabase(),
+) {
+  signal.throwIfAborted();
+  if (source.shortRead?.project) return source.shortRead.project(signal, query);
+  return withDatabaseShortRead(signal, query, source);
 }
 
 export function openDatabaseNotifications(
@@ -266,9 +285,8 @@ export function createDedicatedDatabase(
   limits?: { max: number; lockTimeoutMs: number; statementTimeoutMs: number },
 ): Database {
   const dedicated = createDedicatedPostgresClient(db.options, limits);
-  // The dedicated client remains unopened and independently owned. Only
-  // the process database's distinct reader port travels to the VM store.
-  return db.shortRead
+  // A client with its own limits must keep those limits on its reads.
+  return !limits && db.shortRead
     ? Object.assign(dedicated, { shortRead: db.shortRead })
     : dedicated;
 }

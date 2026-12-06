@@ -416,6 +416,9 @@ suite('production account idle ownership', () => {
         const boot = await workbench.bootstrap(context, selection, signal);
         const document = await workbench.lookup(boot.accountId);
         if (!document) throw Error('Missing workbench document');
+        // This proof remains attached during the serial SQL cancellation
+        // probes, just as it would with an open workbench socket.
+        document.setConnected?.(true);
         const nativeDocument = await openDocument({
           host,
           jobId,
@@ -459,6 +462,7 @@ suite('production account idle ownership', () => {
         const beforeOrdinaryVm = opened;
         for (let i = 0; i < samples; i++) {
           expect(await readOrdinaryVm(signal)).toMatchObject(binding);
+          expect(await vmStore.read(host.personId)).toMatchObject(binding);
           expect(await assembly.runningControl(host, signal)).toBe(guest);
         }
         const ordinaryVmNewTcp = opened - beforeOrdinaryVm;
@@ -3173,6 +3177,22 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       'stop',
     ]);
     expect(audits[1]!.request_id).toBe(audits[0]!.request_id);
+    const read = f.store.read.bind(f.store);
+    const recovery = vi
+      .spyOn(f.store, 'read')
+      .mockImplementationOnce((personId, signal, tx) => {
+        expect(PostgresPersonVmStore.usesDedicatedReads()).toBe(true);
+        return read(personId, signal, tx);
+      });
+    try {
+      await expect(
+        f.vm.recoverJoinedIdleStop(f.binding, vmSignal()),
+      ).resolves.toBe(true);
+      expect(recovery).toHaveBeenCalledOnce();
+      expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
+    } finally {
+      recovery.mockRestore();
+    }
   });
 
   it('declines a socket that joins and retires before the first frozen activity read', async () => {
@@ -3500,6 +3520,14 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
 
   it('declines a blocked physical claim without dispatching or leaving an owner token', async () => {
     const f = await setup();
+    const read = f.store.read.bind(f.store);
+    const snapshot = vi
+      .spyOn(f.store, 'read')
+      .mockImplementationOnce((personId, signal, tx) => {
+        expect(PostgresPersonVmStore.usesDedicatedReads()).toBe(true);
+        expect(signal).toBeInstanceOf(AbortSignal);
+        return read(personId, signal, tx);
+      });
     const locked = deferred();
     const release = deferred();
     const lock = f.db.begin(async (tx) => {
@@ -3511,9 +3539,11 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     try {
       await locked.promise;
       await expect(f.drain()).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(snapshot).toHaveBeenCalledOnce();
       expect(f.h.log).not.toContain('native:stop');
       expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
     } finally {
+      snapshot.mockRestore();
       release.resolve();
       await lock;
     }

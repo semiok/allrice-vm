@@ -8,6 +8,9 @@ import {
 } from './linked-abort-signal.ts';
 
 type Read<T> = (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>;
+type ReadOperation<T> =
+  | { read: Read<T>; options?: PostgresShortReadOptions }
+  | { project: (sql: postgres.ISql) => PromiseLike<T> };
 export type PostgresShortReadOptions =
   | { repeatableRead?: true; publication?: never }
   | { publication: true; repeatableRead?: never };
@@ -23,23 +26,26 @@ type ClientLimits = {
   statementTimeoutMs: number;
 };
 
-const lockTimeoutMs = 500;
-const statementTimeoutMs = 3_000;
+// Keep the Simple Query limits statically visible to the GET row-lock audit.
+const lockTimeout = '500';
+const statementTimeout = '3000';
+const transactionTimeout = '4000';
+const idleTransactionTimeout = '800';
+const idleSessionTimeout = '4000';
+const rejectedEndpointIdleTimeout = '200';
 const shortReadTimeoutMs = 5_000;
-const transactionTimeoutMs = 4_000;
-const idleTransactionTimeoutMs = 800;
-const idleSessionTimeoutMs = 4_000;
+const transactionTimeoutMs = Number(transactionTimeout);
+const idleTransactionTimeoutMs = Number(idleTransactionTimeout);
+const idleSessionTimeoutMs = Number(idleSessionTimeout);
+const rejectedEndpointIdleTimeoutMs = Number(rejectedEndpointIdleTimeout);
 const serverCloseMarginMs = 100;
+const projectionReceiptGraceMs = Number(lockTimeout) + serverCloseMarginMs;
 const shortReadQueueLimit = 32;
-const serverLifetime = {
-  transaction_timeout: transactionTimeoutMs,
-  idle_in_transaction_session_timeout: idleTransactionTimeoutMs,
-  idle_session_timeout: idleSessionTimeoutMs,
-};
+const postgresTextOid = 25;
 
 function idleTimeoutFromStartupOptions(options: string) {
-  // PostgreSQL startup options split on unescaped whitespace. Only inspect
-  // this one GUC; pass all options through to PostgreSQL unchanged.
+  // PostgreSQL startup options split on unescaped whitespace. Pass all
+  // options through unchanged and read only the GUC that needs a bound.
   const args = options
     .match(/(?:\\[\s\S]|[^\\ \t\r\n\f\v])+/g)
     ?.map((word) => word.replace(/\\([\s\S])/g, '$1'));
@@ -94,13 +100,13 @@ function startupTimeoutMagnitude(value: string) {
   return /^0[0-7]+$/.test(value) ? Number.parseInt(value, 8) : Number(value);
 }
 
-function boundedStartupIdleTimeout(value: string) {
+function boundedStartupTimeout(value: string, maximum: number) {
   const parts = value
     .trim()
     .match(
       /^([+-]?)(0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*(?:[pP][+-]?\d+)?)?|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(us|ms|s|min|h|d)?$/,
     );
-  if (!parts) return idleSessionTimeoutMs;
+  if (!parts) return maximum;
   const [, sign, amount, unit] = parts;
   const milliseconds = {
     d: 86_400_000,
@@ -119,9 +125,7 @@ function boundedStartupIdleTimeout(value: string) {
   const ms = nearestEven(
     nextUnitMs ? nearestEven(scaled / nextUnitMs) * nextUnitMs : scaled,
   );
-  return Number.isInteger(ms) && ms > 0 && ms <= idleSessionTimeoutMs
-    ? ms
-    : idleSessionTimeoutMs;
+  return Number.isInteger(ms) && ms > 0 && ms <= maximum ? ms : maximum;
 }
 
 function dedicatedStartupSettings(source: ClientOptions['connection']) {
@@ -134,10 +138,15 @@ function dedicatedStartupSettings(source: ClientOptions['connection']) {
     if (value) explicit = String(value);
     delete settings[name];
   }
-  // Send a single bound even before the first SQL message reaches the server.
+  // A dedicated connection has no reusable slot to fence after a lost
+  // startup. Bound it in the startup packet, then apply any stricter
+  // database/login-role setting before opening the read transaction.
   return {
     ...settings,
-    idle_session_timeout: boundedStartupIdleTimeout(explicit ?? '0'),
+    idle_session_timeout: boundedStartupTimeout(
+      explicit ?? '0',
+      idleSessionTimeoutMs,
+    ),
   };
 }
 
@@ -237,10 +246,43 @@ async function joinDialWhileActive(ending: Promise<void>, active: AbortSignal) {
   }
 }
 
-async function capReadTimeouts(
-  sql: postgres.Sql | postgres.TransactionSql,
-  local: boolean,
-) {
+async function dedicatedIdleLimit(sql: postgres.Sql) {
+  const [inherited] = await sql`
+    select pg_catalog.split_part(entry, '=', 2)
+    from pg_catalog.pg_db_role_setting
+    cross join lateral pg_catalog.unnest(setconfig) as config(entry)
+    where pg_catalog.split_part(entry, '=', 1) = 'idle_session_timeout'
+      and setrole in (0, (select oid from pg_catalog.pg_roles where rolname = session_user))
+      and setdatabase in (0, (select oid from pg_catalog.pg_database where datname = pg_catalog.current_database()))
+    order by setrole desc, setdatabase desc
+    limit 1
+  `
+    .simple()
+    .raw();
+  return boundedStartupTimeout(
+    inherited?.[0]?.toString() ?? '0',
+    idleSessionTimeoutMs,
+  );
+}
+
+async function applyDedicatedIdleLimit(sql: postgres.Sql, timeoutMs: number) {
+  // This dedicated client owns a copy of the codecs. Bind the internal
+  // setting as plain text and restore the caller's codec before reading.
+  const serializers = sql.options.serializers;
+  const serializeText = serializers[postgresTextOid];
+  delete serializers[postgresTextOid];
+  try {
+    await sql`
+      select pg_catalog.set_config(
+        'idle_session_timeout', ${sql.typed(String(timeoutMs), postgresTextOid)}, false
+      )
+    `.raw();
+  } finally {
+    if (serializeText) serializers[postgresTextOid] = serializeText;
+  }
+}
+
+async function capReadTimeouts(sql: postgres.Sql) {
   // PostgreSQL resolves connection options and role defaults before this query.
   // pg_settings reports these timeouts in milliseconds, with zero disabled.
   // Send one Simple Query message. With extended Parse/Describe/Flush,
@@ -253,22 +295,22 @@ async function capReadTimeouts(
         least(coalesce(nullif(settings.setting::integer, 0), limits.ms), limits.ms) as ms
       from pg_catalog.pg_show_all_settings() as settings
       join (values
-        ('lock_timeout', ${lockTimeoutMs}::integer),
-        ('statement_timeout', ${statementTimeoutMs}::integer),
-        ('transaction_timeout', ${transactionTimeoutMs}::integer),
-        ('idle_in_transaction_session_timeout', ${idleTransactionTimeoutMs}::integer),
-        ('idle_session_timeout', ${idleSessionTimeoutMs}::integer),
+        ('lock_timeout', ${lockTimeout}::integer),
+        ('statement_timeout', ${statementTimeout}::integer),
+        ('transaction_timeout', ${transactionTimeout}::integer),
+        ('idle_in_transaction_session_timeout', ${idleTransactionTimeout}::integer),
+        ('idle_session_timeout', ${idleSessionTimeout}::integer),
         ('client_connection_check_interval', 100)
       ) as limits(name, ms) on limits.name = settings.name
     ), lifetime as (
       select ms from capped where name = 'transaction_timeout' and ms > 1
     )
-    select pg_catalog.set_config(
+    select capped.name, pg_catalog.set_config(
       capped.name,
       (case when capped.name = 'idle_in_transaction_session_timeout'
         then least(capped.ms, lifetime.ms - 1)
         else capped.ms end)::text,
-      ${local ? 'true' : 'false'}
+      false
     )
     from capped cross join lifetime
   `,
@@ -279,6 +321,12 @@ async function capReadTimeouts(
   // transaction lifetime, even when a statement has aborted the transaction.
   if (settings.length !== 6)
     throw Error('DATABASE_SHORT_READ_TIMEOUTS_UNAVAILABLE');
+  return boundedStartupTimeout(
+    settings
+      .find(([name]) => name!.toString() === 'idle_session_timeout')![1]!
+      .toString(),
+    idleSessionTimeoutMs,
+  );
 }
 
 function trackSocket(handle: Socket) {
@@ -361,7 +409,7 @@ function openShortReadConnection(
     port: [serverPort],
     connection: dedicated
       ? dedicatedStartupSettings(options.connection)
-      : { ...options.connection, ...serverLifetime },
+      : options.connection,
     // Authority reads use scalars and JSON. postgres.js does not join its
     // internal array and server-role discovery when a cold reader is closed.
     fetch_types: false,
@@ -457,15 +505,21 @@ function openShortReadConnection(
     get authenticated() {
       return authenticated;
     },
+    idleTimeoutMs: undefined as number | undefined,
     sql,
-    capTimeouts(
-      client: postgres.Sql | postgres.TransactionSql,
-      local: boolean,
-    ) {
-      return withoutResultTransforms(() => capReadTimeouts(client, local));
+    initialized: false,
+    capTimeouts() {
+      return withoutResultTransforms(async () => {
+        const timeout = await capReadTimeouts(sql);
+        if (!dedicated) return timeout;
+        const inherited = await dedicatedIdleLimit(sql);
+        if (inherited >= timeout) return timeout;
+        await applyDedicatedIdleLimit(sql, inherited);
+        return inherited;
+      });
     },
     async assertTarget(
-      tx: postgres.TransactionSql,
+      tx: postgres.ISql,
       active: AbortSignal,
       allowPrimary: boolean,
     ) {
@@ -487,8 +541,7 @@ function openShortReadConnection(
         (defaultReadOnly !== 'on' && defaultReadOnly !== 'off')
       )
         throw new ShortReadTargetMismatch();
-      // This transaction is explicitly read-only. The session default and
-      // recovery mode determine what an unrestricted transaction allows.
+      // Check the endpoint's original read-only default before overriding it.
       const standby = recovery === 't';
       const readOnly = standby || defaultReadOnly === 'on';
       const admitted = {
@@ -554,7 +607,7 @@ async function readAtDedicatedEndpoint<T>(
     const transaction = (async () => {
       // Install server deadlines before sending BEGIN, including when a proxy
       // forwards BEGIN but never relays its acknowledgment or our disconnect.
-      await connection.capTimeouts(connection.sql, false);
+      await connection.capTimeouts();
       endpointActive.throwIfAborted();
       return connection.sql.begin('read only', (tx) => {
         work = (async () => {
@@ -661,6 +714,8 @@ export function createPostgresShortReadPool(
     endpoint?: number;
     connection?: ReturnType<typeof openShortReadConnection>;
     ending?: Promise<void>;
+    drainingProjection?: true;
+    idleSince?: number;
     fencedUntil?: number;
     startupUnconfirmed?: PostgresStartupFence;
     fenceTimer?: ReturnType<typeof setTimeout>;
@@ -675,6 +730,11 @@ export function createPostgresShortReadPool(
   const stopped = new AbortController();
   let closing: Promise<void> | undefined;
   const defaultEndpointConfig = endpointConfig(source, startupFences);
+
+  function takeIdle(eligible: (slot: Slot) => boolean) {
+    const index = idle.findLastIndex(eligible);
+    if (index !== -1) return idle.splice(index, 1)[0];
+  }
 
   function endpointConfig(
     client: ClientOptions,
@@ -746,22 +806,38 @@ export function createPostgresShortReadPool(
     slot.connection = undefined;
     slot.ending = undefined;
     slot.endpoint = undefined;
+    slot.drainingProjection = undefined;
+    slot.idleSince = undefined;
+    slot.idleSince = undefined;
+  }
+
+  function idleExpiresAt(slot: Slot) {
+    return (
+      (slot.idleSince ?? performance.now()) +
+      slot.connection!.idleTimeoutMs! +
+      serverCloseMarginMs
+    );
   }
 
   async function run<T>(
     active: AbortSignal,
-    read: Read<T>,
+    operation: ReadOperation<T>,
     config: ReturnType<typeof endpointConfig>,
-    request?: PostgresShortReadOptions,
   ): Promise<T> {
     let slot = await acquire(active);
     const { endpoints } = config;
+    while (slot.connection?.closed) {
+      // A proxy closing our TCP hop does not prove that its upstream
+      // backend is gone. The last idle receipt bounds that backend's life.
+      slot.fencedUntil = idleExpiresAt(slot);
+      await retire(slot);
+      clear(slot);
+      release(slot);
+      slot = await acquire(active);
+    }
+    slot.idleSince = undefined;
     try {
-      if (slot.connection?.closed) {
-        await retire(slot);
-        clear(slot);
-      }
-      // A connection can rotate just as BEGIN is dispatched. Retry only
+      // A connection can rotate just as a read is dispatched. Retry only
       // before the caller's SQL runs, even on a single-endpoint database.
       const attempts = endpoints > 1 ? endpoints * 2 : slot.connection ? 2 : 1;
       const tried = new Set<number>();
@@ -772,10 +848,9 @@ export function createPostgresShortReadPool(
           return await readAtSlot(
             slot,
             active,
-            read,
+            operation,
             endpoints === 1 || attempt > endpoints,
             config,
-            request,
             tried,
             attempt > endpoints ? primary : undefined,
           );
@@ -795,13 +870,46 @@ export function createPostgresShortReadPool(
           if (slot.fencedUntil || slot.startupUnconfirmed !== undefined) {
             // A timed-out, authenticated transaction still owns its slot.
             // Use a separate idle slot for failover if capacity permits.
-            const spare = idle.pop();
-            if (!spare) throw error.failure;
-            const nextHost = slot.nextHost;
-            clear(slot);
-            release(slot);
-            slot = spare;
-            if (!slot.connection) slot.nextHost = nextHost;
+            const spare =
+              takeIdle(
+                (candidate) =>
+                  candidate.endpoint !== undefined &&
+                  !candidate.connection?.closed &&
+                  !tried.has(candidate.endpoint),
+              ) ??
+              takeIdle((candidate) => !candidate.connection) ??
+              takeIdle(
+                (candidate) => idleExpiresAt(candidate) <= performance.now(),
+              );
+            if (spare) {
+              const nextHost = slot.nextHost;
+              clear(slot);
+              release(slot);
+              slot = spare;
+              if (
+                slot.connection &&
+                (slot.connection.closed || tried.has(slot.endpoint!))
+              ) {
+                await retire(slot);
+                clear(slot);
+              }
+              if (!slot.connection) slot.nextHost = nextHost;
+              slot.idleSince = undefined;
+            } else {
+              if (slot.idleSince === undefined) throw error.failure;
+              // A rejected endpoint confirmed its short idle limit.
+              // Wait for it to expire before using this slot again.
+              await delay(
+                Math.max(0, Math.ceil(slot.fencedUntil! - performance.now())),
+                undefined,
+                { signal: active, ref: false },
+              ).catch((failure: unknown) => {
+                active.throwIfAborted();
+                throw failure;
+              });
+              slot.fencedUntil = undefined;
+              clear(slot);
+            }
           } else clear(slot);
           if (attempt >= endpoints) {
             // A known primary precedes any second pass over silent peers.
@@ -826,16 +934,20 @@ export function createPostgresShortReadPool(
           clear(slot);
           release(slot);
         };
-        if (slot.connection?.dialing) void finish().catch(() => {});
+        if (slot.connection?.dialing || slot.drainingProjection)
+          void finish().catch(() => {});
         else await finish();
-      } else release(slot);
+      } else {
+        slot.idleSince = performance.now();
+        release(slot);
+      }
     }
   }
 
   async function readAtSlot<T>(
     slot: Slot,
     active: AbortSignal,
-    read: Read<T>,
+    operation: ReadOperation<T>,
     allowPrimary: boolean,
     {
       options,
@@ -844,7 +956,6 @@ export function createPostgresShortReadPool(
       fencedEndpoints,
       endpointKeys,
     }: ReturnType<typeof endpointConfig>,
-    request: PostgresShortReadOptions | undefined,
     tried: Set<number>,
     preferredPrimary: number | undefined,
   ) {
@@ -872,28 +983,42 @@ export function createPostgresShortReadPool(
     const endpoint = slot.endpoint!;
     tried.add(endpoint);
     let started = false;
+    let beginSent = false;
     let finalizing = false;
     let transactionUntil: number | undefined;
     let work: Promise<{ value: T }> | undefined;
+    let projection: Promise<{ value: T }> | undefined;
+    let projectionConfirmed = false;
+    let startupExpired = false;
     let abort!: () => void;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
-    function retireUnconfirmed() {
+    function fenceUnconfirmed() {
       if (
         connection.connected &&
         !slot.fencedUntil &&
         slot.startupUnconfirmed === undefined
       ) {
         const now = performance.now();
-        if (!connection.authenticated) {
-          // Startup may still be waiting on a server catalog lock before
-          // our server-side deadlines apply. Local close proves no expiry.
+        const idleTimeout = connection.idleTimeoutMs;
+        if (idleTimeout === undefined) {
+          // The server has not confirmed its session limits. Local socket
+          // close alone gives no finite bound on an unconfirmed upstream.
           slot.startupUnconfirmed = endpointKeys[endpoint]!;
           fencedEndpoints.add(slot.startupUnconfirmed);
+        } else if (projection) {
+          // A buffered projection can start in the first idle window and
+          // return to idle after its implicit transaction ends.
+          const remaining = projectionConfirmed
+            ? idleTimeout
+            : idleTimeout * 2 + transactionTimeoutMs;
+          slot.fencedUntil = now + remaining + serverCloseMarginMs;
         } else if (transactionUntil === undefined) {
-          // A buffered BEGIN can open a transaction near the end of idle.
+          // A buffered BEGIN can start near the end of idle. The preceding
+          // role probe or session SET can additionally return to idle.
+          const idleWindows = beginSent ? 1 : 2;
           slot.fencedUntil =
             now +
-            idleSessionTimeoutMs +
+            idleTimeout * idleWindows +
             transactionTimeoutMs +
             serverCloseMarginMs;
         } else {
@@ -901,52 +1026,111 @@ export function createPostgresShortReadPool(
           // before the client receives any confirmation.
           const abortedUntil = transactionUntil + idleTransactionTimeoutMs;
           const until = finalizing
-            ? Math.max(now, abortedUntil) + idleSessionTimeoutMs
+            ? Math.max(now, abortedUntil) + idleTimeout
             : abortedUntil;
           slot.fencedUntil = until + serverCloseMarginMs;
         }
       }
+    }
+    function retireUnconfirmed() {
+      fenceUnconfirmed();
       retire(slot);
     }
     const cancelled = new Promise<never>((_, reject) => {
       abort = () => {
         reject(active.reason);
-        retireUnconfirmed();
+        if (!projection) retireUnconfirmed();
       };
       active.addEventListener('abort', abort, { once: true });
       if (endpoints > 1)
         startupTimer = setTimeout(() => {
+          startupExpired = true;
           reject(new ShortReadStartupTimeout());
-          retireUnconfirmed();
+          if (!projection) retireUnconfirmed();
         }, startupTimeout).unref();
     });
-    try {
-      // A publication may take SELECT FOR SHARE locks. It still owns the
-      // same bounded, cancellable slot and never makes application writes.
-      const mode = request?.publication
-        ? 'isolation level read committed read write'
-        : request?.repeatableRead
-          ? 'isolation level repeatable read read only'
-          : 'read only';
-      const transaction = connection.sql.begin(mode, (tx) => {
-        active.throwIfAborted();
-        transactionUntil = performance.now() + transactionTimeoutMs;
-        work = (async () => {
+    function assertRunning() {
+      active.throwIfAborted();
+      if (startupExpired || slot.ending) throw new ShortReadStartupTimeout();
+    }
+    function drainCancelledProjection(query: Promise<{ value: T }>) {
+      // The caller's abort settles immediately. The slot stays checked out
+      // until the read receipt or the bounded grace period, then closes.
+      slot.drainingProjection = true;
+      slot.ending ??= (async () => {
+        if (!projectionConfirmed && !connection.closed) {
+          const grace = new AbortController();
           try {
-            await connection.capTimeouts(tx, true);
-            await connection.assertTarget(tx, active, allowPrimary);
-            active.throwIfAborted();
-            if (slot.ending) throw new ShortReadStartupTimeout();
-            clearTimeout(startupTimer);
-            started = true;
-            return { value: await read(tx, active) };
+            await Promise.race([
+              query.catch(() => {}),
+              delay(projectionReceiptGraceMs, undefined, {
+                signal: grace.signal,
+                ref: false,
+              }).catch(() => {}),
+            ]);
           } finally {
-            finalizing = true;
+            grace.abort();
           }
-        })();
-        return work;
-      });
-      const result = await Promise.race([transaction, cancelled]);
+        }
+        fenceUnconfirmed();
+        await connection.close(false);
+        await query.catch(() => {});
+      })();
+      void slot.ending.catch(() => {});
+    }
+    try {
+      const execute = (async () => {
+        if (!connection.initialized) {
+          // Inherit the login role's settings. Complete the capped session
+          // baseline before opening the first transaction or running a read.
+          connection.idleTimeoutMs = await connection.capTimeouts();
+          assertRunning();
+          await connection.assertTarget(connection.sql, active, allowPrimary);
+          assertRunning();
+          await connection.sql
+            .unsafe('set default_transaction_read_only = on')
+            .simple();
+          connection.initialized = true;
+        }
+        assertRunning();
+        if ('project' in operation) {
+          projection = (async () => {
+            try {
+              const value = await operation.project(connection.sql);
+              projectionConfirmed = true;
+              return { value };
+            } catch (error) {
+              if (error instanceof postgres.PostgresError)
+                projectionConfirmed = true;
+              throw error;
+            }
+          })();
+          return projection;
+        }
+        // A publication may take SELECT FOR SHARE locks in a read-write
+        // transaction. All reads own the same bounded, cancellable slots.
+        const mode = operation.options?.publication
+          ? 'isolation level read committed read write'
+          : operation.options?.repeatableRead
+            ? 'isolation level repeatable read read only'
+            : 'read only';
+        beginSent = true;
+        return connection.sql.begin(mode, (tx) => {
+          assertRunning();
+          transactionUntil = performance.now() + transactionTimeoutMs;
+          clearTimeout(startupTimer);
+          started = true;
+          work = (async () => {
+            try {
+              return { value: await operation.read(tx, active) };
+            } finally {
+              finalizing = true;
+            }
+          })();
+          return work;
+        });
+      })();
+      const result = await Promise.race([execute, cancelled]);
       active.throwIfAborted();
       fencedEndpoints.delete(endpointKeys[endpoint]!);
       return result.value;
@@ -960,7 +1144,48 @@ export function createPostgresShortReadPool(
           'ECONNRESET',
           'EPIPE',
         ].includes(String(error.code));
-      if (transportLost || (connection.closed && connection.authenticated))
+      if (projection) {
+        if (active.aborted) drainCancelledProjection(projection);
+        else if (transportLost || connection.closed) retireUnconfirmed();
+        active.throwIfAborted();
+        throw error;
+      }
+      if (
+        !started &&
+        !connection.closed &&
+        !slot.ending &&
+        connection.idleTimeoutMs !== undefined &&
+        (error instanceof ShortReadTargetMismatch ||
+          error instanceof postgres.PostgresError)
+      ) {
+        // The driver confirmed rejection before caller SQL. Ask the idle
+        // backend to retire quickly so a failover can use the same slot.
+        // Its socket may be behind a proxy that does not forward closes.
+        beginSent = false;
+        try {
+          if (connection.idleTimeoutMs > rejectedEndpointIdleTimeoutMs) {
+            await Promise.race([
+              connection.sql
+                .unsafe(
+                  `set idle_session_timeout = ${rejectedEndpointIdleTimeout}`,
+                )
+                .simple(),
+              cancelled,
+            ]);
+            assertRunning();
+            connection.idleTimeoutMs = rejectedEndpointIdleTimeoutMs;
+          }
+          slot.idleSince = performance.now();
+          slot.fencedUntil = idleExpiresAt(slot);
+        } catch {
+          fenceUnconfirmed();
+        }
+      }
+      if (
+        transportLost ||
+        (connection.authenticated &&
+          (connection.closed || connection.idleTimeoutMs === undefined))
+      )
         retireUnconfirmed();
       else if (!started) retire(slot);
       active.throwIfAborted();
@@ -972,22 +1197,21 @@ export function createPostgresShortReadPool(
       clearTimeout(startupTimer);
       active.removeEventListener('abort', abort);
       // Join any callback that outlives the driver's connection rejection.
-      await work?.catch(() => {});
+      if (!slot.drainingProjection) await (work ?? projection)?.catch(() => {});
     }
   }
 
-  function read<T>(
+  function schedule<T>(
     signal: AbortSignal,
-    read: Read<T>,
+    operation: ReadOperation<T>,
     replacement?: ClientOptions,
-    request?: PostgresShortReadOptions,
   ) {
     if (replacement && retain) throw Error('DATABASE_SHORT_READ_BINDING_FIXED');
     const config = replacement
       ? endpointConfig(replacement)
       : defaultEndpointConfig;
     const task = withShortReadDeadline([signal, stopped.signal], (active) =>
-      run(active, read, config, request),
+      run(active, operation, config),
     );
     pending.add(task);
     const settled = () => pending.delete(task);
@@ -996,7 +1220,23 @@ export function createPostgresShortReadPool(
   }
   slots.forEach(release);
   return {
-    read,
+    read<T>(
+      signal: AbortSignal,
+      read: Read<T>,
+      replacement?: ClientOptions,
+      options?: PostgresShortReadOptions,
+    ) {
+      return schedule(signal, { read, options }, replacement);
+    },
+    /** One side-effect-free SELECT. Multi-host readers keep their BEGIN probe. */
+    project<Rows extends postgres.Row[]>(
+      signal: AbortSignal,
+      project: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
+    ) {
+      if (defaultEndpointConfig.endpoints > 1)
+        return schedule(signal, { read: async (tx) => project(tx) });
+      return schedule(signal, { project });
+    },
     unfinishedStartupFences() {
       return startupFences
         .slice(max)
@@ -1012,6 +1252,14 @@ export function createPostgresShortReadPool(
       stopped.abort(new Error('DATABASE_SHORT_READS_CLOSED'));
       for (const slot of slots) clearTimeout(slot.fenceTimer);
       return (closing ??= Promise.allSettled([...pending]).then(async () => {
+        // Closing our idle socket may still leave the upstream backend
+        // alive. Keep that capacity charged across close and reopen.
+        for (const slot of slots)
+          if (slot.connection && slot.idleSince !== undefined)
+            slot.fencedUntil = Math.max(
+              slot.fencedUntil ?? 0,
+              idleExpiresAt(slot),
+            );
         await Promise.all(slots.map((slot) => retire(slot, true)));
         // Join authenticated backends. Unconfirmed startup holds are carried
         // by the process database into a later open of the same endpoints.

@@ -22,6 +22,27 @@ import {
 } from './test-support.ts';
 
 describe('host lifecycle service entrypoints (synthetic runtime; not real VM acceptance)', () => {
+  it('cancels prewarm at the first VM lookup with the caller reason', async () => {
+    const h = harness();
+    const rc = context();
+    const caller = new AbortController();
+    const reason = Error('The caller closed while waiting for a VM read');
+    const read = vi
+      .spyOn(h.store, 'read')
+      .mockImplementationOnce(async (_personId, active) => {
+        expect(active).toBe(caller.signal);
+        caller.abort(reason);
+        active?.throwIfAborted();
+        return null;
+      });
+
+    await expect(
+      h.service.prewarm(rc, { trigger: 'page' }, caller.signal),
+    ).rejects.toBe(reason);
+    expect(read).toHaveBeenCalledExactlyOnceWith(rc.actor.id, caller.signal);
+    expect(h.log).not.toContain('runtime:start');
+  });
+
   it('settles the physical start lease before starting the account Host', async () => {
     const h = harness();
     const rc = context();

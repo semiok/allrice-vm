@@ -142,11 +142,12 @@ describe('production account workbench physical startup', () => {
   });
 
   it('reserves a missing account disk before starting the first VM', async () => {
+    const signal = new AbortController().signal;
     fixture.read.mockResolvedValue(null);
     fixture.create.mockResolvedValue({ phase: 'stopped' });
     fixture.start.mockResolvedValue({ phase: 'running' });
 
-    await expect(startVm()()).resolves.toEqual({ phase: 'running' });
+    await expect(startVm()(signal)).resolves.toEqual({ phase: 'running' });
 
     expect(fixture.withCurrentSelection).toHaveBeenCalledExactlyOnceWith(
       context,
@@ -154,7 +155,10 @@ describe('production account workbench physical startup', () => {
       expect.any(AbortSignal),
       expect.any(Function),
     );
-    expect(fixture.read).toHaveBeenCalledExactlyOnceWith(identity.personId);
+    expect(fixture.read).toHaveBeenCalledExactlyOnceWith(
+      identity.personId,
+      signal,
+    );
     expect(fixture.create).toHaveBeenCalledExactlyOnceWith(
       context,
       expect.any(AbortSignal),

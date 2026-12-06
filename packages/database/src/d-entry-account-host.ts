@@ -20,7 +20,7 @@ import {
   createLinkedAbortSignal,
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
-import { getDatabase, withDatabaseShortRead } from './core/client.ts';
+import { getDatabase, withDatabaseShortReadProjection } from './core/client.ts';
 import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import type { DEntryTaskExecutionTransition } from './d-entry-task-queue.ts';
@@ -777,7 +777,7 @@ export function createDEntryAccountHostStore(
       const [row] = await (transaction
         ? read(transaction)
         : active
-          ? withDatabaseShortRead(active, async (tx) => read(tx), sql)
+          ? withDatabaseShortReadProjection(active, read, sql)
           : read(sql));
       return row ? hostRecord(row) : null;
     },
