@@ -3361,23 +3361,28 @@ suite('U1 mounted employee Workflow host', () => {
     });
   });
 
+  async function retainPrivateMemoryDraft(f: Fixture) {
+    const employee = await f.openEmployeeDetails();
+    await employee
+      .getByRole('region', { name: '记忆', exact: true })
+      .getByRole('button', { name: '查看', exact: true })
+      .click();
+    const memory = f.page.getByRole('region', { name: '个人记忆' });
+    const add = memory.getByRole('button', { name: '＋ 新增' });
+    await add.click();
+    const editor = f.page.getByRole('form', { name: 'Rice · 新增记忆' });
+    await editor.getByLabel(/一句话/).fill('受当前登录会话约束的草稿');
+    const draftDialog = f.page.getByRole('dialog', { name: '新增记忆' });
+    await draftDialog
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+    await draftDialog.waitFor({ state: 'detached' });
+    return { memory, add, editor };
+  }
+
   it('withdraws the retained memory editor when employee details first receives a 401', async () => {
     await inFixture({ session: true }, async (f) => {
-      const employee = await f.openEmployeeDetails();
-      await employee
-        .getByRole('region', { name: '记忆', exact: true })
-        .getByRole('button', { name: '查看', exact: true })
-        .click();
-      const memory = f.page.getByRole('region', { name: '个人记忆' });
-      const add = memory.getByRole('button', { name: '＋ 新增' });
-      await add.click();
-      const editor = f.page.getByRole('form', { name: 'Rice · 新增记忆' });
-      await editor.getByLabel(/一句话/).fill('受当前登录会话约束的草稿');
-      const draftDialog = f.page.getByRole('dialog', { name: '新增记忆' });
-      await draftDialog
-        .getByRole('button', { name: '关闭', exact: true })
-        .click();
-      await draftDialog.waitFor({ state: 'detached' });
+      const { memory, add, editor } = await retainPrivateMemoryDraft(f);
 
       f.state.instanceReadStatus = 401;
       await Promise.all([
@@ -3423,8 +3428,9 @@ suite('U1 mounted employee Workflow host', () => {
     });
   });
 
-  it('requires sign-in if the historical employee Workflow audit receives a 401', async () => {
+  it('withdraws the retained memory editor if the historical employee Workflow audit receives a 401', async () => {
     await inFixture({ session: true }, async (f) => {
+      const { memory, add, editor } = await retainPrivateMemoryDraft(f);
       const instance = `**/api/v1/employee-instances/${id(17)}`;
       await f.page.route(`${instance}/content?*`, (route) =>
         route.fulfill({
@@ -3438,9 +3444,6 @@ suite('U1 mounted employee Workflow host', () => {
           json: { error: { code: 'AUTHENTICATION_REQUIRED' } },
         }),
       );
-      await f.page.route(/\/login\?/, (route) =>
-        route.fulfill({ body: '登录' }),
-      );
       await f.page
         .getByRole('button', { name: '查看流程哥详情', exact: true })
         .click();
@@ -3449,15 +3452,24 @@ suite('U1 mounted employee Workflow host', () => {
         exact: true,
       });
       await Promise.all([
-        f.page.waitForURL(
-          (url) =>
-            url.pathname === '/login' &&
-            url.searchParams.get('next') === '/chatflow',
+        f.page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname ===
+              `/api/v1/employee-instances/${id(17)}/scene-skills/reads` &&
+            response.status() === 401,
         ),
         historical
           .getByText('本人 Workflow · 目录与读取记录', { exact: true })
           .click(),
       ]);
+      await historical
+        .getByRole('button', { name: '关闭', exact: true })
+        .click();
+      await memory
+        .getByText('登录已失效，请重新登录。', { exact: true })
+        .waitFor();
+      expect(await add.isDisabled()).toBe(true);
+      expect(await editor.count()).toBe(0);
       expect(f.state.writes).toEqual([]);
     });
   });
