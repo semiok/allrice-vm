@@ -202,18 +202,23 @@ export function createAccountTaskRuntime(input: {
   const receiptWake = createTaskWake();
   const observationTickets = new Set<string>();
   const nativeReads = new Map<string, Promise<void>>();
+  const nativeOffers = new Set<Promise<void>>();
+  const offerErrors: { cause: unknown }[] = [];
   let fullObservationAt = 0;
   let writes = Promise.resolve();
-  function write<T>(operation: () => Promise<T>) {
-    const current = writes.then(() => {
-      lifetime.throwIfAborted();
-      return operation();
-    });
+  function commit<T>(operation: () => Promise<T>) {
+    const current = writes.then(operation);
     writes = current.then(
       () => {},
       () => {},
     );
     return current;
+  }
+  function write<T>(operation: () => Promise<T>) {
+    return commit(() => {
+      lifetime.throwIfAborted();
+      return operation();
+    });
   }
   const goalWake = createTaskWake();
   const teamWake = createTaskWake();
@@ -231,6 +236,22 @@ export function createAccountTaskRuntime(input: {
     observationTickets.add(ticket);
     if (!nativeReads.has(ticket)) observationWake.pulse();
   }
+  const dispatchLane = {
+    commit,
+    start(ticket: string, offer: () => Promise<void>) {
+      const pending = Promise.resolve()
+        .then(offer)
+        .catch((cause: unknown) => {
+          offerErrors.push({ cause });
+        })
+        .finally(() => {
+          nativeOffers.delete(pending);
+          observeTicket(ticket);
+          dispatchWake.pulse();
+        });
+      nativeOffers.add(pending);
+    },
+  };
 
   const detachFeed = subscribeDEntryTaskWakeups(input.host.personId, {
     receive({ kind, taskId }) {
@@ -277,14 +298,20 @@ export function createAccountTaskRuntime(input: {
           // Snapshot before the read so a commit concurrent with an empty
           // scan cannot be lost between the database and the wait.
           const revision = dispatchWake.snapshot();
+          const failure = offerErrors.shift();
+          if (failure) throw failure.cause;
           let deadline = Infinity;
-          const progressed = await write(
-            async () =>
-              (await dispatcher.recoverOne(lifetime, observeTicket)) ||
-              (await dispatcher.dispatchOne(lifetime, (next) => {
+          const progressed =
+            (await write(() =>
+              dispatcher.recoverOne(lifetime, observeTicket),
+            )) ||
+            (await dispatcher.dispatchOne(
+              lifetime,
+              (next) => {
                 deadline = next;
-              })),
-          );
+              },
+              dispatchLane,
+            ));
           if (!progressed)
             await dispatchWake.wait(
               revision,
@@ -331,7 +358,12 @@ export function createAccountTaskRuntime(input: {
         }
       }
     } catch (error) {
-      if (!lifetime.aborted) throw error;
+      if (!lifetime.aborted) {
+        closing.abort(error);
+        throw error;
+      }
+    } finally {
+      await Promise.all(nativeOffers);
     }
   })();
 

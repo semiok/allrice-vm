@@ -232,7 +232,9 @@ import {
 } from './employee-session-authority.js';
 import {
   accountTaskDatabaseUnavailable,
+  assertEmployeeInboxClaim,
   createEmployeeTaskDispatcher,
+  retryAccountPromptPreparation,
   type DEntryTaskNativeInbox,
 } from './employee-task-queue.js';
 import {
@@ -2237,6 +2239,256 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
+
+  it('claims other roots during slow preset preparation and leaves the Host writer free during the native ACK', async (test) => {
+    const { db } = isolated;
+    const f = await setup({ productionFence: true });
+    await openModelGate(test);
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const first = await f.prompt(f.a, randomUUID(), '每天早上九点提醒我');
+    const next = await f.prompt(f.a);
+    const peer = await f.prompt(f.b);
+    const preparing = deferred();
+    const releasePreparation = deferred();
+    const awaitingAck = deferred();
+    const releaseAck = deferred();
+    const native = {
+      ...f.sessionNative,
+      async inspect(
+        ...args: Parameters<DEntryEmployeeSessionNativePort['inspect']>
+      ) {
+        if (args[0] === f.a.nativeSessionId) {
+          preparing.resolve();
+          await releasePreparation.promise;
+        }
+        return f.sessionNative.inspect(...args);
+      },
+    };
+    const authority = createEmployeeSessionAuthority(native, f.initial, true, {
+      jobId: f.jobId,
+      readHost: f.hostStore.read,
+      async assertAttached(active) {
+        active.throwIfAborted();
+      },
+    });
+    const deny = async () => {
+      throw new DataAccessError('authorization_denied');
+    };
+    f.send.mockImplementation(async (task, _active, prepared) => {
+      if (!prepared?.withInboxAuthority) throw Error('fixture_missing_fence');
+      return prepared.withInboxAuthority(async (active, tx) => {
+        await assertEmployeeInboxClaim(tx, f.initial, task, active);
+        if (task.id === first.id) {
+          awaitingAck.resolve();
+          await releaseAck.promise;
+        }
+        active.throwIfAborted();
+        return acceptance(task);
+      }, 'exact-job');
+    });
+    const runtime = createAccountTaskRuntime({
+      host: f.initial,
+      lifetime: signal,
+      store: f.hostStore,
+      authorizePrompt: deny,
+      businessProof: {
+        assertSource: deny,
+        assertBuiltinModule: deny,
+        assertScheduleAdmission: deny,
+      },
+      ports: {
+        sessionAuthority: authority,
+        sessionNative: native,
+        recoveryAuthority: { withCurrent: deny },
+        nativeInbox: {
+          prepareOutsideDispatchFence: true,
+          send: f.send,
+          observe: f.observe,
+          resume: f.resume,
+        },
+      },
+    });
+    const state = (id: string, expected: string) =>
+      vi.waitFor(async () => expect(await f.state(id)).toBe(expected), {
+        timeout: 5_000,
+      });
+    async function finish(id: string) {
+      const task = f.send.mock.calls.find(([offered]) => offered.id === id)![0];
+      await expect(
+        runtime.finish(task, {
+          ...witness(task),
+          kind: 'succeeded',
+          acceptance: acceptance(task),
+        }),
+      ).resolves.toBe(true);
+    }
+    try {
+      const active = AbortSignal.timeout(8_000);
+      await waitForPromptFact(preparing.promise, active);
+      await state(peer.id, 'running');
+      expect(await f.state(first.id)).toBe('dispatching');
+      expect(await f.state(next.id)).toBe('queued');
+      await finish(peer.id);
+      releasePreparation.resolve();
+      await waitForPromptFact(awaitingAck.promise, active);
+      // A4 writers and activity recording can take the actual Host row.
+      await db.begin(async (tx) => {
+        await tx`select 1 from allrice_d_entry_account_hosts
+          where person_id=${f.initial.personId} for update nowait`;
+      });
+      // The original login and exact physical VM still order revocation.
+      await expect(
+        db.begin(async (tx) => {
+          await tx`select 1 from allrice_sessions
+          where id=${f.context.sessionId} for update nowait`;
+        }),
+      ).rejects.toMatchObject({ code: '55P03' });
+      await expect(
+        db.begin(async (tx) => {
+          await tx`select 1 from person_virtual_machines
+          where person_id=${f.initial.personId} for update nowait`;
+        }),
+      ).rejects.toMatchObject({ code: '55P03' });
+      releaseAck.resolve();
+      await state(first.id, 'running');
+      expect(await f.state(next.id)).toBe('queued');
+      await finish(first.id);
+      await state(next.id, 'running');
+      await finish(next.id);
+      expect(f.send.mock.calls.map(([task]) => task.id).sort()).toEqual(
+        [first.id, next.id, peer.id].sort(),
+      );
+    } finally {
+      releasePreparation.resolve();
+      releaseAck.resolve();
+      await runtime.close();
+    }
+  }, 30_000);
+
+  it('joins parallel offers at shutdown and requeues only the ticket with proof of no offer', async (test) => {
+    const f = await setup({ productionFence: true });
+    await openModelGate(test);
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const sent = await f.prompt(f.a);
+    const requestId = randomUUID();
+    const unsent = await f.prompt(f.b, requestId);
+    const pendingAck = deferred();
+    const pendingPreparation = deferred();
+    const hold = deferred();
+    const deny = async () => {
+      throw new DataAccessError('authorization_denied');
+    };
+    f.send.mockImplementation(async (task, active) => {
+      if (task.id === sent.id) {
+        pendingAck.resolve();
+        await waitForPromptFact(hold.promise, active);
+        return acceptance(task);
+      }
+      pendingPreparation.resolve();
+      try {
+        await waitForPromptFact(hold.promise, active);
+        throw Error('The fixture must shut down before the offer');
+      } catch (error) {
+        return {
+          ...witness(task),
+          kind: 'not-accepted',
+          retryable: retryAccountPromptPreparation(error, active),
+        };
+      }
+    });
+    const runtime = createAccountTaskRuntime({
+      host: f.initial,
+      lifetime: signal,
+      store: f.hostStore,
+      authorizePrompt: deny,
+      businessProof: {
+        assertSource: deny,
+        assertBuiltinModule: deny,
+        assertScheduleAdmission: deny,
+      },
+      ports: {
+        sessionAuthority: f.sessionAuthority,
+        sessionNative: f.sessionNative,
+        recoveryAuthority: { withCurrent: deny },
+        nativeInbox: {
+          prepareOutsideDispatchFence: true,
+          send: f.send,
+          observe: f.observe,
+          resume: f.resume,
+        },
+      },
+    });
+    try {
+      await waitForPromptFact(
+        Promise.all([pendingAck.promise, pendingPreparation.promise]),
+        test.signal,
+      );
+      await runtime.close();
+      expect(await f.state(sent.id)).toBe('uncertain');
+      expect(await f.state(unsent.id)).toBe('queued');
+      expect((await f.prompt(f.b, requestId)).id).toBe(unsent.id);
+      expect(f.send).toHaveBeenCalledTimes(2);
+    } finally {
+      await runtime.close();
+      hold.resolve();
+    }
+  }, 30_000);
+
+  it.for(['claim', 'login', 'generation', 'job'] as const)(
+    'refuses the prepared offer when the %s changes before authorization',
+    { timeout: 30_000 },
+    async (change, test) => {
+      const { db } = isolated;
+      const f = await setup({ productionFence: true });
+      await openModelGate(test);
+      await f.prompt(f.a);
+      const task = (await f.queue.reserve(f.initial))!;
+      const armed = (await f.queue.arm(f.initial, task, 'dispatch'))!;
+      const authority = createEmployeeSessionAuthority(
+        f.sessionNative,
+        f.initial,
+        true,
+        {
+          jobId: f.jobId,
+          readHost: f.hostStore.read,
+          async assertAttached(active) {
+            active.throwIfAborted();
+          },
+        },
+      );
+      const prepared = await authority.prepareDispatch(
+        f.context,
+        f.initial,
+        f.a,
+        f.a.nativeSessionId,
+        signal,
+      );
+      switch (change) {
+        case 'claim':
+          await db`update allrice_d_entry_task_queue set claim_id=${randomUUID()} where id=${armed.id}`;
+          break;
+        case 'login':
+          await revokeSession(f.login.token);
+          break;
+        case 'generation':
+          await db`update allrice_d_entry_account_hosts set generation=${randomUUID()}
+            where person_id=${f.initial.personId}`;
+          break;
+        case 'job':
+          await db`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+            where person_id=${f.initial.personId}`;
+          break;
+      }
+      const invoked = vi.fn();
+      await expect(
+        prepared.withInboxAuthority(async (active, tx) => {
+          await assertEmployeeInboxClaim(tx, f.initial, armed, active);
+          invoked();
+        }, 'exact-job'),
+      ).rejects.toThrow();
+      expect(invoked).not.toHaveBeenCalled();
+    },
+  );
 
   it('requeues before offering when the initial session origin read is blocked', async () => {
     const f = await setup({ productionFence: true });

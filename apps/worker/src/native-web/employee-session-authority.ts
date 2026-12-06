@@ -1,5 +1,6 @@
 import {
   dEntryEmployeeAgentPresetId,
+  sameDEntryAccountHost,
   sameDEntryAccountVm,
   sameDEntryEmployeeSessionTarget,
   type DEntryAccountHostKey,
@@ -12,6 +13,7 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
+  assertDEntryCutoverAdmission,
   claimDEntryDelegatedEmployeeSessionRoot,
   claimDEntryEmployeeSessionRoot,
   DataAccessError,
@@ -23,6 +25,7 @@ import {
   readLockedPersonVmEmployeeInstructions,
   releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
+  type DEntryAccountHostStore,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -46,6 +49,12 @@ export type EmployeeInboxTransaction = Parameters<
   Parameters<typeof withDEntryEmployeeSessionAuthority>[4]
 >[0];
 
+type InboxGuest = {
+  jobId: string;
+  readHost: DEntryAccountHostStore['read'];
+  assertAttached(signal: AbortSignal): Promise<void>;
+};
+
 function assertRevision(
   preset: DEntryEmployeePresetRevision,
   current: Pick<DEntryIdentity, 'employeeRevision' | 'employeeVersionId'>,
@@ -63,6 +72,7 @@ export function createEmployeeSessionAuthority(
   native: DEntryEmployeeSessionNativePort,
   accountHost?: DEntryAccountHostKey,
   requireCutover = false,
+  inboxGuest?: InboxGuest,
 ) {
   const gate = createDEntryEmployeeSessionGate(native);
 
@@ -73,6 +83,7 @@ export function createEmployeeSessionAuthority(
     signal: AbortSignal,
     operation: Parameters<typeof withDEntryEmployeeSessionAuthority<T>>[4],
     nativeDispatch = false,
+    offer?: 'exact-job',
   ) {
     if (accountHost && !sameDEntryAccountVm(accountHost, host)) return deny();
     return withDEntryEmployeeSessionAuthority(
@@ -81,8 +92,26 @@ export function createEmployeeSessionAuthority(
       target,
       signal,
       async (tx, current, active) => {
-        if (accountHost)
+        if (offer === 'exact-job') {
+          if (!accountHost || !inboxGuest) return deny();
+          if (requireCutover)
+            await assertDEntryCutoverAdmission(tx, 'account', active);
+          // The physical SHARE pin prevents a lease change and idle stop.
+          // A running Host on this VM can only be replaced after the exact
+          // Guest job has joined. Check the job without locking the Host's
+          // activity row for the duration of its native inbox ACK.
+          const row = await inboxGuest.readHost(host.personId, tx);
+          if (
+            !row ||
+            row.phase !== 'running' ||
+            !sameDEntryAccountHost(accountHost, row.key) ||
+            row.jobId !== inboxGuest.jobId
+          )
+            return deny();
+          await inboxGuest.assertAttached(active);
+        } else if (accountHost) {
           await assertDEntryAccountHostWriter(tx, accountHost, requireCutover);
+        }
         active.throwIfAborted();
         return PostgresPersonVmStore.withDedicatedReads(() =>
           operation(tx, current, active),
@@ -377,8 +406,13 @@ export function createEmployeeSessionAuthority(
         ensurePreset: native.ensurePreset.bind(native),
         create: native.create.bind(native),
         selectBlankPreset: native.selectBlankPreset.bind(native),
-        async inspect(...args) {
-          const observed = await native.inspect(...args);
+        async inspect(id, workspaceId, active, assertCurrent, liveModel) {
+          // This private observation only prepares the eventual offer.
+          // Its database fences are independently pinned at the write.
+          const check = assertCurrent ?? inboxGuest?.assertAttached;
+          const observed = check
+            ? await native.inspect(id, workspaceId, active, check, liveModel)
+            : await native.inspect(id, workspaceId, active);
           sessionStarted = observed.started;
           return observed;
         },
@@ -394,12 +428,14 @@ export function createEmployeeSessionAuthority(
       );
       return {
         ...snapshot,
+        binding,
         sessionStarted,
         async withInboxAuthority<T>(
           send: (
             active: AbortSignal,
             tx: EmployeeInboxTransaction,
           ) => Promise<T>,
+          offer?: 'exact-job',
         ) {
           // Inspect the real Guest before locking PG. The immutable placement
           // is rechecked on the single locked transaction below.
@@ -409,6 +445,7 @@ export function createEmployeeSessionAuthority(
               signal,
               AbortSignal.timeout(nativePromptPreparationMs),
             ]),
+            inboxGuest?.assertAttached,
           );
           return withAuthority(
             context,
@@ -449,6 +486,7 @@ export function createEmployeeSessionAuthority(
               return send(active, tx);
             },
             true,
+            offer,
           );
         },
       };

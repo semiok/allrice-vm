@@ -2,7 +2,7 @@ import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/typ
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { expect, it, vi } from 'vitest';
-import { promptModelAlreadySelected } from './tasks.js';
+import { promptModelMatches, readPromptModelSelection } from './tasks.js';
 
 const selected = {
   provider: 'openai-codex',
@@ -60,15 +60,13 @@ it.each([
       value: method.result.create().parse(snapshot),
     }));
     const signal = new AbortController().signal;
-    await expect(
-      promptModelAlreadySelected(
-        { invoke },
-        'prompt-attempt',
-        'root-session',
-        selected,
-        signal,
-      ),
-    ).resolves.toBe(same);
+    const projection = await readPromptModelSelection(
+      { invoke },
+      'prompt-attempt',
+      'root-session',
+      signal,
+    );
+    expect(promptModelMatches(projection, selected)).toBe(same);
     expect(invoke).toHaveBeenCalledExactlyOnceWith(
       {
         endpoint: 'session/projections',
@@ -86,11 +84,10 @@ it('leaves a refused scoped model proof failed', async () => {
     .fn<DEntryPrincipalControlScope['invoke']>()
     .mockRejectedValue(refused);
   await expect(
-    promptModelAlreadySelected(
+    readPromptModelSelection(
       { invoke },
       'prompt-attempt',
       'root-session',
-      selected,
       new AbortController().signal,
     ),
   ).rejects.toBe(refused);
@@ -108,12 +105,11 @@ it('falls back to model synchronization when rc.2 has no projection yet', async 
     );
   const signal = new AbortController().signal;
   await expect(
-    promptModelAlreadySelected(
+    readPromptModelSelection(
       { invoke },
       'prompt-attempt',
       'root-session',
-      selected,
       signal,
     ),
-  ).resolves.toBe(false);
+  ).resolves.toBeNull();
 });
