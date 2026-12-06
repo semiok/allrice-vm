@@ -8,7 +8,7 @@ import { classes } from './class-name';
 import styles from './workbench.module.css';
 
 export interface ButtonProps extends ComponentPropsWithRef<typeof BaseButton> {
-  variant?: 'outline' | 'installed' | 'default';
+  variant?: 'outline' | 'ghost' | 'installed' | 'default';
   tone?: 'neutral' | 'danger';
   loading?: boolean;
   startIcon?: ReactNode;
@@ -62,13 +62,16 @@ export const Button = forwardRef<HTMLElement, Omit<ButtonProps, 'ref'>>(
 
 export const IconButton = forwardRef<
   HTMLElement,
-  Omit<ButtonProps, 'variant' | 'aria-label' | 'ref'> & { 'aria-label': string }
->(function IconButton({ className, ...props }, ref) {
+  Omit<ButtonProps, 'variant' | 'aria-label' | 'ref'> & {
+    'aria-label': string;
+    variant?: 'outline' | 'ghost';
+  }
+>(function IconButton({ className, variant = 'outline', ...props }, ref) {
   return (
     <Button
       {...props}
       ref={ref}
-      variant="outline"
+      variant={variant}
       className={classes(styles.iconButton, className)}
     />
   );

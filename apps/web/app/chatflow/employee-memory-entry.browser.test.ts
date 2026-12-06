@@ -932,32 +932,20 @@ suite('U1 employee details personal-memory entry', () => {
           name: '删除',
           exact: true,
         });
+        const modal = await detail.elementHandle();
+        const layerCount = await f.page.locator('[role="dialog"]').count();
         await deleteButton.click();
-        const confirmation = f.page.getByRole('dialog', {
-          name: '确认删除这条记忆？',
-          exact: true,
-        });
+        const confirmation = detail.filter({ hasText: '确认删除这条记忆？' });
         await confirmation.waitFor();
-        expect(await detail.locator('..').getAttribute('aria-hidden')).toBe(
-          'true',
+        expect(await f.page.locator('[role="dialog"]').count()).toBe(
+          layerCount,
         );
-        expect(
-          await detail
-            .locator('..')
-            .evaluate((node) => node instanceof HTMLElement && node.inert),
-        ).toBe(true);
+        expect(await modal?.evaluate((node) => node.isConnected)).toBe(true);
         await confirmation
           .getByRole('button', { name: '取消', exact: true })
           .click();
         await confirmation.waitFor({ state: 'detached' });
-        expect(
-          await detail.locator('..').getAttribute('aria-hidden'),
-        ).toBeNull();
-        expect(
-          await detail
-            .locator('..')
-            .evaluate((node) => node instanceof HTMLElement && node.inert),
-        ).toBe(false);
+        expect(await modal?.evaluate((node) => node.isConnected)).toBe(true);
         expect(
           await deleteButton.evaluate(
             (node) => node === document.activeElement,
@@ -1207,7 +1195,7 @@ suite('U1 employee details personal-memory entry', () => {
         .getByRole('region', { name: '记忆', exact: true })
         .getByRole('button', { name: '查看', exact: true })
         .click();
-      let manager = f.page.getByRole('region', {
+      const manager = f.page.getByRole('region', {
         name: '个人记忆',
         exact: true,
       });
@@ -1215,11 +1203,11 @@ suite('U1 employee details personal-memory entry', () => {
       await manager
         .getByRole('button', { name: '＋ 新增', exact: true })
         .click();
-      let form = f.page.getByRole('form', {
+      const form = f.page.getByRole('form', {
         name: '流程哥 · 新增记忆',
         exact: true,
       });
-      await form.getByLabel(/一句话/).fill('明确重填原请求以恢复回执');
+      await form.getByLabel(/一句话/).fill('保留原稿以恢复回执');
       f.state.loseNextSaveAck = true;
       await form.getByRole('button', { name: '保存', exact: true }).click();
       await form
@@ -1240,18 +1228,11 @@ suite('U1 employee details personal-memory entry', () => {
         .getByRole('region', { name: '记忆', exact: true })
         .getByRole('button', { name: '查看', exact: true })
         .click();
-      manager = f.page.getByRole('region', { name: '个人记忆', exact: true });
-      await contains(manager, '生效中');
+      await form.waitFor();
       expect(f.state.writes).toHaveLength(1);
-      await manager
-        .getByRole('button', { name: '＋ 新增', exact: true })
-        .click();
-      form = f.page.getByRole('form', {
-        name: '流程哥 · 新增记忆',
-        exact: true,
-      });
-      expect(await form.getByLabel(/一句话/).inputValue()).toBe('');
-      await form.getByLabel(/一句话/).fill('明确重填原请求以恢复回执');
+      expect(await form.getByLabel(/一句话/).inputValue()).toBe(
+        '保留原稿以恢复回执',
+      );
       await form.getByRole('button', { name: '保存', exact: true }).click();
       await f.page
         .getByRole('dialog', { name: '新增记忆', exact: true })

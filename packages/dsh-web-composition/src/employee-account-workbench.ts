@@ -151,6 +151,7 @@ export interface EmployeeAccountWorkbenchPort {
   /** Synchronize a plugin selection or cancellation without writing history. */
   onSelectionFocused?(
     selection: DEntrySelectionInput,
+    options?: { retainViewOnTemporaryFailure?: true },
   ): Promise<void> | undefined;
   /** Restore a retained focus and repair only the address seen at plugin entry. */
   onSelectionRestored?(
@@ -170,6 +171,7 @@ export interface EmployeeAccountWorkbenchPort {
   onSelectionCommitted?(
     selection: DEntrySelectionInput,
     replace: boolean,
+    options?: { retainViewOnTemporaryFailure?: true },
   ): Promise<void> | undefined;
 }
 
@@ -216,6 +218,7 @@ export function bindEmployeeAccountWorkbench(
       'workspaces',
       'uiWorkspace',
       'uiSession',
+      'conversation',
       'sidebarRight',
       'sidebarRightTabs',
       'layout',
@@ -349,6 +352,7 @@ export function bindEmployeeAccountWorkbench(
       function publish() {
         const workspace = port.getDirectory()?.workspace;
         const { sessions, nativeSessionIds } = sidebarStatus.getSnapshot();
+        const activeId = getSelected()?.root.target.threadId ?? '';
         const preview = request?.signal.aborted ? undefined : request?.preview;
         const previewId =
           preview &&
@@ -371,17 +375,19 @@ export function bindEmployeeAccountWorkbench(
                 tree: {
                   workspace,
                   sessions,
-                  activeId:
-                    previewId ??
-                    (selected && !selected.signal.aborted
-                      ? selected.root.target.threadId
-                      : ''),
+                  activeId,
+                  pendingSessionId:
+                    previewId !== activeId ? previewId : undefined,
                   onSelectSession(threadId) {
                     const thread = sessions.find(
                       (thread) => thread.id === threadId,
                     );
                     if (thread)
-                      choose(sessionEmployeeKey(thread), threadId, false);
+                      return choose(
+                        sessionEmployeeKey(thread),
+                        threadId,
+                        false,
+                      )?.then(Boolean);
                   },
                   onEmployeeNavigate(employeeInstanceId) {
                     const candidates = sessions.filter(
@@ -409,7 +415,7 @@ export function bindEmployeeAccountWorkbench(
           if (!workspace || port.getDirectory()?.workspace !== workspace)
             return;
           if (!employeeChoice(workspace, employeeInstanceId)) return;
-          select(
+          return select(
             {
               workspaceId: workspace.workspaceId,
               employeeInstanceId,
@@ -513,16 +519,26 @@ export function bindEmployeeAccountWorkbench(
           .ids.find((id) => id === nativeSessionId);
         if (!id) return 'pending';
         if (authorized && !authorized()) return 'recheck';
-        const confirmSelection = (signal: AbortSignal) => {
+        const confirmSelection = (
+          signal: AbortSignal,
+          retainViewOnTemporaryFailure?: true,
+        ) => {
           if (!current() || signal.aborted || activeRoot() !== root) return;
           const { workspaceId, employeeInstanceId, threadId } = root.target;
           const target = { workspaceId, employeeInstanceId, threadId };
+          const options = retainViewOnTemporaryFailure && {
+            retainViewOnTemporaryFailure,
+          };
           const acknowledgement =
             source === 'restore'
               ? restoreFocus(target, restoreAddress)
               : source === 'plugin'
-                ? port.onSelectionFocused?.(target)
-                : port.onSelectionCommitted?.(target, source !== 'user');
+                ? port.onSelectionFocused?.(target, options)
+                : port.onSelectionCommitted?.(
+                    target,
+                    source !== 'user',
+                    options,
+                  );
           observeFocus(root, acknowledgement);
         };
         const previousId = selected?.root.target.nativeSessionId;
@@ -558,10 +574,10 @@ export function bindEmployeeAccountWorkbench(
           !selected.signal.aborted &&
           nativeSelection.selected() === id
         ) {
-          if (continuation) confirmSelection(selected.signal);
+          if (continuation) confirmSelection(selected.signal, true);
           reveal(() => native.layout.selectPanel(null));
           // A cancelled navigation may already have changed the Host selection.
-          if (!continuation) confirmSelection(selected.signal);
+          if (!continuation) confirmSelection(selected.signal, true);
           return 'committed';
         }
         const previous = { selected, clearSelected, withdrawn };
@@ -805,6 +821,44 @@ export function bindEmployeeAccountWorkbench(
         }
         if (signal.aborted) return completion;
         error = undefined;
+        const previous = activeRoot();
+        const previousId = nativeSelection.selected();
+        const reselectingUnconfirmed =
+          previous?.target.threadId === selection.threadId &&
+          previous !== null &&
+          port.isHostSelectionCurrent?.(previous.target) === false;
+        let releaseComposer = () => {};
+        let restoringComposer = false;
+        if (
+          previousId &&
+          previous?.target.nativeSessionId === previousId &&
+          (create ||
+            reselectingUnconfirmed ||
+            previous.target.threadId !== selection.threadId)
+        ) {
+          const { blocks } = native.conversation;
+          const store = blocks.storeFor(previousId);
+          const notice = { reason: '正在打开会话…' };
+          const block = () => {
+            if (!store.getSnapshot()) blocks.set(previousId, notice);
+          };
+          const off = store.subscribe(block);
+          releaseComposer = () => {
+            off();
+            if (store.getSnapshot() === notice)
+              blocks.set(previousId, undefined);
+          };
+          signal.addEventListener(
+            'abort',
+            () => {
+              if (!restoringComposer) releaseComposer();
+            },
+            { once: true },
+          );
+          // Block the gesture before native attachment encoding can detach it
+          // from this navigation. The transport still checks the Host root.
+          block();
+        }
         const failed = () => {
           if (signal.aborted) return;
           if (source === 'restore') {
@@ -814,18 +868,36 @@ export function bindEmployeeAccountWorkbench(
             return;
           }
           error = '暂时无法打开会话。';
+          const retained =
+            (source === 'history' || (source === 'user' && dispatched)) &&
+            currentIntent() &&
+            activeRoot();
+          restoringComposer = Boolean(retained);
           current.abort();
-          const retained = source === 'history' && activeRoot();
           if (retained) {
             const { workspaceId, employeeInstanceId, threadId } =
               retained.target;
-            observeFocus(
-              retained,
-              port.onSelectionCommitted?.(
-                { workspaceId, employeeInstanceId, threadId },
-                true,
-              ),
-            );
+            const confirmation =
+              source === 'history'
+                ? port.onSelectionCommitted?.(
+                    { workspaceId, employeeInstanceId, threadId },
+                    true,
+                    { retainViewOnTemporaryFailure: true },
+                  )
+                : port.onSelectionFocused?.(retained.target, {
+                    retainViewOnTemporaryFailure: true,
+                  });
+            observeFocus(retained, confirmation);
+            if (confirmation) {
+              const release = () => {
+                retained.signal.removeEventListener('abort', release);
+                releaseComposer();
+              };
+              retained.signal.addEventListener('abort', release, {
+                once: true,
+              });
+              void confirmation.then(release, release);
+            } else releaseComposer();
           }
           publish();
         };
@@ -865,7 +937,13 @@ export function bindEmployeeAccountWorkbench(
         try {
           const root = rootFor(selection);
           // Plugin entry and recovery both need the current Host receipt.
-          if (!create && root && source !== 'plugin' && source !== 'restore') {
+          if (
+            !create &&
+            !reselectingUnconfirmed &&
+            root &&
+            source !== 'plugin' &&
+            source !== 'restore'
+          ) {
             const outcome = tryCommit(root);
             if (outcome !== 'pending') {
               if (outcome === 'unavailable') failed();

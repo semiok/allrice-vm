@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useLayoutEffect,
+  useRef,
   useState,
   useSyncExternalStore,
   type ComponentProps,
@@ -97,6 +99,12 @@ export function EmployeeSidebar({
   );
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState(false);
+  const sidebarCollapsed = useRef(collapsed);
+  const sidebarRevision = useRef(0);
+  useLayoutEffect(() => {
+    sidebarCollapsed.current = collapsed;
+    sidebarRevision.current++;
+  }, [collapsed, compact]);
   useEffect(() => {
     if (!created) return;
     const root = document.documentElement;
@@ -117,7 +125,8 @@ export function EmployeeSidebar({
       ctx.layout.selectPanel(null);
   };
   const closeMobile = () => {
-    if (compact && !collapsed) ctx.layout.toggleSidebar();
+    if (compactSnapshot() && !sidebarCollapsed.current)
+      ctx.layout.toggleSidebar();
   };
   const openManagement = port.vocationalSkillsPanel
     ? () => {
@@ -207,9 +216,18 @@ export function EmployeeSidebar({
                 closeMobile();
               }}
               onSelectSession={(id) => {
-                closePanel();
-                snapshot.tree.onSelectSession(id);
-                closeMobile();
+                const revision = sidebarRevision.current;
+                const selection = snapshot.tree.onSelectSession(id);
+                if (!selection) {
+                  closePanel();
+                  closeMobile();
+                  return;
+                }
+                return selection.then((opened) => {
+                  if (opened && sidebarRevision.current === revision)
+                    closeMobile();
+                  return opened;
+                });
               }}
               onEmployeeNavigate={(id) => {
                 closePanel();

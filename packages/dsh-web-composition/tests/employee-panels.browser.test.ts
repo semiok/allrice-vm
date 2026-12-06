@@ -41,7 +41,12 @@ import {
   compareApprovedPanelPixels,
   readPanelPixelBrowser,
 } from './employee-panels-pixel-approvals';
-import { projectPanelReferenceRegion } from './employee-panels-reference-origin';
+import {
+  projectPanelReferenceRegion,
+  readMemoryAvatarReferenceRegion,
+  referenceMemoryAvatarPalette,
+  referenceMemoryAvatarPaint,
+} from './employee-panels-reference-origin';
 import {
   createSyntheticPanelsData,
   panelsClock,
@@ -1503,7 +1508,12 @@ suite('installed native employee panels with synthetic business owner', () => {
                 animations: 'disabled',
               });
               let expectedPng = historicalPng;
-              const alertNegatives: { reason: string; png: Buffer }[] = [];
+              const negativeCaptures: { reason: string; png: Buffer }[] = [];
+              const memoryAvatarRegion =
+                kind === 'experience'
+                  ? (await readMemoryAvatarReferenceRegion(referencePane))
+                      .element
+                  : undefined;
               const nativeReloadReference =
                 value === 'denied' &&
                 (kind === 'files' || kind === 'materials');
@@ -1511,6 +1521,25 @@ suite('installed native employee panels with synthetic business owner', () => {
                 | { x: number; y: number; width: number; height: number }
                 | undefined;
               const expected = await (async () => {
+                if (memoryAvatarRegion) {
+                  const recolored = await referencePane.screenshot({
+                    animations: 'disabled',
+                    style: referenceMemoryAvatarPaint,
+                  });
+                  expectedPng = projectPanelReferenceRegion(
+                    historicalPng,
+                    recolored,
+                    memoryAvatarRegion,
+                  );
+                  await writeFile(
+                    join(artifacts, `${prefix}-rev2-with-employee-avatar.png`),
+                    expectedPng,
+                  );
+                  negativeCaptures.push({
+                    reason: 'rejects the old avatar palette',
+                    png: historicalPng,
+                  });
+                }
                 if (kind === 'files' && value === 'loading') {
                   // Replay the approved materials skeleton in the pinned
                   // deliverables panel, keeping its old toolbar and scope.
@@ -1664,7 +1693,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                     style:
                       '[data-reference-danger-alert] { background: transparent !important; border-color: transparent !important; }',
                   });
-                  alertNegatives.push({
+                  negativeCaptures.push({
                     reason: 'missing danger paint',
                     png: projectPanelReferenceRegion(
                       historicalPng,
@@ -1689,7 +1718,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                     const oldReload = await referencePane.screenshot({
                       animations: 'disabled',
                     });
-                    alertNegatives.push({
+                    negativeCaptures.push({
                       reason: 'legacy reload button',
                       png: projectPanelReferenceRegion(
                         historicalPng,
@@ -1749,6 +1778,12 @@ suite('installed native employee panels with synthetic business owner', () => {
                 ...(nativeReloadReference && {
                   nativeReloadReference,
                   reloadAlert,
+                }),
+                ...(memoryAvatarRegion && {
+                  memoryAvatarRegion,
+                  referenceMemoryAvatarPalette,
+                }),
+                ...((nativeReloadReference || memoryAvatarRegion) && {
                   historicalSha256: createHash('sha256')
                     .update(historicalPng)
                     .digest('hex'),
@@ -1986,7 +2021,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
                 )
                 .toBe(true);
-              for (const { reason, png } of alertNegatives) {
+              for (const { reason, png } of negativeCaptures) {
                 const negative = compareApprovedPanelPixels(
                   pixelBrowser,
                   scope,

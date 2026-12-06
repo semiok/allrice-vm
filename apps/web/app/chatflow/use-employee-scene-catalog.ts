@@ -54,6 +54,7 @@ type Scope = {
   nativeThreadId?: string;
   signal?: AbortSignal;
   ownerSignal?: AbortSignal;
+  onAuthenticationRequired?: () => void;
 };
 type ReadView = {
   key: string;
@@ -348,6 +349,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       ([401, 403, 404].includes(cause.status) ||
         cause.code === 'EMPLOYEE_INSTANCE_ARCHIVED')
     ) {
+      if (cause.status === 401 && current()) input.onAuthenticationRequired?.();
       directoryRead.current?.abort();
       detailRead.current?.abort();
       sourceRead.current?.abort();

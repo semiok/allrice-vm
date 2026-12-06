@@ -3,12 +3,14 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 import {
   VocationalEmployeePicker,
+  type EmployeeBindingReceipt,
   type VocationalChoice,
 } from './employee-vocational-controls';
 import {
   EmployeeVocationalDialog,
   EmployeeVocationalQuickDialog,
 } from './employee-vocational-dialog';
+import css from './employee-vocational-catalog.module.css';
 
 export type VocationalPlugin = Readonly<{
   id: string;
@@ -32,6 +34,7 @@ export type VocationalPlugin = Readonly<{
     ids: readonly string[],
     enabled: boolean,
     expectedRevision?: string,
+    receipt?: EmployeeBindingReceipt,
   ): Promise<boolean>;
   saveSelection(
     ids: readonly string[],
@@ -180,7 +183,11 @@ export function EmployeeVocationalPluginDialog({
               .filter(Boolean)
               .join(' · ')
       }
-      size={removing ? 'confirm' : 'default'}
+      size={
+        removing ? 'confirm' : plugin.kind === 'panel' ? 'compact' : 'default'
+      }
+      pluginDetail={!removing}
+      icon={removing ? undefined : plugin.icon}
       onClose={close}
       blocked={plugin.saving && !plugin.opening}
       returnFocus={returnFocus}
@@ -210,7 +217,7 @@ export function EmployeeVocationalPluginDialog({
           <>
             {plugin.installed && plugin.remove && plugin.canManage && (
               <Button
-                variant="outline"
+                variant="ghost"
                 disabled={plugin.saving}
                 onClick={() => setRemoveRevision(plugin.revision)}
               >
@@ -219,7 +226,7 @@ export function EmployeeVocationalPluginDialog({
             )}
             {plugin.installed !== true && plugin.canManage && (
               <Button
-                variant="outline"
+                variant={plugin.entry ? 'outline' : 'default'}
                 disabled={plugin.saving}
                 onClick={manage}
               >
@@ -252,17 +259,24 @@ export function EmployeeVocationalPluginDialog({
         </>
       ) : (
         <>
-          <p>{plugin.description}</p>
-          {plugin.guide}
-          {plugin.installed && (
+          <p className={css.pluginDetailSummary}>{plugin.description}</p>
+          {/* Keep local receipts while the directory rechecks a completed write. */}
+          {plugin.installed !== false && !plugin.denied && (
             <VocationalEmployeePicker
               choices={plugin.choices}
-              disabled={!plugin.canManage || plugin.saving}
+              available={plugin.installed === true}
+              disabled={!plugin.canManage || plugin.opening}
+              busy={plugin.saving}
+              reading={plugin.reading}
               bulkDisabled={bulkDisabled}
-              onChange={(ids, enabled) =>
-                void plugin.setEmployees(ids, enabled)
+              commit={(ids, enabled, receipt) =>
+                plugin.setEmployees(ids, enabled, undefined, receipt)
               }
+              flat
             />
+          )}
+          {plugin.guide && (
+            <div className={css.pluginDetailGuide}>{plugin.guide}</div>
           )}
         </>
       )}

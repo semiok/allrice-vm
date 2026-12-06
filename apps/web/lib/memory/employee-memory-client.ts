@@ -48,6 +48,7 @@ export type MemoryWriteStore = Map<string, Identity>;
 export const memoryUnknown = '暂时无法确认操作结果。';
 export const memorySaveUnknown = '暂时无法确认保存结果。';
 export const memoryReadFailed = '记忆读取失败，请重试。';
+export const memorySignInRequired = '登录已失效，请重新登录。';
 export const memorySourceReadFailed = '来源读取失败，请重试。';
 export const memoryFull =
   '记忆已满（100 / 100）。删掉不再用的记忆后，才能新增或确认新的。';
@@ -62,7 +63,7 @@ export class MemoryClientError extends Error {
   }
 }
 export class MemoryAccessLost extends MemoryClientError {
-  constructor() {
+  constructor(readonly status?: number) {
     super(memoryReadFailed, true);
   }
 }
@@ -75,7 +76,8 @@ async function fetchMemorySource(
   signal.throwIfAborted();
   const response = await fetch(url, { ...options, cache: 'no-store', signal });
   signal.throwIfAborted();
-  if ([401, 403, 404].includes(response.status)) throw new MemoryAccessLost();
+  if ([401, 403, 404].includes(response.status))
+    throw new MemoryAccessLost(response.status);
   if (response.status !== 200) throw Error(memorySourceReadFailed);
   const source = MemorySourceViewProjectionSchema.parse(await response.json());
   signal.throwIfAborted();
@@ -127,7 +129,8 @@ export function adminEmployeeMemorySourceReader(target: {
 }
 
 async function rejectResponse(response: Response): Promise<never> {
-  if ([401, 403, 404].includes(response.status)) throw new MemoryAccessLost();
+  if ([401, 403, 404].includes(response.status))
+    throw new MemoryAccessLost(response.status);
   const parsed = ApiErrorSchema.safeParse(
     await response.json().catch(() => null),
   );
@@ -221,7 +224,8 @@ export function employeeMemoryClient(
       )
         throw new MemoryAccessLost();
     }
-    if ([401, 403, 404].includes(response.status)) throw new MemoryAccessLost();
+    if ([401, 403, 404].includes(response.status))
+      throw new MemoryAccessLost(response.status);
     if (response.status !== 200) throw new Error(memoryReadFailed);
     const value: unknown = await response.json();
     check(active);

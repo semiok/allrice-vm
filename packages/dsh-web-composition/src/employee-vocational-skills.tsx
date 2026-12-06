@@ -5,7 +5,6 @@ import {
   Button,
   CapabilityGrid,
   StatusNotice,
-  Switch,
   Tabs,
   TabsContent,
   TabsList,
@@ -78,8 +77,11 @@ import {
   VocationalCategorySidebar,
 } from './employee-vocational-category-sidebar';
 import {
+  type EmployeeBindingChange,
+  type EmployeeBindingReceipt,
   useCurrentEmployeeIds,
   VocationalEmployeePicker,
+  VocationalBindingSwitch,
   VocationalSelectAll,
 } from './employee-vocational-controls';
 import {
@@ -521,6 +523,12 @@ function VocationalView({
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState(recovery.uncertain);
   const [employeeBatch, setEmployeeBatch] = useState(false);
+  const [activeBatchKeys, setActiveBatchKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [batchChanges, setBatchChanges] = useState<
+    ReadonlyMap<string, EmployeeBindingChange>
+  >(() => new Map());
   const [remainingPlugins, setRemainingPlugins] = useState(
     recovery.remainingPlugins,
   );
@@ -682,6 +690,43 @@ function VocationalView({
     : [];
   const skill = manageable.find(({ id }) => id === selection?.installationId);
   const busy = pending || readBusy;
+  const bindingKey = (employeeId: string, id: string) => `${employeeId}/${id}`;
+  function batchFeedback(employeeId: string, id: string) {
+    const key = bindingKey(employeeId, id);
+    return {
+      batchChange: batchChanges.get(key),
+      batchPending: activeBatchKeys.has(key),
+      onDirectChange() {
+        if (batchChanges.has(key))
+          setBatchChanges((previous) => {
+            const next = new Map(previous);
+            next.delete(key);
+            return next;
+          });
+      },
+    };
+  }
+  function confirmBatchBinding(
+    employeeId: string,
+    id: string,
+    enabled: boolean,
+  ) {
+    setBatchChanges((previous) =>
+      new Map(previous).set(bindingKey(employeeId, id), {
+        enabled,
+        confirmed: true,
+      }),
+    );
+  }
+  function unconfirmedBinding(id: string, employeeId: string) {
+    return uncertain?.writes.some((write) => {
+      const instanceId = 'instanceId' in write ? write.instanceId : undefined;
+      return (
+        write.installationId === id &&
+        (!instanceId || instanceId === employeeId)
+      );
+    });
+  }
   const installed = manageable.filter((item) => item.state === 'installed');
   const makeWrite = (
     item: ShelfSkill,
@@ -700,6 +745,7 @@ function VocationalView({
   async function submit(
     write: VocationalSkillWrite | readonly VocationalSkillWrite[],
     employeePlugins?: EmployeePluginBatch,
+    receipt?: EmployeeBindingReceipt,
   ) {
     const owned = abort.current;
     if (
@@ -748,6 +794,14 @@ function VocationalView({
         confirmed++;
         if (signal.aborted || (employeePlugins && finishIfEmployeeRemoved()))
           return false;
+        if ('instanceId' in input && input.instanceId)
+          receipt?.(input.instanceId);
+        if (employeePlugins)
+          confirmBatchBinding(
+            employeePlugins.employeeId,
+            input.installationId,
+            employeePlugins.enabled,
+          );
       }
       if (signal.aborted) return false;
       if (employeePlugins?.changes.length)
@@ -779,6 +833,7 @@ function VocationalView({
             ? '部分员工设置可能已保存。请核对上次操作，再继续保存剩余设置。'
             : '暂时无法确认保存结果。',
         );
+        if (confirmed > 0) refresh();
       }
       return false;
     } finally {
@@ -816,6 +871,16 @@ function VocationalView({
     }
     batchInFlight.current = true;
     setEmployeeBatch(true);
+    const keys = [
+      ...writes.map(({ installationId }) => installationId),
+      ...batch.changes.map(({ id }) => id),
+    ].map((id) => bindingKey(batch.employeeId, id));
+    setActiveBatchKeys(new Set(keys));
+    setBatchChanges((previous) => {
+      const next = new Map(previous);
+      for (const key of keys) next.set(key, { enabled: batch.enabled });
+      return next;
+    });
     try {
       if (writes.length && !(await submit(writes, batch))) return;
       for (const [index, change] of batch.changes.entries()) {
@@ -842,6 +907,7 @@ function VocationalView({
           setNotice('部分设置未保存。请核对并继续，或结束这次批量操作。');
           return;
         }
+        confirmBatchBinding(batch.employeeId, change.id, batch.enabled);
       }
       if (!view.aborted && !scopeSignal.aborted) {
         showRemainingPlugins(undefined);
@@ -849,7 +915,18 @@ function VocationalView({
       }
     } finally {
       batchInFlight.current = false;
-      if (!view.aborted && !scopeSignal.aborted) setEmployeeBatch(false);
+      if (!view.aborted && !scopeSignal.aborted) {
+        setEmployeeBatch(false);
+        setActiveBatchKeys(new Set());
+        setBatchChanges((previous) => {
+          const next = new Map(previous);
+          for (const key of keys) {
+            if (next.get(key)?.confirmed === undefined)
+              next.set(key, { enabled: batch.enabled, confirmed: false });
+          }
+          return next;
+        });
+      }
     }
   }
 
@@ -888,34 +965,24 @@ function VocationalView({
     const checked = enabledEmployeesFor(item).includes(employee.id);
     const disabled =
       !catalog?.canManage || busy || !!uncertain || employeeBatch;
+    const control = {
+      label: `${employee.name} · ${skillLabel}`,
+      checked,
+      disabled,
+      reading: readBusy,
+      unconfirmed: unconfirmedBinding(item.id, employee.id),
+      ...batchFeedback(employee.id, item.id),
+      onChange: (next: boolean) =>
+        submit(makeWrite(item, next ? 'enable' : 'disable', employee.id)),
+    };
     if (hasUnsupportedResources(item))
       return (
         <span className={css.bindingNote}>
           <span className={css.muted}>未生效 · 含资源文件</span>
-          {checked && (
-            <Button
-              type="button"
-              variant="outline"
-              disabled={disabled}
-              onClick={() =>
-                void submit(makeWrite(item, 'disable', employee.id))
-              }
-            >
-              停用绑定
-            </Button>
-          )}
+          <VocationalBindingSwitch {...control} disableOnly />
         </span>
       );
-    return (
-      <Switch
-        label={`${employee.name} · ${skillLabel}`}
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={(next) =>
-          void submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
-        }
-      />
-    );
+    return <VocationalBindingSwitch {...control} />;
   }
 
   async function bringIntoConversation(name: string, prompt: string) {
@@ -1540,20 +1607,21 @@ function VocationalView({
                                 >
                                   {plugin.title}
                                 </Button>
-                                <Switch
+                                <VocationalBindingSwitch
                                   label={`${employee.name} · ${plugin.title}`}
                                   checked={choice.checked}
+                                  reading={choice.reading ?? plugin.reading}
+                                  readFailed={choice.readFailed}
+                                  unconfirmed={choice.unconfirmed}
+                                  {...batchFeedback(employee.id, plugin.id)}
                                   disabled={
                                     choice.disabled ||
                                     plugin.saving ||
                                     !plugin.canManage ||
                                     employeeBatch
                                   }
-                                  onCheckedChange={(next) =>
-                                    void plugin.setEmployees(
-                                      [employee.id],
-                                      next,
-                                    )
+                                  onChange={(next) =>
+                                    plugin.setEmployees([employee.id], next)
                                   }
                                 />
                               </li>
@@ -1781,6 +1849,7 @@ function VocationalView({
       label: name,
       checked: selected.includes(id),
       disabled: hasUnsupportedResources(item) && !selected.includes(id),
+      unconfirmed: unconfirmedBinding(item.id, id) ?? false,
     }));
   }
 
@@ -1805,9 +1874,15 @@ function VocationalView({
           installedSkill,
           enabledEmployeesFor(installedSkill),
         )}
-        disabled={!catalog?.canManage || busy || !!uncertain}
-        onChange={(ids, enabled) =>
-          void submit(skillEmployeeWrites(installedSkill, ids, () => enabled))
+        disabled={!catalog?.canManage || !!uncertain}
+        busy={busy}
+        reading={readBusy}
+        commit={(ids, enabled, receipt) =>
+          submit(
+            skillEmployeeWrites(installedSkill, ids, () => enabled),
+            undefined,
+            receipt,
+          )
         }
       />
     );

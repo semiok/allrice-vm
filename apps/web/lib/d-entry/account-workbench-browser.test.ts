@@ -230,6 +230,10 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
       return Response.json({ models: [] });
     }
     const envelope = JSON.parse(body.envelope);
+    if (body.endpoint === 'session/prompt') {
+      requests.push({ path, body, headers: new Headers(init.headers) });
+      return Response.json({ rpcId: envelope.rpcId, result: { ok: true } });
+    }
     if (
       body.endpoint === 'session/page' ||
       body.endpoint === 'session/attachment'
@@ -458,6 +462,35 @@ it('retries an unavailable settings refresh after the first read and returns aut
 });
 
 describe('account workbench browser focus', () => {
+  it('rejects prompts during opening and detached prompts after commit', async () => {
+    const { first, next, transport, requests, start, pending, commit } =
+      fixture();
+    const prompt = (sessionId: string) =>
+      transport.fetch('api/session/prompt', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'client-request',
+          method: 'session/prompt',
+          rpcId: 'test-prompt',
+          payload: { args: { request: { sessionId } } },
+        }),
+      });
+    const intent = new AbortController();
+    start(intent.signal);
+    expect((await prompt(first.nativeSessionId)).status).toBe(409);
+    expect(requests).toHaveLength(0);
+    const committed = commit(next);
+    pending[0]!.acknowledge();
+    await committed;
+    intent.abort();
+    await Promise.resolve();
+    expect((await prompt(first.nativeSessionId)).status).toBe(409);
+    expect((await prompt(next.nativeSessionId)).status).toBe(200);
+    expect(requests.filter(({ path }) => path.endsWith('/rpc'))).toHaveLength(
+      1,
+    );
+  });
+
   it('labels only the retained peer history on the account HTTP and native mux', async () => {
     const {
       first,

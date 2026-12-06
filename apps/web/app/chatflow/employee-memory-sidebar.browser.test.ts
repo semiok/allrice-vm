@@ -303,6 +303,80 @@ suite('MET251 v10 memory sidebar presentation', () => {
       await f.close();
     }
   });
+
+  it('restores separate edit drafts after Escape and close, then clears only a discard or saved edit', async () => {
+    const f = await fixture();
+    const dialog = f.page.getByRole('dialog');
+    const summary = dialog.getByLabel(/一句话/);
+    const details = dialog.getByLabel(/详细说明/);
+    async function edit(id: string) {
+      await f.page.locator(`[data-memory-id="${id}"] button`).click();
+      await dialog.getByRole('button', { name: '修改', exact: true }).click();
+    }
+    try {
+      await edit('a1');
+      await summary.fill('未提交的一句话');
+      await details.fill('完整的\n两行草稿');
+      await f.page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'detached' });
+      await edit('a2');
+      expect(await details.inputValue()).toBe('');
+      await details.fill('另一条记忆的草稿');
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await edit('a1');
+      expect(await summary.inputValue()).toBe('未提交的一句话');
+      expect(await details.inputValue()).toBe('完整的\n两行草稿');
+      await summary.fill('已保存的一句话');
+      await dialog.getByRole('button', { name: '保存', exact: true }).click();
+      await dialog.waitFor({ state: 'detached' });
+      await f.page.locator('#refresh-memory').click();
+      await edit('a1');
+      expect(await summary.inputValue()).toBe('后台更新的一句话');
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await edit('a2');
+      expect(await details.inputValue()).toBe('另一条记忆的草稿');
+      await dialog
+        .getByRole('button', { name: '放弃编辑', exact: true })
+        .click();
+      await edit('a2');
+      expect(await details.inputValue()).toBe('');
+      expect(
+        (await f.operations()).filter((event) => event.action === 'save'),
+      ).toHaveLength(1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('retains a reopened version-conflicted draft without replaying it against the newer revision', async () => {
+    const f = await fixture();
+    const dialog = f.page.getByRole('dialog');
+    const edit = async () => {
+      await f.page.locator('[data-memory-id="a1"] button').click();
+      await dialog.getByRole('button', { name: '修改', exact: true }).click();
+    };
+    try {
+      await edit();
+      await dialog.getByLabel(/一句话/).fill('基于旧版本的草稿');
+      await f.page.keyboard.press('Escape');
+      await f.page.locator('#refresh-memory').click();
+      await edit();
+      expect(await dialog.getByLabel(/一句话/).inputValue()).toBe(
+        '基于旧版本的草稿',
+      );
+      expect(await dialog.getByRole('alert').innerText()).toBe(
+        '记忆已变化，请重新读取后再操作。',
+      );
+      expect(
+        await dialog.getByRole('button', { name: '保存' }).isDisabled(),
+      ).toBe(true);
+      expect(
+        (await f.operations()).every(({ action }) => action === 'read'),
+      ).toBe(true);
+    } finally {
+      await f.close();
+    }
+  });
   it('pending modify/save becomes active only after adapter acknowledgement', async () => {
     const f = await fixture();
     try {
@@ -384,7 +458,8 @@ suite('MET251 v10 memory sidebar presentation', () => {
         .getByRole('button', { name: '删除', exact: true })
         .click();
       await f.page
-        .getByRole('dialog', { name: '确认删除这条记忆？', exact: true })
+        .getByRole('dialog')
+        .filter({ hasText: '确认删除这条记忆？' })
         .getByRole('button', { name: '删除', exact: true })
         .click();
       await expect.poll(() => f.page.getByRole('dialog').count()).toBe(0);
@@ -432,35 +507,55 @@ suite('MET251 v10 memory sidebar presentation', () => {
             : f.page
                 .getByRole('dialog')
                 .getByRole('button', { name: '删除', exact: true });
-        const confirmation = f.page.getByRole('dialog', {
-          name: '确认删除这条记忆？',
-          exact: true,
-        });
+        const confirmation = f.page
+          .getByRole('dialog')
+          .filter({ hasText: '确认删除这条记忆？' });
         const detailName =
           entry === 'row'
             ? null
             : await f.page.getByRole('dialog').getAttribute('aria-label');
-        const parentLayer = detailName
-          ? f.page
-              .getByRole('dialog', {
-                name: detailName,
-                exact: true,
-                includeHidden: true,
-              })
-              .locator('..')
-          : null;
+        const detail = detailName
+          ? await f.page
+              .getByRole('dialog', { name: detailName, exact: true })
+              .elementHandle()
+          : undefined;
         for (const cancel of ['button', 'escape', 'mask']) {
           await trigger.click();
           await confirmation.waitFor();
-          expect(await f.page.getByRole('dialog').count()).toBe(1);
-          if (parentLayer) {
-            expect(await parentLayer.getAttribute('aria-hidden')).toBe('true');
+          expect(await f.page.locator('[role="dialog"]').count()).toBe(1);
+          if (detail)
             expect(
-              await parentLayer.evaluate(
-                (node) => node instanceof HTMLElement && node.inert,
+              await detail.evaluate(
+                (node) =>
+                  node.isConnected &&
+                  node.querySelector('h2')?.textContent ===
+                    '确认删除这条记忆？',
               ),
             ).toBe(true);
-          }
+          await expect
+            .poll(() =>
+              confirmation
+                .getByRole('button', { name: '取消' })
+                .evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
+          const description = await confirmation
+            .getByRole('button', { name: '取消', exact: true })
+            .evaluate((button) =>
+              button
+                .getAttribute('aria-describedby')
+                ?.split(' ')
+                .map((id) => document.getElementById(id)?.textContent),
+            );
+          expect(description?.[0]).toBe('确认删除这条记忆？');
+          expect(description?.[1]).toBe(
+            await row
+              .locator('button')
+              .first()
+              .locator('span')
+              .nth(1)
+              .textContent(),
+          );
           if (width < 640)
             expect(
               await confirmation
@@ -494,14 +589,14 @@ suite('MET251 v10 memory sidebar presentation', () => {
               .locator(':scope > [aria-hidden="true"]')
               .click({ position: { x: 4, y: 4 } });
           await confirmation.waitFor({ state: 'detached' });
-          if (parentLayer) {
-            expect(await parentLayer.getAttribute('aria-hidden')).toBeNull();
+          if (detail)
             expect(
-              await parentLayer.evaluate(
-                (node) => node instanceof HTMLElement && node.inert,
+              await detail.evaluate(
+                (node, name) =>
+                  node.isConnected && node.getAttribute('aria-label') === name,
+                detailName,
               ),
-            ).toBe(false);
-          }
+            ).toBe(true);
           expect(await row.count()).toBe(1);
           expect(
             await trigger.evaluate((node) => node === document.activeElement),
@@ -551,16 +646,21 @@ suite('MET251 v10 memory sidebar presentation', () => {
         .getByRole('button', { name: '＋ 新增', exact: true })
         .click();
       await assertFooter();
-      await f.page.getByRole('button', { name: '取消', exact: true }).click();
+      await f.page
+        .getByRole('button', { name: '放弃编辑', exact: true })
+        .click();
       await openDetail();
       await assertFooter();
       await f.page.getByRole('button', { name: '修改', exact: true }).click();
       await assertFooter();
-      await f.page.getByRole('button', { name: '取消', exact: true }).click();
+      await f.page
+        .getByRole('button', { name: '放弃编辑', exact: true })
+        .click();
       await openDetail();
       await f.page.getByRole('button', { name: '删除', exact: true }).click();
       await f.page
-        .getByRole('dialog', { name: '确认删除这条记忆？' })
+        .getByRole('dialog')
+        .filter({ hasText: '确认删除这条记忆？' })
         .waitFor();
       await assertFooter();
       const operations = await f.operations();
@@ -618,10 +718,9 @@ suite('MET251 v10 memory sidebar presentation', () => {
         .locator('[data-memory-id="p1"]')
         .getByRole('button', { name: /^删除/ })
         .click();
-      const dialog = f.page.getByRole('dialog', {
-        name: '确认删除这条记忆？',
-        exact: true,
-      });
+      const dialog = f.page
+        .getByRole('dialog')
+        .filter({ hasText: '确认删除这条记忆？' });
       await dialog.dispatchEvent('compositionstart');
       await f.page.keyboard.press('Escape');
       expect(await dialog.count()).toBe(1);
@@ -841,4 +940,159 @@ suite('MET251 v10 memory sidebar presentation', () => {
       await f.close();
     }
   });
+
+  it('rechecks a missing memory without discarding a different draft', async () => {
+    const f = await fixture('manager-late=missing');
+    const editor = f.page.getByRole('form', { name: 'Rice · 修改记忆' });
+    try {
+      await f.rows.first().locator('button').click();
+      await f.page.getByRole('button', { name: '修改', exact: true }).click();
+      await editor.getByLabel(/一句话/).fill('保留另一条记忆的草稿');
+      await f.page.keyboard.press('Escape');
+      await editor.waitFor({ state: 'detached' });
+      await f.page.locator('#delete-other-memory').click();
+      await f.rows
+        .getByText('即将被另一页面删除的记忆', { exact: true })
+        .click();
+      await expect.poll(() => f.rows.count()).toBe(1);
+      expect(await editor.count()).toBe(0);
+      await f.rows.first().locator('button').click();
+      await f.page.getByRole('button', { name: '修改', exact: true }).click();
+      await expect
+        .poll(() => editor.getByLabel(/一句话/).inputValue())
+        .toBe('保留另一条记忆的草稿');
+      expect(await f.rows.count()).toBe(1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['source-403', 'source-404'])(
+    'preserves the draft when a scoped source returns %s',
+    async (outcome) => {
+      const f = await fixture('manager-late=' + outcome);
+      const editor = f.page.getByRole('form', { name: 'Rice · 修改记忆' });
+      try {
+        await f.rows.first().locator('button').click();
+        await f.page.getByRole('button', { name: '修改', exact: true }).click();
+        await editor.getByLabel(/一句话/).fill('来源失效时保留的草稿');
+        await editor.getByRole('button', { name: '保存' }).click();
+        await expect
+          .poll(() => f.page.getByLabel('写请求次数').textContent())
+          .toBe('1');
+        await f.page
+          .locator('#release-memory-write')
+          .evaluate((button: HTMLButtonElement) => button.click());
+        await editor.getByRole('alert').waitFor();
+        await expect
+          .poll(() => editor.getByLabel(/一句话/).isEditable())
+          .toBe(true);
+        expect(await editor.getByLabel(/一句话/).inputValue()).toBe(
+          '来源失效时保留的草稿',
+        );
+        await f.page.keyboard.press('Escape');
+        await f.rows.first().locator('button').click();
+        await f.page.getByRole('button', { name: '修改', exact: true }).click();
+        expect(await editor.getByLabel(/一句话/).inputValue()).toBe(
+          '来源失效时保留的草稿',
+        );
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it('rechecks a late record denial in the current conversation', async () => {
+    const f = await fixture('manager-late=removed');
+    const editor = f.page.getByRole('form', { name: 'Rice · 修改记忆' });
+    try {
+      await f.rows.first().locator('button').click();
+      await f.page.getByRole('button', { name: '修改', exact: true }).click();
+      await editor.getByLabel(/一句话/).fill('被删除记忆的草稿');
+      await editor.getByRole('button', { name: '保存' }).click();
+      await expect
+        .poll(() => f.page.getByLabel('写请求次数').textContent())
+        .toBe('1');
+      await f.page
+        .locator('#switch-memory-session')
+        .evaluate((button: HTMLButtonElement) => button.click());
+      await expect
+        .poll(() => editor.getByLabel(/一句话/).inputValue())
+        .toBe('被删除记忆的草稿');
+      await f.page
+        .locator('#release-memory-write')
+        .evaluate((button: HTMLButtonElement) => button.click());
+      await f.page.getByText('还没有记忆', { exact: true }).waitFor();
+      await f.page
+        .getByRole('alert')
+        .getByText('这条记忆已无法查看。')
+        .waitFor();
+      expect(await editor.count()).toBe(0);
+      expect(await f.rows.count()).toBe(0);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['save', 'deny', 'unknown'])(
+    'settles a late %s receipt across a same-employee conversation switch',
+    async (outcome) => {
+      const f = await fixture('manager-late=' + outcome);
+      const manager = f.page.getByRole('region', { name: '个人记忆' });
+      const form = manager
+        .page()
+        .getByRole('form', { name: 'Rice · 新增记忆' });
+      try {
+        await manager.getByRole('button', { name: '＋ 新增' }).click();
+        await form.getByLabel(/一句话/).fill('只应写一次的记忆');
+        await form.getByLabel(/详细说明/).fill('受保护的未提交正文');
+        await form.getByRole('button', { name: '保存' }).click();
+        await expect
+          .poll(() => f.page.getByLabel('写请求次数').textContent())
+          .toBe('1');
+        await f.page
+          .locator('#switch-memory-session')
+          .evaluate((button: HTMLButtonElement) => button.click());
+        await expect
+          .poll(() => form.getByLabel(/详细说明/).inputValue())
+          .toBe('受保护的未提交正文');
+        expect(
+          await form.getByRole('button', { name: '保存' }).isDisabled(),
+        ).toBe(true);
+        expect(await form.getByLabel(/详细说明/).isEditable()).toBe(false);
+        await form.evaluate((node: HTMLFormElement) => node.requestSubmit());
+        expect(await f.page.getByLabel('写请求次数').textContent()).toBe('1');
+        await f.page
+          .locator('#release-memory-write')
+          .evaluate((button: HTMLButtonElement) => button.click());
+        if (outcome === 'unknown') {
+          await form
+            .getByRole('alert')
+            .getByText('暂时无法确认保存结果。')
+            .waitFor();
+          await expect
+            .poll(() => form.getByLabel(/详细说明/).isEditable())
+            .toBe(true);
+          expect(await form.getByLabel(/详细说明/).inputValue()).toBe(
+            '受保护的未提交正文',
+          );
+          expect(await f.page.getByLabel('写请求次数').textContent()).toBe('1');
+          return;
+        }
+        await form.waitFor({ state: 'detached' });
+        if (outcome === 'deny') {
+          await manager.getByRole('alert').waitFor();
+          expect(await f.rows.count()).toBe(0);
+          expect(await f.page.getByText('受保护的未提交正文').count()).toBe(0);
+        } else {
+          await manager.getByText('只应写一次的记忆').waitFor();
+          await manager.getByRole('button', { name: '＋ 新增' }).click();
+          expect(await form.getByLabel(/一句话/).inputValue()).toBe('');
+        }
+        expect(await f.page.getByLabel('写请求次数').textContent()).toBe('1');
+      } finally {
+        await f.close();
+      }
+    },
+  );
 });

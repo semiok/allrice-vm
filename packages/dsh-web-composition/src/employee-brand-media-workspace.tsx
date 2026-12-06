@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -52,7 +53,6 @@ import {
   BrandMediaReadError,
   brandMediaSourceDenied,
   saveBrandMediaFile,
-  useBrandMediaAsset,
   useBrandMediaFileAccess,
 } from './employee-brand-media-files';
 import {
@@ -105,6 +105,18 @@ const tabs = [
   },
 ] as const;
 type Tab = (typeof tabs)[number]['value'];
+type CollectionView = Tab | 'article';
+type CollectionPosition = {
+  cursorKey: string;
+  scrollTop: number;
+  articleListTop: number;
+  height: number;
+  bodyHeight?: number;
+  detailActionsHeight?: number;
+  countDigits?: number[];
+  rows?: number[];
+};
+type RewriteDrafts = ReadonlyMap<string, { instructions: string }>;
 type PublicationState = BrandMediaPublication['state'];
 const names = {
   draft: '草稿',
@@ -186,6 +198,42 @@ function message(error: unknown) {
   return error instanceof Error
     ? error.message
     : '品牌自媒体请求失败，请重试。';
+}
+
+function withoutRewriteDraft(drafts: RewriteDrafts, articleId: string) {
+  if (!drafts.has(articleId)) return drafts;
+  const rest = new Map(drafts);
+  rest.delete(articleId);
+  return rest;
+}
+
+function CollectionPending({
+  rows,
+  children,
+}: {
+  rows?: number[];
+  children: ReactNode;
+}) {
+  return (
+    <div className={css['pending-collection']}>
+      <p role="status" className={css['collection-status']}>
+        <TextShimmer active>{children}</TextShimmer>
+      </p>
+      <div aria-hidden="true">
+        {(rows?.length ? rows : [undefined, undefined, undefined]).map(
+          (height, index) => (
+            <div
+              key={index}
+              className={css['pending-row']}
+              style={{ blockSize: height }}
+            >
+              <span />
+            </div>
+          ),
+        )}
+      </div>
+    </div>
+  );
 }
 
 function useRead<T>(
@@ -270,13 +318,19 @@ function BrandCalendar({
   timezone,
   setMonth,
   openArticle,
+  rowsRef,
+  pendingRows,
+  pending,
 }: {
-  records: BrandMediaArticle[];
+  records?: BrandMediaArticle[];
   month: string;
   now: string;
   timezone: string;
   setMonth: (month: string) => void;
   openArticle: (id: string) => void;
+  rowsRef: React.Ref<HTMLDivElement>;
+  pendingRows?: number[];
+  pending: boolean;
 }) {
   const endOfMonth = new Date(shiftMonth(month, 1) + '-01T00:00:00Z');
   endOfMonth.setUTCDate(0);
@@ -305,54 +359,62 @@ function BrandCalendar({
           </Button>
         </div>
       </div>
-      {naturalWeeks(month).map(({ start, end }, index) => {
-        const today = localDate(new Date(), timezone);
-        const current = today >= start && today <= end;
-        const first = start < month + '-01' ? month + '-01' : start;
-        const last = end > lastDay ? lastDay : end;
-        const scheduled = records.flatMap((article) => {
-          const time = scheduledTime(article.publication, timezone);
-          return time.slice(0, 10) >= start && time.slice(0, 10) <= end
-            ? [{ article, time }]
-            : [];
-        });
-        return (
-          <div className={css.week} key={start}>
-            <div className={css['week-date']} data-current={current}>
-              <strong>
-                第 {index + 1} 周{current && ' · 本周'}
-              </strong>
-              <small>
-                {compactDay(first)}
-                {first === last ? '' : ' – ' + compactDay(last)}
-              </small>
-            </div>
-            <div>
-              {scheduled.length ? (
-                scheduled.map(({ article, time }) => (
-                  <div className={css['calendar-card']} key={article.id}>
-                    <small>
-                      {Number(time.slice(8, 10))} 日 {time.slice(11)}
-                    </small>
-                    <Button
-                      className={css['record-button']}
-                      onClick={() => openArticle(article.id)}
-                    >
-                      {article.title}
-                    </Button>
-                    <span className={css.actions}>
-                      <PublicationTag state={article.publication.state} />
-                      <PublicationLinks publication={article.publication} />
-                    </span>
-                  </div>
-                ))
-              ) : (
-                <p className={css.empty}>这周没有排期</p>
-              )}
-            </div>
-          </div>
-        );
-      })}
+      <div ref={rowsRef} data-read-pending={pending}>
+        {pending && (
+          <CollectionPending rows={pendingRows}>
+            正在读取排期…
+          </CollectionPending>
+        )}
+        {records &&
+          naturalWeeks(month).map(({ start, end }, index) => {
+            const today = localDate(new Date(), timezone);
+            const current = today >= start && today <= end;
+            const first = start < month + '-01' ? month + '-01' : start;
+            const last = end > lastDay ? lastDay : end;
+            const scheduled = records.flatMap((article) => {
+              const time = scheduledTime(article.publication, timezone);
+              return time.slice(0, 10) >= start && time.slice(0, 10) <= end
+                ? [{ article, time }]
+                : [];
+            });
+            return (
+              <div className={css.week} key={start}>
+                <div className={css['week-date']} data-current={current}>
+                  <strong>
+                    第 {index + 1} 周{current && ' · 本周'}
+                  </strong>
+                  <small>
+                    {compactDay(first)}
+                    {first === last ? '' : ' – ' + compactDay(last)}
+                  </small>
+                </div>
+                <div>
+                  {scheduled.length ? (
+                    scheduled.map(({ article, time }) => (
+                      <div className={css['calendar-card']} key={article.id}>
+                        <small>
+                          {Number(time.slice(8, 10))} 日 {time.slice(11)}
+                        </small>
+                        <Button
+                          className={css['record-button']}
+                          onClick={() => openArticle(article.id)}
+                        >
+                          {article.title}
+                        </Button>
+                        <span className={css.actions}>
+                          <PublicationTag state={article.publication.state} />
+                          <PublicationLinks publication={article.publication} />
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className={css.empty}>这周没有排期</p>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+      </div>
     </>
   );
 }
@@ -375,6 +437,7 @@ function ArticleDetail({
   imageRun,
   aiEnabled,
   aiStatus,
+  pendingBodyHeight,
 }: {
   article: BrandMediaArticle;
   panel: EmployeePluginPanel;
@@ -393,8 +456,27 @@ function ArticleDetail({
   imageRun: BrandMediaAiRun | undefined;
   aiEnabled: boolean;
   aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
+  pendingBodyHeight?: number;
 }) {
-  const body = useBrandMediaAsset(client, article.body, access);
+  const { objectId, checksum } = article.body ?? {};
+  const { denied, epoch } = article.body
+    ? access.snapshot(article.body)
+    : { denied: false, epoch: 0 };
+  const { read } = access;
+  const loadBody = useCallback(
+    async (signal: AbortSignal) => {
+      if (!objectId || !checksum || denied) return null;
+      const file = { objectId, checksum };
+      return read(file, epoch, async () => {
+        await client.fileInfo(file, signal);
+        return client.previewFile(objectId, undefined, signal);
+      });
+    },
+    [checksum, client, denied, epoch, objectId, read],
+  );
+  const bodyResult = useRead(loadBody, panel.returnToChat, panel.signal);
+  const body = bodyResult?.data;
+  const bodyPending = Boolean(objectId && !denied && !bodyResult);
   const [copied, setCopied] = useState(false);
   const [rewriting, setRewriting] = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -464,7 +546,7 @@ function ArticleDetail({
   }
   return (
     <article className={css['article-detail']}>
-      <div className={css['detail-actions']}>
+      <div className={css['detail-actions']} data-brand-media-detail-actions>
         <Button
           className={css['mobile-back']}
           size="sm"
@@ -494,12 +576,20 @@ function ArticleDetail({
           )}
         </span>
       </div>
-      <div className={css['article-body']}>
+      <div
+        className={css['article-body']}
+        data-brand-media-article-body
+        style={{ minBlockSize: bodyPending ? pendingBodyHeight : undefined }}
+      >
         <h2 ref={title} tabIndex={-1}>
           {article.title}
         </h2>
         {body?.kind === 'text' ? (
           <p>{body.text}</p>
+        ) : bodyPending ? (
+          <p role="status" className={css['article-read-status']}>
+            <TextShimmer active>正在读取正文…</TextShimmer>
+          </p>
         ) : (
           <p>{article.body ? '可在下方打开稿件正文。' : '还没有正文。'}</p>
         )}
@@ -767,6 +857,7 @@ function BrandMediaWorkspaceContent({
   const [month, setMonth] = useState(initialMonth);
   const [filter, setFilter] = useState<(typeof filters)[number]>('all');
   const [cursor, setCursor] = useState<Cursor>();
+  const tabCursors = useRef<Partial<Record<Tab, Cursor>>>({});
   type ArticleView = { id: string; lifetime: AbortController };
   const [visibleArticle, setVisibleArticle] = useState<ArticleView>();
   const [deniedArticle, setDeniedArticle] = useState<{
@@ -800,10 +891,9 @@ function BrandMediaWorkspaceContent({
     () => createEmployeeBrandMediaClient({ ...articlePanel, loginSessionId }),
     [articlePanel, loginSessionId],
   );
-  const [rewriteDraft, setRewriteDraft] = useState<{
-    articleId: string;
-    instructions: string;
-  }>();
+  const [rewriteDrafts, setRewriteDrafts] = useState<RewriteDrafts>(
+    () => new Map(),
+  );
   const [revision, setRevision] = useState<Record<BrandMediaReadGroup, number>>(
     {
       context: 0,
@@ -822,11 +912,78 @@ function BrandMediaWorkspaceContent({
   const [entered, setEntered] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const surface = useRef<HTMLElement>(null);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  const collectionRows = useRef<HTMLDivElement>(null);
+  const articleList = useRef<HTMLDivElement>(null);
+  const view: CollectionView = tab === 'articles' && selected ? 'article' : tab;
+  const cursorKey = JSON.stringify([
+    tab === 'articles' ? filter : null,
+    cursor ?? null,
+  ]);
+  const displayedCursorKey = useRef(cursorKey);
+  const [positions, setPositions] = useState<
+    Partial<Record<CollectionView, CollectionPosition>>
+  >({});
+  const lastView = useRef<CollectionView>(view);
   const composition = useBrandMediaComposition();
   const focusArticle = useRef<HTMLElement | null>(null);
   const pendingTopicFocus = useRef<string | undefined>(undefined);
   const inFlight = useRef(false);
   const topicFormId = useId();
+
+  const rememberPosition = useCallback(() => {
+    const scroller = scrollArea.current;
+    const rows = collectionRows.current;
+    if (!scroller || !rows) return;
+    const view = scroller.dataset.brandMediaView as CollectionView;
+    const geometry = {
+      cursorKey: displayedCursorKey.current,
+      scrollTop: scroller.scrollTop,
+      articleListTop: articleList.current?.scrollTop ?? 0,
+      height: scroller.scrollHeight,
+      bodyHeight: scroller
+        .querySelector('[data-brand-media-article-body]')
+        ?.getBoundingClientRect().height,
+      detailActionsHeight: scroller
+        .querySelector('[data-brand-media-detail-actions]')
+        ?.getBoundingClientRect().height,
+    };
+    // Capture geometry only. Pending views never render a prior read's records.
+    const sizes =
+      rows.dataset.readPending === 'false'
+        ? Array.from(rows.children, (row) => row.getBoundingClientRect().height)
+        : undefined;
+    const digits = articleList.current
+      ? Array.from(
+          articleList.current.querySelectorAll('[data-brand-media-count]'),
+          (node) => node.textContent?.length ?? 0,
+        )
+      : [];
+    setPositions((current) => ({
+      ...current,
+      [view]: {
+        ...geometry,
+        rows: sizes ?? current[view]?.rows,
+        countDigits: digits.length ? digits : current[view]?.countDigits,
+      },
+    }));
+  }, []);
+
+  useLayoutEffect(() => {
+    displayedCursorKey.current = cursorKey;
+    if (lastView.current === view) return;
+    lastView.current = view;
+    const position = positions[view];
+    const articles = positions.articles;
+    const samePage = position?.cursorKey === cursorKey;
+    if (scrollArea.current)
+      scrollArea.current.scrollTop =
+        view === 'article' || !samePage ? 0 : position.scrollTop;
+    if (articleList.current)
+      articleList.current.scrollTop =
+        (samePage ? position.articleListTop : undefined) ??
+        (articles?.cursorKey === cursorKey ? articles.articleListTop : 0);
+  }, [view, positions, cursorKey]);
 
   const refresh = useCallback(
     (
@@ -837,6 +994,7 @@ function BrandMediaWorkspaceContent({
         .invalidate(groups, articleIds)
         .then(() => {
           if (panel.signal.aborted || panel.queries?.signal.aborted) return;
+          rememberPosition();
           setRevision((current) => {
             const next = { ...current };
             for (const group of groups) {
@@ -855,7 +1013,7 @@ function BrandMediaWorkspaceContent({
             panel.returnToChat();
         });
     },
-    [reads, panel],
+    [reads, panel, rememberPosition],
   );
   const reload = useCallback(() => refresh(brandMediaReadGroups), [refresh]);
   const refreshAi = useCallback(
@@ -909,6 +1067,9 @@ function BrandMediaWorkspaceContent({
       // Retire this resource key before any retry can join an older request.
       refresh(['article'], new Set([visibleArticle.id]));
       setDeniedArticle({ view: visibleArticle, message: message(cause) });
+      setRewriteDrafts((current) =>
+        withoutRewriteDraft(current, visibleArticle.id),
+      );
       setOperation((current) =>
         current &&
         'article' in current &&
@@ -1055,23 +1216,34 @@ function BrandMediaWorkspaceContent({
   }, [operation, panel.signal, savedTopic, tab, collection]);
 
   function changeTab(next: Tab) {
+    rememberPosition();
+    tabCursors.current[tab] = cursor;
     setTab(next);
     setSelected(undefined);
-    setRewriteDraft(undefined);
-    setCursor(undefined);
+    setCursor(tabCursors.current[next]);
     setNotice('');
     setSavedTopic(undefined);
     pendingTopicFocus.current = undefined;
   }
 
   function openArticle(id: string, trigger?: HTMLElement) {
+    rememberPosition();
     if (trigger) focusArticle.current = trigger;
     if (tab !== 'articles') {
-      setCursor(undefined);
+      tabCursors.current[tab] = cursor;
+      setCursor(tabCursors.current.articles);
       setTab('articles');
     }
-    if (id !== selected) setRewriteDraft(undefined);
     setSelected(id);
+  }
+
+  function changeCursor(next?: Cursor) {
+    rememberPosition();
+    if (next !== cursor) {
+      if (scrollArea.current) scrollArea.current.scrollTop = 0;
+      if (articleList.current) articleList.current.scrollTop = 0;
+    }
+    setCursor(next);
   }
 
   function openOperation(next: Operation) {
@@ -1385,7 +1557,7 @@ function BrandMediaWorkspaceContent({
         panel.queries?.signal.throwIfAborted();
         pendingTopicFocus.current = result.topic.id;
         setSavedTopic(result.topic);
-        setCursor(undefined);
+        changeCursor();
         setRevision((value) => ({ ...value, topics: value.topics + 1 }));
       }
       setNotice(
@@ -1618,14 +1790,12 @@ function BrandMediaWorkspaceContent({
                   article &&
                   input.expectedRevision !== article.revision
                 ) {
-                  setRewriteDraft((current) =>
-                    current?.articleId === article.id &&
-                    current.instructions.trim()
+                  setRewriteDrafts((current) =>
+                    current.get(article.id)?.instructions.trim()
                       ? current
-                      : {
-                          articleId: article.id,
+                      : new Map(current).set(article.id, {
                           instructions: input.instructions,
-                        },
+                        }),
                   );
                   surface.current
                     ?.querySelector<HTMLElement>('[data-brand-media-rewrite]')
@@ -1665,14 +1835,13 @@ function BrandMediaWorkspaceContent({
     !context?.error &&
     !collection?.error &&
     (!context?.data || !list);
+  const collectionPending = !collection;
+  const articlePending = Boolean(selected && !detail && !deniedArticle);
+  const position =
+    positions[view] ?? (view === 'article' ? positions.articles : undefined);
 
   const content = (
-    <div
-      className={css['scroll-area']}
-      id={'brand-' + tab}
-      role="tabpanel"
-      aria-labelledby={'brand-' + tab + '-tab'}
-    >
+    <>
       {tab === 'topics' && (
         <div className={css['section-bar']}>
           <small>{topics ? topics.length + ' 个选题' : '选题'}</small>
@@ -1702,112 +1871,120 @@ function BrandMediaWorkspaceContent({
         </p>
       )}
       {!operation && error && <BrandMediaReadError message={error} />}
-      {!collection && (
-        <p className={css.empty} role="status">
-          <TextShimmer active>正在加载品牌自媒体…</TextShimmer>
-        </p>
-      )}
-      {list?.view === 'calendar' && (
+      {tab === 'calendar' && (
         <BrandCalendar
-          records={list.items}
+          records={list?.view === 'calendar' ? list.items : undefined}
           month={month}
           now={now}
           timezone={timezone}
-          setMonth={setMonth}
+          setMonth={(next) => {
+            if (month === next) return;
+            rememberPosition();
+            setMonth(next);
+          }}
           openArticle={openArticle}
+          rowsRef={collectionRows}
+          pendingRows={position?.rows}
+          pending={collectionPending}
         />
       )}
-      {tab === 'topics' && topics && (
-        <>
-          {topics.length ? (
-            topics.map((topic) => (
-              <article
-                key={topic.id}
-                aria-label={topic.candidate.title}
-                className={`${css['topic-row']} ${css['section-bar']}`}
-              >
-                <div>
-                  <strong>{topic.candidate.title}</strong>
-                  <p>{topic.candidate.summary}</p>
-                  {topic.sourceRunId === null && (
-                    <small>{platforms[topic.publicationPlatform]}</small>
-                  )}
-                </div>
-                <span className={css.actions}>
-                  {loginSessionId && (
+      {tab === 'topics' && (
+        <div ref={collectionRows} data-read-pending={collectionPending}>
+          {collectionPending && (
+            <CollectionPending rows={position?.rows}>
+              正在读取选题…
+            </CollectionPending>
+          )}
+          {topics &&
+            (topics.length ? (
+              topics.map((topic) => (
+                <article
+                  key={topic.id}
+                  aria-label={topic.candidate.title}
+                  className={`${css['topic-row']} ${css['section-bar']}`}
+                >
+                  <div>
+                    <strong>{topic.candidate.title}</strong>
+                    <p>{topic.candidate.summary}</p>
+                    {topic.sourceRunId === null && (
+                      <small>{platforms[topic.publicationPlatform]}</small>
+                    )}
+                  </div>
+                  <span className={css.actions}>
+                    {loginSessionId && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={ai.runs.some(
+                          (run) =>
+                            run.input.operation === 'draft' &&
+                            run.input.topicId === topic.id &&
+                            brandMediaAiActive(run),
+                        )}
+                        onClick={() =>
+                          openOperation({
+                            kind: 'ai',
+                            title: topic.candidate.title,
+                            savedReferences: topic.references,
+                            input: {
+                              operation: 'draft',
+                              topicId: topic.id,
+                              expectedRevision: topic.revision,
+                              instructions: '',
+                              requestId: crypto.randomUUID(),
+                            },
+                          })
+                        }
+                      >
+                        AI 撰稿
+                      </Button>
+                    )}
                     <Button
                       size="sm"
+                      data-brand-media-created-topic={
+                        savedTopic?.id === topic.id ? '' : undefined
+                      }
                       variant="outline"
-                      disabled={ai.runs.some(
-                        (run) =>
-                          run.input.operation === 'draft' &&
-                          run.input.topicId === topic.id &&
-                          brandMediaAiActive(run),
-                      )}
                       onClick={() =>
                         openOperation({
-                          kind: 'ai',
-                          title: topic.candidate.title,
-                          savedReferences: topic.references,
-                          input: {
-                            operation: 'draft',
-                            topicId: topic.id,
-                            expectedRevision: topic.revision,
-                            instructions: '',
-                            requestId: crypto.randomUUID(),
-                          },
+                          kind: 'topic',
+                          topic,
+                          requestId: crypto.randomUUID(),
                         })
                       }
                     >
-                      AI 撰稿
+                      创建稿件
                     </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    data-brand-media-created-topic={
-                      savedTopic?.id === topic.id ? '' : undefined
-                    }
-                    variant="outline"
-                    onClick={() =>
-                      openOperation({
-                        kind: 'topic',
-                        topic,
-                        requestId: crypto.randomUUID(),
-                      })
-                    }
-                  >
-                    创建稿件
-                  </Button>
-                </span>
-              </article>
-            ))
-          ) : (
-            <div className={`${css.empty} ${css['topic-empty']}`}>
-              <strong>还没有选题</strong>
-              {loginSessionId && (
-                <p>让 AI 起草一组选题，或保存你自己的想法。</p>
-              )}
-            </div>
-          )}
+                  </span>
+                </article>
+              ))
+            ) : (
+              <div className={`${css.empty} ${css['topic-empty']}`}>
+                <strong>还没有选题</strong>
+                {loginSessionId && (
+                  <p>让 AI 起草一组选题，或保存你自己的想法。</p>
+                )}
+              </div>
+            ))}
           {topicList?.nextCursor && (
             <Button
-              onClick={() => setCursor(topicList.nextCursor ?? undefined)}
+              onClick={() => changeCursor(topicList.nextCursor ?? undefined)}
             >
               下一页
             </Button>
           )}
-        </>
+        </div>
       )}
       {tab === 'topics' && cursor && (
-        <Button onClick={() => setCursor(undefined)}>返回第一页</Button>
+        <Button onClick={() => changeCursor()}>返回第一页</Button>
       )}
       {tab === 'articles' && (
         <div
           className={`${css['article-workspace']} ${selected ? css['has-detail'] : ''}`}
         >
-          <div className={css['article-list']}>
+          <div ref={articleList} className={css['article-list']}>
             <div className={`${css['section-bar']} ${css.channels}`}>
-              {filters.map((value) => {
+              {filters.map((value, index) => {
                 const counts = list?.view === 'articles' && list.counts;
                 const count =
                   counts &&
@@ -1822,78 +1999,111 @@ function BrandMediaWorkspaceContent({
                     aria-pressed={filter === value}
                     key={value}
                     onClick={() => {
+                      rememberPosition();
                       setFilter(value);
                       setCursor(undefined);
                       setSelected(undefined);
                     }}
                   >
                     {value === 'all' ? '全部' : names[value]}
-                    {typeof count === 'number' && ' ' + count}
+                    {typeof count === 'number' ? (
+                      <span
+                        className={css['filter-count']}
+                        data-brand-media-count
+                      >
+                        {count}
+                      </span>
+                    ) : position?.countDigits?.[index] ? (
+                      <span
+                        className={css['filter-count-placeholder']}
+                        data-brand-media-count
+                        aria-hidden="true"
+                      >
+                        {'0'.repeat(position.countDigits[index])}
+                      </span>
+                    ) : null}
                   </Button>
                 );
               })}
             </div>
-            {list?.view === 'articles' && (
-              <>
-                {list.items.length ? (
-                  list.items.map((item) => (
-                    <div
-                      className={css['article-row']}
-                      key={item.id}
-                      data-selected={selected === item.id}
-                    >
-                      <Button
-                        className={css['record-button']}
-                        aria-pressed={selected === item.id}
-                        onClick={(event) =>
-                          openArticle(item.id, event.currentTarget)
-                        }
+            <div ref={collectionRows} data-read-pending={collectionPending}>
+              {collectionPending && (
+                <CollectionPending rows={position?.rows}>
+                  正在读取文章…
+                </CollectionPending>
+              )}
+              {list?.view === 'articles' && (
+                <>
+                  {list.items.length ? (
+                    list.items.map((item) => (
+                      <div
+                        className={css['article-row']}
+                        key={item.id}
+                        data-selected={selected === item.id}
                       >
-                        {item.title}
-                      </Button>
-                      <PublicationTag state={item.publication.state} />
-                      <small>
-                        {new Intl.DateTimeFormat('zh-CN', {
-                          month: 'numeric',
-                          day: 'numeric',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          timeZone: timezone,
-                        }).format(
-                          new Date(
-                            item.publication.schedule?.plannedAt ??
-                              item.updatedAt,
-                          ),
-                        )}
-                      </small>
-                    </div>
-                  ))
-                ) : (
-                  <p className={css.empty}>还没有文章。</p>
-                )}
-                {cursor && (
-                  <Button onClick={() => setCursor(undefined)}>
-                    返回第一页
-                  </Button>
-                )}
-                {list.nextCursor && (
-                  <Button
-                    onClick={() => setCursor(list.nextCursor ?? undefined)}
-                  >
-                    下一页
-                  </Button>
-                )}
-              </>
-            )}
+                        <Button
+                          className={css['record-button']}
+                          aria-pressed={selected === item.id}
+                          onClick={(event) =>
+                            openArticle(item.id, event.currentTarget)
+                          }
+                        >
+                          {item.title}
+                        </Button>
+                        <PublicationTag state={item.publication.state} />
+                        <small>
+                          {new Intl.DateTimeFormat('zh-CN', {
+                            month: 'numeric',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            timeZone: timezone,
+                          }).format(
+                            new Date(
+                              item.publication.schedule?.plannedAt ??
+                                item.updatedAt,
+                            ),
+                          )}
+                        </small>
+                      </div>
+                    ))
+                  ) : (
+                    <p className={css.empty}>还没有文章。</p>
+                  )}
+                  {cursor && (
+                    <Button onClick={() => changeCursor()}>返回第一页</Button>
+                  )}
+                  {list.nextCursor && (
+                    <Button
+                      onClick={() => changeCursor(list.nextCursor ?? undefined)}
+                    >
+                      下一页
+                    </Button>
+                  )}
+                </>
+              )}
+            </div>
           </div>
           {selected && !article && (
-            <div className={css.empty}>
-              <Button
-                className={css['mobile-back']}
-                onClick={() => setSelected(undefined)}
+            <div className={css['article-detail']}>
+              <div
+                className={css['detail-actions']}
+                data-brand-media-detail-actions
+                style={{
+                  minBlockSize: articlePending
+                    ? position?.detailActionsHeight
+                    : undefined,
+                }}
               >
-                文章库
-              </Button>
+                <Button
+                  size="sm"
+                  icon={<IconChevronLeftOutlineRegular size={16} />}
+                  className={css['mobile-back']}
+                  onClick={() => setSelected(undefined)}
+                >
+                  文章库
+                </Button>
+              </div>
               {deniedArticle && deniedArticle.view === visibleArticle ? (
                 <BrandMediaReadError
                   message={deniedArticle.message}
@@ -1902,15 +2112,33 @@ function BrandMediaWorkspaceContent({
               ) : detail?.error ? (
                 <BrandMediaReadError message={detail.error} retry={reload} />
               ) : (
-                <p role="status">
-                  <TextShimmer active>正在读取稿件…</TextShimmer>
-                </p>
+                <>
+                  <div
+                    className={css['article-body']}
+                    data-brand-media-article-body
+                    style={{ minBlockSize: position?.bodyHeight }}
+                  >
+                    <p role="status" className={css['article-read-status']}>
+                      <TextShimmer active>正在读取稿件…</TextShimmer>
+                    </p>
+                  </div>
+                  {position?.bodyHeight !== undefined && (
+                    <div
+                      className={css['pending-row']}
+                      data-brand-media-detail-placeholder
+                      aria-hidden="true"
+                    >
+                      <span />
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
           {article && (
             <ArticleDetail
               key={article.id}
+              pendingBodyHeight={position?.bodyHeight}
               article={article}
               client={articleClient}
               panel={articlePanel}
@@ -1923,16 +2151,16 @@ function BrandMediaWorkspaceContent({
               aiStatus={(run) => aiStatus(run, true)}
               articleReceipts={articleReceipts}
               imageRun={imageRun}
-              instructions={
-                rewriteDraft?.articleId === article.id
-                  ? rewriteDraft.instructions
-                  : ''
-              }
+              instructions={rewriteDrafts.get(article.id)?.instructions ?? ''}
               setInstructions={(instructions) =>
-                setRewriteDraft({ articleId: article.id, instructions })
+                setRewriteDrafts((current) =>
+                  instructions
+                    ? new Map(current).set(article.id, { instructions })
+                    : withoutRewriteDraft(current, article.id),
+                )
               }
               rewrite={async (instructions) => {
-                const submitted = rewriteDraft;
+                const submitted = rewriteDrafts.get(article.id);
                 const accepted = await ai.start({
                   operation: 'rewrite',
                   articleId: article.id,
@@ -1941,8 +2169,10 @@ function BrandMediaWorkspaceContent({
                   requestId: crypto.randomUUID(),
                 });
                 if (accepted)
-                  setRewriteDraft((current) =>
-                    current === submitted ? undefined : current,
+                  setRewriteDrafts((current) =>
+                    current.get(article.id) === submitted
+                      ? withoutRewriteDraft(current, article.id)
+                      : current,
                   );
               }}
               addImage={() =>
@@ -1960,7 +2190,6 @@ function BrandMediaWorkspaceContent({
               }
               onBack={() => {
                 setSelected(undefined);
-                setRewriteDraft(undefined);
                 requestAnimationFrame(() => {
                   const previous = focusArticle.current;
                   (previous?.isConnected
@@ -1992,7 +2221,7 @@ function BrandMediaWorkspaceContent({
           )}
         </div>
       )}
-    </div>
+    </>
   );
 
   return (
@@ -2022,7 +2251,30 @@ function BrandMediaWorkspaceContent({
         onBack={() => panel.returnToChat()}
         onHelp={opening ? undefined : () => openOperation({ kind: 'help' })}
       />
-      {opening ? <BrandMediaLoading /> : content}
+      {opening ? (
+        <BrandMediaLoading />
+      ) : (
+        <div
+          ref={scrollArea}
+          className={css['scroll-area']}
+          data-brand-media-tab={tab}
+          data-brand-media-view={view}
+          id={'brand-' + tab}
+          role="tabpanel"
+          aria-labelledby={'brand-' + tab + '-tab'}
+        >
+          <div
+            style={{
+              minBlockSize:
+                collectionPending || articlePending
+                  ? position?.height
+                  : undefined,
+            }}
+          >
+            {content}
+          </div>
+        </div>
+      )}
       {operation && (
         <BrandMediaDialog
           busy={busy}

@@ -1,9 +1,5 @@
 .panel,
 .dialog {
-  --memory-field: rgb(245, 246, 247);
-  --memory-focus: rgb(65, 118, 230);
-  --memory-avatar-bg: #e5f0ff;
-  --memory-avatar-ink: #1e40af;
   --memory-active: #2e9657;
   --memory-pending: #d29b26;
   --memory-danger: rgb(185, 28, 28);
@@ -12,10 +8,6 @@
 }
 :global(body[data-ds-dark-theme]) .panel,
 :global(body[data-ds-dark-theme]) .dialog {
-  --memory-field: rgb(53, 54, 56);
-  --memory-focus: rgb(183, 200, 254);
-  --memory-avatar-bg: #263951;
-  --memory-avatar-ink: #a0c0f7;
   --memory-active: #6ab78b;
   --memory-pending: #ddae4e;
   --memory-danger: rgb(254, 202, 202);
@@ -48,10 +40,9 @@
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: var(--memory-avatar-bg);
-  color: var(--memory-avatar-ink);
   font-size: 13px;
   font-weight: 600;
+  line-height: inherit;
 }
 .heading {
   display: flex;
@@ -236,6 +227,8 @@
   color: var(--ar-danger);
 }
 .message button {
+  /* Center the 28px button target on the surrounding 22px text line. */
+  margin-block: -3px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -286,8 +279,6 @@
   line-height: 18px;
 }
 .close {
-  width: 32px;
-  height: 32px;
   margin: -4px -8px -4px auto;
 }
 .close:hover {
@@ -359,33 +350,41 @@
   gap: 8px;
   margin-bottom: 20px;
 }
-.field > span {
+.field > span:first-child {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
+  font: var(--ar-font-label);
 }
-.field > span > span:last-child {
+.field > span:first-child > span:last-child {
   color: var(--ar-text-tertiary, var(--ar-text-secondary));
-  font-size: 12px;
-  font-weight: 400;
+  font: var(--ar-font-caption);
 }
-.field input,
+.field .summaryInput,
 .field textarea {
+  box-sizing: border-box;
   width: 100%;
   border: 1px solid var(--ar-border);
-  border-radius: 8px;
-  background: var(--memory-field);
-  padding: 10px 12px;
+  border-radius: var(--ar-radius-md);
+  background: var(--ar-surface-raised);
   color: inherit;
   font: var(--ar-font-body);
 }
-.field input:focus,
+.field .summaryInput {
+  height: auto;
+  padding: var(--ar-space-2) var(--ar-space-3);
+}
+.field .summaryInput:focus-within {
+  border-color: var(--dsw-alias-state-business-primary);
+}
 .field textarea:focus {
   border-color: var(--dsw-alias-state-business-primary);
   outline: none;
+}
+@media (forced-colors: active) {
+  .field textarea:focus-visible {
+    outline: 2px solid var(--ar-focus-ring);
+  }
 }
 .field textarea {
   height: 144px;

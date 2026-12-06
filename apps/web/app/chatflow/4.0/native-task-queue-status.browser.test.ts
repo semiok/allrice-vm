@@ -175,6 +175,65 @@ suite('A4 queue display with the real hook and native button', () => {
         }
       });
     }
+  it('keeps an uncertain cancellation visible through a failed and recovered read', async () => {
+    const page = await browser.newPage();
+    await page.clock.install();
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const task = {
+      id: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: ids.thread,
+      source: 'prompt',
+      state: 'queued',
+      enqueuedAt: '2026-11-30T00:00:00.000Z',
+    };
+    let readState = 'queued';
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', (route) => {
+        if (route.request().method() === 'DELETE') {
+          readState = 'failed';
+          return route.fulfill({ status: 503, json: {} });
+        }
+        if (readState === 'failed')
+          return route.fulfill({ status: 503, json: {} });
+        return route.fulfill({
+          json: {
+            activeLimit: 4,
+            tasks: readState === 'queued' ? [task] : [],
+            nextCursor: null,
+          },
+        });
+      });
+      await page.goto(origin + '/?' + new URLSearchParams(ids));
+      const queue = page.getByRole('group', { name: '任务队列' });
+      const failedRead = page.waitForResponse(
+        (response) =>
+          response.url().includes('/native-task-queue') &&
+          response.request().method() === 'GET' &&
+          response.status() === 503,
+      );
+      await queue.getByRole('button', { name: '取消', exact: true }).click();
+      await failedRead;
+      const uncertain = queue
+        .getByRole('alert')
+        .getByText('暂时无法确认任务是否取消。');
+      await uncertain.waitFor();
+      await queue.getByRole('button', { name: '重试' }).waitFor();
+      readState = 'empty';
+      await queue.getByRole('button', { name: '重试' }).click();
+      await queue.getByRole('list').waitFor({ state: 'detached' });
+      expect(await uncertain.isVisible()).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each([403, 404])(
     'discards older paginated results after DELETE discovers revocation (%i)',
     async (status) => {
@@ -273,9 +332,13 @@ suite('A4 queue display with the real hook and native button', () => {
         await (await stale).finished();
         if (status === 404)
           await queue
-            .getByRole('alert')
-            .getByText('暂时无法读取任务队列。')
+            .getByRole('status')
+            .getByText('任务队列读取失败')
             .waitFor();
+        else
+          expect(
+            await queue.getByRole('button', { name: '重试' }).count(),
+          ).toBe(0);
         expect(await removed.count()).toBe(0);
         expect(await queue.getByRole('listitem').count()).toBe(
           status === 403 ? 0 : 1,

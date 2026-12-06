@@ -310,6 +310,50 @@ suite('R3 preintegration through the installed workbench', () => {
           name: file.fileName,
           exact: true,
         });
+        const heldFiles = Promise.withResolvers<void>();
+        const fileQueryStarted = Promise.withResolvers<void>();
+        const isMentionRead = (url: URL) =>
+          url.pathname.endsWith('/deliverables') &&
+          url.searchParams.get('mention') === '1';
+        await page.route(isMentionRead, async (route) => {
+          fileQueryStarted.resolve();
+          await heldFiles.promise;
+          await route.fallback();
+        });
+        await editor.click();
+        await page.keyboard.insertText('@');
+        const history = menu
+          .getByRole('option', { name: '新建对话', exact: true })
+          .first();
+        try {
+          await fileQueryStarted.promise;
+          await folder.waitFor();
+          await history.hover();
+          expect(await output.count()).toBe(0);
+          expect(await history.getAttribute('aria-selected')).toBe('true');
+          await shot('slow-file-ready-history');
+        } finally {
+          heldFiles.resolve();
+        }
+        await output.waitFor();
+        expect(await history.getAttribute('aria-selected')).toBe('true');
+        await page.unroute(isMentionRead);
+        await editor.press('Enter');
+        await editor.getByText('新建对话', { exact: true }).waitFor();
+        await editor.press('ControlOrMeta+a');
+        await editor.press('Backspace');
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              window.__allriceSettingsWorkbench!.references(),
+            ),
+          )
+          .toEqual([]);
+        await expect
+          .poll(async () => (await editor.innerText()).trim())
+          .toBe('');
+        await menu.waitFor({ state: 'hidden' });
+        // The native editor can lose focus when the final reference is removed.
         await editor.click();
         await page.keyboard.insertText('@');
         await output.waitFor();

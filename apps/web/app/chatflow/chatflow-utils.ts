@@ -10,6 +10,10 @@ type ErrorBody = {
   error?: { code?: unknown; message?: unknown };
 } | null;
 
+export function requireChatflowSignIn() {
+  window.location.assign('/login?next=/chatflow');
+}
+
 /**
  * Parse a JSON API response. Failures throw plain words for the person; only a
  * response that says it has no content (204/205) resolves to null. `read`
@@ -21,8 +25,7 @@ export async function readJson<T>(
   options: { read?: boolean; onAuthenticationRequired?: () => void } = {},
 ): Promise<T> {
   if (response.status === 401) {
-    if (options.onAuthenticationRequired) options.onAuthenticationRequired();
-    else window.location.assign('/login?next=/chatflow');
+    (options.onAuthenticationRequired ?? requireChatflowSignIn)();
     throw new Error(requestFailureMessage({ status: 401 }));
   }
   if (response.ok && [204, 205].includes(response.status)) return null as T;

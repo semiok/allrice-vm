@@ -27,16 +27,17 @@ export const DialogContent = forwardRef<
   ComponentPropsWithoutRef<typeof BaseDialog.Popup> & {
     size?: 'compact' | 'default' | 'confirm' | 'wide';
     container?: PortalContainer;
+    backdrop?: 'soft';
   }
 >(function DialogContent(
-  { size = 'default', container, className, children, ...props },
+  { size = 'default', container, backdrop, className, children, ...props },
   ref,
 ) {
   const inherited = useContext(PortalContext);
   const target = container ?? inherited;
   return (
     <BaseDialog.Portal container={target}>
-      <BaseDialog.Backdrop className={styles.backdrop} />
+      <BaseDialog.Backdrop className={styles.backdrop} data-tone={backdrop} />
       <BaseDialog.Popup
         {...props}
         ref={ref}

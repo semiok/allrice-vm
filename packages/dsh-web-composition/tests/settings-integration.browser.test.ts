@@ -834,18 +834,11 @@ suite('production settings owner in the installed rc.2 workbench', () => {
           );
         }, value);
       }
-      await publishDirectory(directory);
       const schedule = sidebar.getByRole('button', {
         name: '自动化任务',
         exact: true,
       });
-      await schedule.click();
-      await conversation.waitFor({ state: 'hidden' });
       const taskManager = page.getByTestId('task-manager-page');
-      await taskManager
-        .getByText('侧栏定时任务', { exact: true })
-        .first()
-        .waitFor();
       const createTask = taskManager.getByRole('button', {
         name: '新建',
         exact: true,
@@ -861,6 +854,54 @@ suite('production settings owner in the installed rc.2 workbench', () => {
           };
           fixture.__allriceSettingsWorkbench.setTheme(theme);
         }, mode);
+      const directoryRead = Promise.withResolvers<void>();
+      let directoryReads = 0;
+      const scheduleCatalog = '**/api/schedule/catalog';
+      await page.route(scheduleCatalog, async (route) => {
+        directoryReads++;
+        await directoryRead.promise;
+        await route.continue();
+      });
+      try {
+        await schedule.click();
+        await conversation.waitFor({ state: 'hidden' });
+        // The native subscription and the broader manager read start on mount.
+        // New must join the latter, even when the button is pressed twice.
+        await expect.poll(() => directoryReads).toBe(2);
+        await createTask.click();
+        const reading = taskManager
+          .getByRole('button', {
+            name: '正在读取员工…',
+            exact: true,
+          })
+          .first();
+        await reading.waitFor();
+        await reading.click();
+        expect(await employeePicker.count()).toBe(0);
+        for (const mode of ['light', 'dark'] as const) {
+          await setTheme(mode);
+          await settle(page);
+          await page.screenshot({
+            path: join(
+              target,
+              'automation-reading-employees-1440-' + mode + '.png',
+            ),
+            animations: 'disabled',
+          });
+        }
+        expect(directoryReads).toBe(2);
+        await publishDirectory(directory);
+      } finally {
+        directoryRead.resolve();
+      }
+      await employeePicker.waitFor();
+      await page.keyboard.press('Escape');
+      await employeePicker.waitFor({ state: 'hidden' });
+      await page.unroute(scheduleCatalog);
+      await taskManager
+        .getByText('侧栏定时任务', { exact: true })
+        .first()
+        .waitFor();
       for (const mode of ['light', 'dark'] as const) {
         await setTheme(mode);
         for (const width of [1440, 390]) {

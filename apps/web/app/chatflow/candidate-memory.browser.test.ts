@@ -1708,7 +1708,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
       expect((await detail(original.id, instanceId)).summary).toBe(
         '另一窗口已更新',
       );
-      await form.getByRole('button', { name: '取消', exact: true }).click();
+      await form.getByRole('button', { name: '放弃编辑', exact: true }).click();
       await card(ui.page, original.id).locator('button').click();
       await ui.page
         .getByRole('dialog')
@@ -2310,9 +2310,29 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         await dialog()
           .getByRole('button', { name: '修改', exact: true })
           .click();
+        const summaryInput = dialog().getByRole('textbox', { name: /一句话/ });
+        await summaryInput.focus();
+        const focusedBorder = await summaryInput.evaluate((input) => {
+          const style = getComputedStyle(input);
+          return {
+            innerWidth: style.borderTopWidth,
+            innerOutline: style.outlineStyle,
+            outerColor: getComputedStyle(input.parentElement!).borderTopColor,
+          };
+        });
+        expect(focusedBorder.innerWidth).toBe('0px');
+        expect(focusedBorder.innerOutline).toBe('none');
         await shot('edit-active');
         await dialog()
-          .getByRole('button', { name: '取消', exact: true })
+          .getByRole('textbox', { name: /详细说明/ })
+          .focus();
+        expect(focusedBorder.outerColor).not.toBe(
+          await summaryInput.evaluate(
+            (input) => getComputedStyle(input.parentElement!).borderTopColor,
+          ),
+        );
+        await dialog()
+          .getByRole('button', { name: '放弃编辑', exact: true })
           .click();
         await card(ui.page, active[0]!.id).locator('button').click();
         await dialog().getByText('没有详细说明', { exact: true }).waitFor();
@@ -2336,7 +2356,8 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         await pendingDelete.click();
         await shot('delete-pending');
         expect(httpWrites.length).toBe(before);
-        await deletion(ui.page)
+        await dialog()
+          .filter({ hasText: '确认删除这条记忆？' })
           .getByRole('button', { name: '取消', exact: true })
           .click();
         expect(
@@ -2354,7 +2375,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
             .isEnabled(),
         ).toBe(true);
         await dialog()
-          .getByRole('button', { name: '取消', exact: true })
+          .getByRole('button', { name: '放弃编辑', exact: true })
           .click();
         const rowDelete = card(ui.page, pending[2]!.id).getByRole('button', {
           name: /^删除/,
@@ -2363,7 +2384,8 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         await rowDelete.click();
         await shot('delete-row');
         expect(httpWrites.length).toBe(before);
-        await deletion(ui.page)
+        await dialog()
+          .filter({ hasText: '确认删除这条记忆？' })
           .locator('..')
           .locator(':scope > [aria-hidden="true"]')
           .click({ position: { x: 4, y: 4 } });
@@ -2440,7 +2462,9 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
             .getByRole('button', { name: '保存', exact: true })
             .isDisabled(),
         ).toBe(true);
-        await form.getByRole('button', { name: '取消', exact: true }).click();
+        await form
+          .getByRole('button', { name: '放弃编辑', exact: true })
+          .click();
         expect(
           await manager
             .getByRole('region', { name: '生效中', exact: true })
@@ -2475,7 +2499,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         ).toBe(true);
         await shot('full-edit-pending');
         await dialog()
-          .getByRole('button', { name: '取消', exact: true })
+          .getByRole('button', { name: '放弃编辑', exact: true })
           .click();
         await card(ui.page, active[1]!.id).locator('button').click();
         await dialog()
@@ -2500,7 +2524,8 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         await dialog()
           .getByRole('button', { name: '删除', exact: true })
           .click();
-        await deletion(ui.page)
+        await dialog()
+          .filter({ hasText: '确认删除这条记忆？' })
           .getByRole('button', { name: '删除', exact: true })
           .click();
         await expect.poll(() => ui.page.getByRole('dialog').count()).toBe(0);

@@ -695,7 +695,13 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             creation.abandoned!.resolve('reference-a');
             await creation.abandoned!.promise;
           });
-          expect(await editor(a.nativeSessionId).isVisible()).toBe(true);
+          const pendingComposer = page.locator(
+            `[data-conversation-session="${a.nativeSessionId}"] [data-composer-input]`,
+          );
+          await pendingComposer.waitFor();
+          expect(await pendingComposer.getAttribute('aria-disabled')).toBe(
+            'true',
+          );
           expect(await editor(a.referenceNativeSessionId).isVisible()).toBe(
             false,
           );
@@ -4070,10 +4076,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               model: 'gpt-6.1-sol',
             },
           });
-          const editor = (native: { nativeSessionId: string }) =>
+          const composer = (native: { nativeSessionId: string }) =>
             page.locator(
-              `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+              `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input]`,
             );
+          const editor = (native: { nativeSessionId: string }) =>
+            composer(native).and(page.locator('[contenteditable="true"]'));
           const employeeHeader = (name: RegExp) =>
             page.getByRole('treeitem', { name });
           const sessionRow = (id: string) =>
@@ -5221,11 +5229,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await employeeTab.click();
             const currentSwitch = subagentSwitch('产品策划');
             await currentSwitch.waitFor();
-            const [currentRow, peerRow] = await Promise.all(
-              ['产品策划', '数据分析'].map((name) =>
-                employeeRow(name).boundingBox(),
-              ),
-            );
+            const [currentRow, peerRow] = await employeeRow('产品策划')
+              .or(employeeRow('数据分析'))
+              .evaluateAll((rows) =>
+                rows.map((row) => {
+                  const { x, y } = row.getBoundingClientRect();
+                  return { x, y };
+                }),
+              );
             expect(currentRow!.y).toBe(peerRow!.y);
             expect(currentRow!.x).not.toBe(peerRow!.x);
             expect(await currentSwitch.getAttribute('aria-checked')).toBe(
@@ -7514,7 +7525,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await detail
                       .getByText('暂时无法打开品牌自媒体，请重试。')
                       .waitFor();
-                    expect(await editor(roots[1]!).isVisible()).toBe(false);
+                    expect(await composer(roots[1]!).isVisible()).toBe(false);
                     await closeDetails('数据分析');
                   } else if (invalidate === 'return-from-shell') {
                     const back = brandOpening.getByRole('button', {
@@ -7742,7 +7753,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         expect(result).toBe('Session unavailable');
                       }
                       expect(requests, invalidate).toBe(1);
-                      expect(await editor(roots[0]!).isVisible()).toBe(false);
+                      expect(await composer(roots[0]!).isVisible()).toBe(false);
                     } finally {
                       deliver.resolve();
                       await page.unroute(selectUrl, deny);
@@ -7852,8 +7863,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         await page
                           .getByText('当前会话不可用。', { exact: true })
                           .waitFor();
-                        expect(await editor(roots[0]!).isVisible()).toBe(false);
-                        expect(await editor(roots[1]!).isVisible()).toBe(false);
+                        expect(await composer(roots[0]!).isVisible()).toBe(
+                          false,
+                        );
+                        expect(await composer(roots[1]!).isVisible()).toBe(
+                          false,
+                        );
                       }
                       expect(page.url()).toBe(pendingAddress.href);
                       await page.evaluate(
@@ -8121,7 +8136,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     previousSelection.requested,
                   );
                   onlyOriginalHistory();
-                  await draft.waitFor();
+                  const pendingComposer = page.locator(
+                    `[data-conversation-session="${pendingB.nativeSessionId}"] [data-composer-input]`,
+                  );
+                  await pendingComposer.waitFor();
+                  expect(
+                    await pendingComposer.getAttribute('aria-disabled'),
+                  ).toBe('true');
                   await openDetails('数据分析');
                   if (outcome === 'preflight-back') {
                     const checks = await inventory();
@@ -8319,7 +8340,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       openingPanel.requested,
                     );
                     await waitForFocusedRoot(pendingB);
-                  } else expect(await editor(roots[0]!).isVisible()).toBe(true);
+                  } else {
+                    const retainedComposer = composer(roots[0]!);
+                    await retainedComposer.waitFor();
+                    expect(
+                      await retainedComposer.getAttribute('aria-disabled'),
+                    ).toBe('true');
+                  }
                   if (stage === 'new-native-navigation')
                     await page.evaluate(() =>
                       window.__a6Observed!.cancelNavigation(),
@@ -10459,7 +10486,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ),
             ).toBe(200);
             expect(page.url()).toBe(previousUrl);
-            expect(await editor(pendingB).isVisible()).toBe(true);
+            const pendingComposer = composer(pendingB);
+            await pendingComposer.waitFor();
+            expect(await pendingComposer.getAttribute('aria-disabled')).toBe(
+              'true',
+            );
             expect(await editor(created).count()).toBe(0);
             expect(
               await page.evaluate(() => window.__a6Observed?.inspect()),

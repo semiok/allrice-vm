@@ -1,7 +1,13 @@
 'use client';
 
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   EmployeeDetailsSchema,
   EmployeeInstanceSchema,
@@ -50,6 +56,10 @@ import { PersonalSceneReadPanel } from './personal-scene-reads';
 
 export { EmployeeReferencePreview } from './employee-details-modal';
 
+function authenticationFailed(cause: unknown) {
+  return cause instanceof Error && 'status' in cause && cause.status === 401;
+}
+
 interface EmployeeDetailsDialogProps {
   open: boolean;
   scopeId: string;
@@ -61,6 +71,7 @@ interface EmployeeDetailsDialogProps {
   onPrepare?: (text: string, instanceId: string) => void;
   onProfileUpdated?: (instance: EmployeeInstance) => void;
   onAuthenticationRequired?: () => void;
+  onProfileAuthenticationRequired?: () => void;
   onOpenMemory?: (instanceId: string) => void;
   onArchive?: (profile: EmployeeDetailsProfile) => void;
   organizationView?: { organizationId: string; userId: string };
@@ -142,6 +153,15 @@ function EmployeeDetailsReader(
       : undefined;
   const historicalCustom =
     result?.attempt === attempt ? result.historicalCustom : undefined;
+  const readDetails = useCallback(
+    (url: string, signal: AbortSignal) =>
+      workbenchJson(url, props.headers, { signal }).catch((cause: unknown) => {
+        if (!signal.aborted && authenticationFailed(cause))
+          props.onAuthenticationRequired?.();
+        throw cause;
+      }),
+    [props.headers, props.onAuthenticationRequired],
+  );
   useEffect(
     () => () => {
       editRead.current?.abort();
@@ -164,12 +184,11 @@ function EmployeeDetailsReader(
       setResult({ attempt, error: '这位 AI 员工暂不可用，请关闭后重新选择。' });
       return () => controller.abort();
     }
-    void workbenchJson(
+    void readDetails(
       props.organizationView
         ? `${organizationInstanceBase(props.organizationView, props.instanceId)}/content`
         : `/api/v1/employee-instances/${encodeURIComponent(props.instanceId)}/content?workspaceId=${encodeURIComponent(props.workspaceId)}`,
-      props.headers,
-      { signal: controller.signal, cache: 'no-store' },
+      controller.signal,
     )
       .then((value) => {
         const shared = props.organizationView
@@ -193,20 +212,19 @@ function EmployeeDetailsReader(
             data: next,
           });
       })
-      .catch(async () => {
+      .catch(async (cause: unknown) => {
         if (controller.signal.aborted) return;
         const error =
           '无法读取这位 AI 员工的当前详情，请重新打开或联系管理员核对配发。';
         setResult({ attempt, error });
-        if (props.organizationView) return;
+        if (props.organizationView || authenticationFailed(cause)) return;
         // Current content can be unavailable while the owner still has audit
         // access. This existing endpoint rechecks the real owner/history gate;
         // a navigation ID or old profile never grants read/edit authority.
         try {
-          const value = (await workbenchJson(
+          const value = (await readDetails(
             `/api/v1/employee-instances/${encodeURIComponent(props.instanceId!)}?workspaceId=${encodeURIComponent(props.workspaceId)}`,
-            props.headers,
-            { signal: controller.signal, cache: 'no-store' },
+            controller.signal,
           )) as { instance: unknown };
           const instance = EmployeeInstanceSchema.parse(value.instance);
           if (
@@ -229,7 +247,7 @@ function EmployeeDetailsReader(
     props.instanceId,
     props.employeeId,
     props.workspaceId,
-    props.headers,
+    readDetails,
     props.organizationView,
     sceneCatalog?.key,
     props.reuseSceneSnapshot,
@@ -241,10 +259,9 @@ function EmployeeDetailsReader(
     if (!sceneCatalog?.error || data || !props.instanceId || result?.error)
       return;
     const controller = new AbortController();
-    void workbenchJson(
+    void readDetails(
       `/api/v1/employee-instances/${encodeURIComponent(props.instanceId)}?workspaceId=${encodeURIComponent(props.workspaceId)}`,
-      props.headers,
-      { signal: controller.signal, cache: 'no-store' },
+      controller.signal,
     )
       .then((value) => {
         const instance = EmployeeInstanceSchema.parse(
@@ -272,7 +289,7 @@ function EmployeeDetailsReader(
     data,
     props.instanceId,
     props.workspaceId,
-    props.headers,
+    readDetails,
     attempt,
     result?.error,
   ]);
@@ -317,7 +334,9 @@ function EmployeeDetailsReader(
       );
       responseStatus = response.status;
       const value = await readJson<{ instance: unknown }>(response, {
-        onAuthenticationRequired: props.onAuthenticationRequired,
+        onAuthenticationRequired:
+          props.onProfileAuthenticationRequired ??
+          props.onAuthenticationRequired,
       });
       const instance = EmployeeInstanceSchema.parse(value.instance);
       if (
@@ -409,7 +428,9 @@ function EmployeeDetailsReader(
       responseStatus = response.status;
       confirmed = responseStatus >= 400 && responseStatus < 500;
       const value = await readJson<{ instance: unknown }>(response, {
-        onAuthenticationRequired: props.onAuthenticationRequired,
+        onAuthenticationRequired:
+          props.onProfileAuthenticationRequired ??
+          props.onAuthenticationRequired,
       });
       const instance = EmployeeInstanceSchema.parse(value.instance);
       if (
@@ -470,6 +491,7 @@ function EmployeeDetailsReader(
         instanceId={props.instanceId}
         workspaceId={props.workspaceId}
         headers={props.headers}
+        onAuthenticationRequired={props.onAuthenticationRequired}
       />
     ) : null;
   const capabilitiesLayer = props.capabilitiesOwner
@@ -595,6 +617,7 @@ function EmployeeDetailsReader(
                       instanceId={data.profile.instanceId}
                       headers={props.headers}
                       onOpen={props.onOpenMemory}
+                      onAuthenticationRequired={props.onAuthenticationRequired}
                     />
                   )
                 }

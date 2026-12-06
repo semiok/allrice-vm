@@ -1,6 +1,7 @@
 'use client';
 import { ReferenceLibrary } from './reference-library';
 import type { MemoryWriteStore } from '../../lib/memory/employee-memory-client';
+import { createEmployeeMemoryDraftDirectory } from '../../lib/memory/employee-memory-drafts';
 import {
   EmptyNativeSubagentDirectory,
   NativeSubagentDirectory,
@@ -175,6 +176,7 @@ import type { Attachment, Message, QueuedMessage } from './chatflow-types';
 import {
   employeeForSession,
   readJson,
+  requireChatflowSignIn,
   resizeComposerTextarea,
 } from './chatflow-utils';
 import { DeliverableVersionHistoryDialog } from './deliverable-version-history-dialog';
@@ -397,6 +399,17 @@ export function ChatFlowClient({
     workspace?.sessions.find((s) => s.id === activeId)?.archivedAt,
   );
   const settingsScope = `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}`;
+  const memoryDrafts = useMemo(
+    () => createEmployeeMemoryDraftDirectory(settingsScope),
+    [settingsScope],
+  );
+  useLayoutEffect(() => memoryDrafts.clear, [memoryDrafts]);
+  useLayoutEffect(() => {
+    if (workspace)
+      memoryDrafts.prune(
+        new Set(employeeChoices(workspace).map(employeeChoiceId)),
+      );
+  }, [workspace, memoryDrafts]);
   const unavailableReferenceRevisionIds =
     referenceFailure?.scope === settingsScope &&
     referenceFailure.sessionId === activeId
@@ -412,6 +425,7 @@ export function ChatFlowClient({
     selectedInstanceId,
     onChanged: (instance) => {
       if (!instance.archivedAt) registerEmployeeInstance(instance);
+      else memoryDrafts.forget(instance.id);
       void loadWorkspace().catch((cause: unknown) =>
         setError(cause instanceof Error ? cause.message : '员工详情更新失败'),
       );
@@ -472,6 +486,11 @@ export function ChatFlowClient({
       : undefined;
   const currentSettingsScope = useRef(settingsScope);
   currentSettingsScope.current = settingsScope;
+  const requireEmployeeSignIn = useCallback(() => {
+    if (currentSettingsScope.current !== settingsScope) return;
+    memoryDrafts.requireSignIn();
+    requireChatflowSignIn();
+  }, [memoryDrafts, settingsScope]);
   const imageScope = `${settingsScope}/${activeId}`;
   const messageImages = useMemo(
     () => ({
@@ -1924,6 +1943,7 @@ export function ChatFlowClient({
     viewerId: workspace?.viewerId,
     instanceId: sceneTarget ?? undefined,
     headers: tenantHeaders,
+    onAuthenticationRequired: memoryDrafts.requireSignIn,
   });
   const sceneGuard = useRef({
     key: sceneCatalog.key,
@@ -3306,8 +3326,9 @@ export function ChatFlowClient({
                     >
                       <InputStatusContext.Provider value={inputStatus}>
                         <ChatTranscript
-                          memoryScope={settingsScope}
+                          memoryScope={memoryDrafts.scopeId}
                           memoryWrites={memoryWrites.current}
+                          memoryAuthority={memoryDrafts}
                           onOpenReference={openReference}
                           onOpenReferenceCitation={openReferenceCitation}
                           onOpenAutomation={(id) => openAutomationTask({ id })}
@@ -3604,6 +3625,7 @@ export function ChatFlowClient({
                 (memoryInstanceId ?? activeEmployee?.instanceId) ? (
                 <WorkbenchExperiencePanel
                   memoryWrites={memoryWrites.current}
+                  memoryAuthority={memoryDrafts}
                   memoryRequest={{
                     instanceId: (memoryInstanceId ??
                       activeEmployee?.instanceId)!,
@@ -3876,6 +3898,8 @@ export function ChatFlowClient({
         onCreateScene={() => openEmployeeScene()}
         onPrepare={prepareEmployeeDraft}
         onProfileUpdated={registerEmployeeInstance}
+        onAuthenticationRequired={memoryDrafts.requireSignIn}
+        onProfileAuthenticationRequired={requireEmployeeSignIn}
         onOpenMemory={(instanceId) => {
           if (instanceId !== detailsAssignmentId) return;
           requestWorkbenchModule('experience', {

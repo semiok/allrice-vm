@@ -255,6 +255,40 @@
   gap: var(--ar-space-2);
 }
 
+.bindingControl {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+}
+
+.bindingControl .changeStatus:empty {
+  inline-size: 0;
+  min-inline-size: 0;
+}
+
+@media (max-width: 600px) {
+  .bindings li:has(> .bindingNote) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--ar-space-2);
+    row-gap: 0;
+  }
+
+  .bindings .bindingNote {
+    display: contents;
+  }
+
+  .bindings .bindingNote > .muted {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .bindings .bindingNote > .bindingControl {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
 .dialogHeading {
   display: flex;
   justify-content: space-between;
@@ -279,6 +313,45 @@
 
 .dialogContent > h3 {
   font: var(--ar-font-heading);
+}
+
+.pluginDetailTitle {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  font: var(--ar-font-title);
+}
+
+.pluginDetailTitle > svg {
+  flex: none;
+  color: var(--ar-text-secondary);
+}
+
+.pluginDetailSource {
+  margin-block-start: var(--ar-space-1);
+  font: var(--ar-font-caption);
+}
+
+.pluginDetailSummary {
+  font: var(--ar-font-body);
+}
+
+.pluginDetailGuide {
+  display: grid;
+  gap: var(--ar-space-2);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.pluginDetailGuide > p {
+  margin: 0;
+}
+
+.pluginDetailFooter {
+  box-sizing: border-box;
+  min-block-size: calc(
+    2 * var(--ar-space-5) + var(--ar-space-8) + var(--ar-space-1)
+  );
 }
 
 .workflowBody {
@@ -441,6 +514,38 @@
 .pickerGrid .pickerSwitch {
   flex: none;
   margin-inline-start: auto;
+}
+
+.pickerRows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pickerRows > li {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  min-block-size: var(--ar-space-10);
+  border-block-start: 1px solid var(--ar-border-subtle);
+  font: var(--ar-font-body);
+}
+
+.pickerRows .pickerSwitch {
+  flex: none;
+}
+
+.changeStatus {
+  flex: none;
+  min-inline-size: 5em;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+  text-align: end;
+  white-space: nowrap;
+}
+
+.changeStatus[data-failed] {
+  color: var(--ar-danger-text);
 }
 
 .personTop > :first-child {

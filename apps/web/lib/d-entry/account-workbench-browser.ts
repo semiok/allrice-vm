@@ -75,6 +75,8 @@ type ReleasedAssets = {
   bundles: z.infer<typeof publicProfileBundles>;
 };
 
+class TemporarySelectionFailure extends Error {}
+
 function sameSelection(a: DEntrySelectionInput, b: DEntrySelectionInput) {
   return (
     a.workspaceId === b.workspaceId &&
@@ -207,6 +209,12 @@ export function createAccountWorkbenchBrowser(
       headers,
       signal: active,
       body: JSON.stringify({ accountId, ...fields }),
+    }).catch((error: unknown) => {
+      if (path === 'select' && error instanceof TypeError && !active.aborted)
+        throw new TemporarySelectionFailure('Session unavailable', {
+          cause: error,
+        });
+      throw error;
     });
     active.throwIfAborted();
     return acceptAccountReply(reply, active);
@@ -451,8 +459,17 @@ export function createAccountWorkbenchBrowser(
           active,
         ),
       );
+      if (reply.status >= 500)
+        throw new TemporarySelectionFailure('Session unavailable');
       if (!reply.ok) throw Error('Session unavailable');
-      const receipt = accountSelectReceiptSchema.parse(await reply.json());
+      const body = await reply.json().catch((error: unknown) => {
+        if (error instanceof TypeError && !active.aborted)
+          throw new TemporarySelectionFailure('Session unavailable', {
+            cause: error,
+          });
+        throw error;
+      });
+      const receipt = accountSelectReceiptSchema.parse(body);
       active.throwIfAborted();
       const roots = receipt.directory.roots.filter(
         (root) => root.threadId === receipt.threadId,
@@ -657,7 +674,10 @@ export function createAccountWorkbenchBrowser(
     hostRoot = undefined;
     return selectThread(selection, options);
   };
-  function syncCatalogSelection(selection = catalogSelection) {
+  function syncCatalogSelection(
+    selection = catalogSelection,
+    retainViewOnTemporaryFailure = false,
+  ) {
     const expected = knownRoot(selection);
     if (
       catalogFocus &&
@@ -688,7 +708,14 @@ export function createAccountWorkbenchBrowser(
               sameSelection(pendingAddress.root.target, selection)
             )
               pendingAddress = undefined;
-            if (expected && expected === knownRoot(selection))
+            if (
+              expected &&
+              expected === knownRoot(selection) &&
+              !(
+                retainViewOnTemporaryFailure &&
+                error instanceof TemporarySelectionFailure
+              )
+            )
               focusFailures.forEach((listener) => listener(expected));
           }
         }
@@ -707,13 +734,24 @@ export function createAccountWorkbenchBrowser(
     return catalogFocus;
   }
 
-  function focusSelection(selection: DEntrySelectionInput) {
+  function focusSelection(
+    selection: DEntrySelectionInput,
+    options?: { retainViewOnTemporaryFailure?: true },
+  ) {
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
     if (!hostOwns(selection) || catalogFocus) {
-      const confirmation = waitForCatalogFocus(syncCatalogSelection());
-      void confirmation.catch(() => {});
-      return confirmation;
+      const retain = options?.retainViewOnTemporaryFailure;
+      const confirmation = waitForCatalogFocus(
+        syncCatalogSelection(selection, retain),
+      );
+      const observed = retain
+        ? confirmation.catch((error: unknown) => {
+            if (!(error instanceof TemporarySelectionFailure)) throw error;
+          })
+        : confirmation;
+      void observed.catch(() => {});
+      return observed;
     }
     publishSelectedAddress();
   }
@@ -1128,7 +1166,7 @@ export function createAccountWorkbenchBrowser(
         throw Error('Ant collaboration unavailable');
       return accountAntCollabViewStateSchema.parse(wire.result.value);
     },
-    onSelectionCommitted(selection, replace) {
+    onSelectionCommitted(selection, replace, options) {
       signal.throwIfAborted();
       const root = knownRoot(selection);
       if (!root) return Promise.reject(Error('Session unavailable'));
@@ -1136,7 +1174,7 @@ export function createAccountWorkbenchBrowser(
       const target = { workspaceId, employeeInstanceId, threadId };
       initialRestoration = false;
       pendingAddress = { root, replace };
-      return focusSelection(target);
+      return focusSelection(target, options);
     },
   };
 
@@ -1159,26 +1197,27 @@ export function createAccountWorkbenchBrowser(
       ...(manager ? [manager] : []),
     ]);
     const revision = ++scheduleRead;
-    const response = await request(
-      'rpc',
-      {
-        endpoint: 'schedule/catalog',
-        envelope: manager
-          ? JSON.stringify({
-              ...message,
-              payload: {
-                args: { ...message.payload.args, includeUnopened: true },
-              },
-            })
-          : envelope,
-      },
-      active,
-    );
-    if (!response.ok) {
-      if (revision === scheduleRead) publishScheduleDirectory(null);
-      return response;
-    }
     try {
+      const response = await request(
+        'rpc',
+        {
+          endpoint: 'schedule/catalog',
+          envelope: manager
+            ? JSON.stringify({
+                ...message,
+                payload: {
+                  args: { ...message.payload.args, includeUnopened: true },
+                },
+              })
+            : envelope,
+        },
+        active,
+      );
+      active.throwIfAborted();
+      if (!response.ok) {
+        if (revision === scheduleRead) publishScheduleDirectory(null);
+        return response;
+      }
       const result = await response.json();
       active.throwIfAborted();
       const { scheduleDirectory, ...native } = result;
@@ -1253,6 +1292,25 @@ export function createAccountWorkbenchBrowser(
           return Promise.resolve(new Response(null, { status: 403 }));
         if (endpoint.data === 'schedule/catalog')
           return readScheduleCatalog(init.body, init.signal);
+        if (endpoint.data === 'session/prompt') {
+          const root = knownRoot(catalogSelection);
+          // rc.2 restores the draft on rejection. Never buffer a prompt across
+          // a pending selection or send a detached draft from the old root.
+          if (openingThread || !root || root !== hostRoot)
+            return Promise.resolve(new Response(null, { status: 409 }));
+          try {
+            const envelope = dEntryNativeRequestEnvelope.parse(
+              JSON.parse(init.body),
+            );
+            const request = z
+              .object({ sessionId: z.string() })
+              .parse(envelope.payload.args.request);
+            if (request.sessionId !== root.target.nativeSessionId)
+              return Promise.resolve(new Response(null, { status: 409 }));
+          } catch {
+            return Promise.resolve(new Response(null, { status: 403 }));
+          }
+        }
         const fields = {
           endpoint: endpoint.data,
           envelope:

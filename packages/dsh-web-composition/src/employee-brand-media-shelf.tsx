@@ -15,7 +15,10 @@ import {
   employeePluginDirectoryChanged,
   employeePluginGrantChanged,
 } from './employee-plugin-carrier-http';
-import { useCurrentEmployeeIds } from './employee-vocational-controls';
+import {
+  useCurrentEmployeeIds,
+  type EmployeeBindingReceipt,
+} from './employee-vocational-controls';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
 import {
   vocationalSkillHeaders,
@@ -50,7 +53,7 @@ function deferRemaining(
     pending.set(change.employeeId, { change, remaining, attempted: false });
 }
 
-const receipt = z.object({
+const bindingReceiptSchema = z.object({
   binding: EmployeeModuleBindingSchema,
   replayed: z.boolean(),
 });
@@ -132,6 +135,7 @@ export function useVocationalBrandMedia({
     () => new Map(),
   );
   const latest = useRef(entries);
+  const confirmedToggles = useRef(new Map<string, boolean>());
   const reading = useRef<ReadonlySet<string>>(new Set());
   const [readPending, setReadPending] = useState(reading.current);
   const liveEmployees = useCurrentEmployeeIds(employees);
@@ -140,6 +144,8 @@ export function useVocationalBrandMedia({
     canWrite.current = canManage;
   }, [canManage]);
   useLayoutEffect(() => {
+    for (const id of confirmedToggles.current.keys())
+      if (!liveEmployees.current.has(id)) confirmedToggles.current.delete(id);
     for (const [id, pending] of pendingChanges) {
       if (liveEmployees.current.has(id)) continue;
       pendingChanges.delete(id);
@@ -175,15 +181,17 @@ export function useVocationalBrandMedia({
     const epoch = writeEpoch.current;
     for (const [id, client] of clients) {
       const before = latest.current.get(id);
-      const receive = (entry: Entry | null) => {
+      const receive = (entry: Entry | null, transient = false) => {
         if (signal.aborted || epoch !== writeEpoch.current) return;
         const current = latest.current.get(id);
         if (
           !entry ||
           current === before ||
           (entry.binding?.revision ?? 0) >= (current?.binding?.revision ?? 0)
-        )
+        ) {
           latest.current = new Map(latest.current).set(id, entry);
+          if (!transient) confirmedToggles.current.delete(id);
+        }
         const unread = new Set(reading.current);
         unread.delete(id);
         reading.current = unread;
@@ -201,15 +209,21 @@ export function useVocationalBrandMedia({
               : null,
           );
         },
-        () => receive(null),
+        (cause: unknown) =>
+          receive(
+            null,
+            cause instanceof TypeError ||
+              (cause instanceof BrandMediaRequestError &&
+                (cause.status === 408 || cause.status >= 500)),
+          ),
       );
     }
     return () => read.abort();
   }, [active, clients, scope, revision, refresh]);
 
-  const hasBinding = employees.some(
-    ({ id }) => !readPending.has(id) && !!entries.get(id)?.binding,
-  );
+  // Keep installed rows mounted during revalidation. Their revisions and
+  // entry actions still require a current authorized read.
+  const hasBinding = employees.some(({ id }) => !!entries.get(id)?.binding);
   const loading = employees.some(
     ({ id }) => readPending.has(id) || !entries.has(id),
   );
@@ -247,7 +261,10 @@ export function useVocationalBrandMedia({
       : latest.current.get(employeeId);
   }
 
-  async function commit(plans: readonly (readonly Change[])[]) {
+  async function commit(
+    plans: readonly (readonly Change[])[],
+    receipt?: EmployeeBindingReceipt,
+  ) {
     const signal = lifetime.current;
     if (
       !canWrite.current ||
@@ -303,7 +320,7 @@ export function useVocationalBrandMedia({
         attempted: true,
       });
       try {
-        const { binding } = receipt.parse(
+        const { binding } = bindingReceiptSchema.parse(
           revision === undefined
             ? await client.addFromPanel(requestId, signal)
             : await client.setEnabled(requestId, enabled, revision, signal),
@@ -334,6 +351,8 @@ export function useVocationalBrandMedia({
           enabled,
         });
         setEntries(latest.current);
+        confirmedToggles.current.set(employeeId, enabled);
+        receipt?.(employeeId);
         if (employeeId === scope.employeeInstanceId && scope.threadId)
           window.dispatchEvent(
             new Event(
@@ -473,7 +492,13 @@ export function useVocationalBrandMedia({
     choices: employees.map(({ id, name }) => ({
       id,
       label: name,
-      checked: isEnabled(entries.get(id)),
+      checked:
+        entries.get(id) === null
+          ? (confirmedToggles.current.get(id) ?? false)
+          : isEnabled(entries.get(id)),
+      reading: readPending.has(id) || !entries.has(id),
+      readFailed: entries.get(id) === null && !readPending.has(id),
+      unconfirmed: pendingChanges.get(id)?.attempted === true,
       disabled:
         readPending.has(id) ||
         pendingChanges.has(id) ||
@@ -492,6 +517,7 @@ export function useVocationalBrandMedia({
           isWritable(entries.get(id)),
       ),
     saving: saving || entryOpening,
+    reading: loading,
     opening: entryOpening,
     denied: false,
     requiresEmployees: true,
@@ -555,7 +581,7 @@ export function useVocationalBrandMedia({
           {active && loading && <StatusNotice>正在读取启用状态…</StatusNotice>}
         </>
       ) : undefined,
-    setEmployees(ids, enabled, expectedRevision) {
+    setEmployees(ids, enabled, expectedRevision, receipt) {
       if (!canManage || scopeSignal.aborted) return Promise.resolve(false);
       if (expectedRevision !== undefined) {
         const employeeId = ids[0];
@@ -573,7 +599,7 @@ export function useVocationalBrandMedia({
       }
       return ids.some((id) => pendingChanges.has(id) || reading.current.has(id))
         ? Promise.resolve(false)
-        : commit([plan(ids, () => enabled)]);
+        : commit([plan(ids, () => enabled)], receipt);
     },
     saveSelection(ids, expectedRevision) {
       if (fingerprint(latest.current) !== expectedRevision)

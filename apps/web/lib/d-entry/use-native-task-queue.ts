@@ -16,7 +16,9 @@ export type NativeTaskQueueScope = Readonly<{
 
 type Result = {
   view: DEntryTaskQueueView | null;
-  error: string | null;
+  error: { kind: 'cancel' | 'permission'; message: string } | null;
+  readFailed: boolean;
+  retrying: boolean;
   cancelling: string | null;
   loadingMore: boolean;
 };
@@ -24,12 +26,12 @@ type Result = {
 const empty: Result = {
   view: null,
   error: null,
+  readFailed: false,
+  retrying: false,
   cancelling: null,
   loadingMore: false,
 };
 const endpoint = '/api/v1/me/native-task-queue';
-const unavailable = '暂时无法读取任务队列。';
-const changed = '登录或权限已变化，请刷新工作台。';
 
 export function useNativeTaskQueue(
   scope: NativeTaskQueueScope | null,
@@ -58,6 +60,7 @@ export function useNativeTaskQueue(
     selection: typeof selection;
     cancel(id: string): Promise<void>;
     loadMore(): Promise<void>;
+    retryRead(): Promise<void>;
   } | null>(null);
   const [snapshot, setSnapshot] = useState<{
     selection: typeof selection;
@@ -89,7 +92,14 @@ export function useNativeTaskQueue(
       if (![401, 403, 409].includes(response.status)) return false;
       permitted = false;
       version++;
-      show({ view: null, error: changed });
+      show({
+        view: null,
+        readFailed: false,
+        error: {
+          kind: 'permission',
+          message: '登录或权限已变化，请刷新工作台。',
+        },
+      });
       return true;
     }
     async function readPage(after: string | null = null) {
@@ -102,7 +112,7 @@ export function useNativeTaskQueue(
         cache: 'no-store',
       });
       if (withdrawn(response)) return null;
-      if (!response.ok) throw Error(unavailable);
+      if (!response.ok) throw Error('queue_read_failed');
       return DEntryTaskQueueViewSchema.parse(await response.json());
     }
     function refresh() {
@@ -125,17 +135,32 @@ export function useNativeTaskQueue(
           if (permitted && requestVersion === version)
             show({
               view: { ...first, tasks, nextCursor },
-              // r1-exempt(own-text): Clear this hook's fixed queue-read error after recovery.
-              error: current.error === unavailable ? null : current.error,
+              readFailed: false,
             });
         } catch {
           if (permitted && requestVersion === version)
-            show({ error: unavailable });
+            show({ readFailed: true });
         } finally {
           pending = undefined;
         }
       })();
       return pending;
+    }
+    async function retryRead() {
+      if (
+        !permitted ||
+        signal.aborted ||
+        cancellation ||
+        current.retrying ||
+        !current.readFailed
+      )
+        return;
+      show({ retrying: true });
+      try {
+        await refresh();
+      } finally {
+        show({ retrying: false });
+      }
     }
     async function loadMore() {
       if (
@@ -196,11 +221,21 @@ export function useNativeTaskQueue(
           await response.json(),
         );
         if (!permitted || signal.aborted) return;
-        if (outcome === 'already_started')
-          show({ error: '任务已开始，无法从队列取消。' });
+        if (outcome === 'already_started') {
+          removeTask(id);
+          show({
+            error: { kind: 'cancel', message: '任务已开始，无法从队列取消。' },
+          });
+        }
         if (outcome === 'cancelled') removeTask(id);
       } catch {
-        if (permitted) show({ error: '暂时无法确认取消结果，请重试。' });
+        if (permitted)
+          show({
+            error: {
+              kind: 'cancel',
+              message: '暂时无法确认任务是否取消。',
+            },
+          });
       } finally {
         version++;
         cancellation = null;
@@ -224,7 +259,7 @@ export function useNativeTaskQueue(
     const visible = () => {
       if (document.visibilityState === 'visible') void poll();
     };
-    owner.current = { selection, cancel, loadMore };
+    owner.current = { selection, cancel, loadMore, retryRead };
     document.addEventListener('visibilitychange', visible, { signal });
     signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     void poll();
@@ -249,5 +284,10 @@ export function useNativeTaskQueue(
     if (active && active.selection === selection) await active.loadMore();
   }, [selection]);
 
-  return { ...result, cancel, loadMore };
+  const retryRead = useCallback(async () => {
+    const active = owner.current;
+    if (active && active.selection === selection) await active.retryRead();
+  }, [selection]);
+
+  return { ...result, cancel, loadMore, retryRead };
 }

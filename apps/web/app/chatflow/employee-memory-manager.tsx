@@ -6,12 +6,15 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
 } from 'react';
+import type { EmployeeAccentColor } from '@allrice/contracts';
 import {
   employeeMemoryClient,
   MemoryAccessLost,
   MemoryClientError,
+  memorySignInRequired,
   type MemoryWriteStore,
   type EmployeeMemorySourceReader,
   type MemorySourceRead,
@@ -20,8 +23,16 @@ import {
   createEmployeeMemoryList,
   type EmployeeMemoryListSource,
 } from '../../lib/memory/employee-memory-list';
-import type { EmployeeMemoryPageWrites } from '../../lib/memory/employee-memory-page-writes';
-import { EmployeeMemorySidebar } from './employee-memory-sidebar';
+import type {
+  EmployeeMemoryDraft,
+  EmployeeMemoryPageWrites,
+} from '../../lib/memory/employee-memory-page-writes';
+import {
+  EmployeeMemorySidebar,
+  createEmployeeMemoryDrafts,
+  type EmployeeMemoryDraftPort,
+  type MemorySidebarRow,
+} from './employee-memory-sidebar';
 
 type Props = {
   scopeId: string;
@@ -29,13 +40,16 @@ type Props = {
   instanceId: string;
   headers: Record<string, string>;
   employeeName?: string;
+  employeeColor?: EmployeeAccentColor;
   refreshKey?: string;
   lifetimeSignal?: AbortSignal;
   ownerSignal?: AbortSignal;
+  onSignInRequired?: () => void;
   assertCurrent?: () => void;
   active?: boolean;
   writes?: MemoryWriteStore;
   pageWrites?: EmployeeMemoryPageWrites;
+  drafts?: ReturnType<typeof createEmployeeMemoryDrafts>;
   readSource?: EmployeeMemorySourceReader;
   listSource?: EmployeeMemoryListSource;
 };
@@ -58,6 +72,8 @@ export function EmployeeMemoryManager(props: Props) {
   );
 }
 function Manager(props: Props & { writes: MemoryWriteStore }) {
+  const [localDrafts] = useState(createEmployeeMemoryDrafts);
+  const ownedDrafts = props.drafts ?? localDrafts;
   const alive = useRef(true);
   const active = useRef(props.active !== false);
   const source = useRef({});
@@ -79,14 +95,40 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       props.assertCurrent,
     ],
   );
+  const clearDrafts = useCallback(() => {
+    ownedDrafts.clear();
+    props.pageWrites?.writeDraft?.(null);
+  }, [ownedDrafts, props.pageWrites]);
   const list = useMemo(
     () =>
       props.listSource ??
-      createEmployeeMemoryList(client.list, props.lifetimeSignal),
-    [client, props.listSource, props.lifetimeSignal],
+      createEmployeeMemoryList(async (signal) => {
+        try {
+          return await client.list(signal);
+        } catch (cause) {
+          if (!signal?.aborted && cause instanceof MemoryAccessLost) {
+            if (cause.status === 401) props.onSignInRequired?.();
+            clearDrafts();
+          }
+          throw cause;
+        }
+      }, props.lifetimeSignal),
+    [
+      client,
+      props.listSource,
+      props.lifetimeSignal,
+      props.onSignInRequired,
+      clearDrafts,
+    ],
   );
-  const { page, error, loading, revalidating, accessRevision } =
-    useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
+  const {
+    page,
+    error,
+    loading,
+    revalidating,
+    recheckingAccess,
+    accessRevision,
+  } = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -97,27 +139,70 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     active.current = props.active !== false;
   }, [props.active]);
   const available = useCallback(() => {
-    if (!alive.current || props.lifetimeSignal?.aborted) return false;
+    if (
+      !alive.current ||
+      props.lifetimeSignal?.aborted ||
+      props.ownerSignal?.aborted
+    )
+      return false;
     try {
       props.assertCurrent?.();
       return true;
     } catch {
       return false;
     }
-  }, [props.assertCurrent, props.lifetimeSignal]);
-  const clearPrivate = list.clear;
-  const readSource = useCallback<MemorySourceRead>(
-    async (row, signal) => {
-      try {
-        return await client.source(row, signal);
-      } catch (cause) {
-        if (available() && !signal.aborted && cause instanceof MemoryAccessLost)
-          clearPrivate();
-        throw cause;
-      }
-    },
-    [client, clearPrivate, available],
+  }, [props.assertCurrent, props.lifetimeSignal, props.ownerSignal]);
+  const clearPrivate = useCallback(() => {
+    const revision = list.getSnapshot().accessRevision;
+    clearDrafts();
+    if (list.getSnapshot().accessRevision === revision) list.clear();
+  }, [list, clearDrafts]);
+  useLayoutEffect(
+    () =>
+      ownedDrafts.subscribeDrafts((change) => {
+        if (change.type === 'revoked' && !props.listSource) list.clear();
+        if (!props.listSource && available()) {
+          if (change.type === 'recheck-access')
+            void list.refresh(undefined, { recheckAccess: true });
+          else if (change.type === 'refresh')
+            void list.refresh(undefined, { silent: false });
+        }
+      }),
+    [available, list, ownedDrafts, props.listSource],
   );
+  useLayoutEffect(() => {
+    if (page && !recheckingAccess)
+      ownedDrafts.pruneDrafts(
+        new Set([...page.active, ...page.pending].map(({ id }) => id)),
+      );
+  }, [ownedDrafts, page, recheckingAccess]);
+  const drafts = useMemo(() => {
+    const storage: EmployeeMemoryDraftPort = props.pageWrites?.writeDraft
+      ? props.pageWrites
+      : ownedDrafts;
+    return {
+      confirmDraft: storage.confirmDraft,
+      failDraft: storage.failDraft,
+      readDraftError: storage.readDraftError,
+      isSaving: storage.isSaving,
+      beginSave: storage.beginSave,
+      subscribeDrafts: storage.subscribeDrafts,
+      readDraft: (row?: MemorySidebarRow | null) =>
+        storage.readDraft?.(row) ?? null,
+      writeDraft(
+        draft: EmployeeMemoryDraft | null,
+        row?: MemorySidebarRow | null,
+      ) {
+        if (
+          !draft ||
+          (available() &&
+            !list.getSnapshot().recheckingAccess &&
+            list.getSnapshot().accessRevision === accessRevision)
+        )
+          storage.writeDraft?.(draft, row);
+      },
+    };
+  }, [accessRevision, available, list, ownedDrafts, props.pageWrites]);
   const load = useCallback(
     (
       signal?: AbortSignal,
@@ -127,6 +212,30 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         return list.refresh(props.listSource ? undefined : signal, options);
     },
     [list, available, props.listSource],
+  );
+  const recheckItemAccess = useCallback(
+    (cause: MemoryAccessLost, item = true) => {
+      if (cause.status === 401) props.onSignInRequired?.();
+      // Item denials also cover vanished sources. Recheck the employee list
+      // before clearing a draft, even if the writing conversation was closed.
+      if (item && (cause.status === 403 || cause.status === 404))
+        ownedDrafts.recheckAccess();
+      else if (available()) clearPrivate();
+      else clearDrafts();
+    },
+    [available, clearDrafts, clearPrivate, ownedDrafts, props.onSignInRequired],
+  );
+  const readSource = useCallback<MemorySourceRead>(
+    async (row, signal) => {
+      try {
+        return await client.source(row, signal);
+      } catch (cause) {
+        if (available() && !signal.aborted && cause instanceof MemoryAccessLost)
+          recheckItemAccess(cause);
+        throw cause;
+      }
+    },
+    [client, available, recheckItemAccess],
   );
   useEffect(() => {
     if (props.active === false) return;
@@ -149,7 +258,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     return () => window.removeEventListener('allrice:memory-changed', listener);
   }, [load, props.listSource, props.pageWrites, props.scopeId]);
   function assertTab() {
-    if (!active.current || !available())
+    if (!active.current || !available() || list.getSnapshot().recheckingAccess)
       throw new DOMException('Memory panel is closed', 'AbortError');
   }
   async function changed(
@@ -169,11 +278,18 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       }
     } catch (cause) {
       // Only a verified 201/200/204 receipt resolves.
-      if (available() && cause instanceof MemoryAccessLost) clearPrivate();
-      else if (
+      if (cause instanceof MemoryAccessLost) {
+        recheckItemAccess(cause, Boolean(intent.row));
+      } else if (
+        cause instanceof MemoryClientError &&
+        cause.reason === 'cas_conflict'
+      ) {
+        ownedDrafts.refresh(intent.row ?? undefined);
+        if (props.pageWrites) await load(undefined, { silent: false });
+      } else if (
         available() &&
         cause instanceof MemoryClientError &&
-        ['memory_limit_reached', 'cas_conflict', 'contract_changed'].includes(
+        ['memory_limit_reached', 'contract_changed'].includes(
           cause.reason ?? '',
         )
       )
@@ -196,10 +312,13 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
           },
         }),
       );
+    else if (!props.pageWrites && !props.ownerSignal?.aborted)
+      ownedDrafts.refresh();
     // A failed read after acknowledged success is a read error, never a new write.
     if (available() && !props.listSource)
       await load(undefined, { silent: false });
   }
+  const signedOut = props.ownerSignal?.aborted === true;
   return (
     <div
       role="region"
@@ -207,15 +326,18 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       style={{ height: '100%', minHeight: 0 }}
     >
       <EmployeeMemorySidebar
-        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${accessRevision}`}
-        drafts={props.pageWrites}
-        active={props.active}
+        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${signedOut ? 'signed-out' : accessRevision}`}
+        drafts={drafts}
+        active={!signedOut && props.active !== false && !recheckingAccess}
         employeeName={props.employeeName ?? 'AI 员工'}
-        rows={page ? [...page.pending, ...page.active] : []}
-        loading={loading}
+        employeeColor={props.employeeColor}
+        rows={page && !signedOut ? [...page.pending, ...page.active] : []}
+        loading={!signedOut && (loading || (recheckingAccess && revalidating))}
         revalidating={revalidating}
-        error={error}
-        onReload={() => void load(undefined, { silent: false })}
+        error={signedOut ? memorySignInRequired : error}
+        onReload={
+          signedOut ? undefined : () => void load(undefined, { silent: false })
+        }
         onReadSource={readSource}
         onReadDetail={async (row, signal) => {
           try {
@@ -226,7 +348,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
               !signal.aborted &&
               cause instanceof MemoryAccessLost
             )
-              clearPrivate();
+              recheckItemAccess(cause);
             throw cause;
           }
         }}

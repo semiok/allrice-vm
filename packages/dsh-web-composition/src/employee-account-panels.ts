@@ -1,9 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
+import {
+  employeeChoice,
+  employeeChoiceId,
+  employeeChoices,
+} from '../../../apps/web/app/chatflow/employee-instances';
+import { createEmployeeMemoryDrafts } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
   employeeMemoryClient,
+  MemoryAccessLost,
   personalEmployeeMemorySourceReader,
   type MemoryWriteStore,
 } from '../../../apps/web/lib/memory/employee-memory-client';
@@ -28,11 +34,25 @@ export function bindEmployeeAccountPanels(
   selection: EmployeeAccountSelection,
 ) {
   const { signal, loginSessionId } = workbench;
+  const requireSignIn = () => {
+    if (loginSessionId && !signal.aborted)
+      workbench.confirmLogout?.(loginSessionId);
+  };
   const listeners = new Set<() => void>();
   let selected: EmployeeAccountActiveRoot | null = null;
   let snapshot: EmployeePanelsSnapshot | null = null;
   let focus = 0;
-  const memoryWrites = new Map<string, MemoryWriteStore>();
+  const memoryState = new Map<
+    string,
+    {
+      target: Pick<
+        EmployeeAccountActiveRoot['root']['target'],
+        'organizationId' | 'personId' | 'workspaceId' | 'employeeInstanceId'
+      >;
+      drafts: ReturnType<typeof createEmployeeMemoryDrafts>;
+      writes: MemoryWriteStore;
+    }
+  >();
   let fileKeys: string[] | undefined;
   let fileUnread: number | null = null;
   let fileRead = false;
@@ -122,21 +142,54 @@ export function bindEmployeeAccountPanels(
       : null;
   }
 
-  function employeeLabel(view: EmployeeAccountActiveRoot) {
+  function employeeManifest(view: EmployeeAccountActiveRoot) {
     const workspace = workbench.getDirectory()?.workspace;
     const employee =
       workspace &&
       employeeChoice(workspace, view.root.target.employeeInstanceId);
-    return employee?.currentVersion.manifest.name;
+    return employee?.currentVersion.manifest;
+  }
+
+  function pruneMemoryState() {
+    if (!memoryState.size) return;
+    const workspace = signal.aborted
+      ? undefined
+      : workbench.getDirectory()?.workspace;
+    const activeIds = new Set(
+      workspace && employeeChoices(workspace).map(employeeChoiceId),
+    );
+    for (const [key, state] of memoryState) {
+      const target = state.target;
+      if (
+        workspace &&
+        workspace.organizationId === target.organizationId &&
+        workspace.viewerId === target.personId &&
+        workspace.workspaceId === target.workspaceId &&
+        activeIds.has(target.employeeInstanceId)
+      )
+        continue;
+      state.drafts.clear();
+      state.writes.clear();
+      memoryState.delete(key);
+    }
   }
 
   function update() {
     const view = selection.getSnapshot();
     if (view === selected) {
       if (!view || !snapshot?.files.currentEmployee) return;
-      const name = employeeLabel(view);
-      if (!name || name === snapshot.files.currentEmployee.name) return;
+      const manifest = employeeManifest(view);
+      if (!manifest) return;
+      const name = manifest.name;
+      const employeeColor = manifest.appearance?.accentColor;
       const memory = snapshot.experience;
+      if (
+        name === snapshot.files.currentEmployee.name &&
+        (!memory ||
+          !('management' in memory) ||
+          employeeColor === memory.management.employeeColor)
+      )
+        return;
       snapshot = {
         ...snapshot,
         files: {
@@ -145,7 +198,13 @@ export function bindEmployeeAccountPanels(
         },
         experience:
           memory && 'management' in memory
-            ? { management: { ...memory.management, employeeName: name } }
+            ? {
+                management: {
+                  ...memory.management,
+                  employeeName: name,
+                  employeeColor,
+                },
+              }
             : memory,
       };
       notify();
@@ -166,8 +225,9 @@ export function bindEmployeeAccountPanels(
       personId,
       organizationId,
     } = view.root.target;
-    const employeeName = employeeLabel(view);
-    if (!employeeName) return null;
+    const manifest = employeeManifest(view);
+    if (!manifest) return null;
+    const employeeName = manifest.name;
     const ownerKey = JSON.stringify([
       organizationId,
       personId,
@@ -195,15 +255,36 @@ export function bindEmployeeAccountPanels(
       instanceId: employeeInstanceId,
       headers,
     };
-    let writes = memoryWrites.get(ownerKey);
-    if (!writes) {
-      writes = new Map();
-      memoryWrites.set(ownerKey, writes);
+    let employee = memoryState.get(ownerKey);
+    if (!employee) {
+      employee = {
+        target: { organizationId, personId, workspaceId, employeeInstanceId },
+        drafts: createEmployeeMemoryDrafts(),
+        writes: new Map(),
+      };
+      memoryState.set(ownerKey, employee);
     }
-    const memory = createEmployeeMemoryList(
-      employeeMemoryClient(memoryTarget, writes).list,
-      active,
-    );
+    const { drafts, writes } = employee;
+    const client = employeeMemoryClient(memoryTarget, writes);
+    const memory = createEmployeeMemoryList(async (reader) => {
+      try {
+        return await client.list(reader);
+      } catch (cause) {
+        if (!reader?.aborted && cause instanceof MemoryAccessLost) {
+          if (cause.status === 401) requireSignIn();
+          drafts.clear();
+        }
+        throw cause;
+      }
+    }, active);
+    const stopMemoryAccess = drafts.subscribeDrafts((change) => {
+      if (change.type === 'revoked') memory.clear();
+      if (change.type === 'recheck-access')
+        void memory.refresh(undefined, { recheckAccess: true });
+      if (change.type === 'refresh')
+        void memory.refresh(undefined, { silent: false });
+    });
+    active.addEventListener('abort', stopMemoryAccess, { once: true });
     window.addEventListener(
       'allrice:memory-changed',
       (event) => {
@@ -260,7 +341,10 @@ export function bindEmployeeAccountPanels(
         management: {
           ...memoryTarget,
           employeeName,
-          ownerSignal: active,
+          employeeColor: manifest.appearance?.accentColor,
+          ownerSignal: signal,
+          onSignInRequired: requireSignIn,
+          drafts,
           writes,
           listSource: memory,
           readSource: personalEmployeeMemorySourceReader(headers),
@@ -271,11 +355,19 @@ export function bindEmployeeAccountPanels(
 
   ctx.effect(() => {
     const off = selection.subscribe(update);
+    const offDirectory = workbench.subscribeDirectory(pruneMemoryState);
+    signal.addEventListener('abort', pruneMemoryState, { once: true });
     update();
     return () => {
       off();
+      offDirectory();
+      signal.removeEventListener('abort', pruneMemoryState);
       listeners.clear();
-      memoryWrites.clear();
+      for (const { drafts, writes } of memoryState.values()) {
+        drafts.clear();
+        writes.clear();
+      }
+      memoryState.clear();
     };
   });
 

@@ -12,6 +12,7 @@ type Props = {
   instanceId: string;
   headers: Record<string, string>;
   onOpen: (instanceId: string) => void;
+  onAuthenticationRequired?: () => void;
 };
 
 /** Counts are owner-authorized totals, never a page length or a profile default. */
@@ -63,11 +64,19 @@ function MemoryEntry(props: Props) {
             pending: page.counts.pending,
           });
       })
-      .catch(() => {
+      .catch((cause: unknown) => {
+        if (cause instanceof Error && 'status' in cause && cause.status === 401)
+          props.onAuthenticationRequired?.();
         if (!controller.signal.aborted) setError(true);
       });
     return () => controller.abort();
-  }, [props.workspaceId, props.instanceId, headers, revision]);
+  }, [
+    props.workspaceId,
+    props.instanceId,
+    props.onAuthenticationRequired,
+    headers,
+    revision,
+  ]);
   useEffect(() => {
     const listener = (event: Event) => {
       if ((event as CustomEvent).detail?.scopeId === props.scopeId)

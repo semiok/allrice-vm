@@ -73,6 +73,7 @@ import { isMessageRunActive } from './run-view';
 import { HistoryRefreshNotice } from './history-refresh-notice';
 import { MemoryPanel, memoryReadRevision } from './memory-panel';
 import type { MemoryWriteStore } from '../../lib/memory/employee-memory-client';
+import type { EmployeeMemoryDraftDirectory } from '../../lib/memory/employee-memory-drafts';
 import { workProcessPresentation } from '../../lib/chatflow/work-process-presentation';
 import {
   presentReplyFailure,
@@ -82,6 +83,7 @@ import {
 interface ChatTranscriptProps {
   memoryScope?: string;
   memoryWrites?: MemoryWriteStore;
+  memoryAuthority?: EmployeeMemoryDraftDirectory;
   onOpenReference?: (reference: ReferenceDraft) => void;
   onOpenReferenceCitation?: (citation: ReadReferenceCitation) => void;
   messageImages?: MessageImageSource;
@@ -221,6 +223,7 @@ function ProcessMaterialPanels({
 export const ChatTranscript = memo(function ChatTranscript({
   memoryScope,
   memoryWrites,
+  memoryAuthority,
   onOpenReference,
   onOpenReferenceCitation,
   messageImages,
@@ -748,6 +751,8 @@ export const ChatTranscript = memo(function ChatTranscript({
                             workspaceId={workspaceId}
                             headers={tenantHeaders}
                             writes={memoryWrites}
+                            ownerSignal={memoryAuthority?.signal}
+                            onSignInRequired={memoryAuthority?.requireSignIn}
                             runId={message.runId}
                             refreshKey={memoryRevision}
                           />
