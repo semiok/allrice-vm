@@ -177,6 +177,7 @@ suite('A4 queue display with the real hook and native button', () => {
     }
   it('keeps an uncertain cancellation visible through a failed and recovered read', async () => {
     const page = await browser.newPage();
+    await page.clock.install();
     const ids = {
       thread: randomUUID(),
       login: randomUUID(),
@@ -223,9 +224,7 @@ suite('A4 queue display with the real hook and native button', () => {
         .getByText('暂时无法确认取消结果，请重试。');
       await uncertain.waitFor();
       readState = 'empty';
-      await page.evaluate(() =>
-        document.dispatchEvent(new Event('visibilitychange')),
-      );
+      await page.clock.fastForward(4_001);
       await queue.getByRole('list').waitFor({ state: 'detached' });
       expect(await uncertain.isVisible()).toBe(true);
     } finally {

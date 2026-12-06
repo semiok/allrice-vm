@@ -1391,14 +1391,6 @@ export function bindEmployeeAccountWorkbench(
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
         bindEmployeeAutomations(native, {
-          captureCreateIntent() {
-            const order = selectionOrder;
-            return () =>
-              !active.aborted &&
-              order === selectionOrder &&
-              native.layout.panelInfo.getSnapshot().activePanelId ===
-                'schedules';
-          },
           create: (employee) =>
             select(
               {

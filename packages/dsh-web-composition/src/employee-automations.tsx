@@ -41,7 +41,6 @@ import styles from './employee-automations.module.css';
 
 type Employee = { id: string; name: string; workspaceId: string };
 type Navigation = {
-  captureCreateIntent(): () => boolean;
   create(employee: Employee): void;
   open(employee: Employee, threadId: string): void;
 };
@@ -110,6 +109,7 @@ function wrapSchedule(
   Native: ComponentType<NativeProps>,
   navigation: Navigation,
   manager: boolean,
+  beginNavigation: () => AbortSignal,
 ) {
   return function EmployeeSchedule(input: object) {
     const props = input as NativeProps;
@@ -203,7 +203,8 @@ function wrapSchedule(
     function start() {
       if (newTaskPending.current) return;
       const intent = new AbortController();
-      const isCurrent = navigation.captureCreateIntent();
+      const navigationSignal = beginNavigation();
+      const isCurrent = () => !navigationSignal.aborted;
       newTaskPending.current = intent;
       const ready =
         directoryRead.current ?? (directory ? undefined : readDirectory());
@@ -376,7 +377,7 @@ function wrapSchedule(
 /** Keep native slot, catalog state, and action callbacks. Replace only the
  * navigation callback and add the read-only owner presentation. */
 export function bindEmployeeAutomations(ctx: Context, navigation: Navigation) {
-  ctx.inject(['slots'], (scope) => {
+  ctx.inject(['slots', 'layout'], (scope) => {
     function decorate(name: 'main' | 'sidebar.right.pane.tab', key: string) {
       return scope.slots.inject(name, () => {
         let active = true;
@@ -400,7 +401,12 @@ export function bindEmployeeAutomations(ctx: Context, navigation: Navigation) {
           dispose = undefined;
           if (!next?.inject) return;
           const Native = next.component as ComponentType<NativeProps>;
-          const Wrapper = wrapSchedule(Native, navigation, name === 'main');
+          const Wrapper = wrapSchedule(
+            Native,
+            navigation,
+            name === 'main',
+            () => scope.layout.beginNavigation(),
+          );
           if (name === 'main')
             dispose = scope.slots.register(
               {

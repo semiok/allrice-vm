@@ -178,6 +178,7 @@ function Sidebar(props: Props) {
   const [selected, setSelected] = useState<MemorySidebarRow | null>(null);
   const [detail, setDetail] = useState<MemorySidebarDetail | null>(null);
   const [editing, setEditing] = useState(false);
+  const [draftConflict, setDraftConflict] = useState(false);
   const [deleting, setDeleting] = useState<{
     row: MemorySidebarRow;
     fromDetail: boolean;
@@ -220,6 +221,7 @@ function Sidebar(props: Props) {
     const row = draft.row;
     const current = row && props.rows.find((entry) => entry.id === row.id);
     if (row && !current) return;
+    setDraftConflict(draftVersionChanged(row, current ?? null));
     editDraft.current = draft;
     setSelected(row);
     setSummary(draft.summary);
@@ -252,6 +254,7 @@ function Sidebar(props: Props) {
     setSelected(null);
     setDetail(null);
     setEditing(false);
+    setDraftConflict(false);
     setReading(false);
     setError('');
   }, []);
@@ -282,6 +285,7 @@ function Sidebar(props: Props) {
     setSelected(row);
     setDetail(null);
     setEditing(false);
+    setDraftConflict(false);
     setError('');
     setReading(true);
     try {
@@ -301,6 +305,7 @@ function Sidebar(props: Props) {
     return draft?.row?.id === row?.id ? draft : undefined;
   }
   function edit(value: MemorySidebarDetail | null) {
+    if (drafts.isSaving?.(value)) return;
     const draft = draftFor(value);
     editDraft.current = draft ?? null;
     readController.current?.abort();
@@ -311,9 +316,10 @@ function Sidebar(props: Props) {
     setError(draft ? (drafts.readDraftError?.(draft) ?? '') : '');
     setReading(false);
     setEditing(true);
+    setDraftConflict(draftVersionChanged(draft?.row ?? null, value));
   }
   function discard() {
-    if (pendingWrite.current) return;
+    if (pendingWrite.current || saving) return;
     if (draftFor(selected)) drafts.writeDraft?.(null, selected);
     close();
   }
@@ -359,13 +365,6 @@ function Sidebar(props: Props) {
     setDeleting(null);
     setError('');
   }
-  const currentRow = props.rows.find((row) => row.id === selected?.id);
-  const draftConflict = Boolean(
-    editing &&
-    selected &&
-    available &&
-    (!currentRow || draftVersionChanged(selected, currentRow)),
-  );
   const canSave =
     available &&
     !saving &&
@@ -684,7 +683,7 @@ function Sidebar(props: Props) {
               <Button
                 type="button"
                 variant="outline"
-                disabled={busy}
+                disabled={busy || saving}
                 onClick={discard}
               >
                 放弃编辑
@@ -756,7 +755,7 @@ function Sidebar(props: Props) {
               <Button
                 type="button"
                 variant={shown?.state === 'active' ? 'primary' : 'outline'}
-                disabled={busy || !detail || !available}
+                disabled={busy || saving || !detail || !available}
                 onClick={() => detail && edit(detail)}
               >
                 修改
