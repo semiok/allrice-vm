@@ -318,7 +318,8 @@ it('waits for a pending A2 binding before handing off to the separate model read
 
 it('waits for pending prep before starting the independent model selection', async () => {
   const f = fixture();
-  const assemble = vi.fn(async (_model: unknown) => {
+  const assemble = vi.fn(async (model: unknown) => {
+    expect(model).toBeUndefined();
     expect(f.authority.prepFor(f.context)).toEqual(accountTurnBindingPending);
   });
   vi.useFakeTimers();
