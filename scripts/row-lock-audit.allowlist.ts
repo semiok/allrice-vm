@@ -224,4 +224,14 @@ export const reviewedUnresolvedCalls: readonly {
     reason:
       'createLinkedAbortSignal supplies either a no-op or a callback that clears its local timer and removes its Node abort listeners. Neither callback runs SQL. Re-review if the callbacks change.',
   },
+  {
+    target: 'packages/person-vm/src/postgres-short-read.ts project',
+    reason:
+      'Manual review traced the current projection producers, PostgresPersonVmStore.read and createDEntryAccountHostStore.read, to plain SELECTs by person_id. Re-review changes to either producer. The audit still checks SQL it reaches.',
+  },
+  {
+    target: 'packages/person-vm/src/postgres-short-read.ts read',
+    reason:
+      'The unresolved short-read transaction dispatch is used for GET snapshot reads. Reachable callbacks such as readPlatformSession still have their SQL audited. The VM and Host multi-endpoint fallbacks use the same manually reviewed SELECTs as project. Re-review changes to the callbacks or GET transaction options.',
+  },
 ];

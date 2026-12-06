@@ -26,16 +26,22 @@ type ClientLimits = {
   statementTimeoutMs: number;
 };
 
-const lockTimeoutMs = 500;
-const statementTimeoutMs = 3_000;
+// Keep the Simple Query limits statically visible to the GET row-lock audit.
+const lockTimeout = '500';
+const statementTimeout = '3000';
+const transactionTimeout = '4000';
+const idleTransactionTimeout = '800';
+const idleSessionTimeout = '4000';
+const rejectedEndpointIdleTimeout = '200';
 const shortReadTimeoutMs = 5_000;
-const transactionTimeoutMs = 4_000;
-const idleTransactionTimeoutMs = 800;
-const idleSessionTimeoutMs = 4_000;
-const rejectedEndpointIdleTimeoutMs = 200;
+const transactionTimeoutMs = Number(transactionTimeout);
+const idleTransactionTimeoutMs = Number(idleTransactionTimeout);
+const idleSessionTimeoutMs = Number(idleSessionTimeout);
+const rejectedEndpointIdleTimeoutMs = Number(rejectedEndpointIdleTimeout);
 const serverCloseMarginMs = 100;
-const projectionReceiptGraceMs = lockTimeoutMs + serverCloseMarginMs;
+const projectionReceiptGraceMs = Number(lockTimeout) + serverCloseMarginMs;
 const shortReadQueueLimit = 32;
+const postgresTextOid = 25;
 
 function idleTimeoutFromStartupOptions(options: string) {
   // PostgreSQL startup options split on unescaped whitespace. Pass all
@@ -259,8 +265,21 @@ async function dedicatedIdleLimit(sql: postgres.Sql) {
   );
 }
 
-function setIdleTimeout(sql: postgres.Sql, timeoutMs: number) {
-  return sql.unsafe(`set idle_session_timeout = ${timeoutMs}`).simple();
+async function applyDedicatedIdleLimit(sql: postgres.Sql, timeoutMs: number) {
+  // This dedicated client owns a copy of the codecs. Bind the internal
+  // setting as plain text and restore the caller's codec before reading.
+  const serializers = sql.options.serializers;
+  const serializeText = serializers[postgresTextOid];
+  delete serializers[postgresTextOid];
+  try {
+    await sql`
+      select pg_catalog.set_config(
+        'idle_session_timeout', ${sql.typed(String(timeoutMs), postgresTextOid)}, false
+      )
+    `.raw();
+  } finally {
+    if (serializeText) serializers[postgresTextOid] = serializeText;
+  }
 }
 
 async function capReadTimeouts(sql: postgres.Sql) {
@@ -276,11 +295,11 @@ async function capReadTimeouts(sql: postgres.Sql) {
         least(coalesce(nullif(settings.setting::integer, 0), limits.ms), limits.ms) as ms
       from pg_catalog.pg_show_all_settings() as settings
       join (values
-        ('lock_timeout', ${lockTimeoutMs}::integer),
-        ('statement_timeout', ${statementTimeoutMs}::integer),
-        ('transaction_timeout', ${transactionTimeoutMs}::integer),
-        ('idle_in_transaction_session_timeout', ${idleTransactionTimeoutMs}::integer),
-        ('idle_session_timeout', ${idleSessionTimeoutMs}::integer),
+        ('lock_timeout', ${lockTimeout}::integer),
+        ('statement_timeout', ${statementTimeout}::integer),
+        ('transaction_timeout', ${transactionTimeout}::integer),
+        ('idle_in_transaction_session_timeout', ${idleTransactionTimeout}::integer),
+        ('idle_session_timeout', ${idleSessionTimeout}::integer),
         ('client_connection_check_interval', 100)
       ) as limits(name, ms) on limits.name = settings.name
     ), lifetime as (
@@ -495,7 +514,7 @@ function openShortReadConnection(
         if (!dedicated) return timeout;
         const inherited = await dedicatedIdleLimit(sql);
         if (inherited >= timeout) return timeout;
-        await setIdleTimeout(sql, inherited);
+        await applyDedicatedIdleLimit(sql, inherited);
         return inherited;
       });
     },
@@ -1146,7 +1165,11 @@ export function createPostgresShortReadPool(
         try {
           if (connection.idleTimeoutMs > rejectedEndpointIdleTimeoutMs) {
             await Promise.race([
-              setIdleTimeout(connection.sql, rejectedEndpointIdleTimeoutMs),
+              connection.sql
+                .unsafe(
+                  `set idle_session_timeout = ${rejectedEndpointIdleTimeout}`,
+                )
+                .simple(),
               cancelled,
             ]);
             assertRunning();

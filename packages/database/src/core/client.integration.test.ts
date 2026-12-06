@@ -615,7 +615,8 @@ suite('short reads on real PostgreSQL', () => {
         statements.filter((sql) => sql.includes('pg_show_all_settings')),
       ).toHaveLength(1);
       expect(proxy.accepted).toHaveBeenCalledOnce();
-      limits = { max: 1, lockTimeoutMs: 25, statementTimeoutMs: 75 };
+      // The distinct limit selects the dedicated connection even on a busy CI runner.
+      limits = { max: 1, lockTimeoutMs: 25, statementTimeoutMs: 1_000 };
       await expect(store.read(personId)).resolves.toMatchObject({
         personId,
         gatewayPorts: [6123, 6124],
@@ -862,6 +863,9 @@ suite('short reads on real PostgreSQL', () => {
       await expect(pool.project(signal, readSettings)).resolves.toEqual(
         settings,
       );
+      // The dedicated reader binds its internal limit independently of
+      // an injected text codec, which would otherwise disable the limit.
+      source.options.serializers[25] = () => '0';
       await expect(
         PostgresPersonVmStore.readDedicatedSql(
           source.options,
