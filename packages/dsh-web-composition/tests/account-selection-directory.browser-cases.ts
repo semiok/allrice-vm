@@ -477,6 +477,13 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
       });
       try {
+        // The installed rc.2 fixture does not load the account entry's composer layout.
+        await page.addStyleTag({
+          content: await readFile(
+            new URL('../src/employee-new-session-layout.css', import.meta.url),
+            'utf8',
+          ),
+        });
         const card = page.locator(
           `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-card]`,
         );
