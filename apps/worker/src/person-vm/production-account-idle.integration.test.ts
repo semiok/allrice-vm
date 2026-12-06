@@ -1059,34 +1059,49 @@ suite('production account idle ownership', () => {
             catalog.resolve();
             catalogRead.mockRestore();
           }
-          await underReadLock(
-            async (blocked, release) => {
-              const select = vi.spyOn(
-                accountModelSelection,
-                'readAccountModelForGuest',
-              );
-              const reading = guestRead(
-                'read-model',
-                AbortSignal.timeout(3_000),
-              );
-              const settled = vi.fn();
-              void reading.then(settled, settled);
-              try {
-                await blockedBackend(blocked, 'legacy model publication');
-                await delay(750);
-                expect(settled).not.toHaveBeenCalled();
-                release();
-                await expect(reading).resolves.toBeNull();
-                expect(select).toHaveBeenCalledOnce();
-              } finally {
-                release();
-                await reading.catch(() => {});
-                select.mockRestore();
-              }
-            },
-            'allrice_d_entry_account_hosts',
-            { key: 'person_id', value: host.personId },
-          );
+          for (const command of [
+            'read-model',
+            'read-turn-prep',
+            'read-turn-dispatch',
+          ] as const) {
+            await underReadLock(
+              async (blocked, release) => {
+                const select = vi.spyOn(
+                  accountModelSelection,
+                  'readAccountModelForGuest',
+                );
+                const reading = guestRead(
+                  command,
+                  AbortSignal.timeout(3_000),
+                  undefined,
+                  200,
+                  true,
+                );
+                const settled = vi.fn();
+                void reading.then(settled, settled);
+                try {
+                  await blockedBackend(blocked, command + ' model publication');
+                  await delay(750);
+                  expect(settled).not.toHaveBeenCalled();
+                  release();
+                  const receipt = await reading;
+                  if (command === 'read-model') expect(receipt).toBeNull();
+                  else
+                    expect(receipt).toMatchObject({
+                      sessionBinding: { binding: root },
+                      modelRoute: null,
+                    });
+                  expect(select).toHaveBeenCalledOnce();
+                } finally {
+                  release();
+                  await reading.catch(() => {});
+                  select.mockRestore();
+                }
+              },
+              'allrice_d_entry_account_hosts',
+              { key: 'person_id', value: host.personId },
+            );
+          }
           await underReadLock(async (blocked) => {
             // A retained Guest without model selection ignores the current
             // Host adapter's new capability, even when its table is locked.

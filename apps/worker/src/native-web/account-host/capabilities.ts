@@ -40,7 +40,10 @@ import {
   PersonVmError,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
-import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
+import {
+  awaitAccountAuthorityRead,
+  awaitAccountVmShortRead,
+} from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountTurnBindingPending,
   accountTurnProtocolHeader,
@@ -375,11 +378,22 @@ export function createAccountHostCapabilityHandler(
             },
             body.args.model ? 'write-open' : 'report-frozen',
           );
-        if (granted) await publish(checking);
+        if (granted && body.args.model) {
+          // Retry a known lock conflict at publication with the same receipt.
+          // Selection is already complete and is never part of this retry.
+          await awaitAccountAuthorityRead(
+            checking,
+            () => publish(checking),
+            (error) =>
+              error instanceof Error &&
+              'code' in error &&
+              error.code === '55P03',
+          );
+        } else if (granted) await publish(checking);
         else await readWithCurrentHost(checking, publish);
       };
       // A pure binding read can retry under bounded short transactions.
-      // Model decisions keep a single attempt at publication after selection.
+      // Model decisions can only retry the publication above.
       await (
         body.args.model
           ? withLinkedAbortSignal([active, entry.stop.signal], deliver)
