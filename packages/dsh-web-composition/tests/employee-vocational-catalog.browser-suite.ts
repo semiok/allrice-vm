@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import {
   AddEmployeeModuleInputSchema,
   brandMediaModule,
@@ -11,10 +13,12 @@ import {
   OfficialSkillWriteSchema,
   PersonalSkillConfirmRequestSchema,
   SetEmployeeModuleEnabledInputSchema,
+  VocationalSkillManageRequestSchema,
   type EmployeeModuleBinding,
   type PersonalSkillItem,
   type PersonalSkillPreviewResponse,
 } from '@allrice/contracts';
+import { EmployeeApplicationPluginChangeSchema } from '@allrice/contracts/employee-application-plugin';
 import { chromium, type Locator, type Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -31,6 +35,30 @@ const uuid = (sequence: number) =>
 
 function openCatalog(page: Page) {
   return page.getByRole('button', { name: '职业技能', exact: true }).click();
+}
+
+async function expectPickerAlignment(surface: Locator) {
+  const rows = surface
+    .getByRole('region', { name: '按员工启用', exact: true })
+    .getByRole('listitem');
+  for (const { actual, expected } of await rows.evaluateAll((cells) =>
+    cells.map((cell) => {
+      const control = cell.querySelector('[data-slot="workbench-switch"]')!;
+      const row = cell.getBoundingClientRect();
+      const toggle = control.getBoundingClientRect();
+      const style = getComputedStyle(cell);
+      return {
+        actual:
+          style.direction === 'rtl'
+            ? toggle.left - row.left
+            : row.right - toggle.right,
+        expected:
+          parseFloat(style.paddingInlineEnd) +
+          parseFloat(style.borderInlineEndWidth),
+      };
+    }),
+  ))
+    expect(actual).toBeCloseTo(expected, 0);
 }
 
 async function capture(
@@ -71,11 +99,15 @@ async function capture(
       if (options.columns !== undefined) {
         const grid = locator.locator('[data-slot="workbench-capability-grid"]');
         expect(
-          await grid.evaluate(
-            (element) =>
-              getComputedStyle(element).gridTemplateColumns.split(' ').length,
+          await grid.evaluateAll((elements) =>
+            elements.map(
+              (element) =>
+                getComputedStyle(element).gridTemplateColumns.split(' ').length,
+            ),
           ),
-        ).toBe(width === 390 ? 1 : options.columns);
+        ).toEqual(
+          Array(await grid.count()).fill(width === 390 ? 1 : options.columns),
+        );
       }
       if (options.dialogWidth !== undefined) {
         const box = (await locator.boundingBox())!;
@@ -85,6 +117,7 @@ async function capture(
         expect(box.x).toBeGreaterThanOrEqual(16);
         expect(box.x + box.width).toBeLessThanOrEqual(width - 16);
       }
+      await expectPickerAlignment(locator);
       await page.screenshot({
         path: join(out, name + '-' + width + '-' + theme + '.png'),
         animations: 'disabled',
@@ -95,12 +128,196 @@ async function capture(
   await page.setViewportSize({ width: 1440, height: 900 });
 }
 
+function vocationalArtifacts() {
+  const key = process.env.ALLRICE_RUN_VOCATIONAL_EVIDENCE;
+  return createBrowserArtifacts(
+    key && join(process.env.HOME!, '..', 'evidence', key),
+  );
+}
+
 export function registerVocationalCatalogTests() {
   it(
-    'renders the U1 directory and preserves the scoped writes and native draft',
+    'opens real industry package views and applies one atomic selection per click',
+    { timeout: 60_000 },
+    async () => {
+      const out = await vocationalArtifacts();
+      const output = await build({
+        entryPoints: [
+          fileURLToPath(
+            new URL(
+              './fixtures/employee-vocational-industry-client.tsx',
+              import.meta.url,
+            ),
+          ),
+        ],
+        outdir: out,
+        bundle: true,
+        write: false,
+        jsx: 'automatic',
+        format: 'iife',
+        platform: 'browser',
+        loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' },
+      });
+      const browser = await chromium.launch({
+        headless: true,
+        executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+      });
+      try {
+        const page = await browser.newPage({
+          viewport: { width: 1440, height: 900 },
+          reducedMotion: 'reduce',
+        });
+        await page.setContent(
+          '<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>',
+        );
+        for (const name of [
+          'design-platform',
+          'base',
+          'ui-radius-tokens',
+          'ui-focus-tokens',
+          'ui-surface-tokens',
+          'ui-content-tokens',
+        ]) {
+          await page.addStyleTag({
+            content: await readFile(
+              new URL(
+                `../../../apps/web/app/dsh-upstream/${name}.css`,
+                import.meta.url,
+              ),
+              'utf8',
+            ),
+          });
+        }
+        await page.addStyleTag({
+          content: await readFile(
+            new URL('../../ui/src/tokens.css', import.meta.url),
+            'utf8',
+          ),
+        });
+        await page.addStyleTag({
+          content: output.outputFiles.find(({ path }) => path.endsWith('.css'))!
+            .text,
+        });
+        await page.addStyleTag({
+          content:
+            'body{margin:0;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)}',
+        });
+        await page.addScriptTag({
+          content: output.outputFiles.find(({ path }) => path.endsWith('.js'))!
+            .text,
+        });
+        const sidebar = page.getByRole('tablist', { name: '行业能力包' });
+        const first = sidebar.getByRole('tab', { name: '验收行业包一 5' });
+        const second = sidebar.getByRole('tab', { name: '验收行业包二 0' });
+        const summary = page.getByRole('region', { name: '验收行业包一' });
+        const picker = summary.getByRole('region', { name: '按员工启用' });
+        const all = picker.getByRole('checkbox', { name: '全选', exact: true });
+        const records = page.locator('[aria-label="夹具写入"]');
+        await first.waitFor();
+        expect(
+          await summary.getByText('配套环境', { exact: true }).count(),
+        ).toBe(1);
+        expect(
+          await all.evaluate((input: HTMLInputElement) => input.indeterminate),
+        ).toBe(true);
+        expect(
+          await page.locator('[aria-label="目录分流"]').textContent(),
+        ).toBe('ordinary');
+        await all.click();
+        await expect
+          .poll(() => records.textContent())
+          .toBe(
+            JSON.stringify([{ id: 'first', ids: ['reviewer'], enabled: true }]),
+          );
+        expect(await all.isChecked()).toBe(true);
+        await first.press('ArrowDown');
+        expect(await second.getAttribute('aria-selected')).toBe('true');
+        expect(
+          await page
+            .getByRole('switch', { name: '策划员工' })
+            .getAttribute('aria-checked'),
+        ).toBe('false');
+        await second.press('ArrowUp');
+        expect(await all.isChecked()).toBe(true);
+        await all.click();
+        await expect.poll(() => all.isChecked()).toBe(false);
+        expect(
+          await all.evaluate((input: HTMLInputElement) => input.indeterminate),
+        ).toBe(false);
+        expect(JSON.parse((await records.textContent()) ?? '[]')).toEqual([
+          { id: 'first', ids: ['reviewer'], enabled: true },
+          { id: 'first', ids: ['planner', 'reviewer'], enabled: false },
+        ]);
+        const grid = page
+          .getByRole('region', { name: '通用技能', exact: true })
+          .locator('[data-slot="workbench-capability-grid"]');
+        for (const width of [1440, 960, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const dark of [false, true]) {
+            await page.evaluate(
+              (value) =>
+                document.body.toggleAttribute('data-ds-dark-theme', value),
+              dark,
+            );
+            expect(
+              await grid.evaluate(
+                (node) =>
+                  getComputedStyle(node).gridTemplateColumns.split(' ').length,
+              ),
+            ).toBe(width === 1440 ? 3 : width === 960 ? 2 : 1);
+            expect(
+              await page.evaluate(() => document.documentElement.scrollWidth),
+            ).toBe(width);
+            await expectPickerAlignment(summary);
+            if (width !== 960)
+              await page.screenshot({
+                path: join(
+                  out,
+                  `industry-${width}-${dark ? 'dark' : 'light'}.png`,
+                ),
+                animations: 'disabled',
+              });
+          }
+        }
+        for (const [title, action, result] of [
+          ['资料核对', '@ 带入', '@catalog-check'],
+          ['研究步骤', '/ 带入', '/research'],
+          ['参考面板', '打开面板', '打开面板'],
+        ]) {
+          const trigger = page.getByRole('button', {
+            name: `查看${title}详情`,
+            exact: true,
+          });
+          await trigger.press('Space');
+          const detail = page.getByRole('dialog', { name: title, exact: true });
+          await detail.getByText('随所属行业包统一启停').waitFor();
+          expect(await detail.getByRole('switch').count()).toBe(0);
+          await detail
+            .getByRole('button', { name: action, exact: true })
+            .click();
+          expect(
+            await page.locator('[aria-label="能力入口"]').textContent(),
+          ).toBe(result);
+          await page.keyboard.press('Escape');
+          await detail.waitFor({ state: 'hidden' });
+          await expect
+            .poll(() =>
+              trigger.evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
+        }
+        console.info('Vocational industry Chromium evidence:', out);
+      } finally {
+        await browser.close();
+      }
+    },
+  );
+
+  it(
+    'renders the v4 directory and preserves scoped writes, keyboard behavior and native drafts',
     { timeout: 180_000 },
     async () => {
-      const out = await createBrowserArtifacts();
+      const out = await vocationalArtifacts();
       const host = await startInstalledProfile(
         new URL('./fixtures/account-workbench-client.js', import.meta.url),
         {
@@ -299,24 +516,34 @@ export function registerVocationalCatalogTests() {
             }),
           );
           const grants = new Map<string, EmployeeModuleBinding>();
-          grants.set(
-            target.employeeInstanceId,
-            EmployeeModuleBindingSchema.parse({
-              organizationId: target.organizationId,
-              ownerId: target.personId,
-              workspaceId: target.workspaceId,
-              instanceId: target.employeeInstanceId,
-              release: brandMediaRelease,
-              revision: 1,
-              enabledAt: '2026-12-01T15:00:00Z',
-              revokedAt: null,
-            }),
-          );
           let canManage = true;
           let teamEnabled = false;
           let teamReadable = true;
           let teamWrites = 0;
           let teamRevision = 1;
+          let teamEmployees = [target.employeeInstanceId];
+          let subagentRevision = 1;
+          let subagentEmployees = [peer];
+          let failPeerModules = true;
+          let holdPeerModules = false;
+          let holdBulkPeerRead = false;
+          const bulkPeerRequested = Promise.withResolvers<void>();
+          const bulkPeerReady = Promise.withResolvers<void>();
+          let loseBrandReplyFor: string | undefined;
+          let loseTeamBeforeSave = false;
+          let lostTeamRequests = 0;
+          let holdTeamRetry = false;
+          const teamRetryStarted = Promise.withResolvers<void>();
+          const teamRetryReply = Promise.withResolvers<void>();
+          let lostBrand:
+            | {
+                request: z.infer<typeof SetEmployeeModuleEnabledInputSchema>;
+                receipt: EmployeeModuleBinding;
+              }
+            | undefined;
+          let lostBrandReplays = 0;
+          const peerModulesStarted = Promise.withResolvers<void>();
+          const peerModulesReady = Promise.withResolvers<void>();
           const teamSaveStarted = Promise.withResolvers<void>();
           const teamSaveReply = Promise.withResolvers<void>();
           const writes: unknown[] = [];
@@ -327,6 +554,14 @@ export function registerVocationalCatalogTests() {
           let preview: PersonalSkillPreviewResponse | undefined;
           let confirmations = 0;
           const library: PersonalSkillItem[] = [];
+          let loseBulkSkillReply = false;
+          let lostSkill:
+            | {
+                request: z.infer<typeof OfficialSkillWriteSchema>;
+                receipt: z.infer<typeof OfficialSkillViewSchema>;
+              }
+            | undefined;
+          let lostSkillReplays = 0;
           const repository = 'https://github.com/example/translation-review';
           await page.route('**/api/v1/me/native-task-queue?*', (route) =>
             route.fulfill({
@@ -335,10 +570,22 @@ export function registerVocationalCatalogTests() {
           );
           await page.route(
             '**/api/v1/employee-instances/*/modules?*',
-            (route) => {
+            async (route) => {
               const instance = new URL(route.request().url()).pathname
                 .split('/')
                 .at(-2)!;
+              if (instance === peer && failPeerModules) {
+                await route.fulfill({ status: 503, json: {} });
+                return;
+              }
+              if (instance === peer && holdPeerModules) {
+                peerModulesStarted.resolve();
+                await peerModulesReady.promise;
+              }
+              if (instance === peer && holdBulkPeerRead) {
+                bulkPeerRequested.resolve();
+                await bulkPeerReady.promise;
+              }
               const binding = grants.get(instance) ?? null;
               return route.fulfill({
                 json: {
@@ -370,18 +617,50 @@ export function registerVocationalCatalogTests() {
                 });
                 return;
               }
-              const body = OfficialSkillWriteSchema.parse(
-                request.postDataJSON(),
-              );
+              const payload: unknown = request.postDataJSON();
               expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
                 target.personId,
               );
               expect(url.searchParams.get('threadId')).toBe(target.threadId);
+              const parsed = OfficialSkillWriteSchema.safeParse(payload);
+              if (!parsed.success) {
+                const change =
+                  VocationalSkillManageRequestSchema.parse(payload);
+                const item = library.find(
+                  ({ id }) => id === change.installationId,
+                )!;
+                expect(change.operation).toBe('disable');
+                expect(change.expectedRevision).toBe(item.revision);
+                expect(change).toMatchObject({ instanceId: peer });
+                item.revision++;
+                item.bindings = item.bindings.map((binding) => ({
+                  ...binding,
+                  enabled: false,
+                  epoch: binding.epoch + 1,
+                }));
+                writes.push(change);
+                await route.fulfill({ json: { skill: item } });
+                return;
+              }
+              const body = parsed.data;
+              writes.push(body);
+              if (lostSkill?.request.requestId === body.requestId) {
+                expect(body).toEqual(lostSkill.request);
+                lostSkillReplays++;
+                await route.fulfill({ json: { official: lostSkill.receipt } });
+                return;
+              }
               const item = official.find(
                 ({ id }) => id === body.installationId,
               )!;
+              if (
+                body.operation === 'uninstall' &&
+                body.expectedRevision !== item.revision
+              ) {
+                await route.fulfill({ status: 409, json: {} });
+                return;
+              }
               expect(body.expectedRevision).toBe(item.revision);
-              writes.push(body);
               if (item.name === 'brand-topic' && body.operation === 'install') {
                 workflowBlocked = true;
                 await workflowWrite.promise;
@@ -395,6 +674,13 @@ export function registerVocationalCatalogTests() {
                 item.enabledEmployeeIds = item.enabledEmployeeIds.filter(
                   (id) => id !== body.instanceId,
                 );
+              if (loseBulkSkillReply && body.operation === 'disable') {
+                loseBulkSkillReply = false;
+                expect(body.instanceId).toBe(peer);
+                lostSkill = { request: body, receipt: structuredClone(item) };
+                await route.fulfill({ status: 503, json: {} });
+                return;
+              }
               await route.fulfill({ json: { official: item } });
             } else if (url.pathname.endsWith('/skills')) {
               await route.fulfill({ json: employee });
@@ -449,25 +735,37 @@ export function registerVocationalCatalogTests() {
               });
             } else if (url.pathname.endsWith('/team-task-plugin')) {
               if (request.method() === 'POST') {
-                teamWrites++;
-                expect(request.postDataJSON()).toEqual({
+                const change = EmployeeApplicationPluginChangeSchema.parse(
+                  request.postDataJSON(),
+                );
+                const enabled = teamWrites === 0;
+                expect(change).toEqual({
                   operation: 'configure',
-                  revision: 1,
-                  employeeChanges: [{ employeeId: peer, enabled: true }],
+                  revision: teamRevision,
+                  employeeChanges: [{ employeeId: peer, enabled }],
                 });
-                teamRevision = 2;
-                teamSaveStarted.resolve();
-                await teamSaveReply.promise;
-                await route.fulfill({
-                  json: {
-                    revision: 2,
-                    installed: true,
-                    enabledEmployeeIds: [target.employeeInstanceId, peer],
-                  },
-                });
-                return;
-              }
-              if (!teamReadable) {
+                if (loseTeamBeforeSave) {
+                  expect(enabled).toBe(false);
+                  loseTeamBeforeSave = false;
+                  lostTeamRequests++;
+                  await route.fulfill({ status: 503, json: {} });
+                  return;
+                }
+                if (holdTeamRetry) {
+                  expect(enabled).toBe(false);
+                  teamRetryStarted.resolve();
+                  await teamRetryReply.promise;
+                }
+                teamWrites++;
+                teamRevision++;
+                teamEmployees = enabled
+                  ? [target.employeeInstanceId, peer]
+                  : [target.employeeInstanceId];
+                if (enabled) {
+                  teamSaveStarted.resolve();
+                  await teamSaveReply.promise;
+                }
+              } else if (!teamReadable) {
                 await route.fulfill({ status: 403, json: {} });
                 return;
               }
@@ -476,19 +774,25 @@ export function registerVocationalCatalogTests() {
                   ? {
                       revision: teamRevision,
                       installed: true,
-                      enabledEmployeeIds:
-                        teamRevision === 1
-                          ? [target.employeeInstanceId]
-                          : [target.employeeInstanceId, peer],
+                      enabledEmployeeIds: teamEmployees,
                     }
                   : { revision: 0, installed: false, enabledEmployeeIds: [] },
               });
             } else if (url.pathname.endsWith('/subagent-plugin')) {
+              if (request.method() === 'POST') {
+                expect(request.postDataJSON()).toEqual({
+                  operation: 'configure',
+                  revision: subagentRevision,
+                  employeeChanges: [{ employeeId: peer, enabled: false }],
+                });
+                subagentRevision++;
+                subagentEmployees = [];
+              }
               await route.fulfill({
                 json: {
-                  revision: 1,
+                  revision: subagentRevision,
                   installed: true,
-                  enabledEmployeeIds: [peer],
+                  enabledEmployeeIds: subagentEmployees,
                 },
               });
             } else if (
@@ -499,17 +803,22 @@ export function registerVocationalCatalogTests() {
                 request.postDataJSON(),
               );
               if (add.success) {
+                const expectedEmployee = grants.has(target.employeeInstanceId)
+                  ? peer
+                  : target.employeeInstanceId;
                 expect(url.pathname).toBe(
-                  `/api/v1/d-entry/panels/${peer}/modules`,
+                  `/api/v1/d-entry/panels/${expectedEmployee}/modules`,
                 );
-                expect(url.searchParams.get('threadId')).toBeNull();
+                expect(url.searchParams.get('threadId')).toBe(
+                  expectedEmployee === peer ? null : target.threadId,
+                );
                 expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
                   target.personId,
                 );
-                expect(add.data.instanceId).toBe(peer);
+                expect(add.data.instanceId).toBe(expectedEmployee);
                 expect(add.data.workspaceId).toBe(target.workspaceId);
                 expect(add.data.release).toEqual(brandMediaRelease);
-                expect(grants.has(peer)).toBe(false);
+                expect(grants.has(expectedEmployee)).toBe(false);
                 const binding = EmployeeModuleBindingSchema.parse({
                   organizationId: target.organizationId,
                   ownerId: target.personId,
@@ -520,15 +829,30 @@ export function registerVocationalCatalogTests() {
                   enabledAt: '2026-12-01T16:00:00Z',
                   revokedAt: null,
                 });
-                grants.set(peer, binding);
+                grants.set(expectedEmployee, binding);
                 await route.fulfill({ json: { binding, replayed: false } });
                 return;
               }
               const body = SetEmployeeModuleEnabledInputSchema.parse(
                 request.postDataJSON(),
               );
+              if (lostBrand?.request.requestId === body.requestId) {
+                expect(body).toEqual(lostBrand.request);
+                lostBrandReplays++;
+                await route.fulfill({
+                  json: { binding: lostBrand.receipt, replayed: true },
+                });
+                return;
+              }
               const binding = grants.get(body.instanceId)!;
-              expect(url.searchParams.get('threadId')).toBe(target.threadId);
+              expect(url.pathname).toBe(
+                `/api/v1/d-entry/panels/${body.instanceId}/modules`,
+              );
+              expect(url.searchParams.get('threadId')).toBe(
+                body.instanceId === target.employeeInstanceId
+                  ? target.threadId
+                  : null,
+              );
               expect(body.expectedRevision).toBe(binding.revision);
               expect(body.release).toEqual(brandMediaRelease);
               writes.push(body);
@@ -538,6 +862,12 @@ export function registerVocationalCatalogTests() {
                 revokedAt: body.enabled ? null : '2026-12-01T16:00:00Z',
               };
               grants.set(body.instanceId, changed);
+              if (loseBrandReplyFor === body.instanceId) {
+                loseBrandReplyFor = undefined;
+                lostBrand = { request: body, receipt: changed };
+                await route.fulfill({ status: 503, json: {} });
+                return;
+              }
               await route.fulfill({
                 json: { binding: changed, replayed: false },
               });
@@ -600,7 +930,7 @@ export function registerVocationalCatalogTests() {
 
           try {
             await card('Office 文档处理')
-              .getByText('内置', { exact: true })
+              .getByText('已内置', { exact: true })
               .waitFor();
           } catch (error) {
             await writeFile(
@@ -632,9 +962,7 @@ export function registerVocationalCatalogTests() {
               .getAttribute('aria-selected'),
           ).toBe('true');
           await select(/^通用技能 /);
-          await filters
-            .getByRole('tab', { name: /^全部 / })
-            .press('ArrowRight');
+          await filters.getByRole('tab', { name: /^全部 / }).press('ArrowDown');
           const installedFilter = filters.getByRole('tab', {
             name: /^已安装 /,
           });
@@ -668,8 +996,11 @@ export function registerVocationalCatalogTests() {
               ),
             ).toBe(visualHeight);
 
-          await detail('Office 文档处理').click();
+          await detail('Office 文档处理').press('Enter');
           const skills = dialog('Office 文档处理');
+          await skills
+            .getByText('基础内置技能，已为 1 位员工提供。', { exact: true })
+            .waitFor();
           await capture(page, skills, out, 'skill-detail', {
             dialogWidth: 560,
           });
@@ -805,27 +1136,53 @@ export function registerVocationalCatalogTests() {
           await filters.getByRole('tab', { name: /^全部 / }).click();
 
           await outline.click();
+          const quick = dialog('安装前端设计');
+          await quick.waitFor();
+          expect(writes).toHaveLength(0);
+          expect(await dialog('前端设计').count()).toBe(0);
+          await capture(page, quick, out, 'quick-install', {
+            dialogWidth: 432,
+          });
+          const all = quick.getByRole('checkbox', {
+            name: '全选',
+            exact: true,
+          });
+          const mixed = () =>
+            all.evaluate((input: HTMLInputElement) => input.indeterminate);
+          await all.press('Space');
+          await expect.poll(() => all.isChecked()).toBe(true);
+          await quick
+            .getByRole('switch', { name: '产品策划', exact: true })
+            .click();
+          expect(await mixed()).toBe(true);
+          expect(await all.isChecked()).toBe(false);
+          await all.click();
+          expect(await all.isChecked()).toBe(true);
+          await all.click();
+          expect(await all.isChecked()).toBe(false);
+          await quick.getByRole('button', { name: '确认安装' }).click();
+          await dialog('前端设计')
+            .getByRole('button', { name: '关闭' })
+            .click();
           await card('前端设计')
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
           await select(/^工作流程 /);
           await card('品牌选题').waitFor();
           await capture(page, shelf, out, 'workflows', { columns: 3 });
-          await detail('品牌选题').click();
+          await card('品牌选题').click({ position: { x: 12, y: 60 } });
           const flow = dialog('品牌选题');
           await capture(page, flow, out, 'workflow-detail', {
             dialogWidth: 640,
           });
-          await flow
-            .getByRole('button', { name: '安装…', exact: true })
-            .click();
+          await flow.getByRole('button', { name: '安装', exact: true }).click();
           const installFlow = dialog('安装品牌选题');
           await expect
             .poll(async () => (await installFlow.boundingBox())?.width)
-            .toBe(528);
+            .toBe(432);
           try {
             await installFlow
-              .getByRole('button', { name: '仅安装', exact: true })
+              .getByRole('button', { name: '确认安装', exact: true })
               .click();
             await expect.poll(() => workflowBlocked).toBe(true);
             await page.keyboard.press('Escape');
@@ -839,42 +1196,132 @@ export function registerVocationalCatalogTests() {
             workflowWrite.resolve();
           }
           await flow
-            .getByRole('button', { name: '启用到员工…', exact: true })
+            .getByRole('switch', { name: '小 A', exact: true })
             .waitFor();
           await flow.getByRole('button', { name: '卸载', exact: true }).click();
           const uninstall = dialog('卸载“品牌选题”？');
           await expect
             .poll(async () => (await uninstall.boundingBox())?.width)
             .toBe(528);
+          const workflowItem = official.find(
+            ({ name }) => name === 'brand-topic',
+          )!;
+          workflowItem.revision++;
+          workflowItem.state = 'uninstalled';
+          const confirmUninstall = uninstall.getByRole('button', {
+            name: '确认卸载',
+            exact: true,
+          });
+          await confirmUninstall.click();
+          await uninstall
+            .getByText('技能状态已变化，请返回详情核对。')
+            .waitFor();
+          expect(await confirmUninstall.isDisabled()).toBe(true);
           await uninstall
             .getByRole('button', { name: '取消', exact: true })
             .click();
-          await flow.waitFor();
-          await page.keyboard.press('Escape');
+          await flow.getByRole('button', { name: '安装', exact: true }).click();
+          await installFlow
+            .getByRole('button', { name: '确认安装', exact: true })
+            .click();
+          await flow
+            .getByRole('switch', { name: '小 A', exact: true })
+            .press('Escape');
           await flow.waitFor({ state: 'hidden' });
+          await shelf.waitFor();
 
-          await select(/^应用插件 /);
           const media = card('品牌自媒体');
+          const plugin = dialog('品牌自媒体');
+          const brandStatus = shelf.getByRole('region', {
+            name: '品牌自媒体状态',
+          });
+          await select(/^员工启停 /);
+          await brandStatus
+            .getByRole('button', { name: '重新读取启用状态' })
+            .waitFor();
+          const currentRow = shelf.getByRole('region', {
+            name: '小 A',
+            exact: true,
+          });
+          const currentBulk = currentRow.getByRole('checkbox', {
+            name: '全选',
+          });
+          expect(await currentBulk.isDisabled()).toBe(true);
+          await select(/^应用插件 /);
           await media
-            .getByRole('button', { name: '打开', exact: true })
+            .getByRole('button', { name: '安装', exact: true })
+            .click();
+          const installBrand = dialog('安装品牌自媒体');
+          const installA = installBrand.getByRole('switch', { name: '小 A' });
+          const installB = installBrand.getByRole('switch', {
+            name: '产品策划',
+          });
+          expect(await installA.isEnabled()).toBe(true);
+          expect(await installB.isDisabled()).toBe(true);
+          await installA.click();
+          await installBrand.getByRole('button', { name: '确认安装' }).click();
+          await plugin
+            .getByRole('button', { name: '打开面板', exact: true })
+            .waitFor();
+          expect(grants.get(target.employeeInstanceId)?.revokedAt).toBeNull();
+          await plugin
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+
+          failPeerModules = false;
+          holdPeerModules = true;
+          try {
+            await select(/^员工启停 /);
+            await peerModulesStarted.promise;
+            expect(
+              await shelf
+                .getByRole('region', { name: '产品策划', exact: true })
+                .getByRole('checkbox', { name: '全选' })
+                .isDisabled(),
+            ).toBe(true);
+            await select(/^应用插件 /);
+            await media
+              .getByText('已安装 · 启用状态待确认', { exact: true })
+              .waitFor();
+            await detail('品牌自媒体').click();
+            await plugin
+              .getByRole('button', { name: '打开面板', exact: true })
+              .waitFor();
+            expect(
+              await plugin.getByRole('checkbox', { name: '全选' }).isDisabled(),
+            ).toBe(true);
+            expect(
+              await plugin
+                .getByRole('switch', { name: '小 A', exact: true })
+                .isEnabled(),
+            ).toBe(true);
+            await plugin
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await plugin.waitFor({ state: 'hidden' });
+          } finally {
+            holdPeerModules = false;
+            peerModulesReady.resolve();
+          }
+          await media
+            .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
           await capture(page, shelf, out, 'plugins', { columns: 3 });
           await detail('品牌自媒体').click();
-          const plugin = dialog('品牌自媒体');
           await capture(page, plugin, out, 'plugin-detail', {
             dialogWidth: 560,
           });
           const brandToggle = plugin.getByRole('switch', {
-            name: '为当前员工启用 品牌自媒体',
+            name: '小 A',
             exact: true,
           });
           await brandToggle.click();
-          await plugin
-            .getByRole('button', { name: '为当前员工启用', exact: true })
-            .waitFor();
+          await expect
+            .poll(() => brandToggle.getAttribute('aria-checked'))
+            .toBe('false');
           expect(
             await plugin
-              .getByRole('button', { name: '打开', exact: true })
+              .getByRole('button', { name: '打开面板', exact: true })
               .count(),
           ).toBe(0);
           expect(
@@ -882,36 +1329,43 @@ export function registerVocationalCatalogTests() {
           ).not.toBeNull();
           await page.keyboard.press('Escape');
           await plugin.waitFor({ state: 'hidden' });
-          await media
-            .getByRole('button', { name: '为当前员工启用', exact: true })
-            .waitFor();
-          await media.getByText('未启用', { exact: true }).waitFor();
+          await media.getByText(/已安装 · 未启用/).waitFor();
           expect(
             await media
-              .getByRole('button', { name: '打开', exact: true })
+              .getByRole('button', { name: '打开面板', exact: true })
               .count(),
           ).toBe(0);
-          const configure = dialog('启用到员工');
+          const configure = dialog('团队任务');
           const child = card('子智能体');
-          await child.getByText('未启用', { exact: true }).waitFor();
+          await child.getByText(/已启 1 位员工/).waitFor();
           await child
             .getByRole('button', { name: '已安装', exact: true })
             .click();
-          await configure.waitFor();
-          await configure
+          const childManage = dialog('子智能体');
+          await childManage
+            .getByRole('button', { name: '保存', exact: true })
+            .waitFor();
+          await childManage
             .getByRole('button', { name: '关闭', exact: true })
             .click();
-          await configure.waitFor({ state: 'hidden' });
+          await childManage.waitFor({ state: 'hidden' });
           teamEnabled = true;
           await select(/^通用技能 /);
           await select(/^应用插件 /);
           const team = card('团队任务');
-          const teamShell = team.locator('..');
+          const teamStatus = shelf.getByRole('region', {
+            name: '团队任务状态',
+            exact: true,
+          });
+          const pluginInstalled = shelf
+            .getByRole('tablist', { name: '应用插件筛选' })
+            .getByRole('tab', { name: /^已安装 / });
+          await pluginInstalled.click();
           await team
-            .getByRole('button', { name: '打开', exact: true })
+            .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
           await team
-            .getByRole('button', { name: '启用到员工…', exact: true })
+            .getByRole('button', { name: '已安装', exact: true })
             .click();
           await configure.waitFor();
           const peerChoice = configure.getByRole('switch', {
@@ -936,26 +1390,66 @@ export function registerVocationalCatalogTests() {
                 ),
               );
             }, target);
+          await detail('团队任务').click();
+          await configure
+            .getByRole('button', { name: '卸载', exact: true })
+            .click();
+          const teamRemove = dialog('卸载团队任务？');
+          const confirmRemove = teamRemove.getByRole('button', {
+            name: '确认卸载',
+          });
+          expect(await confirmRemove.isEnabled()).toBe(true);
+          teamRevision++;
+          teamEmployees = [target.employeeInstanceId, peer];
+          await invalidateTeam();
+          await teamRemove
+            .getByText('员工授权已变化，请返回详情核对后再卸载。')
+            .waitFor();
+          expect(await confirmRemove.isDisabled()).toBe(true);
+          expect(teamWrites).toBe(0);
+          await teamRemove
+            .getByRole('button', { name: '取消', exact: true })
+            .click();
+          await expect
+            .poll(() => peerChoice.getAttribute('aria-checked'))
+            .toBe('true');
+          teamRevision++;
+          teamEmployees = [target.employeeInstanceId];
+          await invalidateTeam();
+          await expect
+            .poll(() => peerChoice.getAttribute('aria-checked'))
+            .toBe('false');
+          await configure
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await configure.waitFor({ state: 'hidden' });
+
           await team
-            .getByRole('button', { name: '启用到员工…', exact: true })
+            .getByRole('button', { name: '已安装', exact: true })
             .click();
           await configure.waitFor();
           teamReadable = false;
           await invalidateTeam();
           await configure.waitFor({ state: 'hidden' });
-          await teamShell
+          await teamStatus
             .getByText('暂时无法读取团队任务状态。', { exact: true })
             .waitFor();
           expect(
-            await team.getByRole('button', { name: /打开|启用到员工/ }).count(),
+            await team
+              .getByRole('button', { name: /去对话使用|已安装/ })
+              .count(),
           ).toBe(0);
           expect(teamWrites).toBe(0);
+          expect(await pluginInstalled.getAttribute('aria-selected')).toBe(
+            'true',
+          );
+          expect(await team.count()).toBe(0);
           teamReadable = true;
-          await teamShell
+          await teamStatus
             .getByRole('button', { name: '重试', exact: true })
             .click();
           await team
-            .getByRole('button', { name: '打开', exact: true })
+            .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
 
           const teamNotifications: unknown[] = [];
@@ -981,7 +1475,7 @@ export function registerVocationalCatalogTests() {
             });
           }, target);
           await team
-            .getByRole('button', { name: '启用到员工…', exact: true })
+            .getByRole('button', { name: '已安装', exact: true })
             .click();
           await peerChoice.click();
           try {
@@ -999,17 +1493,36 @@ export function registerVocationalCatalogTests() {
             .poll(() => teamNotifications)
             .toEqual([{ workspaceId: target.workspaceId, employees: [peer] }]);
           expect(
-            await team.getByRole('button', { name: /打开|启用到员工/ }).count(),
+            await team
+              .getByRole('button', { name: /去对话使用|已安装/ })
+              .count(),
           ).toBe(0);
           expect(teamWrites).toBe(1);
           teamReadable = true;
-          await teamShell
+          await teamStatus
             .getByRole('button', { name: '重试', exact: true })
             .click();
           await team
-            .getByRole('button', { name: '打开', exact: true })
+            .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
 
+          // Preserve a legacy enabled resource-bearing import so bulk disable
+          // proves it can revoke an unavailable capability.
+          const legacy = library[0]!;
+          const legacyBinding = {
+            id: uuid(99),
+            instanceId: peer,
+            workspaceId: target.workspaceId,
+            enabled: true,
+            epoch: 1,
+            label: '产品策划',
+          };
+          legacy.bindings = [legacyBinding];
+          await shelf
+            .getByRole('button', { name: '返回聊天', exact: true })
+            .click();
+          await shelf.waitFor({ state: 'hidden' });
+          await openCatalog(page);
           await select(/^员工启停 /);
           const peerDisclosure = shelf.getByRole('button', {
             name: '产品策划',
@@ -1039,20 +1552,17 @@ export function registerVocationalCatalogTests() {
           await a.click();
           await expect.poll(() => a.getAttribute('aria-checked')).toBe('false');
           expect(await b.getAttribute('aria-checked')).toBe('true');
-          const brandInstall = shelf.getByRole('button', {
-            name: '为产品策划安装并启用品牌自媒体',
-            exact: true,
-          });
+          expect(writes).toHaveLength(6);
           const peerBrand = shelf.getByRole('switch', {
             name: '产品策划 · 品牌自媒体',
             exact: true,
           });
-          await brandInstall.waitFor();
-          expect(await peerBrand.count()).toBe(0);
+          await peerBrand.waitFor();
+          expect(await peerBrand.getAttribute('aria-checked')).toBe('false');
           expect(grants.has(peer)).toBe(false);
           const previouslyRevoked = grants.get(target.employeeInstanceId);
           expect(previouslyRevoked?.revokedAt).toBe('2026-12-01T16:00:00Z');
-          await brandInstall.click();
+          await peerBrand.click();
           await expect
             .poll(() => peerBrand.getAttribute('aria-checked'))
             .toBe('true');
@@ -1064,6 +1574,203 @@ export function registerVocationalCatalogTests() {
             previouslyRevoked,
           );
 
+          const peerRow = shelf.getByRole('region', {
+            name: '产品策划',
+            exact: true,
+          });
+          const readyBulk = peerRow.getByRole('checkbox', {
+            name: '全选',
+            exact: true,
+          });
+          await readyBulk.waitFor();
+          const brandReconcile = brandStatus.getByRole('button', {
+            name: '核对上次操作',
+            exact: true,
+          });
+          loseBrandReplyFor = target.employeeInstanceId;
+          const currentBrand = currentRow.getByRole('switch', {
+            name: '小 A · 品牌自媒体',
+            exact: true,
+          });
+          await currentBrand.click();
+          await brandReconcile.waitFor();
+          expect(lostBrand?.request).toMatchObject({
+            instanceId: target.employeeInstanceId,
+            enabled: true,
+          });
+          await expect.poll(() => readyBulk.isEnabled()).toBe(true);
+          expect(await currentBulk.isDisabled()).toBe(true);
+          await brandReconcile.click();
+          await expect
+            .poll(() => currentBrand.getAttribute('aria-checked'))
+            .toBe('true');
+          expect(lostBrandReplays).toBe(1);
+
+          expect(
+            await readyBulk.evaluate(
+              (input: HTMLInputElement) => input.indeterminate,
+            ),
+          ).toBe(true);
+          await readyBulk.click();
+          await expect.poll(() => readyBulk.isChecked()).toBe(true);
+          loseBulkSkillReply = true;
+          await readyBulk.click();
+          const reconcile = shelf.getByRole('button', {
+            name: '核对上次操作',
+            exact: true,
+          });
+          await reconcile.waitFor();
+          expect(lostSkill?.request).toMatchObject({
+            instanceId: peer,
+            operation: 'disable',
+          });
+          expect(teamWrites).toBe(1);
+          expect(grants.get(peer)?.revokedAt).toBeNull();
+          const other = grants.get(target.employeeInstanceId)!;
+          grants.set(other.instanceId, {
+            ...other,
+            revision: other.revision + 1,
+          });
+          const refreshed = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname ===
+              `/api/v1/employee-instances/${other.instanceId}/modules`,
+          );
+          await page.evaluate(() =>
+            window.dispatchEvent(
+              new Event('allrice.employee-plugin-directory-changed'),
+            ),
+          );
+          expect((await refreshed).status()).toBe(200);
+          loseBrandReplyFor = peer;
+          await reconcile.click();
+          const resumeBatch = shelf.getByRole('button', {
+            name: '核对并继续批量设置',
+            exact: true,
+          });
+          await resumeBatch.waitFor();
+          expect(lostBrand?.request).toMatchObject({
+            instanceId: peer,
+            enabled: false,
+          });
+          expect(teamWrites).toBe(1);
+          expect(subagentEmployees).toEqual([peer]);
+          await shelf
+            .getByRole('button', { name: '返回聊天', exact: true })
+            .click();
+          await shelf.waitFor({ state: 'hidden' });
+          await openCatalog(page);
+          await resumeBatch.waitFor();
+          await select(/^员工启停 /);
+          await expect.poll(() => brandReconcile.isEnabled()).toBe(true);
+          loseTeamBeforeSave = true;
+          await resumeBatch.click();
+          await expect.poll(() => lostTeamRequests).toBe(1);
+          await expect.poll(() => lostBrandReplays).toBe(2);
+          expect(teamWrites).toBe(1);
+          expect(subagentEmployees).toEqual([peer]);
+          const teamToggle = peerRow.getByRole('switch', {
+            name: '产品策划 · 团队任务',
+            exact: true,
+          });
+          await expect.poll(() => teamToggle.isEnabled()).toBe(true);
+          holdTeamRetry = true;
+          try {
+            await resumeBatch.click();
+            await teamRetryStarted.promise;
+            await shelf
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click();
+            await shelf.waitFor({ state: 'hidden' });
+            await openCatalog(page);
+            await resumeBatch.waitFor();
+            expect(await resumeBatch.isDisabled()).toBe(true);
+            expect(teamWrites).toBe(1);
+          } finally {
+            holdTeamRetry = false;
+            teamRetryReply.resolve();
+          }
+          await expect.poll(() => teamWrites).toBe(2);
+          expect(subagentEmployees).toEqual([peer]);
+          await resumeBatch.click();
+          await resumeBatch.waitFor({ state: 'hidden' });
+          await expect
+            .poll(() => teamEmployees)
+            .toEqual([target.employeeInstanceId]);
+          await expect.poll(() => subagentEmployees).toEqual([]);
+          await select(/^员工启停 /);
+          await expect
+            .poll(() => peerBrand.getAttribute('aria-checked'))
+            .toBe('false');
+          await peerRow
+            .getByRole('button', { name: '停用绑定', exact: true })
+            .waitFor({ state: 'hidden' });
+          expect(legacy.bindings[0]?.enabled).toBe(false);
+          expect(lostSkillReplays).toBe(1);
+          expect(teamWrites).toBe(2);
+          expect(await readyBulk.isChecked()).toBe(false);
+          expect(
+            await readyBulk.evaluate(
+              (input: HTMLInputElement) => input.indeterminate,
+            ),
+          ).toBe(false);
+          await select(/^应用插件 /);
+          await detail('品牌自媒体').click();
+          const pluginA = plugin.getByRole('switch', {
+            name: '小 A',
+            exact: true,
+          });
+          const pluginB = plugin.getByRole('switch', {
+            name: '产品策划',
+            exact: true,
+          });
+          await pluginA.click();
+          await expect
+            .poll(() => pluginA.getAttribute('aria-checked'))
+            .toBe('false');
+          expect(await pluginB.getAttribute('aria-checked')).toBe('false');
+          const revisionBeforeSelection = grants.get(peer)?.revision;
+          loseBrandReplyFor = target.employeeInstanceId;
+          const allBrand = plugin.getByRole('checkbox', {
+            name: '全选',
+            exact: true,
+          });
+          holdBulkPeerRead = true;
+          const continueBrandSelection = plugin.getByRole('button', {
+            name: '继续设置',
+            exact: true,
+          });
+          try {
+            await allBrand.click();
+            await bulkPeerRequested.promise;
+            await plugin
+              .getByRole('button', { name: '核对上次操作', exact: true })
+              .click();
+            await continueBrandSelection.waitFor();
+            expect(await continueBrandSelection.isDisabled()).toBe(true);
+            expect(grants.get(peer)?.revision).toBe(revisionBeforeSelection);
+            expect(lostBrandReplays).toBe(3);
+          } finally {
+            holdBulkPeerRead = false;
+            bulkPeerReady.resolve();
+          }
+          await continueBrandSelection.click();
+          await expect.poll(() => allBrand.isChecked()).toBe(true);
+          expect(grants.get(peer)?.revokedAt).toBeNull();
+          expect(grants.get(peer)?.revision).toBe(revisionBeforeSelection! + 1);
+          expect(lostBrandReplays).toBe(3);
+          await plugin
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          const confirmedWrites = writes.length;
+
+          await select(/^行业能力 /);
+          await shelf
+            .getByText('暂无已发布的行业能力。', { exact: true })
+            .waitFor();
+          expect(
+            await shelf.getByRole('tablist', { name: '行业能力包' }).count(),
+          ).toBe(0);
           await select(/^通用技能 /);
           await page.setViewportSize({ width: 390, height: 844 });
           await add.click();
@@ -1105,7 +1812,9 @@ export function registerVocationalCatalogTests() {
           expect(await draft.innerText()).toBe('请保留这段原输入。');
           expect(await readSession()).toEqual(originalSession);
           await openCatalog(page);
-          await card('前端设计').getByText('已安装', { exact: true }).waitFor();
+          await card('前端设计')
+            .getByText(/已安装 · 未启用/)
+            .waitFor();
           expect(await add.count()).toBe(0);
           expect(
             await card('前端设计')
@@ -1119,7 +1828,7 @@ export function registerVocationalCatalogTests() {
               .getByRole('button', { name: '卸载', exact: true })
               .count(),
           ).toBe(0);
-          expect(writes).toHaveLength(4);
+          expect(writes).toHaveLength(confirmedWrites);
           expect(promptRequests).toBe(0);
           expect(errors).toEqual([]);
           await writeFile(

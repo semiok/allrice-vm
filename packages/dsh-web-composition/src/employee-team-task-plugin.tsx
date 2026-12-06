@@ -4,132 +4,110 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import { Button } from '@allrice/ui/workbench';
+import { Button, StatusNotice } from '@allrice/ui/workbench';
 import {
   IconAgentPresetOutlineRegular,
   IconUsersOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   subagentPluginClient,
   teamTaskPluginClient,
 } from './employee-team-task-plugin-http';
-import { EmployeeVocationalPluginCard } from './employee-vocational-plugin-card';
+import type { VocationalPlugin } from './employee-vocational-plugin-card';
+import { TeamTaskGuide } from './employee-team-task-plugin-guide';
 import {
   VocationalSkillRequestError,
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
-import css from './employee-vocational-skills.module.css';
-import {
-  EmployeeTeamTaskPluginDialog,
-  type PluginDialog,
-} from './employee-team-task-plugin-dialog';
 
 const responseTimeoutMs = 8_000;
-
+const uncertainWriteMessage = '暂时无法确认操作结果，请重新读取。';
 type PluginDefinition = typeof teamTaskPlugin | typeof subagentPlugin;
-type PluginBindings = {
-  plugin: PluginDefinition;
-  view: EmployeeApplicationPluginView | undefined;
-  saving: boolean;
-  feedback: ReactNode;
-  setEnabled(employeeId: string, enabled: boolean): void;
-};
-
 type PluginProps = {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   employees: readonly { id: string; name: string }[];
   pendingChanges: Map<string, EmployeeApplicationPluginChange>;
+  inFlightChanges: Map<string, Promise<void>>;
+  canManage: boolean;
+  active: boolean;
+  refresh: number;
   back(): void;
 };
 
-export function EmployeeManagedApplicationPlugins({
-  renderEmployees,
-  ...props
-}: PluginProps & {
-  renderEmployees?(bindings: readonly PluginBindings[]): ReactNode;
-}) {
-  if (renderEmployees)
-    return (
-      <EmployeeApplicationPlugin
-        {...props}
-        plugin={teamTaskPlugin}
-        client={teamTaskPluginClient}
-        renderEmployees={(team) => (
-          <EmployeeApplicationPlugin
-            {...props}
-            plugin={subagentPlugin}
-            client={subagentPluginClient}
-            renderEmployees={(subagent) => renderEmployees([team, subagent])}
-          />
-        )}
-      />
+function reflectsChange(
+  view: EmployeeApplicationPluginView,
+  change: EmployeeApplicationPluginChange,
+) {
+  if (change.operation === 'uninstall') return !view.installed;
+  if (!view.installed) return false;
+  if (change.operation === 'install')
+    return change.employeeIds.every((id) =>
+      view.enabledEmployeeIds.includes(id),
     );
-  return (
-    <>
-      <EmployeeApplicationPlugin
-        {...props}
-        plugin={teamTaskPlugin}
-        client={teamTaskPluginClient}
-      />
-      <EmployeeApplicationPlugin
-        {...props}
-        plugin={subagentPlugin}
-        client={subagentPluginClient}
-      />
-    </>
+  return change.employeeChanges.every(
+    ({ employeeId, enabled }) =>
+      view.enabledEmployeeIds.includes(employeeId) === enabled,
   );
 }
 
-function EmployeeApplicationPlugin({
-  scope,
-  scopeSignal,
-  employees,
-  pendingChanges,
-  back,
-  renderEmployees,
-  plugin,
-  client,
-}: PluginProps & {
-  plugin: PluginDefinition;
-  client: typeof teamTaskPluginClient;
-  renderEmployees?(bindings: PluginBindings): ReactNode;
-}) {
+export function useManagedVocationalPlugins(props: PluginProps) {
+  const team = useManagedPlugin(props, teamTaskPlugin, teamTaskPluginClient);
+  const subagent = useManagedPlugin(
+    props,
+    subagentPlugin,
+    subagentPluginClient,
+  );
+  return [team, subagent];
+}
+
+function useManagedPlugin(
+  {
+    scope,
+    scopeSignal,
+    employees,
+    pendingChanges,
+    inFlightChanges,
+    canManage,
+    active,
+    refresh,
+    back,
+  }: PluginProps,
+  plugin: PluginDefinition,
+  client: typeof teamTaskPluginClient,
+): VocationalPlugin {
   const loadError = `暂时无法读取${plugin.name}状态。`;
   const [view, setView] = useState<EmployeeApplicationPluginView>();
-  const [dialog, setDialog] = useState<PluginDialog>();
-  const [selected, setSelected] = useState<readonly string[]>([]);
-  const [initial, setInitial] = useState<EmployeeApplicationPluginView>();
+  const [denied, setDenied] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [entryOpening, setEntryOpening] = useState(false);
   const [error, setError] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const opening = useRef<AbortController | undefined>(undefined);
-  const latest = useRef<EmployeeApplicationPluginView | undefined>(undefined);
+  const opening = useRef<AbortController>(undefined);
+  const writing = useRef(false);
+  const latest = useRef<EmployeeApplicationPluginView>(undefined);
   const authority = useRef(0);
+  const canWrite = useRef(false);
+  useLayoutEffect(() => {
+    canWrite.current = canManage && !reading && !error;
+  }, [canManage, reading, error]);
   const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
   const pendingKey = plugin.id + ':' + workspaceId;
+
   const clearDenied = useCallback((cause: unknown) => {
     if (
       !(cause instanceof VocationalSkillRequestError) ||
-      (cause.status !== 401 && cause.status !== 403)
+      ![401, 403].includes(cause.status)
     )
-      return false;
+      return;
     authority.current++;
     opening.current?.abort();
     latest.current = undefined;
     setView(undefined);
-    setDialog(undefined);
-    setSelected([]);
-    setInitial(undefined);
-    return true;
+    setReading(false);
+    setDenied(true);
   }, []);
 
   const observe = useCallback(
@@ -138,18 +116,12 @@ function EmployeeApplicationPlugin({
         return latest.current;
       latest.current = next;
       setView(next);
+      setDenied(false);
       const change = pendingChanges.get(pendingKey);
+      if (change && next.revision >= change.revision) setError('');
       if (change && next.revision > change.revision) {
         pendingChanges.delete(pendingKey);
-        const applied =
-          change.operation === 'configure'
-            ? next.installed &&
-              change.employeeChanges.every(
-                ({ employeeId, enabled }) =>
-                  next.enabledEmployeeIds.includes(employeeId) === enabled,
-              )
-            : next.installed === (change.operation === 'install');
-        if (applied)
+        if (reflectsChange(next, change))
           client.notify(
             { organizationId, personId, workspaceId, employeeInstanceId },
             change,
@@ -169,6 +141,7 @@ function EmployeeApplicationPlugin({
   );
 
   useLayoutEffect(() => {
+    if (!active) return;
     const stop = client.watch(
       { organizationId, personId, workspaceId, employeeInstanceId },
       (affectsEmployee) => {
@@ -179,272 +152,263 @@ function EmployeeApplicationPlugin({
     );
     return () => {
       stop();
-      const pending = opening.current;
-      opening.current = undefined;
-      pending?.abort();
+      opening.current?.abort();
     };
-  }, [client, organizationId, personId, workspaceId, employeeInstanceId]);
+  }, [
+    active,
+    client,
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+  ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!active) return;
+    setReading(true);
     const controller = new AbortController();
-    const revision = authority.current;
-    const active = AbortSignal.any([controller.signal, scopeSignal]);
-    const request = AbortSignal.any([
-      active,
-      AbortSignal.timeout(responseTimeoutMs),
-    ]);
-    void client.request(scope, request).then(
-      (next) => {
-        if (!active.aborted && revision === authority.current) {
+    const lifetime = AbortSignal.any([controller.signal, scopeSignal]);
+    const read = () => {
+      if (lifetime.aborted) return;
+      const revision = authority.current;
+      const request = AbortSignal.any([
+        lifetime,
+        AbortSignal.timeout(responseTimeoutMs),
+      ]);
+      void client.request(scope, request).then(
+        (next) => {
+          if (lifetime.aborted || revision !== authority.current) return;
           observe(next);
-          setError((previous) => {
-            // r1-exempt(display): clear this component's own load error after a successful GET
-            return previous === loadError ? '' : previous;
-          });
-        }
-      },
-      (cause: unknown) => {
-        if (active.aborted || revision !== authority.current) return;
-        clearDenied(cause);
-        setError((previous) => previous || loadError);
-      },
-    );
+          setReading(false);
+          // r1-exempt(display): a fresh authoritative read resolves these messages.
+          setError((previous) =>
+            previous === loadError || previous === uncertainWriteMessage
+              ? ''
+              : previous,
+          );
+        },
+        (cause: unknown) => {
+          if (lifetime.aborted || revision !== authority.current) return;
+          setReading(false);
+          clearDenied(cause);
+          setError((previous) => previous || loadError);
+        },
+      );
+    };
+    const priorWrite = writing.current
+      ? undefined
+      : inFlightChanges.get(pendingKey);
+    if (priorWrite) void priorWrite.then(read);
+    else read();
     return () => controller.abort();
   }, [
+    active,
     client,
     scope,
     scopeSignal,
+    refresh,
     loadAttempt,
     loadError,
     observe,
     clearDenied,
+    inFlightChanges,
+    pendingKey,
   ]);
 
-  function submit(operation: EmployeeApplicationPluginChange['operation']) {
-    if (!initial || saving) return;
-    const { revision, enabledEmployeeIds } = initial;
-    let change: EmployeeApplicationPluginChange;
-    if (operation === 'install') {
-      change = { operation, revision, employeeIds: [...selected] };
-    } else if (operation === 'configure') {
-      const changed = new Set([...enabledEmployeeIds, ...selected]);
-      change = {
-        operation,
-        revision,
-        employeeChanges: [...changed].flatMap((employeeId) => {
-          const enabled = selected.includes(employeeId);
-          return enabled !== enabledEmployeeIds.includes(employeeId)
-            ? [{ employeeId, enabled }]
-            : [];
-        }),
-      };
-    } else {
-      change = { operation, revision };
-    }
-    void applyChange(change);
-  }
-
   async function applyChange(change: EmployeeApplicationPluginChange) {
-    if (saving) return;
-    const revision = authority.current;
+    if (
+      !canWrite.current ||
+      writing.current ||
+      inFlightChanges.has(pendingKey) ||
+      opening.current ||
+      scopeSignal.aborted
+    )
+      return false;
+    let complete!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    inFlightChanges.set(pendingKey, finished);
+    writing.current = true;
+    const epoch = authority.current;
     setSaving(true);
-    setError('');
     try {
-      const request = AbortSignal.any([
-        scopeSignal,
-        AbortSignal.timeout(responseTimeoutMs),
-      ]);
-      const next = await client.request(scope, request, change);
-      if (scopeSignal.aborted) return;
-      if (revision !== authority.current) {
-        // Notify peers to reauthorize their reads without restoring this view.
+      const next = await client.request(
+        scope,
+        AbortSignal.any([scopeSignal, AbortSignal.timeout(responseTimeoutMs)]),
+        change,
+      );
+      if (scopeSignal.aborted) return false;
+      if (epoch !== authority.current) {
+        // A late receipt invalidates peers without restoring this denied view.
         client.notify(scope, change);
-        return;
+        return false;
       }
-      if (observe(next) === next) client.notify(scope, change);
-      if (!renderEmployees) setDialog('details');
-    } catch (error) {
-      if (scopeSignal.aborted) return;
+      const current = observe(next);
+      if (!reflectsChange(current, change)) {
+        setError(uncertainWriteMessage);
+        setLoadAttempt((attempt) => attempt + 1);
+        return false;
+      }
+      if (current === next) client.notify(scope, change);
+      return true;
+    } catch (cause) {
+      if (scopeSignal.aborted) return false;
       if (
-        !(error instanceof VocationalSkillRequestError) ||
-        error.status >= 500
+        !(cause instanceof VocationalSkillRequestError) ||
+        cause.status === 408 ||
+        cause.status >= 500
       )
         pendingChanges.set(pendingKey, change);
-      if (revision !== authority.current) return;
-      if (clearDenied(error)) {
-        setError(loadError);
-        return;
-      }
-      if (!renderEmployees) setDialog('details');
-      setError('暂时无法确认操作结果，请重新读取。');
+      if (epoch !== authority.current) return false;
+      clearDenied(cause);
+      setError(uncertainWriteMessage);
       setLoadAttempt((attempt) => attempt + 1);
+      return false;
     } finally {
+      writing.current = false;
+      if (inFlightChanges.get(pendingKey) === finished)
+        inFlightChanges.delete(pendingKey);
+      complete();
       if (!scopeSignal.aborted) setSaving(false);
     }
   }
 
-  function configure(operation: 'install' | 'configure', current = view) {
-    if (!current) return;
-    setInitial(current);
-    setSelected(current.enabledEmployeeIds);
-    setDialog(operation);
-  }
-
   async function open() {
-    if (saving || opening.current) return;
+    if (writing.current || opening.current || error || scopeSignal.aborted)
+      return;
     const controller = new AbortController();
     opening.current = controller;
-    const active = AbortSignal.any([scopeSignal, controller.signal]);
-    setSaving(true);
-    setError('');
+    const lifetime = AbortSignal.any([scopeSignal, controller.signal]);
+    setEntryOpening(true);
     try {
-      const request = AbortSignal.any([
-        active,
-        AbortSignal.timeout(responseTimeoutMs),
-      ]);
-      const next = await client.request(scope, request);
-      if (active.aborted) return;
+      const next = await client.request(
+        scope,
+        AbortSignal.any([lifetime, AbortSignal.timeout(responseTimeoutMs)]),
+      );
+      if (lifetime.aborted) return;
       const current = observe(next);
-      if (!current.installed) {
-        configure('install', current);
-      } else if (
-        !current.enabledEmployeeIds.includes(scope.employeeInstanceId)
-      ) {
-        configure('configure', current);
-      } else if (scope.threadId) {
+      if (
+        current.installed &&
+        current.enabledEmployeeIds.includes(employeeInstanceId) &&
+        scope.threadId
+      )
         back();
-      } else {
-        setDialog('details');
-      }
     } catch (cause) {
-      if (!active.aborted) {
+      if (!lifetime.aborted) {
         clearDenied(cause);
         setError(loadError);
       }
     } finally {
       if (opening.current === controller) {
         opening.current = undefined;
-        if (!scopeSignal.aborted) setSaving(false);
+        if (!scopeSignal.aborted) setEntryOpening(false);
       }
     }
   }
 
+  const isTeam = plugin.id === teamTaskPlugin.id;
+  const Icon = isTeam ? IconUsersOutlineRegular : IconAgentPresetOutlineRegular;
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
-  function retry() {
-    setError('');
-    setLoadAttempt((attempt) => attempt + 1);
-  }
-
-  const notice = error ? (
-    <>
-      <p role="alert" className={css.muted}>
-        {error}
+  return {
+    id: plugin.id,
+    title: plugin.name,
+    description: plugin.description,
+    icon: <Icon size={16} />,
+    kind: 'conversation',
+    installed: view?.installed,
+    revision: String(view?.revision ?? ''),
+    choices: employees.map(({ id, name }) => ({
+      id,
+      label: name,
+      checked: view?.enabledEmployeeIds.includes(id) === true,
+      revision: view && !error && !reading ? String(view.revision) : undefined,
+    })),
+    saving: saving || entryOpening || inFlightChanges.has(pendingKey),
+    reading,
+    opening: entryOpening,
+    canManage: canManage && !!view && !error && !reading,
+    denied,
+    guide: isTeam ? (
+      <TeamTaskGuide />
+    ) : (
+      <p>
+        启用后，可在对话中请员工派出子智能体，并在对话顶部查看子任务的进度和过程。
       </p>
-      <Button
-        type="button"
-        variant="outline"
-        onClick={() => {
-          setError('');
-          setLoadAttempt((attempt) => attempt + 1);
-        }}
-      >
-        重试
-      </Button>
-    </>
-  ) : undefined;
-
-  if (renderEmployees)
-    return renderEmployees({
-      plugin,
-      view,
-      saving,
-      feedback: notice,
-      setEnabled(employeeId, enabled) {
-        if (!view?.installed) return;
-        void applyChange({
-          operation: 'configure',
-          revision: view.revision,
-          employeeChanges: [{ employeeId, enabled }],
+    ),
+    feedback: error ? (
+      <>
+        <StatusNotice tone="danger">{denied ? loadError : error}</StatusNotice>
+        <Button
+          variant="outline"
+          disabled={reading}
+          onClick={() => setLoadAttempt((attempt) => attempt + 1)}
+        >
+          重试
+        </Button>
+      </>
+    ) : active && (reading || !view) ? (
+      <StatusNotice>正在读取安装状态…</StatusNotice>
+    ) : undefined,
+    setEmployees(ids, enabled, expectedRevision) {
+      const current = latest.current;
+      if (!canWrite.current || !current?.installed || scopeSignal.aborted)
+        return Promise.resolve(false);
+      const employeeChanges = ids
+        .filter((id) => current.enabledEmployeeIds.includes(id) !== enabled)
+        .map((employeeId) => ({ employeeId, enabled }));
+      if (!employeeChanges.length) return Promise.resolve(true);
+      if (
+        expectedRevision !== undefined &&
+        String(current.revision) !== expectedRevision
+      )
+        return Promise.resolve(false);
+      return applyChange({
+        operation: 'configure',
+        revision: current.revision,
+        employeeChanges,
+      });
+    },
+    saveSelection(ids, expectedRevision) {
+      const current = latest.current;
+      if (!current || String(current.revision) !== expectedRevision)
+        return Promise.resolve(false);
+      if (!current.installed)
+        return applyChange({
+          operation: 'install',
+          revision: current.revision,
+          employeeIds: [...ids],
         });
-      },
-    });
-
-  const employeeAction = {
-    kind: 'configure' as const,
-    label: '启用到员工…',
-    disabled: saving,
-    onClick: () => configure('configure'),
-  };
-  const openAction = {
-    kind: view?.installed ? ('open' as const) : ('install' as const),
-    label: view?.installed ? '打开' : '安装',
-    disabled: saving,
-    onClick: () => void open(),
-  };
-  const actions = !view
-    ? []
-    : !view.installed
-      ? [openAction]
-      : currentEnabled
-        ? [employeeAction, openAction]
-        : [employeeAction];
-  const Icon =
-    plugin.id === teamTaskPlugin.id
-      ? IconUsersOutlineRegular
-      : IconAgentPresetOutlineRegular;
-  return (
-    <>
-      <EmployeeVocationalPluginCard
-        title={plugin.name}
-        description={plugin.description}
-        icon={<Icon size={16} />}
-        status={
-          view &&
-          (view.installed
-            ? currentEnabled
-              ? '当前员工已启用'
-              : '未启用'
-            : '未安装')
-        }
-        actions={actions}
-        onDetails={() => setDialog('details')}
-      >
-        {!dialog && notice}
-        {!view && !error && <p role="status">正在读取安装状态…</p>}
-      </EmployeeVocationalPluginCard>
-      {dialog && (
-        <EmployeeTeamTaskPluginDialog
-          dialog={dialog}
-          name={plugin.name}
-          subagent={plugin.id === 'subagent'}
-          view={view}
-          currentEnabled={currentEnabled}
-          hasThread={Boolean(scope.threadId)}
-          employees={employees}
-          selected={selected}
-          saving={saving}
-          error={error}
-          close={() => setDialog(undefined)}
-          choose={(id, checked) =>
-            setSelected((previous) =>
-              checked
-                ? [...previous, id]
-                : previous.filter((employee) => employee !== id),
-            )
+      const employeeChanges = employees.flatMap(({ id: employeeId }) => {
+        const enabled = ids.includes(employeeId);
+        return current.enabledEmployeeIds.includes(employeeId) === enabled
+          ? []
+          : [{ employeeId, enabled }];
+      });
+      return employeeChanges.length
+        ? applyChange({
+            operation: 'configure',
+            revision: current.revision,
+            employeeChanges,
+          })
+        : Promise.resolve(true);
+    },
+    remove(expectedRevision) {
+      const current = latest.current;
+      return current?.installed && String(current.revision) === expectedRevision
+        ? applyChange({
+            operation: 'uninstall',
+            revision: current.revision,
+          })
+        : Promise.resolve(false);
+    },
+    cancelEntry: () => opening.current?.abort(),
+    entry:
+      currentEnabled && scope.threadId && !error && !reading
+        ? {
+            label: '去对话使用',
+            open,
           }
-          openPlugin={() => void open()}
-          configure={() => configure('configure')}
-          uninstall={() => {
-            setInitial(view);
-            setDialog('uninstall');
-          }}
-          back={() => setDialog('details')}
-          submit={() => {
-            if (dialog !== 'details') void submit(dialog);
-          }}
-          retry={retry}
-        />
-      )}
-    </>
-  );
+        : undefined,
+  };
 }

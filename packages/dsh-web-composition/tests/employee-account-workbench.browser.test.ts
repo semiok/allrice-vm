@@ -1690,7 +1690,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           '通用技能 9',
           '工作流程 1',
           '应用插件 3',
-          '行业解决方案 0',
+          '行业能力 0',
           '员工启停 2',
         ])
           await typeTabs
@@ -1714,12 +1714,11 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .poll(() => selectedEmployee.innerText())
           .toContain('插件 1');
         await expect.poll(() => shelf.getByRole('switch').count()).toBe(5);
-        await shelf
-          .getByRole('button', {
-            name: '为产品策划安装并启用品牌自媒体',
-            exact: true,
-          })
-          .waitFor();
+        expect(
+          await shelf
+            .getByRole('switch', { name: '产品策划 · 品牌自媒体', exact: true })
+            .count(),
+        ).toBe(0);
         for (const title of ['周报核对', '文献笔记', '表格整理']) {
           await shelf
             .getByRole('listitem')
@@ -1743,7 +1742,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         }
         const cardHeight = (header: Locator) =>
           header
-            .locator('..')
+            .locator('xpath=ancestor::section[1]')
             .evaluate((card) => card.getBoundingClientRect().height);
         await expectExpanded(true, false);
         const collapsedHeight = await cardHeight(otherEmployee);
@@ -1791,6 +1790,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           '技能与工作法 1',
           '中文写作与公文 1',
           '数据分析 2',
+          '其他技能 1',
         ]);
         await filters
           .getByRole('tab', { name: '文档办公 3', exact: true })
@@ -1803,7 +1803,9 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByRole('tab', { name: '已安装 7', exact: true })
           .click();
         expect(await shelf.locator('article').count()).toBe(7);
-        expect(await shelf.getByText('内置', { exact: true }).count()).toBe(3);
+        expect(await shelf.getByText('已内置', { exact: true }).count()).toBe(
+          3,
+        );
         await shelf
           .getByRole('tab', { name: '我的添加 3', exact: true })
           .click()
@@ -2017,6 +2019,17 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         });
         try {
           await workflows.click();
+          const workflowFilters = shelf.getByRole('tablist', {
+            name: '工作流程筛选',
+          });
+          await workflowFilters
+            .getByRole('tab', { name: '个人流程 1' })
+            .waitFor();
+          expect(
+            await workflowFilters
+              .getByRole('tab', { name: /^已发布流程/ })
+              .count(),
+          ).toBe(0);
           await workflowCard
             .getByRole('button', {
               name: `查看${personalWorkflow.name}详情`,
@@ -5100,18 +5113,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 exact: true,
                 includeHidden: true,
               });
-            const subagentBehindDialogEnabled = subagentBehindDialog.getByText(
-              '已启用',
-              { exact: true },
-            );
-            const subagentEnabled = subagent.getByText('已启用', {
-              exact: true,
-            });
+            const subagentBehindDialogEnabled =
+              subagentBehindDialog.getByText(/已启 2 位员工/);
+            const subagentEnabled = subagent.getByText(/已启 2 位员工/);
             await subagentEnabled.waitFor();
-            await subagent.getByText('AllRice 官方', { exact: true }).waitFor();
             expect(
-              await subagent.getByRole('button').allTextContents(),
-            ).toEqual(['启用到员工…', '详情', '打开']);
+              await subagent
+                .getByRole('button', { name: '已安装', exact: true })
+                .count(),
+            ).toBe(1);
+            expect(
+              await subagent
+                .getByRole('button', { name: '去对话使用', exact: true })
+                .count(),
+            ).toBe(0);
             const pluginTab = vocational.getByRole('tab', {
               name: '应用插件 3',
               exact: true,
@@ -5146,10 +5161,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '子智能体',
               exact: true,
             });
-            const manage = page.getByRole('dialog', {
-              name: '启用到员工',
-              exact: true,
-            });
+            const manage = subagentDetails;
             const employeeSwitch = (dialog: Locator) =>
               dialog.getByRole('switch', { name: '产品策划', exact: true });
             const configureSubagent = subagent.getByRole('button', {
@@ -5185,10 +5197,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
                 animations: 'disabled',
               });
-              await subagentDetails
-                .getByRole('button', { name: '启用到员工…', exact: true })
-                .click();
-              await employeeSwitch(manage)
+              await employeeSwitch(subagentDetails)
                 .and(page.locator('[aria-checked="true"]'))
                 .waitFor();
               await page.screenshot({
@@ -5231,10 +5240,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await subagentSwitch('数据分析').getAttribute('aria-checked'),
             ).toBe('true');
             await pluginTab.click();
-            await subagent.getByText('未启用', { exact: true }).waitFor();
-            expect(
-              await subagent.getByRole('button').allTextContents(),
-            ).toEqual(['详情', '已安装']);
+            await subagent.getByText(/已启 1 位员工/).waitFor();
+            await configureSubagent.waitFor();
             await configureSubagent.click();
             expect(
               await employeeSwitch(manage).getAttribute('aria-checked'),
@@ -5256,15 +5263,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '确认卸载', exact: true })
               .click();
             await subagentBehindDialog
-              .getByText('未安装', { exact: true })
+              .getByRole('button', {
+                name: '安装',
+                exact: true,
+                includeHidden: true,
+              })
               .waitFor();
-            expect(
-              await subagentBehindDialog
-                .getByRole('button', { includeHidden: true })
-                .allTextContents(),
-            ).toEqual(['详情', '安装']);
             await subagentDetails
-              .getByRole('button', { name: '安装…', exact: true })
+              .getByRole('button', { name: '安装', exact: true })
               .click();
             const install = page.getByRole('dialog', {
               name: '安装子智能体',
@@ -5275,21 +5281,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('switch', { name: '数据分析', exact: true })
               .click();
             await install
-              .getByRole('button', { name: '安装并启用', exact: true })
+              .getByRole('button', { name: '确认安装', exact: true })
               .click();
             await subagentBehindDialogEnabled.waitFor();
             await closeSubagentDialog(subagentDetails);
-            await teamCard.getByText('未安装', { exact: true }).waitFor();
+            await teamCard
+              .getByRole('button', { name: '安装', exact: true })
+              .waitFor();
             await teamCard
               .getByRole('button', { name: '安装', exact: true })
               .click();
             await teamDialog
-              .getByRole('button', { name: '仅安装', exact: true })
+              .getByRole('button', { name: '确认安装', exact: true })
               .click();
             await teamDialog.getByText('委派进度', { exact: true }).waitFor();
             expect(antPreferences.size).toBe(0);
             await teamDialog
-              .getByRole('button', { name: '打开', exact: true })
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await teamCard
+              .getByRole('button', { name: '已安装', exact: true })
               .click();
             await page.setViewportSize({ width: 390, height: 280 });
             const saveTeamEmployees = teamDialog.getByRole('button', {
@@ -5347,7 +5358,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page.emulateMedia({ colorScheme: 'light' });
             }
             await teamDialog
-              .getByRole('button', { name: '打开', exact: true })
+              .getByRole('button', { name: '去对话使用', exact: true })
               .click();
             await openTeamGuide();
             const retry = teamGuide.getByRole('button', {
@@ -5961,7 +5972,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await draft.fill('');
             await composerTeamState(true).waitFor();
             await openTeamCatalog();
-            await teamCard.getByRole('button', { name: '启用到员工…' }).click();
+            await teamCard
+              .getByRole('button', { name: '已安装', exact: true })
+              .click();
             await teamDialog
               .getByRole('switch', { name: '产品策划', exact: true })
               .click();
@@ -5993,7 +6006,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '保存', exact: true })
               .click();
             await teamDialog
-              .getByRole('button', { name: '打开', exact: true })
+              .getByRole('button', { name: '去对话使用', exact: true })
               .click();
             await openTeamGuide();
             await antToggle
@@ -6057,13 +6070,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '关闭', exact: true })
               .click();
             await vocational
-              .getByRole('tab', { name: /^行业解决方案(?: \d+)?$/u })
+              .getByRole('tab', { name: /^行业能力(?: \d+)?$/u })
               .click();
             await teamCard.waitFor({ state: 'hidden' });
             await vocational
               .getByRole('tab', { name: /^应用插件(?: \d+)?$/u })
               .click();
-            await teamCard.getByText('未安装', { exact: true }).waitFor();
+            await teamCard
+              .getByRole('button', { name: '安装', exact: true })
+              .waitFor();
             await page
               .locator('body[data-team-uninstall-notified="true"]')
               .waitFor();
@@ -8766,15 +8781,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 exact: true,
               });
               expect(await brandTopic.count()).toBe(0);
-              const badges = cards.locator('[data-slot="workbench-badge"]');
-              expect(await badges.filter({ hasText: /^内置$/u }).count()).toBe(
-                3,
-              );
               expect(
-                await badges.filter({ hasText: /^已安装$/u }).count(),
+                await cards.getByText('已内置', { exact: true }).count(),
+              ).toBe(3);
+              expect(
+                await cards
+                  .getByRole('button', { name: '已安装', exact: true })
+                  .count(),
               ).toBe(6);
               expect(
-                await badges.filter({ hasText: /^未安装$/u }).count(),
+                await cards
+                  .getByRole('button', { name: '安装', exact: true })
+                  .count(),
               ).toBe(22);
               const alpha = catalog.getByRole('article', {
                 name: 'AlphaEar 股票基本面研究',
@@ -8787,9 +8805,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await alpha
                 .getByRole('button', { name: '安装', exact: true })
                 .click();
+              await page
+                .getByRole('dialog', {
+                  name: '安装AlphaEar 股票基本面研究',
+                  exact: true,
+                })
+                .getByRole('button', { name: '确认安装', exact: true })
+                .click();
+              await page
+                .getByRole('dialog', {
+                  name: 'AlphaEar 股票基本面研究',
+                  exact: true,
+                })
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
               await alpha
-                .locator('[data-slot="workbench-badge"]')
-                .filter({ hasText: /^已安装$/u })
+                .getByRole('button', { name: '已安装', exact: true })
                 .waitFor();
               await filters
                 .getByRole('tab', { name: '已安装 10', exact: true })
@@ -8837,18 +8868,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await alphaDetails
                 .getByRole('button', { name: '@ 带入', exact: true })
                 .click();
-              const configure = alphaDetails.getByRole('checkbox', {
-                name: /数据分析/,
-              });
-              await configure.waitFor();
-              expect(await configure.isChecked()).toBe(false);
-              await configure.check();
               await alphaDetails
-                .getByRole('button', { name: '保存', exact: true })
-                .click();
-              await alphaDetails
-                .getByRole('button', { name: '启用到员工…', exact: true })
+                .getByText('为当前员工启用后，可带入对话。', { exact: true })
                 .waitFor();
+              const configure = alphaDetails.getByRole('switch', {
+                name: '数据分析',
+                exact: true,
+              });
+              expect(await configure.getAttribute('aria-checked')).toBe(
+                'false',
+              );
+              await configure.click();
+              await expect
+                .poll(() => configure.getAttribute('aria-checked'))
+                .toBe('true');
 
               // DSH does not submit examples. Return to the open chat, clear the
               // existing draft, then verify the example restores it verbatim.
@@ -8895,7 +8928,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await alphaDetails
                 .getByRole('button', { name: '确认卸载', exact: true })
                 .click();
-              await alpha.getByText('未安装', { exact: true }).waitFor();
+              await alpha
+                .getByRole('button', { name: '安装', exact: true })
+                .waitFor();
               await filters
                 .getByRole('tab', { name: '已安装 9', exact: true })
                 .waitFor();
@@ -8948,9 +8983,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: 'catalog-weekly',
                 exact: true,
               });
-              const skillInstalled = skill
-                .locator('[data-slot="workbench-badge"]')
-                .filter({ hasText: /^已安装$/u });
+              const skillInstalled = skill.getByRole('button', {
+                name: '已安装',
+                exact: true,
+              });
               await skillInstalled.waitFor();
               expect(
                 await db`select enabled from allrice_personal_skill_bindings`,
@@ -8989,17 +9025,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   exact: true,
                 })
                 .click();
-              await dialog
-                .getByRole('button', { name: '启用到员工…', exact: true })
-                .click();
-              const employeeChoice = dialog.getByRole('checkbox', {
-                name: /数据分析/,
+              const employeeChoice = dialog.getByRole('switch', {
+                name: '数据分析',
+                exact: true,
               });
-              expect(await employeeChoice.isChecked()).toBe(false);
-              await employeeChoice.check();
-              await dialog
-                .getByRole('button', { name: '保存', exact: true })
-                .click();
+              expect(await employeeChoice.getAttribute('aria-checked')).toBe(
+                'false',
+              );
+              await employeeChoice.click();
+              await expect
+                .poll(() => employeeChoice.getAttribute('aria-checked'))
+                .toBe('true');
               await dialog
                 .getByRole('button', { name: '卸载', exact: true })
                 .waitFor();
@@ -9009,9 +9045,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await dialog
                 .getByRole('button', { name: '确认卸载', exact: true })
                 .click();
-              await skill.getByText('未安装', { exact: true }).waitFor();
               await skill
                 .getByRole('button', { name: '安装', exact: true })
+                .click();
+              await page
+                .getByRole('dialog', {
+                  name: '安装catalog-weekly',
+                  exact: true,
+                })
+                .getByRole('button', { name: '确认安装', exact: true })
+                .click();
+              await page
+                .getByRole('dialog', { name: 'catalog-weekly', exact: true })
+                .getByRole('button', { name: '关闭', exact: true })
                 .click();
               await skillInstalled.waitFor();
               expect(
@@ -9020,7 +9066,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await catalog
                 .getByRole('tab', { name: /^工作流程(?: \d+)?$/u })
                 .click();
-              await brandTopic.getByText('未安装', { exact: true }).waitFor();
+              await brandTopic
+                .getByRole('button', { name: '安装', exact: true })
+                .waitFor();
               expect(await brandTopic.count()).toBe(1);
               await captureVocationalCatalog('brand-topic');
               await brandTitle.click();
@@ -9047,10 +9095,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '安装品牌选题',
               });
               await brandInstall
-                .getByRole('button', { name: '取消', exact: true })
+                .getByRole('button', { name: '查看详情', exact: true })
                 .click();
               await brandDetails
-                .getByRole('button', { name: '@ 带入', exact: true })
+                .getByRole('button', { name: '/ 带入', exact: true })
                 .waitFor();
               expect(
                 await brandDetails
@@ -9059,7 +9107,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toBe(0);
               await useBrandExample.click();
               await brandInstall
-                .getByRole('button', { name: '仅安装', exact: true })
+                .getByRole('button', { name: '确认安装', exact: true })
                 .click();
               await page
                 .getByRole('region', { name: '职业技能', includeHidden: true })
@@ -9068,35 +9116,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   exact: true,
                   includeHidden: true,
                 })
-                .locator('[data-slot="workbench-badge"]')
-                .filter({ hasText: /^已安装$/u })
+                .getByRole('button', {
+                  name: '已安装',
+                  exact: true,
+                  includeHidden: true,
+                })
                 .waitFor();
               await brandDetails
                 .getByText(`待填入：${exampleTask}`, { exact: false })
                 .waitFor();
-              const configureBrand = brandDetails.getByRole('button', {
-                name: '启用到员工…',
+              const brandToggle = brandDetails.getByRole('switch', {
+                name: '产品策划',
                 exact: true,
               });
-              const brandEmployees = page.getByRole('dialog', {
-                name: '启用到员工',
+              const dataEmployee = brandDetails.getByRole('switch', {
+                name: '数据分析',
                 exact: true,
               });
-              const brandToggle = brandEmployees.getByRole('checkbox', {
-                name: /^产品策划(?:（当前员工）)?$/,
-              });
-              const saveBrandEmployees = brandEmployees.getByRole('button', {
-                name: '保存',
+              const allBrandEmployees = brandDetails.getByRole('checkbox', {
+                name: '全选',
                 exact: true,
               });
-              expect(await brandDetails.getByRole('checkbox').count()).toBe(0);
-              await configureBrand.click();
-              expect(await brandToggle.isChecked()).toBe(false);
-              await brandToggle.check();
-              const dataEmployee = brandEmployees.getByRole('checkbox', {
-                name: /数据分析/,
-              });
-              await dataEmployee.check();
+              expect(await brandToggle.getAttribute('aria-checked')).toBe(
+                'false',
+              );
+              expect(await dataEmployee.getAttribute('aria-checked')).toBe(
+                'false',
+              );
               let droppedBrandReceipt = false;
               await page.route(
                 (url) => url.pathname.endsWith('/vocational-skills'),
@@ -9113,11 +9159,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                 },
               );
-              await saveBrandEmployees.click();
-              await brandEmployees
+              await allBrandEmployees.click();
+              await brandDetails
                 .getByRole('button', { name: '核对上次操作', exact: true })
                 .click();
-              await expect.poll(() => configureBrand.isEnabled()).toBe(true);
+              await expect.poll(() => allBrandEmployees.isChecked()).toBe(true);
               await brandDetails
                 .getByRole('button', { name: '填入草稿', exact: true })
                 .waitFor();
@@ -9194,7 +9240,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await typeTabs
                 .getByRole('tab', { name: '应用插件 3', exact: true })
                 .click();
-              await expectPluginCardLayout(catalog, ['打开', '打开', '打开']);
+              await expectPluginCardLayout(catalog, [
+                '已安装',
+                '已安装',
+                '已安装',
+              ]);
               await captureVocationalCatalog('plugins-enabled');
 
               const teamAfter = await readTeamTaskPlugin(
@@ -9214,22 +9264,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
               await catalog
                 .getByRole('article', { name: '团队任务', exact: true })
-                .getByText('未安装', { exact: true })
+                .getByRole('button', { name: '安装', exact: true })
                 .waitFor();
               phase = switchPhase;
               await workflowTab.click();
               await brandTitle.click();
-              await configureBrand.click();
-              expect(await brandToggle.isChecked()).toBe(true);
-              expect(await dataEmployee.isChecked()).toBe(true);
-              await brandToggle.uncheck();
-              await dataEmployee.uncheck();
-              await saveBrandEmployees.click();
-              await configureBrand.click();
-              expect(await brandToggle.isChecked()).toBe(false);
-              await brandEmployees
-                .getByRole('button', { name: '取消', exact: true })
-                .click();
+              expect(await brandToggle.getAttribute('aria-checked')).toBe(
+                'true',
+              );
+              expect(await dataEmployee.getAttribute('aria-checked')).toBe(
+                'true',
+              );
+              await allBrandEmployees.click();
+              await expect
+                .poll(() => brandToggle.getAttribute('aria-checked'))
+                .toBe('false');
+              expect(await dataEmployee.getAttribute('aria-checked')).toBe(
+                'false',
+              );
               await brandDetails
                 .getByRole('button', { name: '关闭', exact: true })
                 .click();
@@ -9239,7 +9291,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
               await catalog
                 .getByRole('article', { name: '品牌自媒体', exact: true })
-                .getByRole('button', { name: '打开', exact: true })
+                .getByRole('button', {
+                  name: '查看品牌自媒体详情',
+                  exact: true,
+                })
+                .click();
+              await page
+                .getByRole('dialog', { name: '品牌自媒体', exact: true })
+                .getByRole('button', { name: '打开面板', exact: true })
                 .click();
             },
             async capture(state) {
@@ -9557,10 +9616,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('switch', { name: '数据分析', exact: true })
             .click();
           await teamDialog
-            .getByRole('button', { name: '安装并启用', exact: true })
+            .getByRole('button', { name: '确认安装', exact: true })
             .click();
           await teamDialog
-            .getByRole('button', { name: '打开', exact: true })
+            .getByRole('button', { name: '去对话使用', exact: true })
             .click();
           await toggleTeamFromGuide('数据分析');
           await composerTeamState(true).waitFor();

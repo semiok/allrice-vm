@@ -229,16 +229,31 @@ export async function expectPluginCardLayout(
   // the newly rendered action.
   await shelf.page().mouse.move(0, 0);
   const titles = ['品牌自媒体', '团队任务', '子智能体'] as const;
+  const controls = titles.map((title, index) => {
+    const card = shelf.getByRole('article', { name: title, exact: true });
+    const action = labels[index]!;
+    return {
+      title,
+      card,
+      action,
+      button: card.getByRole('button', { name: action, exact: true }),
+    };
+  });
+  await Promise.all(controls.map(({ button }) => button.waitFor()));
+  // The current employee can use the plugin before the other catalogs finish.
+  // Measure the resting geometry after their loading rows have cleared.
+  await expect
+    .poll(() =>
+      shelf
+        .getByRole('status')
+        .filter({
+          hasText: /^正在读取(?:启用|安装)状态…$/u,
+        })
+        .count(),
+    )
+    .toBe(0);
   const cards = await Promise.all(
-    titles.map(async (title, index) => {
-      const card = shelf.getByRole('article', { name: title, exact: true });
-      await card.getByText('AllRice 官方', { exact: true }).waitFor();
-      const action = labels[index]!;
-      const button = card.getByRole('button', {
-        name: action,
-        exact: true,
-      });
-      await button.waitFor();
+    controls.map(async ({ title, card, action, button }) => {
       const details = card.getByRole('button', {
         name: `查看${title}详情`,
         exact: true,
@@ -263,18 +278,12 @@ export async function expectPluginCardLayout(
           probe.style.color = value;
           return getComputedStyle(probe).color;
         };
-        const fill = {
-          outline: 'var(--dsw-alias-bg-layer-1)',
-          installed: 'var(--dsw-alias-button-ghost-active-fill)',
-          default: 'var(--dsw-static-neutral-1000)',
-        }[variant];
-        const edge =
+        const fill =
           variant === 'outline'
-            ? 'var(--dsw-alias-border-l3)'
-            : variant === 'default' &&
-                document.body.hasAttribute('data-ds-dark-theme')
-              ? 'var(--dsw-static-neutral-bluish-600)'
-              : 'transparent';
+            ? 'var(--dsw-alias-bg-layer-1)'
+            : 'var(--dsw-alias-button-ghost-active-fill)';
+        const edge =
+          variant === 'outline' ? 'var(--dsw-alias-border-l3)' : 'transparent';
         const fillsMatch = style.backgroundColor === color(fill);
         const edgesMatch = style.borderTopColor === color(edge);
         probe.remove();
@@ -290,17 +299,23 @@ export async function expectPluginCardLayout(
       }, pluginCardVariants[action]);
       expect(measured).toMatchObject({
         variant: pluginCardVariants[action],
-        height: action === '打开' ? '36px' : '32px',
+        height: '32px',
         border: '1px',
         borderStyle: 'solid',
         fillsMatch: true,
         edgesMatch: true,
       });
-      expect(measured.center).toBeCloseTo(
-        detailsBounds.y + detailsBounds.height / 2,
-        0,
-      );
-      return bounds;
+      expect(measured.center).toBeGreaterThan(description.y);
+      expect(detailsBounds.x).toBeCloseTo(bounds.x + 1, 0);
+      expect(detailsBounds.y).toBeCloseTo(bounds.y + 1, 0);
+      expect(detailsBounds.width).toBeCloseTo(bounds.width - 2, 0);
+      expect(detailsBounds.height).toBeCloseTo(bounds.height - 2, 0);
+      return {
+        ...bounds,
+        group: await card.evaluate((node) =>
+          node.closest('section')?.getAttribute('aria-label'),
+        ),
+      };
     }),
   );
   const narrow = shelf.page().viewportSize()!.width <= 390;
@@ -308,7 +323,7 @@ export async function expectPluginCardLayout(
     const previous = cards[index - 1]!;
     const current = cards[index]!;
     expect(current.width).toBeCloseTo(previous.width, 0);
-    if (narrow) {
+    if (narrow || current.group !== previous.group) {
       expect(current.x).toBeCloseTo(previous.x, 0);
       expect(current.y).toBeGreaterThanOrEqual(previous.y + previous.height);
     } else {
@@ -324,7 +339,6 @@ export async function expectPluginCardLayout(
 const pluginCardVariants = {
   安装: 'outline',
   已安装: 'installed',
-  打开: 'default',
 } as const;
 type PluginCardAction = keyof typeof pluginCardVariants;
 
@@ -484,7 +498,18 @@ export async function exerciseAccountBrandMedia({
     name: '团队任务',
     exact: true,
   });
-  const launch = card.getByRole('button', { name: '打开', exact: true });
+  const pluginDetails = page.getByRole('dialog', {
+    name: '品牌自媒体',
+    exact: true,
+  });
+  const detailTrigger = card.getByRole('button', {
+    name: '查看品牌自媒体详情',
+    exact: true,
+  });
+  const launch = pluginDetails.getByRole('button', {
+    name: '打开面板',
+    exact: true,
+  });
   const back = shelf.getByRole('button', { name: '返回聊天', exact: true });
   const workspace = page.locator('[data-employee-brand-media]');
   const openShelf = async () => {
@@ -498,19 +523,10 @@ export async function exerciseAccountBrandMedia({
   ).toBe(0);
   await capture('topbar');
   await openShelf();
-  await card.getByText('未安装', { exact: true }).waitFor();
-  await teamCard.getByText('未安装', { exact: true }).waitFor();
-  await card.getByRole('button', { name: '安装', exact: true }).waitFor();
-  await teamCard.getByRole('button', { name: '安装', exact: true }).waitFor();
-  expect(await card.getByRole('button').allTextContents()).toEqual([
-    '详情',
-    '安装',
-  ]);
-  expect(await teamCard.getByRole('button').allTextContents()).toEqual([
-    '详情',
-    '安装',
-  ]);
-  await expectPluginCardLayout(shelf, ['安装', '安装', '打开']);
+  // The planner's earlier binding was revoked. The account still has the
+  // plugin, and the analyst still needs a first employee binding.
+  await expectPluginCardLayout(shelf, ['已安装', '安装', '已安装']);
+  await card.getByText('已安装 · 未启用', { exact: true }).waitFor();
   await capture('empty');
   await teamCard
     .getByRole('button', { name: '查看团队任务详情', exact: true })
@@ -530,11 +546,25 @@ export async function exerciseAccountBrandMedia({
       new URL(reply.url()).pathname ===
         '/api/v1/d-entry/panels/' + instanceId + '/modules',
   );
-  await card.getByRole('button', { name: '安装', exact: true }).click();
+  await card.getByRole('button', { name: '已安装', exact: true }).click();
+  const pinBrand = page.getByRole('dialog', {
+    name: '品牌自媒体',
+    exact: true,
+  });
+  const analyst = pinBrand.getByRole('switch', {
+    name: '数据分析',
+    exact: true,
+  });
+  expect(await analyst.getAttribute('aria-checked')).toBe('false');
+  await analyst.click();
+  await pinBrand.getByRole('button', { name: '保存', exact: true }).click();
   const installedReply = await installed;
   expect(installedReply.status(), await installedReply.text()).toBe(200);
   await launch.waitFor();
-  await expectPluginCardLayout(shelf, ['打开', '安装', '打开']);
+  await pluginDetails
+    .getByRole('button', { name: '关闭', exact: true })
+    .click();
+  await expectPluginCardLayout(shelf, ['已安装', '安装', '已安装']);
   await capture('installed');
 
   await shelf.getByRole('tab', { name: /^员工启停 /u }).click();
@@ -555,21 +585,18 @@ export async function exerciseAccountBrandMedia({
     .poll(() => employeeSwitch.getAttribute('aria-checked'))
     .toBe('false');
   await applications.click();
-  await card.getByText('未启用', { exact: true }).waitFor();
+  await card.getByText(/已安装 · 未启用/).waitFor();
+  await detailTrigger.click();
   expect(await launch.count()).toBe(0);
-  await card
-    .getByRole('button', { name: '为当前员工启用', exact: true })
-    .waitFor();
-  await card
-    .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
-    .click();
-  const details = page.getByRole('dialog', { name: '品牌自媒体', exact: true });
-  await details
-    .getByRole('button', { name: '为当前员工启用', exact: true })
-    .click();
-  await details
-    .getByRole('switch', { name: '为当前员工启用 品牌自媒体', checked: true })
-    .waitFor();
+  const details = pluginDetails;
+  const detailsSwitch = details.getByRole('switch', {
+    name: '数据分析',
+    exact: true,
+  });
+  await detailsSwitch.click();
+  await expect
+    .poll(() => detailsSwitch.getAttribute('aria-checked'))
+    .toBe('true');
   await capture('brand-media-detail');
   await details.getByRole('button', { name: '关闭', exact: true }).click();
   await back.click();
@@ -618,44 +645,41 @@ export async function exerciseAccountBrandMedia({
   };
   void requested.catch(() => {});
   try {
-    await card
-      .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
-      .focus();
-    await launch.evaluate((button: HTMLButtonElement) => button.click());
+    await detailTrigger.click();
+    await launch.click();
     await requested;
     const shell = page.locator(
       '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
     );
     await shell.waitFor();
-    const originalPanel = page.locator('[data-allrice-vocational-catalog]');
-    await originalPanel.waitFor();
+    await page.locator('[data-allrice-vocational-catalog]').waitFor();
     const layer = shell.locator('xpath=..');
     const originalViewport = page.viewportSize()!;
     for (const width of [1440, 390]) {
       await page.setViewportSize({ ...originalViewport, width });
       await expect
         .poll(async () => {
-          const bounds = await originalPanel.boundingBox();
+          const bounds = await pluginDetails.boundingBox();
+          const header = await pluginDetails
+            .locator('header')
+            .first()
+            .boundingBox();
           const frame = await layer.boundingBox();
-          const visible = await shell.boundingBox();
-          if (!bounds || !frame || !visible) return Infinity;
-          const margin = width === 1440 ? 12 : 0;
+          if (!bounds || !header || !frame) return Infinity;
           return Math.max(
-            Math.abs(bounds.x - frame.x),
-            Math.abs(bounds.y - frame.y),
-            Math.abs(bounds.width - frame.width),
-            Math.abs(bounds.height - frame.height),
-            Math.abs(bounds.x + margin - visible.x),
-            Math.abs(bounds.y + margin - visible.y),
-            Math.abs(bounds.width - 2 * margin - visible.width),
-            Math.abs(bounds.height - 2 * margin - visible.height),
+            Math.abs(frame.x - bounds.x),
+            Math.abs(frame.y - header.y - header.height),
+            Math.abs(frame.width - bounds.width),
+            Math.abs(frame.y + frame.height - bounds.y - bounds.height),
           );
         })
-        .toBeLessThanOrEqual(1);
+        .toBeLessThanOrEqual(2);
     }
     await page.setViewportSize(originalViewport);
     expect(
-      await originalPanel.evaluate((element: HTMLElement) => element.inert),
+      await pluginDetails
+        .locator('footer')
+        .evaluate((element: HTMLElement) => element.inert),
     ).toBe(true);
     await capture('h3-waiting-shell');
     page.on('request', recordModelRequest);
@@ -692,13 +716,6 @@ export async function exerciseAccountBrandMedia({
     await page.unroute(calendar, hold);
     await page.unroute(bootstrap, partial);
   }
-  await card
-    .getByRole('button', { name: '查看品牌自媒体详情', exact: true })
-    .click();
-  const pluginDetails = page.getByRole('dialog', {
-    name: '品牌自媒体',
-    exact: true,
-  });
   const launchRequested = Promise.withResolvers<void>();
   const releaseLaunch = Promise.withResolvers<void>();
   const holdLaunch = async (route: Route) => {
@@ -708,9 +725,7 @@ export async function exerciseAccountBrandMedia({
   };
   await page.route(bootstrap, holdLaunch);
   try {
-    await pluginDetails
-      .getByRole('button', { name: '打开', exact: true })
-      .click();
+    await launch.click();
     await launchRequested.promise;
     await pluginDetails
       .locator('[data-employee-brand-media-opening]')
@@ -748,6 +763,7 @@ export async function exerciseAccountBrandMedia({
   const workspacePath = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
   async function reopenTopics() {
     await openShelf();
+    await detailTrigger.click();
     await launch.click();
     await topicsTab.click();
   }
@@ -1146,10 +1162,14 @@ export async function exerciseAccountBrandMedia({
     .waitFor({ state: 'hidden' });
   expect(await editor.innerHTML()).toBe(before);
   await openShelf();
-  await card.getByText('未启用', { exact: true }).waitFor();
+  await card.getByText(/已安装 · 未启用/).waitFor();
+  await detailTrigger.click();
   expect(await launch.count()).toBe(0);
-  await card
-    .getByRole('button', { name: '为当前员工启用', exact: true })
-    .waitFor();
+  await expect
+    .poll(() => detailsSwitch.getAttribute('aria-checked'))
+    .toBe('false');
+  await pluginDetails
+    .getByRole('button', { name: '关闭', exact: true })
+    .click();
   await back.click();
 }

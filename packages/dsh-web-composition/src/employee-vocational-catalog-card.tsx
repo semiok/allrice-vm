@@ -1,61 +1,73 @@
-import {
-  Badge,
-  CapabilityCard,
-  type ButtonProps,
-  type CapabilityCardProps,
-} from '@allrice/ui/workbench';
+import { Button } from '@allrice/ui/workbench';
 import type { ReactNode } from 'react';
 import css from './employee-vocational-catalog.module.css';
 
-type CardAction = {
-  status: 'available' | 'installed' | 'enabled';
-  run: NonNullable<ButtonProps['onClick']>;
-  busy?: boolean;
-};
+export type VocationalCardState = 'available' | 'installed' | 'builtin';
+
+const lifecycleLabels = {
+  available: '安装',
+  installed: '已安装',
+  builtin: '已内置',
+} as const;
 
 export function EmployeeVocationalCatalogCard({
   title,
   description,
-  source,
+  meta,
   icon,
-  statusLabel,
-  action,
+  state,
+  busy,
+  disabled,
+  onManage,
   onDetails,
-  children,
 }: {
   title: string;
   description: string;
-  source: ReactNode;
+  meta?: ReactNode;
   icon: ReactNode;
-  statusLabel?: string;
-  action?: CardAction;
-  onDetails(): void;
-  children?: ReactNode;
+  state?: VocationalCardState;
+  busy?: boolean;
+  disabled?: boolean;
+  onManage?(launcher: HTMLElement): void;
+  onDetails(launcher: HTMLElement): void;
 }) {
-  const layout = {
-    title,
-    description,
-    onDetails,
-    media: <span className={css.cardIcon}>{icon}</span>,
-    meta: (
-      <span className={css.cardMeta}>
-        {source}
-        {!action && statusLabel && <Badge>{statusLabel}</Badge>}
-      </span>
-    ),
-    busy: action?.busy,
-  };
-  let card: CapabilityCardProps;
-  if (!action) card = { ...layout, status: 'unavailable' };
-  else if (action.status === 'available')
-    card = { ...layout, status: 'available', actions: { install: action.run } };
-  else if (action.status === 'installed')
-    card = { ...layout, status: 'installed', actions: { manage: action.run } };
-  else card = { ...layout, status: 'enabled', actions: { open: action.run } };
   return (
-    <div className={css.cardShell} data-catalog-readonly={!action || undefined}>
-      <CapabilityCard {...card} />
-      {children && <div className={css.cardFeedback}>{children}</div>}
+    <div className={css.cardShell}>
+      <article aria-label={title} className={css.catalogCard}>
+        <header className={css.catalogCardHeader}>
+          <span className={css.cardIcon} aria-hidden="true">
+            {icon}
+          </span>
+          <h3>{title}</h3>
+        </header>
+        <p>{description}</p>
+        <footer className={css.catalogCardFooter}>
+          <span className={css.cardMeta}>{meta}</span>
+          {state &&
+            (onManage ? (
+              <Button
+                className={css.catalogCardAction}
+                variant={state === 'available' ? 'outline' : 'installed'}
+                disabled={disabled}
+                loading={busy}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onManage(event.currentTarget);
+                }}
+              >
+                {lifecycleLabels[state]}
+              </Button>
+            ) : (
+              <span className={css.meta}>{lifecycleLabels[state]}</span>
+            ))}
+        </footer>
+        <Button
+          className={css.catalogCardTarget}
+          variant="outline"
+          aria-label={`查看${title}详情`}
+          onClick={(event) => onDetails(event.currentTarget)}
+        />
+      </article>
     </div>
   );
 }

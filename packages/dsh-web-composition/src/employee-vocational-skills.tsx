@@ -12,7 +12,6 @@ import {
   TabsTrigger,
 } from '@allrice/ui/workbench';
 import {
-  Checkbox,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconChevronDownOutlineRegular,
@@ -65,15 +64,39 @@ import {
   type VocationalWorkflowRef,
 } from './employee-vocational-skills-http';
 import type { EmployeeApplicationPluginChange } from '@allrice/contracts/employee-application-plugin';
-import { EmployeeBrandMediaShelf } from './employee-brand-media-shelf';
-import { EmployeeManagedApplicationPlugins } from './employee-team-task-plugin';
+import {
+  useVocationalBrandMedia,
+  type BrandMediaPendingChanges,
+} from './employee-brand-media-shelf';
+import { useManagedVocationalPlugins } from './employee-team-task-plugin';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
 import { EmployeeVocationalAvatar } from './employee-vocational-avatar';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 import {
+  groupVocationalEntries,
+  VocationalCatalogGroups,
+  VocationalCategorySidebar,
+} from './employee-vocational-category-sidebar';
+import {
+  useCurrentEmployeeIds,
+  VocationalEmployeePicker,
+  VocationalSelectAll,
+} from './employee-vocational-controls';
+import {
   EmployeeVocationalDialog,
+  EmployeeVocationalQuickDialog,
   useVocationalEscapeGuard,
 } from './employee-vocational-dialog';
+import {
+  EmployeeVocationalIndustry,
+  independentVocationalEntries,
+  type VocationalIndustryPackage,
+} from './employee-vocational-industry';
+import {
+  EmployeeVocationalPluginCard,
+  EmployeeVocationalPluginDialog,
+  type VocationalPlugin,
+} from './employee-vocational-plugin-card';
 import { EmployeeVocationalSkillLayer } from './employee-vocational-skill-layer';
 import css from './employee-vocational-catalog.module.css';
 
@@ -83,17 +106,11 @@ const sections = [
   ['skills', '通用技能'],
   ['workflows', '工作流程'],
   ['plugins', '应用插件'],
-  ['solutions', '行业解决方案'],
+  ['solutions', '行业能力'],
   ['employees', '员工启停'],
 ] as const;
 type Section = (typeof sections)[number][0];
-const skillFilters = [
-  { value: 'all', label: '全部' },
-  { value: 'installed', label: '已安装' },
-  { value: 'mine', label: '我的添加' },
-] as const;
-type SkillFilter =
-  (typeof skillFilters)[number]['value'] | `category:${string}`;
+const industryPackages: readonly VocationalIndustryPackage[] = [];
 type PublishedWorkflows = Awaited<ReturnType<typeof readVocationalWorkflows>>;
 type ShelfEmployee = {
   id: string;
@@ -115,8 +132,13 @@ export function bindEmployeeVocationalSkills(
     string,
     EmployeeApplicationPluginChange
   >();
+  const inFlightPluginChanges = new Map<string, Promise<void>>();
   // Sidebar navigation unmounts the panel while keeping this workbench bound.
   const expansionByWorkspace = new Map<string, EmployeeExpansion>();
+  const recoveries = new WeakMap<
+    AbortSignal,
+    Map<string, VocationalRecovery>
+  >();
   const viewKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let nextViewKey = 0;
   function Panel() {
@@ -182,6 +204,27 @@ export function bindEmployeeVocationalSkills(
         </VocationalPage>
       );
     if (owned && !viewKeys.has(owned)) viewKeys.set(owned, ++nextViewKey);
+    const scopeSignal = owned?.signal ?? workbench.signal;
+    const recoveryKey = JSON.stringify([
+      scope.organizationId,
+      scope.personId,
+      scope.workspaceId,
+      scope.employeeInstanceId,
+      owned?.root.target.threadId ?? null,
+    ]);
+    let scoped = recoveries.get(scopeSignal);
+    if (!scoped) {
+      scoped = new Map();
+      recoveries.set(scopeSignal, scoped);
+      scopeSignal.addEventListener('abort', () => scoped?.clear(), {
+        once: true,
+      });
+    }
+    let recovery = scoped.get(recoveryKey);
+    if (!recovery) {
+      recovery = { brand: new Map() };
+      scoped.set(recoveryKey, recovery);
+    }
     const sessionId = owned?.root.target.nativeSessionId as
       Parameters<Context['sessions']['binding']>[0] | undefined;
     const currentBinding = () => {
@@ -215,11 +258,13 @@ export function bindEmployeeVocationalSkills(
       <VocationalView
         key={owned ? viewKeys.get(owned) : scope.employeeInstanceId}
         scope={scope}
-        scopeSignal={owned?.signal ?? workbench.signal}
+        scopeSignal={scopeSignal}
+        recovery={recovery}
         employees={employees}
         expansionByWorkspace={expansionByWorkspace}
         writes={writes}
         pendingPluginChanges={pendingPluginChanges}
+        inFlightPluginChanges={inFlightPluginChanges}
         back={back}
         openPlugin={async (moduleId, signal, launcher) => {
           const carrier = ctx.get('allriceEmployeePluginCarrier');
@@ -336,12 +381,20 @@ function VocationalPage({
 }
 
 type ShelfSkill = PersonalSkillItem | OfficialSkillView;
-
-const skillStateLabels = {
-  builtin: '内置',
-  installed: '已安装',
-  uninstalled: '未安装',
-} satisfies Record<ShelfSkill['state'], string>;
+type EmployeePluginBatch = Readonly<{
+  employeeId: string;
+  enabled: boolean;
+  changes: readonly { id: string; revision: string }[];
+}>;
+type UnconfirmedSkillWrites = Readonly<{
+  writes: readonly VocationalSkillWrite[];
+  employeePlugins?: EmployeePluginBatch;
+}>;
+type VocationalRecovery = {
+  brand: BrandMediaPendingChanges;
+  uncertain?: UnconfirmedSkillWrites;
+  remainingPlugins?: EmployeePluginBatch;
+};
 
 type CardDetail = Readonly<{
   id: string;
@@ -380,7 +433,7 @@ function tabLabel(label: string, count: number | undefined) {
     label
   ) : (
     <>
-      {label} <Badge className={css.count}>{count}</Badge>
+      {label} <span className={css.count}>{count}</span>
     </>
   );
 }
@@ -388,10 +441,12 @@ function tabLabel(label: string, count: number | undefined) {
 function VocationalView({
   scope,
   scopeSignal,
+  recovery,
   employees,
   expansionByWorkspace,
   writes,
   pendingPluginChanges,
+  inFlightPluginChanges,
   back,
   openPlugin,
   createSkillDraft,
@@ -400,10 +455,12 @@ function VocationalView({
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
+  recovery: VocationalRecovery;
   employees: readonly ShelfEmployee[];
   expansionByWorkspace: Map<string, EmployeeExpansion>;
   writes: EmployeeSkillWriteStore;
   pendingPluginChanges: Map<string, EmployeeApplicationPluginChange>;
+  inFlightPluginChanges: Map<string, Promise<void>>;
   back(): void;
   openPlugin(
     moduleId: string,
@@ -420,7 +477,18 @@ function VocationalView({
 }) {
   const abort = useRef<AbortController | null>(null);
   const [section, setSection] = useState<Section>('skills');
-  const [skillFilter, setSkillFilter] = useState<SkillFilter>('all');
+  const [filters, setFilters] = useState({
+    skills: 'all',
+    workflows: 'all',
+    plugins: 'all',
+  });
+  const [loadPlugins, setLoadPlugins] = useState(
+    () =>
+      !!recovery.remainingPlugins ||
+      !!recovery.uncertain?.employeePlugins ||
+      recovery.brand.size > 0,
+  );
+  const [pluginRead, setPluginRead] = useState(0);
   const [publishedWorkflows, setPublishedWorkflows] =
     useState<PublishedWorkflows | null>();
   const [workflowRead, setWorkflowRead] = useState(0);
@@ -437,19 +505,36 @@ function VocationalView({
   const [workflowBody, setWorkflowBody] = useState<string>();
   const [workflowError, setWorkflowError] = useState<'changed' | 'retry'>();
   const [workflowRetry, setWorkflowRetry] = useState(0);
-  const [uninstalling, setUninstalling] = useState(false);
+  const [uninstallRevision, setUninstallRevision] = useState<number>();
   const [skillEditing, setSkillEditing] = useState<{
-    mode: 'install' | 'employees';
     revision: number;
     employeeIds: string[];
+  }>();
+  const [pluginSelection, setPluginSelection] = useState<{
+    id: string;
+    mode: 'details' | 'manage';
   }>();
   const [workflowContinuation, setWorkflowContinuation] = useState<{
     id: string;
     example: string;
   }>();
   const [pending, setPending] = useState(false);
-  const [uncertain, setUncertain] = useState<VocationalSkillWrite[]>();
+  const [uncertain, setUncertain] = useState(recovery.uncertain);
+  const [employeeBatch, setEmployeeBatch] = useState(false);
+  const [remainingPlugins, setRemainingPlugins] = useState(
+    recovery.remainingPlugins,
+  );
+  function showUncertain(next: UnconfirmedSkillWrites | undefined) {
+    recovery.uncertain = next;
+    setUncertain(next);
+  }
+  function showRemainingPlugins(next: EmployeePluginBatch | undefined) {
+    recovery.remainingPlugins = next;
+    setRemainingPlugins(next);
+  }
+  const batchInFlight = useRef(false);
   const { workspaceId, employeeInstanceId } = scope;
+  const employeeIds = useCurrentEmployeeIds(employees);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => {
     const saved = expansionByWorkspace.get(workspaceId);
     return saved?.employeeId === employeeInstanceId
@@ -483,6 +568,35 @@ function VocationalView({
   const employeeName = employees.find(
     ({ id }) => id === scope.employeeInstanceId,
   )?.name;
+  const brand = useVocationalBrandMedia({
+    scope,
+    scopeSignal,
+    employees,
+    pendingChanges: recovery.brand,
+    canManage: catalog?.canManageModules === true,
+    active: loadPlugins,
+    refresh: pluginRead,
+    open: (signal, launcher) =>
+      openPlugin(brandMediaRelease.moduleId, signal, launcher),
+  });
+  const managedPlugins = useManagedVocationalPlugins({
+    scope,
+    scopeSignal,
+    employees,
+    pendingChanges: pendingPluginChanges,
+    inFlightChanges: inFlightPluginChanges,
+    canManage: catalog?.canManageModules === true,
+    active: loadPlugins,
+    refresh: pluginRead,
+    back,
+  });
+  const plugins = independentVocationalEntries(
+    [brand, ...managedPlugins],
+    industryPackages,
+    'plugins',
+  );
+  const selectedPlugin = plugins.find(({ id }) => id === pluginSelection?.id);
+  const closePlugin = useCallback(() => setPluginSelection(undefined), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -504,7 +618,7 @@ function VocationalView({
         if (signal.aborted) return;
         setCatalog(undefined);
         setSelection(undefined);
-        setUninstalling(false);
+        setUninstallRevision(undefined);
         setSkillEditing(undefined);
         setWorkflowContinuation(undefined);
         setLoadFailed(true);
@@ -569,7 +683,6 @@ function VocationalView({
   const skill = manageable.find(({ id }) => id === selection?.installationId);
   const busy = pending || readBusy;
   const installed = manageable.filter((item) => item.state === 'installed');
-  const actionLabel = pending ? '正在保存…' : '保存';
   const makeWrite = (
     item: ShelfSkill,
     operation: VocationalSkillWrite['operation'],
@@ -584,65 +697,187 @@ function VocationalView({
       requestId: window.crypto.randomUUID(),
       ...(instanceId && { instanceId }),
     });
-  async function submit(write: VocationalSkillWrite | VocationalSkillWrite[]) {
+  async function submit(
+    write: VocationalSkillWrite | readonly VocationalSkillWrite[],
+    employeePlugins?: EmployeePluginBatch,
+  ) {
     const owned = abort.current;
     if (
       !owned ||
       !scope.threadId ||
+      !catalog?.canManage ||
+      readBusy ||
       actionInFlight.current ||
       scopeSignal.aborted ||
       owned.signal.aborted
     )
-      return;
+      return false;
     const signal = AbortSignal.any([owned.signal, scopeSignal]);
     actionInFlight.current = true;
     setPending(true);
     setNotice('');
-    const writes = Array.isArray(write) ? write : [write];
+    const writes = 'operation' in write ? [write] : write;
     let input: VocationalSkillWrite | undefined;
     let confirmed = 0;
+    function finishIfEmployeeRemoved() {
+      const id =
+        employeePlugins?.employeeId ??
+        (input && 'instanceId' in input ? input.instanceId : undefined);
+      if (!id || employeeIds.current.has(id)) return false;
+      if (employeePlugins) finishRemovedBatch(id);
+      else {
+        showUncertain(undefined);
+        setNotice('该员工已移出目录，剩余技能设置已结束。');
+        refresh();
+      }
+      return true;
+    }
     try {
       for (input of writes) {
         signal.throwIfAborted();
+        if (finishIfEmployeeRemoved()) return false;
+        recovery.uncertain = {
+          writes: writes.slice(confirmed),
+          employeePlugins,
+        };
         await writeVocationalSkill(
           { ...scope, threadId: scope.threadId },
           input,
           signal,
         );
         confirmed++;
+        if (signal.aborted || (employeePlugins && finishIfEmployeeRemoved()))
+          return false;
       }
-      if (signal.aborted) return;
-      setUncertain(undefined);
+      if (signal.aborted) return false;
+      if (employeePlugins?.changes.length)
+        recovery.remainingPlugins = employeePlugins;
+      showUncertain(undefined);
       setSkillEditing(undefined);
       if (input?.operation === 'uninstall') {
-        setUninstalling(false);
+        setUninstallRevision(undefined);
         setSelection(undefined);
         setWorkflowContinuation(undefined);
       }
       refresh();
+      return true;
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || finishIfEmployeeRemoved()) return false;
       if (
         error instanceof VocationalSkillRequestError &&
         error.status < 500 &&
         error.status !== 408
       ) {
-        setUncertain(undefined);
+        showUncertain(undefined);
         setSkillEditing(undefined);
         setNotice('技能状态或权限已变化，正在刷新。');
         refresh();
       } else {
-        setUncertain(writes.slice(confirmed));
+        showUncertain({ writes: writes.slice(confirmed), employeePlugins });
         setNotice(
           writes.length > 1
             ? '部分员工设置可能已保存。请核对上次操作，再继续保存剩余设置。'
             : '暂时无法确认保存结果。',
         );
       }
+      return false;
     } finally {
       actionInFlight.current = false;
       if (!signal.aborted) setPending(false);
     }
+  }
+
+  function finishRemovedBatch(employeeId: string) {
+    if (recovery.uncertain?.employeePlugins?.employeeId === employeeId)
+      showUncertain(undefined);
+    if (recovery.remainingPlugins?.employeeId === employeeId)
+      showRemainingPlugins(undefined);
+    setNotice('该员工已移出目录，剩余批量设置已结束。');
+    refresh();
+  }
+
+  async function applyEmployeeBatch(
+    writes: readonly VocationalSkillWrite[],
+    batch: EmployeePluginBatch,
+  ) {
+    const view = abort.current?.signal;
+    if (
+      batchInFlight.current ||
+      !view ||
+      view.aborted ||
+      scopeSignal.aborted ||
+      busy ||
+      plugins.some(({ saving, reading }) => saving || reading)
+    )
+      return;
+    if (!employeeIds.current.has(batch.employeeId)) {
+      finishRemovedBatch(batch.employeeId);
+      return;
+    }
+    batchInFlight.current = true;
+    setEmployeeBatch(true);
+    try {
+      if (writes.length && !(await submit(writes, batch))) return;
+      for (const [index, change] of batch.changes.entries()) {
+        if (view.aborted || scopeSignal.aborted) return;
+        if (!employeeIds.current.has(batch.employeeId)) {
+          finishRemovedBatch(batch.employeeId);
+          return;
+        }
+        const remainder = { ...batch, changes: batch.changes.slice(index) };
+        recovery.remainingPlugins = remainder;
+        const plugin = plugins.find(({ id }) => id === change.id);
+        const applied = await plugin?.setEmployees(
+          [batch.employeeId],
+          batch.enabled,
+          change.revision,
+        );
+        if (view.aborted || scopeSignal.aborted) return;
+        if (!employeeIds.current.has(batch.employeeId)) {
+          finishRemovedBatch(batch.employeeId);
+          return;
+        }
+        if (!applied) {
+          showRemainingPlugins(remainder);
+          setNotice('部分设置未保存。请核对并继续，或结束这次批量操作。');
+          return;
+        }
+      }
+      if (!view.aborted && !scopeSignal.aborted) {
+        showRemainingPlugins(undefined);
+        setNotice('');
+      }
+    } finally {
+      batchInFlight.current = false;
+      if (!view.aborted && !scopeSignal.aborted) setEmployeeBatch(false);
+    }
+  }
+
+  function skillEmployeeWrites(
+    item: ShelfSkill,
+    ids: readonly string[],
+    enabled: (id: string) => boolean,
+    installing = false,
+  ) {
+    const writes = installing ? [makeWrite(item, 'install')] : [];
+    const current = enabledEmployeesFor(item);
+    for (const { id } of employees) {
+      const next = enabled(id);
+      if (
+        !ids.includes(id) ||
+        next === current.includes(id) ||
+        (next && hasUnsupportedResources(item))
+      )
+        continue;
+      writes.push(
+        makeWrite(
+          { ...item, revision: item.revision + writes.length },
+          next ? 'enable' : 'disable',
+          id,
+        ),
+      );
+    }
+    return writes;
   }
 
   function toggle(
@@ -651,7 +886,8 @@ function VocationalView({
     skillLabel = item.name,
   ) {
     const checked = enabledEmployeesFor(item).includes(employee.id);
-    const disabled = !catalog?.canManage || busy || !!uncertain;
+    const disabled =
+      !catalog?.canManage || busy || !!uncertain || employeeBatch;
     if (hasUnsupportedResources(item))
       return (
         <span className={css.bindingNote}>
@@ -725,138 +961,156 @@ function VocationalView({
     state: item.state,
   }));
   const officialSkills = officialCards('skills');
-  const allSkills: CardDetail[] = [
-    ...officialSkills,
-    ...(catalog?.platform ?? []).map((item) => ({
-      id: 'platform:' + item.id,
-      title: item.displayName,
-      slug: item.name,
-      description: item.description,
-      source: '平台技能',
-      state: 'builtin' as const,
-      version: item.version,
-    })),
-    ...personalSkills,
-  ];
-  const workflows: CardDetail[] = [
-    ...officialCards('workflows'),
-    ...(publishedWorkflows ?? []).map((item) => ({
-      id: item.id,
-      title: item.name,
-      description: item.description,
-      version: item.version,
-      source: '已发布',
-      workflow: item.ref,
-    })),
-  ];
+  const allSkills: CardDetail[] = independentVocationalEntries(
+    [
+      ...officialSkills,
+      ...(catalog?.platform ?? []).map((item) => ({
+        id: 'platform:' + item.id,
+        title: item.displayName,
+        slug: item.name,
+        description: item.description,
+        source: '平台技能',
+        category: '平台技能',
+        state: 'builtin' as const,
+        version: item.version,
+      })),
+      ...personalSkills,
+    ],
+    industryPackages,
+    'skills',
+  );
+  const workflows: CardDetail[] = independentVocationalEntries(
+    [
+      ...officialCards('workflows'),
+      ...(publishedWorkflows ?? []).map((item) => ({
+        id: item.id,
+        title: item.name,
+        description: item.description,
+        version: item.version,
+        source: item.ref.source === 'personal' ? '个人' : '已发布',
+        category: item.ref.source === 'personal' ? '个人流程' : '已发布流程',
+        workflow: item.ref,
+      })),
+    ],
+    industryPackages,
+    'workflows',
+  );
   const counts: Record<Section, number | undefined> = {
     skills: catalog ? allSkills.length : undefined,
     workflows:
       catalog && (!scope.threadId || publishedWorkflows)
         ? workflows.length
         : undefined,
-    plugins: 3,
-    solutions: 0,
+    plugins: plugins.length,
+    solutions: industryPackages.length,
     employees: employees.length,
   };
-  function selectDetails(item: CardDetail) {
+
+  function rememberDialogOpener(launcher?: HTMLElement) {
     dialogOpener.current =
-      document.activeElement instanceof HTMLElement
+      launcher ??
+      (document.activeElement instanceof HTMLElement
         ? document.activeElement
-        : null;
+        : null);
+  }
+
+  function selectDetails(item: CardDetail, launcher?: HTMLElement) {
+    rememberDialogOpener(launcher);
     setWorkflowBody(undefined);
     setWorkflowError(undefined);
     setNotice('');
+    setUninstallRevision(undefined);
+    setSkillEditing(undefined);
+    setWorkflowContinuation(undefined);
     setSelection(item);
   }
 
-  function beginInstall(item: ShelfSkill) {
-    if ('tier' in item && item.details.workflowSteps) {
-      selectDetails(officialCard(item));
-      configureSkill(item);
-    } else void submit(makeWrite(item, 'install'));
+  function showPluginDetails(
+    plugin: VocationalPlugin,
+    mode: 'details' | 'manage',
+    launcher: HTMLElement,
+  ) {
+    rememberDialogOpener(launcher);
+    setPluginSelection({ id: plugin.id, mode });
   }
 
-  function installButton(item: ShelfSkill) {
-    const workflow = 'tier' in item && item.details.workflowSteps;
+  function builtinEmployeeCount(item: CardDetail) {
+    const official = catalog?.official.find(
+      ({ id }) => id === item.official?.id,
+    );
+    if (!item.official) return undefined;
+    return employees.filter(({ id }) =>
+      official?.enabledEmployeeIds.includes(id),
+    ).length;
+  }
+
+  function cardFor(item: CardDetail) {
+    const candidate = manageable.find(({ id }) => id === item.installationId);
+    // r1-exempt(own-text): 研究与证据是官方技能目录的固定分类，只选卡片图标。
+    const research = item.category === '研究与证据';
+    const Icon =
+      section === 'workflows'
+        ? IconChecklistOutlineRegular
+        : research
+          ? IconSearchOutlineRegular
+          : IconSkillOutlineRegular;
+    const enabled =
+      candidate &&
+      enabledEmployeesFor(candidate).filter((id) =>
+        employees.some((employee) => employee.id === id),
+      ).length;
+    const state = candidate?.state ?? item.state;
+    const builtinEnabled =
+      state === 'builtin' ? builtinEmployeeCount(item) : undefined;
+    const lifecycleMeta =
+      state === 'builtin'
+        ? builtinEnabled === undefined
+          ? '平台内置 · 当前员工'
+          : builtinEnabled === employees.length
+            ? '基础内置 · 全员'
+            : `基础内置 · 已启 ${builtinEnabled} 位员工`
+        : state === 'installed'
+          ? enabled
+            ? `已启 ${enabled} 位员工`
+            : '已安装 · 未启用'
+          : [item.source, item.version].filter(Boolean).join(' · ');
+    const meta =
+      state === 'installed' && !item.official
+        ? `${item.source} · ${lifecycleMeta}`
+        : lifecycleMeta;
     return (
-      <Button
-        type="button"
-        variant="outline"
+      <EmployeeVocationalCatalogCard
+        key={item.id}
+        title={item.title}
+        description={item.description}
+        meta={meta}
+        icon={<Icon size={16} />}
+        state={state === 'uninstalled' ? 'available' : state}
+        busy={pending && candidate?.id === skill?.id}
+        onDetails={(launcher) => selectDetails(item, launcher)}
         disabled={busy || !!uncertain}
-        onClick={() => beginInstall(item)}
-      >
-        {workflow ? '安装…' : '安装'}
-      </Button>
+        onManage={
+          catalog?.canManage && candidate
+            ? (launcher) => {
+                selectDetails(item, launcher);
+                configureSkill(candidate);
+              }
+            : undefined
+        }
+      />
     );
   }
 
-  const cards = (items: readonly CardDetail[]) => (
-    <CapabilityGrid>
-      {items.map((item) => {
-        const candidate = manageable.find(
-          ({ id }) => id === item.installationId,
-        );
-        const onDetails = () => selectDetails(item);
-        // r1-exempt(own-text): 研究与证据是官方技能目录的固定分类，只选卡片图标。
-        const isResearchCategory = item.category === '研究与证据';
-        const Icon =
-          section === 'workflows'
-            ? IconChecklistOutlineRegular
-            : isResearchCategory
-              ? IconSearchOutlineRegular
-              : IconSkillOutlineRegular;
-        const action =
-          !catalog?.canManage || !candidate
-            ? undefined
-            : candidate.state === 'uninstalled'
-              ? {
-                  status: 'available' as const,
-                  run: () => beginInstall(candidate),
-                  busy: busy || !!uncertain,
-                }
-              : { status: 'installed' as const, run: onDetails };
-        return (
-          <EmployeeVocationalCatalogCard
-            key={item.id}
-            title={item.title}
-            description={item.description}
-            source={
-              item.workflow
-                ? item.version && `版本 ${item.version}`
-                : [item.source, item.version].filter(Boolean).join(' · ')
-            }
-            statusLabel={
-              item.state ? skillStateLabels[item.state] : item.source
-            }
-            icon={<Icon size={16} />}
-            action={action}
-            onDetails={onDetails}
-          />
-        );
-      })}
-    </CapabilityGrid>
-  );
-
-  const pluginGrid = () => (
-    <CapabilityGrid>
-      <EmployeeBrandMediaShelf
-        scope={scope}
-        signal={scopeSignal}
-        canManage={catalog?.canManageModules === true}
-        open={(signal, launcher) =>
-          openPlugin(brandMediaRelease.moduleId, signal, launcher)
-        }
+  function cardForPlugin(plugin: VocationalPlugin) {
+    return (
+      <EmployeeVocationalPluginCard
+        key={plugin.id}
+        plugin={plugin}
+        onDetails={(launcher) => showPluginDetails(plugin, 'details', launcher)}
+        onManage={(launcher) => showPluginDetails(plugin, 'manage', launcher)}
       />
-      <EmployeeManagedApplicationPlugins
-        scope={scope}
-        scopeSignal={scopeSignal}
-        employees={employees}
-        pendingChanges={pendingPluginChanges}
-        back={back}
-      />
-    </CapabilityGrid>
-  );
+    );
+  }
 
   function isOfficialWorkflow(item: OfficialSkillView) {
     // r1-exempt(own-text): 工作流程是仓库官方技能目录定义的固定分类。
@@ -922,14 +1176,123 @@ function VocationalView({
     );
   }
 
+  function groupedDirectory<T>(
+    key: 'skills' | 'workflows' | 'plugins',
+    label: string,
+    entries: readonly T[],
+    isInstalled: (item: T) => boolean,
+    category: (item: T) => string,
+    render: (item: T) => ReactNode,
+    mine?: readonly T[],
+  ) {
+    const all =
+      key === 'skills' ? '全部' : key === 'workflows' ? '全部流程' : '全部插件';
+    const quick = [
+      { id: 'all', label: all, entries },
+      {
+        id: 'installed',
+        label: '已安装',
+        entries: entries.filter(isInstalled),
+      },
+      ...(mine ? [{ id: 'mine', label: '我的添加', entries: mine }] : []),
+    ];
+    const pendingInstallStatus =
+      key === 'plugins' &&
+      plugins.some(({ installed }) => installed === undefined);
+    const groups = groupVocationalEntries(entries, category);
+    const facets = [
+      ...quick,
+      ...groups.map(({ title, entries }, index) => ({
+        id: `category:${title}`,
+        label: title,
+        entries,
+        startsGroup: index === 0,
+      })),
+    ];
+    return (
+      <VocationalCategorySidebar
+        label={label}
+        categories={facets.map(({ entries, ...facet }) => ({
+          ...facet,
+          count: entries.length,
+        }))}
+        active={filters[key]}
+        onSelect={(value) =>
+          setFilters((current) => ({ ...current, [key]: value }))
+        }
+      >
+        {(id) => {
+          const items = facets.find((facet) => facet.id === id)?.entries ?? [];
+          return items.length ? (
+            <VocationalCatalogGroups
+              groups={groupVocationalEntries(items, category)}
+              render={render}
+            />
+          ) : (
+            <p className={css.empty}>
+              {id === 'mine'
+                ? '还没有添加的技能。'
+                : id === 'installed'
+                  ? pendingInstallStatus
+                    ? '部分插件的安装状态尚未确认。'
+                    : '暂无已安装项目。'
+                  : '暂无可用项目。'}
+            </p>
+          );
+        }}
+      </VocationalCategorySidebar>
+    );
+  }
+
+  function pluginFeedback() {
+    return plugins.map(({ id, title, feedback }) =>
+      feedback ? (
+        <section
+          key={id}
+          className={css.peopleNotice}
+          aria-label={`${title}状态`}
+        >
+          {feedback}
+        </section>
+      ) : null,
+    );
+  }
+
   function tabContent() {
     if (section === 'solutions')
-      return <p className={css.empty}>行业解决方案将随 4.2 行业包开放。</p>;
+      return (
+        <EmployeeVocationalIndustry
+          packages={industryPackages}
+          employees={employees}
+        />
+      );
+    if (section === 'plugins')
+      return (
+        <>
+          {pluginFeedback()}
+          {groupedDirectory(
+            'plugins',
+            '应用插件筛选',
+            plugins,
+            ({ installed }) => installed === true,
+            ({ kind }) => (kind === 'panel' ? '工作台面板' : '对话能力'),
+            cardForPlugin,
+          )}
+        </>
+      );
     if (section === 'workflows') {
       const publishedFeedback = scope.threadId ? workflowFeedback() : undefined;
       return (
         <>
-          {workflows.length > 0 && cards(workflows)}
+          {workflows.length > 0 &&
+            groupedDirectory(
+              'workflows',
+              '工作流程筛选',
+              workflows,
+              ({ state }) => state === 'builtin' || state === 'installed',
+              ({ category }) => category ?? '工作流程',
+              cardFor,
+            )}
           {!catalog && catalogFeedback()}
           {publishedFeedback}
           {catalog && !publishedFeedback && workflows.length === 0 && (
@@ -942,107 +1305,52 @@ function VocationalView({
         </>
       );
     }
-    if (section === 'plugins') return pluginGrid();
     if (!catalog) return catalogFeedback();
-    if (section === 'skills') {
-      const filters = {
-        all: allSkills,
-        installed: allSkills.filter(
-          ({ state }) => state === 'installed' || state === 'builtin',
+    if (section === 'skills')
+      return groupedDirectory(
+        'skills',
+        '通用技能筛选',
+        allSkills,
+        ({ state }) => state === 'installed' || state === 'builtin',
+        ({ category }) => category ?? '其他技能',
+        cardFor,
+        independentVocationalEntries(
+          personalSkills,
+          industryPackages,
+          'skills',
         ),
-        mine: personalSkills,
-      };
-      const categories = new Set(
-        officialSkills.flatMap(({ category }) => (category ? [category] : [])),
       );
-      const makeFilter = (
-        value: SkillFilter,
-        label: string,
-        items: readonly CardDetail[],
-      ) => ({
-        value,
-        label: tabLabel(label, items.length),
-        items,
-      });
-      const [all, ...others] = skillFilters;
-      const filterTabs = [
-        makeFilter(all.value, all.label, filters[all.value]),
-        ...others.map(({ value, label }) =>
-          makeFilter(value, label, filters[value]),
-        ),
-        ...Array.from(categories, (category) =>
-          makeFilter(
-            `category:${category}`,
-            category,
-            allSkills.filter((item) => item.category === category),
-          ),
-        ),
-      ] as const;
-      const activeFilter =
-        filterTabs.find(({ value }) => value === skillFilter) ?? filterTabs[0];
-      return (
-        <Tabs
-          value={activeFilter.value}
-          onValueChange={(value) => {
-            const next = filterTabs.find((item) => item.value === value);
-            if (next) setSkillFilter(next.value);
-          }}
-        >
-          <TabsList
-            aria-label="通用技能筛选"
-            className={css.skillFilters}
-            activateOnFocus
-          >
-            {filterTabs.map(({ value, label }) => (
-              <TabsTrigger key={value} value={value}>
-                {label}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-          {filterTabs.map(({ value, items }) => (
-            <TabsContent key={value} value={value}>
-              {value === activeFilter.value &&
-                (items.length ? (
-                  cards(items)
-                ) : (
-                  <p className={css.empty}>
-                    {value === 'mine' ? '还没有添加的技能。' : '暂无可用技能。'}
-                  </p>
-                ))}
-            </TabsContent>
-          ))}
-        </Tabs>
+
+    const installedRows = installed.flatMap((item) => {
+      const detail = [...allSkills, ...workflows].find(
+        ({ installationId }) => installationId === item.id,
       );
-    }
-    const installedRows = installed.map((item) => ({
-      item,
-      title: 'title' in item ? item.title : (item.card?.title ?? item.name),
-    }));
+      return detail ? [{ item, detail, title: detail.title }] : [];
+    });
     const titleCounts = new Map<string, number>();
     for (const { title } of installedRows)
       titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
     const usedLabels = new Set(titleCounts.keys());
-    const employeeSkillRows = installedRows.map(({ item, title }) => {
+    const skillRows = installedRows.map(({ item, detail, title }) => {
       if ('title' in item || titleCounts.get(title) === 1)
-        return { item, label: title };
+        return { item, detail, label: title };
       const slugLabel = `${title} · @${item.name}`;
       let label = slugLabel;
       // Another title can already contain the exact slug suffix.
       for (let suffix = 2; usedLabels.has(label); suffix++)
         label = `${slugLabel}（${suffix}）`;
       usedLabels.add(label);
-      return { item, label };
+      return { item, detail, label };
     });
-    const workflowRows = employeeSkillRows.filter(
+    const workflowRows = skillRows.filter(
       ({ item }) => 'tier' in item && isOfficialWorkflow(item),
     );
-    const skillRows = employeeSkillRows.filter(
-      ({ item }) => !('tier' in item && isOfficialWorkflow(item)),
-    );
+    const generalRows = skillRows.filter((row) => !workflowRows.includes(row));
+    const activePlugins = plugins.filter(({ installed }) => installed);
 
     function renderSkills(
       title: string,
-      rows: typeof employeeSkillRows,
+      rows: typeof skillRows,
       employee: ShelfEmployee,
     ) {
       return (
@@ -1050,9 +1358,17 @@ function VocationalView({
           <h3>{title}</h3>
           {rows.length ? (
             <ul className={css.bindings}>
-              {rows.map(({ item, label }) => (
-                <li key={item.id}>
-                  <span>{label}</span>
+              {rows.map(({ item, detail, label }) => (
+                <li key={detail.id}>
+                  <Button
+                    variant="outline"
+                    className={css.bindingTitle}
+                    onClick={(event) =>
+                      selectDetails(detail, event.currentTarget)
+                    }
+                  >
+                    {label}
+                  </Button>
                   {toggle(item, employee, label)}
                 </li>
               ))}
@@ -1065,141 +1381,196 @@ function VocationalView({
     }
 
     return (
-      <EmployeeManagedApplicationPlugins
-        scope={scope}
-        scopeSignal={scopeSignal}
-        employees={employees}
-        pendingChanges={pendingPluginChanges}
-        back={back}
-        renderEmployees={(plugins) => (
-          <>
-            {plugins.map(({ plugin, feedback }) =>
-              feedback ? (
-                <div key={plugin.id} className={css.peopleNotice}>
-                  {feedback}
-                </div>
-              ) : null,
-            )}
-            <CapabilityGrid mode="employee" className={css.people}>
-              {employees.map((employee) => {
-                const open = expanded.has(employee.id);
-                const detailsId = id + '-employee-' + employee.id;
-                const skillCount = skillRows.filter(({ item }) =>
-                  enabledEmployeesFor(item).includes(employee.id),
-                ).length;
-                const workflowCount = workflowRows.filter(({ item }) =>
-                  enabledEmployeesFor(item).includes(employee.id),
-                ).length;
-                const enabledPlugins = plugins.filter(({ view }) =>
-                  view?.enabledEmployeeIds.includes(employee.id),
-                ).length;
-                return (
-                  <EmployeeBrandMediaShelf
-                    key={employee.id}
-                    scope={scope}
-                    signal={scopeSignal}
-                    canManage={catalog.canManageModules}
-                    employee={{
-                      ...employee,
-                      render: ({ enabled, content }) => (
-                        <section className={css.person}>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className={css.personHeader}
-                            aria-label={employee.name}
-                            aria-describedby={detailsId + '-summary'}
-                            aria-controls={detailsId}
-                            aria-expanded={open}
-                            onClick={() =>
-                              setExpanded((current) => {
-                                const next = new Set(current);
-                                if (next.has(employee.id))
-                                  next.delete(employee.id);
-                                else next.add(employee.id);
-                                return next;
-                              })
-                            }
-                          >
-                            <EmployeeVocationalAvatar
-                              name={employee.name}
-                              appearance={employee.appearance}
-                            />
-                            <span className={css.personIdentity}>
-                              <strong>{employee.name}</strong>
-                              <span
-                                className={css.meta}
-                                id={detailsId + '-summary'}
-                              >
-                                已启用：技能 {skillCount} · 流程 {workflowCount}{' '}
-                                · 插件{' '}
-                                {enabled === undefined ||
-                                plugins.some(({ view }) => view === undefined)
-                                  ? '—'
-                                  : Number(enabled) + enabledPlugins}
-                              </span>
-                            </span>
-                            {open ? (
-                              <IconChevronDownOutlineRegular size={16} />
-                            ) : (
-                              <IconChevronRightOutlineRegular size={16} />
-                            )}
-                          </Button>
-                          <div
-                            id={detailsId}
-                            hidden={!open}
-                            className={css.personCapabilities}
-                          >
-                            {open && (
-                              <>
-                                {renderSkills('通用技能', skillRows, employee)}
-                                {renderSkills(
-                                  '工作流程',
-                                  workflowRows,
-                                  employee,
-                                )}
-                                <section aria-label="应用插件">
-                                  <h3>应用插件</h3>
-                                  <ul className={css.bindings}>
-                                    <li className={css.pluginBinding}>
-                                      {content}
-                                    </li>
-                                    {plugins.map(
-                                      ({ plugin, view, saving, setEnabled }) =>
-                                        view?.installed ? (
-                                          <li key={plugin.id}>
-                                            <span>{plugin.name}</span>
-                                            <Switch
-                                              label={`${employee.name} · ${plugin.name}`}
-                                              checked={view.enabledEmployeeIds.includes(
-                                                employee.id,
-                                              )}
-                                              disabled={
-                                                saving ||
-                                                !catalog.canManageModules
-                                              }
-                                              onCheckedChange={(next) =>
-                                                setEnabled(employee.id, next)
-                                              }
-                                            />
-                                          </li>
-                                        ) : null,
-                                    )}
-                                  </ul>
-                                </section>
-                              </>
-                            )}
-                          </div>
-                        </section>
-                      ),
-                    }}
+      <>
+        {pluginFeedback()}
+        <CapabilityGrid mode="employee" className={css.people}>
+          {employees.map((employee) => {
+            const open = expanded.has(employee.id);
+            const detailsId = id + '-employee-' + employee.id;
+            const enabledFor = ({ item }: (typeof skillRows)[number]) =>
+              enabledEmployeesFor(item).includes(employee.id);
+            const employeePlugins = activePlugins.flatMap((plugin) => {
+              const choice = plugin.choices.find(
+                ({ id }) => id === employee.id,
+              );
+              return choice ? [{ plugin, choice }] : [];
+            });
+            const pluginChoices = employeePlugins.flatMap(
+              ({ plugin, choice }) =>
+                plugin.canManage &&
+                !choice.disabled &&
+                choice.revision !== undefined
+                  ? [
+                      {
+                        id: plugin.id,
+                        title: plugin.title,
+                        revision: choice.revision,
+                        checked: choice.checked,
+                      },
+                    ]
+                  : [],
+            );
+            const pluginsReady = plugins.every(
+              (plugin) =>
+                plugin.installed !== undefined &&
+                plugin.choices.some(
+                  ({ id, revision }) =>
+                    id === employee.id && revision !== undefined,
+                ),
+            );
+            const skillChoices = catalog.canManage
+              ? skillRows.filter(
+                  (row) =>
+                    !hasUnsupportedResources(row.item) || enabledFor(row),
+                )
+              : [];
+            return (
+              <section
+                key={employee.id}
+                className={css.person}
+                aria-label={employee.name}
+              >
+                <div className={css.personTop}>
+                  <Button
+                    variant="outline"
+                    className={css.personHeader}
+                    aria-label={employee.name}
+                    aria-describedby={detailsId + '-summary'}
+                    aria-controls={detailsId}
+                    aria-expanded={open}
+                    onClick={() =>
+                      setExpanded((current) => {
+                        const next = new Set(current);
+                        if (next.has(employee.id)) next.delete(employee.id);
+                        else next.add(employee.id);
+                        return next;
+                      })
+                    }
+                  >
+                    <EmployeeVocationalAvatar
+                      name={employee.name}
+                      appearance={employee.appearance}
+                    />
+                    <span className={css.personIdentity}>
+                      <strong>{employee.name}</strong>
+                      <span className={css.meta} id={detailsId + '-summary'}>
+                        已启用：技能 {generalRows.filter(enabledFor).length} ·
+                        流程 {workflowRows.filter(enabledFor).length} · 插件{' '}
+                        {pluginsReady
+                          ? employeePlugins.filter(
+                              ({ choice }) => choice.checked,
+                            ).length
+                          : '—'}
+                      </span>
+                    </span>
+                    {open ? (
+                      <IconChevronDownOutlineRegular size={16} />
+                    ) : (
+                      <IconChevronRightOutlineRegular size={16} />
+                    )}
+                  </Button>
+                  <VocationalSelectAll
+                    choices={[
+                      ...skillChoices.map((row) => ({
+                        id: row.detail.id,
+                        label: row.label,
+                        checked: enabledFor(row),
+                      })),
+                      ...pluginChoices.map(({ id, title, checked }) => ({
+                        id,
+                        label: title,
+                        checked,
+                      })),
+                    ]}
+                    disabled={
+                      busy ||
+                      !!uncertain ||
+                      employeeBatch ||
+                      !!remainingPlugins ||
+                      !pluginsReady ||
+                      plugins.some(({ saving, reading }) => saving || reading)
+                    }
+                    onChange={(ids, enabled) =>
+                      void applyEmployeeBatch(
+                        skillChoices
+                          .filter(({ detail }) => ids.includes(detail.id))
+                          .flatMap(({ item }) =>
+                            skillEmployeeWrites(
+                              item,
+                              [employee.id],
+                              () => enabled,
+                            ),
+                          ),
+                        {
+                          employeeId: employee.id,
+                          enabled,
+                          changes: pluginChoices
+                            .filter(({ id }) => ids.includes(id))
+                            .map(({ id, revision }) => ({ id, revision })),
+                        },
+                      )
+                    }
                   />
-                );
-              })}
-            </CapabilityGrid>
-          </>
-        )}
-      />
+                </div>
+                <div
+                  id={detailsId}
+                  hidden={!open}
+                  className={css.personCapabilities}
+                >
+                  {open && (
+                    <>
+                      {renderSkills('通用技能', generalRows, employee)}
+                      {renderSkills('工作流程', workflowRows, employee)}
+                      <section aria-label="应用插件">
+                        <h3>应用插件</h3>
+                        {employeePlugins.length ? (
+                          <ul className={css.bindings}>
+                            {employeePlugins.map(({ plugin, choice }) => (
+                              <li key={plugin.id}>
+                                <Button
+                                  variant="outline"
+                                  className={css.bindingTitle}
+                                  onClick={(event) =>
+                                    showPluginDetails(
+                                      plugin,
+                                      'details',
+                                      event.currentTarget,
+                                    )
+                                  }
+                                >
+                                  {plugin.title}
+                                </Button>
+                                <Switch
+                                  label={`${employee.name} · ${plugin.title}`}
+                                  checked={choice.checked}
+                                  disabled={
+                                    choice.disabled ||
+                                    plugin.saving ||
+                                    !plugin.canManage ||
+                                    employeeBatch
+                                  }
+                                  onCheckedChange={(next) =>
+                                    void plugin.setEmployees(
+                                      [employee.id],
+                                      next,
+                                    )
+                                  }
+                                />
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className={css.muted}>暂无已安装项目。</p>
+                        )}
+                      </section>
+                    </>
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </CapabilityGrid>
+      </>
     );
   }
 
@@ -1253,6 +1624,10 @@ function VocationalView({
             if (!next || next === section) return;
             if (next === 'workflows' && publishedWorkflows !== undefined)
               setWorkflowRead((read) => read + 1);
+            if (next === 'plugins' || next === 'employees') {
+              setLoadPlugins(true);
+              setPluginRead((read) => read + 1);
+            }
             setSection(next);
           }}
         >
@@ -1262,15 +1637,46 @@ function VocationalView({
             activateOnFocus
           >
             {sections.map(([value, label]) => (
-              <TabsTrigger key={value} value={value}>
+              <TabsTrigger key={value} value={value} disabled={employeeBatch}>
                 {tabLabel(label, counts[value])}
               </TabsTrigger>
             ))}
           </TabsList>
-          {notice && !selection && (
-            <StatusNotice tone="danger">{notice}</StatusNotice>
+          {!selection && (notice || uncertain || remainingPlugins) && (
+            <StatusNotice tone="danger">
+              {notice || '有一批员工设置待核对。'}
+            </StatusNotice>
           )}
           {uncertain && !selection && checkPreviousWrite()}
+          {(remainingPlugins || uncertain?.employeePlugins) && (
+            <div className={css.batchActions}>
+              {remainingPlugins && (
+                <Button
+                  variant="outline"
+                  disabled={
+                    busy ||
+                    employeeBatch ||
+                    plugins.some(({ saving, reading }) => saving || reading)
+                  }
+                  onClick={() => void applyEmployeeBatch([], remainingPlugins)}
+                >
+                  核对并继续批量设置
+                </Button>
+              )}
+              <Button
+                variant="outline"
+                disabled={busy || employeeBatch}
+                onClick={() => {
+                  if (uncertain?.employeePlugins) showUncertain(undefined);
+                  showRemainingPlugins(undefined);
+                  setNotice('');
+                  refresh();
+                }}
+              >
+                结束这次批量设置
+              </Button>
+            </div>
+          )}
           {sections.map(([value]) => (
             <TabsContent key={value} value={value} className={css.body}>
               {value === section && tabContent()}
@@ -1286,6 +1692,15 @@ function VocationalView({
         />
       )}
       {selection && !host?.layer && details()}
+      {selectedPlugin && pluginSelection && !host?.layer && (
+        <EmployeeVocationalPluginDialog
+          key={selectedPlugin.id}
+          plugin={selectedPlugin}
+          initialMode={pluginSelection.mode}
+          onClose={closePlugin}
+          returnFocus={returnFocus}
+        />
+      )}
     </>
   );
   return scope.threadId ? (
@@ -1324,254 +1739,249 @@ function VocationalView({
     contents()
   );
 
-  function details() {
-    if (!selection) return null;
-    if (selection.official?.details.workflowSteps && !uninstalling) {
-      return workflowDetails(selection.official);
-    }
-    if (selection.slug && !uninstalling)
-      return skillDetails(selection, selection.slug);
-    return (
-      <EmployeeVocationalDialog
-        blocked={pending}
-        returnFocus={returnFocus}
-        size={uninstalling ? 'confirm' : 'default'}
-        title={uninstalling ? `卸载“${selection.title}”？` : selection.title}
-        onClose={() => {
-          if (!pending) {
-            setSelection(undefined);
-            setUninstalling(false);
-          }
-        }}
-        footer={
-          skill && catalog?.canManage ? (
-            <>
-              {uncertain ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void submit(uncertain)}
-                >
-                  核对上次操作
-                </Button>
-              ) : skill.state === 'uninstalled' ? (
-                installButton(skill)
-              ) : uninstalling ? (
-                <>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => setUninstalling(false)}
-                  >
-                    取消
-                  </Button>
-                  <Button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void submit(makeWrite(skill, 'uninstall'))}
-                  >
-                    {pending ? actionLabel : '确认卸载'}
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => setUninstalling(true)}
-                >
-                  卸载
-                </Button>
-              )}
-            </>
-          ) : undefined
-        }
-      >
-        {uninstalling ? (
-          <p>卸载会停用账号下所有员工的这项技能。</p>
-        ) : (
-          <>
-            <p className={css.muted}>
-              {selection.source}
-              {selection.version ? ` · ${selection.version}` : ''}
-            </p>
-            <p>{selection.description}</p>
-            {selection.workflow &&
-              (workflowError ? (
-                <>
-                  <StatusNotice tone="danger">
-                    {workflowError === 'changed'
-                      ? '工作流程版本或权限已变化。'
-                      : '暂时无法读取此版本。'}
-                  </StatusNotice>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => {
-                      setWorkflowError(undefined);
-                      if (workflowError === 'changed') {
-                        setSelection(undefined);
-                        setPublishedWorkflows(undefined);
-                        refresh();
-                      } else setWorkflowRetry((counter) => counter + 1);
-                    }}
-                  >
-                    {workflowError === 'changed' ? '刷新工作流程' : '重试'}
-                  </Button>
-                </>
-              ) : workflowBody === undefined ? (
-                <p role="status">正在读取工作流程…</p>
-              ) : (
-                <div className={css.workflowBody}>{workflowBody}</div>
-              ))}
-          </>
-        )}
-        {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
-      </EmployeeVocationalDialog>
-    );
+  function closeSkillDetails() {
+    if (pending) return;
+    setSkillEditing(undefined);
+    setWorkflowContinuation(undefined);
+    setSelection(undefined);
+    setUninstallRevision(undefined);
   }
 
   function configureSkill(item: ShelfSkill) {
     setSkillEditing({
-      mode: item.state === 'uninstalled' ? 'install' : 'employees',
       revision: item.revision,
       employeeIds: enabledEmployeesFor(item),
     });
-  }
-
-  function saveSkillEmployees(item: ShelfSkill) {
-    if (!skillEditing || skillEditing.revision !== item.revision) return;
-    const writes: VocationalSkillWrite[] = [];
-    if (item.state === 'uninstalled') writes.push(makeWrite(item, 'install'));
-    const current = enabledEmployeesFor(item);
-    for (const employee of employees) {
-      const enabled = skillEditing.employeeIds.includes(employee.id);
-      if (enabled === current.includes(employee.id)) continue;
-      writes.push(
-        makeWrite(
-          { ...item, revision: item.revision + writes.length },
-          enabled ? 'enable' : 'disable',
-          employee.id,
-        ),
-      );
-    }
-    void submit(writes);
-  }
-
-  function cancelEmployeeEditing() {
-    setSkillEditing(undefined);
-    setWorkflowContinuation(undefined);
-  }
-
-  function closeSkillDetails() {
-    if (pending) return;
-    cancelEmployeeEditing();
-    setSelection(undefined);
-  }
-
-  function editingFooter(item: ShelfSkill, disabled: boolean) {
-    if (!skillEditing) return;
-    return (
-      <>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={busy}
-          onClick={cancelEmployeeEditing}
-        >
-          取消
-        </Button>
-        <Button
-          type="button"
-          disabled={disabled || skillEditing.revision !== item.revision}
-          onClick={() => saveSkillEmployees(item)}
-        >
-          {pending
-            ? actionLabel
-            : skillEditing.mode === 'employees'
-              ? '保存'
-              : skillEditing.employeeIds.length
-                ? '安装并启用'
-                : '仅安装'}
-        </Button>
-      </>
-    );
-  }
-
-  function editingBody(
-    item: ShelfSkill | undefined,
-    disabled: boolean,
-    workflow: boolean,
-  ) {
-    if (!skillEditing) return;
-    const changed = skillEditing.revision !== item?.revision;
-    return (
-      <>
-        <p>
-          {skillEditing.mode === 'install'
-            ? '账号只安装一份。可以稍后启用，也可以现在勾选员工。'
-            : workflow
-              ? '勾选可使用这项工作流程的员工。'
-              : '勾选可使用这项技能的员工。'}
-        </p>
-        {changed && !uncertain && (
-          <StatusNotice tone="danger">
-            员工设置已变化，请返回详情后重新选择。
-          </StatusNotice>
-        )}
-        <ul className={css.bindings}>
-          {employees.map(({ id, name }) => {
-            const checked = skillEditing.employeeIds.includes(id);
-            return (
-              <li key={id}>
-                <Checkbox
-                  label={
-                    id === scope.employeeInstanceId
-                      ? `${name}（当前员工）`
-                      : name
-                  }
-                  checked={checked}
-                  disabled={
-                    disabled ||
-                    changed ||
-                    (!checked && hasUnsupportedResources(item))
-                  }
-                  onChange={(enabled) =>
-                    setSkillEditing(
-                      (previous) =>
-                        previous && {
-                          ...previous,
-                          employeeIds: enabled
-                            ? [...previous.employeeIds, id]
-                            : previous.employeeIds.filter(
-                                (employee) => employee !== id,
-                              ),
-                        },
-                    )
-                  }
-                />
-              </li>
-            );
-          })}
-        </ul>
-      </>
-    );
   }
 
   function checkPreviousWrite() {
     return (
       uncertain && (
         <Button
-          type="button"
           variant="outline"
-          disabled={busy}
-          onClick={() => void submit(uncertain)}
+          disabled={busy || employeeBatch}
+          onClick={() => {
+            if (uncertain.employeePlugins)
+              void applyEmployeeBatch(
+                uncertain.writes,
+                uncertain.employeePlugins,
+              );
+            else void submit(uncertain.writes);
+          }}
         >
           核对上次操作
         </Button>
       )
+    );
+  }
+
+  function skillChoices(item: ShelfSkill, selected: readonly string[]) {
+    return employees.map(({ id, name }) => ({
+      id,
+      label: name,
+      checked: selected.includes(id),
+      disabled: hasUnsupportedResources(item) && !selected.includes(id),
+    }));
+  }
+
+  function inlineEmployees(item: CardDetail) {
+    if (item.state === 'builtin') {
+      const enabled = builtinEmployeeCount(item);
+      return (
+        <StatusNotice>
+          {enabled === undefined
+            ? '平台内置技能，当前员工可用。'
+            : enabled === employees.length
+              ? '基础内置技能，全员默认启用'
+              : `基础内置技能，已为 ${enabled} 位员工提供。`}
+        </StatusNotice>
+      );
+    }
+    if (skill?.state !== 'installed') return null;
+    const installedSkill = skill;
+    return (
+      <VocationalEmployeePicker
+        choices={skillChoices(
+          installedSkill,
+          enabledEmployeesFor(installedSkill),
+        )}
+        disabled={!catalog?.canManage || busy || !!uncertain}
+        onChange={(ids, enabled) =>
+          void submit(skillEmployeeWrites(installedSkill, ids, () => enabled))
+        }
+      />
+    );
+  }
+
+  function writeFeedback() {
+    return (
+      <>
+        {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
+        {checkPreviousWrite()}
+      </>
+    );
+  }
+
+  function manageQuick(item: ShelfSkill, title: string) {
+    if (!skillEditing) return null;
+    const editing = skillEditing;
+    const changed = editing.revision !== item.revision;
+    return (
+      <EmployeeVocationalQuickDialog
+        title={title}
+        installing={item.state === 'uninstalled'}
+        choices={skillChoices(item, editing.employeeIds)}
+        pending={pending}
+        blocked={!catalog?.canManage || !!uncertain || changed || readBusy}
+        canSave
+        onClose={closeSkillDetails}
+        onDetails={() => {
+          setSkillEditing(undefined);
+          setWorkflowContinuation(undefined);
+        }}
+        onChange={(ids, enabled) =>
+          setSkillEditing(
+            (current) =>
+              current && {
+                ...current,
+                employeeIds: enabled
+                  ? [...new Set([...current.employeeIds, ...ids])]
+                  : current.employeeIds.filter((id) => !ids.includes(id)),
+              },
+          )
+        }
+        onSave={() =>
+          void submit(
+            skillEmployeeWrites(
+              item,
+              employees.map(({ id }) => id),
+              (id) => editing.employeeIds.includes(id),
+              item.state === 'uninstalled',
+            ),
+          )
+        }
+        returnFocus={returnFocus}
+      >
+        {changed && !uncertain && (
+          <StatusNotice tone="danger">
+            员工设置已变化，请重新打开后再保存。
+          </StatusNotice>
+        )}
+        {writeFeedback()}
+      </EmployeeVocationalQuickDialog>
+    );
+  }
+
+  function detailActions() {
+    if (!skill || !catalog?.canManage) return null;
+    const item = skill;
+    return item.state === 'installed' ? (
+      <Button
+        variant="outline"
+        disabled={busy || !!uncertain}
+        onClick={() => setUninstallRevision(item.revision)}
+      >
+        卸载
+      </Button>
+    ) : (
+      <Button
+        variant="outline"
+        disabled={busy || !!uncertain}
+        onClick={() => configureSkill(item)}
+      >
+        安装
+      </Button>
+    );
+  }
+
+  function details() {
+    if (!selection) return null;
+    if (skillEditing && skill) return manageQuick(skill, selection.title);
+    if (uninstallRevision !== undefined && skill) {
+      const item = skill;
+      const changed =
+        item.state !== 'installed' || item.revision !== uninstallRevision;
+      return (
+        <EmployeeVocationalDialog
+          size="confirm"
+          title={`卸载“${selection.title}”？`}
+          blocked={pending}
+          returnFocus={returnFocus}
+          onClose={closeSkillDetails}
+          footer={
+            <>
+              <Button
+                variant="outline"
+                disabled={pending}
+                onClick={() => setUninstallRevision(undefined)}
+              >
+                取消
+              </Button>
+              <Button
+                tone="danger"
+                loading={pending}
+                disabled={busy || !!uncertain || !catalog?.canManage || changed}
+                onClick={() => {
+                  if (!changed) void submit(makeWrite(item, 'uninstall'));
+                }}
+              >
+                确认卸载
+              </Button>
+            </>
+          }
+        >
+          <p>卸载会停用账号下所有员工的这项技能。</p>
+          {changed && (
+            <StatusNotice tone="danger">
+              技能状态已变化，请返回详情核对。
+            </StatusNotice>
+          )}
+          {writeFeedback()}
+        </EmployeeVocationalDialog>
+      );
+    }
+    if (selection.official && isOfficialWorkflow(selection.official))
+      return workflowDetails(selection, selection.official);
+    if (selection.slug) return skillDetails(selection, selection.slug);
+    return (
+      <EmployeeVocationalDialog
+        returnFocus={returnFocus}
+        title={selection.title}
+        description={['工作流程', selection.source, selection.version]
+          .filter(Boolean)
+          .join(' · ')}
+        onClose={closeSkillDetails}
+      >
+        <p>{selection.description}</p>
+        {selection.workflow &&
+          (workflowError ? (
+            <>
+              <StatusNotice tone="danger">
+                {workflowError === 'changed'
+                  ? '工作流程版本或权限已变化。'
+                  : '暂时无法读取此版本。'}
+              </StatusNotice>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setWorkflowError(undefined);
+                  if (workflowError === 'changed') {
+                    setSelection(undefined);
+                    setPublishedWorkflows(undefined);
+                    refresh();
+                  } else setWorkflowRetry((counter) => counter + 1);
+                }}
+              >
+                {workflowError === 'changed' ? '刷新工作流程' : '重试'}
+              </Button>
+            </>
+          ) : workflowBody === undefined ? (
+            <p role="status">正在读取工作流程…</p>
+          ) : (
+            <div className={css.workflowBody}>{workflowBody}</div>
+          ))}
+        {writeFeedback()}
+      </EmployeeVocationalDialog>
     );
   }
 
@@ -1596,135 +2006,89 @@ function VocationalView({
         ? 'AI 员工创作'
         : item.source;
     function bring() {
-      if (
+      if (skill?.state === 'uninstalled' && canManage) configureSkill(skill);
+      else if (
         skill &&
         !enabledEmployeesFor(skill).includes(scope.employeeInstanceId)
-      ) {
-        if (canManage) configureSkill(skill);
-        return;
-      }
-      void bringIntoConversation(slug, `@${slug} `);
+      )
+        setNotice('为当前员工启用后，可带入对话。');
+      else void bringIntoConversation(slug, `@${slug} `);
     }
     return (
       <EmployeeVocationalDialog
         blocked={pending}
         returnFocus={returnFocus}
-        title={
-          skillEditing?.mode === 'install'
-            ? `安装${item.title}`
-            : skillEditing?.mode === 'employees'
-              ? '启用到员工'
-              : item.title
-        }
-        description={
-          skillEditing
-            ? item.title
-            : ['通用技能', source, item.version].filter(Boolean).join(' · ')
-        }
-        size={skillEditing ? 'confirm' : 'default'}
+        title={item.title}
+        description={['通用技能', source, item.version]
+          .filter(Boolean)
+          .join(' · ')}
         onClose={closeSkillDetails}
         footer={
-          uncertain ? (
-            checkPreviousWrite()
-          ) : skillEditing ? (
-            skill && editingFooter(skill, disabled || !canManage)
-          ) : (
-            <>
-              {canManage && skill && (
-                <>
-                  {skill.state === 'installed' && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={disabled}
-                      onClick={() => setUninstalling(true)}
-                    >
-                      卸载
-                    </Button>
-                  )}
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={disabled}
-                    onClick={() => configureSkill(skill)}
-                  >
-                    {skill.state === 'installed' ? '启用到员工…' : '安装…'}
-                  </Button>
-                </>
-              )}
-              <Button
-                type="button"
-                disabled={
-                  disabled ||
-                  !useNativeSkill ||
-                  unsupported ||
-                  !builtinAvailable ||
-                  (item.state !== 'builtin' && !canManage)
-                }
-                onClick={bring}
-              >
-                @ 带入
-              </Button>
-            </>
-          )
+          <>
+            {detailActions()}
+            <Button
+              disabled={
+                disabled ||
+                !useNativeSkill ||
+                unsupported ||
+                !builtinAvailable ||
+                (item.state !== 'builtin' && !canManage)
+              }
+              onClick={bring}
+            >
+              @ 带入
+            </Button>
+          </>
         }
       >
-        {skillEditing ? (
-          editingBody(skill, disabled || !canManage, false)
-        ) : (
+        <p>
+          {item.description}{' '}
+          <span className={css.muted}>
+            为员工启用后，可以直接交代任务，也可以在对话里用{' '}
+            <code>@{slug}</code> 引用。
+          </span>
+        </p>
+        {unsupported && <p>此技能包含资源文件，当前工作台无法使用。</p>}
+        {examples.length > 0 && (
           <>
-            <p>
-              {item.description}{' '}
-              <span className={css.muted}>
-                为员工启用后，可以直接交代任务，也可以在对话里用{' '}
-                <code>@{slug}</code> 引用。
-              </span>
-            </p>
-            {unsupported && <p>此技能包含资源文件，当前工作台无法使用。</p>}
-            {examples.length > 0 && (
-              <>
-                <h3>示例任务</h3>
-                <div className={css.workflowExamples}>
-                  {examples.map((example, index) => (
-                    <Button
-                      key={index}
-                      type="button"
-                      variant="outline"
-                      className={css.workflowExample}
-                      disabled={disabled || !stageDraft}
-                      onClick={() => {
-                        if (!stageDraft?.(example))
-                          setNotice('当前对话有草稿或正在提交，原输入已保留。');
-                      }}
-                    >
-                      <span>{example}</span>
-                      <IconChevronRightOutlineRegular size={14} />
-                    </Button>
-                  ))}
-                </div>
-              </>
-            )}
+            <h3>示例任务</h3>
+            <div className={css.workflowExamples}>
+              {examples.map((example, index) => (
+                <Button
+                  key={index}
+                  variant="outline"
+                  className={css.workflowExample}
+                  disabled={disabled || !stageDraft}
+                  onClick={() => {
+                    if (!stageDraft?.(example))
+                      setNotice('当前对话有草稿或正在提交，原输入已保留。');
+                  }}
+                >
+                  <span>{example}</span>
+                  <IconChevronRightOutlineRegular size={14} />
+                </Button>
+              ))}
+            </div>
           </>
         )}
-        {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
+        {inlineEmployees(item)}
+        {writeFeedback()}
       </EmployeeVocationalDialog>
     );
   }
 
-  function workflowDetails(item: OfficialSkillView) {
-    // The catalog refresh is the source of truth after any install or binding write.
+  function workflowDetails(detail: CardDetail, item: OfficialSkillView) {
     const current = skill && 'tier' in skill ? skill : undefined;
-    const canManage = !!current && catalog?.canManage;
-    const disabled = busy || !canManage || !!uncertain;
     const enabled =
       current?.enabledEmployeeIds.includes(scope.employeeInstanceId) === true;
+    const disabled = busy || !catalog?.canManage || !current || !!uncertain;
     const continuation =
       workflowContinuation?.id === item.id ? workflowContinuation : undefined;
     function stage(example = '') {
       if (!current || disabled) return;
-      if (current.state === 'uninstalled' || !enabled) {
+      if (!enabled) {
         setWorkflowContinuation({ id: item.id, example });
-        configureSkill(current);
+        if (current.state === 'uninstalled') configureSkill(current);
         return;
       }
       void bringIntoConversation(current.name, `/${current.name} ${example}`);
@@ -1733,70 +2097,32 @@ function VocationalView({
       <EmployeeVocationalDialog
         blocked={pending}
         returnFocus={returnFocus}
-        title={
-          skillEditing?.mode === 'install'
-            ? `安装${item.title}`
-            : skillEditing?.mode === 'employees'
-              ? '启用到员工'
-              : item.title
-        }
-        description={
-          skillEditing
-            ? item.title
-            : `工作流程 · AllRice 官方 · ${item.version} · /${item.name}`
-        }
-        size={skillEditing ? 'confirm' : 'wide'}
+        title={item.title}
+        description={`工作流程 · AllRice 官方 · ${item.version} · /${item.name}`}
+        size="wide"
         onClose={closeSkillDetails}
         footer={
-          uncertain ? (
-            checkPreviousWrite()
-          ) : canManage && current ? (
-            skillEditing ? (
-              editingFooter(current, disabled)
-            ) : (
-              <>
-                {current.state === 'installed' && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={disabled}
-                    onClick={() => setUninstalling(true)}
-                  >
-                    卸载
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={disabled}
-                  onClick={() => configureSkill(current)}
-                >
-                  {current.state === 'installed' ? '启用到员工…' : '安装…'}
-                </Button>
-                <Button
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => stage(continuation?.example)}
-                >
-                  {continuation
-                    ? enabled
-                      ? '填入草稿'
-                      : '启用到当前员工…'
-                    : '@ 带入'}
-                </Button>
-              </>
-            )
-          ) : undefined
+          <>
+            {detailActions()}
+            <Button
+              disabled={
+                disabled ||
+                !useNativeSkill ||
+                (!!continuation && !enabled && current?.state === 'installed')
+              }
+              onClick={() => stage(continuation?.example)}
+            >
+              {continuation && enabled ? '填入草稿' : '/ 带入'}
+            </Button>
+          </>
         }
       >
-        {skillEditing ? (
-          editingBody(current, disabled, true)
-        ) : (
+        <p>{item.details.whatItDoes}</p>
+        {item.details.workflowSteps?.length ? (
           <>
-            <p>{item.details.whatItDoes}</p>
             <h3>流程步骤</h3>
             <ol className={css.workflowSteps}>
-              {item.details.workflowSteps?.map(
+              {item.details.workflowSteps.map(
                 ({ text, confirmation }, index) => (
                   <li key={text}>
                     <span aria-hidden="true">
@@ -1816,15 +2142,18 @@ function VocationalView({
                 ),
               )}
             </ol>
+          </>
+        ) : null}
+        {item.details.exampleTasks.length > 0 && (
+          <>
             <h3>示例任务</h3>
             <div className={css.workflowExamples}>
               {item.details.exampleTasks.map((task) => (
                 <Button
                   key={task}
-                  type="button"
                   variant="outline"
                   className={css.workflowExample}
-                  disabled={disabled}
+                  disabled={disabled || !useNativeSkill}
                   onClick={() => stage(task)}
                 >
                   <span>{task}</span>
@@ -1832,15 +2161,16 @@ function VocationalView({
                 </Button>
               ))}
             </div>
-            {continuation && (
-              <StatusNotice>
-                {enabled ? '已可以使用。' : '请先给当前员工启用这项工作流程。'}
-                {continuation.example && `待填入：${continuation.example}`}
-              </StatusNotice>
-            )}
           </>
         )}
-        {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
+        {continuation && (
+          <StatusNotice>
+            {enabled ? '已可以使用。' : '请先给当前员工启用这项工作流程。'}
+            {continuation.example && `待填入：${continuation.example}`}
+          </StatusNotice>
+        )}
+        {inlineEmployees(detail)}
+        {writeFeedback()}
       </EmployeeVocationalDialog>
     );
   }
