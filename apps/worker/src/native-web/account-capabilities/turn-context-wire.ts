@@ -42,10 +42,9 @@ export function accountTurnContextReceipts(z: typeof Zod) {
     ]),
     prep: dispatch.extend({
       sessionBinding: sessionBinding.extend({
-        vocational: z.array(z.string()).optional(),
+        vocational: z.array(z.string()).default([]),
       }),
       brandMediaGrant: accountBrandMediaGrantReceipt(z).nullable(),
-      modelRoute: dispatch.shape.modelRoute.optional(),
     }),
   };
 }

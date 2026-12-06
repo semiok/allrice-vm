@@ -384,7 +384,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   }
 });
 
-it('hands a frozen prep to legacy reads without replaying the envelope', async () => {
+it('falls back only on an explicit pre-selection prep response', async () => {
   const reader = createAccountGuestTurnReader(accountReverse, z);
   const signal = new AbortController().signal;
   const send = vi.spyOn(globalThis, 'fetch');
@@ -395,8 +395,8 @@ it('hands a frozen prep to legacy reads without replaying the envelope', async (
         headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
       }),
     );
-    await expect(reader.readPrep('session', signal, true)).resolves.toBe(
-      accountLegacyTurnProtocol,
+    await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
     expect(send).toHaveBeenCalledOnce();
 

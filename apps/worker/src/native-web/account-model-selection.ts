@@ -108,6 +108,7 @@ export function readAccountModelForGuest(
   if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
     return null;
   let attempted = false;
+  let selected = false;
   return withLinkedAbortSignal(
     [signal],
     (active) =>
@@ -116,11 +117,15 @@ export function readAccountModelForGuest(
         async () => {
           if (attempted) await verifyRetry(active);
           attempted = true;
-          return withDatabaseShortRead(active, (tx) =>
-            readAccountModelForRoot(binding, adapter, tx),
-          );
+          return withDatabaseShortRead(active, async (tx) => {
+            const route = await readAccountModelForRoot(binding, adapter, tx);
+            selected = true;
+            return route;
+          });
         },
         (error) =>
+          // Losing the transaction completion after selection is terminal.
+          !selected &&
           !accountVmShortReadPoolBusy(error) &&
           accountAuthorityTemporarilyUnavailable(error),
       ),

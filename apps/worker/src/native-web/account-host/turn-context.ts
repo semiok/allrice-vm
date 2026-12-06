@@ -117,7 +117,7 @@ async function readPreparedVocational(
       { repeatableRead: true },
     );
   });
-  return vocational === projectionUnavailable ? undefined : vocational;
+  return vocational === projectionUnavailable ? [] : vocational;
 }
 
 export function readAccountTurnContext(
@@ -190,10 +190,7 @@ export function readAccountTurnContext(
         const [vocational, modelRoute, grant] = await Promise.all(reads);
         active.throwIfAborted();
         return {
-          sessionBinding: {
-            ...sessionBinding,
-            ...(vocational && { vocational }),
-          },
+          sessionBinding: { ...sessionBinding, vocational },
           modelRoute,
           brandMediaGrant: grant === projectionUnavailable ? null : grant,
         };

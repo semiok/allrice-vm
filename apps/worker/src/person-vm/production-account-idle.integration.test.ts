@@ -914,7 +914,7 @@ suite('production account idle ownership', () => {
                 true,
               ),
             ).resolves.toMatchObject({
-              sessionBinding: { binding: root },
+              sessionBinding: { binding: root, vocational: [] },
               modelRoute: null,
             });
             expect(catalogRead).toHaveBeenCalledOnce();

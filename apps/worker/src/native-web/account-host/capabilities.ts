@@ -362,7 +362,7 @@ export function createAccountHostCapabilityHandler(
               throw error;
             })
           : preparing
-            ? null
+            ? accountTurnPrepFallback
             : accountTurnBindingPending;
         return projection;
       };
@@ -382,13 +382,12 @@ export function createAccountHostCapabilityHandler(
         request,
         active,
         granted ? origin?.binding : undefined,
-        (frozen) => {
-          if (frozen || !value) return sendAccountGuestWriteFrozen(response);
+        () => {
           const headers = {
             'content-type': 'application/json',
             'cache-control': 'no-store',
           };
-          if (value === accountTurnPrepFallback) {
+          if (!value || value === accountTurnPrepFallback) {
             response
               .writeHead(503, {
                 ...headers,

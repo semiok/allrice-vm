@@ -916,6 +916,7 @@ function projectTeamModelRequest(
 type ToolAssemblyContext = NonNullable<
   Parameters<Context['systemPrompt']['assemble']>[0]
 >;
+const vocationalAssemblyReadMs = 1_200;
 type AssemblyReads = {
   assemblyReadSignal?(context: ToolAssemblyContext): AbortSignal | undefined;
   preparedBrandMedia?(
@@ -1194,20 +1195,24 @@ export function installAccountEmployeeToolGuard(
         agent &&
         scope === agent &&
         humanTools &&
+        options.vocational &&
         options.delegationDepthOf(agent) === 0
       ) {
-        // A lost optional projection hides its tools. The native core and
-        // other account capabilities still use their independent grants.
-        await options.vocational
-          ?.refresh(
-            agent,
-            readSignal ?? active,
-            options.preparedVocational?.(context),
-          )
-          .catch(() => {
-            (readSignal ?? active).throwIfAborted();
-            return false;
-          });
+        const caller = readSignal ?? active;
+        const prepared = options.preparedVocational?.(context);
+        // Bound the optional legacy lookup during assembly. Dispatch and
+        // tool execution still check live authority independently.
+        const reading =
+          prepared === undefined
+            ? AbortSignal.any([
+                caller,
+                AbortSignal.timeout(vocationalAssemblyReadMs),
+              ])
+            : caller;
+        await options.vocational.refresh(agent, reading, prepared).catch(() => {
+          caller.throwIfAborted();
+          return false;
+        });
       }
       if (agent && !special && usesToolLease(agent)) {
         await options.waitForToolLease?.(agent, active);

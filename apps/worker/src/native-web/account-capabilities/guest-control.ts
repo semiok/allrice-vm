@@ -166,9 +166,8 @@ export function createAccountGuestTurnReader(
         async (response) => {
           if (response.ok) return receipts.prep.parse(await response.json());
           if (
-            isAccountGuestWriteFrozen(response) ||
-            (response.status === 502 &&
-              !response.headers.has(accountTurnProtocolHeader))
+            response.status === 502 &&
+            !response.headers.has(accountTurnProtocolHeader)
           )
             return accountLegacyTurnProtocol;
           if (
