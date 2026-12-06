@@ -273,9 +273,13 @@ suite('A4 queue display with the real hook and native button', () => {
         await (await stale).finished();
         if (status === 404)
           await queue
-            .getByRole('alert')
-            .getByText('暂时无法读取任务队列。')
+            .getByRole('status')
+            .getByText('任务队列读取失败')
             .waitFor();
+        else
+          expect(
+            await queue.getByRole('button', { name: '重试' }).count(),
+          ).toBe(0);
         expect(await removed.count()).toBe(0);
         expect(await queue.getByRole('listitem').count()).toBe(
           status === 403 ? 0 : 1,

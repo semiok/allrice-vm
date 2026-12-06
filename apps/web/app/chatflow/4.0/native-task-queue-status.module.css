@@ -1,0 +1,20 @@
+.root {
+  display: grid;
+  justify-items: start;
+  gap: var(--ar-space-1);
+  inline-size: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
+  max-inline-size: var(--dsh-composer-card-max-width, 100%);
+  margin-inline: auto;
+}
+
+.root .notice {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-1)
+    var(--ar-space-3);
+}
+
+.notice > svg {
+  flex: none;
+}

@@ -6,8 +6,7 @@ import { NativeTaskQueueStatus } from '../../../apps/web/app/chatflow/4.0/native
 import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-task-queue';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
 
-const dock = 'conversation.composer.dock';
-const firstTurn = 'conversation.hero.options';
+const dock = 'conversation.input.dock';
 
 export function bindEmployeeAccountTaskQueue(
   ctx: Context,
@@ -44,12 +43,5 @@ export function bindEmployeeAccountTaskQueue(
   }
   ctx.slots.inject(dock, () =>
     ctx.slots.register({ name: dock, id: 'allrice-account-task-queue' }, Queue),
-  );
-  // rc.2 renders the composer dock only after the conversation has started.
-  ctx.slots.inject(firstTurn, () =>
-    ctx.slots.register(
-      { name: firstTurn, id: 'allrice-first-task-queue' },
-      Queue,
-    ),
   );
 }

@@ -1,7 +1,12 @@
 'use client';
 
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button as WorkbenchButton, StatusNotice } from '@allrice/ui/workbench';
+import {
+  Button,
+  IconClockOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type { useNativeTaskQueue } from '../../../lib/d-entry/use-native-task-queue';
+import styles from './native-task-queue-status.module.css';
 
 export function NativeTaskQueueStatus({
   queue,
@@ -16,9 +21,32 @@ export function NativeTaskQueueStatus({
       (task.state === 'queued' || task.state === 'uncertain'),
   );
   if (!tasks?.length && !queue.error && !queue.view?.nextCursor) return null;
+  const canRetry = queue.error?.kind === 'read';
   return (
-    <div aria-label="任务队列">
-      {queue.error && <div role="alert">{queue.error}</div>}
+    <div className={styles.root} role="group" aria-label="任务队列">
+      {queue.error && (
+        <StatusNotice
+          className={styles.notice}
+          tone={canRetry ? 'neutral' : 'danger'}
+        >
+          <IconClockOutlineRegular size={14} aria-hidden="true" />
+          <span>
+            {queue.retrying && canRetry
+              ? '正在读取任务队列…'
+              : queue.error.message}
+          </span>
+          {canRetry && (
+            <WorkbenchButton
+              variant="ghost"
+              loading={queue.retrying}
+              disabled={queue.cancelling !== null}
+              onClick={() => void queue.retryRead()}
+            >
+              重试
+            </WorkbenchButton>
+          )}
+        </StatusNotice>
+      )}
       {tasks?.length ? (
         <ul>
           {tasks.map((task) => (

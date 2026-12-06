@@ -275,7 +275,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     });
 
-    async function open() {
+    async function open(
+      readQueue = (route: Route) =>
+        route.fulfill({
+          json: { tasks: [], activeLimit: 4, nextCursor: null },
+        }),
+    ) {
       const page = await browser.newPage({
         storageState: storage,
         viewport: { width: 1440, height: 900 },
@@ -437,11 +442,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             json: { installed: false, revision: 1, enabledEmployeeIds: [] },
           }),
         );
-        await page.route('**/api/v1/me/native-task-queue?*', (route) =>
-          route.fulfill({
-            json: { tasks: [], activeLimit: 4, nextCursor: null },
-          }),
-        );
+        await page.route('**/api/v1/me/native-task-queue?*', readQueue);
         await page.goto(host.origin);
         await page.waitForFunction(
           (threadId) => window.__f0?.selection().thread === threadId,
@@ -462,6 +463,90 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         throw error;
       }
     }
+
+    it('retries a scoped task queue read in place without moving or clearing the rc.2 draft', async () => {
+      const receipt = Promise.withResolvers<void>();
+      const recoveredReads: Route[] = [];
+      let recover = false;
+      const { page, first, loginSessionId } = await open(async (route) => {
+        if (!recover) return route.fulfill({ status: 503 });
+        recoveredReads.push(route);
+        await receipt.promise;
+        await route.fulfill({
+          json: { tasks: [], activeLimit: 4, nextCursor: null },
+        });
+      });
+      try {
+        const card = page.locator(
+          `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-card]`,
+        );
+        const editor = card.locator(
+          '[data-composer-input][contenteditable="true"]',
+        );
+        const draft = '继续保留这条草稿';
+        await editor.fill(draft);
+        const queue = page.getByRole('group', {
+          name: '任务队列',
+          exact: true,
+        });
+        const failure = queue.getByRole('status');
+        await failure.getByText('任务队列读取失败', { exact: true }).waitFor();
+        const artifacts = await createBrowserArtifacts();
+        console.info('Task queue notice Chromium evidence:', artifacts);
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({
+            width,
+            height: width === 1440 ? 900 : 844,
+          });
+          for (const theme of ['light', 'dark'] as const) {
+            await page.evaluate((mode) => window.__f0.theme(mode), theme);
+            await page.waitForFunction(
+              (dark) =>
+                document.body.hasAttribute('data-ds-dark-theme') === dark,
+              theme === 'dark',
+            );
+            const notice = (await failure.boundingBox())!;
+            const composer = (await card.boundingBox())!;
+            expect(Math.abs(notice.x - composer.x)).toBeLessThanOrEqual(1);
+            expect(notice.y + notice.height).toBeLessThan(composer.y);
+            expect(
+              await failure.evaluate((node) => getComputedStyle(node).fontSize),
+            ).toBe('13px');
+            await page.screenshot({
+              path: join(artifacts, `queue-notice-${width}-${theme}.png`),
+              animations: 'disabled',
+            });
+          }
+        }
+        const before = (await card.boundingBox())!;
+        const retry = queue.getByRole('button', { name: '重试', exact: true });
+        recover = true;
+        await retry.press('Enter');
+        await failure.getByText('正在读取任务队列…', { exact: true }).waitFor();
+        expect(await retry.isDisabled()).toBe(true);
+        await page.keyboard.press('Enter');
+        await expect.poll(() => recoveredReads.length).toBe(1);
+        const request = recoveredReads[0]!.request();
+        expect(request.method()).toBe('GET');
+        expect(new URL(request.url()).searchParams.get('threadId')).toBe(
+          first.root.threadId,
+        );
+        expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
+          first.root.personId,
+        );
+        expect(request.headers()['x-allrice-expected-session-id']).toBe(
+          loginSessionId,
+        );
+        receipt.resolve();
+        await queue.waitFor({ state: 'detached' });
+        expect((await card.boundingBox())!.y).toBe(before.y);
+        expect(await editor.innerText()).toBe(draft);
+        expect(await editor.isEditable()).toBe(true);
+      } finally {
+        receipt.resolve();
+        await page.close();
+      }
+    }, 25_000);
 
     it(
       'paints selection intent and the plugin shell before held receipts',
