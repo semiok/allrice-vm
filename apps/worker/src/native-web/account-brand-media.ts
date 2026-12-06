@@ -332,7 +332,7 @@ export function createAccountBrandMedia(
       request: GenerateOptions,
       join: typeof joinContextSections,
       automationInputId?: string,
-      active?: AbortSignal,
+      dispatchSignal?: AbortSignal,
     ) {
       if (request.signal) {
         permitted.delete(request.signal);
@@ -340,7 +340,7 @@ export function createAccountBrandMedia(
       }
       const proof =
         !request.purpose && request.signal && assembled.get(request.signal);
-      const caller = active ?? request.signal;
+      const caller = dispatchSignal ?? request.signal;
       const signal = caller ? AbortSignal.any([caller, lifetime]) : lifetime;
       const input = proof ? authority.input(proof.agent) : undefined;
       const currentInput = input
