@@ -79,11 +79,17 @@ function writeScopes(
   ];
 }
 
+type A2WriteTargetOptions = {
+  pinRoot: true;
+  publication?: true | 'model-read';
+  signal?: AbortSignal;
+};
+
 async function currentWriteTarget(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
   lockedEmployeeId?: string,
-  options?: { pinRoot: true; publication?: true; signal?: AbortSignal },
+  options?: A2WriteTargetOptions,
 ) {
   // A bounded grant publication additionally pins the session until delivery.
   // A2 registration repeats these reads under its matching scope locks.
@@ -111,7 +117,7 @@ async function currentWriteTarget(
   if (lockedEmployeeId !== undefined && lockedEmployeeId !== employeeId)
     return denied();
 
-  if (options?.publication) {
+  if (options?.publication === true) {
     const keys = writeScopes(binding, employeeId).map(orderingKey).sort();
     // An in-flight revocation either finishes first or prevents publication.
     // Use try-locks to preserve the writer order and avoid holding Host
@@ -125,8 +131,11 @@ async function currentWriteTarget(
       throw new DEntryA2WriteFrozenError();
   }
 
-  const [frozen] =
-    await tx`select 1 from allrice_d_entry_a2_revocation_freezes f
+  // Legacy model selection publishes the current binding and model policy.
+  // Its eventual request still needs the independently guarded A2 write.
+  if (options?.publication !== 'model-read') {
+    const [frozen] =
+      await tx`select 1 from allrice_d_entry_a2_revocation_freezes f
     where f.organization_id=${binding.organizationId}
     and (
       (f.scope_kind='instance' and f.workspace_id=${binding.workspaceId}
@@ -150,8 +159,9 @@ async function currentWriteTarget(
         )
     ))
     limit 1`;
-  signal?.throwIfAborted();
-  if (frozen) throw new DEntryA2WriteFrozenError();
+    signal?.throwIfAborted();
+    if (frozen) throw new DEntryA2WriteFrozenError();
+  }
 
   const origin = await readDEntryEmployeeSessionOrigin(binding, tx);
   signal?.throwIfAborted();
@@ -173,7 +183,7 @@ async function currentWriteTarget(
 export async function assertDEntryA2WriteOpen(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
-  options?: { pinRoot: true; publication?: true; signal?: AbortSignal },
+  options?: A2WriteTargetOptions,
 ): Promise<void> {
   await currentWriteTarget(tx, binding, undefined, options);
 }

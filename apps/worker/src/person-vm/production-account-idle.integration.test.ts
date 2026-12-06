@@ -56,6 +56,7 @@ import {
 } from '../d-entry/account-workbench-http.js';
 import { createStageAAccountWorkbenchOwner } from '../d-entry/account-workbench-owner.js';
 import { createAccountHostCapabilityHandler } from '../native-web/account-host/capabilities.js';
+import * as accountBrandMediaGrants from '../native-web/account-host/brand-media-grant.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
 import { accountTurnProtocolHeader } from '../native-web/account-capabilities/turn-context-wire.js';
 import { createAccountHostDocument } from '../native-web/account-host/document.js';
@@ -946,6 +947,26 @@ suite('production account idle ownership', () => {
           ],
         };
         try {
+          const brand = vi
+            .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
+            .mockResolvedValueOnce({ grant: null, aiRoot: true });
+          const unnecessaryCatalog = vi.spyOn(
+            accountSessions,
+            'prepareAccountGuestVocationalRead',
+          );
+          try {
+            await expect(
+              guestRead('read-turn-prep', AbortSignal.timeout(3_000)),
+            ).resolves.toMatchObject({
+              sessionBinding: { binding: root, vocational: [] },
+              brandMediaGrant: { aiRoot: true },
+            });
+            expect(brand).toHaveBeenCalledOnce();
+            expect(unnecessaryCatalog).not.toHaveBeenCalled();
+          } finally {
+            unnecessaryCatalog.mockRestore();
+            brand.mockRestore();
+          }
           const catalog = deferred();
           const catalogRead = vi
             .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
@@ -1018,14 +1039,13 @@ suite('production account idle ownership', () => {
               await setJob(jobId);
             }
           }, 'allrice_d_entry_account_model_selections');
-          await underReadLock(async () => {
-            // A pending A2 binding must return even if the model table
-            // would keep a selection blocked. A denial remains a denial.
-            await db`insert into allrice_d_entry_a2_revocation_freezes
+          await db`insert into allrice_d_entry_a2_revocation_freezes
               (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
               values (${root.organizationId},'instance',${root.workspaceId},
                 ${root.employeeInstanceId},1,clock_timestamp()+interval '1 minute')`;
-            try {
+          try {
+            await underReadLock(async () => {
+              // Pending must return even while the model table is locked.
               await expect(
                 guestRead(
                   'read-turn-dispatch',
@@ -1047,12 +1067,53 @@ suite('production account idle ownership', () => {
               await expect(
                 guestRead('read-session', signal, undefined, 503),
               ).resolves.toBe(503);
+              await underReadLock(
+                async (blocked, release) => {
+                  const reading = guestRead(
+                    'read-turn-dispatch',
+                    AbortSignal.timeout(3_000),
+                    undefined,
+                    200,
+                    true,
+                  );
+                  const settled = vi.fn();
+                  void reading.then(settled, settled);
+                  try {
+                    await blockedBackend(blocked, 'pending publication');
+                    await delay(750);
+                    expect(settled).not.toHaveBeenCalled();
+                    release();
+                    await expect(reading).resolves.toEqual({
+                      status: 'binding_pending',
+                    });
+                  } finally {
+                    release();
+                    await reading.catch(() => {});
+                  }
+                },
+                'allrice_d_entry_account_hosts',
+                { key: 'person_id', value: host.personId },
+              );
+            }, 'allrice_d_entry_account_model_selections');
+            // A retained Guest can choose a route during a write drain.
+            await expect(
+              guestRead('read-model', AbortSignal.timeout(1_500)),
+            ).resolves.toBeNull();
+            await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+            try {
+              await expect(
+                guestRead('read-model', signal),
+              ).rejects.toMatchObject({
+                code: 'DENIED',
+              });
             } finally {
-              await db`delete from allrice_d_entry_a2_revocation_freezes
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+            }
+          } finally {
+            await db`delete from allrice_d_entry_a2_revocation_freezes
                 where organization_id=${root.organizationId} and scope_kind='instance'
                 and workspace_id=${root.workspaceId} and subject_id=${root.employeeInstanceId}`;
-            }
-          }, 'allrice_d_entry_account_model_selections');
+          }
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(
               'read-turn-dispatch',

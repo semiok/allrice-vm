@@ -90,27 +90,24 @@ async function readPreparedVocational(
   signal: AbortSignal,
 ) {
   if (!adapter?.vocationalTools?.length) return [];
-  const vocational = await optionalProjection(signal, async (checking) => {
-    const catalog = await prepareAccountGuestVocationalRead(adapter, checking);
-    checking.throwIfAborted();
-    return withDatabaseShortRead(
-      checking,
-      (tx, active) =>
-        readAccountGuestVocational(
-          {
-            session,
-            adapter,
-            requestId,
-            signal: active,
-            readVocational: catalog,
-          },
-          tx,
-        ),
-      undefined,
-      { repeatableRead: true },
-    );
-  });
-  return vocational === projectionUnavailable ? [] : vocational;
+  const catalog = await prepareAccountGuestVocationalRead(adapter, signal);
+  signal.throwIfAborted();
+  return withDatabaseShortRead(
+    signal,
+    (tx, active) =>
+      readAccountGuestVocational(
+        {
+          session,
+          adapter,
+          requestId,
+          signal: active,
+          readVocational: catalog,
+        },
+        tx,
+      ),
+    undefined,
+    { repeatableRead: true },
+  );
 }
 
 export function readAccountTurnContext(
@@ -154,23 +151,32 @@ export function readAccountTurnContext(
         return { sessionBinding, modelRoute };
       }
 
-      // Begin each domain's projection only once A2 is ready.
-      const reads = [
-        readPreparedVocational(binding, adapter, requestId, active),
-        model,
-        body.args.brandMedia
-          ? optionalProjection(active, (checking) =>
-              withDatabaseShortRead(checking, (tx) =>
-                readGuestBrandMediaGrant(tx, binding),
-              ),
-            )
-          : null,
-      ] as const;
+      const brand = body.args.brandMedia
+        ? optionalProjection(active, (checking) =>
+            withDatabaseShortRead(checking, (tx) =>
+              readGuestBrandMediaGrant(tx, binding),
+            ),
+          )
+        : null;
+      // A BrandMedia writer uses its own tools. The optional preparation
+      // budget includes determining whether the vocational lookup is needed.
+      const vocation = optionalProjection(active, async (checking) => {
+        const grant = await waitForDEntryAccountRead(
+          Promise.resolve(brand),
+          checking,
+        );
+        if (grant !== projectionUnavailable && grant?.aiRoot) return [];
+        return readPreparedVocational(binding, adapter, requestId, checking);
+      });
+      const reads = [vocation, model, brand] as const;
       try {
         const [vocational, modelRoute, grant] = await Promise.all(reads);
         active.throwIfAborted();
         return {
-          sessionBinding: { ...sessionBinding, vocational },
+          sessionBinding: {
+            ...sessionBinding,
+            vocational: vocational === projectionUnavailable ? [] : vocational,
+          },
           modelRoute,
           brandMediaGrant: grant === projectionUnavailable ? null : grant,
         };

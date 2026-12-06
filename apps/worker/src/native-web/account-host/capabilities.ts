@@ -40,11 +40,7 @@ import {
   PersonVmError,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
-import {
-  accountAuthorityTemporarilyUnavailable,
-  awaitAccountAuthorityRead,
-  awaitAccountVmShortRead,
-} from '../../person-vm/model-authorization/authority-read.js';
+import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountTurnBindingPending,
   accountTurnProtocolHeader,
@@ -106,7 +102,7 @@ export function createAccountHostCapabilityHandler(
     active: AbortSignal,
     binding: DEntryEmployeeSessionBinding | undefined,
     write: (frozen: boolean) => void,
-    allowFrozen = false,
+    bindingCheck: 'write-open' | 'report-frozen' | 'model-read' = 'write-open',
   ) {
     const { entry, job, personId, logGuestReadFailure } = request;
     active.throwIfAborted();
@@ -142,11 +138,15 @@ export function createAccountHostCapabilityHandler(
             try {
               await assertDEntryA2WriteOpen(tx, binding, {
                 pinRoot: true,
-                publication: true,
+                publication:
+                  bindingCheck === 'model-read' ? 'model-read' : true,
                 signal: locked,
               });
             } catch (error) {
-              if (!allowFrozen || !(error instanceof DEntryA2WriteFrozenError))
+              if (
+                bindingCheck !== 'report-frozen' ||
+                !(error instanceof DEntryA2WriteFrozenError)
+              )
                 throw error;
               frozen = true;
             }
@@ -359,21 +359,24 @@ export function createAccountHostCapabilityHandler(
         const granted = !('status' in value);
         const payload = JSON.stringify(value);
         stage = 'delivery';
-        await publishAccountRead(
-          request,
-          checking,
-          granted ? origin?.binding : undefined,
-          (frozen) => {
-            if (granted && !frozen) touchAccountToolGrants(entry, id);
-            response
-              .writeHead(200, {
-                'content-type': 'application/json',
-                'cache-control': 'no-store',
-              })
-              .end(frozen ? pendingTurnBindingPayload : payload);
-          },
-          !body.args.model,
-        );
+        const publish = (sending: AbortSignal) =>
+          publishAccountRead(
+            request,
+            sending,
+            granted ? origin?.binding : undefined,
+            (frozen) => {
+              if (granted && !frozen) touchAccountToolGrants(entry, id);
+              response
+                .writeHead(200, {
+                  'content-type': 'application/json',
+                  'cache-control': 'no-store',
+                })
+                .end(frozen ? pendingTurnBindingPayload : payload);
+            },
+            body.args.model ? 'write-open' : 'report-frozen',
+          );
+        if (granted) await publish(checking);
+        else await readWithCurrentHost(checking, publish);
       };
       // A pure binding read can retry under bounded short transactions.
       // Model decisions keep a single attempt at publication after selection.
@@ -426,7 +429,7 @@ export function createAccountHostCapabilityHandler(
               })
               .end(payload);
           },
-          true,
+          'report-frozen',
         );
       }).catch((error: unknown) => {
         if (response.headersSent) return;
@@ -860,24 +863,9 @@ export function createAccountHostCapabilityHandler(
           throw denied();
       };
       assertBinding(origin);
-      const assertA2 = (signal: AbortSignal) =>
-        value.parentNativeSessionId === null
-          ? withDatabaseShortRead(signal, (tx) =>
-              assertDEntryA2WriteOpen(tx, value),
-            )
-          : undefined;
       const assertCurrentModelHost = (signal: AbortSignal) =>
         assertExact(entry, signal, true, job.jobId, { shortRead: true });
-      await awaitAccountAuthorityRead(
-        checking,
-        async () => {
-          await assertCurrentModelHost(checking);
-          await assertA2(checking);
-        },
-        (error) =>
-          error instanceof DEntryA2WriteFrozenError ||
-          accountAuthorityTemporarilyUnavailable(error),
-      );
+      await assertCurrentModelHost(checking);
       const selected = await readAccountModelForGuest(
         value,
         entry.adapter,
@@ -885,14 +873,18 @@ export function createAccountHostCapabilityHandler(
         async (active) => {
           await assertCurrentModelHost(active);
           assertBinding(await currentOrigin(entry, id, active));
-          await assertA2(active);
         },
       );
       const payload = JSON.stringify(selected);
-      await publishAccountRead(request, checking, value, () =>
-        response
-          .writeHead(200, { 'content-type': 'application/json' })
-          .end(payload),
+      await publishAccountRead(
+        request,
+        checking,
+        value,
+        () =>
+          response
+            .writeHead(200, { 'content-type': 'application/json' })
+            .end(payload),
+        'model-read',
       ).catch((error: unknown) => {
         throw guestReadFailure(error);
       });
