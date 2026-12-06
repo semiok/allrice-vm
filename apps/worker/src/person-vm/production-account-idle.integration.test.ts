@@ -553,7 +553,11 @@ suite('production account idle ownership', () => {
         });
         const service = bindProductionAccountControl(reverse, current, egress);
         const guestRead = async (
-          command: 'read-session' | 'read-model',
+          command:
+            | 'read-session'
+            | 'read-model'
+            | 'read-turn-prep'
+            | 'read-turn-dispatch',
           active: AbortSignal,
           beforeDispatch?: () => Promise<unknown>,
         ): Promise<unknown> => {
@@ -563,7 +567,10 @@ suite('production account idle ownership', () => {
             JSON.stringify({
               command,
               generation: host.generation,
-              args: { id: root.nativeSessionId },
+              args: {
+                id: root.nativeSessionId,
+                ...(command === 'read-turn-prep' && { brandMedia: true }),
+              },
             }),
           );
           request.push(null);
@@ -614,6 +621,19 @@ suite('production account idle ownership', () => {
         for (let i = 0; i < 5; i++)
           await expect(readModel(signal)).resolves.toBeNull();
         expect(opened - beforeModel).toBe(0);
+        await expect(
+          guestRead('read-turn-prep', signal),
+        ).resolves.toMatchObject({
+          sessionBinding: { binding: root, vocational: [] },
+          brandMediaGrant: { grant: null },
+          modelRoute: null,
+        });
+        await expect(
+          guestRead('read-turn-dispatch', signal),
+        ).resolves.toMatchObject({
+          sessionBinding: { binding: root },
+          modelRoute: null,
+        });
 
         try {
           await expect(
@@ -704,6 +724,39 @@ suite('production account idle ownership', () => {
               await pendingSession;
             }
           }, relation);
+        }
+
+        const previousAdapter = entry.adapter;
+        entry.adapter = {
+          provider: 'openai-codex',
+          model: 'gpt-6.2-sol',
+          modelInfo: {},
+          accountModelSelection: { connectionId: randomUUID() },
+        } as NonNullable<Entry['adapter']>;
+        try {
+          for (const command of [
+            'read-turn-prep',
+            'read-turn-dispatch',
+          ] as const)
+            await underReadLock(async (blocked) => {
+              const caller = new AbortController();
+              const cancelled = Error('Guest canceled domain projection');
+              const pending = guestRead(command, caller.signal).catch(
+                (error: unknown) => error,
+              );
+              try {
+                const backend = await blockedBackend(blocked);
+                caller.abort(cancelled);
+                await expect(pending).resolves.toBe(cancelled);
+                // The lock stays held until the exact projection backend exits.
+                await expectJoined(backend);
+              } finally {
+                caller.abort();
+                await pending;
+              }
+            }, 'allrice_d_entry_account_model_selections');
+        } finally {
+          entry.adapter = previousAdapter;
         }
 
         await checkDefaultProof(signal);

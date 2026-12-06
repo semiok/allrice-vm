@@ -22,6 +22,8 @@ import {
   DEntryDelegationToolName,
 } from '../account-delegation-wire.js';
 import { nativeDelegationIssuer } from './native-proof.js';
+import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
+import { accountTurnContextReceipts } from './turn-context-wire.js';
 import {
   accountTeamResultMeta,
   accountTeamToolHistory,
@@ -82,6 +84,47 @@ function waitForAccountGuestControlRetry(signal: AbortSignal, waitMs = 100) {
       throw error;
     },
   );
+}
+
+export function createAccountGuestTurnReader(
+  config: AccountGuestReverse,
+  z: typeof Zod,
+) {
+  const receipts = accountTurnContextReceipts(z);
+  async function read<T>(
+    command: 'read-turn-prep' | 'read-turn-dispatch',
+    args: { id: string; brandMedia?: boolean },
+    caller: AbortSignal,
+    schema: Zod.ZodType<T>,
+  ) {
+    const active = AbortSignal.any([caller, AbortSignal.timeout(3_000)]);
+    for (;;) {
+      const response = await postAccountGuestControl(
+        config,
+        command,
+        args,
+        active,
+      );
+      if (response.ok) {
+        const value = schema.parse(await response.json());
+        active.throwIfAborted();
+        return value;
+      }
+      const frozen = isAccountGuestWriteFrozen(response);
+      await response.body?.cancel();
+      active.throwIfAborted();
+      if (!frozen) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      await waitForAccountGuestControlRetry(active);
+    }
+  }
+  return {
+    readPrep(id: string, active: AbortSignal, brandMedia: boolean) {
+      return read('read-turn-prep', { id, brandMedia }, active, receipts.prep);
+    },
+    readDispatch(id: string, active: AbortSignal) {
+      return read('read-turn-dispatch', { id }, active, receipts.dispatch);
+    },
+  };
 }
 
 function accountGuestReadTransportFailed(error: unknown) {
@@ -239,13 +282,7 @@ export function createAccountGuestBrandMedia(
     const source = getOrigin()?.(id, 'dispatch');
     return source?.rootSessionId === id ? source : null;
   }
-  const grantReceipt = z.strictObject({
-    grant: z
-      .string()
-      .regex(/^sha256:[a-f0-9]{64}$/u)
-      .nullable(),
-    aiRoot: z.literal(true).optional(),
-  });
+  const grantReceipt = accountBrandMediaGrantReceipt(z);
   const rootKinds = new WeakMap<
     Agent,
     'ordinary' | 'brand-media' | 'unconfirmed'
@@ -280,7 +317,7 @@ export function createAccountGuestBrandMedia(
     ctx,
     {
       input: (agent) => requestOrigin(agent.id)?.messageId,
-      async grant(agent, signal, phase) {
+      async grant(agent, signal, phase, prepared) {
         if (agent.session.header.parentSession !== undefined) return null;
         const claimed =
           phase === 'assembly'
@@ -289,19 +326,23 @@ export function createAccountGuestBrandMedia(
         if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
         const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
         try {
-          const response = await postAccountGuestControl(
-            config,
-            'read-brand-media-grant',
-            { id: agent.id },
-            active,
-          );
-          if (!response.ok) {
-            await response.body?.cancel();
-            logAccountBrandMediaUnavailable('grant-http', response.status);
-            return null;
+          let value = prepared;
+          if (!value) {
+            const response = await postAccountGuestControl(
+              config,
+              'read-brand-media-grant',
+              { id: agent.id },
+              active,
+            );
+            if (!response.ok) {
+              await response.body?.cancel();
+              logAccountBrandMediaUnavailable('grant-http', response.status);
+              return null;
+            }
+            value = grantReceipt.parse(await response.json());
           }
-          const { grant, aiRoot } = grantReceipt.parse(await response.json());
           active.throwIfAborted();
+          const { grant, aiRoot } = value;
           rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
           return claimed ? grant : null;
         } catch (error) {

@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { ACCOUNT_OPENAI_SOL_HIGH, ACCOUNT_SOL_HIGH } from '@allrice/contracts';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  ACCOUNT_SOL_HIGH,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import {
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
@@ -50,6 +54,35 @@ export function accountModelSelectionEnabled(
     adapter?.accountModelSelection &&
     !pinnedAccountModelRoute(adapter, sessionId),
   );
+}
+
+/** The reverse control read owns its read-only transaction. The inbox
+ * writer separately locks model selection before synchronizing the Guest. */
+export async function readAccountModelForRoot(
+  binding: DEntryEmployeeSessionBinding,
+  adapter: NativeWebModelAdapter | undefined,
+  sql: NonNullable<ModelQuery>,
+) {
+  const option = adapter?.accountModelSelection;
+  if (
+    !adapter ||
+    !option ||
+    binding.parentNativeSessionId !== null ||
+    !accountModelSelectionEnabled(adapter, binding.nativeSessionId)
+  )
+    return null;
+  const route = await resolveAccountModelRoute(
+    binding,
+    option,
+    {
+      provider: adapter.provider,
+      model: adapter.model,
+      reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+    },
+    false,
+    sql,
+  );
+  return route?.selected ?? null;
 }
 
 export function pinnedAccountModelRoute(

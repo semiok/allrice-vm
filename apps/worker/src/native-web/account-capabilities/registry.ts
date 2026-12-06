@@ -21,7 +21,11 @@ export type CordisPlugin = Parameters<Context['plugin']>[0];
 export type VocationalRegistration = {
   definition(agent: Agent, name: string): ToolDefinition | undefined;
   definitions(agent: Agent): readonly ToolDefinition[];
-  refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
+  refresh(
+    agent: Agent,
+    signal: AbortSignal,
+    prepared?: readonly string[],
+  ): Promise<boolean>;
 };
 
 const scheduleTools = [
@@ -270,7 +274,11 @@ export function createAccountVocationalTools(
         ({ definition }) => definition,
       );
     },
-    async refresh(agent: Agent, signal: AbortSignal) {
+    async refresh(
+      agent: Agent,
+      signal: AbortSignal,
+      prepared?: readonly string[],
+    ) {
       const mount = mountVocational;
       if (!mount) return false;
       if (disposed.has(agent)) throw Error(unavailable);
@@ -283,7 +291,7 @@ export function createAccountVocationalTools(
       const ownsMount = () => mountVocational === mount && !disposed.has(agent);
       let allowed: string[];
       try {
-        const accessible = await readAllowed(agent, signal);
+        const accessible = prepared ?? (await readAllowed(agent, signal));
         signal.throwIfAborted();
         if (
           !Array.isArray(accessible) ||

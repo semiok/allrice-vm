@@ -2308,8 +2308,9 @@ export function managedModelRequest(
   lifetime,
   readAccountModel,
   isManagedSubagent,
+  withTurnDispatch,
 ) {
-  return async ({ agent, signal }, next) => {
+  async function configure(agent, signal, next, prepared) {
     const config = await next();
     const active =
       signal === lifetime
@@ -2322,7 +2323,10 @@ export function managedModelRequest(
       agent.session,
       isManagedSubagent,
     );
-    const selected = owner && (await readAccountModel?.(owner, active));
+    const selected =
+      prepared === undefined
+        ? owner && (await readAccountModel?.(owner, active))
+        : prepared;
     active.throwIfAborted();
     const route =
       selected ??
@@ -2339,7 +2343,13 @@ export function managedModelRequest(
         ? { ...config, ...selected }
         : config
       : route;
-  };
+  }
+  return ({ agent, signal }, next) =>
+    withTurnDispatch && isNativeOrdinaryRoot(agent.session.header)
+      ? withTurnDispatch(agent, signal, (prepared) =>
+          configure(agent, signal, next, prepared),
+        )
+      : configure(agent, signal, next);
 }
 
 export function managedModelPrompt(
@@ -2349,8 +2359,9 @@ export function managedModelPrompt(
   lifetime,
   readAccountModel,
   isManagedSubagent,
+  withTurnPrep,
 ) {
-  return async (_assembly, context, next) => {
+  async function assemble(context, next, prepared) {
     const prompt = await next();
     const active = context.signal
       ? globalThis.AbortSignal.any([context.signal, lifetime])
@@ -2363,7 +2374,10 @@ export function managedModelPrompt(
       context.agent.session,
       isManagedSubagent,
     );
-    const selected = owner && (await readAccountModel?.(owner, active));
+    const selected =
+      prepared === undefined
+        ? owner && (await readAccountModel?.(owner, active))
+        : prepared;
     active.throwIfAborted();
     const route =
       selected ??
@@ -2382,7 +2396,13 @@ export function managedModelPrompt(
         model: route.model,
       },
     };
-  };
+  }
+  return (_assembly, context, next) =>
+    withTurnPrep &&
+    context.agent &&
+    isNativeOrdinaryRoot(context.agent.session.header)
+      ? withTurnPrep(context, (prepared) => assemble(context, next, prepared))
+      : assemble(context, next);
 }
 
 function mountWorkspacePermissions(ctx) {
@@ -3497,6 +3517,7 @@ export function applyNativeWebOwner(
                   signal,
                   managed?.readAccountModel,
                   account?.subagentChildEpoch,
+                  account?.withTurnPrep,
                 ),
                 outer,
               ),
@@ -3509,6 +3530,7 @@ export function applyNativeWebOwner(
                   signal,
                   managed?.readAccountModel,
                   account?.subagentChildEpoch,
+                  account?.withTurnDispatch,
                 ),
                 outer,
               ),

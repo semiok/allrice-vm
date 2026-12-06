@@ -4,6 +4,7 @@ import {
   type createAccountAntCollab,
 } from './account-ant-collab.js';
 import type { createAccountBrandMedia } from './account-brand-media.js';
+import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
@@ -912,6 +913,18 @@ function projectTeamModelRequest(
   };
 }
 
+type ToolAssemblyContext = NonNullable<
+  Parameters<Context['systemPrompt']['assemble']>[0]
+>;
+type AssemblyReads = {
+  preparedBrandMedia?(
+    context: ToolAssemblyContext,
+  ): AccountBrandMediaGrantReceipt | undefined;
+  preparedVocational?(
+    context: ToolAssemblyContext,
+  ): readonly string[] | undefined;
+};
+
 export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
@@ -946,7 +959,7 @@ export function installAccountEmployeeToolGuard(
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
-  },
+  } & AssemblyReads,
 ) {
   // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
   // A generated Goal round has no human Team prompt receipt.
@@ -1161,7 +1174,12 @@ export function installAccountEmployeeToolGuard(
       const before = agent && options.antCollab?.definitions(agent);
       if (
         agent &&
-        (await options.brandMedia?.observe(agent, signal, !retainBrandReader))
+        (await options.brandMedia?.observe(
+          agent,
+          signal,
+          !retainBrandReader,
+          options.preparedBrandMedia?.(context),
+        ))
       )
         return ctx.systemPrompt.assemble(context);
       const active = signal ?? options.lifetime;
@@ -1177,10 +1195,12 @@ export function installAccountEmployeeToolGuard(
       ) {
         // A lost optional projection hides its tools. The native core and
         // other account capabilities still use their independent grants.
-        await options.vocational?.refresh(agent, active).catch(() => {
-          active.throwIfAborted();
-          return false;
-        });
+        await options.vocational
+          ?.refresh(agent, active, options.preparedVocational?.(context))
+          .catch(() => {
+            active.throwIfAborted();
+            return false;
+          });
       }
       if (agent && !special && usesToolLease(agent)) {
         await options.waitForToolLease?.(agent, active);
@@ -2279,13 +2299,15 @@ export async function installAccountEmployeeTools(
       | 'restoreAfterReadFailure'
       | 'executeTool'
     >;
-  },
+  } & AssemblyReads,
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const registry = createAccountEmployeeToolRegistry(ctx);
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
+    preparedBrandMedia: input.preparedBrandMedia,
+    preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,

@@ -18,14 +18,12 @@ import {
   assertBrandMediaAiTicket,
   assertDEntryBusinessRunOrigin,
   brandMediaAiScope,
-  isAccountBrandMediaAiRoot,
   readBrandMediaAiReceipt,
   finishDEntryA2Write,
   getDatabase,
   lockDEntryA2AttachmentOperation,
   lockBrandMediaAiSettlement,
   pinDEntryEmployeeSession,
-  readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
   readCurrentPersonVmWakeEmployee,
   readLockedDEntryTaskModelAdmission,
@@ -33,9 +31,12 @@ import {
   waitForDEntryAccountRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
+import { readAccountModelForRoot } from '../account-model-selection.js';
+import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
 import {
@@ -56,7 +57,7 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
-import { modelForRoot } from './tasks.js';
+import { readAccountTurnContext } from './turn-context.js';
 import {
   streamAccountToolGrants,
   touchAccountToolGrants,
@@ -240,6 +241,37 @@ export function createAccountHostCapabilityHandler(
       });
       return;
     }
+    if (
+      body.command === 'read-turn-prep' ||
+      body.command === 'read-turn-dispatch'
+    ) {
+      if (!origin) throw denied();
+      await verify(active);
+      const value = await readAccountTurnContext(
+        entry,
+        origin.binding,
+        body,
+        context.requestId,
+        active,
+      ).catch((error: unknown) => {
+        if (error instanceof DEntryA2WriteFrozenError) return null;
+        logGuestReadFailure('projection', error, active);
+        throw guestReadFailure(error);
+      });
+      await verify(active);
+      active.throwIfAborted();
+      if (!value) {
+        sendAccountGuestWriteFrozen(response);
+        return;
+      }
+      touchAccountToolGrants(entry, id);
+      response.writeHead(200, {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+      });
+      response.end(JSON.stringify(value));
+      return;
+    }
     if (body.command === 'read-session') {
       if (!origin) throw denied();
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
@@ -287,11 +319,9 @@ export function createAccountHostCapabilityHandler(
     if (body.command === 'read-brand-media-grant') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
-      const value = await getDatabase().begin(async (tx) => {
-        const grant = await readAccountBrandMediaGrant(tx, origin.binding);
-        const aiRoot = await isAccountBrandMediaAiRoot(tx, origin.binding);
-        return { grant, ...(aiRoot && { aiRoot: true }) };
-      });
+      const value = await getDatabase().begin((tx) =>
+        readGuestBrandMediaGrant(tx, origin.binding),
+      );
       await verify(active);
       response.writeHead(200, {
         'content-type': 'application/json',
@@ -700,7 +730,11 @@ export function createAccountHostCapabilityHandler(
         origin.binding.parentNativeSessionId !== value.parentNativeSessionId
       )
         throw denied();
-      const selected = await modelForRoot(entry, value);
+      const selected = await awaitAccountVmShortRead(checking, () =>
+        withDatabaseShortRead(checking, (tx) =>
+          readAccountModelForRoot(value, entry.adapter, tx),
+        ),
+      );
       await verify(checking, true);
       checking.throwIfAborted();
       response.writeHead(200, { 'content-type': 'application/json' });

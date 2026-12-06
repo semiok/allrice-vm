@@ -8,6 +8,7 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { accountTeamToolHistorySchema } from '../account-capabilities/team-lease-wire.js';
+import { accountTurnContextCommands } from '../account-capabilities/turn-context-wire.js';
 
 export const nativeId = z.string().min(1).max(256);
 export const inboxFacts = z.strictObject({
@@ -81,6 +82,7 @@ export const reverseRequest = z.discriminatedUnion('command', [
     }),
   }),
   AccountGuestReadSessionRequestSchema,
+  ...accountTurnContextCommands(z),
   z.strictObject({
     command: z.literal('watch-tool-grants'),
     generation: z.uuid(),

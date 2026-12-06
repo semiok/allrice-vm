@@ -61,6 +61,7 @@ import {
 import {
   createAccountGuestBrandMedia,
   createAccountGuestDelegationTool,
+  createAccountGuestTurnReader,
   postAccountGuestControl,
   readAccountAntCollabStatus,
   readAccountGuestSessionBinding,
@@ -85,6 +86,7 @@ import {
   createAccountDelegationToolFence,
   createAccountToolLeases,
 } from './account-capabilities/team-lease.js';
+import { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import { accountToolLeaseRootSchema } from './account-capabilities/team-lease-wire.js';
 import {
   accountHistoryRecord,
@@ -165,6 +167,7 @@ type Configuration = {
   previewMaxBytes: number;
   egressCapability: string;
   secret: string;
+  turnContext?: true;
   modelSelection?: true;
   openAiSolHigh?: Pick<
     typeof ACCOUNT_OPENAI_SOL_HIGH,
@@ -282,6 +285,31 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
+  let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
+  const delegationFence = createAccountDelegationToolFence();
+  const turnReader =
+    config.turnContext && createAccountGuestTurnReader(config, z);
+  const turnContext =
+    turnReader &&
+    createGuestTurnContext({
+      lifetime: closing.signal,
+      eligible: (agent) =>
+        agent.session.header.parentSession === undefined &&
+        !delegationFence.blocks(agent) &&
+        readToolTurn?.(agent.id) === 'human',
+      assertBinding(agent, binding) {
+        if (
+          binding.personId !== host.personId ||
+          binding.organizationId !== host.organizationId ||
+          binding.vmId !== host.vmId
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        assertNativeEmployeeAgent(ctx, agent, binding);
+      },
+      readPrep: (id, signal) =>
+        turnReader.readPrep(id, signal, Boolean(config.brandMedia)),
+      readDispatch: turnReader.readDispatch,
+    });
   const { appendPluginRecord } = (await import(
     pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session')).href
   )) as typeof NativeSession;
@@ -303,6 +331,7 @@ export async function apply(ctx: Context, config: Configuration) {
     linux,
     plugins: accountEmployeePresetTools(config.plugins),
     employees: config.employees,
+    preparedBinding: turnContext ? turnContext.dispatchFor : undefined,
     authority: {
       readSession,
       // Employee directories are real A2 roots. This bridge grants no virtual
@@ -432,7 +461,6 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   let readAntOrigin: NativeHumanOrigin | undefined;
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
-  let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   const delegationTool = createAccountGuestDelegationTool(
@@ -498,7 +526,6 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     toolLeases.watch(agent);
   };
-  const delegationFence = createAccountDelegationToolFence();
   ctx.on(
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
@@ -557,6 +584,12 @@ export async function apply(ctx: Context, config: Configuration) {
     await installAccountEmployeeTools(ctx, {
       antCollab: ant,
       brandMedia,
+      ...(turnContext && {
+        preparedBrandMedia: (context) =>
+          turnContext.prepFor(context)?.brandMediaGrant ?? undefined,
+        preparedVocational: (context) =>
+          turnContext.prepFor(context)?.sessionBinding.vocational,
+      }),
       readToolTurn(id) {
         const agent = ctx.agents.get(id as SessionId);
         return agent && delegationFence.blocks(agent)
@@ -1426,6 +1459,10 @@ export async function apply(ctx: Context, config: Configuration) {
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
+    ...(turnContext && {
+      withTurnPrep: turnContext.withPrep,
+      withTurnDispatch: turnContext.withDispatch,
+    }),
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (
         request: GenerateOptions,

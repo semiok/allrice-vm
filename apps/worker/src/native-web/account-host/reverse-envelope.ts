@@ -197,7 +197,10 @@ export function createAccountHostReverseService(
         throw denied();
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
-      const sessionRead = body.command === 'read-session';
+      const sessionRead =
+        body.command === 'read-session' ||
+        body.command === 'read-turn-prep' ||
+        body.command === 'read-turn-dispatch';
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';

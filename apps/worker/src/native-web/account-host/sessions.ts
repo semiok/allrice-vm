@@ -146,16 +146,19 @@ export function readAccountGuestSubagentGrant(
   return transaction ? read(transaction) : getDatabase().begin(read);
 }
 
-export async function readAccountGuestSession(input: {
-  session: DEntryEmployeeSessionBinding;
-  request: z.infer<typeof AccountGuestReadSessionRequestSchema>['args'];
-  adapter?: Pick<NativeWebModelAdapter, 'vocationalTools'>;
-  requestId: string;
-  signal: AbortSignal;
-}) {
+export async function readAccountGuestSession(
+  input: {
+    session: DEntryEmployeeSessionBinding;
+    request: z.infer<typeof AccountGuestReadSessionRequestSchema>['args'];
+    adapter?: Pick<NativeWebModelAdapter, 'vocationalTools'>;
+    requestId: string;
+    signal: AbortSignal;
+  },
+  transaction?: Transaction,
+) {
   const { session, request, signal } = input;
   if (session.nativeSessionId !== request.id) throw denied();
-  return getDatabase().begin(async (tx) => {
+  const read = async (tx: Transaction) => {
     await assertDEntryA2WriteOpen(tx, session);
     const currentPeers = await Promise.all(
       [...new Set(request.peers)]
@@ -207,7 +210,8 @@ export async function readAccountGuestSession(input: {
         ),
       ],
     };
-  });
+  };
+  return transaction ? read(transaction) : getDatabase().begin(read);
 }
 
 export function currentOrigin(

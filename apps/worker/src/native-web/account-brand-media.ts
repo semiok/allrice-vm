@@ -9,6 +9,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
 import {
   projectedBrandRequests,
   readAccountToolDisclosure,
@@ -59,6 +60,7 @@ type AccountBrandMediaAuthority = {
     agent: Agent,
     signal: AbortSignal,
     phase: 'assembly' | 'dispatch',
+    prepared?: AccountBrandMediaGrantReceipt,
   ): Promise<string | null>;
   read(
     agent: Agent,
@@ -246,7 +248,12 @@ export function createAccountBrandMedia(
       )
         return mounted.get(agent);
     },
-    async observe(agent: Agent, signal?: AbortSignal, readGrant = true) {
+    async observe(
+      agent: Agent,
+      signal?: AbortSignal,
+      readGrant = true,
+      prepared?: AccountBrandMediaGrantReceipt,
+    ) {
       if (signal) {
         assembled.delete(signal);
         permitted.delete(signal);
@@ -273,7 +280,7 @@ export function createAccountBrandMedia(
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
-      const grant = await authority.grant(agent, active, 'assembly');
+      const grant = await authority.grant(agent, active, 'assembly', prepared);
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
       if (signal) assembled.set(signal, { agent, grant });
