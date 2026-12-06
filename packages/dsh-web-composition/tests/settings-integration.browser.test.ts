@@ -847,6 +847,13 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         name: '选择员工',
         exact: true,
       });
+      const setTheme = (mode: 'light' | 'dark') =>
+        page.evaluate((theme) => {
+          const fixture = window as unknown as {
+            __allriceSettingsWorkbench: { setTheme(theme: string): void };
+          };
+          fixture.__allriceSettingsWorkbench.setTheme(theme);
+        }, mode);
       const directoryRead = Promise.withResolvers<void>();
       let directoryReads = 0;
       const scheduleCatalog = '**/api/schedule/catalog';
@@ -858,6 +865,9 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       try {
         await schedule.click();
         await conversation.waitFor({ state: 'hidden' });
+        // The native subscription and the broader manager read start on mount.
+        // New must join the latter, even when the button is pressed twice.
+        await expect.poll(() => directoryReads).toBe(2);
         await createTask.click();
         const reading = taskManager
           .getByRole('button', {
@@ -867,12 +877,19 @@ suite('production settings owner in the installed rc.2 workbench', () => {
           .first();
         await reading.waitFor();
         await reading.click();
-        await expect.poll(() => directoryReads).toBe(1);
         expect(await employeePicker.count()).toBe(0);
-        await page.screenshot({
-          path: join(target, 'automation-reading-employees.png'),
-          animations: 'disabled',
-        });
+        for (const mode of ['light', 'dark'] as const) {
+          await setTheme(mode);
+          await settle(page);
+          await page.screenshot({
+            path: join(
+              target,
+              'automation-reading-employees-1440-' + mode + '.png',
+            ),
+            animations: 'disabled',
+          });
+        }
+        expect(directoryReads).toBe(2);
         await publishDirectory(directory);
       } finally {
         directoryRead.resolve();
@@ -885,13 +902,6 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         .getByText('侧栏定时任务', { exact: true })
         .first()
         .waitFor();
-      const setTheme = (mode: 'light' | 'dark') =>
-        page.evaluate((theme) => {
-          const fixture = window as unknown as {
-            __allriceSettingsWorkbench: { setTheme(theme: string): void };
-          };
-          fixture.__allriceSettingsWorkbench.setTheme(theme);
-        }, mode);
       for (const mode of ['light', 'dark'] as const) {
         await setTheme(mode);
         for (const width of [1440, 390]) {

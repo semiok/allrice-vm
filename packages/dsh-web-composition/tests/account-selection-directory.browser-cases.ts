@@ -50,6 +50,7 @@ declare global {
       queryStatus(): { pending: number; aborted: number; settled: string[] };
       releaseLate(): void;
       withdrawModule(): void;
+      theme(theme: 'light' | 'dark'): void;
     };
     __f0ClickAt: number;
     __f0FeedbackAt?: number;
@@ -512,14 +513,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const firstRow = sidebar
             .getByRole('treeitem')
             .filter({ hasText: title.a });
-          const opening = '#chat-sidebar [role="status"]';
+          const opening = `#chat-sidebar [data-session-opening="${next.root.threadId}"]`;
           await recordClick(nextRow, opening);
           await nextRow.click();
           await requested.promise;
-          await nextRow
-            .locator('..')
-            .getByText('打开中', { exact: true })
-            .waitFor();
+          await page.locator(opening).waitFor({ timeout: 7_000 });
           const selection = await nextPaint(page, opening);
           expect(await firstRow.getAttribute('aria-selected')).toBe('true');
           expect(await nextRow.getAttribute('aria-selected')).toBe('false');
@@ -681,7 +679,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const row = (id: string) =>
           sidebar.locator(`[data-row-key="session:${id}"]`);
         const opening = (id: string) =>
-          row(id).locator('..').getByText('打开中', { exact: true });
+          sidebar.locator(`[data-session-opening="${id}"]`);
         const current = row(first.root.threadId);
         const editor = page.locator(
           `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
@@ -701,6 +699,19 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await opening(third.root.threadId).waitFor();
         expect(await opening(next.root.threadId).count()).toBe(0);
         expect(await current.getAttribute('aria-selected')).toBe('true');
+        const artifacts = await createBrowserArtifacts();
+        console.info('Cold selection Chromium evidence:', artifacts);
+        for (const theme of ['light', 'dark'] as const) {
+          await page.evaluate((mode) => window.__f0.theme(mode), theme);
+          await page.waitForFunction(
+            (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+            theme === 'dark',
+          );
+          await page.screenshot({
+            path: join(artifacts, 'cold-selection-1440-' + theme + '.png'),
+            animations: 'disabled',
+          });
+        }
         await editor.press('Enter');
         await expect.poll(() => requests).toEqual([409]);
         expect(forwarded).toBe(0);
@@ -755,7 +766,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const row = group.getByRole('treeitem').filter({ hasText: title.b });
         await row.click();
         await selecting.promise;
-        const opening = row.locator('..').getByText('打开中', { exact: true });
+        const opening = sidebar.locator(
+          `[data-session-opening="${next.root.threadId}"]`,
+        );
         await opening.waitFor();
         expect(await row.getAttribute('aria-selected')).toBe('false');
         await sidebar
@@ -843,11 +856,18 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         roots: [first.root, acknowledged],
       };
       try {
-        interceptSelect((route) =>
-          route.fulfill({
-            json: { threadId: acknowledged.threadId, directory: accepted },
-          }),
-        );
+        interceptSelect((route) => {
+          const threadId = route.request().postDataJSON().selection.threadId;
+          return route.fulfill({
+            json: {
+              threadId,
+              directory:
+                threadId === first.root.threadId
+                  ? { ...accepted, revision: 3, roots: [first.root, next.root] }
+                  : accepted,
+            },
+          });
+        });
         const group = page.locator('#chat-sidebar').getByRole('region', {
           name: name.b,
           exact: true,

@@ -256,7 +256,6 @@ function wrapSchedule(
         }}
         {...(manager && {
           onNewTask: start,
-          onRetry: readDirectory,
           t: (key: string, ...values: unknown[]) =>
             readingEmployees && (key === 'new.action' || key === 'empty.action')
               ? '正在读取员工…'

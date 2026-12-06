@@ -296,7 +296,11 @@ export function EmployeeSidebarView({
                     >
                       {session.title}
                       {pendingSessionId === session.id && (
-                        <span className={css.openingStatus} role="status">
+                        <span
+                          className={css.openingStatus}
+                          role="status"
+                          data-session-opening={session.id}
+                        >
                           打开中
                         </span>
                       )}
@@ -483,7 +487,11 @@ export function EmployeeSidebarView({
                       }}
                     />
                     {pendingSessionId === node.id && (
-                      <span className={css.openingStatus} role="status">
+                      <span
+                        className={css.openingStatus}
+                        role="status"
+                        data-session-opening={node.id}
+                      >
                         打开中
                       </span>
                     )}

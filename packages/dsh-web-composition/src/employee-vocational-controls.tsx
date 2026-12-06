@@ -208,7 +208,7 @@ export function VocationalEmployeePicker({
               label={label}
               checked={checked}
               disabled={disabled || locked}
-              aria-disabled={busy || saving || undefined}
+              {...((busy || saving) && { 'aria-disabled': true })}
               aria-busy={(saving && change.ids.includes(id)) || undefined}
               onCheckedChange={(enabled) => update([id], enabled)}
             />
