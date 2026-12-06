@@ -386,6 +386,7 @@ export function createMeteredTransport(options: {
   onPredispatchFailure?: ModelPredispatchFailure;
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
   canDispatchModel?(): boolean;
+  reuseModelDeliveryObservation?: boolean;
   waitForModelDelivery?: boolean;
   retryModelDelivery?(error: unknown): boolean | ModelDispatchRetryBudget;
   activate(): Promise<void>;
@@ -483,6 +484,10 @@ export function createMeteredTransport(options: {
           options.provider.hostedWebSearch.model === options.binding.model,
       );
       const modelWrite = classification.kind === 'model';
+      const observedDispatch =
+        modelWrite &&
+        contextStop !== undefined &&
+        options.reuseModelDeliveryObservation === true;
       const goalWrite = modelWrite && options.binding.native.goal !== undefined;
       const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
       let assertFirstPayload: (() => void) | undefined;
@@ -591,8 +596,11 @@ export function createMeteredTransport(options: {
           await watch?.close();
         }
         registrationStage = 'dispatch-authorization';
-        // Current epoch/membership may have changed while the intent committed.
-        if (!refreshing)
+        // The owned model path checks live authority after activation and
+        // still holds the grant through the first write. Its admission owns
+        // activation itself, so a second read between these checkpoints adds
+        // no proof to the provider write.
+        if (!refreshing && !observedDispatch)
           await measure('post-intent-authorization', () =>
             options.assertCurrent(requestSignal),
           );
@@ -835,13 +843,16 @@ export function createMeteredTransport(options: {
                 requestSignal.throwIfAborted();
               }
               if (retryBudget) observeRetryBudget(retryBudget);
+              const assertWritable = (active: AbortSignal) => {
+                active.throwIfAborted();
+                wireSignal.throwIfAborted();
+                if (options.canDispatchModel?.() === false) throw proofPending;
+              };
               const writeFirst = async (
                 active: AbortSignal,
                 assertLoginCurrent?: () => void,
               ) => {
-                active.throwIfAborted();
-                wireSignal.throwIfAborted();
-                if (options.canDispatchModel?.() === false) throw proofPending;
+                assertWritable(active);
                 authority?.assertCurrent();
                 assertProviderCredential?.();
                 if (authorized)
@@ -895,6 +906,9 @@ export function createMeteredTransport(options: {
                   options.withContextCurrent!(...args),
                 );
               const dispatchFirst = async () => {
+                // Preparation can outlast the observed grant. Unwind it
+                // before waiting for proof or taking more dispatch locks.
+                if (observedDispatch) assertWritable(wireSignal);
                 if (goalWrite) {
                   if (!options.withGoalFirstWrite)
                     throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -905,11 +919,23 @@ export function createMeteredTransport(options: {
                       withContext(
                         active,
                         authority,
-                        (_transaction, assertAccountLogin) =>
-                          writeFirst(active, () => {
-                            assertLoginCurrent();
-                            assertAccountLogin?.();
-                          }),
+                        (
+                          _transaction,
+                          assertAccountLogin,
+                          transactionSignal,
+                        ) => {
+                          const write = (current: AbortSignal) =>
+                            writeFirst(current, () => {
+                              assertLoginCurrent();
+                              assertAccountLogin?.();
+                            });
+                          return transactionSignal
+                            ? withLinkedAbortSignal(
+                                [active, transactionSignal],
+                                write,
+                              )
+                            : write(active);
+                        },
                         tx,
                       ),
                   );
@@ -931,6 +957,7 @@ export function createMeteredTransport(options: {
                       const active = proof?.signal ?? wireSignal;
                       if (!scheduledWrite)
                         return await writeFirst(active, assertLoginCurrent);
+                      if (observedDispatch) assertWritable(active);
                       if (!options.withScheduledDispatch)
                         throw new ModelGatewayError('AUTHORIZATION_DENIED');
                       return await options.withScheduledDispatch(
@@ -954,10 +981,17 @@ export function createMeteredTransport(options: {
               for (let retried = false; ; retried = true) {
                 wireSignal.throwIfAborted();
                 retryBudget?.assertCurrent();
-                const observed = options.observeModelDelivery?.(wireSignal);
-                // The single sending observer above already aborts wireSignal
-                // before dispatch. Each retry attaches only to its own proof.
-                if (observed) await waitForWire(observed, wireSignal);
+                // The pre-connect proof belongs to this request. Renew only
+                // when that proof is pending or the write is being retried.
+                if (
+                  retried ||
+                  retriedWire ||
+                  !observedDispatch ||
+                  options.canDispatchModel?.() !== true
+                ) {
+                  const observed = options.observeModelDelivery?.(wireSignal);
+                  if (observed) await waitForWire(observed, wireSignal);
+                }
                 try {
                   if (options.withFirstWritePreparation)
                     await options.withFirstWritePreparation(

@@ -229,11 +229,23 @@ async function memoryProvider(endpoint: string) {
   cleanup.push(() => owner.close());
   return { ...native.provider, fetchOwned: owner.fetchOwned };
 }
-it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
+it.each([
+  'current',
+  'fenced',
+  'expired',
+  'expired on socket',
+  'reference revoked after enqueue',
+] as const)(
   'holds the Goal receipt through the first provider write (%s)',
   async (state) => {
     const upstream = await upstreamFixture();
     cleanup.push(upstream.close);
+    let wireBytes = 0;
+    upstream.server.on('connection', (socket) => {
+      socket.on('data', (chunk) => {
+        wireBytes += chunk.byteLength;
+      });
+    });
     const provider = await memoryProvider(upstream.url);
     const store = new FixtureStore();
     const binding = modelBinding();
@@ -247,6 +259,7 @@ it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
     };
     const transaction = {} as Sql;
     const checkReferences = vi.fn();
+    const reference = new AbortController();
     let loginCurrent = true;
     let loginChecks = 0;
     const withGoalDispatch = vi.fn<
@@ -258,6 +271,10 @@ it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
         if (state === 'expired on socket' && ++loginChecks >= 3)
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
         if (!loginCurrent) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        if (state === 'reference revoked after enqueue')
+          queueMicrotask(() =>
+            reference.abort(new ModelGatewayError('AUTHORIZATION_DENIED')),
+          );
       });
     });
     const withScheduledDispatch = vi.fn();
@@ -273,7 +290,7 @@ it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
             signal.throwIfAborted();
             checkReferences();
             loginCurrent = state !== 'expired';
-            await dispatch(current);
+            await dispatch(current, reference.signal);
           },
         };
       },
@@ -301,6 +318,10 @@ it.each(['current', 'fenced', 'expired', 'expired on socket'] as const)(
     expect(checkReferences).toHaveBeenCalledTimes(state === 'fenced' ? 0 : 1);
     expect(upstream.requests).toHaveLength(state === 'current' ? 1 : 0);
     if (state === 'expired on socket') expect(loginChecks).toBe(3);
+    if (state === 'reference revoked after enqueue') {
+      expect(reference.signal.aborted).toBe(true);
+      expect(wireBytes).toBe(0);
+    }
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: state === 'current' },
     ]);
@@ -937,7 +958,7 @@ it('does not send the sealed index if the selected route is revoked while waitin
   ]);
   expect(store.slots.get(f.binding.vm.personId)?.size).toBe(0);
 });
-it.each(['memory', 'browser login'] as const)(
+it.each(['memory', 'browser login', 'legacy observer'] as const)(
   'defers %s authorization until a queued real connection can write HTTP',
   async (gate) => {
     const upstream = await upstreamFixture();
@@ -974,6 +995,9 @@ it.each(['memory', 'browser login'] as const)(
       throw new ModelGatewayError('AUTHORIZATION_DENIED');
     });
     const observed = vi.fn(async () => {});
+    const accountGrant = vi.fn<
+      NonNullable<ModelGatewayAuthority['withAccountModelDispatch']>
+    >(async (_binding, _signal, _route, _effort, write) => write());
     const f = await gatewayFixture({
       store,
       provider: {
@@ -992,13 +1016,19 @@ it.each(['memory', 'browser login'] as const)(
             authority: {
               openDelivery: () => ({
                 signal: new AbortController().signal,
+                ...(gate === 'legacy observer' && { canDispatch: () => true }),
                 async close() {},
               }),
-              assertDeliveryObserved: observed,
+              ...(gate !== 'legacy observer' && {
+                assertDeliveryObserved: observed,
+              }),
               async assertCall(_binding, signal) {
                 signal.throwIfAborted();
+                if (gate === 'legacy observer' && revoked)
+                  await assertRevoked();
               },
-              withAccountModelDispatch: assertRevoked,
+              withAccountModelDispatch:
+                gate === 'legacy observer' ? accountGrant : assertRevoked,
               async authorizeUsage() {
                 throw Error('unexpected usage request');
               },
@@ -1025,7 +1055,9 @@ it.each(['memory', 'browser login'] as const)(
       admitted.resolve();
     }
     await result;
-    expect(assertRevoked).toHaveBeenCalledTimes(1);
+    if (gate === 'legacy observer') expect(assertRevoked).toHaveBeenCalled();
+    else expect(assertRevoked).toHaveBeenCalledOnce();
+    expect(accountGrant).not.toHaveBeenCalled();
     expect(upstream.requests).toHaveLength(0);
     expect(wireBytes).toBe(0);
     expect([...store.rows.values()]).toMatchObject([
@@ -2138,6 +2170,104 @@ it.each(['logout', 'stalled authority', 'fresh second proof'] as const)(
   },
 );
 
+it.each(['allowed', 'revoked'] as const)(
+  'guards settled usage and finish together after the admission join (%s)',
+  async (permission) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(native.close);
+    const joined = deferred();
+    const release = deferred();
+    const writes: string[][] = [];
+    const original = ServerResponse.prototype.write;
+    const hook = vi
+      .spyOn(ServerResponse.prototype, 'write')
+      .mockImplementation(function (this: ServerResponse, chunk, ...args) {
+        if (
+          typeof chunk === 'string' &&
+          this.req.url === '/v1/stream' &&
+          chunk.startsWith('{"type":')
+        )
+          writes.push(
+            chunk
+              .trimEnd()
+              .split('\n')
+              .map((line) => JSON.parse(line).type),
+          );
+        return Reflect.apply(original, this, [chunk, ...args]);
+      });
+    const closed = vi.fn(async () => {});
+    const guard = vi.fn(() => {});
+    const store = new FixtureStore();
+    const admission = new FixtureAdmission();
+    try {
+      const f = await gatewayFixture({
+        store,
+        admission,
+        provider: native.provider,
+        authority: {
+          async assertCall(_binding, signal) {
+            signal.throwIfAborted();
+          },
+          openDelivery: () => ({
+            signal: new AbortController().signal,
+            close: closed,
+            async deliverTerminal(active, send) {
+              expect(closed).toHaveBeenCalledOnce();
+              expect(admission.finished).toHaveLength(1);
+              expect([...store.rows.values()]).toMatchObject([
+                { outcome: 'closed' },
+              ]);
+              joined.resolve();
+              await release.promise;
+              active.throwIfAborted();
+              if (permission === 'revoked')
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              await send(guard);
+            },
+          }),
+          async authorizeUsage() {
+            throw Error('Unexpected fixture usage request');
+          },
+          async confirmOwnerStopped() {
+            throw Error('Unexpected fixture reconciliation');
+          },
+        },
+      });
+      cleanup.push(f.close);
+      const receiving = Promise.allSettled([f.collect()]);
+      try {
+        await Promise.race([
+          joined.promise,
+          receiving.then(() => {
+            throw Error(
+              'Stream ended before the terminal authorization joined',
+            );
+          }),
+        ]);
+        expect(writes.flat()).not.toContain('usage');
+        expect(writes.flat()).not.toContain('finish');
+      } finally {
+        release.resolve();
+      }
+      const [outcome] = await receiving;
+      if (permission === 'allowed') {
+        expect(outcome?.status).toBe('fulfilled');
+        expect(writes.at(-1)).toEqual(['usage', 'finish']);
+        expect(guard).toHaveBeenCalledOnce();
+      } else {
+        expect(writes.flat()).not.toContain('usage');
+        expect(writes.flat()).not.toContain('finish');
+        expect(guard).not.toHaveBeenCalled();
+      }
+      expect(upstream.requests).toHaveLength(1);
+    } finally {
+      hook.mockRestore();
+    }
+  },
+);
+
 it('joins a backpressured terminal write when its new observation is revoked', async () => {
   const upstream = await upstreamFixture();
   cleanup.push(upstream.close);
@@ -2152,7 +2282,10 @@ it('joins a backpressured terminal write when its new observation is revoked', a
     .spyOn(ServerResponse.prototype, 'write')
     .mockImplementation(function (this: ServerResponse, chunk, ...args) {
       const accepted = Reflect.apply(original, this, [chunk, ...args]);
-      if (typeof chunk !== 'string' || !chunk.startsWith('{"type":"finish"'))
+      if (
+        typeof chunk !== 'string' ||
+        !chunk.split('\n').some((line) => line.startsWith('{"type":"finish"'))
+      )
         return accepted;
       terminalWrites++;
       receipt.resolve(this);
@@ -2630,6 +2763,102 @@ it('blocks a first model write when the account changes after the attempt is reg
   }
 });
 
+it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
+  'only enters the scheduled first-write grant with a current observation (%s)',
+  async (state) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    let wireBytes = 0;
+    upstream.server.on('connection', (socket) => {
+      socket.on('data', (chunk) => {
+        wireBytes += chunk.byteLength;
+      });
+    });
+    const provider = await memoryProvider(upstream.url);
+    const binding = modelBinding();
+    const delivery = new AbortController();
+    let current = false;
+    let preparations = 0;
+    let observations = 0;
+    const grant = vi.fn<
+      NonNullable<ModelGatewayAuthority['withAccountModelDispatch']>
+    >(async (_binding, signal, _route, _effort, write) => {
+      signal.throwIfAborted();
+      expect(current).toBe(true);
+      if (state === 'renewed before schedule' && observations === 1)
+        current = false;
+      await write();
+    });
+    const schedule = vi.fn<
+      NonNullable<ModelGatewayAuthority['withScheduledDispatch']>
+    >(async (_binding, signal, write) => {
+      expect(current).toBe(true);
+      expect(observations).toBe(state === 'current' ? 1 : 2);
+      expect(preparations).toBe(state === 'current' ? 1 : 2);
+      await write(signal);
+    });
+    const f = await gatewayFixture({
+      provider,
+      binding: {
+        ...binding,
+        native: {
+          ...binding.native,
+          scheduledMessageIds: ['fixture-reminder'],
+        },
+      },
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        openDelivery: () => ({
+          signal: delivery.signal,
+          canDispatch: () => current,
+          async close() {},
+        }),
+        async assertDeliveryObserved(_binding, signal) {
+          signal.throwIfAborted();
+          observations++;
+          current = true;
+        },
+        async withFirstWritePreparation(_binding, signal, write) {
+          signal.throwIfAborted();
+          if (
+            ++preparations === 1 &&
+            (state === 'renewed' || state === 'revoked')
+          ) {
+            current = false;
+            if (state === 'revoked')
+              delivery.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
+          }
+          await write();
+        },
+        withAccountModelDispatch: grant,
+        withScheduledDispatch: schedule,
+        async authorizeUsage() {
+          throw Error('Unexpected fixture usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('Unexpected fixture reconciliation');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const events = await f.collect();
+    const accepted = state !== 'revoked';
+    if (accepted)
+      expect(finish(events)).toMatchObject({ reason: { kind: 'stop' } });
+    expect(grant).toHaveBeenCalledTimes(
+      state === 'renewed before schedule' ? 2 : accepted ? 1 : 0,
+    );
+    expect(schedule).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    expect(upstream.requests).toHaveLength(accepted ? 1 : 0);
+    if (state === 'revoked') expect(wireBytes).toBe(0);
+    expect([...f.store.rows.values()]).toMatchObject([
+      { dispatchObserved: accepted },
+    ]);
+  },
+);
+
 it.each([false, true])(
   'joins the acquired socket when first-write grants refuse the body (socket drops after retries: %s)',
   async (repeated) => {
@@ -2671,6 +2900,7 @@ it.each([false, true])(
       return finishAttempt(receipt);
     });
     let grants = 0;
+    let current = true;
     const f = await gatewayFixture({
       admission,
       store,
@@ -2688,7 +2918,7 @@ it.each([false, true])(
         },
         openDelivery: () => ({
           signal: new AbortController().signal,
-          canDispatch: () => false,
+          canDispatch: () => current,
           ...(repeated && {
             async deliver(
               _signal: AbortSignal,
@@ -2701,6 +2931,7 @@ it.each([false, true])(
         }),
         async assertDeliveryObserved(_binding, signal) {
           signal.throwIfAborted();
+          current = true;
         },
         async withAccountModelDispatch(
           _binding,
@@ -2711,6 +2942,7 @@ it.each([false, true])(
         ) {
           grants++;
           if (repeated && grants === 3) disconnect!();
+          current = false;
           await write();
         },
         async authorizeUsage() {

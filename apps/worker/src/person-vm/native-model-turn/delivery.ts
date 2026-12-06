@@ -30,6 +30,65 @@ export function createTurnDelivery(dependencies: {
   assertCall: ModelGatewayAuthority['assertCall'];
 }): TurnDelivery {
   const { calls, host, run, assertCall } = dependencies;
+
+  function readAccountObservation(
+    call: NativeTurnCall['call'],
+    entry: NativeTurnCall,
+    signal: AbortSignal,
+  ) {
+    const { account, delivery, deliveryStop, observationStop } = entry;
+    if (
+      !account ||
+      !delivery ||
+      !deliveryStop ||
+      !observationStop ||
+      !entry.persisted ||
+      !entry.business ||
+      calls.get(call.native.callId) !== entry
+    )
+      return reject();
+    signal.throwIfAborted();
+    delivery.throwIfAborted();
+    observationStop.signal.throwIfAborted();
+    if (!entry.deliveryAuthority) {
+      const lifetime = createLinkedAbortSignal([
+        delivery,
+        observationStop.signal,
+      ]);
+      entry.deliveryAuthority = run(lifetime.signal, async (active) => {
+        const authority = await openAccountStreamAuthority(
+          entry.scope.identity,
+          account.loginSessionId,
+          lifetime.signal,
+          // The persisted business check revalidates the exact task, Host and login.
+          (current) => assertCall(call, current),
+          (reason) => deliveryStop.abort(reason),
+          { modelDelivery: true },
+        );
+        if (active.aborted) {
+          await authority.close();
+          active.throwIfAborted();
+        }
+        entry.canDispatchDelivery = authority.canDispatch;
+        return {
+          ...authority,
+          async close() {
+            try {
+              await authority.close();
+            } finally {
+              lifetime.dispose();
+            }
+          },
+        };
+      }).catch((error: unknown) => {
+        if (!lifetime.signal.aborted) deliveryStop.abort(error);
+        lifetime.dispose();
+        throw error;
+      });
+    }
+    return waitForPromptFact(entry.deliveryAuthority, signal);
+  }
+
   return {
     deliverySignal(call) {
       const entry = calls.get(call.native.callId);
@@ -69,6 +128,7 @@ export function createTurnDelivery(dependencies: {
       return {
         signal: entry.delivery,
         canDispatch() {
+          if (calls.get(call.native.callId) !== entry) return reject();
           return entry.canDispatchDelivery?.() ?? false;
         },
         retryBeforeDispatch(error) {
@@ -77,12 +137,7 @@ export function createTurnDelivery(dependencies: {
             : accountAuthorityTemporarilyUnavailable(error);
         },
         async deliver(active, write) {
-          if (!entry.deliveryAuthority) return reject();
-          const proof = await waitForPromptFact(
-            entry.deliveryAuthority,
-            active,
-          );
-          if (!proof) return reject();
+          const proof = await readAccountObservation(call, entry, active);
           await proof.deliver((guard) => deliver(active, guard, write), active);
         },
         async deliverTerminal(active, write) {
@@ -128,51 +183,7 @@ export function createTurnDelivery(dependencies: {
         return reject();
       entry.delivery.throwIfAborted();
       if (entry.account) {
-        if (!entry.persisted || !entry.business) return reject();
-        const account = entry.account;
-        const stop = entry.deliveryStop!;
-        const open = (delivery: AbortSignal, observation: AbortSignal) => {
-          const lifetime = createLinkedAbortSignal([delivery, observation]);
-          return run(lifetime.signal, async (active) => {
-            const authority = await openAccountStreamAuthority(
-              entry.scope.identity,
-              account.loginSessionId,
-              lifetime.signal,
-              // The persisted business check already revalidates the
-              // exact account task, Host and login as part of this proof.
-              (current) => assertCall(call, current),
-              (reason) => stop.abort(reason),
-              { modelDelivery: true },
-            );
-            if (active.aborted) {
-              await authority.close();
-              active.throwIfAborted();
-            }
-            entry.canDispatchDelivery = authority.canDispatch;
-            return {
-              ...authority,
-              async close() {
-                try {
-                  await authority.close();
-                } finally {
-                  lifetime.dispose();
-                }
-              },
-            };
-          }).catch((error: unknown) => {
-            if (!lifetime.signal.aborted) stop.abort(error);
-            lifetime.dispose();
-            throw error;
-          });
-        };
-        entry.deliveryAuthority ??= open(
-          entry.delivery,
-          entry.observationStop!.signal,
-        );
-        const authority = await waitForPromptFact(
-          entry.deliveryAuthority,
-          signal,
-        );
+        const authority = await readAccountObservation(call, entry, signal);
         let pending;
         while ((pending = authority.pending(signal))) await pending;
         signal.throwIfAborted();
