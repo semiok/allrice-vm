@@ -4076,10 +4076,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               model: 'gpt-6.1-sol',
             },
           });
-          const editor = (native: { nativeSessionId: string }) =>
+          const composer = (native: { nativeSessionId: string }) =>
             page.locator(
-              `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+              `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input]`,
             );
+          const editor = (native: { nativeSessionId: string }) =>
+            composer(native).and(page.locator('[contenteditable="true"]'));
           const employeeHeader = (name: RegExp) =>
             page.getByRole('treeitem', { name });
           const sessionRow = (id: string) =>
@@ -7523,7 +7525,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await detail
                       .getByText('暂时无法打开品牌自媒体，请重试。')
                       .waitFor();
-                    expect(await editor(roots[1]!).isVisible()).toBe(false);
+                    expect(await composer(roots[1]!).isVisible()).toBe(false);
                     await closeDetails('数据分析');
                   } else if (invalidate === 'return-from-shell') {
                     const back = brandOpening.getByRole('button', {
@@ -7751,7 +7753,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         expect(result).toBe('Session unavailable');
                       }
                       expect(requests, invalidate).toBe(1);
-                      expect(await editor(roots[0]!).isVisible()).toBe(false);
+                      expect(await composer(roots[0]!).isVisible()).toBe(false);
                     } finally {
                       deliver.resolve();
                       await page.unroute(selectUrl, deny);
@@ -7861,8 +7863,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         await page
                           .getByText('当前会话不可用。', { exact: true })
                           .waitFor();
-                        expect(await editor(roots[0]!).isVisible()).toBe(false);
-                        expect(await editor(roots[1]!).isVisible()).toBe(false);
+                        expect(await composer(roots[0]!).isVisible()).toBe(
+                          false,
+                        );
+                        expect(await composer(roots[1]!).isVisible()).toBe(
+                          false,
+                        );
                       }
                       expect(page.url()).toBe(pendingAddress.href);
                       await page.evaluate(
@@ -8334,7 +8340,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       openingPanel.requested,
                     );
                     await waitForFocusedRoot(pendingB);
-                  } else expect(await editor(roots[0]!).isVisible()).toBe(true);
+                  } else {
+                    const retainedComposer = composer(roots[0]!);
+                    await retainedComposer.waitFor();
+                    expect(
+                      await retainedComposer.getAttribute('aria-disabled'),
+                    ).toBe('true');
+                  }
                   if (stage === 'new-native-navigation')
                     await page.evaluate(() =>
                       window.__a6Observed!.cancelNavigation(),

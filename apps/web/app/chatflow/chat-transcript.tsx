@@ -73,6 +73,7 @@ import { isMessageRunActive } from './run-view';
 import { HistoryRefreshNotice } from './history-refresh-notice';
 import { MemoryPanel, memoryReadRevision } from './memory-panel';
 import type { MemoryWriteStore } from '../../lib/memory/employee-memory-client';
+import type { EmployeeMemoryDraftDirectory } from '../../lib/memory/employee-memory-drafts';
 import { workProcessPresentation } from '../../lib/chatflow/work-process-presentation';
 import {
   presentReplyFailure,
@@ -82,7 +83,7 @@ import {
 interface ChatTranscriptProps {
   memoryScope?: string;
   memoryWrites?: MemoryWriteStore;
-  memoryAuthority?: import('../../lib/memory/employee-memory-drafts').EmployeeMemoryDraftDirectory;
+  memoryAuthority?: EmployeeMemoryDraftDirectory;
   onOpenReference?: (reference: ReferenceDraft) => void;
   onOpenReferenceCitation?: (citation: ReadReferenceCitation) => void;
   messageImages?: MessageImageSource;
