@@ -64,6 +64,7 @@ import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
 import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
 import { createAccountHostNative } from '../native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../native-web/account-host/reverse-envelope.js';
+import * as accountModelSelection from '../native-web/account-model-selection.js';
 import * as accountSessions from '../native-web/account-host/sessions.js';
 import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
@@ -1001,7 +1002,11 @@ suite('production account idle ownership', () => {
             .mockResolvedValueOnce(['skill.author']);
           const readyCatalog = vi
             .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
-            .mockResolvedValueOnce(async () => []);
+            .mockResolvedValueOnce(async () => ({
+              read: async () => Buffer.alloc(0),
+              managedNames: new Set<string>(),
+              skills: [],
+            }));
           const reading = guestRead(
             'read-turn-prep',
             AbortSignal.timeout(3_000),
@@ -1036,24 +1041,52 @@ suite('production account idle ownership', () => {
               throw Error('Expected the optional catalog deadline');
             });
           try {
-            await expect(
-              guestRead(
-                'read-turn-prep',
-                AbortSignal.timeout(3_000),
-                undefined,
-                200,
-                true,
-              ),
-            ).resolves.toMatchObject({
-              sessionBinding: { binding: root, vocational: [] },
+            const prep = await guestRead(
+              'read-turn-prep',
+              AbortSignal.timeout(3_000),
+              undefined,
+              200,
+              true,
+            );
+            expect(prep).toMatchObject({
+              sessionBinding: { binding: root },
               modelRoute: null,
             });
+            expect(prep).not.toHaveProperty('sessionBinding.vocational');
             expect(catalogRead).toHaveBeenCalledOnce();
             expect(catalogRead.mock.calls[0]?.[1].aborted).toBe(true);
           } finally {
             catalog.resolve();
             catalogRead.mockRestore();
           }
+          await underReadLock(
+            async (blocked, release) => {
+              const select = vi.spyOn(
+                accountModelSelection,
+                'readAccountModelForGuest',
+              );
+              const reading = guestRead(
+                'read-model',
+                AbortSignal.timeout(3_000),
+              );
+              const settled = vi.fn();
+              void reading.then(settled, settled);
+              try {
+                await blockedBackend(blocked, 'legacy model publication');
+                await delay(750);
+                expect(settled).not.toHaveBeenCalled();
+                release();
+                await expect(reading).resolves.toBeNull();
+                expect(select).toHaveBeenCalledOnce();
+              } finally {
+                release();
+                await reading.catch(() => {});
+                select.mockRestore();
+              }
+            },
+            'allrice_d_entry_account_hosts',
+            { key: 'person_id', value: host.personId },
+          );
           await underReadLock(async (blocked) => {
             // A retained Guest without model selection ignores the current
             // Host adapter's new capability, even when its table is locked.

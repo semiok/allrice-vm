@@ -110,14 +110,14 @@ it('shares a single prep across native reassembly and retires it at the decision
   expect(f.readPrep).toHaveBeenCalledOnce();
 });
 
-it('treats an omitted vocational projection as empty and requires a model decision', () => {
+it('preserves an unresolved vocational projection and requires a model decision', () => {
   const { value } = fixture();
   const receipts = accountTurnContextReceipts(z);
   const older = {
     ...value,
     sessionBinding: { ...value.sessionBinding, vocational: undefined },
   };
-  expect(receipts.prep.parse(older).sessionBinding.vocational).toEqual([]);
+  expect(receipts.prep.parse(older).sessionBinding.vocational).toBeUndefined();
   expect(
     receipts.prep.safeParse({ ...older, modelRoute: undefined }).success,
   ).toBe(false);

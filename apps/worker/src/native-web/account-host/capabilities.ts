@@ -876,16 +876,21 @@ export function createAccountHostCapabilityHandler(
         },
       );
       const payload = JSON.stringify(selected);
-      await publishAccountRead(
-        request,
-        checking,
-        value,
-        () =>
-          response
-            .writeHead(200, { 'content-type': 'application/json' })
-            .end(payload),
-        'model-read',
+      // Retry a transient lock on delivery under the caller's model deadline.
+      // The resolved route belongs to this one legacy read.
+      await readWithCurrentHost(checking, (sending) =>
+        publishAccountRead(
+          request,
+          sending,
+          value,
+          () =>
+            response
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(payload),
+          'model-read',
+        ),
       ).catch((error: unknown) => {
+        if (response.headersSent) return;
         throw guestReadFailure(error);
       });
       return;

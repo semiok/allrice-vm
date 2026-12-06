@@ -38,7 +38,7 @@ export function accountTurnContextReceipts(z: typeof Zod) {
   });
   const prep = dispatch.extend({
     sessionBinding: sessionBinding.extend({
-      vocational: z.array(z.string()).default([]),
+      vocational: z.array(z.string()).optional(),
     }),
     brandMediaGrant: accountBrandMediaGrantReceipt(z).nullable(),
   });

@@ -179,13 +179,15 @@ export function readAccountTurnContext(
         const [vocational, modelRoute, grant] = await Promise.all(reads);
         active.throwIfAborted();
         const brandMediaGrant = grant === projectionUnavailable ? null : grant;
+        const vocationalTools = brandMediaGrant?.aiRoot ? [] : vocational;
         return {
           sessionBinding: {
             ...sessionBinding,
-            vocational:
-              brandMediaGrant?.aiRoot || vocational === projectionUnavailable
-                ? []
-                : vocational,
+            // A projection that ran out of time is unresolved. The Guest
+            // can perform the independent, bounded vocational read.
+            ...(vocationalTools !== projectionUnavailable && {
+              vocational: vocationalTools,
+            }),
           },
           modelRoute,
           brandMediaGrant,
