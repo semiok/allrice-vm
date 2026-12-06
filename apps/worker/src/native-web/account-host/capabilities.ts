@@ -459,12 +459,10 @@ export function createAccountHostCapabilityHandler(
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
       const binding = origin.binding;
-      const value = await withLinkedAbortSignal(
-        [active, entry.stop.signal],
-        (checking) =>
-          withDatabaseShortRead(checking, (tx) =>
-            readGuestBrandMediaGrant(tx, binding),
-          ),
+      // Final BrandMedia disclosure uses the existing independent authority
+      // transaction, including its lock budget.
+      const value = await getDatabase().begin((tx) =>
+        readGuestBrandMediaGrant(tx, binding),
       );
       await verify(active);
       response.writeHead(200, {

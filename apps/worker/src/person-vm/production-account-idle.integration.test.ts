@@ -39,6 +39,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import * as vocationalSkillState from '../../../../packages/database/src/employees/vocational-skill-state.ts';
 import {
   createRuntimeFixtureDatabase,
   runFixture,
@@ -1059,6 +1060,57 @@ suite('production account idle ownership', () => {
             catalog.resolve();
             catalogRead.mockRestore();
           }
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead(
+              'read-brand-media-grant',
+              AbortSignal.timeout(3_000),
+            );
+            const settled = vi.fn();
+            void reading.then(settled, settled);
+            try {
+              await blockedBackend(blocked, 'standalone BrandMedia disclosure');
+              await delay(750);
+              expect(settled).not.toHaveBeenCalled();
+              release();
+              await expect(reading).resolves.toEqual({ grant: null });
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
+          }, 'allrice_employee_versions');
+          const slowDisclosure = vi.fn<
+            Awaited<
+              ReturnType<
+                typeof vocationalSkillState.prepareActiveOfficialSkillRead
+              >
+            >
+          >(async (_context, _instanceId, _active, tx) => {
+            if (!tx) throw Error('Missing vocational disclosure transaction');
+            await tx`select pg_sleep(3.2)`;
+            return {
+              read: async () => Buffer.alloc(0),
+              managedNames: new Set<string>(),
+              skills: [],
+            };
+          });
+          const standaloneCatalog = vi
+            .spyOn(vocationalSkillState, 'prepareActiveOfficialSkillRead')
+            .mockResolvedValueOnce(slowDisclosure);
+          try {
+            await expect(
+              guestRead(
+                'read-session',
+                AbortSignal.timeout(5_500),
+                undefined,
+                200,
+                false,
+                true,
+              ),
+            ).resolves.toMatchObject({ binding: root, vocational: [] });
+            expect(slowDisclosure).toHaveBeenCalledOnce();
+          } finally {
+            standaloneCatalog.mockRestore();
+          }
           for (const command of [
             'read-model',
             'read-turn-prep',
@@ -1294,7 +1346,6 @@ suite('production account idle ownership', () => {
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
             ['read-model', 'allrice_d_entry_account_model_selections'],
             ['read-session', 'allrice_d_entry_a2_revocation_freezes'],
-            ['read-brand-media-grant', 'allrice_employee_versions'],
             ['read-turn-prep', 'allrice_audit_events'],
             ['read-turn-prep', 'allrice_personal_skill_bindings'],
           ] as const) {
@@ -1333,7 +1384,6 @@ suite('production account idle ownership', () => {
                       undefined,
                       200,
                       relation === 'allrice_d_entry_account_model_selections',
-                      command === 'read-session',
                     );
               const pending = reading.catch((error: unknown) => error);
               try {
