@@ -1,9 +1,18 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   PersonalMemoryPairSchema,
+  type EmployeeAccentColor,
   type EmployeeMemoryRecord,
 } from '@allrice/contracts';
 import {
@@ -13,24 +22,91 @@ import {
   type MemoryRow,
   type MemorySourceRead,
 } from '../../lib/memory/employee-memory-client';
-import { EmployeeMemoryDeleteConfirmation } from './employee-memory-delete-confirmation';
+import { EmployeeAvatar } from './employee-persona-card';
 import { EmployeeMemorySource } from './employee-memory-source';
-import type { EmployeeMemoryPageWrites } from '../../lib/memory/employee-memory-page-writes';
+import type { EmployeeMemoryDraft } from '../../lib/memory/employee-memory-page-writes';
 import { DshTextarea } from '../../components/dsh-textarea';
 import css from './employee-memory-sidebar.module.css';
 
 export type MemorySidebarRow = MemoryRow;
 export type MemorySidebarDetail = EmployeeMemoryRecord;
 export type MemorySidebarInput = MemoryPair;
+type DraftChange =
+  | { type: 'saved'; draft: EmployeeMemoryDraft }
+  | { type: 'write-state' }
+  | { type: 'revoked' };
+export type EmployeeMemoryDraftPort = {
+  readDraft?(row?: MemoryRow | null): EmployeeMemoryDraft | null;
+  writeDraft?(draft: EmployeeMemoryDraft | null, row?: MemoryRow | null): void;
+  confirmDraft?(draft: EmployeeMemoryDraft): void;
+  isSaving?(row: MemoryRow | null): boolean;
+  beginSave?(draft: EmployeeMemoryDraft): (() => void) | null;
+  subscribeDrafts?(listener: (change: DraftChange) => void): () => void;
+};
+
+/** One in-memory store per authorized employee. Each draft keeps its own CAS. */
+export function createEmployeeMemoryDrafts() {
+  const drafts = new Map<string | null, EmployeeMemoryDraft>();
+  const pending = new Map<string | null, symbol>();
+  const listeners = new Set<(change: DraftChange) => void>();
+  const notify = (change: DraftChange) =>
+    listeners.forEach((listener) => listener(change));
+  return {
+    readDraft(row?: MemoryRow | null) {
+      return row === undefined
+        ? ([...drafts.values()].at(-1) ?? null)
+        : (drafts.get(row?.id ?? null) ?? null);
+    },
+    writeDraft(draft: EmployeeMemoryDraft | null, row?: MemoryRow | null) {
+      const key = (draft ? draft.row : row)?.id ?? null;
+      drafts.delete(key);
+      if (draft) drafts.set(key, draft);
+    },
+    confirmDraft(draft: EmployeeMemoryDraft) {
+      const key = draft.row?.id ?? null;
+      if (drafts.get(key) !== draft) return;
+      drafts.delete(key);
+      notify({ type: 'saved', draft });
+    },
+    isSaving(row: MemoryRow | null) {
+      return pending.has(row?.id ?? null);
+    },
+    beginSave(draft: EmployeeMemoryDraft) {
+      const key = draft.row?.id ?? null;
+      if (drafts.get(key) !== draft || pending.has(key)) return null;
+      const lock = Symbol();
+      pending.set(key, lock);
+      notify({ type: 'write-state' });
+      return () => {
+        if (pending.get(key) !== lock) return;
+        pending.delete(key);
+        notify({ type: 'write-state' });
+      };
+    },
+    subscribeDrafts(listener: (change: DraftChange) => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    clear() {
+      drafts.clear();
+      pending.clear();
+      notify({ type: 'revoked' });
+    },
+  };
+}
+
 type Props = {
   targetKey: string;
   employeeName: string;
+  employeeColor?: EmployeeAccentColor;
   rows: readonly MemorySidebarRow[];
   revalidating?: boolean;
   active?: boolean;
   loading?: boolean;
   error?: string;
-  drafts?: Pick<EmployeeMemoryPageWrites, 'readDraft' | 'writeDraft'>;
+  drafts?: EmployeeMemoryDraftPort;
   onReload: () => void;
   onReadDetail: (
     row: MemorySidebarRow,
@@ -51,6 +127,8 @@ export function EmployeeMemorySidebar(props: Props) {
 
 const fullMessage =
   '记忆已满（100 / 100）。删掉不再用的记忆后，才能新增或确认新的。';
+const noSubscription = () => () => {};
+const notSaving = () => false;
 const size = (value: string) => Array.from(value).length;
 const unboundSource: MemorySourceRead = async () => {
   throw Error('Memory source reader is not bound');
@@ -70,22 +148,45 @@ function listDate(value: string) {
   return parts ? (parts.today ? '今天' : parts.day) : '';
 }
 
+function draftVersionChanged(
+  row: MemorySidebarRow | null,
+  current: MemorySidebarRow | null,
+) {
+  return Boolean(
+    row &&
+    current &&
+    (current.revision !== row.revision ||
+      current.pairDigest !== row.pairDigest ||
+      current.state !== row.state),
+  );
+}
+
 function Sidebar(props: Props) {
+  const [localDrafts] = useState(createEmployeeMemoryDrafts);
+  const drafts = props.drafts ?? localDrafts;
   const [selected, setSelected] = useState<MemorySidebarRow | null>(null);
   const [detail, setDetail] = useState<MemorySidebarDetail | null>(null);
   const [editing, setEditing] = useState(false);
   const [draftConflict, setDraftConflict] = useState(false);
-  const [deleting, setDeleting] = useState<MemorySidebarRow | null>(null);
+  const [deleting, setDeleting] = useState<{
+    row: MemorySidebarRow;
+    fromDetail: boolean;
+  } | null>(null);
   const [summary, setSummary] = useState('');
   const [details, setDetails] = useState('');
   const [reading, setReading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const editDraft = useRef<EmployeeMemoryDraft | null>(null);
   const pendingWrite = useRef(false);
   const restoredDraft = useRef(false);
   const readController = useRef<AbortController | null>(null);
-  const detailHeader = useRef<HTMLElement | null>(null);
-  const restoreDetailLayer = useRef<(() => void) | null>(null);
+  const deleteCancel = useRef<HTMLButtonElement>(null);
+  const detailDelete = useRef<HTMLButtonElement>(null);
+  const deleteTitle = useId();
+  const deleteTarget = useId();
+  const deleteDescription = `${deleteTitle} ${deleteTarget}`;
+  const returnToDetail = useRef(false);
   const alive = useRef(true);
   const active = props.rows
     .filter((row) => row.state === 'active')
@@ -95,33 +196,27 @@ function Sidebar(props: Props) {
     .toSorted((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
   const full = active.length >= 100;
   const available = !props.loading && !props.revalidating && !props.error;
+  const saving = useSyncExternalStore(
+    drafts.subscribeDrafts ?? noSubscription,
+    () => drafts.isSaving?.(selected) ?? false,
+    notSaving,
+  );
 
   useLayoutEffect(() => {
     if (!available || props.active === false || restoredDraft.current) return;
     restoredDraft.current = true;
-    const draft = props.drafts?.readDraft?.();
+    const draft = drafts.readDraft?.();
     if (!draft) return;
     const row = draft.row;
     const current = row && props.rows.find((entry) => entry.id === row.id);
-    if (row && !current) {
-      props.drafts?.writeDraft?.(null);
-      return;
-    }
-    if (
-      row &&
-      current &&
-      (current.revision !== row.revision ||
-        current.pairDigest !== row.pairDigest ||
-        current.state !== row.state)
-    ) {
-      setDraftConflict(true);
-      setError('记忆已变化，请重新读取后再操作。');
-    }
+    if (row && !current) return;
+    setDraftConflict(draftVersionChanged(row, current ?? null));
+    editDraft.current = draft;
     setSelected(row);
     setSummary(draft.summary);
     setDetails(draft.details);
     setEditing(true);
-  }, [available, props.active, props.drafts, props.rows]);
+  }, [available, drafts, props.active, props.rows]);
 
   useEffect(() => {
     alive.current = true;
@@ -133,42 +228,43 @@ function Sidebar(props: Props) {
   // Detail, edit and delete retain the exact selected snapshot. A background
   // list refresh cannot silently replace its identity, revision or pairDigest.
   useLayoutEffect(() => {
-    if (!deleting || props.active === false) return;
-    const layer =
-      detailHeader.current?.closest('[role="dialog"]')?.parentElement;
-    if (!layer) return;
-    const previousInert = layer.inert;
-    const previousHidden = layer.getAttribute('aria-hidden');
-    const restore = () => {
-      layer.inert = previousInert;
-      if (previousHidden === null) layer.removeAttribute('aria-hidden');
-      else layer.setAttribute('aria-hidden', previousHidden);
-    };
-    // Native Modal has already moved focus into its top layer. Only this
-    // sidebar's retained parent layer is hidden from assistive technology.
-    layer.inert = true;
-    layer.setAttribute('aria-hidden', 'true');
-    restoreDetailLayer.current = restore;
-    return () => {
-      restore();
-      if (restoreDetailLayer.current === restore)
-        restoreDetailLayer.current = null;
-    };
+    if (props.active === false) return;
+    if (deleting) deleteCancel.current?.focus({ preventScroll: true });
+    else if (returnToDetail.current) {
+      returnToDetail.current = false;
+      detailDelete.current?.focus({ preventScroll: true });
+    }
   }, [deleting, props.active]);
 
-  function close() {
-    if (pendingWrite.current) return;
-    props.drafts?.writeDraft?.(null);
+  const dismiss = useCallback(() => {
     readController.current?.abort();
+    editDraft.current = null;
     setSelected(null);
     setDetail(null);
     setEditing(false);
     setDraftConflict(false);
     setReading(false);
     setError('');
+  }, []);
+  useLayoutEffect(
+    () =>
+      drafts.subscribeDrafts?.((change) => {
+        if (
+          change.type === 'saved' &&
+          editDraft.current === change.draft &&
+          !pendingWrite.current
+        )
+          dismiss();
+      }),
+    [drafts, dismiss],
+  );
+
+  function close() {
+    if (pendingWrite.current) return;
+    if (deleting) cancelDelete();
+    else dismiss();
   }
   async function read(row: MemorySidebarRow) {
-    props.drafts?.writeDraft?.(null);
     readController.current?.abort();
     const controller = new AbortController();
     readController.current = controller;
@@ -190,17 +286,34 @@ function Sidebar(props: Props) {
       if (alive.current && !controller.signal.aborted) setReading(false);
     }
   }
+  function draftFor(row: MemorySidebarRow | null) {
+    const draft = drafts.readDraft?.(row);
+    return draft?.row?.id === row?.id ? draft : undefined;
+  }
   function edit(value: MemorySidebarDetail | null) {
-    props.drafts?.writeDraft?.(null);
+    const draft = draftFor(value);
+    editDraft.current = draft ?? null;
     readController.current?.abort();
-    setSelected(value);
+    setSelected(draft ? draft.row : value);
     setDetail(value);
-    setSummary(value?.summary ?? '');
-    setDetails(value?.details ?? '');
+    setSummary(draft?.summary ?? value?.summary ?? '');
+    setDetails(draft?.details ?? value?.details ?? '');
     setError('');
     setReading(false);
     setEditing(true);
-    setDraftConflict(false);
+    setDraftConflict(draftVersionChanged(draft?.row ?? null, value));
+  }
+  function discard() {
+    if (pendingWrite.current) return;
+    if (draftFor(selected)) drafts.writeDraft?.(null, selected);
+    close();
+  }
+  function updateDraft(summary: string, details: string) {
+    setSummary(summary);
+    setDetails(details);
+    const draft = { row: selected, summary, details };
+    editDraft.current = draft;
+    drafts.writeDraft?.(draft);
   }
   async function mutate(action: () => Promise<void>) {
     if (pendingWrite.current) return;
@@ -209,8 +322,8 @@ function Sidebar(props: Props) {
     setError('');
     try {
       await action();
-      props.drafts?.writeDraft?.(null);
       if (!alive.current) return;
+      editDraft.current = null;
       setSelected(null);
       setDetail(null);
       setEditing(false);
@@ -227,18 +340,19 @@ function Sidebar(props: Props) {
   }
   function askDelete(row: MemorySidebarRow) {
     setError('');
-    setDeleting(row);
+    setDeleting({ row, fromDetail: selected !== null });
+    if (!selected) setSelected(row);
   }
   function cancelDelete() {
     if (pendingWrite.current) return;
-    // Re-enable the invoking control before native Modal's layout cleanup
-    // restores focus, including Escape and mask cancellation.
-    restoreDetailLayer.current?.();
+    if (deleting?.fromDetail) returnToDetail.current = true;
+    else dismiss();
     setDeleting(null);
     setError('');
   }
   const canSave =
     available &&
+    !saving &&
     !draftConflict &&
     summary.trim().length > 0 &&
     size(summary) <= 40 &&
@@ -308,9 +422,11 @@ function Sidebar(props: Props) {
   return (
     <section className={css.panel} aria-label={`${props.employeeName} · 记忆`}>
       <header className={css.header}>
-        <span className={css.avatar} aria-hidden="true">
-          {Array.from(props.employeeName)[0]}
-        </span>
+        <EmployeeAvatar
+          name={props.employeeName}
+          accentColor={props.employeeColor}
+          className={css.avatar}
+        />
         <div className={css.heading}>
           <h3>{props.employeeName} · 记忆</h3>
           <small>（确认后生效）</small>
@@ -385,8 +501,10 @@ function Sidebar(props: Props) {
         }
         className={css.dialog}
       >
-        <header ref={detailHeader} className={css.dialogHeader}>
-          {editing ? (
+        <header className={css.dialogHeader}>
+          {deleting ? (
+            <h2 id={deleteTitle}>确认删除这条记忆？</h2>
+          ) : editing ? (
             <h2>{selected ? '修改记忆' : '新增记忆'}</h2>
           ) : (
             <span className={css.status}>
@@ -396,31 +514,95 @@ function Sidebar(props: Props) {
               {shown?.state === 'active' ? '生效中' : '待确认'}
             </span>
           )}
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             className={css.close}
             aria-label="关闭"
             disabled={busy}
             onClick={close}
           >
             ×
-          </button>
+          </Button>
         </header>
-        {editing ? (
+        {deleting ? (
+          <>
+            <div className={css.dialogBody}>
+              <p id={deleteTarget} className={css.deleteSummary}>
+                {deleting.row.summary}
+              </p>
+              {error && (
+                <p role="alert" className={css.message}>
+                  {error}
+                </p>
+              )}
+            </div>
+            <footer className={css.footer}>
+              <Button
+                ref={deleteCancel}
+                type="button"
+                variant="outline"
+                data-modal-autofocus
+                aria-describedby={deleteDescription}
+                disabled={busy}
+                onClick={cancelDelete}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                className={css.deleteConfirm}
+                aria-describedby={deleteDescription}
+                disabled={busy || !available}
+                onClick={() =>
+                  void mutate(async () => {
+                    await props.onDelete(deleting.row);
+                    if (draftFor(deleting.row))
+                      drafts.writeDraft?.(null, deleting.row);
+                  })
+                }
+              >
+                删除
+              </Button>
+            </footer>
+          </>
+        ) : editing ? (
           <form
             aria-label={`${props.employeeName} · ${selected ? '修改记忆' : '新增记忆'}`}
             onSubmit={(event) => {
               event.preventDefault();
-              if (canSave)
-                void mutate(() =>
-                  props.onSave(
-                    {
-                      summary: summary.trim(),
-                      details: details.trim() ? details : null,
-                    },
-                    selected,
-                  ),
-                );
+              if (canSave) {
+                const submitted = editDraft.current;
+                if (
+                  pendingWrite.current ||
+                  (submitted && draftFor(selected) !== submitted)
+                )
+                  return;
+                const end = submitted
+                  ? drafts.beginSave?.(submitted)
+                  : undefined;
+                if (end === null) return;
+                void mutate(async () => {
+                  try {
+                    await props.onSave(
+                      {
+                        summary: summary.trim(),
+                        details: details.trim() ? details : null,
+                      },
+                      selected,
+                    );
+                    if (submitted) {
+                      if (drafts.confirmDraft) drafts.confirmDraft(submitted);
+                      else if (draftFor(selected) === submitted)
+                        drafts.writeDraft?.(null, selected);
+                    }
+                  } finally {
+                    end?.();
+                  }
+                });
+              }
             }}
           >
             <div className={css.dialogBody}>
@@ -430,18 +612,11 @@ function Sidebar(props: Props) {
                   <span>{size(summary)} / 40 字</span>
                 </span>
                 <Input
+                  className={css.summaryInput}
                   value={summary}
                   disabled={busy}
                   data-modal-autofocus
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setSummary(value);
-                    props.drafts?.writeDraft?.({
-                      row: selected,
-                      summary: value,
-                      details,
-                    });
-                  }}
+                  onChange={(event) => updateDraft(event.target.value, details)}
                   required
                 />
               </label>
@@ -453,15 +628,7 @@ function Sidebar(props: Props) {
                 <DshTextarea
                   value={details}
                   disabled={busy}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setDetails(value);
-                    props.drafts?.writeDraft?.({
-                      row: selected,
-                      summary,
-                      details: value,
-                    });
-                  }}
+                  onChange={(event) => updateDraft(summary, event.target.value)}
                   rows={6}
                 />
               </label>
@@ -471,18 +638,20 @@ function Sidebar(props: Props) {
               {props.error && (
                 <p role="alert" className={css.message}>
                   {props.error}{' '}
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     disabled={busy}
                     onClick={props.onReload}
                   >
                     重试
-                  </button>
+                  </Button>
                 </p>
               )}
-              {error && (
+              {(draftConflict || error) && (
                 <p role="alert" className={css.message}>
-                  {error}
+                  {draftConflict ? '记忆已变化，请重新读取后再操作。' : error}
                 </p>
               )}
             </div>
@@ -491,9 +660,9 @@ function Sidebar(props: Props) {
                 type="button"
                 variant="outline"
                 disabled={busy}
-                onClick={close}
+                onClick={discard}
               >
-                取消
+                放弃编辑
               </Button>
               <Button
                 type="submit"
@@ -515,13 +684,15 @@ function Sidebar(props: Props) {
               ) : error ? (
                 <p role="alert" className={css.message}>
                   {error}{' '}
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     disabled={busy}
                     onClick={() => selected && void read(selected)}
                   >
                     重试
-                  </button>
+                  </Button>
                 </p>
               ) : (
                 detail &&
@@ -548,6 +719,7 @@ function Sidebar(props: Props) {
             </div>
             <footer className={css.footer}>
               <Button
+                ref={detailDelete}
                 type="button"
                 variant="ghost"
                 className={css.deleteAction}
@@ -580,14 +752,6 @@ function Sidebar(props: Props) {
           </>
         )}
       </Modal>
-      <EmployeeMemoryDeleteConfirmation
-        memory={deleting}
-        visible={props.active}
-        busy={busy}
-        error={error}
-        onCancel={cancelDelete}
-        onDelete={() => deleting && void mutate(() => props.onDelete(deleting))}
-      />
     </section>
   );
 }
