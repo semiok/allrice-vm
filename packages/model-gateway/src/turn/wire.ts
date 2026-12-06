@@ -129,10 +129,16 @@ export async function send(
   chunk: StreamChunk,
   signal: AbortSignal,
   assertObserved?: () => void,
+  settledUsage?: Extract<StreamChunk, { type: 'usage' }>,
 ): Promise<void> {
   signal.throwIfAborted();
   if (response.destroyed) throw new ModelGatewayError('ADMISSION_CLOSED');
-  const frame = JSON.stringify(chunk) + '\n';
+  // Keep the two NDJSON frames in one guarded write. In particular, a Team
+  // disclosure grant cannot be carried across an await between the frames.
+  const frame =
+    (settledUsage ? JSON.stringify(settledUsage) + '\n' : '') +
+    JSON.stringify(chunk) +
+    '\n';
   assertObserved?.();
   if (response.write(frame)) return;
   await new Promise<void>((resolve, reject) => {

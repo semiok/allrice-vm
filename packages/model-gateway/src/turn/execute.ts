@@ -225,15 +225,22 @@ export function createModelTurnHandler(
     );
     const signal = signalLink.signal;
     let terminalWritten = false;
+    let settledUsage: Extract<StreamChunk, { type: 'usage' }> | undefined;
     const sendTerminal = (
       reply: StreamChunk,
       guard?: () => void,
       active = signal,
     ) =>
-      send(response, reply, active, () => {
-        guard?.();
-        terminalWritten = true;
-      });
+      send(
+        response,
+        reply,
+        active,
+        () => {
+          guard?.();
+          terminalWritten = true;
+        },
+        settledUsage,
+      );
     const assertDelivery = async (
       active: AbortSignal,
       observingFrames = true,
@@ -309,6 +316,7 @@ export function createModelTurnHandler(
           let transport: ReturnType<typeof createMeteredTransport> | undefined;
           let iterator: AsyncIterator<StreamChunk> | undefined;
           let exhausted = false;
+          let transportDrained = false;
           let joinFailure: unknown;
           let joined = true;
           let terminalReply: StreamChunk | undefined;
@@ -400,6 +408,10 @@ export function createModelTurnHandler(
               ownedDelivery || binding.provider === 'openai-codex'
                 ? options.authority.withAccountModelDispatch
                 : undefined;
+            const observesDelivery = Boolean(
+              ownedDelivery?.canDispatch &&
+              options.authority.assertDeliveryObserved,
+            );
             const requireCompleteBody =
               options.authority.requiresCompleteModelRequest?.(binding) ===
               true;
@@ -421,6 +433,11 @@ export function createModelTurnHandler(
                 ? (active) => assertDelivery(active)
                 : undefined,
               canDispatchModel: ownedDelivery?.canDispatch?.bind(ownedDelivery),
+              // Without an actual observer the connection gate re-runs
+              // assertCall, even when a legacy writer exposes canDispatch.
+              reuseModelDeliveryObservation: Boolean(
+                accountDispatch && observesDelivery,
+              ),
               waitForModelDelivery: Boolean(ownedDelivery?.deliver),
               retryModelDelivery:
                 ownedDelivery?.retryBeforeDispatch?.bind(ownedDelivery),
@@ -553,7 +570,13 @@ export function createModelTurnHandler(
             let observingFrames = false;
             let deliveredPayload = false;
             for (;;) {
-              await assertDelivery(signal, observingFrames);
+              if (
+                observingFrames &&
+                observesDelivery &&
+                ownedDelivery?.canDispatch?.() === true
+              )
+                assertLocalCurrent(signal);
+              else await assertDelivery(signal, observingFrames);
               const result = await transport.run(() => iterator!.next());
               if (result.done) {
                 exhausted = true;
@@ -569,16 +592,22 @@ export function createModelTurnHandler(
                 await assertDelivery(signal, false);
                 deliveredPayload = true;
               }
-              await assertDelivery(signal);
               observingFrames = true;
               if (result.value.type === 'finish') terminal = result.value;
               // Never forward provider-synthesized zeros, nor announce success
               // before the actual upstream body and durable receipt have settled.
-              else if (result.value.type !== 'usage')
+              else if (result.value.type !== 'usage') {
+                // The guarded writer already joins pending observation and
+                // checks it at the synchronous write boundary.
+                if (!observesDelivery || !ownedDelivery?.deliver)
+                  await assertDelivery(signal);
                 await sendObserved(result.value, signal);
+              }
             }
             await transport.drain();
-            await assertCurrent(signal);
+            transportDrained = true;
+            if (ownedDelivery?.deliverTerminal) assertLocalCurrent(signal);
+            else await assertCurrent(signal);
             const attempts = (await options.store.attempts(callId)).filter(
               (a) => a.kind === 'model',
             );
@@ -647,20 +676,24 @@ export function createModelTurnHandler(
                 throw new ModelGatewayError('MISSING_UPSTREAM_TERMINAL');
               if (last.usage.usageComplete && last.usage.cacheUsageKnown) {
                 const usage = last.usage;
-                if (ownedDelivery) await assertDelivery(signal);
-                await sendObserved(
-                  {
-                    type: 'usage',
-                    usage: {
-                      inputTokens:
-                        usage.inputTokens! - usage.cachedInputTokens!,
-                      outputTokens: usage.outputTokens!,
-                      cacheReadTokens: usage.cachedInputTokens!,
-                      totalTokens: usage.totalTokens!,
-                    },
+                const frame = {
+                  type: 'usage',
+                  usage: {
+                    inputTokens: usage.inputTokens! - usage.cachedInputTokens!,
+                    outputTokens: usage.outputTokens!,
+                    cacheReadTokens: usage.cachedInputTokens!,
+                    totalTokens: usage.totalTokens!,
                   },
-                  signal,
-                );
+                } as const;
+                if (ownedDelivery?.deliverTerminal) settledUsage = frame;
+                else {
+                  if (
+                    ownedDelivery &&
+                    (!observesDelivery || !ownedDelivery.deliver)
+                  )
+                    await assertDelivery(signal);
+                  await sendObserved(frame, signal);
+                }
               }
               terminalReply = terminal;
             }
@@ -688,7 +721,7 @@ export function createModelTurnHandler(
               }
             }
             try {
-              await transport?.drain();
+              if (!transportDrained) await transport?.drain();
             } catch (error) {
               // A receipt write can fail AFTER actual HTTP/transactions
               // joined. Retain its exact DB slot and business error, without
