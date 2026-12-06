@@ -197,10 +197,13 @@ export function createAccountHostReverseService(
         throw denied();
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
-      const sessionRead =
-        body.command === 'read-session' ||
+      const turnRead =
         body.command === 'read-turn-prep' ||
         body.command === 'read-turn-dispatch';
+      const sessionRead = turnRead || body.command === 'read-session';
+      const checksReadAtDispatch =
+        turnRead ||
+        (body.command === 'read-session' && body.args.vocational === true);
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
@@ -414,6 +417,20 @@ export function createAccountHostReverseService(
           memberships: [],
           authenticatedAt: new Date().toISOString(),
         };
+        let admissionProof: Promise<void> | undefined;
+        const assertAdmission = async (active: AbortSignal) => {
+          active.throwIfAborted();
+          signal.throwIfAborted();
+          // The VM and egress gates use this same HTTP request's Host proof.
+          // The capability still checks the live Host before starting SQL and
+          // independently again before delivering the read.
+          await (admissionProof ??= verify(active));
+          active.throwIfAborted();
+          signal.throwIfAborted();
+          entry.stop.signal.throwIfAborted();
+          if (entries.get(personId) !== entry || entry.job !== job)
+            throw denied();
+        };
         transferred = true;
         return {
           context,
@@ -423,7 +440,7 @@ export function createAccountHostReverseService(
               grantBudget.dispose();
             },
           }),
-          assertCurrent: verify,
+          assertCurrent: checksReadAtDispatch ? assertAdmission : verify,
           ...((brandRead || waitsForReadAuthority) && {
             onAuthorizationFailure(
               error: unknown,
