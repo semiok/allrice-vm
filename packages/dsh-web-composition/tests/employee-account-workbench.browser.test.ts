@@ -10486,7 +10486,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ),
             ).toBe(200);
             expect(page.url()).toBe(previousUrl);
-            expect(await editor(pendingB).isVisible()).toBe(true);
+            const pendingComposer = composer(pendingB);
+            await pendingComposer.waitFor();
+            expect(await pendingComposer.getAttribute('aria-disabled')).toBe(
+              'true',
+            );
             expect(await editor(created).count()).toBe(0);
             expect(
               await page.evaluate(() => window.__a6Observed?.inspect()),
