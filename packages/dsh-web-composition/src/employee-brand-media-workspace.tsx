@@ -970,8 +970,10 @@ function BrandMediaWorkspaceContent({
   }, []);
 
   useLayoutEffect(() => {
+    const sameView = lastView.current === view;
+    const sameCursor = displayedCursorKey.current === cursorKey;
     displayedCursorKey.current = cursorKey;
-    if (lastView.current === view) return;
+    if (sameView && sameCursor) return;
     lastView.current = view;
     const position = positions[view];
     const articles = positions.articles;

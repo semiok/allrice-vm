@@ -176,6 +176,7 @@ import type { Attachment, Message, QueuedMessage } from './chatflow-types';
 import {
   employeeForSession,
   readJson,
+  requireChatflowSignIn,
   resizeComposerTextarea,
 } from './chatflow-utils';
 import { DeliverableVersionHistoryDialog } from './deliverable-version-history-dialog';
@@ -1937,6 +1938,7 @@ export function ChatFlowClient({
     viewerId: workspace?.viewerId,
     instanceId: sceneTarget ?? undefined,
     headers: tenantHeaders,
+    onAuthenticationRequired: memoryDrafts.requireSignIn,
   });
   const sceneGuard = useRef({
     key: sceneCatalog.key,
@@ -3891,7 +3893,11 @@ export function ChatFlowClient({
         onCreateScene={() => openEmployeeScene()}
         onPrepare={prepareEmployeeDraft}
         onProfileUpdated={registerEmployeeInstance}
-        onAuthenticationRequired={memoryDrafts.requireSignIn}
+        onAuthenticationRequired={() => {
+          if (currentSettingsScope.current !== settingsScope) return;
+          memoryDrafts.requireSignIn();
+          requireChatflowSignIn();
+        }}
         onOpenMemory={(instanceId) => {
           if (instanceId !== detailsAssignmentId) return;
           requestWorkbenchModule('experience', {

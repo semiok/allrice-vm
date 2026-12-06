@@ -422,7 +422,7 @@ export function MemoryPanel(props: {
     const clear = () => {
       controller.abort();
       setDiscarded(null);
-      setSnapshot(null);
+      setSnapshot({ scope });
     };
     props.ownerSignal?.addEventListener('abort', clear, { once: true });
     const startedOperationRevision = operationRevision.current;

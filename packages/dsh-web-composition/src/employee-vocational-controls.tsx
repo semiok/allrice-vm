@@ -86,13 +86,15 @@ function ChangeStatus({
 }) {
   let phase:
     'pending' | 'saved' | 'done' | 'failed' | 'read-failed' | undefined;
-  if (change) {
-    if (change.confirmed && readFailed) phase = 'read-failed';
-    else if (batchPending && change.confirmed && change.enabled !== checked)
+  if (readFailed) phase = 'read-failed';
+  else if (change) {
+    if (batchPending && change.confirmed && change.enabled !== checked)
       phase = 'saved';
     else if (
       change.confirmed === undefined ||
-      (reading && (unconfirmed || change.enabled !== checked))
+      (reading &&
+        !change.confirmed &&
+        (unconfirmed || change.enabled !== checked))
     )
       phase = 'pending';
     else if (unconfirmed || (!change.confirmed && change.enabled !== checked))
