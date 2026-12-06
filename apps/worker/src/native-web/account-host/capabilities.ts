@@ -116,47 +116,55 @@ export function createAccountHostCapabilityHandler(
     );
     const startedAt = performance.now();
     let published = false;
+    let rejected: { error: unknown } | undefined;
     try {
       await withDatabaseShortRead(
         deadline.signal,
         async (tx, locked) => {
-          const [settings] = await tx<{ lifetime_ms: number }[]>`
-            select min(setting::integer) as lifetime_ms from pg_catalog.pg_settings
-            where name in ('transaction_timeout', 'idle_in_transaction_session_timeout')`;
-          const lifetime = Math.min(
-            accountReadPublicationMs,
-            settings?.lifetime_ms ?? 0,
-          );
-          await assertDEntryAccountHostReader(
-            tx,
-            entry.host,
-            job.jobId,
-            locked,
-          );
           let frozen = false;
-          if (binding) {
-            try {
-              await assertDEntryA2WriteOpen(tx, binding, {
-                pinRoot: true,
-                publication:
-                  bindingCheck === 'model-read' ? 'model-read' : true,
-                signal: locked,
-              });
-            } catch (error) {
-              if (
-                bindingCheck !== 'report-frozen' ||
-                !(error instanceof DEntryA2WriteFrozenError)
-              )
-                throw error;
-              frozen = true;
+          try {
+            const [settings] = await tx<{ lifetime_ms: number }[]>`
+              select min(setting::integer) as lifetime_ms from pg_catalog.pg_settings
+              where name in ('transaction_timeout', 'idle_in_transaction_session_timeout')`;
+            const lifetime = Math.min(
+              accountReadPublicationMs,
+              settings?.lifetime_ms ?? 0,
+            );
+            await assertDEntryAccountHostReader(
+              tx,
+              entry.host,
+              job.jobId,
+              locked,
+            );
+            if (binding) {
+              try {
+                await assertDEntryA2WriteOpen(tx, binding, {
+                  pinRoot: true,
+                  publication:
+                    bindingCheck === 'model-read' ? 'model-read' : true,
+                  signal: locked,
+                });
+              } catch (error) {
+                if (
+                  bindingCheck !== 'report-frozen' ||
+                  !(error instanceof DEntryA2WriteFrozenError)
+                )
+                  throw error;
+                frozen = true;
+              }
             }
+            active.throwIfAborted();
+            locked.throwIfAborted();
+            if (performance.now() >= startedAt + lifetime)
+              throw new DOMException('Account read deadline', 'TimeoutError');
+            if (entries.get(personId) !== entry || entry.job !== job)
+              throw denied();
+          } catch (error) {
+            // Preserve the proof's decision if the short-read deadline wins
+            // while the driver is still rolling back the transaction.
+            rejected = { error };
+            throw error;
           }
-          active.throwIfAborted();
-          locked.throwIfAborted();
-          if (performance.now() >= startedAt + lifetime)
-            throw new DOMException('Account read deadline', 'TimeoutError');
-          if (entries.get(personId) !== entry || entry.job !== job)
-            throw denied();
           // Ending an HTTP reply closes its signal. Once queued, let this
           // transaction release its locks normally without retiring the slot.
           cancel[Symbol.dispose]();
@@ -167,7 +175,10 @@ export function createAccountHostCapabilityHandler(
         { publication: true },
       );
     } catch (error) {
-      if (!published) throw error;
+      if (!published) {
+        active.throwIfAborted();
+        throw rejected ? rejected.error : error;
+      }
       logGuestReadFailure('delivery', error, active);
     }
   }
@@ -343,7 +354,9 @@ export function createAccountHostCapabilityHandler(
         stage = 'projection';
         const assertCurrent = (signal: AbortSignal) =>
           assertExact(entry, signal, true, job.jobId, { shortRead: true });
-        await assertCurrent(checking);
+        await (body.args.model
+          ? readWithCurrentHost(checking, assertCurrent)
+          : assertCurrent(checking));
         // Resolution permits an absent origin only when its probe blocked.
         // Egress and the exact Host still have to admit this empty receipt.
         const value = origin
@@ -354,6 +367,7 @@ export function createAccountHostCapabilityHandler(
               context.requestId,
               checking,
               assertCurrent,
+              request.receivedAt,
             )
           : accountTurnBindingPending;
         const granted = !('status' in value);

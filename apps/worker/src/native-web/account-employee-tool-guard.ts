@@ -49,6 +49,7 @@ import {
   requiresRootAgent,
   type AccountEmployeeToolModules,
   type CordisPlugin,
+  type PreparedVocationalTools,
   type ShellExecutorClass,
   type VocationalRegistration,
 } from './account-capabilities/registry.js';
@@ -924,7 +925,7 @@ type AssemblyReads = {
   ): AccountBrandMediaGrantReceipt | undefined;
   preparedVocational?(
     context: ToolAssemblyContext,
-  ): readonly string[] | undefined;
+  ): PreparedVocationalTools | undefined;
 };
 
 export function installAccountEmployeeToolGuard(
@@ -1200,10 +1201,10 @@ export function installAccountEmployeeToolGuard(
       ) {
         const caller = readSignal ?? active;
         const prepared = options.preparedVocational?.(context);
-        // Bound the optional legacy lookup during assembly. Dispatch and
-        // tool execution still check live authority independently.
+        // A negotiated projection fallback uses the cancellable short reader.
+        // Standalone assembly and live disclosure keep their original budget.
         const reading =
-          prepared === undefined
+          prepared === 'projection'
             ? AbortSignal.any([
                 caller,
                 AbortSignal.timeout(vocationalAssemblyReadMs),

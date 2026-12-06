@@ -18,13 +18,15 @@ import {
 export type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 export type CordisPlugin = Parameters<Context['plugin']>[0];
 
+export type PreparedVocationalTools = readonly string[] | 'projection';
+
 export type VocationalRegistration = {
   definition(agent: Agent, name: string): ToolDefinition | undefined;
   definitions(agent: Agent): readonly ToolDefinition[];
   refresh(
     agent: Agent,
     signal: AbortSignal,
-    prepared?: readonly string[],
+    prepared?: PreparedVocationalTools,
   ): Promise<boolean>;
 };
 
@@ -236,7 +238,11 @@ export function createAccountVocationalTools(
   ctx: Context,
   cliPath: string,
   lifetime: AbortSignal,
-  readAllowed: (agent: Agent, signal: AbortSignal) => Promise<unknown>,
+  readAllowed: (
+    agent: Agent,
+    signal: AbortSignal,
+    mode?: 'projection',
+  ) => Promise<unknown>,
 ) {
   type Tool = NonNullable<NativeWebModelAdapter['vocationalTools']>[number];
   const catalog = new Map<string, Tool>();
@@ -268,7 +274,7 @@ export function createAccountVocationalTools(
   async function refreshVocational(
     agent: Agent,
     signal: AbortSignal,
-    prepared?: readonly string[],
+    prepared?: PreparedVocationalTools,
   ) {
     const mount = mountVocational;
     if (!mount) return { changed: false, names: new Set<string>() };
@@ -282,7 +288,10 @@ export function createAccountVocationalTools(
     const ownsMount = () => mountVocational === mount && !disposed.has(agent);
     let allowed: string[];
     try {
-      const accessible = prepared ?? (await readAllowed(agent, signal));
+      const accessible =
+        prepared === undefined || prepared === 'projection'
+          ? await readAllowed(agent, signal, prepared)
+          : prepared;
       signal.throwIfAborted();
       if (
         !Array.isArray(accessible) ||
@@ -334,7 +343,7 @@ export function createAccountVocationalTools(
     async refresh(
       agent: Agent,
       signal: AbortSignal,
-      prepared?: readonly string[],
+      prepared?: PreparedVocationalTools,
     ) {
       return (await refreshVocational(agent, signal, prepared)).changed;
     },

@@ -567,13 +567,14 @@ export async function apply(ctx: Context, config: Configuration) {
     ctx,
     config.cliPath,
     closing.signal,
-    (agent, signal) =>
+    (agent, signal, mode) =>
       readAccountGuestVocationalTools(
         config,
         closing.signal,
         agent.id,
         signal,
         (binding) => assertNativeEmployeeAgent(ctx, agent, binding),
+        mode,
       ),
   );
   const brandMedia =
@@ -593,8 +594,10 @@ export async function apply(ctx: Context, config: Configuration) {
         assemblyReadSignal: turnContext.assemblyReadSignal,
         preparedBrandMedia: (context) =>
           turnContext.prepFor(context)?.brandMediaGrant ?? undefined,
-        preparedVocational: (context) =>
-          turnContext.prepFor(context)?.sessionBinding.vocational,
+        preparedVocational: (context) => {
+          const prep = turnContext.prepFor(context);
+          if (prep) return prep.sessionBinding.vocational ?? 'projection';
+        },
       }),
       readToolTurn(id) {
         const agent = ctx.agents.get(id as SessionId);

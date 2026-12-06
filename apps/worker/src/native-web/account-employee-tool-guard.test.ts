@@ -145,6 +145,7 @@ it('bounds optional vocational assembly while keeping the caller live', async ()
           },
           current: new AsyncLocalStorage(),
           lifetime: caller.signal,
+          preparedVocational: () => 'projection',
           vocational: {
             refresh,
             definition: () => undefined,

@@ -24,11 +24,15 @@ const reverseWriteArgs = z.strictObject({
 export const AccountGuestReadSessionRequestSchema = z.strictObject({
   command: z.literal('read-session'),
   generation: z.uuid(),
-  args: z.strictObject({
-    id: nativeId,
-    peers: z.array(z.uuid()).optional(),
-    vocational: z.literal(true).optional(),
-  }),
+  args: z
+    .strictObject({
+      id: nativeId,
+      peers: z.array(z.uuid()).optional(),
+      vocational: z
+        .union([z.literal(true), z.literal('projection')])
+        .optional(),
+    })
+    .refine(({ peers, vocational }) => vocational !== 'projection' || !peers),
 });
 const brandMediaOptionalToolFields = new Set([
   'articleId',

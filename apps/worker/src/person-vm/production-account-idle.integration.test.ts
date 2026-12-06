@@ -571,7 +571,7 @@ suite('production account idle ownership', () => {
           beforeDispatch?: () => Promise<unknown>,
           status = 200,
           model = false,
-          vocational = false,
+          vocational: boolean | 'projection' = false,
           peers?: readonly string[],
         ): Promise<unknown> => {
           const request = new IncomingMessage(new Socket());
@@ -1063,6 +1063,33 @@ suite('production account idle ownership', () => {
             catalog.resolve();
             catalogRead.mockRestore();
           }
+          const skippedBrand = vi.spyOn(
+            accountBrandMediaGrants,
+            'readGuestBrandMediaGrant',
+          );
+          const skippedCatalog = vi.spyOn(
+            accountSessions,
+            'prepareAccountGuestVocationalRead',
+          );
+          try {
+            const prep = await guestRead(
+              'read-turn-prep',
+              AbortSignal.timeout(3_000),
+              () => delay(1_300),
+              200,
+              true,
+            );
+            expect(prep).toMatchObject({
+              sessionBinding: { binding: root },
+              modelRoute: null,
+            });
+            expect(prep).not.toHaveProperty('sessionBinding.vocational');
+            expect(skippedBrand).not.toHaveBeenCalled();
+            expect(skippedCatalog).not.toHaveBeenCalled();
+          } finally {
+            skippedCatalog.mockRestore();
+            skippedBrand.mockRestore();
+          }
           for (const [relation, holdMs] of [
             ['allrice_employee_versions', 750],
             ['allrice_d_entry_employee_presets', 1_150],
@@ -1149,6 +1176,93 @@ suite('production account idle ownership', () => {
             expect(peerReads).toBe(1);
           } finally {
             peers.mockRestore();
+          }
+          const admitted = deferred();
+          const dispatch = deferred();
+          const preselection = vi.spyOn(
+            accountModelSelection,
+            'readAccountModelForGuest',
+          );
+          const selecting = guestRead(
+            'read-turn-dispatch',
+            AbortSignal.timeout(3_000),
+            async () => {
+              admitted.resolve();
+              await dispatch.promise;
+            },
+            200,
+            true,
+          );
+          void selecting.catch(admitted.reject);
+          try {
+            await admitted.promise;
+            await underReadLock(async (blocked, release) => {
+              dispatch.resolve();
+              await blockedBackend(
+                blocked,
+                'Host proof before selecting a model',
+              );
+              await delay(750);
+              expect(preselection).not.toHaveBeenCalled();
+              release();
+              await expect(selecting).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+                modelRoute: null,
+              });
+              expect(preselection).toHaveBeenCalledOnce();
+            }, 'allrice_d_entry_account_hosts');
+          } finally {
+            dispatch.resolve();
+            await selecting.catch(() => {});
+            preselection.mockRestore();
+          }
+          const shortRead = trusted.shortRead!;
+          const choose = accountModelSelection.readAccountModelForGuest;
+          const selectingRevoked = vi
+            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .mockImplementationOnce(async (...args) => {
+              const route = await choose(...args);
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              return route;
+            });
+          const finishRevoked = vi
+            .spyOn(trusted, 'shortRead')
+            .mockImplementation(async (active, read, options) => {
+              if (!options?.publication)
+                return shortRead(active, read, options);
+              try {
+                return await shortRead(active, read, options);
+              } catch (error) {
+                expect(error).toMatchObject({ code: 'authorization_denied' });
+                // The authority really failed in PostgreSQL. Model a deadline
+                // beating that error back through the driver's rollback.
+                await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+                throw new DOMException(
+                  'Rollback crossed deadline',
+                  'TimeoutError',
+                );
+              }
+            });
+          try {
+            await expect(
+              guestRead(
+                'read-turn-dispatch',
+                AbortSignal.timeout(3_000),
+                undefined,
+                200,
+                true,
+              ),
+            ).rejects.toMatchObject({ code: 'DENIED' });
+            expect(selectingRevoked).toHaveBeenCalledOnce();
+            expect(
+              finishRevoked.mock.calls.filter(
+                ([, , options]) => options?.publication,
+              ),
+            ).toHaveLength(1);
+          } finally {
+            finishRevoked.mockRestore();
+            selectingRevoked.mockRestore();
+            await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
           }
           for (const command of [
             'read-model',
@@ -1434,6 +1548,7 @@ suite('production account idle ownership', () => {
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
             ['read-model', 'allrice_d_entry_account_model_selections'],
             ['read-session', 'allrice_d_entry_a2_revocation_freezes'],
+            ['read-session', 'allrice_personal_skill_bindings'],
             ['read-turn-prep', 'allrice_audit_events'],
             ['read-turn-prep', 'allrice_personal_skill_bindings'],
           ] as const) {
@@ -1472,6 +1587,9 @@ suite('production account idle ownership', () => {
                       undefined,
                       200,
                       relation === 'allrice_d_entry_account_model_selections',
+                      command === 'read-session' &&
+                        relation === 'allrice_personal_skill_bindings' &&
+                        'projection',
                     );
               const pending = reading.catch((error: unknown) => error);
               try {

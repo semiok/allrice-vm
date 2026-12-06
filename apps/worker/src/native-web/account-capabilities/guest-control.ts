@@ -497,7 +497,7 @@ export async function readAccountGuestSessionBinding(
   id: string,
   signal: AbortSignal,
   peers?: readonly string[],
-  vocational?: true,
+  vocational?: true | 'projection',
 ) {
   // Periodic A2 reads must release their listeners on the Guest lifetime.
   signal.throwIfAborted();
@@ -581,6 +581,7 @@ export async function readAccountGuestVocationalTools(
   id: string,
   signal: AbortSignal,
   assertBinding?: (binding: DEntryEmployeeSessionBinding) => void,
+  mode?: 'projection',
 ) {
   const session = await readAccountGuestSessionBinding(
     config,
@@ -588,7 +589,7 @@ export async function readAccountGuestVocationalTools(
     id,
     signal,
     undefined,
-    true,
+    mode ?? true,
   );
   if (!session || session.binding.parentNativeSessionId !== null)
     throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');

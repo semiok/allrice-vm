@@ -49,18 +49,22 @@ export async function probeAccountTurnBinding<T>(
 
 const projectionUnavailable = Symbol('turn projection unavailable');
 const vocationalNotNeeded = Symbol('vocational tools unused');
-// Preserve the existing independent readers when a projection cannot finish
-// promptly. Optional scope must not consume the model selection's deadline.
+// Charge optional preparation from receipt, including authority and A2
+// checks, so late admission cannot add another projection budget.
 const optionalTurnProjectionMs = 1_200;
 async function optionalProjection<T>(
   signal: AbortSignal,
+  until: number,
   read: (checking: AbortSignal) => Promise<T>,
 ): Promise<T | typeof projectionUnavailable> {
+  signal.throwIfAborted();
+  const timeoutMs = Math.ceil(until - performance.now());
+  if (timeoutMs <= 0) return projectionUnavailable;
   try {
     return await withLinkedAbortSignal(
       [signal],
       (checking) => waitForDEntryAccountRead(read(checking), checking),
-      { timeoutMs: optionalTurnProjectionMs },
+      { timeoutMs },
     );
   } catch {
     signal.throwIfAborted();
@@ -118,6 +122,7 @@ export function readAccountTurnContext(
   requestId: string,
   signal: AbortSignal,
   verifyModelRetry: (signal: AbortSignal) => Promise<void>,
+  receivedAt = performance.now(),
 ) {
   if (
     binding.nativeSessionId !== body.args.id ||
@@ -153,8 +158,10 @@ export function readAccountTurnContext(
       }
 
       const stopVocational = new AbortController();
+      const optionalUntil = receivedAt + optionalTurnProjectionMs;
       const vocation = optionalProjection(
         AbortSignal.any([active, stopVocational.signal]),
+        optionalUntil,
         (checking) =>
           readPreparedVocational(binding, adapter, requestId, checking),
       ).catch((error: unknown) => {
@@ -162,7 +169,7 @@ export function readAccountTurnContext(
         return projectionUnavailable;
       });
       const brand = body.args.brandMedia
-        ? optionalProjection(active, (checking) =>
+        ? optionalProjection(active, optionalUntil, (checking) =>
             withDatabaseShortRead(checking, (tx) =>
               readGuestBrandMediaGrant(tx, binding),
             ),

@@ -202,8 +202,8 @@ export async function readAccountGuestSession(
         )
       : undefined);
   // Standalone disclosure and multi-employee authorization keep their own
-  // SQL budget. The binding probe only needs the current session.
-  if (request.vocational || request.peers?.length)
+  // SQL budget. The optional projection fallback uses cancellable SQL.
+  if (request.vocational === true || request.peers?.length)
     return getDatabase().begin((tx) => read(tx, catalog));
   return withDatabaseShortRead(signal, (tx) => read(tx, catalog));
 }
