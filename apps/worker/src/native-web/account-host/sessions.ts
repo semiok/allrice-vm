@@ -202,10 +202,11 @@ export async function readAccountGuestSession(
         )
       : undefined);
   // Standalone disclosure and multi-employee authorization keep their own
-  // SQL budget. The optional projection fallback uses cancellable SQL.
+  // SQL budget. The cancellable read must use the same account database.
+  const db = getDatabase();
   if (request.vocational === true || request.peers?.length)
-    return getDatabase().begin((tx) => read(tx, catalog));
-  return withDatabaseShortRead(signal, (tx) => read(tx, catalog));
+    return db.begin((tx) => read(tx, catalog));
+  return withDatabaseShortRead(signal, (tx) => read(tx, catalog), db);
 }
 
 export async function readAccountGuestVocational(
