@@ -61,6 +61,7 @@ import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
 import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
 import { createAccountHostNative } from '../native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../native-web/account-host/reverse-envelope.js';
+import { currentOrigin } from '../native-web/account-host/sessions.js';
 import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
   AccountHostInput,
@@ -739,6 +740,13 @@ suite('production account idle ownership', () => {
           }, relation);
         }
 
+        const turnOrigin = await currentOrigin(
+          entry,
+          root.nativeSessionId,
+          signal,
+        );
+        if (!turnOrigin)
+          throw Error('Missing bound root for cancellation checks');
         const previousAdapter = entry.adapter;
         entry.adapter = {
           origin: 'http://127.0.0.1',
@@ -777,7 +785,7 @@ suite('production account idle ownership', () => {
                 relation === 'allrice_audit_events'
                   ? readAccountTurnContext(
                       entry,
-                      root,
+                      turnOrigin.binding,
                       {
                         command: 'read-turn-prep',
                         generation: host.generation,
