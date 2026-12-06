@@ -81,6 +81,7 @@ function inputWitness(messages) {
 }
 
 const socketWriters = new WeakMap();
+const tlsReady = new WeakMap();
 const providerCalls = new Map();
 const now = () => Number(process.hrtime.bigint()) / 1_000_000;
 const trace = Symbol.for('allrice.bench-42.trace');
@@ -89,6 +90,46 @@ const record = (event) => {
   if (worker) worker.wire(event);
   else
     appendFileSync(config.log, JSON.stringify(event) + '\n', { mode: 0o600 });
+};
+channel('undici:client:connected').subscribe(({ connectParams, socket }) => {
+  if (
+    connectParams.protocol === target.protocol &&
+    connectParams.hostname === target.hostname &&
+    connectParams.port === target.port
+  )
+    tlsReady.set(socket, {
+      atMonoMs: now(),
+      peerKey: createHash('sha256')
+        .update(target.port + ':' + socket.localPort)
+        .digest('hex')
+        .slice(0, 24),
+    });
+});
+function socketEvidence(socket, wire) {
+  const connected = tlsReady.get(socket);
+  if (!connected) return undefined;
+  if (connected.wire !== wire) {
+    connected.clientReused = connected.wire !== undefined;
+    connected.wire = wire;
+  }
+  return {
+    peerKey: connected.peerKey,
+    tlsReadyMonoMs: connected.atMonoMs,
+    clientReused: connected.clientReused,
+  };
+}
+globalThis[Symbol.for('allrice.bench-42.owned-socket')] = (attempt, socket) => {
+  const identity =
+    attempt && !attempt.ambiguous && providerCalls.get(attempt.wire);
+  if (!identity || !socket) return;
+  const evidence = socketEvidence(socket, identity.wire);
+  if (evidence)
+    record({
+      stage: 'provider.socket_bound',
+      ...identity,
+      ...evidence,
+      atMonoMs: now(),
+    });
 };
 channel('undici:client:sendHeaders').subscribe(
   ({ request, headers, socket }) => {
@@ -119,7 +160,13 @@ channel('undici:client:sendHeaders').subscribe(
         return written;
       };
     }
-    writer.pending = { wire, trace, nativeCallKey: providerCalls.get(wire) };
+    writer.pending = providerCalls.get(wire) ?? { wire, trace };
+    record({
+      stage: 'provider.headers_ready',
+      ...writer.pending,
+      ...socketEvidence(socket, wire),
+      atMonoMs: now(),
+    });
   },
 );
 
@@ -131,9 +178,13 @@ globalThis.fetch = (input, options) => {
     const messages = inputScope.getStore();
     const trace = inputTrace(messages);
     const wire = randomUUID().replaceAll('-', '');
-    const nativeCallKey =
-      globalThis[Symbol.for('allrice.bench-42.trace')]?.nativeCallKey();
-    const identity = { wire, trace, nativeCallKey };
+    const worker = globalThis[Symbol.for('allrice.bench-42.trace')];
+    const identity = {
+      wire,
+      trace,
+      nativeCallKey: worker?.nativeCallKey(),
+      wireAttemptId: worker?.bindProviderWire(wire),
+    };
     record({ stage: 'provider.fetch_started', ...identity, atMonoMs: now() });
     let sourceHeader;
     try {
@@ -156,7 +207,7 @@ globalThis.fetch = (input, options) => {
     headers.delete('x-bench-trace');
     if (trace) headers.set('x-bench-trace', trace);
     // Keep the SDK's string/byte body unboxed so Undici keeps its real length.
-    if (nativeCallKey) providerCalls.set(wire, nativeCallKey);
+    if (worker) providerCalls.set(wire, identity);
     const response = fetch(new URL(url.pathname, target), {
       ...(original
         ? {

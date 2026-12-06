@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import {
   batches,
   BenchError,
@@ -26,7 +27,11 @@ import {
 } from './bench-42-provider-fixture.ts';
 import { connectionWindow, dispatchClaim } from './postgres.ts';
 import { joinRestart, restartJournal } from './owner.ts';
-import { heartbeatOverdue, watchdogDatabase } from './fixtures/m1-owner.mjs';
+import {
+  heartbeatOverdue,
+  shutdownProbeSummary,
+  watchdogDatabase,
+} from './fixtures/m1-owner.mjs';
 import {
   concurrentScheduleReads,
   firstScheduleList,
@@ -44,6 +49,8 @@ import {
   segmentedTraces,
   traceSummary,
 } from './trace-report.ts';
+import type { WireEvent } from './trace-report.ts';
+import { a4WriterSource } from './trace-probe.mjs';
 
 const args = [
   '--person-vm-template',
@@ -53,6 +60,145 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+it('attributes shutdown to the exact refusal and leaves interrupted probes unconfirmed', () => {
+  const runId = 'a'.repeat(32);
+  const workerPid = 42;
+  const event = (
+    atMonoMs: number,
+    step: string,
+    phase: string,
+    checkId = 1,
+    initiator = 'SIGTERM',
+  ) => ({
+    runId,
+    workerPid,
+    atMonoMs,
+    step,
+    phase,
+    checkId,
+    initiator,
+    stopAttemptKey: String(checkId).repeat(24),
+  });
+  const checks = [
+    event(100, 'shutdown-precheck', 'start'),
+    { ...event(110, 'owned-vm-shutdown-check', 'start'), stepId: 3 },
+    {
+      ...event(120, 'vm-drain-proof-missing', 'decision'),
+      nativeState: 'running',
+    },
+    { ...event(130, 'owned-vm-shutdown-check', 'error'), stepId: 3 },
+    { ...event(140, 'shutdown-precheck', 'error'), code: 'ACTIVITY_UNKNOWN' },
+  ];
+  const raw = (rows: typeof checks) =>
+    rows.map((row) => JSON.stringify(row) + '\n').join('');
+  expect(shutdownProbeSummary(raw(checks), runId, workerPid, 90)).toMatchObject(
+    {
+      state: 'observed',
+      code: 'ACTIVITY_UNKNOWN',
+      elapsedMs: 40,
+      lastStep: 'vm-drain-proof-missing',
+      nativeState: 'running',
+    },
+  );
+  expect(
+    shutdownProbeSummary(
+      raw([
+        ...checks,
+        event(190, 'shutdown-precheck', 'start', 3, 'SIGINT'),
+        event(200, 'shutdown-precheck', 'start', 2),
+        { ...event(210, 'committed-wake-2', 'start', 2), stepId: 4 },
+      ]),
+      runId,
+      workerPid,
+      150,
+    ),
+  ).toMatchObject({
+    state: 'unconfirmed',
+    checks: 1,
+    lastStep: 'committed-wake-2',
+  });
+  expect(shutdownProbeSummary(raw(checks), runId, workerPid, 150)).toEqual({
+    state: 'unconfirmed',
+    checks: 0,
+  });
+  expect(shutdownProbeSummary(raw(checks), runId, 43, 90)).toEqual({
+    state: 'invalid',
+  });
+});
+
+it('attributes the split A4 writer queue without adding cancellation to its settlement lane', async () => {
+  const input = { host: { instanceId: 'host' } };
+  const stop = new AbortController();
+  const source = `
+    (input, lifetime) => {
+      const dispatcher = { finish: (task) => task.requestId };
+      let writes = Promise.resolve();
+      function commit(operation) {
+        const current = writes.then(operation);
+        writes = current.then(() => {}, () => {});
+        return current;
+      }
+      function write(operation) {
+        return commit(() => {
+          lifetime.throwIfAborted();
+          return operation();
+        });
+      }
+      const launch = (offer) => Promise.resolve().then(offer);
+      return { commit, launch, finish: (...args) => write(() => dispatcher.finish(...args)) };
+    }
+  `;
+  const starts: unknown[] = [];
+  const detached: string[] = [];
+  const trace = {
+    a4Enqueued: (host: string, kind: string, requestId: string) => ({
+      host,
+      kind,
+      requestId,
+    }),
+    a4Run(
+      mark: unknown,
+      signal: AbortSignal | undefined,
+      operation: () => unknown,
+    ) {
+      signal?.throwIfAborted();
+      starts.push(mark);
+      return operation();
+    },
+    withoutA4Writer(offer: () => unknown) {
+      detached.push('offer');
+      return offer();
+    },
+  };
+  const create = runInNewContext(a4WriterSource(source), {
+    [Symbol.for('allrice.bench-42.trace')]: trace,
+  });
+  const worker = create(input, stop.signal);
+  const hold = Promise.withResolvers<void>();
+  const pending = worker.commit(() => hold.promise, 'observation', 'first');
+  const second = worker.finish({ requestId: 'second' });
+  void second.catch(() => {});
+  await Promise.resolve();
+  expect(starts).toEqual([
+    { host: 'host', kind: 'observation', requestId: 'first' },
+  ]);
+  stop.abort(new Error('test cancellation'));
+  const settlement = worker.commit(
+    () => worker.launch(() => 'settled'),
+    'offer-failed',
+    'third',
+  );
+  hold.resolve();
+  await pending;
+  await expect(second).rejects.toBe(stop.signal.reason);
+  await expect(settlement).resolves.toBe('settled');
+  expect(starts).toEqual([
+    { host: 'host', kind: 'observation', requestId: 'first' },
+    { host: 'host', kind: 'offer-failed', requestId: 'third' },
+  ]);
+  expect(detached).toEqual(['offer']);
+});
 
 it('takes one watchdog capture per expired heartbeat and accepts only the run database', () => {
   expect(heartbeatOverdue(undefined, 9000, undefined)).toBe(false);
@@ -736,14 +882,14 @@ it('counts physical provider connections even when TLS or request admission fail
         id: 2,
         openedMonoMs: 2,
         closedMonoMs: 7,
-        tls: { alpn: 'http/1.1', resumed: false },
+        tls: { alpn: 'http/1.1', resumed: false, readyMonoMs: 3 },
         requests: 0,
       },
       {
         id: 3,
         openedMonoMs: 3,
         closedMonoMs: 9,
-        tls: { alpn: 'http/1.1', resumed: true },
+        tls: { alpn: 'http/1.1', resumed: true, readyMonoMs: 4 },
         requests: 2,
         engine: 'allrice',
       },
@@ -1211,6 +1357,8 @@ it('attributes observed SQL by physical connection even when a backend PID is re
         workerPid: 1,
         connectionId: 2,
         backendPid: 7,
+        shortReadId: 3,
+        shortReadTransactionId: 8,
       },
       {
         stage: 'pg.short_read_acquire',
@@ -1219,7 +1367,45 @@ it('attributes observed SQL by physical connection even when a backend PID is re
         startedMonoMs: 149,
         queued: true,
         outcome: 'ok',
+        shortReadId: 3,
+        sessionKey: 'known-session',
+        callerStack: ['apps/worker/dist/native-web/example.js:20:5'],
       },
+      {
+        stage: 'pg.short_read_acquire',
+        atMonoMs: 165,
+        workerPid: 1,
+        startedMonoMs: 164,
+        queued: false,
+        outcome: 'queue-full',
+        shortReadId: 4,
+        a4WriteId: 6,
+        requestKey: 'known-request',
+        callerStack: [],
+      },
+      {
+        stage: 'pg.sql_ready',
+        atMonoMs: 168,
+        workerPid: 2,
+        shortReadId: 3,
+        shortReadTransactionId: 8,
+      },
+      {
+        stage: 'pg.short_read_acquire',
+        atMonoMs: 169,
+        workerPid: 1,
+        shortReadId: 5,
+        outcome: 'ok',
+        referenceAttemptKey: 'multiple-requests',
+        sessionKey: 'known-session',
+      },
+      ...['request-one', 'request-two'].map((requestKey) => ({
+        stage: 'worker.native_call_bound',
+        atMonoMs: 170,
+        workerPid: 1,
+        referenceAttemptKey: 'multiple-requests',
+        requestKey,
+      })),
       { stage: 'pg.short_read_retire', atMonoMs: 171, workerPid: 1 },
     ],
     [
@@ -1254,7 +1440,31 @@ it('attributes observed SQL by physical connection even when a backend PID is re
       },
       { purpose: 'short-read-pool', opened: 1, closed: 0, singleSql: 0 },
     ],
-    shortRead: { acquired: 1, queued: 1, retired: 1, waitMs: { p50: 11 } },
+    shortRead: {
+      attempts: 3,
+      acquired: 2,
+      queued: 1,
+      rejected: 1,
+      retired: 1,
+      waitMs: { p50: 11 },
+      withReadIdentity: 3,
+      withIdentityInQueue: 1,
+      withRequestScope: 1,
+      ambiguousRequestScope: 1,
+      withoutRequestInSession: 1,
+      withA4Writer: 1,
+      observedTransactions: 2,
+      sampledCallers: 2,
+      resolvedCallers: 1,
+      topCallers: [
+        {
+          caller: 'apps/worker/dist/native-web/example.js:20:5',
+          sampled: 1,
+          queued: 1,
+          rejected: 0,
+        },
+      ],
+    },
   });
 });
 
@@ -1452,6 +1662,213 @@ it('joins reference headers by attempt and Guest nonce digest, including before 
   expect(() =>
     guestEvents('{"stage":"guest.reference_send","atGuestMonoMs":1}\n'),
   ).toThrow('guest-trace-invalid');
+});
+
+it('joins A4 and first-write authorization by exact identity and counts TLS setup once', () => {
+  const sample = run('allrice', 0, 60);
+  sample.sessionKey = 'shared-session';
+  const provider = sample.provider[0]!;
+  provider.tcpAcceptedMonoMs = 33;
+  provider.tlsReadyMonoMs = 42;
+  const attempt = {
+    nativeCallKey: 'call',
+    wireAttemptId: 5,
+    referenceAttemptKey: 'bound-attempt',
+  };
+  const headers = {
+    stage: 'provider.headers_ready',
+    atMonoMs: 40,
+    tlsReadyMonoMs: 38,
+    clientReused: false,
+  };
+  const wire: WireEvent[] = [
+    { stage: 'provider.fetch_started', atMonoMs: 30 },
+    headers,
+    { stage: 'provider.first_body_write', atMonoMs: 60 },
+  ].map((event) => ({
+    ...event,
+    engine: sample.engine,
+    trace: sample.trace,
+    wire: provider.wire,
+    ...attempt,
+  }));
+  const requestKey = sample.requestKey;
+  const write = {
+    a4WriteId: 2,
+    enqueuedMonoMs: 1,
+    atMonoMs: 10,
+    stage: 'a4.write_started',
+  };
+  const authorize = (
+    authorizationId: number,
+    phase: string,
+    atMonoMs: number,
+  ) => ({
+    ...attempt,
+    authorizationId,
+    stage: 'gateway.first_write_authorization',
+    wire: provider.wire,
+    phase,
+    atMonoMs,
+  });
+  const worker = [
+    write,
+    { ...write, stage: 'a4.write_task', requestKey },
+    { ...write, a4WriteId: 3, stage: 'a4.write_task', requestKey: 'other' },
+    { ...write, a4WriteId: 4, kind: 'observation', requestKey, atMonoMs: 15 },
+    { ...write, a4WriteId: 5, kind: 'finish', requestKey, atMonoMs: 85 },
+    {
+      stage: 'pg.sql_ready',
+      atMonoMs: 18,
+      referenceAttemptKey: attempt.referenceAttemptKey,
+      sessionKey: sample.sessionKey,
+      shortReadId: 2,
+      shortReadTransactionId: 3,
+    },
+    {
+      stage: 'pg.sql_ready',
+      atMonoMs: 19,
+      referenceAttemptKey: 'separate-attempt',
+      sessionKey: sample.sessionKey,
+      shortReadId: 3,
+      shortReadTransactionId: 4,
+    },
+    {
+      stage: 'pg.short_read_acquire',
+      atMonoMs: 19.5,
+      referenceAttemptKey: 'sibling-attempt',
+      sessionKey: sample.sessionKey,
+      shortReadId: 4,
+    },
+    {
+      stage: 'worker.native_call_bound',
+      atMonoMs: 20,
+      referenceAttemptKey: 'sibling-attempt',
+      requestKey: 'other-request',
+      nativeCallKey: 'sibling-call',
+    },
+    {
+      stage: 'worker.native_call_bound',
+      atMonoMs: 20.5,
+      referenceAttemptKey: 'sibling-attempt',
+      requestKey: 'another-request',
+      nativeCallKey: 'different-call',
+    },
+    { stage: 'worker.native_call_bound', requestKey, atMonoMs: 20, ...attempt },
+    { stage: 'worker.reference_issued', requestKey, atMonoMs: 25, ...attempt },
+    authorize(1, 'start', 41),
+    { ...authorize(1, 'error', 46), code: 'LEASE_CONFLICT' },
+    authorize(2, 'start', 51),
+    authorize(2, 'release', 59),
+    authorize(2, 'guard', 62),
+    authorize(2, 'end', 65),
+    { ...authorize(1, 'end', 54), wireAttemptId: 8 },
+  ].map((row) => ({ ...row, workerPid: 7 }));
+  const read = (wireEvents = wire, workerEvents = worker) =>
+    segmentedTraces(
+      [sample],
+      wireEvents,
+      [...workerEvents, { ...write, workerPid: 8, atMonoMs: 99 }],
+      [],
+      [],
+      new Map(),
+    ).rows[0];
+  expect(read()).toMatchObject({
+    a4WriterWait: [
+      { a4WriteId: 2, workerPid: 7, waitMs: 9 },
+      { a4WriteId: 4, kind: 'observation', waitMs: 14 },
+      { a4WriteId: 5, kind: 'finish', waitMs: 84 },
+    ],
+    postgres: {
+      shortReads: 1,
+      shortReadTransactions: 1,
+      shortReadsSessionOnly: 1,
+    },
+    timelines: [
+      {
+        socket: {
+          fetchToTcpMs: 3,
+          tcpToTlsMs: 9,
+          fetchToClientTlsMs: 8,
+          clientTlsToHeadersMs: 2,
+        },
+        firstWriteAuthorization: [
+          { outcome: 'error', durationMs: 5, code: 'LEASE_CONFLICT' },
+          {
+            outcome: 'end',
+            guardOutcome: 'passed',
+            durationMs: 14,
+            authorizationToReleaseMs: 8,
+            releaseToGuardMs: 3,
+            guardToSettlementMs: 3,
+          },
+        ],
+      },
+    ],
+  });
+  provider.reused = true;
+  wire[1] = { ...wire[1]!, clientReused: true };
+  const socket = read()?.timelines[0]?.socket;
+  expect(socket?.tcpAcceptedMonoMs).toBe(33);
+  expect(socket?.tcpToTlsMs).toBeUndefined();
+  expect(socket?.fetchToClientTlsMs).toBeUndefined();
+
+  const failedSettlement = worker.map((row) =>
+    row.stage === 'gateway.first_write_authorization' &&
+    'authorizationId' in row &&
+    row.authorizationId === 2 &&
+    row.phase === 'end'
+      ? { ...row, phase: 'error', code: 'LEASE_CONFLICT' }
+      : row,
+  );
+  expect(
+    read(wire, failedSettlement)?.timelines[0]?.firstWriteAuthorization[1],
+  ).toMatchObject({
+    guardOutcome: 'passed',
+    outcome: 'error',
+    guardToSettlementMs: 3,
+  });
+
+  sample.provider = [];
+  expect(
+    read(
+      [
+        wire[0]!,
+        {
+          ...wire[1]!,
+          stage: 'provider.socket_bound',
+          clientReused: false,
+          peerKey: 'test-peer',
+        },
+        { ...wire[2]!, stage: 'provider.fetch_rejected', atMonoMs: 70 },
+      ],
+      failedSettlement.map((row) =>
+        row.stage === 'gateway.first_write_authorization' &&
+        'authorizationId' in row &&
+        row.authorizationId === 2 &&
+        row.phase === 'guard'
+          ? { ...row, phase: 'guard-error', code: 'AUTHORIZATION_DENIED' }
+          : row,
+      ),
+    )?.timelines[0],
+  ).toMatchObject({
+    socket: {
+      clientReused: false,
+      clientTlsReadyMonoMs: 38,
+      fetchToClientTlsMs: 8,
+      peerKey: 'test-peer',
+    },
+    firstWriteAuthorization: [
+      { outcome: 'error' },
+      {
+        outcome: 'error',
+        guardOutcome: 'error',
+        guardCode: 'AUTHORIZATION_DENIED',
+        releasedMonoMs: 59,
+        endedMonoMs: 65,
+      },
+    ],
+  });
 });
 
 it('correlates failure and transfer by exact proofs when traces overlap in time', () => {
