@@ -2,8 +2,8 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { z as Zod } from 'zod';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 
-export const accountTurnBindingFallback = 'turn-binding-fallback';
-export const accountModelReadTimeoutMs = 3_000;
+export const accountTurnPrepFallback = 'turn-prep-fallback';
+export const accountTurnModelPhaseHeader = 'x-allrice-account-turn-model-phase';
 
 export function accountTurnContextCommands(z: typeof Zod) {
   const id = z.string().min(1).max(256);
@@ -57,8 +57,13 @@ export function accountTurnContextReceipts(z: typeof Zod) {
   });
   return {
     dispatch,
+    dispatchReply: z.union([
+      dispatch,
+      z.strictObject({ failure: z.enum(['denied', 'unavailable']) }),
+    ]),
     prep: dispatch.extend({
       brandMediaGrant: accountBrandMediaGrantReceipt(z).nullable(),
+      modelRoute: dispatch.shape.modelRoute.optional(),
     }),
   };
 }

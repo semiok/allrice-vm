@@ -609,7 +609,7 @@ suite('production account idle ownership', () => {
             expect(body).toHaveBeenCalledOnce();
             return status === 200
               ? JSON.parse(String(body.mock.calls[0]?.[0]))
-              : { status, retry: reply.getHeader('x-allrice-account-retry') };
+              : status;
           } finally {
             body.mockRestore();
             request.socket.destroy();
@@ -847,7 +847,7 @@ suite('production account idle ownership', () => {
               'read-turn-dispatch',
               AbortSignal.timeout(3_800),
               undefined,
-              503,
+              200,
               true,
             );
             void reading.catch(() => {});
@@ -856,10 +856,7 @@ suite('production account idle ownership', () => {
               'turn model route waiting on its own SQL lock',
             );
             // The model deadline answers while the relation remains locked.
-            await expect(reading).resolves.toEqual({
-              status: 503,
-              retry: undefined,
-            });
+            await expect(reading).resolves.toEqual({ failure: 'unavailable' });
           }, 'allrice_d_entry_account_model_selections');
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(
@@ -876,27 +873,41 @@ suite('production account idle ownership', () => {
                 'turn model route waiting before the Host job changes',
               );
               await setJob(randomUUID());
-              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+              await expect(reading).resolves.toEqual({ failure: 'denied' });
             } finally {
               release();
               await reading.catch(() => {});
               await setJob(jobId);
             }
           }, 'allrice_d_entry_account_model_selections');
-          await underReadLock(async (blocked) => {
+          await underReadLock(async (blocked, release) => {
             const reading = guestRead(
               'read-turn-dispatch',
               AbortSignal.timeout(4_000),
               undefined,
-              503,
+              200,
               true,
             );
             void reading.catch(() => {});
-            await blockedBackend(blocked, 'A2 waits before selecting a model');
-            await expect(reading).resolves.toEqual({
-              status: 503,
-              retry: 'turn-binding-fallback',
-            });
+            try {
+              for (let attempt = 0; attempt < 2; attempt++) {
+                await blockedBackend(
+                  blocked,
+                  'A2 waits before selecting a model',
+                );
+                await vi.waitFor(
+                  async () => expect(await blocked()).toHaveLength(0),
+                  { interval: 10 },
+                );
+              }
+              release();
+              await expect(reading).resolves.toMatchObject({
+                sessionBinding: { binding: root },
+              });
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
           }, 'allrice_d_entry_a2_revocation_freezes');
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(
@@ -913,7 +924,7 @@ suite('production account idle ownership', () => {
                 'model retry waits on its SQL lock',
               );
               await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
-              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+              await expect(reading).resolves.toEqual({ failure: 'denied' });
             } finally {
               release();
               await reading.catch(() => {});

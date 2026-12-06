@@ -73,7 +73,7 @@ import {
   type BrandMediaOrigin,
   type NativeHumanOrigin,
 } from './account-capabilities/guest-control.js';
-import { accountModelReadTimeoutMs } from './account-capabilities/turn-context-wire.js';
+import { accountModelReadTimeoutMs } from './account-capabilities/model-wire.js';
 import {
   nativeDelegationReceipt,
   nativeDelegationResult,

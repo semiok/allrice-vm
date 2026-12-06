@@ -16,7 +16,7 @@ import {
   accountVmShortReadPoolBusy,
   awaitAccountAuthorityRead,
 } from '../person-vm/model-authorization/authority-read.js';
-import { accountModelReadTimeoutMs } from './account-capabilities/turn-context-wire.js';
+import { accountModelReadTimeoutMs } from './account-capabilities/model-wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 
 const unpinned = { provider: '', model: '' };

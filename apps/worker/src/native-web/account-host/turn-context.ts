@@ -1,12 +1,11 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
-import {
-  DEntryA2WriteFrozenError,
-  isDEntryAccountReadConflict,
-  withDatabaseShortRead,
-} from '@allrice/database';
+import { withDatabaseShortRead } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
 import { accountAuthorityTemporarilyUnavailable } from '../../person-vm/model-authorization/authority-read.js';
-import { readAccountModelForGuest } from '../account-model-selection.js';
+import {
+  AccountModelReadTimeout,
+  readAccountModelForGuest,
+} from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
   prepareAccountGuestVocationalRead,
@@ -21,9 +20,9 @@ export type AccountTurnContextCommand = Extract<
   { command: 'read-turn-prep' | 'read-turn-dispatch' }
 >;
 
-export class AccountTurnBindingUnavailable extends Error {
+export class AccountTurnPrepUnavailable extends Error {
   constructor(cause: unknown) {
-    super('D_ENTRY_ACCOUNT_TURN_BINDING_UNAVAILABLE', { cause });
+    super('D_ENTRY_ACCOUNT_TURN_PREP_UNAVAILABLE', { cause });
   }
 }
 
@@ -93,13 +92,13 @@ async function readPreparedSession(
         };
       } catch (error) {
         active.throwIfAborted();
-        throw new AccountTurnBindingUnavailable(error);
+        throw new AccountTurnPrepUnavailable(error);
       }
     },
     undefined,
     { repeatableRead: true },
   ).catch((error: unknown): typeof projectionUnavailable => {
-    if (error instanceof AccountTurnBindingUnavailable)
+    if (error instanceof AccountTurnPrepUnavailable)
       return projectionUnavailable;
     throw error;
   });
@@ -138,22 +137,13 @@ export function readAccountTurnContext(
             )
           : null;
       if (body.command === 'read-turn-dispatch') {
-        // Resolve the current binding before starting a model lookup. A
-        // classified binding wait can use the old independently bounded
-        // model command, but a started lookup must not trigger that fallback.
+        // Binding has its own wait policy. Start the model phase only
+        // after the native session and current A2 scope are verified.
         const sessionBinding = await readTurnBinding(
           binding,
           requestId,
           active,
-        ).catch((error: unknown) => {
-          if (
-            body.args.model &&
-            (error instanceof DEntryA2WriteFrozenError ||
-              isDEntryAccountReadConflict(error))
-          )
-            throw new AccountTurnBindingUnavailable(error);
-          throw error;
-        });
+        );
         const modelRoute = await readModel(async (signal) => {
           await verifyModelRetry(signal);
           await readTurnBinding(binding, requestId, signal);
@@ -169,11 +159,19 @@ export function readAccountTurnContext(
           (error: unknown) => {
             active.throwIfAborted();
             if (accountAuthorityTemporarilyUnavailable(error))
-              throw new AccountTurnBindingUnavailable(error);
+              throw new AccountTurnPrepUnavailable(error);
             throw error;
           },
         ),
-        readModel(),
+        Promise.resolve(readModel()).catch((error: unknown) => {
+          active.throwIfAborted();
+          if (
+            error instanceof AccountModelReadTimeout ||
+            accountAuthorityTemporarilyUnavailable(error)
+          )
+            return undefined;
+          throw error;
+        }),
         body.args.brandMedia
           ? optionalProjection(active, () =>
               withDatabaseShortRead(active, (tx) =>

@@ -62,6 +62,7 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/team-lease-wire.js',
     'account-capabilities/team-lease.js',
     'account-capabilities/tool-disclosure.js',
+    'account-capabilities/model-wire.js',
     'account-capabilities/turn-context-wire.js',
     'account-capabilities/turn-context.js',
     'account-employee-tool-guard.js',

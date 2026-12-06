@@ -22,11 +22,12 @@ import {
   DEntryDelegationToolName,
 } from '../account-delegation-wire.js';
 import { nativeDelegationIssuer } from './native-proof.js';
+import { accountModelReadTimeoutMs } from './model-wire.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import {
   accountTurnContextReceipts,
-  accountModelReadTimeoutMs,
-  accountTurnBindingFallback,
+  accountTurnModelPhaseHeader,
+  accountTurnPrepFallback,
 } from './turn-context-wire.js';
 import {
   accountTeamResultMeta,
@@ -102,27 +103,14 @@ export function createAccountGuestTurnReader(
     caller: AbortSignal,
     schema: Zod.ZodType<T>,
   ) {
-    // One budget covers retries and receipt decoding when this Guest uses
-    // dynamic model selection. Only a known pre-model binding wait can
-    // return to the separately budgeted legacy read.
-    const expiresAt = model
-      ? performance.now() + accountModelReadTimeoutMs
-      : Number.POSITIVE_INFINITY;
-    const active = model
-      ? AbortSignal.any([
-          caller,
-          AbortSignal.timeout(accountModelReadTimeoutMs),
-        ])
+    const dynamicDispatch = model && command === 'read-turn-dispatch';
+    const deadline = dynamicDispatch ? new AbortController() : undefined;
+    const active = deadline
+      ? AbortSignal.any([caller, deadline.signal])
       : caller;
-    const check = () => {
-      active.throwIfAborted();
-      if (performance.now() >= expiresAt)
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-    };
     let retried = false;
-    let interrupted = false;
     for (;;) {
-      check();
+      let modelPhase = false;
       try {
         const response = await postAccountGuestControl(
           config,
@@ -131,41 +119,62 @@ export function createAccountGuestTurnReader(
           active,
         );
         if (response.ok) {
-          const value = schema.parse(await response.json());
-          check();
-          return value;
+          modelPhase =
+            dynamicDispatch &&
+            response.headers.get(accountTurnModelPhaseHeader) === 'started';
+          const timer = modelPhase
+            ? setTimeout(
+                () =>
+                  deadline?.abort(Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE')),
+                accountModelReadTimeoutMs,
+              ).unref()
+            : undefined;
+          const expiresAt = modelPhase
+            ? performance.now() + accountModelReadTimeoutMs
+            : Number.POSITIVE_INFINITY;
+          try {
+            const value = schema.parse(await response.json());
+            active.throwIfAborted();
+            if (performance.now() >= expiresAt)
+              throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+            return value;
+          } finally {
+            clearTimeout(timer);
+          }
         }
         await response.body?.cancel().catch(() => {});
-        check();
+        active.throwIfAborted();
         if (isAccountGuestWriteFrozen(response)) {
           await waitForAccountGuestControlRetry(active);
           continue;
         }
         if (
+          command === 'read-turn-prep' &&
           response.status === 503 &&
-          (!model || !interrupted) &&
           response.headers.get('x-allrice-account-retry') ===
-            accountTurnBindingFallback
+            accountTurnPrepFallback
         )
           return undefined;
-        if (response.status === 502) {
+        if (response.status === 502 && !dynamicDispatch) {
           if (!retried) {
             retried = true;
             continue;
           }
-          // A retained Guest may be talking to an older Worker. A transport
-          // interruption could instead have interrupted a started model
-          // read, so it must not unlock a fresh selection budget.
-          if (!model || !interrupted) return undefined;
+          return undefined;
         }
         if (response.status >= 500)
           throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       } catch (error) {
-        check();
-        if (retried || !accountGuestReadTransportFailed(error)) throw error;
+        active.throwIfAborted();
+        if (
+          modelPhase ||
+          dynamicDispatch ||
+          retried ||
+          !accountGuestReadTransportFailed(error)
+        )
+          throw error;
         retried = true;
-        interrupted = true;
       }
     }
   }
@@ -173,8 +182,20 @@ export function createAccountGuestTurnReader(
     readPrep(id: string, active: AbortSignal, brandMedia: boolean) {
       return read('read-turn-prep', { id, brandMedia }, active, receipts.prep);
     },
-    readDispatch(id: string, active: AbortSignal) {
-      return read('read-turn-dispatch', { id }, active, receipts.dispatch);
+    async readDispatch(id: string, active: AbortSignal) {
+      const value = await read(
+        'read-turn-dispatch',
+        { id },
+        active,
+        receipts.dispatchReply,
+      );
+      if (value && 'failure' in value)
+        throw Error(
+          value.failure === 'denied'
+            ? 'D_ENTRY_ACCOUNT_GUEST_REVOKED'
+            : 'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
+        );
+      return value;
     },
   };
 }

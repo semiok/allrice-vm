@@ -1,5 +1,6 @@
 import { TeamTaskPluginConflict } from '@allrice/database/team-task-plugin';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
+import { EgressError } from '@allrice/egress-gateway';
 import { createHmac, randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
@@ -41,9 +42,11 @@ import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/aut
 import {
   AccountModelReadTimeout,
   createAccountModelReadBudget,
-  readAccountModelForGuest,
 } from '../account-model-selection.js';
-import { accountTurnBindingFallback } from '../account-capabilities/turn-context-wire.js';
+import {
+  accountTurnModelPhaseHeader,
+  accountTurnPrepFallback,
+} from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -66,7 +69,7 @@ import {
   type Entry,
 } from './state.js';
 import {
-  AccountTurnBindingUnavailable,
+  AccountTurnPrepUnavailable,
   readAccountTurnContext,
 } from './turn-context.js';
 import {
@@ -83,10 +86,6 @@ function sendAccountGuestWriteFrozen(response: ServerResponse) {
     .end();
 }
 
-function sendReadTimeout(response: ServerResponse) {
-  response.writeHead(503, { 'cache-control': 'no-store' }).end();
-}
-
 export function createAccountHostCapabilityHandler(
   input: AccountHostInput,
   {
@@ -96,7 +95,12 @@ export function createAccountHostCapabilityHandler(
   native: AccountHostNative,
   delegate: AccountHostDelegate,
 ): AccountHostCapabilityHandler {
-  const { assertExact, withAccountSessionAuthority, goalRuntime } = native;
+  const {
+    assertExact,
+    withAccountSessionAuthority,
+    goalRuntime,
+    modelForRoot,
+  } = native;
   const terminalRegistrationMs = 120_000;
   const terminalClockSkewMs = 30_000;
   function terminalAdmissions(entry: Entry) {
@@ -263,6 +267,21 @@ export function createAccountHostCapabilityHandler(
     ) {
       if (!origin) throw denied();
       using modelBudget = createAccountModelReadBudget();
+      const headers = {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+      };
+      const beginModel = () => {
+        if (modelBudget.started()) return;
+        modelBudget.start();
+        // This phase marker carries no scope or model data. It lets Guest
+        // receipt reading use the model deadline after the binding wait.
+        response.writeHead(200, {
+          ...headers,
+          [accountTurnModelPhaseHeader]: 'started',
+        });
+        response.flushHeaders();
+      };
       const value = await withLinkedAbortSignal(
         [active, modelBudget.signal],
         (caller) =>
@@ -282,50 +301,52 @@ export function createAccountHostCapabilityHandler(
                 assertExact(entry, modelSignal, true, job.jobId, {
                   shortRead: true,
                 }),
-              body.command === 'read-turn-dispatch'
-                ? modelBudget.start
-                : undefined,
+              body.command === 'read-turn-dispatch' ? beginModel : undefined,
             );
             // If delivery must retry, re-read the domain facts for that attempt.
             await assertCurrent();
             return projection;
           }),
       ).catch((error: unknown) => {
-        if (error instanceof AccountTurnBindingUnavailable) {
-          return modelBudget.started()
-            ? new AccountModelReadTimeout()
-            : accountTurnBindingFallback;
+        const failure = guestReadFailure(error);
+        if (modelBudget.started()) {
+          if (!(error instanceof AccountModelReadTimeout))
+            logGuestReadFailure('projection', error, active);
+          return {
+            failure:
+              failure instanceof EgressError && failure.code === 'DENIED'
+                ? 'denied'
+                : 'unavailable',
+          } as const;
         }
         if (error instanceof DEntryA2WriteFrozenError) return null;
-        if (error instanceof AccountModelReadTimeout) return error;
+        if (error instanceof AccountTurnPrepUnavailable)
+          return accountTurnPrepFallback;
         logGuestReadFailure('projection', error, active);
-        throw guestReadFailure(error);
+        throw failure;
       });
       entry.stop.signal.throwIfAborted();
       active.throwIfAborted();
       if (entries.get(personId) !== entry || entry.job !== job) throw denied();
-      if (value instanceof AccountModelReadTimeout || modelBudget.expired()) {
-        sendReadTimeout(response);
+      if (modelBudget.started() && modelBudget.expired()) {
+        response.end(JSON.stringify({ failure: 'unavailable' }));
         return;
       }
       if (!value) {
         sendAccountGuestWriteFrozen(response);
         return;
       }
-      if (value === accountTurnBindingFallback) {
+      if (value === accountTurnPrepFallback) {
         response
           .writeHead(503, {
-            'x-allrice-account-retry': accountTurnBindingFallback,
+            'x-allrice-account-retry': accountTurnPrepFallback,
             'cache-control': 'no-store',
           })
           .end();
         return;
       }
-      touchAccountToolGrants(entry, id);
-      response.writeHead(200, {
-        'content-type': 'application/json',
-        'cache-control': 'no-store',
-      });
+      if (!('failure' in value)) touchAccountToolGrants(entry, id);
+      if (!modelBudget.started()) response.writeHead(200, headers);
       response.end(JSON.stringify(value));
       return;
     }
@@ -788,13 +809,7 @@ export function createAccountHostCapabilityHandler(
         origin.binding.parentNativeSessionId !== value.parentNativeSessionId
       )
         throw denied();
-      const selected = await readAccountModelForGuest(
-        value,
-        entry.adapter,
-        checking,
-        (modelSignal) =>
-          assertExact(entry, modelSignal, true, job.jobId, { shortRead: true }),
-      );
+      const selected = await modelForRoot(entry, value);
       await verify(checking, true);
       checking.throwIfAborted();
       response.writeHead(200, { 'content-type': 'application/json' });
