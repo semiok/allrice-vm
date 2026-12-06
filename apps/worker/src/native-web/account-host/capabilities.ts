@@ -6,6 +6,7 @@ import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
 import {
   DEntryDelegationOriginSchema,
   DEntryEmployeeSessionBindingSchema,
+  sameDEntryEmployeeSessionTarget,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -52,6 +53,7 @@ import {
   type BrandMediaReadStage,
 } from './reverse-envelope.js';
 import {
+  currentOrigin,
   hasActiveDelegation,
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
