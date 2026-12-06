@@ -1,4 +1,4 @@
-import { Switch } from '@allrice/ui/workbench';
+import { Button, Switch } from '@allrice/ui/workbench';
 import { Checkbox } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   useId,
@@ -23,6 +23,7 @@ export type EmployeeBindingChange = {
   enabled: boolean;
   confirmed?: boolean;
 };
+export type EmployeeBindingReceipt = (id: string) => void;
 
 function useEmployeeChange() {
   const pending = useRef(false);
@@ -38,18 +39,21 @@ function useEmployeeChange() {
   async function save(
     ids: readonly string[],
     enabled: boolean,
-    apply: () => Promise<boolean>,
+    apply: (receipt: EmployeeBindingReceipt) => Promise<boolean>,
   ) {
     if (pending.current || !ids.length) return;
     pending.current = true;
     publish(ids, { enabled });
+    const unsettled = new Set(ids);
     let confirmed = false;
     try {
-      confirmed = await apply();
+      confirmed = await apply((id) => {
+        if (unsettled.delete(id)) publish([id], { enabled, confirmed: true });
+      });
     } catch {
       // An uncertain write stays on the last confirmed value until re-read.
     } finally {
-      publish(ids, { enabled, confirmed });
+      if (unsettled.size) publish([...unsettled], { enabled, confirmed });
       pending.current = false;
     }
   }
@@ -65,6 +69,7 @@ function ChangeStatus({
   label,
   checked,
   reading,
+  batchPending,
   unconfirmed,
 }: {
   change?: EmployeeBindingChange;
@@ -72,11 +77,18 @@ function ChangeStatus({
   label: string;
   checked: boolean;
   reading?: boolean;
+  batchPending?: boolean;
   unconfirmed?: boolean;
 }) {
-  let phase: 'pending' | 'done' | 'failed' | undefined;
+  let phase: 'pending' | 'saved' | 'done' | 'failed' | undefined;
   if (change) {
     if (
+      (batchPending || reading) &&
+      change.confirmed &&
+      change.enabled !== checked
+    )
+      phase = 'saved';
+    else if (
       change.confirmed === undefined ||
       (reading && (unconfirmed || change.enabled !== checked))
     )
@@ -87,7 +99,12 @@ function ChangeStatus({
   }
   const message =
     phase &&
-    { pending: '正在更新', done: '已更新', failed: '更新未确认' }[phase];
+    {
+      pending: '正在更新',
+      saved: '已保存',
+      done: '已更新',
+      failed: '更新未确认',
+    }[phase];
   return (
     <span
       id={id}
@@ -108,6 +125,8 @@ export function VocationalBindingSwitch({
   reading,
   unconfirmed,
   batchChange,
+  batchPending,
+  disableOnly,
   onDirectChange,
   onChange,
 }: {
@@ -117,12 +136,18 @@ export function VocationalBindingSwitch({
   reading?: boolean;
   unconfirmed?: boolean;
   batchChange?: EmployeeBindingChange;
+  batchPending?: boolean;
+  disableOnly?: boolean;
   onDirectChange?(): void;
   onChange(enabled: boolean): Promise<boolean>;
 }) {
   const { changes, save, saving } = useEmployeeChange();
   const statusId = useId();
   const change = batchChange ?? changes.get(label);
+  const update = (enabled: boolean) => {
+    onDirectChange?.();
+    void save([label], enabled, () => onChange(enabled));
+  };
   return (
     <span className={css.bindingControl}>
       <ChangeStatus
@@ -131,19 +156,31 @@ export function VocationalBindingSwitch({
         label={label}
         checked={checked}
         reading={reading}
+        batchPending={batchPending}
         unconfirmed={unconfirmed}
       />
-      <Switch
-        label={label}
-        checked={checked}
-        disabled={disabled || saving}
-        aria-busy={saving || undefined}
-        aria-describedby={statusId}
-        onCheckedChange={(enabled) => {
-          onDirectChange?.();
-          void save([label], enabled, () => onChange(enabled));
-        }}
-      />
+      {disableOnly ? (
+        checked && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={disabled || saving}
+            aria-describedby={statusId}
+            onClick={() => update(false)}
+          >
+            停用绑定
+          </Button>
+        )
+      ) : (
+        <Switch
+          label={label}
+          checked={checked}
+          disabled={disabled || saving}
+          aria-busy={saving || undefined}
+          aria-describedby={statusId}
+          onCheckedChange={update}
+        />
+      )}
     </span>
   );
 }
@@ -209,7 +246,11 @@ export function VocationalEmployeePicker({
   disabled?: boolean;
   bulkDisabled?: boolean;
   onChange?(ids: readonly string[], enabled: boolean): void;
-  commit?(ids: readonly string[], enabled: boolean): Promise<boolean>;
+  commit?(
+    ids: readonly string[],
+    enabled: boolean,
+    receipt: EmployeeBindingReceipt,
+  ): Promise<boolean>;
   flat?: boolean;
   available?: boolean;
   busy?: boolean;
@@ -221,7 +262,8 @@ export function VocationalEmployeePicker({
   if (!available && !changes.size) return null;
   function update(ids: readonly string[], enabled: boolean) {
     if (!available || disabled || busy || saving) return;
-    if (commit) void save(ids, enabled, () => commit(ids, enabled));
+    if (commit)
+      void save(ids, enabled, (receipt) => commit(ids, enabled, receipt));
     else onChange?.(ids, enabled);
   }
   return (
@@ -261,6 +303,7 @@ export function VocationalEmployeePicker({
                   label={label}
                   checked={checked}
                   reading={rowReading ?? reading}
+                  batchPending={saving || busy}
                   unconfirmed={rowUnconfirmed ?? (unconfirmed || locked)}
                 />
               )}

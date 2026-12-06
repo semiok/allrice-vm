@@ -823,6 +823,8 @@ export function bindEmployeeAccountWorkbench(
         error = undefined;
         const previous = activeRoot();
         const previousId = nativeSelection.selected();
+        let releaseComposer = () => {};
+        let restoringComposer = false;
         if (
           previousId &&
           previous?.target.nativeSessionId === previousId &&
@@ -835,12 +837,15 @@ export function bindEmployeeAccountWorkbench(
             if (!store.getSnapshot()) blocks.set(previousId, notice);
           };
           const off = store.subscribe(block);
+          releaseComposer = () => {
+            off();
+            if (store.getSnapshot() === notice)
+              blocks.set(previousId, undefined);
+          };
           signal.addEventListener(
             'abort',
             () => {
-              off();
-              if (store.getSnapshot() === notice)
-                blocks.set(previousId, undefined);
+              if (!restoringComposer) releaseComposer();
             },
             { once: true },
           );
@@ -857,16 +862,16 @@ export function bindEmployeeAccountWorkbench(
             return;
           }
           error = '暂时无法打开会话。';
-          current.abort();
           const retained =
             (source === 'history' || (source === 'user' && dispatched)) &&
             currentIntent() &&
             activeRoot();
+          restoringComposer = Boolean(retained);
+          current.abort();
           if (retained) {
             const { workspaceId, employeeInstanceId, threadId } =
               retained.target;
-            observeFocus(
-              retained,
+            const confirmation =
               source === 'history'
                 ? port.onSelectionCommitted?.(
                     { workspaceId, employeeInstanceId, threadId },
@@ -875,8 +880,18 @@ export function bindEmployeeAccountWorkbench(
                   )
                 : port.onSelectionFocused?.(retained.target, {
                     retainViewOnTemporaryFailure: true,
-                  }),
-            );
+                  });
+            observeFocus(retained, confirmation);
+            if (confirmation) {
+              const release = () => {
+                retained.signal.removeEventListener('abort', release);
+                releaseComposer();
+              };
+              retained.signal.addEventListener('abort', release, {
+                once: true,
+              });
+              void confirmation.then(release, release);
+            } else releaseComposer();
           }
           publish();
         };

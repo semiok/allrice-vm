@@ -475,6 +475,7 @@ export function useVocationalBrandMedia({
       label: name,
       checked: isEnabled(entries.get(id)),
       reading: readPending.has(id) || !entries.has(id),
+      unconfirmed: pendingChanges.get(id)?.attempted === true,
       disabled:
         readPending.has(id) ||
         pendingChanges.has(id) ||

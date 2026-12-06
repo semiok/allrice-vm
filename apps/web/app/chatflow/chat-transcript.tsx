@@ -82,6 +82,7 @@ import {
 interface ChatTranscriptProps {
   memoryScope?: string;
   memoryWrites?: MemoryWriteStore;
+  memoryAuthority?: import('../../lib/memory/employee-memory-drafts').EmployeeMemoryDraftDirectory;
   onOpenReference?: (reference: ReferenceDraft) => void;
   onOpenReferenceCitation?: (citation: ReadReferenceCitation) => void;
   messageImages?: MessageImageSource;
@@ -221,6 +222,7 @@ function ProcessMaterialPanels({
 export const ChatTranscript = memo(function ChatTranscript({
   memoryScope,
   memoryWrites,
+  memoryAuthority,
   onOpenReference,
   onOpenReferenceCitation,
   messageImages,
@@ -748,6 +750,8 @@ export const ChatTranscript = memo(function ChatTranscript({
                             workspaceId={workspaceId}
                             headers={tenantHeaders}
                             writes={memoryWrites}
+                            ownerSignal={memoryAuthority?.signal}
+                            onSignInRequired={memoryAuthority?.requireSignIn}
                             runId={message.runId}
                             refreshKey={memoryRevision}
                           />

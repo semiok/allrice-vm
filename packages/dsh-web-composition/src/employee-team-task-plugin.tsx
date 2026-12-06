@@ -305,6 +305,7 @@ function useManagedPlugin(
   const isTeam = plugin.id === teamTaskPlugin.id;
   const Icon = isTeam ? IconUsersOutlineRegular : IconAgentPresetOutlineRegular;
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
+  const unconfirmedChange = pendingChanges.get(pendingKey);
   return {
     id: plugin.id,
     title: plugin.name,
@@ -317,6 +318,12 @@ function useManagedPlugin(
       id,
       label: name,
       checked: view?.enabledEmployeeIds.includes(id) === true,
+      reading,
+      unconfirmed:
+        unconfirmedChange?.operation === 'configure' &&
+        unconfirmedChange.employeeChanges.some(
+          ({ employeeId }) => employeeId === id,
+        ),
       revision: view && !error && !reading ? String(view.revision) : undefined,
     })),
     saving: saving || entryOpening || inFlightChanges.has(pendingKey),

@@ -192,6 +192,13 @@ function Sidebar(props: Props) {
     () =>
       drafts.subscribeDrafts?.((change) => {
         if (
+          change.type === 'refresh' &&
+          selected &&
+          change.conflictId === selected.id &&
+          editing
+        )
+          setDraftConflict(true);
+        if (
           change.type === 'save-failed' &&
           editDraft.current === change.draft
         ) {
@@ -205,7 +212,7 @@ function Sidebar(props: Props) {
         )
           dismiss();
       }),
-    [drafts, dismiss],
+    [drafts, dismiss, editing, selected],
   );
   useLayoutEffect(() => {
     if (

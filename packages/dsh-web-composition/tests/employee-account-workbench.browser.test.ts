@@ -5227,11 +5227,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await employeeTab.click();
             const currentSwitch = subagentSwitch('产品策划');
             await currentSwitch.waitFor();
-            const [currentRow, peerRow] = await Promise.all(
-              ['产品策划', '数据分析'].map((name) =>
-                employeeRow(name).boundingBox(),
-              ),
-            );
+            const [currentRow, peerRow] = await employeeRow('产品策划')
+              .or(employeeRow('数据分析'))
+              .evaluateAll((rows) =>
+                rows.map((row) => {
+                  const { x, y } = row.getBoundingClientRect();
+                  return { x, y };
+                }),
+              );
             expect(currentRow!.y).toBe(peerRow!.y);
             expect(currentRow!.x).not.toBe(peerRow!.x);
             expect(await currentSwitch.getAttribute('aria-checked')).toBe(

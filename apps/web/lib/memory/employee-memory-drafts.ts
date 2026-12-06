@@ -10,7 +10,7 @@ type DraftChange =
       conflict: boolean;
     }
   | { type: 'write-state' }
-  | { type: 'refresh' }
+  | { type: 'refresh'; conflictId?: string }
   | { type: 'recheck-access' }
   | { type: 'revoked' };
 export type EmployeeMemoryDraftPort = {
@@ -81,8 +81,8 @@ export function createEmployeeMemoryDrafts() {
         listeners.delete(listener);
       };
     },
-    refresh() {
-      notify({ type: 'refresh' });
+    refresh(conflictId?: string) {
+      notify({ type: 'refresh', conflictId });
     },
     recheckAccess() {
       notify({ type: 'recheck-access' });
@@ -101,4 +101,43 @@ export function createEmployeeMemoryDrafts() {
 
 export type EmployeeMemoryDrafts = ReturnType<
   typeof createEmployeeMemoryDrafts
+>;
+
+/** Owns the memory UI for one authenticated workbench document. */
+export function createEmployeeMemoryDraftDirectory(scopeId: string) {
+  const lifetime = new AbortController();
+  const employees = new Map<string, EmployeeMemoryDrafts>();
+  function prune(active: ReadonlySet<string>) {
+    for (const [id, drafts] of employees) {
+      if (active.has(id)) continue;
+      drafts.clear();
+      employees.delete(id);
+    }
+  }
+  return {
+    scopeId,
+    signal: lifetime.signal,
+    drafts(id: string) {
+      const current = employees.get(id);
+      if (current) return current;
+      const store = createEmployeeMemoryDrafts();
+      if (!lifetime.signal.aborted) employees.set(id, store);
+      return store;
+    },
+    prune,
+    clear() {
+      for (const drafts of employees.values()) drafts.clear();
+    },
+    forget(id: string) {
+      employees.get(id)?.clear();
+      employees.delete(id);
+    },
+    requireSignIn() {
+      lifetime.abort();
+      prune(new Set());
+    },
+  };
+}
+export type EmployeeMemoryDraftDirectory = ReturnType<
+  typeof createEmployeeMemoryDraftDirectory
 >;

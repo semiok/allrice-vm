@@ -278,12 +278,12 @@
     display: contents;
   }
 
-  .bindings .bindingNote > span {
+  .bindings .bindingNote > .muted {
     grid-column: 1 / -1;
     grid-row: 2;
   }
 
-  .bindings .bindingNote > button {
+  .bindings .bindingNote > .bindingControl {
     grid-column: 2;
     grid-row: 1;
   }

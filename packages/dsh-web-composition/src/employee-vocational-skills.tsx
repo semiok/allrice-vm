@@ -78,6 +78,7 @@ import {
 } from './employee-vocational-category-sidebar';
 import {
   type EmployeeBindingChange,
+  type EmployeeBindingReceipt,
   useCurrentEmployeeIds,
   VocationalEmployeePicker,
   VocationalBindingSwitch,
@@ -740,6 +741,7 @@ function VocationalView({
   async function submit(
     write: VocationalSkillWrite | readonly VocationalSkillWrite[],
     employeePlugins?: EmployeePluginBatch,
+    receipt?: EmployeeBindingReceipt,
   ) {
     const owned = abort.current;
     if (
@@ -788,6 +790,8 @@ function VocationalView({
         confirmed++;
         if (signal.aborted || (employeePlugins && finishIfEmployeeRemoved()))
           return false;
+        if ('instanceId' in input && input.instanceId)
+          receipt?.(input.instanceId);
         if (employeePlugins)
           confirmBatchBinding(
             employeePlugins.employeeId,
@@ -955,37 +959,25 @@ function VocationalView({
     const checked = enabledEmployeesFor(item).includes(employee.id);
     const disabled =
       !catalog?.canManage || busy || !!uncertain || employeeBatch;
+    const control = {
+      label: `${employee.name} · ${skillLabel}`,
+      checked,
+      disabled,
+      reading: readBusy,
+      unconfirmed: unconfirmedBinding(item.id, employee.id),
+      batchPending: employeeBatch,
+      ...batchFeedback(employee.id, item.id),
+      onChange: (next: boolean) =>
+        submit(makeWrite(item, next ? 'enable' : 'disable', employee.id)),
+    };
     if (hasUnsupportedResources(item))
       return (
         <span className={css.bindingNote}>
           <span className={css.muted}>未生效 · 含资源文件</span>
-          {checked && (
-            <Button
-              type="button"
-              variant="outline"
-              disabled={disabled}
-              onClick={() =>
-                void submit(makeWrite(item, 'disable', employee.id))
-              }
-            >
-              停用绑定
-            </Button>
-          )}
+          <VocationalBindingSwitch {...control} disableOnly />
         </span>
       );
-    return (
-      <VocationalBindingSwitch
-        label={`${employee.name} · ${skillLabel}`}
-        checked={checked}
-        disabled={disabled}
-        reading={readBusy}
-        unconfirmed={unconfirmedBinding(item.id, employee.id)}
-        {...batchFeedback(employee.id, item.id)}
-        onChange={(next) =>
-          submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
-        }
-      />
-    );
+    return <VocationalBindingSwitch {...control} />;
   }
 
   async function bringIntoConversation(name: string, prompt: string) {
@@ -1613,8 +1605,9 @@ function VocationalView({
                                 <VocationalBindingSwitch
                                   label={`${employee.name} · ${plugin.title}`}
                                   checked={choice.checked}
-                                  reading={choice.reading}
-                                  unconfirmed={choice.revision === undefined}
+                                  reading={choice.reading ?? plugin.reading}
+                                  unconfirmed={choice.unconfirmed}
+                                  batchPending={employeeBatch}
                                   {...batchFeedback(employee.id, plugin.id)}
                                   disabled={
                                     choice.disabled ||
@@ -1879,8 +1872,12 @@ function VocationalView({
         disabled={!catalog?.canManage || !!uncertain}
         busy={busy}
         reading={readBusy}
-        commit={(ids, enabled) =>
-          submit(skillEmployeeWrites(installedSkill, ids, () => enabled))
+        commit={(ids, enabled, receipt) =>
+          submit(
+            skillEmployeeWrites(installedSkill, ids, () => enabled),
+            undefined,
+            receipt,
+          )
         }
       />
     );

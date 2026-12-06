@@ -107,6 +107,7 @@ const tabs = [
 type Tab = (typeof tabs)[number]['value'];
 type CollectionView = Tab | 'article';
 type CollectionPosition = {
+  cursorKey: string;
   scrollTop: number;
   articleListTop: number;
   height: number;
@@ -915,6 +916,8 @@ function BrandMediaWorkspaceContent({
   const collectionRows = useRef<HTMLDivElement>(null);
   const articleList = useRef<HTMLDivElement>(null);
   const view: CollectionView = tab === 'articles' && selected ? 'article' : tab;
+  const cursorKey = JSON.stringify([filter, cursor ?? null]);
+  const displayedCursorKey = useRef(cursorKey);
   const [positions, setPositions] = useState<
     Partial<Record<CollectionView, CollectionPosition>>
   >({});
@@ -931,6 +934,7 @@ function BrandMediaWorkspaceContent({
     if (!scroller || !rows) return;
     const view = scroller.dataset.brandMediaView as CollectionView;
     const geometry = {
+      cursorKey: displayedCursorKey.current,
       scrollTop: scroller.scrollTop,
       articleListTop: articleList.current?.scrollTop ?? 0,
       height: scroller.scrollHeight,
@@ -963,17 +967,20 @@ function BrandMediaWorkspaceContent({
   }, []);
 
   useLayoutEffect(() => {
+    displayedCursorKey.current = cursorKey;
     if (lastView.current === view) return;
     lastView.current = view;
+    const position = positions[view];
+    const articles = positions.articles;
+    const samePage = position?.cursorKey === cursorKey;
     if (scrollArea.current)
       scrollArea.current.scrollTop =
-        view === 'article' ? 0 : (positions[view]?.scrollTop ?? 0);
+        view === 'article' || !samePage ? 0 : position.scrollTop;
     if (articleList.current)
       articleList.current.scrollTop =
-        positions[view]?.articleListTop ??
-        positions.articles?.articleListTop ??
-        0;
-  }, [view, positions]);
+        (samePage ? position.articleListTop : undefined) ??
+        (articles?.cursorKey === cursorKey ? articles.articleListTop : 0);
+  }, [view, positions, cursorKey]);
 
   const refresh = useCallback(
     (

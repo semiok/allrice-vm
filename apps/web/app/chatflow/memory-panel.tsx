@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   EmployeeMemoryRowSchema,
   UuidSchema,
@@ -51,7 +51,8 @@ export function memoryReadRevision(events: ChatFlowEventEnvelope[]) {
 }
 
 async function memoryResponse(response: Response) {
-  if ([401, 403, 404].includes(response.status)) throw new MemoryAccessLost();
+  if ([401, 403, 404].includes(response.status))
+    throw new MemoryAccessLost(response.status);
   if (!response.ok) throw Error(memoryUnknown);
   return response.status === 204 ? null : response.json();
 }
@@ -71,6 +72,7 @@ export function MemoryCard(props: {
   onRefresh: () => void;
   onPending: (pending: boolean) => void;
   onAccessLost: () => void;
+  onSignInRequired?: () => void;
 }) {
   const { memory } = props;
   const ownedByMe = props.isOwner ?? memory.ownedByMe;
@@ -86,6 +88,14 @@ export function MemoryCard(props: {
   const live = useRef(true);
   const onAccessLost = useRef(props.onAccessLost);
   onAccessLost.current = props.onAccessLost;
+  const reportAccessLoss = useCallback(
+    (cause: unknown) => {
+      if (!(cause instanceof MemoryAccessLost)) return;
+      if (cause.status === 401) props.onSignInRequired?.();
+      if (live.current) onAccessLost.current();
+    },
+    [props.onSignInRequired],
+  );
   const lastMemory = useRef(memory);
   const frozen = useRef<{
     action: 'promote' | 'delete';
@@ -152,7 +162,7 @@ export function MemoryCard(props: {
       })
       .catch((cause) => {
         if (controller.signal.aborted) return;
-        if (cause instanceof MemoryAccessLost) onAccessLost.current();
+        reportAccessLoss(cause);
         setError(
           cause instanceof MemoryClientError
             ? cause.message
@@ -160,7 +170,7 @@ export function MemoryCard(props: {
         );
       });
     return () => controller.abort();
-  }, [client, memory]);
+  }, [client, memory, reportAccessLoss]);
   async function snapshot() {
     const row = await client.detail(memory);
     // Confirm only the exact complete pair this current card represents.
@@ -189,8 +199,7 @@ export function MemoryCard(props: {
           : await snapshot();
       if (live.current) setDeleting(row);
     } catch (cause) {
-      if (live.current && cause instanceof MemoryAccessLost)
-        props.onAccessLost();
+      reportAccessLoss(cause);
       if (live.current)
         setError(
           cause instanceof MemoryClientError
@@ -235,8 +244,7 @@ export function MemoryCard(props: {
         setDeleting(null);
       }
     } catch (cause) {
-      if (live.current && cause instanceof MemoryAccessLost)
-        props.onAccessLost();
+      reportAccessLoss(cause);
       if (cause instanceof MemoryClientError && cause.definitive)
         frozen.current = null;
       if (live.current) {
@@ -366,6 +374,8 @@ export function MemoryPanel(props: {
   instanceId?: string;
   refreshKey?: string;
   writes?: MemoryWriteStore;
+  ownerSignal?: AbortSignal;
+  onSignInRequired?: () => void;
 }) {
   const inline = !!props.runId;
   const credentials = JSON.stringify(
@@ -406,7 +416,14 @@ export function MemoryPanel(props: {
     return () => window.removeEventListener(changedEvent, reload);
   }, [props.scopeId]);
   useEffect(() => {
+    if (props.ownerSignal?.aborted) return;
     const controller = new AbortController();
+    const clear = () => {
+      controller.abort();
+      setDiscarded(null);
+      setSnapshot(null);
+    };
+    props.ownerSignal?.addEventListener('abort', clear, { once: true });
     const startedOperationRevision = operationRevision.current;
     const current = () =>
       !controller.signal.aborted &&
@@ -461,6 +478,8 @@ export function MemoryPanel(props: {
         });
       })
       .catch((cause) => {
+        if (cause instanceof MemoryAccessLost && cause.status === 401)
+          props.onSignInRequired?.();
         if (!current()) return;
         if (cause instanceof MemoryAccessLost) setDiscarded(null);
         setSnapshot((value) => {
@@ -474,17 +493,23 @@ export function MemoryPanel(props: {
           };
         });
       });
-    return () => controller.abort();
+    return () => {
+      props.ownerSignal?.removeEventListener('abort', clear);
+      controller.abort();
+    };
   }, [
     scope,
     props.workspaceId,
     props.runId,
     props.instanceId,
     props.refreshKey,
+    props.ownerSignal,
+    props.onSignInRequired,
     attempt,
     headers,
   ]);
-  const current = snapshot?.scope === scope ? snapshot : null;
+  const current =
+    snapshot?.scope === scope && !props.ownerSignal?.aborted ? snapshot : null;
   const refresh = () => setAttempt((value) => value + 1);
   const cards = (memories: MemoryView[]) =>
     memories.map((memory) => (
@@ -497,6 +522,7 @@ export function MemoryPanel(props: {
         writes={props.writes ?? writes.current}
         inline={inline}
         onRefresh={refresh}
+        onSignInRequired={props.onSignInRequired}
         onAccessLost={() => {
           if (active.current !== scope) return;
           operationRevision.current += 1;

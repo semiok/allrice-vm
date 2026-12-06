@@ -1,14 +1,14 @@
 'use client';
 
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef } from 'react';
 import { EmployeeMemoryManager } from './employee-memory-manager';
 import {
   personalEmployeeMemorySourceReader,
   type MemoryWriteStore,
 } from '../../lib/memory/employee-memory-client';
 import {
-  createEmployeeMemoryDrafts,
-  type EmployeeMemoryDrafts,
+  createEmployeeMemoryDraftDirectory,
+  type EmployeeMemoryDraftDirectory,
 } from '../../lib/memory/employee-memory-drafts';
 import css from './workbench-experience-panel.module.css';
 
@@ -21,20 +21,14 @@ export function WorkbenchExperiencePanel(props: {
   active: boolean;
   memoryRequest: { instanceId: string; revision: number };
   memoryWrites?: MemoryWriteStore;
-  memoryDrafts?: Map<string, EmployeeMemoryDrafts>;
+  memoryAuthority?: EmployeeMemoryDraftDirectory;
 }) {
   const localMemoryWrites = useRef<MemoryWriteStore>(new Map());
-  const [localDrafts] = useState(() => new Map<string, EmployeeMemoryDrafts>());
-  const roster = props.memoryDrafts ?? localDrafts;
-  const { instanceId } = props.memoryRequest;
-  let drafts = roster.get(instanceId);
-  if (!drafts) {
-    drafts = createEmployeeMemoryDrafts();
-    roster.set(instanceId, drafts);
-  }
-  const onSignInRequired = useCallback(() => {
-    for (const store of roster.values()) store.clear();
-  }, [roster]);
+  const local = useMemo(
+    () => createEmployeeMemoryDraftDirectory(props.scopeId),
+    [props.scopeId],
+  );
+  const authority = props.memoryAuthority ?? local;
   const readSource = useMemo(
     () => personalEmployeeMemorySourceReader(props.headers),
     [props.headers],
@@ -59,8 +53,9 @@ export function WorkbenchExperiencePanel(props: {
           }
           headers={props.headers}
           writes={props.memoryWrites ?? localMemoryWrites.current}
-          drafts={drafts}
-          onSignInRequired={onSignInRequired}
+          drafts={authority.drafts(props.memoryRequest.instanceId)}
+          ownerSignal={authority.signal}
+          onSignInRequired={authority.requireSignIn}
           readSource={readSource}
           active={props.active}
         />

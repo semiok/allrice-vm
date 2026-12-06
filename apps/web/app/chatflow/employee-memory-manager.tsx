@@ -138,14 +138,19 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     active.current = props.active !== false;
   }, [props.active]);
   const available = useCallback(() => {
-    if (!alive.current || props.lifetimeSignal?.aborted) return false;
+    if (
+      !alive.current ||
+      props.lifetimeSignal?.aborted ||
+      props.ownerSignal?.aborted
+    )
+      return false;
     try {
       props.assertCurrent?.();
       return true;
     } catch {
       return false;
     }
-  }, [props.assertCurrent, props.lifetimeSignal]);
+  }, [props.assertCurrent, props.lifetimeSignal, props.ownerSignal]);
   const clearPrivate = useCallback(() => {
     const revision = list.getSnapshot().accessRevision;
     clearDrafts();
@@ -275,18 +280,19 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       if (cause instanceof MemoryAccessLost) {
         recheckItemAccess(cause, Boolean(intent.row));
       } else if (
+        cause instanceof MemoryClientError &&
+        cause.reason === 'cas_conflict'
+      ) {
+        ownedDrafts.refresh(intent.row?.id);
+        if (props.pageWrites) await load(undefined, { silent: false });
+      } else if (
         available() &&
         cause instanceof MemoryClientError &&
-        ['memory_limit_reached', 'cas_conflict', 'contract_changed'].includes(
+        ['memory_limit_reached', 'contract_changed'].includes(
           cause.reason ?? '',
         )
       )
         await load(undefined, { silent: false });
-      else if (
-        cause instanceof MemoryClientError &&
-        cause.reason === 'cas_conflict'
-      )
-        ownedDrafts.refresh();
       throw cause;
     }
     // The document owns write receipts across tab visits. A newer tab in the
@@ -311,6 +317,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     if (available() && !props.listSource)
       await load(undefined, { silent: false });
   }
+  if (props.ownerSignal?.aborted) return null;
   return (
     <div
       role="region"
