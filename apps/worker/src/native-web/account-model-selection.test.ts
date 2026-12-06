@@ -68,6 +68,29 @@ it('does not select a second route when the SQL transaction completion is lost',
   expect(verify).not.toHaveBeenCalled();
 });
 
+it('preserves an authorization denial when the connection closes during rollback', async () => {
+  const denied = Object.assign(Error('Archived thread'), {
+    code: 'authorization_denied',
+  });
+  vi.mocked(readDEntryAccountModelPool).mockRejectedValueOnce(denied);
+  shortRead.mockImplementationOnce(async (signal, read) => {
+    await expect(read(tx, signal)).rejects.toBe(denied);
+    throw connectionLost;
+  });
+  const verify = vi.fn();
+  await expect(
+    readAccountModelForGuest(
+      binding,
+      adapter,
+      new AbortController().signal,
+      verify,
+    ),
+  ).rejects.toBe(denied);
+  expect(shortRead).toHaveBeenCalledOnce();
+  expect(readDEntryAccountModelPool).toHaveBeenCalledOnce();
+  expect(verify).not.toHaveBeenCalled();
+});
+
 it('rechecks authority before retrying a connection lost before SQL began', async () => {
   shortRead
     .mockRejectedValueOnce(connectionLost)

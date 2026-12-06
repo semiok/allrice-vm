@@ -592,11 +592,18 @@ export async function apply(ctx: Context, config: Configuration) {
       brandMedia,
       ...(turnContext && {
         assemblyReadSignal: turnContext.assemblyReadSignal,
-        preparedBrandMedia: (context) =>
-          turnContext.prepFor(context)?.brandMediaGrant ?? undefined,
+        preparedBrandMedia: (context) => {
+          const prep = turnContext.prepFor(context);
+          if (prep && !('status' in prep))
+            return prep.brandMediaGrant ?? undefined;
+        },
         preparedVocational: (context) => {
           const prep = turnContext.prepFor(context);
-          if (prep) return prep.sessionBinding.vocational ?? 'projection';
+          if (prep)
+            return (
+              ('status' in prep ? undefined : prep.sessionBinding.vocational) ??
+              'projection'
+            );
         },
       }),
       readToolTurn(id) {

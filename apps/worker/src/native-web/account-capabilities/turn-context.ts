@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
+  accountTurnBindingPending,
   accountTurnProtocolUnconfirmed,
   type AccountTurnBindingPending,
   type AccountTurnDispatch,
@@ -16,7 +17,11 @@ type Turn = {
   caller: AbortSignal;
   active: AbortSignal;
 };
-type Preparation = Turn & { value?: AccountTurnPrep };
+type Preparation = Turn & {
+  binding: Binding;
+  value?: AccountTurnPrep;
+  supportsProjection: boolean;
+};
 type Dispatch = Turn & { configuring: boolean };
 type LegacyBinding = { binding: Binding; supportsTurnContext?: true };
 
@@ -95,8 +100,7 @@ export function createGuestTurnContext(input: {
       const enclosing = prep.get(context);
       if (enclosing) {
         assertAssembly(enclosing, context);
-        if (enclosing.value)
-          input.assertBinding(agent, enclosing.value.sessionBinding.binding);
+        input.assertBinding(agent, enclosing.binding);
         return assemble(enclosing.value?.modelRoute);
       }
       const turn = begin(agent, signal, owner);
@@ -121,7 +125,13 @@ export function createGuestTurnContext(input: {
         legacyTurns.set(signal, { agent, session: turn.session });
       }
       input.assertBinding(agent, binding);
-      prep.set(context, { ...turn, value });
+      prep.set(context, {
+        ...turn,
+        binding,
+        value,
+        supportsProjection:
+          value !== undefined || current.supportsTurnContext === true,
+      });
       try {
         const result = await assemble(value?.modelRoute);
         assertAssembly(turn, context);
@@ -135,12 +145,11 @@ export function createGuestTurnContext(input: {
       const outcome = prep.get(context);
       if (!outcome) return;
       assertAssembly(outcome, context);
-      if (outcome.value)
-        input.assertBinding(
-          outcome.agent,
-          outcome.value.sessionBinding.binding,
-        );
-      return outcome.value;
+      input.assertBinding(outcome.agent, outcome.binding);
+      return (
+        outcome.value ??
+        (outcome.supportsProjection ? accountTurnBindingPending : undefined)
+      );
     },
     assemblyReadSignal(context: Assembly) {
       const turn = prep.get(context);

@@ -47,8 +47,12 @@ import {
   accountTurnProtocolUnconfirmed,
 } from './account-capabilities/turn-context-wire.js';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
+import type { createAccountVocationalTools } from './account-capabilities/registry.js';
 import type { NativeWebModelAdapter } from './launch.js';
-import { requireAccountGuestProviders } from './production-account-control.js';
+import {
+  AccountGuestReadSessionRequestSchema,
+  requireAccountGuestProviders,
+} from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
 import type * as ProductionGuest from './account-guest-control.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
@@ -224,10 +228,10 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       header: { id: binding.nativeSessionId, cwd: binding.cwd },
     },
   } as Agent;
-  const commands = z.discriminatedUnion(
-    'command',
-    accountTurnContextCommands(z),
-  );
+  const commands = z.discriminatedUnion('command', [
+    ...accountTurnContextCommands(z),
+    AccountGuestReadSessionRequestSchema,
+  ]);
   const route = {
     provider: 'openai-codex',
     model: 'gpt-6.2-sol',
@@ -235,6 +239,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   };
   const secret = 'a'.repeat(64);
   const seen: string[] = [];
+  let bindingPending = false;
   const reverse = createServer(async (request, reply) => {
     try {
       const chunks: Buffer[] = [];
@@ -243,6 +248,23 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       expect(request.url).toBe('/v1/account-control');
       expect(request.headers['x-allrice-account-control']).toBe(secret);
       expect(body.generation).toBe(host.generation);
+      expect(body.args.id).toBe(binding.nativeSessionId);
+      if (body.command === 'read-session') {
+        seen.push(
+          body.args.vocational
+            ? 'read-session:' + body.args.vocational
+            : body.command,
+        );
+        reply
+          .writeHead(200, {
+            'content-type': 'application/json',
+            [accountTurnProtocolHeader]: '1',
+          })
+          .end(
+            JSON.stringify({ binding, peerEmployeeIds: [], vocational: [] }),
+          );
+        return;
+      }
       expect(body.args).toMatchObject({
         id: binding.nativeSessionId,
         model: true,
@@ -257,7 +279,9 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
         .end(
           JSON.stringify(
             body.command === 'read-turn-prep'
-              ? { ...dispatch, brandMediaGrant: null }
+              ? bindingPending
+                ? accountTurnBindingPending
+                : { ...dispatch, brandMediaGrant: null }
               : dispatch,
           ),
         );
@@ -344,7 +368,10 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       withTurnPrep: TurnHooks['withPrep'];
       withTurnDispatch: TurnHooks['withDispatch'];
       setAntProof(...args: unknown[]): void;
-    };
+    } & Pick<
+      ReturnType<typeof createAccountVocationalTools>['tools'],
+      'setVocationalTools'
+    >;
     ready.setAntProof(
       () => null,
       () => ({ busy: false, revision: 0 }),
@@ -369,6 +396,28 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       ),
     ).resolves.toEqual({ config: 'configured', model: route });
     expect(seen).toEqual(['read-turn-prep', 'read-turn-dispatch']);
+    bindingPending = true;
+    seen.length = 0;
+    const releaseVocational = await ready.setVocationalTools(
+      [],
+      (tool) => tool,
+    );
+    const context = { agent, scope: agent, signal };
+    try {
+      await expect(
+        ready.withTurnPrep(context, async (model) => {
+          expect(model).toBeUndefined();
+          return ctx.systemPrompt.assemble(context);
+        }),
+      ).resolves.toHaveProperty('tools');
+      expect(seen).toEqual([
+        'read-turn-prep',
+        'read-session',
+        'read-session:projection',
+      ]);
+    } finally {
+      await releaseVocational();
+    }
   } finally {
     try {
       await ctx.fiber.dispose();

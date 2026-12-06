@@ -1177,47 +1177,134 @@ suite('production account idle ownership', () => {
           } finally {
             peers.mockRestore();
           }
-          const admitted = deferred();
-          const dispatch = deferred();
-          const preselection = vi.spyOn(
+          for (const command of ['read-turn-dispatch', 'read-model'] as const) {
+            const admitted = deferred();
+            const dispatch = deferred();
+            const preselection = vi.spyOn(
+              accountModelSelection,
+              'readAccountModelForGuest',
+            );
+            const selecting = guestRead(
+              command,
+              AbortSignal.timeout(3_000),
+              async () => {
+                admitted.resolve();
+                await dispatch.promise;
+              },
+              200,
+              true,
+            );
+            void selecting.catch(admitted.reject);
+            try {
+              await admitted.promise;
+              await underReadLock(async (blocked, release) => {
+                dispatch.resolve();
+                await blockedBackend(
+                  blocked,
+                  command + ' Host proof before selecting a model',
+                );
+                await delay(750);
+                expect(preselection).not.toHaveBeenCalled();
+                release();
+                const route = await selecting;
+                if (command === 'read-model') expect(route).toBeNull();
+                else
+                  expect(route).toMatchObject({
+                    sessionBinding: { binding: root },
+                    modelRoute: null,
+                  });
+                expect(preselection).toHaveBeenCalledOnce();
+              }, 'allrice_d_entry_account_hosts');
+            } finally {
+              dispatch.resolve();
+              await selecting.catch(() => {});
+              preselection.mockRestore();
+            }
+          }
+          const readBinding = accountSessions.readAccountGuestSession;
+          let disconnectedBinding:
+            Awaited<ReturnType<typeof blockedBackend>> | undefined;
+          const bindingAttempt = vi
+            .spyOn(accountSessions, 'readAccountGuestSession')
+            .mockImplementationOnce(async (request, tx) => {
+              if (!tx)
+                throw Error('Expected the turn binding short transaction');
+              const [backend] = await tx<{ pid: number; started: string }[]>`
+                select pid, backend_start::text as started from pg_stat_activity
+                where pid=pg_backend_pid()`;
+              const socket = backend && backendClients.get(backend.pid);
+              if (!backend || !socket)
+                throw Error('Missing the turn binding socket');
+              disconnectedBinding = { ...backend, socket };
+              socket.destroy();
+              return readBinding(request, tx);
+            });
+          const selectAfterRetry = vi.spyOn(
             accountModelSelection,
             'readAccountModelForGuest',
           );
-          const selecting = guestRead(
-            'read-turn-dispatch',
-            AbortSignal.timeout(3_000),
-            async () => {
-              admitted.resolve();
-              await dispatch.promise;
-            },
-            200,
-            true,
-          );
-          void selecting.catch(admitted.reject);
           try {
-            await admitted.promise;
-            await underReadLock(async (blocked, release) => {
-              dispatch.resolve();
-              await blockedBackend(
-                blocked,
-                'Host proof before selecting a model',
-              );
-              await delay(750);
-              expect(preselection).not.toHaveBeenCalled();
-              release();
-              await expect(selecting).resolves.toMatchObject({
-                sessionBinding: { binding: root },
-                modelRoute: null,
-              });
-              expect(preselection).toHaveBeenCalledOnce();
-            }, 'allrice_d_entry_account_hosts');
+            await expect(
+              guestRead(
+                'read-turn-dispatch',
+                AbortSignal.timeout(3_000),
+                undefined,
+                200,
+                true,
+              ),
+            ).resolves.toMatchObject({
+              sessionBinding: { binding: root },
+              modelRoute: null,
+            });
+            expect(bindingAttempt).toHaveBeenCalledTimes(2);
+            expect(selectAfterRetry).toHaveBeenCalledOnce();
+            if (!disconnectedBinding)
+              throw Error('Binding did not use PostgreSQL');
+            await expectJoined(disconnectedBinding);
           } finally {
-            dispatch.resolve();
-            await selecting.catch(() => {});
-            preselection.mockRestore();
+            bindingAttempt.mockRestore();
+            selectAfterRetry.mockRestore();
           }
           const shortRead = trusted.shortRead!;
           const choose = accountModelSelection.readAccountModelForGuest;
+          const denySelection = vi
+            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .mockImplementationOnce(async (...args) => {
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              const losingRollback = vi
+                .spyOn(trusted, 'shortRead')
+                .mockImplementationOnce(async (active, read, options) => {
+                  await expect(
+                    shortRead(active, read, options),
+                  ).rejects.toMatchObject({ code: 'authorization_denied' });
+                  await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+                  throw Object.assign(
+                    Error('Connection closed during rollback'),
+                    { code: 'CONNECTION_CLOSED' },
+                  );
+                });
+              try {
+                return await choose(...args);
+              } finally {
+                expect(losingRollback).toHaveBeenCalledOnce();
+                losingRollback.mockRestore();
+              }
+            });
+          try {
+            await expect(
+              guestRead(
+                'read-turn-dispatch',
+                AbortSignal.timeout(3_000),
+                undefined,
+                200,
+                true,
+              ),
+            ).rejects.toMatchObject({ code: 'DENIED' });
+            expect(denySelection).toHaveBeenCalledOnce();
+          } finally {
+            denySelection.mockRestore();
+            await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+          }
           const selectingRevoked = vi
             .spyOn(accountModelSelection, 'readAccountModelForGuest')
             .mockImplementationOnce(async (...args) => {

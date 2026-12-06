@@ -117,11 +117,28 @@ export function readAccountModelForGuest(
         async () => {
           if (attempted) await verifyRetry(active);
           attempted = true;
-          return withDatabaseShortRead(active, async (tx) => {
-            const route = await readAccountModelForRoot(binding, adapter, tx);
-            selected = true;
-            return route;
-          });
+          let rejected: { error: unknown } | undefined;
+          try {
+            return await withDatabaseShortRead(active, async (tx) => {
+              try {
+                const route = await readAccountModelForRoot(
+                  binding,
+                  adapter,
+                  tx,
+                );
+                selected = true;
+                return route;
+              } catch (error) {
+                rejected = { error };
+                throw error;
+              }
+            });
+          } catch (error) {
+            active.throwIfAborted();
+            // Preserve a decision already made inside SQL if rollback loses
+            // the connection before the driver reports the original error.
+            throw rejected ? rejected.error : error;
+          }
         },
         (error) =>
           // Losing the transaction completion after selection is terminal.

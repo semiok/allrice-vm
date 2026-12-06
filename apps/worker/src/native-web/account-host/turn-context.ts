@@ -5,6 +5,7 @@ import {
   withDatabaseShortRead,
 } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
+import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
 import { accountTurnBindingPending } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
@@ -29,15 +30,22 @@ export async function probeAccountTurnBinding<T>(
   signal: AbortSignal,
   read: (tx: Transaction, active: AbortSignal) => Promise<T>,
 ): Promise<T | typeof accountTurnBindingBlocked> {
+  let rejected: { error: unknown } | undefined;
   try {
     return await withDatabaseShortRead(signal, async (tx, active) => {
       // A2 uses unlocked reads. An incompatible relation lock should hand
       // off to read-session, even during the initial origin lookup.
       await tx`set local lock_timeout = '1ms'`;
-      return read(tx, active);
+      try {
+        return await read(tx, active);
+      } catch (error) {
+        rejected = { error };
+        throw error;
+      }
     });
-  } catch (error) {
+  } catch (failure) {
     signal.throwIfAborted();
+    const error = rejected ? rejected.error : failure;
     if (
       error instanceof DEntryA2WriteFrozenError ||
       (error instanceof Error && 'code' in error && error.code === '55P03')
@@ -135,7 +143,12 @@ export function readAccountTurnContext(
     async (active) => {
       const adapter = entry.adapter;
       const readBinding = turnBindingRead(binding, requestId);
-      const sessionBinding = await probeAccountTurnBinding(active, readBinding);
+      let probed = false;
+      const sessionBinding = await awaitAccountVmShortRead(active, async () => {
+        if (probed) await verifyModelRetry(active);
+        probed = true;
+        return probeAccountTurnBinding(active, readBinding);
+      });
       if (sessionBinding === accountTurnBindingBlocked)
         return accountTurnBindingPending;
 

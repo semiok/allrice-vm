@@ -878,7 +878,7 @@ export function createAccountHostCapabilityHandler(
       assertBinding(origin);
       const assertCurrentModelHost = (signal: AbortSignal) =>
         assertExact(entry, signal, true, job.jobId, { shortRead: true });
-      await assertCurrentModelHost(checking);
+      await readWithCurrentHost(checking, assertCurrentModelHost);
       const selected = await readAccountModelForGuest(
         value,
         entry.adapter,
