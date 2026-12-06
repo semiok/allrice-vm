@@ -160,9 +160,12 @@ export async function readAccountGuestSession(
   input: SessionRead,
   transaction?: Transaction,
 ) {
-  const { session, request } = input;
+  const { session, request, signal } = input;
   if (session.nativeSessionId !== request.id) throw denied();
-  const read = async (tx: Transaction) => {
+  const read = async (
+    tx: Transaction,
+    readVocational = input.readVocational,
+  ) => {
     await assertDEntryA2WriteOpen(tx, session);
     const currentPeers = await Promise.all(
       [...new Set(request.peers)]
@@ -177,10 +180,28 @@ export async function readAccountGuestSession(
     return {
       binding,
       peerEmployeeIds,
-      vocational: await readAccountGuestVocational(input, tx),
+      vocational: await readAccountGuestVocational(
+        { ...input, readVocational },
+        tx,
+      ),
     };
   };
-  return transaction ? read(transaction) : getDatabase().begin(read);
+  if (transaction) return read(transaction);
+  // Load files before the SQL-only checkout. A catalog failure only matters
+  // if the live binding is allowed to project vocational tools.
+  const catalog =
+    input.readVocational ??
+    (request.vocational && session.parentNativeSessionId === null
+      ? await prepareAccountGuestVocationalRead(input.adapter, signal)?.catch(
+          (error: unknown) => {
+            signal.throwIfAborted();
+            return () => {
+              throw error;
+            };
+          },
+        )
+      : undefined);
+  return withDatabaseShortRead(signal, (tx) => read(tx, catalog));
 }
 
 export async function readAccountGuestVocational(

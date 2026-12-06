@@ -85,55 +85,36 @@ function turnBindingRead(
     );
 }
 
-async function readPreparedSession(
+async function readPreparedVocational(
   session: DEntryEmployeeSessionBinding,
   adapter: Entry['adapter'],
   requestId: string,
   signal: AbortSignal,
 ) {
+  if (!adapter?.vocationalTools?.length) return [];
   const catalog = await optionalProjection(signal, async () =>
     prepareAccountGuestVocationalRead(adapter, signal),
   );
-  const readBinding = turnBindingRead(session, requestId);
-  if (catalog === projectionUnavailable)
-    return withDatabaseShortRead(signal, readBinding);
-  const projection = await withDatabaseShortRead(
-    signal,
-    async (tx, active) => {
-      const input = {
-        session,
-        adapter,
-        requestId,
-        signal: active,
-        readVocational: catalog,
-      };
-      const binding = await readAccountGuestSession(
-        {
-          ...input,
-          request: { id: session.nativeSessionId },
-        },
-        tx,
-      );
-      try {
-        return {
-          ...binding,
-          vocational: await readAccountGuestVocational(input, tx),
-        };
-      } catch (error) {
-        active.throwIfAborted();
-        throw new AccountTurnPrepUnavailable(error);
-      }
-    },
-    undefined,
-    { repeatableRead: true },
-  ).catch((error: unknown): typeof projectionUnavailable => {
-    if (error instanceof AccountTurnPrepUnavailable)
-      return projectionUnavailable;
-    throw error;
-  });
-  return projection === projectionUnavailable
-    ? withDatabaseShortRead(signal, readBinding)
-    : projection;
+  if (catalog === projectionUnavailable) return;
+  const vocational = await optionalProjection(signal, () =>
+    withDatabaseShortRead(
+      signal,
+      (tx, active) =>
+        readAccountGuestVocational(
+          {
+            session,
+            adapter,
+            requestId,
+            signal: active,
+            readVocational: catalog,
+          },
+          tx,
+        ),
+      undefined,
+      { repeatableRead: true },
+    ),
+  );
+  return vocational === projectionUnavailable ? undefined : vocational;
 }
 
 export function readAccountTurnContext(
@@ -154,40 +135,56 @@ export function readAccountTurnContext(
     [signal, entry.stop.signal, siblings.signal],
     async (active) => {
       const adapter = entry.adapter;
-      const readModel = (verify = verifyModelRetry) =>
-        body.args.model
-          ? readAccountModelForGuest(binding, adapter, active, verify)
-          : null;
+      const readBinding = turnBindingRead(binding, requestId);
+      const sessionBinding = await probeAccountTurnBinding(
+        active,
+        readBinding,
+      ).catch((error: unknown) => {
+        active.throwIfAborted();
+        if (
+          body.command === 'read-turn-prep' &&
+          accountAuthorityTemporarilyUnavailable(error)
+        )
+          throw new AccountTurnPrepUnavailable(error);
+        throw error;
+      });
+      if (sessionBinding === accountTurnBindingBlocked)
+        return body.command === 'read-turn-prep'
+          ? null
+          : accountTurnBindingPending;
+
       if (body.command === 'read-turn-dispatch') {
-        // Only this initial A2 check can request the legacy wait. Errors
-        // from model selection or its rechecks must not start another read.
-        const readBinding = turnBindingRead(binding, requestId);
-        const sessionBinding = await probeAccountTurnBinding(
-          active,
-          readBinding,
-        );
-        if (sessionBinding === accountTurnBindingBlocked)
-          return accountTurnBindingPending;
-        const modelRoute = await readModel(async (signal) => {
-          await verifyModelRetry(signal);
-          await withDatabaseShortRead(signal, readBinding);
-        });
+        const modelRoute = body.args.model
+          ? await readAccountModelForGuest(
+              binding,
+              adapter,
+              active,
+              async (signal) => {
+                await verifyModelRetry(signal);
+                await withDatabaseShortRead(signal, readBinding);
+              },
+              // The first successful model read can have waited on SQL.
+              // Recheck A2 after selection, with a fresh statement snapshot.
+              readBinding,
+            )
+          : null;
         active.throwIfAborted();
         return { sessionBinding, modelRoute };
       }
 
-      // Prepare independent assembly projections concurrently. An unavailable
-      // optional projection can be reacquired by its original Guest reader.
+      // Begin each domain's projection only once A2 is ready.
       const reads = [
-        readPreparedSession(binding, adapter, requestId, active).catch(
-          (error: unknown) => {
-            active.throwIfAborted();
-            if (accountAuthorityTemporarilyUnavailable(error))
-              throw new AccountTurnPrepUnavailable(error);
-            throw error;
-          },
-        ),
-        Promise.resolve(readModel()).catch((error: unknown) => {
+        readPreparedVocational(binding, adapter, requestId, active),
+        Promise.resolve(
+          body.args.model
+            ? readAccountModelForGuest(
+                binding,
+                adapter,
+                active,
+                verifyModelRetry,
+              )
+            : null,
+        ).catch((error: unknown) => {
           active.throwIfAborted();
           if (
             error instanceof AccountModelReadTimeout ||
@@ -205,10 +202,11 @@ export function readAccountTurnContext(
           : null,
       ] as const;
       try {
-        const [sessionBinding, modelRoute, grant] = await Promise.all(reads);
+        const [vocational, modelRoute, grant] = await Promise.all(reads);
+        const current = await withDatabaseShortRead(active, readBinding);
         active.throwIfAborted();
         return {
-          sessionBinding,
+          sessionBinding: { ...current, ...(vocational && { vocational }) },
           modelRoute,
           brandMediaGrant: grant === projectionUnavailable ? null : grant,
         };

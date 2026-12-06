@@ -29,7 +29,6 @@ import {
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
   waitForDEntryAccountRead,
-  withDatabaseShortRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -43,7 +42,7 @@ import {
   accountTurnBindingPending,
   accountTurnPrepFallback,
 } from '../account-capabilities/turn-context-wire.js';
-import { readAccountModelForRoot } from '../account-model-selection.js';
+import { readAccountModelForGuest } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -264,15 +263,22 @@ export function createAccountHostCapabilityHandler(
         await assertCurrent(checking);
         // Resolution permits an absent origin only when its probe blocked.
         // Egress and the exact Host still have to admit this empty receipt.
-        if (!origin) return preparing ? null : accountTurnBindingPending;
-        const projection = await readAccountTurnContext(
-          entry,
-          origin.binding,
-          body,
-          context.requestId,
-          checking,
-          assertCurrent,
-        );
+        const projection = origin
+          ? await readAccountTurnContext(
+              entry,
+              origin.binding,
+              body,
+              context.requestId,
+              checking,
+              assertCurrent,
+            ).catch((error: unknown): typeof accountTurnPrepFallback => {
+              if (preparing && error instanceof AccountTurnPrepUnavailable)
+                return accountTurnPrepFallback;
+              throw error;
+            })
+          : preparing
+            ? null
+            : accountTurnBindingPending;
         await assertCurrent(checking);
         return projection;
       };
@@ -280,9 +286,6 @@ export function createAccountHostCapabilityHandler(
         [active, entry.stop.signal],
         read,
       ).catch((error: unknown) => {
-        if (preparing && error instanceof DEntryA2WriteFrozenError) return null;
-        if (preparing && error instanceof AccountTurnPrepUnavailable)
-          return accountTurnPrepFallback;
         logGuestReadFailure('projection', error, active);
         throw guestReadFailure(error);
       });
@@ -320,20 +323,13 @@ export function createAccountHostCapabilityHandler(
           shortRead: true,
         });
         stage = 'projection';
-        const input = {
+        const result = await readAccountGuestSession({
           session: origin.binding,
           request: body.args,
           adapter: entry.adapter,
           requestId: context.requestId,
           signal: checking,
-        };
-        const result = await (
-          body.args.vocational
-            ? readAccountGuestSession(input)
-            : withDatabaseShortRead(checking, (tx) =>
-                readAccountGuestSession(input, tx),
-              )
-        ).catch((error: unknown) => {
+        }).catch((error: unknown) => {
           if (error instanceof DEntryA2WriteFrozenError) return null;
           if (error !== checking.reason) projectionFailure = error;
           throw error;
@@ -770,14 +766,28 @@ export function createAccountHostCapabilityHandler(
     }
     if (selectingModel) {
       checking.throwIfAborted();
-      if (
-        !origin ||
-        !sameDEntryEmployeeSessionTarget(origin.binding, value) ||
-        origin.binding.parentNativeSessionId !== value.parentNativeSessionId
-      )
-        throw denied();
-      const selected = await withDatabaseShortRead(checking, (tx) =>
-        readAccountModelForRoot(value, entry.adapter, tx),
+      const assertBinding = (current: typeof latest | null) => {
+        if (
+          !current ||
+          !sameDEntryEmployeeSessionTarget(current.binding, value) ||
+          current.binding.parentNativeSessionId !== value.parentNativeSessionId
+        )
+          throw denied();
+      };
+      assertBinding(origin);
+      const selected = await readAccountModelForGuest(
+        value,
+        entry.adapter,
+        checking,
+        async (active) => {
+          await verify(active, true);
+          assertBinding(await currentOrigin(entry, id, active));
+        },
+        async (tx, active) => {
+          assertBinding(
+            await currentOrigin(entry, id, active, { transaction: tx }),
+          );
+        },
       );
       await verify(checking, true);
       checking.throwIfAborted();

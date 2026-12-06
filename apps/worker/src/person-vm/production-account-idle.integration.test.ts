@@ -566,6 +566,7 @@ suite('production account idle ownership', () => {
           beforeDispatch?: () => Promise<unknown>,
           status = 200,
           model = false,
+          vocational = false,
         ): Promise<unknown> => {
           const request = new IncomingMessage(new Socket());
           request.headers = { 'x-allrice-account-control': entry.secret };
@@ -580,6 +581,7 @@ suite('production account idle ownership', () => {
                   model,
                 }),
                 ...(command === 'read-turn-dispatch' && { model }),
+                ...(command === 'read-session' && vocational && { vocational }),
               },
             }),
           );
@@ -873,6 +875,15 @@ suite('production account idle ownership', () => {
                 ),
               ).resolves.toEqual({ status: 'binding_pending' });
               await expect(
+                guestRead(
+                  'read-turn-prep',
+                  AbortSignal.timeout(1_000),
+                  undefined,
+                  503,
+                  true,
+                ),
+              ).resolves.toBe(503);
+              await expect(
                 guestRead('read-session', signal, undefined, 503),
               ).resolves.toBe(503);
             } finally {
@@ -903,10 +914,49 @@ suite('production account idle ownership', () => {
               await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
             }
           }, 'allrice_d_entry_account_model_selections');
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead('read-model', AbortSignal.timeout(3_000));
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(blocked, 'legacy model: first SQL wait');
+              await vi.waitFor(
+                async () => expect(await blocked()).toHaveLength(0),
+                { interval: 10 },
+              );
+              release();
+              await expect(reading).resolves.toBeNull();
+            } finally {
+              release();
+              await reading.catch(() => {});
+            }
+          }, 'allrice_d_entry_account_model_selections');
+          await underReadLock(async (blocked, release) => {
+            const reading = guestRead(
+              'read-turn-dispatch',
+              AbortSignal.timeout(4_000),
+              undefined,
+              200,
+              true,
+            );
+            void reading.catch(() => {});
+            try {
+              await blockedBackend(blocked, 'model selection before A2 revoke');
+              await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+              // The first model statement succeeds after the lock is freed.
+              // No model retry is needed to discover the changed A2 root.
+              release();
+              await expect(reading).rejects.toMatchObject({ code: 'DENIED' });
+            } finally {
+              release();
+              await reading.catch(() => {});
+              await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+            }
+          }, 'allrice_d_entry_account_model_selections');
           for (const [command, relation] of [
             ['read-turn-prep', 'allrice_d_entry_account_model_selections'],
             ['read-turn-dispatch', 'allrice_d_entry_account_model_selections'],
             ['read-model', 'allrice_d_entry_account_model_selections'],
+            ['read-session', 'allrice_d_entry_a2_revocation_freezes'],
             ['read-turn-prep', 'allrice_audit_events'],
             ['read-turn-prep', 'allrice_personal_skill_bindings'],
           ] as const) {
@@ -945,6 +995,7 @@ suite('production account idle ownership', () => {
                       undefined,
                       200,
                       relation === 'allrice_d_entry_account_model_selections',
+                      command === 'read-session',
                     );
               const pending = reading.catch((error: unknown) => error);
               try {
