@@ -515,7 +515,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             const notice = (await failure.boundingBox())!;
             const composer = (await card.boundingBox())!;
             expect(Math.abs(notice.x - composer.x)).toBeLessThanOrEqual(1);
-            expect(notice.y + notice.height).toBeLessThan(composer.y);
+            const gap = composer.y - notice.y - notice.height;
+            expect(gap).toBeGreaterThan(0);
+            expect(gap).toBeLessThanOrEqual(16);
             expect(
               await failure.evaluate((node) => getComputedStyle(node).fontSize),
             ).toBe('13px');

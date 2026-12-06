@@ -41,7 +41,11 @@ export function bindEmployeeAccountTaskQueue(
       <NativeTaskQueueStatus queue={queue} threadId={target.threadId} />
     ) : null;
   }
+  // Keep the queue adjacent to the editor, after the new-session guide.
   ctx.slots.inject(dock, () =>
-    ctx.slots.register({ name: dock, id: 'allrice-account-task-queue' }, Queue),
+    ctx.slots.register(
+      { name: dock, id: 'allrice-account-task-queue', order: 1 },
+      Queue,
+    ),
   );
 }
