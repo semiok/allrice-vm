@@ -207,9 +207,9 @@ export function useVocationalBrandMedia({
     return () => read.abort();
   }, [active, clients, scope, revision, refresh]);
 
-  const hasBinding = employees.some(
-    ({ id }) => !readPending.has(id) && !!entries.get(id)?.binding,
-  );
+  // Keep installed rows mounted during revalidation. Their revisions and
+  // entry actions still require a current authorized read.
+  const hasBinding = employees.some(({ id }) => !!entries.get(id)?.binding);
   const loading = employees.some(
     ({ id }) => readPending.has(id) || !entries.has(id),
   );

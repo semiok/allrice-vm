@@ -437,6 +437,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             json: { installed: false, revision: 1, enabledEmployeeIds: [] },
           }),
         );
+        await page.route('**/api/v1/me/native-task-queue?*', (route) =>
+          route.fulfill({
+            json: { tasks: [], activeLimit: 4, nextCursor: null },
+          }),
+        );
         await page.goto(host.origin);
         await page.waitForFunction(
           (threadId) => window.__f0?.selection().thread === threadId,
@@ -641,6 +646,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       let forwarded = 0;
       try {
         await page.route('**/api/v1/d-entry/account/rpc', (route) => {
+          if (route.request().postDataJSON().endpoint !== 'session/prompt')
+            return route.fallback();
           forwarded++;
           return route.fulfill({ status: 500 });
         });
@@ -699,6 +706,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await opening(third.root.threadId).waitFor();
         expect(await opening(next.root.threadId).count()).toBe(0);
         expect(await current.getAttribute('aria-selected')).toBe('true');
+        await page.mouse.move(700, 60);
         const artifacts = await createBrowserArtifacts();
         console.info('Cold selection Chromium evidence:', artifacts);
         for (const theme of ['light', 'dark'] as const) {
