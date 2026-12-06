@@ -7,6 +7,7 @@
 在专用干净 worktree 安装锁定依赖，使用 Node 22.23.2、同一 Chromium 二进制和 PostgreSQL 17 加 pgvector。fixture 通过本机 OpenSSL 生成一次性 loopback TLS 证书。
 
 ```sh
+pnpm build:test-sources
 pnpm exec vitest run scripts/bench-42-speed
 pnpm exec tsc -p scripts/bench-42-speed/tsconfig.json
 pnpm exec eslint scripts/bench-42-speed --max-warnings=0
