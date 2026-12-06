@@ -1,3 +1,4 @@
+import { accountTurnModelPhaseHeader } from '../src/native-web/account-capabilities/turn-context-wire.js';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import type { DEntryAccountHostKey } from '@allrice/contracts';
@@ -307,8 +308,10 @@ export async function openBrandMediaControlFixture(
           signal: active,
         },
       );
+      const phase = upstream.headers.get(accountTurnModelPhaseHeader);
       const body = Buffer.from(await upstream.arrayBuffer());
       response.writeHead(upstream.status, {
+        ...(phase !== null && { [accountTurnModelPhaseHeader]: phase }),
         'content-type':
           upstream.headers.get('content-type') ?? 'application/json',
       });

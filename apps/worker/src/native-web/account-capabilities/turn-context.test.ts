@@ -1,7 +1,10 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { expect, it, vi } from 'vitest';
 import { createGuestTurnContext } from './turn-context.js';
-import type { AccountTurnPrep } from './turn-context-wire.js';
+import type {
+  AccountTurnDispatch,
+  AccountTurnPrep,
+} from './turn-context-wire.js';
 
 function fixture() {
   const agent = { session: { id: 'session' } } as Agent;
@@ -41,7 +44,10 @@ function fixture() {
     (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
   >(async () => value);
   const readDispatch = vi.fn<
-    (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
+    (
+      id: string,
+      signal: AbortSignal,
+    ) => Promise<AccountTurnDispatch | undefined>
   >(async () => ({
     ...value,
     modelRoute: { ...value.modelRoute!, model: 'changed' },

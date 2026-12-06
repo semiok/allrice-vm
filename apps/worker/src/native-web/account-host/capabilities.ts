@@ -146,6 +146,7 @@ export function createAccountHostCapabilityHandler(
       id,
       personId,
       organizationId,
+      receivedAt,
       grantBudget,
       readWithCurrentHost,
       logGuestReadFailure,
@@ -267,15 +268,19 @@ export function createAccountHostCapabilityHandler(
         'content-type': 'application/json',
         'cache-control': 'no-store',
       };
+      const phaseHeaders = () => ({
+        ...headers,
+        [accountTurnModelPhaseHeader]: String(
+          Math.floor(performance.now() - receivedAt),
+        ),
+      });
       const beginModel = () => {
         if (modelBudget.started()) return;
+        const started = phaseHeaders();
         modelBudget.start();
         // This phase marker carries no scope or model data. It lets Guest
         // receipt reading use the model deadline after the binding wait.
-        response.writeHead(200, {
-          ...headers,
-          [accountTurnModelPhaseHeader]: 'started',
-        });
+        response.writeHead(200, started);
         response.flushHeaders();
       };
       const value = await withLinkedAbortSignal(
@@ -342,7 +347,11 @@ export function createAccountHostCapabilityHandler(
         return;
       }
       if (!('failure' in value)) touchAccountToolGrants(entry, id);
-      if (!modelBudget.started()) response.writeHead(200, headers);
+      if (!modelBudget.started()) {
+        const selectionEnabled =
+          body.command === 'read-turn-dispatch' && body.args.model;
+        response.writeHead(200, selectionEnabled ? phaseHeaders() : headers);
+      }
       response.end(JSON.stringify(value));
       return;
     }

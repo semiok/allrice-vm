@@ -97,6 +97,7 @@ export function createAccountGuestTurnReader(
 ) {
   const receipts = accountTurnContextReceipts(z);
   const model = config.modelSelection === true;
+  let legacyProtocol = false;
   async function read<T>(
     command: 'read-turn-prep' | 'read-turn-dispatch',
     args: { id: string; brandMedia?: boolean },
@@ -110,8 +111,8 @@ export function createAccountGuestTurnReader(
       : caller;
     let retried = false;
     for (;;) {
-      let modelPhase = false;
       try {
+        const sentAt = performance.now();
         const response = await postAccountGuestControl(
           config,
           command,
@@ -119,19 +120,29 @@ export function createAccountGuestTurnReader(
           active,
         );
         if (response.ok) {
-          modelPhase =
-            dynamicDispatch &&
-            response.headers.get(accountTurnModelPhaseHeader) === 'started';
-          const timer = modelPhase
-            ? setTimeout(
-                () =>
-                  deadline?.abort(Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE')),
-                accountModelReadTimeoutMs,
-              ).unref()
-            : undefined;
-          const expiresAt = modelPhase
-            ? performance.now() + accountModelReadTimeoutMs
+          if (command === 'read-turn-prep') legacyProtocol = false;
+          const phase = response.headers.get(accountTurnModelPhaseHeader);
+          const elapsed =
+            phase !== null && /^\d+$/u.test(phase) ? Number(phase) : Number.NaN;
+          if (dynamicDispatch && !Number.isSafeInteger(elapsed)) {
+            await response.body?.cancel().catch(() => {});
+            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+          }
+          // The Guest sends before the Host starts its local clock. Adding
+          // the Host's receive-to-model duration to our send time yields a
+          // conservative deadline without synchronizing the two clocks.
+          const expiresAt = dynamicDispatch
+            ? sentAt + elapsed + accountModelReadTimeoutMs
             : Number.POSITIVE_INFINITY;
+          const remaining = Math.ceil(expiresAt - performance.now());
+          const timeout = () => Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+          if (remaining <= 0) {
+            deadline?.abort(timeout());
+            throw timeout();
+          }
+          const timer = dynamicDispatch
+            ? setTimeout(() => deadline?.abort(timeout()), remaining).unref()
+            : undefined;
           try {
             const value = schema.parse(await response.json());
             active.throwIfAborted();
@@ -153,13 +164,18 @@ export function createAccountGuestTurnReader(
           response.status === 503 &&
           response.headers.get('x-allrice-account-retry') ===
             accountTurnPrepFallback
-        )
+        ) {
+          legacyProtocol = false;
           return undefined;
+        }
         if (response.status === 502 && !dynamicDispatch) {
           if (!retried) {
             retried = true;
             continue;
           }
+          // Only prep detects a retained Guest's older Worker. Dispatch
+          // never interprets an ambiguous failure as a new selection budget.
+          if (command === 'read-turn-prep') legacyProtocol = true;
           return undefined;
         }
         if (response.status >= 500)
@@ -168,7 +184,6 @@ export function createAccountGuestTurnReader(
       } catch (error) {
         active.throwIfAborted();
         if (
-          modelPhase ||
           dynamicDispatch ||
           retried ||
           !accountGuestReadTransportFailed(error)
@@ -183,6 +198,8 @@ export function createAccountGuestTurnReader(
       return read('read-turn-prep', { id, brandMedia }, active, receipts.prep);
     },
     async readDispatch(id: string, active: AbortSignal) {
+      active.throwIfAborted();
+      if (legacyProtocol) return;
       const value = await read(
         'read-turn-dispatch',
         { id },

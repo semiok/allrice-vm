@@ -224,11 +224,11 @@ it('starts the selection deadline after the binding wait and never retries a sta
     { ...accountReverse, modelSelection: true },
     z,
   );
-  const response = () =>
+  const response = (phase = '0') =>
     new Response(null, {
-      headers: { 'x-allrice-account-turn-model-phase': 'started' },
+      headers: { 'x-allrice-account-turn-model-phase': phase },
     });
-  const denied = response();
+  const denied = response('3999');
   vi.spyOn(denied, 'json').mockImplementation(async () => {
     now = 4_001;
     return { failure: 'denied' };
@@ -257,13 +257,62 @@ it('starts the selection deadline after the binding wait and never retries a sta
       'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
     );
     expect(send).toHaveBeenCalledTimes(2);
+    now = 0;
+    const delayedHeaders = response();
+    const body = vi.spyOn(delayedHeaders, 'json');
+    send.mockImplementationOnce(async () => {
+      now = 3_500;
+      return delayedHeaders;
+    });
+    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
+    );
+    expect(body).not.toHaveBeenCalled();
     send.mockResolvedValueOnce(new Response(null, { status: 502 }));
     await expect(reader.readDispatch('session', signal)).rejects.toThrow(
       'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
-    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledTimes(4);
   } finally {
     clock.mockRestore();
+    send.mockRestore();
+  }
+});
+
+it('detects older Worker support during prep before legacy dynamic dispatch', async () => {
+  const send = vi.spyOn(globalThis, 'fetch');
+  const signal = new AbortController().signal;
+  const reader = createAccountGuestTurnReader(
+    { ...accountReverse, modelSelection: true },
+    z,
+  );
+  try {
+    send
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }));
+    await expect(
+      reader.readPrep('session', signal, true),
+    ).resolves.toBeUndefined();
+    await expect(
+      reader.readDispatch('session', signal),
+    ).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(2);
+    send
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 503,
+          headers: { 'x-allrice-account-retry': 'turn-prep-fallback' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(
+      reader.readPrep('session', signal, true),
+    ).resolves.toBeUndefined();
+    await expect(reader.readDispatch('session', signal)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    );
+    expect(send).toHaveBeenCalledTimes(4);
+  } finally {
     send.mockRestore();
   }
 });
