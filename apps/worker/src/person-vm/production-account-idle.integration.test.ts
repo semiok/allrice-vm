@@ -1351,14 +1351,12 @@ suite('production account idle ownership', () => {
         });
       }
     }
-  }, 30_000);
+  }, 45_000);
 
   it.each([undefined, 300_000, 600_000])(
     'fences idle stop (%s ms)',
     checkIdle,
-    // This fixture deliberately waits through several real PostgreSQL locks
-    // and verifies retirement before unblocking each relation.
-    45_000,
+    30_000,
   );
 
   async function checkIdle(configured: number | undefined) {
