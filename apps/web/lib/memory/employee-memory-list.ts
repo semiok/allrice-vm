@@ -8,6 +8,7 @@ type Snapshot = {
   page: MemoryList | null;
   loading: boolean;
   revalidating: boolean;
+  recheckingAccess: boolean;
   error: string;
   accessRevision: number;
 };
@@ -21,6 +22,7 @@ export function createEmployeeMemoryList(
     page: null,
     loading: true,
     revalidating: false,
+    recheckingAccess: false,
     error: '',
     accessRevision: 0,
   };
@@ -42,6 +44,7 @@ export function createEmployeeMemoryList(
       page: null,
       loading: false,
       revalidating: false,
+      recheckingAccess: false,
       error: memoryReadFailed,
       accessRevision: snapshot.accessRevision + 1,
     });
@@ -53,7 +56,10 @@ export function createEmployeeMemoryList(
       return () => listeners.delete(listener);
     },
     clear,
-    refresh(caller?: AbortSignal, { silent = true, joinInitial = false } = {}) {
+    refresh(
+      caller?: AbortSignal,
+      { silent = true, joinInitial = false, recheckAccess = false } = {},
+    ) {
       if (caller?.aborted || owner?.aborted) return;
       if (
         joinInitial &&
@@ -62,7 +68,8 @@ export function createEmployeeMemoryList(
         !pending.controller.signal.aborted
       )
         return pending.done;
-      const reportErrors = !silent || pending?.reportErrors === true;
+      const reportErrors =
+        recheckAccess || !silent || pending?.reportErrors === true;
       pending?.controller.abort();
       const controller = new AbortController();
       const signal = AbortSignal.any([
@@ -70,12 +77,20 @@ export function createEmployeeMemoryList(
         ...(owner ? [owner] : []),
         ...(caller ? [caller] : []),
       ]);
-      if (reportErrors && !snapshot.revalidating)
+      if (recheckAccess)
+        update({ page: null, revalidating: true, recheckingAccess: true });
+      else if (reportErrors && !snapshot.revalidating)
         update({ revalidating: true });
       const done = (async () => {
         try {
           const page = await list(signal);
-          if (!signal.aborted) update({ page, loading: false, error: '' });
+          if (!signal.aborted)
+            update({
+              page,
+              loading: false,
+              recheckingAccess: false,
+              error: '',
+            });
         } catch (cause) {
           if (signal.aborted) return;
           if (cause instanceof MemoryAccessLost) clear();

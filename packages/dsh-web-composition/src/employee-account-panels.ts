@@ -273,6 +273,8 @@ export function bindEmployeeAccountPanels(
     }, active);
     const stopMemoryAccess = drafts.subscribeDrafts((change) => {
       if (change.type === 'revoked') memory.clear();
+      if (change.type === 'recheck-access')
+        void memory.refresh(undefined, { recheckAccess: true });
     });
     active.addEventListener('abort', stopMemoryAccess, { once: true });
     window.addEventListener(

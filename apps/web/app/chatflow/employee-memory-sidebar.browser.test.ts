@@ -954,10 +954,77 @@ suite('MET251 v10 memory sidebar presentation', () => {
       await f.rows
         .getByText('即将被另一页面删除的记忆', { exact: true })
         .click();
+      await expect.poll(() => f.rows.count()).toBe(1);
+      expect(await editor.count()).toBe(0);
+      await f.rows.first().locator('button').click();
+      await f.page.getByRole('button', { name: '修改', exact: true }).click();
       await expect
         .poll(() => editor.getByLabel(/一句话/).inputValue())
         .toBe('保留另一条记忆的草稿');
       expect(await f.rows.count()).toBe(1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['source-403', 'source-404'])(
+    'preserves the draft when a scoped source returns %s',
+    async (outcome) => {
+      const f = await fixture('manager-late=' + outcome);
+      const editor = f.page.getByRole('form', { name: 'Rice · 修改记忆' });
+      try {
+        await f.rows.first().locator('button').click();
+        await f.page.getByRole('button', { name: '修改', exact: true }).click();
+        await editor.getByLabel(/一句话/).fill('来源失效时保留的草稿');
+        await editor.getByRole('button', { name: '保存' }).click();
+        await expect
+          .poll(() => f.page.getByLabel('写请求次数').textContent())
+          .toBe('1');
+        await f.page
+          .locator('#release-memory-write')
+          .evaluate((button: HTMLButtonElement) => button.click());
+        await editor.getByRole('alert').waitFor();
+        await expect
+          .poll(() => editor.getByLabel(/一句话/).isEditable())
+          .toBe(true);
+        expect(await editor.getByLabel(/一句话/).inputValue()).toBe(
+          '来源失效时保留的草稿',
+        );
+        await f.page.keyboard.press('Escape');
+        await f.rows.first().locator('button').click();
+        await f.page.getByRole('button', { name: '修改', exact: true }).click();
+        expect(await editor.getByLabel(/一句话/).inputValue()).toBe(
+          '来源失效时保留的草稿',
+        );
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it('rechecks a late record denial in the current conversation', async () => {
+    const f = await fixture('manager-late=removed');
+    const editor = f.page.getByRole('form', { name: 'Rice · 修改记忆' });
+    try {
+      await f.rows.first().locator('button').click();
+      await f.page.getByRole('button', { name: '修改', exact: true }).click();
+      await editor.getByLabel(/一句话/).fill('被删除记忆的草稿');
+      await editor.getByRole('button', { name: '保存' }).click();
+      await expect
+        .poll(() => f.page.getByLabel('写请求次数').textContent())
+        .toBe('1');
+      await f.page
+        .locator('#switch-memory-session')
+        .evaluate((button: HTMLButtonElement) => button.click());
+      await expect
+        .poll(() => editor.getByLabel(/一句话/).inputValue())
+        .toBe('被删除记忆的草稿');
+      await f.page
+        .locator('#release-memory-write')
+        .evaluate((button: HTMLButtonElement) => button.click());
+      await f.page.getByText('还没有记忆', { exact: true }).waitFor();
+      expect(await editor.count()).toBe(0);
+      expect(await f.rows.count()).toBe(0);
     } finally {
       await f.close();
     }

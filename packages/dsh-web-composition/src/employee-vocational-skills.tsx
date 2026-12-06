@@ -912,7 +912,11 @@ function VocationalView({
         checked={checked}
         disabled={disabled}
         reading={readBusy}
-        unconfirmed={!!uncertain}
+        unconfirmed={uncertain?.writes.some(
+          (write) =>
+            write.installationId === item.id &&
+            (!write.instanceId || write.instanceId === employee.id),
+        )}
         onChange={(next) =>
           submit(makeWrite(item, next ? 'enable' : 'disable', employee.id))
         }
@@ -1808,7 +1812,9 @@ function VocationalView({
         disabled={!catalog?.canManage || !!uncertain}
         busy={busy}
         reading={readBusy}
-        unconfirmed={!!uncertain}
+        unconfirmed={uncertain?.writes.some(
+          ({ installationId }) => installationId === installedSkill.id,
+        )}
         commit={(ids, enabled) =>
           submit(skillEmployeeWrites(installedSkill, ids, () => enabled))
         }

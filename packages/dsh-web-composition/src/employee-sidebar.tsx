@@ -100,9 +100,11 @@ export function EmployeeSidebar({
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState(false);
   const sidebarCollapsed = useRef(collapsed);
+  const sidebarRevision = useRef(0);
   useLayoutEffect(() => {
     sidebarCollapsed.current = collapsed;
-  }, [collapsed]);
+    sidebarRevision.current++;
+  }, [collapsed, compact]);
   useEffect(() => {
     if (!created) return;
     const root = document.documentElement;
@@ -214,6 +216,7 @@ export function EmployeeSidebar({
                 closeMobile();
               }}
               onSelectSession={(id) => {
+                const revision = sidebarRevision.current;
                 const selection = snapshot.tree.onSelectSession(id);
                 if (!selection) {
                   closePanel();
@@ -221,7 +224,8 @@ export function EmployeeSidebar({
                   return;
                 }
                 return selection.then((opened) => {
-                  if (opened) closeMobile();
+                  if (opened && sidebarRevision.current === revision)
+                    closeMobile();
                   return opened;
                 });
               }}

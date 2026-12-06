@@ -343,6 +343,11 @@ export function apply(ctx: Context) {
       const quotedRootCrumb = 'root-quoted';
       const folderCrumb = 'materials';
       const quotedFolderCrumb = 'materials-quoted';
+      const unavailableConversation: InputTriggerCandidate = {
+        name: '会话已不可用',
+        icon: 'session',
+        section: '历史会话',
+      };
       let mentionRefresh:
         | {
             sessionId: string;
@@ -397,18 +402,31 @@ export function apply(ctx: Context) {
                 .map(({ source, items }) => [source, items]),
             );
             const conversations = references.get(sessionReferenceSource);
-            const visibleConversations = conversations?.filter(({ value }) => {
-              const target = conversationPick.safeParse(
-                JSON.parse(value ?? 'null'),
-              );
-              return (
-                target.success &&
-                mayReference(sessionId, target.data.nativeSessionId)
-              );
-            });
+            const selectedIndex =
+              menu.highlight?.source === sessionReferenceSource
+                ? menu.highlight.index
+                : -1;
+            const visibleConversations = conversations?.flatMap(
+              (candidate, index) => {
+                const target = conversationPick.safeParse(
+                  JSON.parse(candidate.value ?? 'null'),
+                );
+                if (
+                  target.success &&
+                  mayReference(sessionId, target.data.nativeSessionId)
+                )
+                  return [candidate];
+                // rc.2 parks the keyboard highlight by index. Keep the slot
+                // occupied by an inert row until moving or reopening the menu.
+                return index <= selectedIndex ? [unavailableConversation] : [];
+              },
+            );
             const withdrewConversation =
               visibleConversations &&
-              visibleConversations.length !== conversations?.length;
+              (visibleConversations.length !== conversations?.length ||
+                visibleConversations.some(
+                  (candidate, index) => candidate !== conversations?.[index],
+                ));
             if (!rows && !withdrewConversation) return;
             if (withdrewConversation)
               references.set(sessionReferenceSource, visibleConversations);

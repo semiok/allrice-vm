@@ -198,9 +198,10 @@ suite('A4 queue display with the real hook and native button', () => {
       await page.route('**/api/v1/me/native-task-queue*', (route) => {
         if (route.request().method() === 'DELETE') {
           readState = 'failed';
-          return route.fulfill({ status: 503 });
+          return route.fulfill({ status: 503, json: {} });
         }
-        if (readState === 'failed') return route.fulfill({ status: 503 });
+        if (readState === 'failed')
+          return route.fulfill({ status: 503, json: {} });
         return route.fulfill({
           json: {
             activeLimit: 4,
@@ -218,10 +219,10 @@ suite('A4 queue display with the real hook and native button', () => {
           response.status() === 503,
       );
       await queue.getByRole('button', { name: '取消', exact: true }).click();
-      await (await failedRead).finished();
+      await failedRead;
       const uncertain = queue
         .getByRole('alert')
-        .getByText('暂时无法确认取消结果，请重试。');
+        .getByText('暂时无法确认任务是否取消。');
       await uncertain.waitFor();
       readState = 'empty';
       await page.clock.fastForward(4_001);

@@ -209,6 +209,12 @@ export function createAccountWorkbenchBrowser(
       headers,
       signal: active,
       body: JSON.stringify({ accountId, ...fields }),
+    }).catch((error: unknown) => {
+      if (path === 'select' && error instanceof TypeError && !active.aborted)
+        throw new TemporarySelectionFailure('Session unavailable', {
+          cause: error,
+        });
+      throw error;
     });
     active.throwIfAborted();
     return acceptAccountReply(reply, active);
@@ -1153,7 +1159,7 @@ export function createAccountWorkbenchBrowser(
         throw Error('Ant collaboration unavailable');
       return accountAntCollabViewStateSchema.parse(wire.result.value);
     },
-    onSelectionCommitted(selection, replace) {
+    onSelectionCommitted(selection, replace, options) {
       signal.throwIfAborted();
       const root = knownRoot(selection);
       if (!root) return Promise.reject(Error('Session unavailable'));
@@ -1161,7 +1167,7 @@ export function createAccountWorkbenchBrowser(
       const target = { workspaceId, employeeInstanceId, threadId };
       initialRestoration = false;
       pendingAddress = { root, replace };
-      return focusSelection(target);
+      return focusSelection(target, options);
     },
   };
 

@@ -890,154 +890,172 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 30_000);
 
-    it('keeps the old draft on a temporary focus failure and fences its submit', async () => {
-      const { page, first, next, calls, interceptSelect } = await open();
-      const before = calls.length;
-      const results: number[] = [];
-      try {
-        interceptSelect((route) => route.fulfill({ status: 503 }));
-        await page.route('**/api/session/prompt', async (route) => {
-          const status = await page.evaluate(
-            (body) => window.__f0Document.prompt(body),
-            route.request().postData()!,
+    it.each(['503', 'disconnect'])(
+      'keeps the old draft on %s during focus recovery and fences its submit',
+      async (failure) => {
+        const { page, first, next, calls, interceptSelect } = await open();
+        const before = calls.length;
+        const results: number[] = [];
+        try {
+          interceptSelect((route) =>
+            failure === 'disconnect' &&
+            route.request().postDataJSON().selection.threadId ===
+              first.root.threadId
+              ? route.abort('failed')
+              : route.fulfill({ status: 503 }),
           );
-          results.push(status);
-          await route.fulfill({ status });
-        });
-        const sidebar = page.locator('#chat-sidebar');
-        const editor = page.locator(
-          `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
-        );
-        await editor.fill('暂时失去确认也保留的草稿');
-        const colleague = sidebar.getByRole('region', {
-          name: name.b,
-          exact: true,
-        });
-        await colleague.getByText(name.b, { exact: true }).click();
-        await colleague
-          .getByRole('treeitem')
-          .filter({ hasText: title.b })
-          .click();
-        await sidebar
-          .getByText('暂时无法打开会话。', { exact: true })
-          .waitFor();
-        await expect
-          .poll(() => calls.slice(before).map(({ threadId }) => threadId))
-          .toEqual([next.root.threadId, first.root.threadId]);
-        expect(
-          await sidebar
-            .locator(`[data-row-key="session:${first.root.threadId}"]`)
-            .getAttribute('aria-selected'),
-        ).toBe('true');
-        await editor.press('Enter');
-        await expect.poll(() => results).toEqual([409]);
-        await expect
-          .poll(() => editor.innerText())
-          .toBe('暂时失去确认也保留的草稿');
-      } finally {
-        await page.close();
-      }
-    });
-
-    it('lets a newer mobile selection win over a held automation directory read', async () => {
-      const { page, bootstrap, first, next, calls, interceptSelect } =
-        await open();
-      const allowSelection = Promise.withResolvers<void>();
-      const allowDirectory = Promise.withResolvers<void>();
-      let directoryReads = 0;
-      try {
-        await page.setViewportSize({ width: 390, height: 844 });
-        await page.route('**/api/schedule/catalog', async (route) => {
-          directoryReads++;
-          await allowDirectory.promise;
-          await route.continue();
-        });
-        interceptSelect(async (route) => {
-          await allowSelection.promise;
-          await route.fulfill({
-            json: {
-              threadId: next.root.threadId,
-              directory: {
-                ...bootstrap.directory,
-                revision: 2,
-                roots: [first.root, next.root],
-              },
-            },
+          await page.route('**/api/session/prompt', async (route) => {
+            const status = await page.evaluate(
+              (body) => window.__f0Document.prompt(body),
+              route.request().postData()!,
+            );
+            results.push(status);
+            await route.fulfill({ status });
           });
-        });
-        const sidebar = page.locator('#chat-sidebar');
-        const expand = sidebar.getByRole('button', { name: '展开侧边栏' });
-        if (await expand.isVisible()) await expand.click();
-        const colleague = sidebar.getByRole('region', {
-          name: name.b,
-          exact: true,
-        });
-        await colleague.getByText(name.b, { exact: true }).click();
-        await sidebar
-          .getByRole('button', { name: '自动化任务', exact: true })
-          .click();
-        await expect.poll(() => directoryReads).toBeGreaterThan(0);
-        const tasks = page.getByTestId('task-manager-page');
-        const create = tasks
-          .getByRole('button', { name: /^新建(?:任务)?$/ })
-          .first();
-        const reading = tasks
-          .getByRole('button', { name: '正在读取员工…' })
-          .first();
-        await create.click();
-        await reading.waitFor();
-        await expand.click();
-        await colleague
-          .getByRole('treeitem')
-          .filter({ hasText: title.b })
-          .click();
-        await expect
-          .poll(() => calls.at(-1)?.threadId)
-          .toBe(next.root.threadId);
-        await sidebar.getByRole('button', { name: '收起侧边栏' }).click();
-        await page.evaluate(
-          (directory) => {
-            Object.defineProperty(
-              document,
-              Symbol.for('allrice.d-entry.schedule-directory'),
-              {
-                configurable: true,
-                value: directory,
+          const sidebar = page.locator('#chat-sidebar');
+          const editor = page.locator(
+            `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          );
+          await editor.fill('暂时失去确认也保留的草稿');
+          const colleague = sidebar.getByRole('region', {
+            name: name.b,
+            exact: true,
+          });
+          await colleague.getByText(name.b, { exact: true }).click();
+          await colleague
+            .getByRole('treeitem')
+            .filter({ hasText: title.b })
+            .click();
+          await sidebar
+            .getByText('暂时无法打开会话。', { exact: true })
+            .waitFor();
+          await expect
+            .poll(() => calls.slice(before).map(({ threadId }) => threadId))
+            .toEqual([next.root.threadId, first.root.threadId]);
+          expect(
+            await sidebar
+              .locator(`[data-row-key="session:${first.root.threadId}"]`)
+              .getAttribute('aria-selected'),
+          ).toBe('true');
+          await editor.press('Enter');
+          await expect.poll(() => results).toEqual([409]);
+          await expect
+            .poll(() => editor.innerText())
+            .toBe('暂时失去确认也保留的草稿');
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
+    it.each(['collapsed', 'reopened'])(
+      'keeps the mobile sidebar %s after a newer session selection wins over automation',
+      async (sidebarState) => {
+        const { page, bootstrap, first, next, calls, interceptSelect } =
+          await open();
+        const allowSelection = Promise.withResolvers<void>();
+        const allowDirectory = Promise.withResolvers<void>();
+        let directoryReads = 0;
+        try {
+          await page.setViewportSize({ width: 390, height: 844 });
+          await page.route('**/api/schedule/catalog', async (route) => {
+            directoryReads++;
+            await allowDirectory.promise;
+            await route.continue();
+          });
+          interceptSelect(async (route) => {
+            await allowSelection.promise;
+            await route.fulfill({
+              json: {
+                threadId: next.root.threadId,
+                directory: {
+                  ...bootstrap.directory,
+                  revision: 2,
+                  roots: [first.root, next.root],
+                },
               },
-            );
-            document.dispatchEvent(
-              new Event('allrice:d-entry:schedule-directory'),
-            );
-          },
-          {
-            employees: [
-              {
-                id: first.employee.instanceId,
-                name: name.a,
-                workspaceId: first.root.workspaceId,
-                available: true,
-              },
-            ],
-            tasks: [],
-          },
-        );
-        allowDirectory.resolve();
-        await reading.waitFor({ state: 'detached' });
-        expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
-        expect(
-          await page.getByRole('dialog', { name: '选择员工' }).count(),
-        ).toBe(0);
-        allowSelection.resolve();
-        await expect
-          .poll(() => page.evaluate(() => window.__f0.selection().thread))
-          .toBe(next.root.threadId);
-        await expand.waitFor();
-      } finally {
-        allowDirectory.resolve();
-        allowSelection.resolve();
-        await page.close();
-      }
-    }, 30_000);
+            });
+          });
+          const sidebar = page.locator('#chat-sidebar');
+          const expand = sidebar.getByRole('button', { name: '展开侧边栏' });
+          if (await expand.isVisible()) await expand.click();
+          const colleague = sidebar.getByRole('region', {
+            name: name.b,
+            exact: true,
+          });
+          await colleague.getByText(name.b, { exact: true }).click();
+          await sidebar
+            .getByRole('button', { name: '自动化任务', exact: true })
+            .click();
+          await expect.poll(() => directoryReads).toBeGreaterThan(0);
+          const tasks = page.getByTestId('task-manager-page');
+          const create = tasks
+            .getByRole('button', { name: /^新建(?:任务)?$/ })
+            .first();
+          const reading = tasks
+            .getByRole('button', { name: '正在读取员工…' })
+            .first();
+          await create.click();
+          await reading.waitFor();
+          await expand.click();
+          await colleague
+            .getByRole('treeitem')
+            .filter({ hasText: title.b })
+            .click();
+          await expect
+            .poll(() => calls.at(-1)?.threadId)
+            .toBe(next.root.threadId);
+          await sidebar.getByRole('button', { name: '收起侧边栏' }).click();
+          if (sidebarState === 'reopened') await expand.click();
+          await page.evaluate(
+            (directory) => {
+              Object.defineProperty(
+                document,
+                Symbol.for('allrice.d-entry.schedule-directory'),
+                {
+                  configurable: true,
+                  value: directory,
+                },
+              );
+              document.dispatchEvent(
+                new Event('allrice:d-entry:schedule-directory'),
+              );
+            },
+            {
+              employees: [
+                {
+                  id: first.employee.instanceId,
+                  name: name.a,
+                  workspaceId: first.root.workspaceId,
+                  available: true,
+                },
+              ],
+              tasks: [],
+            },
+          );
+          allowDirectory.resolve();
+          await reading.waitFor({ state: 'detached' });
+          expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
+          expect(
+            await page.getByRole('dialog', { name: '选择员工' }).count(),
+          ).toBe(0);
+          allowSelection.resolve();
+          await expect
+            .poll(() => page.evaluate(() => window.__f0.selection().thread))
+            .toBe(next.root.threadId);
+          await sidebar
+            .getByRole('button', {
+              name: sidebarState === 'reopened' ? '收起侧边栏' : '展开侧边栏',
+            })
+            .waitFor();
+        } finally {
+          allowDirectory.resolve();
+          allowSelection.resolve();
+          await page.close();
+        }
+      },
+      30_000,
+    );
 
     it('commits a new session with only its creation request when the receipt arrives first', async () => {
       const { page, bootstrap, first, next, calls, interceptSelect } =

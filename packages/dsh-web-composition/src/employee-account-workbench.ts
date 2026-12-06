@@ -171,6 +171,7 @@ export interface EmployeeAccountWorkbenchPort {
   onSelectionCommitted?(
     selection: DEntrySelectionInput,
     replace: boolean,
+    options?: { retainViewOnTemporaryFailure?: true },
   ): Promise<void> | undefined;
 }
 
@@ -832,6 +833,7 @@ export function bindEmployeeAccountWorkbench(
                 ? port.onSelectionCommitted?.(
                     { workspaceId, employeeInstanceId, threadId },
                     true,
+                    { retainViewOnTemporaryFailure: true },
                   )
                 : port.onSelectionFocused?.(retained.target, {
                     retainViewOnTemporaryFailure: true,

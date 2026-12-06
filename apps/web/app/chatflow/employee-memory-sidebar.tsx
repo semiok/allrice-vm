@@ -35,6 +35,7 @@ type DraftChange =
   | { type: 'saved'; draft: EmployeeMemoryDraft }
   | { type: 'save-failed'; draft: EmployeeMemoryDraft; message: string }
   | { type: 'write-state' }
+  | { type: 'recheck-access' }
   | { type: 'revoked' };
 export type EmployeeMemoryDraftPort = {
   readDraft?(row?: MemoryRow | null): EmployeeMemoryDraft | null;
@@ -99,6 +100,13 @@ export function createEmployeeMemoryDrafts() {
       return () => {
         listeners.delete(listener);
       };
+    },
+    recheckAccess() {
+      notify({ type: 'recheck-access' });
+    },
+    pruneDrafts(visible: ReadonlySet<string>) {
+      for (const id of drafts.keys())
+        if (id !== null && !visible.has(id)) drafts.delete(id);
     },
     clear() {
       drafts.clear();
@@ -272,6 +280,15 @@ function Sidebar(props: Props) {
       }),
     [drafts, dismiss],
   );
+  useLayoutEffect(() => {
+    if (
+      available &&
+      props.active !== false &&
+      selected &&
+      !props.rows.some(({ id }) => id === selected.id)
+    )
+      dismiss();
+  }, [available, dismiss, props.active, props.rows, selected]);
 
   function close() {
     if (pendingWrite.current) return;

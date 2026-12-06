@@ -232,7 +232,7 @@ export function useNativeTaskQueue(
           show({
             error: {
               kind: 'cancel',
-              message: '暂时无法确认取消结果，请重试。',
+              message: '暂时无法确认任务是否取消。',
             },
           });
       } finally {

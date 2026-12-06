@@ -271,20 +271,27 @@ function ManagerReceiptFixture() {
       id: '00000000-0000-4000-8000-000000000005',
       summary: '即将被另一页面删除的记忆',
     };
-    const active =
-      query.get('manager-late') === 'missing' ? [first, second] : [first];
+    const outcome = query.get('manager-late');
+    const active = outcome === 'missing' ? [first, second] : [first];
     let release = () => {};
     let denied = false;
     window.fetch = async (input, init) => {
+      if (init?.method === 'PATCH') {
+        setCount((value) => value + 1);
+        await new Promise<void>((done) => (release = done));
+        if (outcome === 'removed') active.splice(0, 1);
+        return new Response(null, {
+          status: outcome === 'source-403' ? 403 : 404,
+        });
+      }
       if (init?.method === 'POST') {
         setCount((value) => value + 1);
         await new Promise<void>((done) => (release = done));
-        if (query.get('manager-late') === 'deny') {
+        if (outcome === 'deny') {
           denied = true;
           return new Response(null, { status: 403 });
         }
-        if (query.get('manager-late') === 'unknown')
-          return new Response(null, { status: 503 });
+        if (outcome === 'unknown') return new Response(null, { status: 503 });
         const pair = JSON.parse(String(init.body)) as MemorySidebarInput;
         const memory = {
           ...first,

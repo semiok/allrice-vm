@@ -8,6 +8,7 @@ export type VocationalChoice = Readonly<{
   label: string;
   checked: boolean;
   disabled?: boolean;
+  reading?: boolean;
   media?: ReactNode;
 }>;
 
@@ -199,37 +200,47 @@ export function VocationalEmployeePicker({
           choices={choices.filter(
             (choice) =>
               !choice.disabled ||
-              ((saving || reading) && change?.ids.includes(choice.id)),
+              ((saving || (choice.reading ?? reading)) &&
+                change?.ids.includes(choice.id)),
           )}
           disabled={!available || disabled || bulkDisabled || busy || saving}
           onChange={update}
         />
       </div>
       <ul className={flat ? css.pickerRows : css.pickerGrid}>
-        {choices.map(({ id, label, media, checked, disabled: locked }) => (
-          <li key={id}>
-            {media}
-            <span className={css.pickerName}>{label}</span>
-            {commit && (
-              <ChangeStatus
-                change={change}
-                id={id}
+        {choices.map(
+          ({
+            id,
+            label,
+            media,
+            checked,
+            disabled: locked,
+            reading: rowReading,
+          }) => (
+            <li key={id}>
+              {media}
+              <span className={css.pickerName}>{label}</span>
+              {commit && (
+                <ChangeStatus
+                  change={change}
+                  id={id}
+                  checked={checked}
+                  reading={rowReading ?? reading}
+                  unconfirmed={unconfirmed || locked}
+                />
+              )}
+              <Switch
+                className={css.pickerSwitch}
+                label={label}
                 checked={checked}
-                reading={reading}
-                unconfirmed={unconfirmed || locked}
+                disabled={!available || disabled || locked}
+                {...((busy || saving) && { 'aria-disabled': true })}
+                aria-busy={(saving && change.ids.includes(id)) || undefined}
+                onCheckedChange={(enabled) => update([id], enabled)}
               />
-            )}
-            <Switch
-              className={css.pickerSwitch}
-              label={label}
-              checked={checked}
-              disabled={!available || disabled || locked}
-              {...((busy || saving) && { 'aria-disabled': true })}
-              aria-busy={(saving && change.ids.includes(id)) || undefined}
-              onCheckedChange={(enabled) => update([id], enabled)}
-            />
-          </li>
-        ))}
+            </li>
+          ),
+        )}
       </ul>
     </section>
   );
