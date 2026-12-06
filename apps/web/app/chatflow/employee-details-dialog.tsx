@@ -595,6 +595,7 @@ function EmployeeDetailsReader(
                       instanceId={data.profile.instanceId}
                       headers={props.headers}
                       onOpen={props.onOpenMemory}
+                      onAuthenticationRequired={props.onAuthenticationRequired}
                     />
                   )
                 }

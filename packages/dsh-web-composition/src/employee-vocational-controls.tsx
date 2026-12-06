@@ -15,6 +15,7 @@ export type VocationalChoice = Readonly<{
   checked: boolean;
   disabled?: boolean;
   reading?: boolean;
+  readFailed?: boolean;
   unconfirmed?: boolean;
   media?: ReactNode;
 }>;
@@ -30,6 +31,7 @@ function useEmployeeChange() {
   const [changes, setChanges] = useState<
     ReadonlyMap<string, EmployeeBindingChange>
   >(() => new Map());
+  const [writingIds, setWritingIds] = useState<readonly string[]>([]);
   const publish = (ids: readonly string[], change: EmployeeBindingChange) =>
     setChanges((previous) => {
       const next = new Map(previous);
@@ -43,6 +45,7 @@ function useEmployeeChange() {
   ) {
     if (pending.current || !ids.length) return;
     pending.current = true;
+    setWritingIds(ids);
     publish(ids, { enabled });
     const unsettled = new Set(ids);
     let confirmed = false;
@@ -55,12 +58,11 @@ function useEmployeeChange() {
     } finally {
       if (unsettled.size) publish([...unsettled], { enabled, confirmed });
       pending.current = false;
+      setWritingIds([]);
     }
   }
-  const saving = [...changes.values()].some(
-    ({ confirmed }) => confirmed === undefined,
-  );
-  return { changes, save, saving };
+  const saving = writingIds.length > 0;
+  return { changes, save, saving, writingIds };
 }
 
 function ChangeStatus({
@@ -69,6 +71,7 @@ function ChangeStatus({
   label,
   checked,
   reading,
+  readFailed,
   batchPending,
   unconfirmed,
 }: {
@@ -77,16 +80,15 @@ function ChangeStatus({
   label: string;
   checked: boolean;
   reading?: boolean;
+  readFailed?: boolean;
   batchPending?: boolean;
   unconfirmed?: boolean;
 }) {
-  let phase: 'pending' | 'saved' | 'done' | 'failed' | undefined;
+  let phase:
+    'pending' | 'saved' | 'done' | 'failed' | 'read-failed' | undefined;
   if (change) {
-    if (
-      (batchPending || reading) &&
-      change.confirmed &&
-      change.enabled !== checked
-    )
+    if (change.confirmed && readFailed) phase = 'read-failed';
+    else if (batchPending && change.confirmed && change.enabled !== checked)
       phase = 'saved';
     else if (
       change.confirmed === undefined ||
@@ -104,6 +106,7 @@ function ChangeStatus({
       saved: '已保存',
       done: '已更新',
       failed: '更新未确认',
+      'read-failed': '读取失败',
     }[phase];
   return (
     <span
@@ -111,7 +114,7 @@ function ChangeStatus({
       className={css.changeStatus}
       role="status"
       aria-label={message ? `${label} · ${message}` : undefined}
-      data-failed={phase === 'failed' || undefined}
+      data-failed={phase === 'failed' || phase === 'read-failed' || undefined}
     >
       {message}
     </span>
@@ -123,6 +126,7 @@ export function VocationalBindingSwitch({
   checked,
   disabled,
   reading,
+  readFailed,
   unconfirmed,
   batchChange,
   batchPending,
@@ -134,6 +138,7 @@ export function VocationalBindingSwitch({
   checked: boolean;
   disabled: boolean;
   reading?: boolean;
+  readFailed?: boolean;
   unconfirmed?: boolean;
   batchChange?: EmployeeBindingChange;
   batchPending?: boolean;
@@ -156,6 +161,7 @@ export function VocationalBindingSwitch({
         label={label}
         checked={checked}
         reading={reading}
+        readFailed={readFailed}
         batchPending={batchPending}
         unconfirmed={unconfirmed}
       />
@@ -257,7 +263,7 @@ export function VocationalEmployeePicker({
   reading?: boolean;
   unconfirmed?: boolean;
 }) {
-  const { changes, save, saving } = useEmployeeChange();
+  const { changes, save, saving, writingIds } = useEmployeeChange();
   const statusIds = useId();
   if (!available && !changes.size) return null;
   function update(ids: readonly string[], enabled: boolean) {
@@ -291,6 +297,7 @@ export function VocationalEmployeePicker({
             checked,
             disabled: locked,
             reading: rowReading,
+            readFailed,
             unconfirmed: rowUnconfirmed,
           }) => (
             <li key={id}>
@@ -303,7 +310,8 @@ export function VocationalEmployeePicker({
                   label={label}
                   checked={checked}
                   reading={rowReading ?? reading}
-                  batchPending={saving || busy}
+                  readFailed={readFailed}
+                  batchPending={writingIds.includes(id)}
                   unconfirmed={rowUnconfirmed ?? (unconfirmed || locked)}
                 />
               )}

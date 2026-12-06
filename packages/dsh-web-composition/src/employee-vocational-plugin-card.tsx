@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 import {
   VocationalEmployeePicker,
+  type EmployeeBindingReceipt,
   type VocationalChoice,
 } from './employee-vocational-controls';
 import {
@@ -33,6 +34,7 @@ export type VocationalPlugin = Readonly<{
     ids: readonly string[],
     enabled: boolean,
     expectedRevision?: string,
+    receipt?: EmployeeBindingReceipt,
   ): Promise<boolean>;
   saveSelection(
     ids: readonly string[],
@@ -267,7 +269,9 @@ export function EmployeeVocationalPluginDialog({
               busy={plugin.saving}
               reading={plugin.reading}
               bulkDisabled={bulkDisabled}
-              commit={(ids, enabled) => plugin.setEmployees(ids, enabled)}
+              commit={(ids, enabled, receipt) =>
+                plugin.setEmployees(ids, enabled, undefined, receipt)
+              }
               flat
             />
           )}

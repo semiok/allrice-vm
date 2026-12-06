@@ -523,6 +523,9 @@ function VocationalView({
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState(recovery.uncertain);
   const [employeeBatch, setEmployeeBatch] = useState(false);
+  const [activeBatchKeys, setActiveBatchKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [batchChanges, setBatchChanges] = useState<
     ReadonlyMap<string, EmployeeBindingChange>
   >(() => new Map());
@@ -692,6 +695,7 @@ function VocationalView({
     const key = bindingKey(employeeId, id);
     return {
       batchChange: batchChanges.get(key),
+      batchPending: activeBatchKeys.has(key),
       onDirectChange() {
         if (batchChanges.has(key))
           setBatchChanges((previous) => {
@@ -871,6 +875,7 @@ function VocationalView({
       ...writes.map(({ installationId }) => installationId),
       ...batch.changes.map(({ id }) => id),
     ].map((id) => bindingKey(batch.employeeId, id));
+    setActiveBatchKeys(new Set(keys));
     setBatchChanges((previous) => {
       const next = new Map(previous);
       for (const key of keys) next.set(key, { enabled: batch.enabled });
@@ -912,6 +917,7 @@ function VocationalView({
       batchInFlight.current = false;
       if (!view.aborted && !scopeSignal.aborted) {
         setEmployeeBatch(false);
+        setActiveBatchKeys(new Set());
         setBatchChanges((previous) => {
           const next = new Map(previous);
           for (const key of keys) {
@@ -965,7 +971,6 @@ function VocationalView({
       disabled,
       reading: readBusy,
       unconfirmed: unconfirmedBinding(item.id, employee.id),
-      batchPending: employeeBatch,
       ...batchFeedback(employee.id, item.id),
       onChange: (next: boolean) =>
         submit(makeWrite(item, next ? 'enable' : 'disable', employee.id)),
@@ -1606,8 +1611,8 @@ function VocationalView({
                                   label={`${employee.name} · ${plugin.title}`}
                                   checked={choice.checked}
                                   reading={choice.reading ?? plugin.reading}
+                                  readFailed={choice.readFailed}
                                   unconfirmed={choice.unconfirmed}
-                                  batchPending={employeeBatch}
                                   {...batchFeedback(employee.id, plugin.id)}
                                   disabled={
                                     choice.disabled ||

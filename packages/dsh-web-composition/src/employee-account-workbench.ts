@@ -823,12 +823,18 @@ export function bindEmployeeAccountWorkbench(
         error = undefined;
         const previous = activeRoot();
         const previousId = nativeSelection.selected();
+        const reselectingUnconfirmed =
+          previous?.target.threadId === selection.threadId &&
+          previous !== null &&
+          port.isHostSelectionCurrent?.(previous.target) === false;
         let releaseComposer = () => {};
         let restoringComposer = false;
         if (
           previousId &&
           previous?.target.nativeSessionId === previousId &&
-          (create || previous.target.threadId !== selection.threadId)
+          (create ||
+            reselectingUnconfirmed ||
+            previous.target.threadId !== selection.threadId)
         ) {
           const { blocks } = native.conversation;
           const store = blocks.storeFor(previousId);
@@ -931,7 +937,13 @@ export function bindEmployeeAccountWorkbench(
         try {
           const root = rootFor(selection);
           // Plugin entry and recovery both need the current Host receipt.
-          if (!create && root && source !== 'plugin' && source !== 'restore') {
+          if (
+            !create &&
+            !reselectingUnconfirmed &&
+            root &&
+            source !== 'plugin' &&
+            source !== 'restore'
+          ) {
             const outcome = tryCommit(root);
             if (outcome !== 'pending') {
               if (outcome === 'unavailable') failed();

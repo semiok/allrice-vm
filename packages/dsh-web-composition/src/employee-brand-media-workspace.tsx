@@ -916,7 +916,10 @@ function BrandMediaWorkspaceContent({
   const collectionRows = useRef<HTMLDivElement>(null);
   const articleList = useRef<HTMLDivElement>(null);
   const view: CollectionView = tab === 'articles' && selected ? 'article' : tab;
-  const cursorKey = JSON.stringify([filter, cursor ?? null]);
+  const cursorKey = JSON.stringify([
+    tab === 'articles' ? filter : null,
+    cursor ?? null,
+  ]);
   const displayedCursorKey = useRef(cursorKey);
   const [positions, setPositions] = useState<
     Partial<Record<CollectionView, CollectionPosition>>

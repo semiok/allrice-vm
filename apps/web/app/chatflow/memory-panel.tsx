@@ -14,6 +14,7 @@ import {
   MemoryClientError,
   MemoryAccessLost,
   memoryUnknown,
+  memorySignInRequired,
   type MemoryRow,
   type MemoryWriteStore,
 } from '../../lib/memory/employee-memory-client';
@@ -576,6 +577,15 @@ export function MemoryPanel(props: {
     !discardedIds.length
   )
     return null;
+  if (props.ownerSignal?.aborted)
+    return (
+      <section
+        className={inline ? receiptCss.panel : css.panel}
+        aria-label="记忆"
+      >
+        <p role="alert">{memorySignInRequired}</p>
+      </section>
+    );
   return (
     <section
       className={inline ? receiptCss.panel : css.panel}

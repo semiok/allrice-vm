@@ -3891,6 +3891,7 @@ export function ChatFlowClient({
         onCreateScene={() => openEmployeeScene()}
         onPrepare={prepareEmployeeDraft}
         onProfileUpdated={registerEmployeeInstance}
+        onAuthenticationRequired={memoryDrafts.requireSignIn}
         onOpenMemory={(instanceId) => {
           if (instanceId !== detailsAssignmentId) return;
           requestWorkbenchModule('experience', {

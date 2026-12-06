@@ -48,6 +48,7 @@ export type MemoryWriteStore = Map<string, Identity>;
 export const memoryUnknown = '暂时无法确认操作结果。';
 export const memorySaveUnknown = '暂时无法确认保存结果。';
 export const memoryReadFailed = '记忆读取失败，请重试。';
+export const memorySignInRequired = '登录已失效，请重新登录。';
 export const memorySourceReadFailed = '来源读取失败，请重试。';
 export const memoryFull =
   '记忆已满（100 / 100）。删掉不再用的记忆后，才能新增或确认新的。';

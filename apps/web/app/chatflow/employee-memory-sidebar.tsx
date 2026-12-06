@@ -194,8 +194,8 @@ function Sidebar(props: Props) {
         if (
           change.type === 'refresh' &&
           selected &&
-          change.conflictId === selected.id &&
-          editing
+          change.conflict?.id === selected.id &&
+          !draftVersionChanged(change.conflict, selected)
         )
           setDraftConflict(true);
         if (
@@ -212,7 +212,7 @@ function Sidebar(props: Props) {
         )
           dismiss();
       }),
-    [drafts, dismiss, editing, selected],
+    [drafts, dismiss, selected],
   );
   useLayoutEffect(() => {
     if (
@@ -267,7 +267,10 @@ function Sidebar(props: Props) {
     setError(draft ? (drafts.readDraftError?.(draft) ?? '') : '');
     setReading(false);
     setEditing(true);
-    setDraftConflict(draftVersionChanged(draft?.row ?? null, value));
+    setDraftConflict(
+      draftVersionChanged(draft?.row ?? null, value) ||
+        (draftConflict && Boolean(value && selected?.id === value.id)),
+    );
   }
   function discard() {
     if (pendingWrite.current || saving) return;
@@ -416,9 +419,14 @@ function Sidebar(props: Props) {
           <p role="alert" className={css.message}>
             {props.error}{' '}
             {props.onReload && (
-              <button type="button" onClick={props.onReload}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={props.onReload}
+              >
                 重试
-              </button>
+              </Button>
             )}
           </p>
         ) : (

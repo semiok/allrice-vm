@@ -10,7 +10,7 @@ type DraftChange =
       conflict: boolean;
     }
   | { type: 'write-state' }
-  | { type: 'refresh'; conflictId?: string }
+  | { type: 'refresh'; conflict?: MemoryRow }
   | { type: 'recheck-access' }
   | { type: 'revoked' };
 export type EmployeeMemoryDraftPort = {
@@ -81,8 +81,8 @@ export function createEmployeeMemoryDrafts() {
         listeners.delete(listener);
       };
     },
-    refresh(conflictId?: string) {
-      notify({ type: 'refresh', conflictId });
+    refresh(conflict?: MemoryRow) {
+      notify({ type: 'refresh', conflict });
     },
     recheckAccess() {
       notify({ type: 'recheck-access' });

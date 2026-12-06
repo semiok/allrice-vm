@@ -14,6 +14,7 @@ import {
   employeeMemoryClient,
   MemoryAccessLost,
   MemoryClientError,
+  memorySignInRequired,
   type MemoryWriteStore,
   type EmployeeMemorySourceReader,
   type MemorySourceRead,
@@ -283,7 +284,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         cause instanceof MemoryClientError &&
         cause.reason === 'cas_conflict'
       ) {
-        ownedDrafts.refresh(intent.row?.id);
+        ownedDrafts.refresh(intent.row ?? undefined);
         if (props.pageWrites) await load(undefined, { silent: false });
       } else if (
         available() &&
@@ -333,7 +334,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         rows={page && !signedOut ? [...page.pending, ...page.active] : []}
         loading={!signedOut && (loading || (recheckingAccess && revalidating))}
         revalidating={revalidating}
-        error={signedOut ? '登录已失效，请重新登录。' : error}
+        error={signedOut ? memorySignInRequired : error}
         onReload={
           signedOut ? undefined : () => void load(undefined, { silent: false })
         }
