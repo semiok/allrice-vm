@@ -54,6 +54,8 @@ import {
   type ManagedHostService,
 } from '@allrice/egress-gateway';
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
   MacosPersonVmDiskPool,
   PersonVmError,
   PersonVmDiskPool,
@@ -414,7 +416,8 @@ export function createProductionPersonVmHost(input: {
     signal: AbortSignal,
     work: (signal: AbortSignal) => Promise<T>,
   ) {
-    const active = AbortSignal.any([signal, lifetime]);
+    using activeLink = createLinkedAbortSignal([signal, lifetime]);
+    const active = activeLink.signal;
     active.throwIfAborted();
     const result = await Promise.resolve()
       .then(() => {
@@ -459,7 +462,8 @@ export function createProductionPersonVmHost(input: {
   const egress: PersonVmEgressPort = {
     prepare(binding, preparation, signal) {
       return own(async () => {
-        const active = AbortSignal.any([signal, lifetime]);
+        using activeLink = createLinkedAbortSignal([signal, lifetime]);
+        const active = activeLink.signal;
         active.throwIfAborted();
         const gateway = requireGateway();
         const receipt = await gateway
@@ -477,7 +481,8 @@ export function createProductionPersonVmHost(input: {
     },
     assertActive(receipt, signal) {
       return own(async () => {
-        const active = AbortSignal.any([signal, lifetime]);
+        using activeLink = createLinkedAbortSignal([signal, lifetime]);
+        const active = activeLink.signal;
         active.throwIfAborted();
         await requireGateway().assertActive(receipt, active);
         active.throwIfAborted();
@@ -1090,7 +1095,8 @@ export function createProductionPersonVmHost(input: {
             sameVmBinding(receipt.binding, binding),
           );
         if (hasGateway()) return;
-        const caller = AbortSignal.any([signal, lifetime]);
+        using callerLink = createLinkedAbortSignal([signal, lifetime]);
+        const caller = callerLink.signal;
         await runDEntryCutoverWrite('account', caller, (assertRelease) =>
           store.withRunningGatewayFence(binding, caller, async (row, scope) => {
             const active = scope.signal;
@@ -1365,22 +1371,38 @@ export function createProductionPersonVmHost(input: {
           assertSampleCurrent(binding, cursor, signal) {
             if (!bound?.nativeActivity?.assertSampleCurrent)
               throw new PersonVmError('ACTIVITY_UNKNOWN');
-            bound.nativeActivity.assertSampleCurrent(
-              binding,
-              cursor,
-              AbortSignal.any([signal, lifetime]),
-            );
+            signal.throwIfAborted();
+            lifetime.throwIfAborted();
+            bound.nativeActivity.assertSampleCurrent(binding, cursor, signal);
           },
           subscribe(binding, signal) {
             return own(async () => {
-              const active = AbortSignal.any([signal, lifetime]);
-              active.throwIfAborted();
-              if (!bound?.nativeActivity)
-                throw new PersonVmError('ACTIVITY_UNKNOWN');
-              const subscription = await bound.nativeActivity.subscribe(
-                binding,
-                active,
-              );
+              const scope = createLinkedAbortSignal([signal, lifetime]);
+              const active = scope.signal;
+              const subscription = await (async () => {
+                try {
+                  active.throwIfAborted();
+                  if (!bound?.nativeActivity)
+                    throw new PersonVmError('ACTIVITY_UNKNOWN');
+                  const created = await bound.nativeActivity.subscribe(
+                    binding,
+                    active,
+                  );
+                  return {
+                    ...created,
+                    async close() {
+                      try {
+                        await created.close();
+                      } finally {
+                        scope.dispose();
+                      }
+                    },
+                  };
+                } catch (error) {
+                  scope.dispose();
+                  throw error;
+                }
+              })();
               nativeSubscriptions.add(subscription);
               if (active.aborted) {
                 try {
@@ -1745,9 +1767,7 @@ export function createProductionPersonVmHost(input: {
         return own(async () => {
           try {
             if (pauseIdle || lifetime.aborted) return;
-            await inspect(
-              AbortSignal.any([lifetime, AbortSignal.timeout(timeoutMs)]),
-            );
+            await withLinkedAbortSignal([lifetime], inspect, { timeoutMs });
           } catch (error) {
             if (!lifetime.aborted && !(error instanceof PersonVmError))
               console.error('[person-vm] idle reconciliation failed');
@@ -1762,10 +1782,10 @@ export function createProductionPersonVmHost(input: {
           while (!lifetime.aborted) {
             try {
               if (!pauseIdle && !accountWorkbench?.stoppingIdle()) {
-                const active = AbortSignal.any([
-                  lifetime,
-                  AbortSignal.timeout(3000),
-                ]);
+                using activeLink = createLinkedAbortSignal([lifetime], {
+                  timeoutMs: 3000,
+                });
+                const active = activeLink.signal;
                 for (const row of await store.listJoinedIdleStopCandidates(
                   active,
                 )) {
@@ -1865,10 +1885,10 @@ export function createProductionPersonVmHost(input: {
         while (!lifetime.aborted) {
           await sleep(60_000, undefined, { signal: lifetime, ref: false });
           try {
-            const active = AbortSignal.any([
-              lifetime,
-              AbortSignal.timeout(3000),
-            ]);
+            using activeLink = createLinkedAbortSignal([lifetime], {
+              timeoutMs: 3000,
+            });
+            const active = activeLink.signal;
             const running = await store.listUpgradeCandidates(active);
             const unknown = new Set<string>();
             for (const row of running) {
@@ -1979,25 +1999,26 @@ export function createProductionPersonVmHost(input: {
           request: PersonVmWakePreparation,
           signal: AbortSignal,
         ) {
-          const active = AbortSignal.any([signal, lifetime]);
+          using activeLink = createLinkedAbortSignal([signal, lifetime]);
+          const active = activeLink.signal;
           active.throwIfAborted();
           if (!scheduledWake)
             return {
               blocked: true,
               reason: 'SCHEDULE_WAKE_UNAVAILABLE',
             } as const;
-          return scheduledWake.prepareStopWithWake(request, active);
+          return await scheduledWake.prepareStopWithWake(request, active);
         },
         async drainForUpgrade(
           context: RequestContext,
           signal: AbortSignal,
           onAuthorized?: () => void,
         ) {
-          const active = AbortSignal.any([
-            signal,
-            lifetime,
-            ...(accountWorkbench ? [AbortSignal.timeout(UPGRADE_WAIT_MS)] : []),
-          ]);
+          using budget = createLinkedAbortSignal(
+            [signal, lifetime],
+            accountWorkbench ? { timeoutMs: UPGRADE_WAIT_MS } : undefined,
+          );
+          const active = budget.signal;
           active.throwIfAborted();
           const authorize = async (current: AbortSignal) => {
             current.throwIfAborted();
@@ -2023,14 +2044,16 @@ export function createProductionPersonVmHost(input: {
           if (upgradeDrained) {
             const receipt = upgradeDrained;
             if (accountWorkbench)
-              await reconcileAccountUpgradeReceipts(
-                trustedDatabase,
-                AbortSignal.any([
-                  active,
-                  AbortSignal.timeout(
-                    Math.max(0, Date.parse(receipt.expiresAt) - Date.now()),
+              await withLinkedAbortSignal(
+                [active],
+                (current) =>
+                  reconcileAccountUpgradeReceipts(trustedDatabase, current),
+                {
+                  timeoutMs: Math.max(
+                    0,
+                    Date.parse(receipt.expiresAt) - Date.now(),
                   ),
-                ]),
+                },
               );
             await assertNoCommittedWake(active);
             if ((await store.listUpgradeCandidates(active)).length)
@@ -2065,9 +2088,12 @@ export function createProductionPersonVmHost(input: {
             // The new gate must not strand a claim staged in the next epoch.
             reopen = vm.fenceWorkerStartup();
             await assertNoCommittedWake(active);
-            const deadline = accountWorkbench
-              ? active
-              : AbortSignal.any([active, AbortSignal.timeout(UPGRADE_WAIT_MS)]);
+            using legacyBudget = accountWorkbench
+              ? undefined
+              : createLinkedAbortSignal([active], {
+                  timeoutMs: UPGRADE_WAIT_MS,
+                });
+            const deadline = legacyBudget?.signal ?? active;
             let candidates = await store.listUpgradeCandidates(deadline);
             while (
               candidates.some(
@@ -2272,10 +2298,8 @@ export function createProductionPersonVmHost(input: {
           signal: AbortSignal,
         ) {
           return own(() =>
-            vm.deleteForPlatform(
-              context,
-              request,
-              AbortSignal.any([signal, lifetime]),
+            withLinkedAbortSignal([signal, lifetime], (active) =>
+              vm.deleteForPlatform(context, request, active),
             ),
           );
         },
@@ -2301,14 +2325,16 @@ export function createProductionPersonVmHost(input: {
             const receipt = upgradeDrained;
             try {
               if (accountWorkbench)
-                await reconcileAccountUpgradeReceipts(
-                  trustedDatabase,
-                  AbortSignal.any([
-                    signal,
-                    AbortSignal.timeout(
-                      Math.max(0, Date.parse(receipt.expiresAt) - Date.now()),
+                await withLinkedAbortSignal(
+                  [signal],
+                  (current) =>
+                    reconcileAccountUpgradeReceipts(trustedDatabase, current),
+                  {
+                    timeoutMs: Math.max(
+                      0,
+                      Date.parse(receipt.expiresAt) - Date.now(),
                     ),
-                  ]),
+                  },
                 );
               if ((await store.listUpgradeCandidates(signal)).length)
                 throw new PersonVmError('CLEANUP_INCOMPLETE');

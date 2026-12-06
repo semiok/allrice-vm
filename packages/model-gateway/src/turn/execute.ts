@@ -12,7 +12,11 @@ import type {
   ModelGatewayPort,
   ModelPredispatchFailure,
 } from '../contract.ts';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+  PersonVmError,
+} from '@allrice/person-vm';
 import { createMeteredTransport, measureGatewayStage } from '../transport.ts';
 import { runGatewayAdmission } from '../admission.ts';
 import { assertBinding, vmKey } from './binding.ts';
@@ -193,6 +197,10 @@ export function createModelTurnHandler(
         // A diagnostic must leave transport and admission cleanup reachable.
       }
     };
+    using requestLifetime = createLinkedAbortSignal([
+      hostSignal,
+      controller.signal,
+    ]);
     let delivery: AbortSignal | undefined;
     let ownedDelivery: ReturnType<
       NonNullable<ModelGatewayAuthority['openDelivery']>
@@ -200,7 +208,7 @@ export function createModelTurnHandler(
     try {
       ownedDelivery = options.authority.openDelivery?.(
         binding,
-        AbortSignal.any([hostSignal, controller.signal]),
+        requestLifetime.signal,
       );
       delivery =
         ownedDelivery?.signal ?? options.authority.deliverySignal?.(binding);
@@ -212,11 +220,10 @@ export function createModelTurnHandler(
     let joinedDelivery: Promise<void> | undefined;
     const closeDelivery = () =>
       (joinedDelivery ??= Promise.resolve().then(() => ownedDelivery?.close()));
-    const signal = AbortSignal.any([
-      hostSignal,
-      controller.signal,
-      ...(delivery ? [delivery] : []),
-    ]);
+    using signalLink = createLinkedAbortSignal(
+      delivery ? [requestLifetime.signal, delivery] : [requestLifetime.signal],
+    );
+    const signal = signalLink.signal;
     let terminalWritten = false;
     const sendTerminal = (
       reply: StreamChunk,
@@ -248,12 +255,11 @@ export function createModelTurnHandler(
     const sendObserved = (chunk: StreamChunk, active: AbortSignal) =>
       ownedDelivery?.deliver
         ? ownedDelivery.deliver(active, (guard, authority) =>
-            send(
-              response,
-              chunk,
-              authority ? AbortSignal.any([active, authority]) : active,
-              guard,
-            ),
+            authority
+              ? withLinkedAbortSignal([active, authority], (current) =>
+                  send(response, chunk, current, guard),
+                )
+              : send(response, chunk, active, guard),
           )
         : send(response, chunk, active);
     const key = vmKey(binding.vm);
@@ -452,24 +458,24 @@ export function createModelTurnHandler(
                 !accountDispatch
                   ? undefined
                   : async (active, authority, dispatch, locked) => {
-                      const wire = (
+                      const wire = async (
                         transaction?: Sql,
                         referenceSignal?: AbortSignal,
                       ) => {
-                        const authorized = referenceSignal
-                          ? AbortSignal.any([referenceSignal, active])
-                          : active;
+                        using link = referenceSignal
+                          ? createLinkedAbortSignal([referenceSignal, active])
+                          : undefined;
+                        const authorized = link?.signal ?? active;
                         const sendWire: typeof dispatch = referenceSignal
                           ? (tx, guard, routeSignal) =>
-                              dispatch(
-                                tx,
-                                guard,
-                                routeSignal
-                                  ? AbortSignal.any([authorized, routeSignal])
-                                  : authorized,
-                              )
+                              routeSignal
+                                ? withLinkedAbortSignal(
+                                    [authorized, routeSignal],
+                                    (current) => dispatch(tx, guard, current),
+                                  )
+                                : dispatch(tx, guard, authorized)
                           : dispatch;
-                        return accountDispatch
+                        return await (accountDispatch
                           ? accountDispatch(
                               binding,
                               authorized,
@@ -478,31 +484,37 @@ export function createModelTurnHandler(
                               sendWire,
                               transaction,
                             )
-                          : sendWire(transaction);
+                          : sendWire(transaction));
                       };
-                      const send = (
+                      const send = async (
                         transaction?: Sql,
                         memorySignal?: AbortSignal,
-                      ) =>
-                        references
-                          ? references.withCurrent(
-                              memorySignal
-                                ? AbortSignal.any([active, memorySignal])
-                                : active,
-                              authority,
-                              (joined, referenceSignal) =>
-                                wire(
-                                  joined ?? transaction,
-                                  referenceSignal && memorySignal
-                                    ? AbortSignal.any([
-                                        referenceSignal,
-                                        memorySignal,
-                                      ])
-                                    : (referenceSignal ?? memorySignal),
-                                ),
-                              transaction,
-                            )
-                          : wire(transaction, memorySignal);
+                      ) => {
+                        if (!references) return wire(transaction, memorySignal);
+                        using link = memorySignal
+                          ? createLinkedAbortSignal([active, memorySignal])
+                          : undefined;
+                        return await references.withCurrent(
+                          link?.signal ?? active,
+                          authority,
+                          async (joined, referenceSignal) => {
+                            using observation =
+                              referenceSignal && memorySignal
+                                ? createLinkedAbortSignal([
+                                    referenceSignal,
+                                    memorySignal,
+                                  ])
+                                : undefined;
+                            return await wire(
+                              joined ?? transaction,
+                              observation?.signal ??
+                                referenceSignal ??
+                                memorySignal,
+                            );
+                          },
+                          transaction,
+                        );
+                      };
                       if (trustedContext === undefined) return send(locked);
                       if (locked || !options.withTrustedContext)
                         throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -739,11 +751,11 @@ export function createModelTurnHandler(
       if (ownedDelivery?.deliverTerminal) {
         try {
           await ownedDelivery.deliverTerminal(signal, (guard, observation) =>
-            sendTerminal(
-              terminalReply,
-              guard,
-              observation ? AbortSignal.any([signal, observation]) : signal,
-            ),
+            observation
+              ? withLinkedAbortSignal([signal, observation], (current) =>
+                  sendTerminal(terminalReply, guard, current),
+                )
+              : sendTerminal(terminalReply, guard),
           );
         } catch (error) {
           reportFailure('delivery-authorization', error);
@@ -753,9 +765,10 @@ export function createModelTurnHandler(
         return;
       }
       const terminalProofAgeMs = 950;
-      const terminalSignal = ownedDelivery
-        ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
-        : signal;
+      using terminalSignalLink = ownedDelivery
+        ? createLinkedAbortSignal([signal], { timeoutMs: 3_000 })
+        : undefined;
+      const terminalSignal = terminalSignalLink?.signal ?? signal;
       try {
         for (;;) {
           const startedAt = performance.now();

@@ -33,9 +33,11 @@ import {
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
 import {
+  createLinkedAbortSignal,
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   PostgresPersonVmStore,
+  withLinkedAbortSignal,
 } from '@allrice/person-vm';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
@@ -184,17 +186,22 @@ export function createStageAAccountWorkbenchOwner(input: {
       return await current();
     } catch (error) {
       signal.throwIfAborted();
-      if (!accountHostNeedsPreparation(error) || !input.resumeRunningVm)
-        throw error;
+      const resume = input.resumeRunningVm;
+      if (!accountHostNeedsPreparation(error) || !resume) throw error;
       // Retained inspection can wait on native I/O before the supervisor
       // begins. Use the same bounded attempt as a physical start.
-      const attempt = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
-      try {
-        if (!(await input.resumeRunningVm(context, attempt, identity)))
-          throw error;
-      } finally {
-        attempt.throwIfAborted();
-      }
+      await withLinkedAbortSignal(
+        [signal],
+        async (attempt) => {
+          try {
+            if (!(await resume.call(input, context, attempt, identity)))
+              throw error;
+          } finally {
+            attempt.throwIfAborted();
+          }
+        },
+        { timeoutMs: 300_000 },
+      );
       return current();
     }
   }
@@ -221,7 +228,10 @@ export function createStageAAccountWorkbenchOwner(input: {
         await input.waitForStartupMemory?.(lifetime, alreadyReady);
       lifetime.throwIfAborted();
       if (observation.confirmed) return observation.confirmed.ready;
-      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      using budget = createLinkedAbortSignal([lifetime], {
+        timeoutMs: 300_000,
+      });
+      const boot = budget.signal;
       const startedAt = performance.now();
       try {
         return await start(boot);
@@ -257,7 +267,8 @@ export function createStageAAccountWorkbenchOwner(input: {
       return startAccountBrandMedia(runtime, context, ticket, signal);
     },
     async firstEntry(context, fields, signal) {
-      const caller = AbortSignal.any([signal, lifetime]);
+      using callerLink = createLinkedAbortSignal([signal, lifetime]);
+      const caller = callerLink.signal;
       const workspaceId = fields.workspaceId;
       if (
         context.actor.type !== 'user' ||
@@ -286,12 +297,14 @@ export function createStageAAccountWorkbenchOwner(input: {
           host.jobId !== prior.ready.jobId
         )
           throw new DEntryNativeUnavailable();
+        using current =
+          host.revoked && createLinkedAbortSignal([caller, host.revoked]);
         const selection = await createDEntryFirstEmployee(
           context,
           workspaceId,
           host.host,
           host.jobId,
-          host.revoked ? AbortSignal.any([caller, host.revoked]) : caller,
+          current?.signal ?? caller,
         );
         return selection
           ? { state: 'created', selection }
@@ -356,7 +369,8 @@ export function createStageAAccountWorkbenchOwner(input: {
       return { state: 'preparing' };
     },
     async prepare(context, { selection, retry }, signal) {
-      const caller = AbortSignal.any([signal, lifetime]);
+      using callerLink = createLinkedAbortSignal([signal, lifetime]);
+      const caller = callerLink.signal;
       if (!context.sessionId || context.workspaceId !== selection.workspaceId)
         throw denied();
       const identity = await requireDEntryNativeIdentity(
@@ -436,7 +450,8 @@ export function createStageAAccountWorkbenchOwner(input: {
       return { state: 'preparing' };
     },
     async bootstrap(context, selection, signal) {
-      const caller = AbortSignal.any([signal, lifetime]);
+      using callerLink = createLinkedAbortSignal([signal, lifetime]);
+      const caller = callerLink.signal;
       caller.throwIfAborted();
       const initial = await openDEntryAccountThread(
         context,
@@ -469,7 +484,11 @@ export function createStageAAccountWorkbenchOwner(input: {
         );
       carrier.revoked.addEventListener('abort', revokeCarrier, { once: true });
       if (carrier.revoked.aborted) revokeCarrier();
-      const revoked = AbortSignal.any([lifetime, documentStop.signal]);
+      const documentLifetime = createLinkedAbortSignal([
+        lifetime,
+        documentStop.signal,
+      ]);
+      const revoked = documentLifetime.signal;
       const accountId = randomUUID();
       const scope = {
         accountId,
@@ -489,6 +508,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return operation;
       }
       function dispose() {
+        documentLifetime.dispose();
         carrier.revoked.removeEventListener('abort', revokeCarrier);
         clearTimeout(detachTimer);
         detachTimer = undefined;
@@ -556,7 +576,8 @@ export function createStageAAccountWorkbenchOwner(input: {
         signal: AbortSignal,
         observe?: true,
       ) {
-        const active = AbortSignal.any([signal, revoked]);
+        using activeLink = createLinkedAbortSignal([signal, revoked]);
+        const active = activeLink.signal;
         active.throwIfAborted();
         if (
           retiring ||
@@ -752,7 +773,8 @@ export function createStageAAccountWorkbenchOwner(input: {
             signal,
             publish,
           ) {
-            const active = AbortSignal.any([signal, revoked]);
+            using activeLink = createLinkedAbortSignal([signal, revoked]);
+            const active = activeLink.signal;
             const original = activeSelection;
             const focused =
               selection.workspaceId === original.workspaceId &&

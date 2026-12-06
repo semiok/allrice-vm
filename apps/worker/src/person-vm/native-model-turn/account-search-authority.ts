@@ -1,3 +1,7 @@
+import {
+  createLinkedAbortSignal,
+  type LinkedAbortSignal,
+} from '@allrice/person-vm';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -65,36 +69,47 @@ export function createProductionAccountSearchAuthority(
       !guest.observeNativeSearchCallFor
     )
       throw deny();
-    const scope = AbortSignal.any([caller, guest.revoked]);
-    scope.throwIfAborted();
-    const address = {
-      organizationId: key.organizationId,
-      personId: key.personId,
-      vmId: key.vmId,
-      nativeSessionId: wanted.sessionId,
+    const lifetime = createLinkedAbortSignal([caller, guest.revoked]);
+    const scope = lifetime.signal;
+    let watch:
+      | Awaited<
+          ReturnType<NonNullable<typeof guest.observeNativeSearchCallFor>>
+        >
+      | undefined;
+    let observation: LinkedAbortSignal | undefined;
+    const closeProof = async () => {
+      try {
+        await watch?.close();
+      } finally {
+        observation?.dispose();
+        lifetime.dispose();
+      }
     };
-    const entry = await readDEntryEmployeeSessionOrigin(address);
-    scope.throwIfAborted();
-    if (!entry || entry.binding.parentNativeSessionId !== null) throw deny();
-    const session = entry.binding;
-    // The initial A3 lookup is internal. Only an accepted human task may
-    // supply the authenticated login used for egress or employee access.
-    const requestId = randomUUID();
-    const selector: RequestContext = {
-      requestId,
-      sessionId: requestId,
-      actor: { type: 'user', id: key.personId },
-      organizationId: key.organizationId,
-      workspaceId: session.workspaceId,
-      memberships: [],
-      authenticatedAt: new Date().toISOString(),
-    };
-    const watch = await guest.observeNativeSearchCallFor(
-      selector,
-      wanted,
-      scope,
-    );
     try {
+      scope.throwIfAborted();
+      const address = {
+        organizationId: key.organizationId,
+        personId: key.personId,
+        vmId: key.vmId,
+        nativeSessionId: wanted.sessionId,
+      };
+      const entry = await readDEntryEmployeeSessionOrigin(address);
+      scope.throwIfAborted();
+      if (!entry || entry.binding.parentNativeSessionId !== null) throw deny();
+      const session = entry.binding;
+      // The initial A3 lookup is internal. Only an accepted human task may
+      // supply the authenticated login used for egress or employee access.
+      const requestId = randomUUID();
+      const selector: RequestContext = {
+        requestId,
+        sessionId: requestId,
+        actor: { type: 'user', id: key.personId },
+        organizationId: key.organizationId,
+        workspaceId: session.workspaceId,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
+      watch = await guest.observeNativeSearchCallFor(selector, wanted, scope);
       const { proof } = watch;
       const [claim] = proof.claims;
       const { cursor } = proof;
@@ -113,7 +128,8 @@ export function createProductionAccountSearchAuthority(
         throw deny();
       const rootCursor = cursor;
       const { requestId: nativeRequestId, messageId } = claim;
-      const signal = AbortSignal.any([scope, watch.signal]);
+      observation = createLinkedAbortSignal([scope, watch.signal]);
+      const signal = observation.signal;
       signal.throwIfAborted();
       const task = await queue.readModelAdmission(
         key,
@@ -135,7 +151,8 @@ export function createProductionAccountSearchAuthority(
         current: AbortSignal,
         write?: (signal: AbortSignal) => Promise<void>,
       ) {
-        const active = AbortSignal.any([current, signal]);
+        using checking = createLinkedAbortSignal([current, signal]);
+        const active = checking.signal;
         active.throwIfAborted();
         const now = await owner.currentModel(binding, active);
         if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
@@ -188,12 +205,12 @@ export function createProductionAccountSearchAuthority(
         binding,
         signal,
         assertCurrent,
-        closeProof: watch.close,
+        closeProof,
         renewWhileRunning: true,
         ...(proof.brandMediaGrant && { withRequestWrite: assertCurrent }),
       };
     } catch (error) {
-      await watch.close();
+      await closeProof();
       throw error;
     }
   };

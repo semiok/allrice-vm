@@ -7,6 +7,7 @@ import type {
   readPersonVmDiskPreparationTarget,
 } from '@allrice/database';
 import {
+  createLinkedAbortSignal,
   PersonVmError,
   type DiskPoolRefill,
   type PersonVmDiskPreparationPort,
@@ -270,13 +271,18 @@ export function startProductionDiskPreprovision(input: {
 
   async function scan(feed: Feed) {
     const disconnected = new AbortController();
-    const signal = AbortSignal.any([lifetime, disconnected.signal]);
+    using subscription = createLinkedAbortSignal([
+      lifetime,
+      disconnected.signal,
+    ]);
+    const signal = subscription.signal;
     let waiting: AbortController | undefined;
     let attempt: { personId: string; recheck(): void } | undefined;
     let hinted = false;
     let nextSweep = 0;
     let qualificationCleanupFailure: PersonVmError | undefined;
-    const startup = AbortSignal.any([signal, AbortSignal.timeout(6_000)]);
+    using starting = createLinkedAbortSignal([signal], { timeoutMs: 6_000 });
+    const startup = starting.signal;
     startup.throwIfAborted();
     // pg can leave connect() pending after an early end(). On abort let
     // the owner join feed.close(), which closes the socket and seals admission.
@@ -329,7 +335,8 @@ export function startProductionDiskPreprovision(input: {
     async function prepare(personId: string) {
       if ((retry.get(personId)?.notBefore ?? 0) > performance.now()) return;
       const cancel = new AbortController();
-      const active = AbortSignal.any([signal, cancel.signal]);
+      using preparation = createLinkedAbortSignal([signal, cancel.signal]);
+      const active = preparation.signal;
       let rechecking: Promise<void> | undefined;
       let recheckRequested = false;
       const guards = new Set<Promise<void>>();
@@ -468,8 +475,9 @@ export function startProductionDiskPreprovision(input: {
         if (hinted) continue;
         waiting = new AbortController();
         try {
+          using sleepScope = createLinkedAbortSignal([signal, waiting.signal]);
           await sleep(scanMs, undefined, {
-            signal: AbortSignal.any([signal, waiting.signal]),
+            signal: sleepScope.signal,
             ref: false,
           });
         } catch (error) {

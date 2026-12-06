@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Context } from '@deepseek-ai/cordis';
 import AttachmentStore, {
@@ -40,9 +41,10 @@ export function createProductionModelImages(read: ReadProductionModelImage): {
   ) {
     const current = operations.getStore();
     if (!current) throw new ModelGatewayError('AUTHORIZATION_DENIED');
-    const active = caller
-      ? AbortSignal.any([caller, current.signal])
-      : current.signal;
+    using activeLink = caller
+      ? createLinkedAbortSignal([caller, current.signal])
+      : undefined;
+    const active = activeLink?.signal ?? current.signal;
     active.throwIfAborted();
     const result = await read(current.binding, ref, target, active);
     active.throwIfAborted();

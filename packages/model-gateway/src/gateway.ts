@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { randomUUID } from 'node:crypto';
 import { ModelGatewayError } from './contract.ts';
 import type { ModelGatewayPort } from './contract.ts';
@@ -57,7 +58,11 @@ export function createModelGateway(
       assertBinding(binding);
       const key = vmKey(binding.vm);
       const controller = new AbortController();
-      const signal = AbortSignal.any([hostSignal, controller.signal]);
+      using issueLink = createLinkedAbortSignal([
+        hostSignal,
+        controller.signal,
+      ]);
+      const signal = issueLink.signal;
       if (closed || revoked.has(key))
         throw new ModelGatewayError('ADMISSION_CLOSED');
       const task = runGatewayReferenceAdmission(

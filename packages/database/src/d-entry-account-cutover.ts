@@ -1,6 +1,7 @@
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { UuidSchema, type DEntryAccountVm } from '@allrice/contracts';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { getDatabase } from './core/client.ts';
 import {
   joinCallerSave,
@@ -126,7 +127,7 @@ export function runDEntryCutoverWrite<T>(
 
 /** Preserve custody of the exact attached account disk while its verified
  * block device is prepared or passed to the native provider. */
-export function withDEntryAccountWorkDisk<T>(
+export async function withDEntryAccountWorkDisk<T>(
   db: Sql,
   binding: DEntryAccountVm,
   provision: boolean,
@@ -137,7 +138,8 @@ export function withDEntryAccountWorkDisk<T>(
   ) => Promise<T>,
 ) {
   const transactionEnded = new AbortController();
-  const active = AbortSignal.any([signal, transactionEnded.signal]);
+  using link = createLinkedAbortSignal([signal, transactionEnded.signal]);
+  const active = link.signal;
   let joined: Promise<T> | undefined;
   async function withLocks(tx: TransactionSql) {
     active.throwIfAborted();
@@ -179,7 +181,7 @@ export function withDEntryAccountWorkDisk<T>(
       transactionEnded.abort(error);
       throw error;
     });
-  return joinCallerSave(transaction, () => joined);
+  return await joinCallerSave(transaction, () => joined);
 }
 
 /** Private release-control port used by the A8 cutover coordinator. It has

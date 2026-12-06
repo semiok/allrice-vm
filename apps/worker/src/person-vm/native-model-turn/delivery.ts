@@ -4,7 +4,11 @@ import {
   openAccountStreamAuthority,
 } from '../../d-entry/account-stream-authority.js';
 import type { ModelGatewayAuthority } from '@allrice/model-gateway';
-import { sameVmBinding } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  sameVmBinding,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { assertOwnerSchedule } from '../production-scheduled-model.js';
 import { waitForPromptFact } from '../../native-web/prompt-observation.js';
 import type { ProductionNativeModelExecution } from '../production-sources.js';
@@ -93,12 +97,12 @@ export function createTurnDelivery(dependencies: {
           try {
             await proof.deliver((guard) =>
               deliver(proof.signal, guard, (guard, authority) =>
-                write(
-                  guard,
-                  authority
-                    ? AbortSignal.any([proof.signal, authority])
-                    : proof.signal,
-                ),
+                authority
+                  ? withLinkedAbortSignal(
+                      [proof.signal, authority],
+                      (current) => write(guard, current),
+                    )
+                  : write(guard, proof.signal),
               ),
             );
           } finally {
@@ -127,31 +131,44 @@ export function createTurnDelivery(dependencies: {
         if (!entry.persisted || !entry.business) return reject();
         const account = entry.account;
         const stop = entry.deliveryStop!;
-        const delivery = AbortSignal.any([
+        const open = (delivery: AbortSignal, observation: AbortSignal) => {
+          const lifetime = createLinkedAbortSignal([delivery, observation]);
+          return run(lifetime.signal, async (active) => {
+            const authority = await openAccountStreamAuthority(
+              entry.scope.identity,
+              account.loginSessionId,
+              lifetime.signal,
+              // The persisted business check already revalidates the
+              // exact account task, Host and login as part of this proof.
+              (current) => assertCall(call, current),
+              (reason) => stop.abort(reason),
+              { modelDelivery: true },
+            );
+            if (active.aborted) {
+              await authority.close();
+              active.throwIfAborted();
+            }
+            entry.canDispatchDelivery = authority.canDispatch;
+            return {
+              ...authority,
+              async close() {
+                try {
+                  await authority.close();
+                } finally {
+                  lifetime.dispose();
+                }
+              },
+            };
+          }).catch((error: unknown) => {
+            if (!lifetime.signal.aborted) stop.abort(error);
+            lifetime.dispose();
+            throw error;
+          });
+        };
+        entry.deliveryAuthority ??= open(
           entry.delivery,
           entry.observationStop!.signal,
-        ]);
-        entry.deliveryAuthority ??= run(delivery, async (active) => {
-          const authority = await openAccountStreamAuthority(
-            entry.scope.identity,
-            account.loginSessionId,
-            active,
-            // The persisted business check already revalidates the
-            // exact account task, Host and login as part of this proof.
-            (current) => assertCall(call, current),
-            (reason) => stop.abort(reason),
-            { modelDelivery: true },
-          );
-          if (active.aborted) {
-            await authority.close();
-            active.throwIfAborted();
-          }
-          entry.canDispatchDelivery = authority.canDispatch;
-          return authority;
-        }).catch((error: unknown) => {
-          if (!delivery.aborted) stop.abort(error);
-          throw error;
-        });
+        );
         const authority = await waitForPromptFact(
           entry.deliveryAuthority,
           signal,
@@ -172,7 +189,7 @@ export function createTurnDelivery(dependencies: {
           profile.owner.modelAdapterId !== call.native.profile
         )
           return reject();
-        const active = AbortSignal.any([
+        using linked = createLinkedAbortSignal([
           signal,
           entry.delivery,
           profile.revoked,
@@ -185,7 +202,7 @@ export function createTurnDelivery(dependencies: {
           },
           call.native.sessionId,
           entry.scheduled,
-          active,
+          linked.signal,
         );
       }
       entry.delivery.throwIfAborted();

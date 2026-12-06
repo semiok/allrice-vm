@@ -16,7 +16,10 @@ import {
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import type { ISql, TransactionSql } from 'postgres';
-import { PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PostgresPersonVmStore,
+} from '@allrice/person-vm';
 import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
@@ -218,12 +221,15 @@ export function isDEntryAccountReadConflict(error: unknown) {
 
 /** A Team publication and its ordinary fallback share one caller deadline
  * and at most two transactions. */
-export function createDEntryAccountReadBudget(signal: AbortSignal) {
+export function createDEntryAccountReadBudget(
+  signal: AbortSignal,
+  additionalSignals: readonly AbortSignal[] = [],
+) {
   const deadline = performance.now() + readPublicationMs;
-  const active = AbortSignal.any([
-    signal,
-    AbortSignal.timeout(readPublicationMs),
-  ]);
+  const link = createLinkedAbortSignal([signal, ...additionalSignals], {
+    timeoutMs: readPublicationMs,
+  });
+  const active = link.signal;
   let transactions = 0;
   const remaining = () => {
     active.throwIfAborted();
@@ -233,7 +239,7 @@ export function createDEntryAccountReadBudget(signal: AbortSignal) {
     return ms;
   };
   return {
-    signal: active,
+    ...link,
     remaining,
     canStart() {
       return (
@@ -290,8 +296,12 @@ export async function withDEntryAccountReadPublication<T>(
     runTransaction?: <Result>(start: () => Promise<Result>) => Promise<Result>;
   },
 ): Promise<T> {
-  const budget = options?.budget ?? createDEntryAccountReadBudget(signal);
-  const active = AbortSignal.any([signal, budget.signal]);
+  using ownedBudget = options?.budget
+    ? undefined
+    : createDEntryAccountReadBudget(signal);
+  const budget = options?.budget ?? ownedBudget!;
+  using activeLink = createLinkedAbortSignal([signal, budget.signal]);
+  const active = activeLink.signal;
   const wait = <Result>(operation: Promise<Result>) =>
     waitForDEntryAccountRead(operation, active);
   const remaining = (current: AbortSignal) => {
@@ -304,7 +314,8 @@ export async function withDEntryAccountReadPublication<T>(
     // before checkout so our publication deadline cannot outlive its locks.
     const transactionMs = budget.start();
     const settled = new AbortController();
-    const current = AbortSignal.any([active, settled.signal]);
+    using currentLink = createLinkedAbortSignal([active, settled.signal]);
+    const current = currentLink.signal;
     let published = false;
     const check = () => {
       remaining(current);
@@ -809,7 +820,10 @@ export function createDEntryAccountHostStore(
     ) {
       signal.throwIfAborted();
       return sql.begin(async (tx) => {
-        const active = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+        using activeLink = createLinkedAbortSignal([signal], {
+          timeoutMs: 10_000,
+        });
+        const active = activeLink.signal;
         await tx`set local lock_timeout='500ms'`;
         await tx`set local statement_timeout='1500ms'`;
         if (options.requireCutover)

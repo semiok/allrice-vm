@@ -33,7 +33,11 @@ import {
   NativePromptReprepare,
   nativePromptPreparationMs,
 } from './employee-session-authority.js';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PersonVmError,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { ZodError } from 'zod';
 import { waitForPromptFact } from './prompt-observation.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
@@ -276,7 +280,7 @@ export function createEmployeeTaskDispatcher(input: {
 
   async function guardedSend(
     task: DEntryTaskClaim,
-    signal: AbortSignal,
+    caller: AbortSignal,
     send: (
       active: AbortSignal,
       authority?: PromptAuthority,
@@ -284,10 +288,14 @@ export function createEmployeeTaskDispatcher(input: {
     ) => Promise<DEntryTaskInboxReceipt>,
     checkpoint?: DEntryTaskCheckpoint,
   ) {
-    const reading = AbortSignal.any([
-      signal,
-      AbortSignal.timeout(nativePromptPreparationMs),
-    ]);
+    // The native dispatch and inbox authorities combine their input signals.
+    // Keep their dependencies on this attempt, rather than the dispatcher.
+    using attempt = createLinkedAbortSignal([caller], { ownSignal: true });
+    const signal = attempt.signal;
+    using readingLink = createLinkedAbortSignal([signal], {
+      timeoutMs: nativePromptPreparationMs,
+    });
+    const reading = readingLink.signal;
     reading.throwIfAborted();
     const started = performance.now();
     const origin = await waitForPromptFact(
@@ -350,9 +358,9 @@ export function createEmployeeTaskDispatcher(input: {
             throw error;
           });
         if (!authority) return retryUnsent(task);
-        return send(signal, authority);
+        return await send(signal, authority);
       }
-      return sessionAuthority.dispatch(
+      return await sessionAuthority.dispatch(
         context,
         host,
         binding,
@@ -394,7 +402,7 @@ export function createEmployeeTaskDispatcher(input: {
     await gate.beforeDispatch(binding, preset, signal, () =>
       withCurrent(async (active) => active.throwIfAborted()),
     );
-    return withCurrent(async (active, tx) => {
+    return await withCurrent(async (active, tx) => {
       const assertCurrent = input.assertRecoveryHostCurrent;
       if (tx && assertCurrent)
         await gate.assertPreset(binding, active, (checking) =>
@@ -881,7 +889,8 @@ export function createEmployeeTaskDispatcher(input: {
       signal: AbortSignal,
       deferUntil?: (deadline: number) => void,
     ) {
-      const active = AbortSignal.any([lifetime, signal]);
+      using activeLink = createLinkedAbortSignal([lifetime, signal]);
+      const active = activeLink.signal;
       active.throwIfAborted();
       for (const { ticket, proof } of unoffered.values())
         if (!(await persistUnoffered(ticket, proof))) return false;
@@ -889,8 +898,11 @@ export function createEmployeeTaskDispatcher(input: {
       const scan = await queue.prepareDispatch(host);
       if (!scan) return false;
       if (scan.kind === 'unaccepted')
-        return settleUnacceptedDispatch(scan.task, scan.task.noAcceptance!);
-      if (scan.kind === 'reserved') return dispatch(scan.task, active);
+        return await settleUnacceptedDispatch(
+          scan.task,
+          scan.task.noAcceptance!,
+        );
+      if (scan.kind === 'reserved') return await dispatch(scan.task, active);
       if (scan.retryAfterMs !== null) deferUntil?.(started + scan.retryAfterMs);
       return false;
     },
@@ -906,7 +918,8 @@ export function createEmployeeTaskDispatcher(input: {
       signal: AbortSignal,
       observeLater?: (executionId: string) => void,
     ) {
-      const active = AbortSignal.any([lifetime, signal]);
+      using activeLink = createLinkedAbortSignal([lifetime, signal]);
+      const active = activeLink.signal;
       active.throwIfAborted();
       const recovered = await queue.recoverNext(host);
       if (!recovered) return false;
@@ -926,7 +939,8 @@ export function createEmployeeTaskDispatcher(input: {
       commit?: (operation: () => Promise<void>) => Promise<void>,
       start?: (taskId: string, observe: () => Promise<void>) => void,
     ) {
-      const active = AbortSignal.any([lifetime, signal]);
+      using activeLink = createLinkedAbortSignal([lifetime, signal]);
+      const active = activeLink.signal;
       active.throwIfAborted();
       const observedAttempts = (
         await queue.readActiveAttempts(
@@ -947,7 +961,8 @@ export function createEmployeeTaskDispatcher(input: {
             task.state === 'uncertain' ||
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
-      async function observe(task: DEntryTaskClaim) {
+      async function observe(task: DEntryTaskClaim, active: AbortSignal) {
+        active.throwIfAborted();
         const retryResume =
           task.source === 'delegation' &&
           task.input.teamReturnToLead !== true &&
@@ -995,12 +1010,18 @@ export function createEmployeeTaskDispatcher(input: {
       }
       if (start) {
         for (const task of observedAttempts)
-          start(task.id, () => observe(task));
+          start(task.id, () =>
+            withLinkedAbortSignal([lifetime, signal], (current) =>
+              observe(task, current),
+            ),
+          );
         return observedAttempts.length > 0 || unoffered.size > 0;
       }
       // Join every read and settlement. One transient read must not hide
       // an independent native receipt violation in the same batch.
-      const outcomes = await Promise.allSettled(observedAttempts.map(observe));
+      const outcomes = await Promise.allSettled(
+        observedAttempts.map((task) => observe(task, active)),
+      );
       const failures = outcomes.flatMap((outcome) =>
         outcome.status === 'rejected' ? [outcome.reason as unknown] : [],
       );
@@ -1010,7 +1031,8 @@ export function createEmployeeTaskDispatcher(input: {
       return observedAttempts.length > 0 || unoffered.size > 0;
     },
     async recheckUncertain(executionId: string, signal: AbortSignal) {
-      const active = AbortSignal.any([lifetime, signal]);
+      using activeLink = createLinkedAbortSignal([lifetime, signal]);
+      const active = activeLink.signal;
       active.throwIfAborted();
       const task = await queue.reconcileUncertain(host, executionId);
       if (!task) return false;
@@ -1020,7 +1042,8 @@ export function createEmployeeTaskDispatcher(input: {
     /** Only the supervisor that has joined the previous sender/observer can
      * call this. A caller timeout or transport closure is not a join. */
     async recheckJoinedAttempt(joined: DEntryTaskClaim, signal: AbortSignal) {
-      const active = AbortSignal.any([lifetime, signal]);
+      using activeLink = createLinkedAbortSignal([lifetime, signal]);
+      const active = activeLink.signal;
       active.throwIfAborted();
       if (!joined.attempt) return false;
       const task = await queue.reconcileUncertain(host, joined.id, joined);

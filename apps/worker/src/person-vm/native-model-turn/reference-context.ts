@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { BusinessTransaction } from '../production-dentry-business.js';
 import { LocalStorageAdapter } from '@allrice/storage';
 import type { createProductionFileMentionContext } from './file-mentions.js';
@@ -29,7 +30,12 @@ export function createTurnReferenceContext(dependencies: {
   return async function prepareReferences(call, messages, signal) {
     const entry = calls.get(call.native.callId);
     if (!entry?.delivery) return undefined;
-    const active = AbortSignal.any([signal, entry.delivery, entry.route]);
+    using activeLink = createLinkedAbortSignal([
+      signal,
+      entry.delivery,
+      entry.route,
+    ]);
+    const active = activeLink.signal;
     active.throwIfAborted();
     // This admitted page action already carries its exact fixed excerpt
     // set. Links inside a reference are part of the source text.
@@ -175,8 +181,12 @@ export function createTurnReferenceContext(dependencies: {
           const joined = tx as unknown as NonNullable<typeof transaction>;
           const send = async (current = joined, referenceSignal = active) => {
             if (!('savepoint' in current)) return reject();
+            using authorization = createLinkedAbortSignal([
+              active,
+              referenceSignal,
+            ]);
             await business.withDispatch(
-              AbortSignal.any([active, referenceSignal]),
+              authorization.signal,
               async (scopedTx, scoped) => {
                 await assertFileSkill(scoped, scopedTx);
                 await dispatch(current, scoped);

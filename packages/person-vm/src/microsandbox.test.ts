@@ -2022,15 +2022,17 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     async (source) => {
       const f = await bootstrapFixture('auth-budget'),
         dshHome = await directory(),
-        budget = new AbortController(),
         owner = new AbortController(),
-        timeout = AbortSignal.timeout.bind(AbortSignal);
-      // Control the actual host deadline at admission, rather than rely on wall-clock sleeps.
+        realTimeout = globalThis.setTimeout;
+      let expire: (() => void) | undefined;
+      // Fire the exact deadline after the CLI has acknowledged entering the reader.
       const deadline = vi
-        .spyOn(AbortSignal, 'timeout')
-        .mockImplementation((ms) =>
-          ms === 1001 ? budget.signal : timeout(ms),
-        );
+        .spyOn(globalThis, 'setTimeout')
+        .mockImplementation((callback, ms, ...args) => {
+          if (ms !== 1001) return realTimeout(callback, ms, ...args);
+          expire = () => callback(...args);
+          return realTimeout(() => {}, 60_000);
+        });
       f.h.runtime.start = async (_binding, _signal, scope) => {
         await scope.readNativeWebAuth!(
           {
@@ -2057,9 +2059,9 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
           },
           { timeout: 5000 },
         );
-        expect(deadline).toHaveBeenCalledWith(1001);
+        expect(expire).toBeTypeOf('function');
         if (source === 'owner') owner.abort();
-        else budget.abort();
+        else expire?.();
         await failure;
         expect(() => process.kill(pid, 0)).toThrow();
         const calls = await f.calls();
@@ -2074,7 +2076,8 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         ).toBe(true);
         expect(f.h.mounts.size).toBe(0);
       } finally {
-        budget.abort();
+        owner.abort();
+        deadline.mockRestore();
         await start.catch(() => {});
       }
     },

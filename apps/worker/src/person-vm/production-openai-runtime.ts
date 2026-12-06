@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { Context } from '@deepseek-ai/cordis';
 import {
   createLaunchEnvironmentSnapshot,
@@ -191,7 +192,11 @@ export async function createProductionOpenAiRuntime(
       async prepareCall(config, signal) {
         if (config.provider !== provider || config.model !== model)
           throw new ModelGatewayError('BINDING_INVALID');
-        const operation = signal ? AbortSignal.any([signal, revoked]) : revoked;
+        const sources = signal ? [signal, revoked] : [revoked];
+        using preparation = createLinkedAbortSignal(sources, {
+          ownSignal: true,
+        });
+        const operation = preparation.signal;
         await assertCurrent(operation);
         const release = retain();
         const prepared = await context.llm
@@ -201,9 +206,11 @@ export async function createProductionOpenAiRuntime(
         return {
           ...prepared,
           async *stream(options) {
-            const signal = options.signal
-              ? AbortSignal.any([operation, options.signal])
-              : operation;
+            using streaming = createLinkedAbortSignal(
+              options.signal ? [...sources, options.signal] : sources,
+              { ownSignal: true },
+            );
+            const signal = streaming.signal;
             await assertCurrent(signal);
             const release = retain();
             try {

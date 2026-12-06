@@ -1,4 +1,9 @@
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+  type LinkedAbortSignal,
+} from '@allrice/person-vm';
+import {
   DEEPSEEK_CHAT_URL,
   DEEPSEEK_RESPONSES_URL,
   prepareDeepSeekChatRequest,
@@ -198,6 +203,7 @@ export async function runWithOwnedNativeFetch<T>(
   const release = installScopedFetch();
   let closed = false;
   let pending: Promise<Response> | undefined;
+  let requestLifetime: LinkedAbortSignal | undefined;
   const scope: FetchScope = {
     async authTransaction() {
       throw new ModelGatewayError('AUTH_TRANSACTION_REQUIRED');
@@ -208,7 +214,11 @@ export async function runWithOwnedNativeFetch<T>(
       const body = request.body;
       if (request.method !== 'POST' || request.url !== endpoint.href || !body)
         throw new ModelGatewayError('UNCLASSIFIED_UPSTREAM');
-      const active = AbortSignal.any([signal, request.signal]);
+      const stop = withRequestWrite ? new AbortController() : undefined;
+      requestLifetime = createLinkedAbortSignal(
+        stop ? [signal, request.signal, stop.signal] : [signal, request.signal],
+      );
+      const active = requestLifetime.signal;
       active.throwIfAborted();
       pending = (async () => {
         const dispatch: RequestInit & { duplex: 'half' } = {
@@ -227,6 +237,7 @@ export async function runWithOwnedNativeFetch<T>(
               body,
               active,
               withRequestWrite,
+              stop!,
             )
           : await owner.fetchOwned(nativeFetch, request, dispatch);
         if (!response.body) return response;
@@ -265,6 +276,7 @@ export async function runWithOwnedNativeFetch<T>(
       await owner.close();
       await pending?.catch(() => {});
     } finally {
+      requestLifetime?.dispose();
       release();
     }
   }
@@ -281,17 +293,17 @@ async function fetchWithRequestWrite(
     signal: AbortSignal,
     write: (signal: AbortSignal) => Promise<void>,
   ) => Promise<void>,
+  stop: AbortController,
 ) {
-  const stop = new AbortController();
-  const active = AbortSignal.any([signal, stop.signal]);
+  const active = signal;
   let releaseBody!: () => void;
   const ready = new Promise<void>((resolve) => {
     releaseBody = resolve;
   });
-  let writing: AbortSignal | undefined;
+  let writing: LinkedAbortSignal | undefined;
   const wire = observeNativeClose(() => {
     if (!writing) throw new ModelGatewayError('AUTHORIZATION_DENIED');
-    writing.throwIfAborted();
+    writing.signal.throwIfAborted();
   }, true);
   const guarded = body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
@@ -312,10 +324,10 @@ async function fetchWithRequestWrite(
     await waitForWire(wire.headersReady, active, sending);
     await withWrite(active, async (proof) => {
       if (writing) throw new ModelGatewayError('AUTHORIZATION_DENIED');
-      writing = AbortSignal.any([proof, active, AbortSignal.timeout(3_000)]);
+      writing = createLinkedAbortSignal([proof, active], { timeoutMs: 3_000 });
       releaseBody();
       try {
-        await waitForWire(wire.bodyCompleted, writing, sending);
+        await waitForWire(wire.bodyCompleted, writing.signal, sending);
       } catch (error) {
         // The authorization transaction stays held until a failed write joins.
         await stopWrites(error);
@@ -327,6 +339,8 @@ async function fetchWithRequestWrite(
   } catch (error) {
     await stopWrites(error);
     throw error;
+  } finally {
+    writing?.dispose();
   }
 }
 
@@ -377,7 +391,8 @@ export function createMeteredTransport(options: {
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
-  const signal = AbortSignal.any([options.signal, controller.signal]);
+  const lifetime = createLinkedAbortSignal([options.signal, controller.signal]);
+  const signal = lifetime.signal;
   const pending = new Set<Promise<void>>();
   const cancellations = new Set<() => Promise<void>>();
   const activeAuth = new Set<symbol>();
@@ -422,26 +437,29 @@ export function createMeteredTransport(options: {
       }
       const incoming =
         init?.signal ?? (input instanceof Request ? input.signal : undefined);
-      // pi-ai supplies its own independent 15s timeout after refresh starts.
-      // Never merge model/client/revocation/close cancellation into it.
-      const callerSignal = refreshing
-        ? (incoming ??
-          AbortSignal.abort(new ModelGatewayError('AUTH_TRANSACTION_REQUIRED')))
-        : incoming
-          ? AbortSignal.any([signal, incoming])
-          : signal;
-      const contextStop =
-        !refreshing && options.withContextCurrent
-          ? new AbortController()
-          : undefined;
-      const requestSignal = contextStop
-        ? AbortSignal.any([callerSignal, contextStop.signal])
-        : callerSignal;
       const method = (
         init?.method ?? (input instanceof Request ? input.method : 'GET')
       ).toUpperCase();
       if (method === 'GET' || method === 'HEAD')
         throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+      // pi-ai supplies its own independent 15s timeout after refresh starts.
+      // Never merge model/client/revocation/close cancellation into it.
+      const callerLifetime =
+        !refreshing && incoming
+          ? createLinkedAbortSignal([signal, incoming])
+          : undefined;
+      const callerSignal = refreshing
+        ? (incoming ??
+          AbortSignal.abort(new ModelGatewayError('AUTH_TRANSACTION_REQUIRED')))
+        : (callerLifetime?.signal ?? signal);
+      const contextStop =
+        !refreshing && options.withContextCurrent
+          ? new AbortController()
+          : undefined;
+      const requestLifetime = contextStop
+        ? createLinkedAbortSignal([callerSignal, contextStop.signal])
+        : undefined;
+      const requestSignal = requestLifetime?.signal ?? callerSignal;
       let resolveDone!: () => void;
       const done = new Promise<void>((resolve) => {
         resolveDone = resolve;
@@ -496,6 +514,7 @@ export function createMeteredTransport(options: {
       let status: number | null = null;
       let completed: Promise<void> | undefined;
       let forwardReconnectAbort: Disposable | undefined;
+      let wireLifetime: LinkedAbortSignal | undefined;
       const finish = (outcome: ModelAttemptReceipt['outcome']) =>
         (completed ??= (async () => {
           try {
@@ -522,6 +541,9 @@ export function createMeteredTransport(options: {
           } finally {
             forwardReconnectAbort?.[Symbol.dispose]();
             nativeClose.dispose();
+            wireLifetime?.dispose();
+            requestLifetime?.dispose();
+            callerLifetime?.dispose();
             pending.delete(done);
             resolveDone();
           }
@@ -725,10 +747,11 @@ export function createMeteredTransport(options: {
           for (let retriedWire = false; ; retriedWire = true) {
             const wire = nativeClose;
             const stopWire = new AbortController();
-            const wireSignal = AbortSignal.any([
+            wireLifetime = createLinkedAbortSignal([
               requestSignal,
               stopWire.signal,
             ]);
+            const wireSignal = wireLifetime.signal;
             let releaseBody!: () => void;
             const readyBody = new Promise<void>((resolve) => {
               releaseBody = resolve;
@@ -839,11 +862,14 @@ export function createMeteredTransport(options: {
                   retryDeadlineListener?.[Symbol.dispose](),
                 );
                 try {
+                  using deadline = createLinkedAbortSignal([active], {
+                    timeoutMs: 3000,
+                  });
                   await waitForWire(
                     options.requireCompleteBody
                       ? wire.bodyCompleted
                       : wire.bodyWritten,
-                    AbortSignal.any([active, AbortSignal.timeout(3000)]),
+                    deadline.signal,
                     sending,
                   );
                 } catch (error) {
@@ -891,15 +917,23 @@ export function createMeteredTransport(options: {
                   await withContext(
                     wireSignal,
                     authority,
-                    (transaction, assertLoginCurrent, transactionSignal) => {
-                      const active = transactionSignal
-                        ? AbortSignal.any([wireSignal, transactionSignal])
-                        : wireSignal;
+                    async (
+                      transaction,
+                      assertLoginCurrent,
+                      transactionSignal,
+                    ) => {
+                      using proof = transactionSignal
+                        ? createLinkedAbortSignal([
+                            wireSignal,
+                            transactionSignal,
+                          ])
+                        : undefined;
+                      const active = proof?.signal ?? wireSignal;
                       if (!scheduledWrite)
-                        return writeFirst(active, assertLoginCurrent);
+                        return await writeFirst(active, assertLoginCurrent);
                       if (!options.withScheduledDispatch)
                         throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                      return options.withScheduledDispatch(
+                      return await options.withScheduledDispatch(
                         active,
                         (active, assertScheduledCurrent) =>
                           writeFirst(
@@ -971,15 +1005,17 @@ export function createMeteredTransport(options: {
                 error === proofPending &&
                 wireProofPending &&
                 wire.rejectedBeforeFlush &&
-                (await wire.waitForSettlement(
-                  AbortSignal.timeout(3_000),
-                  true,
+                (await withLinkedAbortSignal(
+                  [],
+                  (settlement) => wire.waitForSettlement(settlement, true),
+                  { timeoutMs: 3_000 },
                 )) &&
                 !requestSignal.aborted
               ) {
                 // The original socket is gone and no HTTP bytes were flushed.
                 // Read a fresh proof outside the rolled-back SQL transaction.
                 wire.dispose();
+                wireLifetime.dispose();
                 reconnectOwned = wire.owned;
                 assertFirstPayload = undefined;
                 wireProofPending = false;
@@ -1166,9 +1202,10 @@ export function createMeteredTransport(options: {
         const mustJoin = dispatched || refusedSocket;
         if (mustJoin && !transportJoined) {
           transportJoined = refusedSocket
-            ? await nativeClose.waitForSettlement(
-                AbortSignal.timeout(3_000),
-                true,
+            ? await withLinkedAbortSignal(
+                [],
+                (settlement) => nativeClose.waitForSettlement(settlement, true),
+                { timeoutMs: 3_000 },
               )
             : await confirmedClose();
           if (!transportJoined) {

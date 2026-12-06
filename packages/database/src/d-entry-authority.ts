@@ -1,3 +1,7 @@
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { Client } from 'pg';
 import type { Sql, TransactionSql } from 'postgres';
 import { randomUUID } from 'node:crypto';
@@ -641,7 +645,8 @@ async function watchDEntryAuthority(
   signal.throwIfAborted();
   const source = feed ?? defaultFeed();
   const abort = new AbortController();
-  const revoked = AbortSignal.any([signal, abort.signal]);
+  const lifecycle = createLinkedAbortSignal([signal, abort.signal]);
+  const revoked = lifecycle.signal;
   let schema: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let detach: (() => unknown) | undefined;
@@ -746,13 +751,17 @@ async function watchDEntryAuthority(
     }
   };
   const close = async () => {
-    stopped = true;
-    detach?.();
-    detach = undefined;
-    observers.clear();
-    if (timer) clearTimeout(timer);
-    await joinChecks();
-    if (timer) clearTimeout(timer); // A read already in flight may have armed it.
+    try {
+      stopped = true;
+      detach?.();
+      detach = undefined;
+      observers.clear();
+      if (timer) clearTimeout(timer);
+      await joinChecks();
+    } finally {
+      if (timer) clearTimeout(timer); // A read already in flight may have armed it.
+      lifecycle.dispose();
+    }
   };
   try {
     detach = await source.subscribe(
@@ -811,15 +820,17 @@ async function watchDEntryAuthority(
           return () => observers.delete(invalidate);
         },
         observeThroughCommit(active) {
-          return source.observeThroughCommit(
-            AbortSignal.any([active, revoked]),
+          return withLinkedAbortSignal([active, revoked], (current) =>
+            source.observeThroughCommit(current),
           );
         },
       },
       ...(ticketThread && {
         async assertTicketThread(active: AbortSignal) {
           if (stopped) throw new DEntryTicketObserverClosed();
-          await source.observeThroughCommit(AbortSignal.any([active, revoked]));
+          await withLinkedAbortSignal([active, revoked], (current) =>
+            source.observeThroughCommit(current),
+          );
           if (stopped) throw new DEntryTicketObserverClosed();
         },
       }),

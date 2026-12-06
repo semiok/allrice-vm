@@ -27,6 +27,7 @@ import {
   type PersonVmView,
 } from './contract.ts';
 import { PersonVmAdmissionHost } from './admission-host.ts';
+import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import {
   checkAdmissionBinding,
   rowBinding,
@@ -509,7 +510,8 @@ export class PersonVmService
         },
         async (lease) => {
           if (!options.allowClosed) await lease.assertAdmissionOpen();
-          const current = AbortSignal.any([signal, lease.signal]);
+          using link = createLinkedAbortSignal([signal, lease.signal]);
+          const current = link.signal;
           current.throwIfAborted();
           if (lease.joinedOfflinePreparation) {
             const latest = await this.identity(context, action, current);
@@ -526,12 +528,12 @@ export class PersonVmService
               work(lease, identity, ownedSignal),
             );
           return this.admissionHost
-            ? this.admissionHost.trackOwner(
+            ? await this.admissionHost.trackOwner(
                 identity.personId,
                 current,
                 operation,
               )
-            : operation(current);
+            : await operation(current);
         },
       );
     return foreground && this.options.diskPool

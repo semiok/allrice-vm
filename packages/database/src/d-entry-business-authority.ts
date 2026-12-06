@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Fragment, TransactionSql } from 'postgres';
@@ -407,11 +408,10 @@ export async function withDEntryBusinessAuthority<T>(
     });
   const disconnected = new AbortController();
   async function authorize(tx: TransactionSql) {
-    const active = AbortSignal.any([
-      signal,
-      disconnected.signal,
-      AbortSignal.timeout(3_000),
-    ]);
+    using activeLink = createLinkedAbortSignal([signal, disconnected.signal], {
+      timeoutMs: 3_000,
+    });
+    const active = activeLink.signal;
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
     const selected = await readDEntryEmployeeSessionOrigin(address, tx);
@@ -875,11 +875,10 @@ export async function withDEntryScheduleRetirement<T>(
   signal.throwIfAborted();
   const ended = new AbortController();
   async function run(tx: TransactionSql) {
-    const active = AbortSignal.any([
-      signal,
-      ended.signal,
-      AbortSignal.timeout(5_000),
-    ]);
+    using activeLink = createLinkedAbortSignal([signal, ended.signal], {
+      timeoutMs: 5_000,
+    });
+    const active = activeLink.signal;
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
     if ('generation' in host)

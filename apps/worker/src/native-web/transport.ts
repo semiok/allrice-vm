@@ -18,7 +18,7 @@ import type {
   ConnectionWebSocket,
   RpcFetch,
 } from '@deepseek-ai/dsh-client-connection/client';
-import { PersonVmError } from '@allrice/person-vm';
+import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
 import {
   AccountAttachmentFailure,
   attachmentErrorType,
@@ -182,9 +182,7 @@ export function nativeWebTransport(
           ? indexCookie
           : undefined;
     if (selected) headers.set('cookie', selected);
-    const callSignal = init.signal
-      ? AbortSignal.any([signal, init.signal])
-      : signal;
+    const callSignal = init.signal ?? signal;
     // Native Connection unary calls provide their already encoded JSON string.
     const body = init.body;
     if (body !== undefined && body !== null && typeof body !== 'string')
@@ -221,10 +219,13 @@ export function nativeWebTransport(
         if (!responded) observe(error, status);
         reject(new PersonVmError('PROVIDER_FAILED'));
       };
+      const link = createLinkedAbortSignal(
+        init.signal ? [signal, init.signal] : [signal],
+      );
       try {
         const { call, send } = prepareRequest(
           input,
-          init,
+          { ...init, signal: link.signal },
           (response) => {
             status = response.statusCode;
             observe(undefined, status, false);
@@ -258,10 +259,14 @@ export function nativeWebTransport(
           credential,
         );
         // A closed, unanswered request is not a reply.
-        call.once('close', () => rejectResponse());
+        call.once('close', () => {
+          link.dispose();
+          rejectResponse();
+        });
         call.on('error', rejectResponse);
         send();
       } catch (error) {
+        link.dispose();
         rejectResponse(error);
       }
     });
@@ -284,12 +289,13 @@ export function nativeWebTransport(
       transferFailure?(error: unknown, status?: number): Error;
     },
   ): Promise<{ data: Buffer; headers: IncomingHttpHeaders }> {
-    const active = AbortSignal.any([signal, caller]);
+    using activeLink = createLinkedAbortSignal([signal, caller]);
+    const active = activeLink.signal;
     active.throwIfAborted();
     const fixed =
       bounds.exact === undefined ? undefined : Buffer.allocUnsafe(bounds.exact);
     const chunks: Buffer[] = [];
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       let received = 0;
       let responseStatus: number | undefined;
       let complete: IncomingHttpHeaders | undefined;
@@ -409,7 +415,8 @@ export function nativeWebTransport(
     bytes: number,
     caller: AbortSignal,
   ): Promise<Uint8Array> {
-    AbortSignal.any([signal, caller]).throwIfAborted();
+    signal.throwIfAborted();
+    caller.throwIfAborted();
     if (!Number.isSafeInteger(bytes) || bytes < 1)
       throw new PersonVmError('PROVIDER_FAILED');
     return (

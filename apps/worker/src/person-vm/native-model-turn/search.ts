@@ -1,7 +1,13 @@
 import type { createProductionAccountSearchAuthority } from './account-search-authority.js';
 import { DataAccessError } from '@allrice/database';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
-import { sameVmBinding, type PersonVmBinding } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+  type LinkedAbortSignal,
+  sameVmBinding,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import type { NativePromptOccurrence } from '../../native-web/prompt-observation.js';
 import type { ProductionNativeModelExecution } from '../production-sources.js';
 import {
@@ -82,8 +88,11 @@ export function createTurnSearchServices(
         if (!authorizeAccountSearch && input.scoped?.applies(binding))
           throw new EgressError('DENIED');
         return run(signal, async (active) => {
-          const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
-          const wanted = await readGuestSearch(request, reading);
+          const wanted = await withLinkedAbortSignal(
+            [active],
+            (reading) => readGuestSearch(request, reading),
+            { timeoutMs: 5_000 },
+          );
           if (!assertNoCapability) throw new EgressError('DENIED');
           assertNoCapability(wanted.query);
           if (authorizeAccountSearch) {
@@ -99,19 +108,28 @@ export function createTurnSearchServices(
                   started,
                 );
             };
+            const transfer = createLinkedAbortSignal([live, signal]);
             const authority = await authorizeAccountSearch(
               binding,
               wanted,
-              active,
+              transfer.signal,
             ).catch((error: unknown) => {
               reportInit(error, active.aborted);
+              transfer.dispose();
               throw error;
             });
+            const closeProof = async () => {
+              try {
+                await authority.closeProof();
+              } finally {
+                transfer.dispose();
+              }
+            };
             try {
               bind(authority.context, binding, signal, authority.assertCurrent);
               return {
                 context: authority.context,
-                close: authority.closeProof,
+                close: closeProof,
                 onAuthorizationFailure: (
                   error: unknown,
                   current: AbortSignal,
@@ -121,11 +139,16 @@ export function createTurnSearchServices(
                     current.aborted || authority.signal.aborted,
                   ),
                 dispatch: (response, caller) =>
-                  dispatchSearch(authority, wanted, response, caller),
+                  dispatchSearch(
+                    { ...authority, closeProof },
+                    wanted,
+                    response,
+                    caller,
+                  ),
               };
             } catch (error) {
               reportInit(error, active.aborted || authority.signal.aborted);
-              await authority.closeProof();
+              await closeProof();
               throw error;
             }
           }
@@ -162,11 +185,26 @@ export function createTurnSearchServices(
             )
               continue;
             const { owner } = fact.profile;
-            const watch = await owner.observeNativeSearchCallFor(
-              probe.context,
-              wanted,
-              active,
-            );
+            const transfer = createLinkedAbortSignal([live, signal]);
+            const watch = await owner
+              .observeNativeSearchCallFor(
+                probe.context,
+                wanted,
+                transfer.signal,
+              )
+              .catch((error: unknown) => {
+                transfer.dispose();
+                throw error;
+              });
+            let searchLifetime: LinkedAbortSignal | undefined;
+            const closeProof = async () => {
+              try {
+                await watch.close();
+              } finally {
+                searchLifetime?.dispose();
+                transfer.dispose();
+              }
+            };
             try {
               const { claims, rootSessionId } = watch.proof;
               if (
@@ -188,14 +226,16 @@ export function createTurnSearchServices(
               if (!proven) throw new EgressError('DENIED');
               const { first, contributors } = proven;
               const context = structuredClone(first.context);
-              const revoked = AbortSignal.any([
+              searchLifetime = createLinkedAbortSignal([
                 live,
                 watch.signal,
                 fact.profile.revoked,
                 ...contributors.map((member) => member.revoked),
               ]);
+              const revoked = searchLifetime.signal;
               async function assertCurrent(caller: AbortSignal) {
-                const current = AbortSignal.any([caller, revoked]);
+                using checking = createLinkedAbortSignal([caller, revoked]);
+                const current = checking.signal;
                 current.throwIfAborted();
                 await Promise.all(
                   contributors.map(async (member, index) => {
@@ -208,7 +248,7 @@ export function createTurnSearchServices(
               bind(context, binding, signal, assertCurrent);
               return {
                 context,
-                close: watch.close,
+                close: closeProof,
                 dispatch: (response, caller) =>
                   dispatchSearch(
                     {
@@ -216,7 +256,7 @@ export function createTurnSearchServices(
                       binding,
                       signal: revoked,
                       assertCurrent,
-                      closeProof: watch.close,
+                      closeProof,
                     },
                     wanted,
                     response,
@@ -224,7 +264,7 @@ export function createTurnSearchServices(
                   ),
               };
             } catch (error) {
-              await watch.close();
+              await closeProof();
               throw error;
             }
           }

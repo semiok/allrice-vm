@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { isAbsolute } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
@@ -196,7 +197,8 @@ export async function createProductionModelRouting(
       } catch {
         throw new ModelGatewayError('AUTHORIZATION_DENIED');
       }
-      const signal = AbortSignal.any([lifetime, watchStop.signal]);
+      const watcher = createLinkedAbortSignal([lifetime, watchStop.signal]);
+      const signal = watcher.signal;
       watching = (async () => {
         try {
           for (;;) {
@@ -205,6 +207,8 @@ export async function createProductionModelRouting(
           }
         } catch {
           if (!signal.aborted) retire(runtimes.map(({ route }) => route));
+        } finally {
+          watcher.dispose();
         }
       })();
     }
@@ -385,7 +389,12 @@ export async function createProductionModelRouting(
           : runtime.assertCurrent(signal);
       },
       async guestCatalog(binding: VmOwner, signal: AbortSignal) {
-        const active = AbortSignal.any([signal, lifetime, watchStop.signal]);
+        using checking = createLinkedAbortSignal([
+          signal,
+          lifetime,
+          watchStop.signal,
+        ]);
+        const active = checking.signal;
         active.throwIfAborted();
         const rules = rulesFor(binding);
         if (!rules.length && !accountModelSelection) return;

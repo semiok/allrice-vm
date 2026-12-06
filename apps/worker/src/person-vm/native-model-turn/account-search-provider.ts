@@ -1,3 +1,7 @@
+import {
+  createLinkedAbortSignal,
+  type LinkedAbortSignal,
+} from '@allrice/person-vm';
 import type { WebSearchSource } from '@deepseek-ai/dsh-web';
 import { EgressError } from '@allrice/egress-gateway';
 import { DshClientCleanupError } from '../../harness/dsh-client-cleanup.js';
@@ -80,6 +84,7 @@ export function selectAccountSearchProvider(
       let stage: 'slot_resolve' | 'slot_renew' | 'codex_broker' =
         'slot_resolve';
       let active = signal;
+      let lifetime: LinkedAbortSignal | undefined;
       let revoked: AbortSignal | undefined;
       let renewalFailure: { error: unknown; aborted: boolean } | undefined;
       try {
@@ -87,7 +92,8 @@ export function selectAccountSearchProvider(
         const checkedAt = performance.now();
         const selected = await resolveSlot(signal);
         revoked = selected.revoked;
-        active = AbortSignal.any([signal, selected.revoked]);
+        lifetime = createLinkedAbortSignal([signal, selected.revoked]);
+        active = lifetime.signal;
         stage = 'slot_renew';
         active.throwIfAborted();
         async function assertCurrent(current: AbortSignal) {
@@ -147,6 +153,8 @@ export function selectAccountSearchProvider(
           });
         if (error instanceof DshClientCleanupError) throw error;
         return { ok: false, error };
+      } finally {
+        lifetime?.dispose();
       }
     },
   };

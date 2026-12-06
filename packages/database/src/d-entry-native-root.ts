@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
-import type { PersonVmBinding, PersonVmWebRoster } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  type PersonVmBinding,
+  type PersonVmWebRoster,
+} from '@allrice/person-vm';
 import {
   ChatSessionSchema,
   DEntryIdentitySchema,
@@ -435,7 +439,8 @@ export async function writeDEntryAccountSessionMetadata(
   // Own and join the Guest call even if the SQL connection closes before it
   // returns. A lost commit or projection must fail this request without replay.
   const transactionEnded = new AbortController();
-  const active = AbortSignal.any([signal, transactionEnded.signal]);
+  using link = createLinkedAbortSignal([signal, transactionEnded.signal]);
+  const active = link.signal;
   async function mutate(tx: TransactionSql) {
     active.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
@@ -507,7 +512,7 @@ export async function writeDEntryAccountSessionMetadata(
       transactionEnded.abort(error);
       throw error;
     });
-  return joinCallerSave(transaction, () => joined);
+  return await joinCallerSave(transaction, () => joined);
 }
 
 async function lockRunningVm(

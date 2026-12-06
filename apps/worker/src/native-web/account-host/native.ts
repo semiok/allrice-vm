@@ -8,6 +8,8 @@ import {
   withDEntryBusinessAuthority,
 } from '@allrice/database';
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
   PersonVmError,
   PostgresPersonVmStore,
   type PersonVmBinding,
@@ -50,11 +52,12 @@ export function createAccountHostNative(
     caller: AbortSignal,
     read: (active: AbortSignal) => Promise<T>,
   ) {
-    const active = AbortSignal.any([caller, entry.stop.signal]);
-    return PostgresPersonVmStore.withProofReadSignal(
-      entry.host.personId,
-      active,
-      () => read(active),
+    return withLinkedAbortSignal([caller, entry.stop.signal], (active) =>
+      PostgresPersonVmStore.withProofReadSignal(
+        entry.host.personId,
+        active,
+        () => read(active),
+      ),
     );
   }
 
@@ -112,9 +115,10 @@ export function createAccountHostNative(
     },
   ) {
     entry.stop.signal.throwIfAborted();
-    const signal = options?.shortRead
-      ? AbortSignal.any([caller, entry.stop.signal])
-      : caller;
+    using signalLink = options?.shortRead
+      ? createLinkedAbortSignal([caller, entry.stop.signal])
+      : undefined;
+    const signal = signalLink?.signal ?? caller;
     const lease = options?.toolLeaseId
       ? { entry, id: options.toolLeaseId }
       : undefined;
@@ -175,8 +179,8 @@ export function createAccountHostNative(
       dedicated &&
       input.store.withDedicatedRead
     )
-      return input.store.withDedicatedRead(signal, check);
-    return check(options?.transaction);
+      return await input.store.withDedicatedRead(signal, check);
+    return await check(options?.transaction);
   }
 
   async function assertExact(...args: Parameters<typeof readExact>) {
@@ -234,12 +238,13 @@ export function createAccountHostNative(
             withShortProof(entry, checking, (active) =>
               assertExact(entry, active, true),
             ));
+    using transfer = createLinkedAbortSignal([signal, owner.revoked]);
     const send = () =>
       owner.readAccountControl(
         entry.secret,
         JSON.stringify({ generation: entry.host.generation, command, args }),
         check,
-        AbortSignal.any([signal, owner.revoked]),
+        transfer.signal,
         beforeSend,
       );
     const raw = await (recovering
@@ -329,13 +334,8 @@ export function createAccountHostNative(
     options: { shortRead: true } = { shortRead: true },
   ) {
     owner.revoked.throwIfAborted();
-    await assertExact(
-      entry,
-      AbortSignal.any([signal, owner.revoked]),
-      false,
-      undefined,
-      options,
-    );
+    using current = createLinkedAbortSignal([signal, owner.revoked]);
+    await assertExact(entry, current.signal, false, undefined, options);
     if (entry.owner !== owner) throw unavailable();
     owner.revoked.throwIfAborted();
   }

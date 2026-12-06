@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { accountModelAdapterForGuest } from '../account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -14,6 +15,8 @@ import {
   readDEntryEmployeeSessionOrigin,
 } from '@allrice/database';
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
   PersonVmAccountAttestationFailed,
   PersonVmError,
   PostgresPersonVmStore,
@@ -131,6 +134,10 @@ export function createAccountHostLifecycle(
   ) {
     const host = entry.host;
     const exact = () => native.assertOpening(entry, active);
+    const ownerLifetime = createLinkedAbortSignal([
+      input.lifetime,
+      entry.stop.signal,
+    ]);
     const owner = await openNativeWebOwner({
       account: true,
       retainedAccountJob: true,
@@ -157,19 +164,26 @@ export function createAccountHostLifecycle(
           )
             throw denied();
           if (!options) return assertExact(entry, current);
-          const checking = AbortSignal.any([current, entry.stop.signal]);
-          return awaitAccountVmShortRead(checking, () =>
+          using checkingLink = createLinkedAbortSignal([
+            current,
+            entry.stop.signal,
+          ]);
+          const checking = checkingLink.signal;
+          return await awaitAccountVmShortRead(checking, () =>
             assertExact(entry, checking, false, undefined, options),
           );
         },
       },
       cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
-      lifetime: AbortSignal.any([input.lifetime, entry.stop.signal]),
+      lifetime: ownerLifetime.signal,
     }).catch((error: unknown) => {
+      ownerLifetime.dispose();
       if (error instanceof NativeAccountWriteCarrierRetired)
         throw new AccountGuestProviderRetired();
       throw error;
     });
+    if (owner.revoked.aborted) ownerLifetime.dispose();
+    else addAbortListener(owner.revoked, ownerLifetime.dispose);
     try {
       const evidence = await call(
         entry,
@@ -274,11 +288,12 @@ export function createAccountHostLifecycle(
   }
 
   function closeAccountTasks(entry: Entry, signal: AbortSignal) {
-    return entry.tasks?.close(
-      AbortSignal.any([
-        signal,
-        AbortSignal.timeout(input.configuration.cleanupTimeoutMs),
-      ]),
+    const tasks = entry.tasks;
+    return (
+      tasks &&
+      withLinkedAbortSignal([signal], (active) => tasks.close(active), {
+        timeoutMs: input.configuration.cleanupTimeoutMs,
+      })
     );
   }
 
@@ -290,11 +305,11 @@ export function createAccountHostLifecycle(
       (!entry.guest?.revoked?.aborted || oldOwner.jobExited.aborted)
     )
       return;
-    const active = AbortSignal.any([
-      input.lifetime,
-      entry.stop.signal,
-      AbortSignal.timeout(input.configuration.startupTimeoutMs),
-    ]);
+    const attemptLifetime = createLinkedAbortSignal(
+      [input.lifetime, entry.stop.signal],
+      { timeoutMs: input.configuration.startupTimeoutMs },
+    );
+    const active = attemptLifetime.signal;
     let stage = 'verify-host';
     const attempt = Promise.resolve().then(async () => {
       await assertExact(entry, active, true);
@@ -326,6 +341,7 @@ export function createAccountHostLifecycle(
         );
       })
       .finally(() => {
+        attemptLifetime.dispose();
         if (entry.reattaching === attempt) entry.reattaching = undefined;
       });
   }
@@ -532,11 +548,10 @@ export function createAccountHostLifecycle(
           throw unavailable();
         return waitForPromptFact(pending.recovery, signal);
       }
-      const active = AbortSignal.any([
-        signal,
-        input.lifetime,
-        AbortSignal.timeout(input.configuration.startupTimeoutMs),
-      ]);
+      using activeLink = createLinkedAbortSignal([signal, input.lifetime], {
+        timeoutMs: input.configuration.startupTimeoutMs,
+      });
+      const active = activeLink.signal;
       const recover = (async () => {
         const { scope, mount, job } = await read(active);
         if (!sameDEntryAccountVm(job.binding, host) || job.jobId !== jobId)
@@ -680,11 +695,12 @@ export function createAccountHostLifecycle(
         return null;
       }
       if (options?.shortRead) {
-        const checking = AbortSignal.any([
+        using checkingLink = createLinkedAbortSignal([
           signal,
           entry.stop.signal,
           guest.revoked ?? signal,
         ]);
+        const checking = checkingLink.signal;
         try {
           await assertExact(entry, checking, true, undefined, options);
           checking.throwIfAborted();
@@ -803,11 +819,10 @@ export function createAccountHostLifecycle(
   ) => {
     const entry = entries.get(binding.personId);
     if (!entry || !sameDEntryAccountVm(entry.host, binding)) throw denied();
-    const active = AbortSignal.any([
-      entry.stop.signal,
-      signal,
-      AbortSignal.timeout(20_000),
-    ]);
+    using activeLink = createLinkedAbortSignal([entry.stop.signal, signal], {
+      timeoutMs: 20_000,
+    });
+    const active = activeLink.signal;
     if (transaction) {
       await assertExact(entry, active, false, undefined, { transaction });
       if (
@@ -952,7 +967,9 @@ export function createAccountHostLifecycle(
     )
       return null;
     const ensure = (active: AbortSignal) =>
-      native.assertOpening(entry, AbortSignal.any([active, owner.revoked]));
+      withLinkedAbortSignal([active, owner.revoked], (checking) =>
+        native.assertOpening(entry, checking),
+      );
     const teamBefore = await antActivity(
       entry,
       owner,
@@ -1001,7 +1018,10 @@ export function createAccountHostLifecycle(
     await Promise.allSettled(
       [...previousOwners.values()].map(({ recovery }) => recovery),
     );
-    const cleanup = AbortSignal.timeout(input.configuration.cleanupTimeoutMs);
+    using deadline = createLinkedAbortSignal([], {
+      timeoutMs: input.configuration.cleanupTimeoutMs,
+    });
+    const cleanup = deadline.signal;
     const settled = await Promise.allSettled(
       [...entries.values()].map((entry) => retire(entry, 'shutdown', cleanup)),
     );

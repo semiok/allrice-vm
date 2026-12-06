@@ -11,7 +11,10 @@ import {
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
-import type { PersonVmBinding } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import { createDedicatedDatabase, getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
@@ -113,11 +116,10 @@ export async function withDEntryEmployeeSessionAuthority<T>(
 
   signal.throwIfAborted();
   const connectionEnded = new AbortController();
-  const active = AbortSignal.any([
-    signal,
-    connectionEnded.signal,
-    AbortSignal.timeout(3_000),
-  ]);
+  using link = createLinkedAbortSignal([signal, connectionEnded.signal], {
+    timeoutMs: 3_000,
+  });
+  const active = link.signal;
   async function admit(tx: TransactionSql) {
     active.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;

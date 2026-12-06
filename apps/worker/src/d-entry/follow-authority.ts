@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { DEntryAuthorityObservation } from '@allrice/database';
 import { setTimeout as delay } from 'node:timers/promises';
 import { waitForPromptFact } from '../native-web/prompt-observation.js';
@@ -26,7 +27,8 @@ export async function openFollowAuthority(
   },
 ) {
   const stop = new AbortController();
-  const signal = AbortSignal.any([caller, stop.signal]);
+  const lifetime = createLinkedAbortSignal([caller, stop.signal]);
+  const signal = lifetime.signal;
   let pending: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;

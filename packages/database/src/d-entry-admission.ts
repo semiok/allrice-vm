@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError } from './data.ts';
 import {
@@ -154,7 +155,8 @@ export async function runDEntryAdmittedActivity<T>(
   )
     throw new DataAccessError('authorization_denied');
   // This root intentionally excludes every old permit's canceled signal.
-  const root = AbortSignal.any([input.signal, owner.revoked]);
+  using lifetime = createLinkedAbortSignal([input.signal, owner.revoked]);
+  const root = lifetime.signal;
   let permit: PersonVmAdmissionPermit | undefined;
   let outcome: Outcome<T> | undefined;
   let failure: unknown;

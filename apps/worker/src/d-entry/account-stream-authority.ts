@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type {
   DEntryAccountWorkbenchRoot,
   DEntryIdentity,
@@ -30,7 +31,8 @@ export async function openAccountStreamAuthority(
     | { modelDelivery: true },
 ) {
   const stop = new AbortController();
-  const signal = AbortSignal.any([caller, stop.signal]);
+  const lifetime = createLinkedAbortSignal([caller, stop.signal]);
+  const signal = lifetime.signal;
   const invalidate = (error: unknown) => {
     if (stop.signal.aborted) return;
     stop.abort(error);

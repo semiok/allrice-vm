@@ -34,7 +34,7 @@ import {
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -139,7 +139,8 @@ export function createAccountHostCapabilityHandler(
       if (!origin) throw denied();
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
       let projectionFailure: { error: unknown; elapsedMs: number } | undefined;
-      const checking = AbortSignal.any([active, grantBudget.signal]);
+      using proofLink = createLinkedAbortSignal([active, grantBudget.signal]);
+      const checking = proofLink.signal;
       const deliver = async () => {
         await waitForDEntryAccountRead(
           readWithCurrentHost(checking, (proof) =>
@@ -597,7 +598,8 @@ export function createAccountHostCapabilityHandler(
         grant.sessionId !== id
       )
         throw denied();
-      const upload = AbortSignal.any([active, grant.lifetime]);
+      using uploadLink = createLinkedAbortSignal([active, grant.lifetime]);
+      const upload = uploadLink.signal;
       const register = body.command === 'begin-attachment';
       if (register && grant.begin) throw denied();
       if (!register) {
@@ -636,9 +638,10 @@ export function createAccountHostCapabilityHandler(
       return;
     }
     const selectingModel = body.command === 'read-model';
-    const checking = selectingModel
-      ? AbortSignal.any([active, entry.stop.signal])
-      : active;
+    using checkingLink = selectingModel
+      ? createLinkedAbortSignal([active, entry.stop.signal])
+      : undefined;
+    const checking = checkingLink?.signal ?? active;
     const latest = await (selectingModel
       ? awaitAccountVmShortRead(checking, () =>
           currentOrigin(entry, id, checking),

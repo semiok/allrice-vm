@@ -1,7 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEntryAccountHostLeaseBusy } from '@allrice/database';
 import type { ModelDispatchRetryBudget } from '@allrice/model-gateway';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  type LinkedAbortSignal,
+  PersonVmError,
+} from '@allrice/person-vm';
 
 export class AccountAuthorityLeaseBusy extends PersonVmError {
   constructor(readonly retryBudget?: ModelDispatchRetryBudget) {
@@ -67,37 +71,43 @@ export async function awaitAccountAuthorityRead<T>(
 ) {
   let waiting = signal;
   let budget: ModelDispatchRetryBudget | undefined;
-  for (;;) {
-    waiting.throwIfAborted();
-    budget?.assertCurrent();
-    try {
-      const result = await read();
-      signal.throwIfAborted();
-      return result;
-    } catch (error) {
-      signal.throwIfAborted();
-      if (!retry(error)) throw error;
-      if (
-        !budget &&
-        error instanceof AccountAuthorityLeaseBusy &&
-        error.retryBudget
-      ) {
-        budget = error.retryBudget;
-        waiting = AbortSignal.any([signal, budget.signal]);
-        waiting.throwIfAborted();
-        budget.assertCurrent();
-      }
-      // These reads have no side effects. Recheck the exact grant after the
-      // temporary deadline or physical lease, without forwarding any bytes.
-      await delay(100, undefined, { signal: waiting }).catch(
-        (reason: unknown) => {
-          // timers/promises wraps the abort reason. Downstream document
-          // retirement needs the exact reason to authorize renewal.
+  let retryLifetime: LinkedAbortSignal | undefined;
+  try {
+    for (;;) {
+      waiting.throwIfAborted();
+      budget?.assertCurrent();
+      try {
+        const result = await read();
+        signal.throwIfAborted();
+        return result;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!retry(error)) throw error;
+        if (
+          !budget &&
+          error instanceof AccountAuthorityLeaseBusy &&
+          error.retryBudget
+        ) {
+          budget = error.retryBudget;
+          retryLifetime = createLinkedAbortSignal([signal, budget.signal]);
+          waiting = retryLifetime.signal;
           waiting.throwIfAborted();
-          throw reason;
-        },
-      );
+          budget.assertCurrent();
+        }
+        // These reads have no side effects. Recheck the exact grant after the
+        // temporary deadline or physical lease, without forwarding any bytes.
+        await delay(100, undefined, { signal: waiting }).catch(
+          (reason: unknown) => {
+            // timers/promises wraps the abort reason. Downstream document
+            // retirement needs the exact reason to authorize renewal.
+            waiting.throwIfAborted();
+            throw reason;
+          },
+        );
+      }
     }
+  } finally {
+    retryLifetime?.dispose();
   }
 }
 

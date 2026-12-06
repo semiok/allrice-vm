@@ -14,6 +14,7 @@ import {
   type DEntryAccountHostStore,
 } from '@allrice/database';
 import {
+  createLinkedAbortSignal,
   PersonVmError,
   type PersonVmService,
   type PersonVmStore,
@@ -247,10 +248,10 @@ export function createProductionAccountIdle(input: {
   ) {
     const live = (proof: PendingBrowserCheck) =>
       !proof.checking.aborted && sameDEntryAccountHost(proof.host, host);
-    const deadline = AbortSignal.any([
-      checking,
-      AbortSignal.timeout(accountBrowserPresenceCheckMs),
-    ]);
+    using deadlineLink = createLinkedAbortSignal([checking], {
+      timeoutMs: accountBrowserPresenceCheckMs,
+    });
+    const deadline = deadlineLink.signal;
     let expire!: () => void;
     const expired = new Promise<void>((resolve) => {
       expire = resolve;
@@ -375,7 +376,11 @@ export function createProductionAccountIdle(input: {
                 })
               )
                 return operation(null);
-              const active = AbortSignal.any([signal, lease.signal]);
+              using activeLink = createLinkedAbortSignal([
+                signal,
+                lease.signal,
+              ]);
+              const active = activeLink.signal;
               if (await lease.hasUnjoinedIdleStop?.(host)) throw unavailable();
               const sampleStillCurrent = () =>
                 input.enabled(host) &&
@@ -387,7 +392,8 @@ export function createProductionAccountIdle(input: {
                 retainIdleWindow = true;
               };
               const verify = async (probe: AbortSignal, stopId?: string) => {
-                const checking = AbortSignal.any([probe, active]);
+                using checkingLink = createLinkedAbortSignal([probe, active]);
+                const checking = checkingLink.signal;
                 if (
                   !input.enabled(host) ||
                   hasBrowserPresence(host) ||
@@ -426,7 +432,7 @@ export function createProductionAccountIdle(input: {
               };
               await verify(active);
               offered = true;
-              return operation({
+              return await operation({
                 sample: {
                   host,
                   continuousIdleSince: window.since,

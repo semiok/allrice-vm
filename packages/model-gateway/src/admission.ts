@@ -1,6 +1,10 @@
 import { ModelGatewayError } from './contract.ts';
 import type { ModelCallBinding, ModelGatewayAdmission } from './contract.ts';
-import type { PersonVmAdmissionPermit } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  type LinkedAbortSignal,
+  type PersonVmAdmissionPermit,
+} from '@allrice/person-vm';
 
 /** Consumer-local value, not a wire contract or a new person-vm API. */
 type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
@@ -70,7 +74,7 @@ async function ownGatewayPermit<T>(
   );
   let work: Promise<Outcome<T>> | undefined;
   let activation: Promise<Outcome<T>> | undefined;
-  let workSignal: AbortSignal | undefined;
+  let workLifetime: LinkedAbortSignal | undefined;
   let outcome: Outcome<T> | undefined;
   const callbackFailures: unknown[] = [];
   let failed = false;
@@ -90,11 +94,11 @@ async function ownGatewayPermit<T>(
       activation = boundary.activate(
         permit,
         (activeSignal) => {
-          const current = (workSignal = AbortSignal.any([
+          const current = (workLifetime = createLinkedAbortSignal([
             signal,
             permit.signal,
             activeSignal,
-          ]));
+          ])).signal;
           work = Promise.resolve().then(() => operation.active(current));
           return work;
         },
@@ -106,12 +110,12 @@ async function ownGatewayPermit<T>(
         permit,
         (queuedSignal) => {
           const activeCancellation = new AbortController();
-          const active = (workSignal = AbortSignal.any([
+          const active = (workLifetime = createLinkedAbortSignal([
             signal,
             permit.signal,
             queuedSignal,
             activeCancellation.signal,
-          ]));
+          ])).signal;
           let entered: Promise<void>;
           const activate = () => {
             if (!activation) {
@@ -171,8 +175,8 @@ async function ownGatewayPermit<T>(
       callbackFailures.push(activeResult.reason);
     // finish() aborts the signal itself. Record any earlier withdrawal after
     // both callbacks joined, before releasing the real permit.
-    if (outcome?.ok && workSignal?.aborted)
-      outcome = { ok: false, error: workSignal.reason };
+    if (outcome?.ok && workLifetime?.signal.aborted)
+      outcome = { ok: false, error: workLifetime.signal.reason };
     // c041d94c finish still cancels/joins its own resources after an entered
     // callback rejects. Its sticky unsafe proof retains the durable permit.
     try {
@@ -181,6 +185,8 @@ async function ownGatewayPermit<T>(
       unfinished?.(permit);
       cleanupFailed = true;
       cleanupFailure = cleanupError;
+    } finally {
+      workLifetime?.dispose();
     }
   }
   // A boundary can reject its own listener cleanup AFTER work returned a

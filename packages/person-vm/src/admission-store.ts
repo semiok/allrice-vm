@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type postgres from 'postgres';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
+import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import type {
   PersonVmAdmissionLease,
   PersonVmAdmissionParticipant,
@@ -290,6 +291,7 @@ export class PostgresPersonVmAdmissionStore {
     let closing: Promise<void> | undefined;
     let listener: Awaited<ReturnType<postgres.Sql['listen']>> | undefined;
     const gap = new AbortController();
+    const subscription = createLinkedAbortSignal([session.signal, gap.signal]);
     let connections = 0;
     const changedIfOpen = () => {
       if (!closing) changed();
@@ -311,6 +313,8 @@ export class PostgresPersonVmAdmissionStore {
           await session.end();
         } catch (error) {
           failure ??= error;
+        } finally {
+          subscription.dispose();
         }
         if (failure) throw failure;
       })());
@@ -332,7 +336,7 @@ export class PostgresPersonVmAdmissionStore {
       );
       signal.throwIfAborted();
       if (session.signal.aborted) throw session.signal.reason;
-      return { signal: AbortSignal.any([session.signal, gap.signal]), close };
+      return { signal: subscription.signal, close };
     } catch (error) {
       await close();
       throw error;

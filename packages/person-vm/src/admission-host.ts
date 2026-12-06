@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { RequestContextSchema, type RequestContext } from '@allrice/contracts';
@@ -213,7 +214,12 @@ export class PersonVmAdmissionHost
         });
     };
     const listener = await this.options.shared.listen(personId, verify, signal);
-    const current = AbortSignal.any([signal, abort.signal, listener.signal]);
+    using currentLink = createLinkedAbortSignal([
+      signal,
+      abort.signal,
+      listener.signal,
+    ]);
+    const current = currentLink.signal;
     try {
       verify();
       await checking;
@@ -270,7 +276,8 @@ export class PersonVmAdmissionHost
       binding.personId,
       { now: this.options.now, ttlMs: this.options.leaseTtlMs },
       async (owned) => {
-        const current = AbortSignal.any([signal, owned.signal]);
+        using currentLink = createLinkedAbortSignal([signal, owned.signal]);
+        const current = currentLink.signal;
         const result = await this.options.shared.transaction(
           binding.personId,
           current,
@@ -332,14 +339,15 @@ export class PersonVmAdmissionHost
       lease.binding.personId,
       { now: this.options.now, ttlMs: this.options.leaseTtlMs },
       async (owned) => {
-        const current = AbortSignal.any([signal, owned.signal]);
+        using currentLink = createLinkedAbortSignal([signal, owned.signal]);
+        const current = currentLink.signal;
         await this.assertLease(lease, current);
         const frame = {
           personId: lease.binding.personId,
           lease: owned,
           active: true,
         };
-        return this.frames.run(frame, async () => {
+        return await this.frames.run(frame, async () => {
           try {
             return await this.trackOwner(
               lease.binding.personId,
@@ -537,16 +545,18 @@ export class PersonVmAdmissionHost
     let closing: Promise<void> | undefined;
     return {
       wait: (after, waitSignal) => {
-        const current = AbortSignal.any([
+        const waiting = createLinkedAbortSignal([
           signal,
           waitSignal,
           closeSignal.signal,
           listener.signal,
         ]);
+        const current = waiting.signal;
         const promise = new Promise<void>((resolve, reject) => {
           const clean = () => {
             pulses.delete(check);
             current.removeEventListener('abort', abort);
+            waiting.dispose();
           };
           const abort = () => {
             clean();
@@ -924,7 +934,8 @@ export class PersonVmAdmissionHost
       permit.participant === 'entry' &&
       owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION;
     const promise = Promise.resolve().then(async () => {
-      const current = AbortSignal.any([signal, permit.signal]);
+      using currentLink = createLinkedAbortSignal([signal, permit.signal]);
+      const current = currentLink.signal;
       current.throwIfAborted();
       let checking = Promise.resolve();
       let closing = false;
@@ -956,7 +967,11 @@ export class PersonVmAdmissionHost
       const lost = () => owned.controller.abort(listener.signal.reason);
       listener.signal.addEventListener('abort', lost, { once: true });
       if (listener.signal.aborted) lost();
-      const operationSignal = AbortSignal.any([current, listener.signal]);
+      using operationSignalLink = createLinkedAbortSignal([
+        current,
+        listener.signal,
+      ]);
+      const operationSignal = operationSignalLink.signal;
       const closeListener = async () => {
         try {
           await listener.close();
@@ -1286,7 +1301,8 @@ export class PersonVmAdmissionHost
     if (!this.hasStoppedEntryRecovery(binding)) return false;
     const token = lease.ownerToken;
     if (!token) throw new PersonVmError('LEASE_LOST');
-    const active = AbortSignal.any([signal, lease.signal]);
+    using activeLink = createLinkedAbortSignal([signal, lease.signal]);
+    const active = activeLink.signal;
     const guard = () => lease.assertPhysicalOwner?.() ?? lease.guard();
     const permits = [...this.stoppedEntryPermits.get(binding.personId)!].filter(
       (permit) => sameBinding(permit.binding, binding),
@@ -1406,7 +1422,8 @@ export class PersonVmAdmissionHost
     if (owned.closing || permit.disposition !== 'deferred')
       throw new PersonVmError('LEASE_CONFLICT');
     const promise = (async () => {
-      const current = AbortSignal.any([signal, permit.signal]);
+      using currentLink = createLinkedAbortSignal([signal, permit.signal]);
+      const current = currentLink.signal;
       const oldReleased = () =>
         this.options.shared.transaction(
           permit.binding.personId,
@@ -1439,7 +1456,7 @@ export class PersonVmAdmissionHost
           error.code === 'LEASE_LOST' &&
           (await oldReleased()).released
         )
-          return this.wakeCurrent(
+          return await this.wakeCurrent(
             context,
             permit.binding,
             current,
@@ -1545,7 +1562,8 @@ export class PersonVmAdmissionHost
       },
       signal,
     );
-    const current = AbortSignal.any([signal, listener.signal]);
+    using currentLink = createLinkedAbortSignal([signal, listener.signal]);
+    const current = currentLink.signal;
     const wait = (after: number) =>
       new Promise<void>((resolve, reject) => {
         const clean = () => {
@@ -1584,7 +1602,11 @@ export class PersonVmAdmissionHost
             previousBinding.personId,
             { now: this.options.now, ttlMs: this.options.leaseTtlMs },
             async (owned) => {
-              const operationSignal = AbortSignal.any([current, owned.signal]);
+              using operationSignalLink = createLinkedAbortSignal([
+                current,
+                owned.signal,
+              ]);
+              const operationSignal = operationSignalLink.signal;
               await this.authorize(
                 context,
                 previousBinding,
@@ -1599,7 +1621,7 @@ export class PersonVmAdmissionHost
                     throw new PersonVmError('LEASE_CONFLICT');
                 },
               );
-              return this.trackOwner(
+              return await this.trackOwner(
                 previousBinding.personId,
                 operationSignal,
                 (ownedSignal) =>
@@ -1704,8 +1726,9 @@ export class PersonVmAdmissionHost
       lease.binding.personId,
       { now: this.options.now, ttlMs: this.options.leaseTtlMs, signal },
       async (owned) => {
-        const current = AbortSignal.any([signal, owned.signal]);
-        return this.trackOwner(
+        using currentLink = createLinkedAbortSignal([signal, owned.signal]);
+        const current = currentLink.signal;
+        return await this.trackOwner(
           lease.binding.personId,
           current,
           async (ownedSignal) => {
@@ -1898,19 +1921,25 @@ export class PersonVmAdmissionHost
       this.idle.delete(binding.personId);
       return;
     }
-    let candidate: IdleCandidate | undefined;
     try {
       if (this.options.completeIdleActivityRoster) {
         await this.recoverJoinedPermits(binding.personId, signal, true);
         await this.options.completeIdleActivityRoster(request, signal);
       }
-      // Native owner startup may use its own budget before inspection. Once
-      // sampling begins, preserve the existing stop and wake lead budget.
-      if (this.options.idleReconcileTimeoutMs !== undefined)
-        signal = AbortSignal.any([
-          signal,
-          AbortSignal.timeout(this.options.idleReconcileTimeoutMs),
-        ]);
+    } catch (error) {
+      this.idle.delete(binding.personId);
+      throw error;
+    }
+    // Native owner startup may use its own budget before inspection. Once
+    // sampling begins, preserve the existing stop and wake lead budget.
+    const timeoutMs = this.options.idleReconcileTimeoutMs;
+    using idleDeadline =
+      timeoutMs !== undefined
+        ? createLinkedAbortSignal([signal], { timeoutMs })
+        : undefined;
+    signal = idleDeadline?.signal ?? signal;
+    let candidate: IdleCandidate | undefined;
+    try {
       candidate = await this.readIdleCandidate(
         binding,
         await this.options.store.read(binding.personId),
@@ -1934,93 +1963,99 @@ export class PersonVmAdmissionHost
         binding.personId,
         { now: this.options.now, ttlMs: this.options.leaseTtlMs },
         async (owned) => {
-          const current = AbortSignal.any([signal, owned.signal]);
-          return this.trackOwner(binding.personId, current, async (active) => {
-            let sample: PersonVmActivityCursor | undefined;
-            const checkIdle = async (checking: AbortSignal) => {
-              await owned.guard();
-              const latest = await this.readIdleCandidate(
-                binding,
-                owned.row,
-                candidate,
-                checking,
-                'stop-guard',
-                (cursor) => {
-                  sample = cursor;
-                },
-              );
-              if (
-                latest !== candidate ||
-                this.mono() - latest.mono < this.idleMs
-              )
-                throw new PersonVmError('ACTIVITY_UNKNOWN');
-              await assertAuthority(checking);
-              checking.throwIfAborted();
-            };
-            let pendingCheck: Promise<void> | undefined;
-            const assertStopCurrent = async (probe: AbortSignal) => {
-              const checking = AbortSignal.any([active, probe]);
-              checking.throwIfAborted();
-              // Schedule capture reads employee catalogs in parallel, all
-              // under this exact physical lease and with the same authority.
-              // Share only in-flight checks. Each later round reads live again.
-              pendingCheck ??= checkIdle(checking).finally(() => {
-                pendingCheck = undefined;
-              });
-              await pendingCheck;
-              checking.throwIfAborted();
-            };
-            await assertStopCurrent(active);
-            const preparation = { ...request, assertStopCurrent };
-            const plan = await prepare(preparation, active);
-            if (!('ok' in plan) || plan.ok !== true) return;
-            const assertWakeWindow = () => {
-              if (
-                plan.nextWakeAt !== null &&
-                !(Date.parse(plan.nextWakeAt) > this.options.now().getTime())
-              )
-                throw new PersonVmError('ACTIVITY_UNKNOWN');
-            };
-            await this.options.stopIdleOwned(
-              requestId,
-              owned,
-              active,
-              async (probe) => {
-                await assertStopCurrent(probe);
-                const checked = await prepare(preparation, probe);
+          using currentLink = createLinkedAbortSignal([signal, owned.signal]);
+          const current = currentLink.signal;
+          return await this.trackOwner(
+            binding.personId,
+            current,
+            async (active) => {
+              let sample: PersonVmActivityCursor | undefined;
+              const checkIdle = async (checking: AbortSignal) => {
+                await owned.guard();
+                const latest = await this.readIdleCandidate(
+                  binding,
+                  owned.row,
+                  candidate,
+                  checking,
+                  'stop-guard',
+                  (cursor) => {
+                    sample = cursor;
+                  },
+                );
                 if (
-                  !('ok' in checked) ||
-                  checked.nextWakeAt !== plan.nextWakeAt
+                  latest !== candidate ||
+                  this.mono() - latest.mono < this.idleMs
                 )
                   throw new PersonVmError('ACTIVITY_UNKNOWN');
-                await assertStopCurrent(probe);
-                assertWakeWindow();
-              },
-              scheduled || plan.dispatch || sample
-                ? async (dispatchSignal, stop) => {
-                    await owned.guard();
-                    const dispatch = (fenced: AbortSignal) => {
-                      fenced.throwIfAborted();
-                      assertWakeWindow();
-                      if (sample)
-                        this.options.nativeActivity?.assertSampleCurrent?.(
-                          binding,
-                          sample,
-                          fenced,
-                        );
-                      return stop(fenced);
-                    };
-                    const authorizeDispatch =
-                      scheduled?.dispatch ?? plan.dispatch;
-                    if (authorizeDispatch)
-                      await authorizeDispatch(dispatchSignal, dispatch);
-                    else await dispatch(dispatchSignal);
-                  }
-                : undefined,
-            );
-            this.idle.delete(binding.personId);
-            return true;
-          });
+                await assertAuthority(checking);
+                checking.throwIfAborted();
+              };
+              let pendingCheck: Promise<void> | undefined;
+              const assertStopCurrent = async (probe: AbortSignal) => {
+                using checkingLink = createLinkedAbortSignal([active, probe]);
+                const checking = checkingLink.signal;
+                checking.throwIfAborted();
+                // Schedule capture reads employee catalogs in parallel, all
+                // under this exact physical lease and with the same authority.
+                // Share only in-flight checks. Each later round reads live again.
+                pendingCheck ??= checkIdle(checking).finally(() => {
+                  pendingCheck = undefined;
+                });
+                await pendingCheck;
+                checking.throwIfAborted();
+              };
+              await assertStopCurrent(active);
+              const preparation = { ...request, assertStopCurrent };
+              const plan = await prepare(preparation, active);
+              if (!('ok' in plan) || plan.ok !== true) return;
+              const assertWakeWindow = () => {
+                if (
+                  plan.nextWakeAt !== null &&
+                  !(Date.parse(plan.nextWakeAt) > this.options.now().getTime())
+                )
+                  throw new PersonVmError('ACTIVITY_UNKNOWN');
+              };
+              await this.options.stopIdleOwned(
+                requestId,
+                owned,
+                active,
+                async (probe) => {
+                  await assertStopCurrent(probe);
+                  const checked = await prepare(preparation, probe);
+                  if (
+                    !('ok' in checked) ||
+                    checked.nextWakeAt !== plan.nextWakeAt
+                  )
+                    throw new PersonVmError('ACTIVITY_UNKNOWN');
+                  await assertStopCurrent(probe);
+                  assertWakeWindow();
+                },
+                scheduled || plan.dispatch || sample
+                  ? async (dispatchSignal, stop) => {
+                      await owned.guard();
+                      const dispatch = (fenced: AbortSignal) => {
+                        fenced.throwIfAborted();
+                        assertWakeWindow();
+                        if (sample)
+                          this.options.nativeActivity?.assertSampleCurrent?.(
+                            binding,
+                            sample,
+                            fenced,
+                          );
+                        return stop(fenced);
+                      };
+                      const authorizeDispatch =
+                        scheduled?.dispatch ?? plan.dispatch;
+                      if (authorizeDispatch)
+                        await authorizeDispatch(dispatchSignal, dispatch);
+                      else await dispatch(dispatchSignal);
+                    }
+                  : undefined,
+              );
+              this.idle.delete(binding.personId);
+              return true;
+            },
+          );
         },
       )
       .catch((error: unknown) => {

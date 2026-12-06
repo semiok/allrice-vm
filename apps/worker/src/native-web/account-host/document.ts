@@ -10,7 +10,10 @@ import {
   readCurrentPersonVmWakeEmployee,
 } from '@allrice/database';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
-import { PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PostgresPersonVmStore,
+} from '@allrice/person-vm';
 import type { z } from 'zod';
 import type { StageAAccountControlPort } from '../account-runtime.js';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
@@ -63,9 +66,10 @@ export function createAccountHostDocument(
     signal: AbortSignal;
   }) {
     const entry = entries.get(args.host.personId);
-    const opening = entry
-      ? AbortSignal.any([args.signal, entry.stop.signal])
-      : args.signal;
+    using openingLink = entry
+      ? createLinkedAbortSignal([args.signal, entry.stop.signal])
+      : undefined;
+    const opening = openingLink?.signal ?? args.signal;
     const guest = await awaitAccountVmShortRead(opening, () =>
       control.get(args.host, args.jobId, opening, { shortRead: true }),
     );
@@ -83,11 +87,12 @@ export function createAccountHostDocument(
         context.workspaceId !== args.workspaceId
       )
         throw denied();
-      const checking = AbortSignal.any([
+      using checkingLink = createLinkedAbortSignal([
         owner.revoked,
         entry.stop.signal,
         signal,
       ]);
+      const checking = checkingLink.signal;
       await assertCarrier(entry, owner, checking, { shortRead: true });
       checking.throwIfAborted();
     };
@@ -418,11 +423,12 @@ export function createAccountHostDocument(
         // The account HTTP route mints this ID after ignoring caller
         // headers. The same ID follows the Guest's exact A2 write receipt.
         const operationId = context.requestId;
+        using transfer = createLinkedAbortSignal([signal, owner.revoked]);
         const grant: NonNullable<ReturnType<typeof uploads.get>> = {
           entry,
           context,
           sessionId: request.sessionId,
-          lifetime: AbortSignal.any([signal, owner.revoked]),
+          lifetime: transfer.signal,
           settling: false,
         };
         uploads.set(operationId, grant);
@@ -432,7 +438,7 @@ export function createAccountHostDocument(
             { ...request, operationId },
             body,
             (active) => assertCarrier(entry, owner, active),
-            AbortSignal.any([signal, owner.revoked]),
+            transfer.signal,
           );
           if (!grant.begin || !grant.published || !grant.finished)
             throw unavailable();

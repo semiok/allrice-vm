@@ -60,7 +60,11 @@ import {
   publishDEntryBrandMediaLoginReceipt,
   ReferenceRuntimeError,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+  PersonVmError,
+} from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { TYPERT_REMOTE as SESSION_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import {
@@ -636,12 +640,14 @@ export function createDEntryAccountWorkbenchHandlers(
       if (matchesLogin(expired)) await renew(expired);
     }
     if (!matchesLogin(document) || !document) throw denied();
-    const active = AbortSignal.any([signal, document.revoked]);
+    const lifetime = createLinkedAbortSignal([signal, document.revoked]);
+    const active = lifetime.signal;
     async function current(
       caller: AbortSignal,
       options?: { observe: true } | { recordActivity: true },
     ) {
-      const check = AbortSignal.any([active, caller]);
+      using checkLink = createLinkedAbortSignal([active, caller]);
+      const check = checkLink.signal;
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
       await dependencies.assertOpen(cancellableReads ? check : undefined);
@@ -655,9 +661,15 @@ export function createDEntryAccountWorkbenchHandlers(
         throw denied();
       await document!.assertCurrent(current, check, cancellableReads);
       check.throwIfAborted();
-      return current;
+      return await current;
     }
-    return { document, active, current, renew: () => renew(document) };
+    return {
+      document,
+      active,
+      current,
+      renew: () => renew(document),
+      [Symbol.dispose]: lifetime.dispose,
+    };
   }
 
   async function renewDocument(
@@ -728,11 +740,13 @@ export function createDEntryAccountWorkbenchHandlers(
         });
     };
     response.once('close', close);
-    const signal = AbortSignal.any([service, stop.signal]);
-    const bootstrapSignal =
+    using signalLink = createLinkedAbortSignal([service, stop.signal]);
+    const signal = signalLink.signal;
+    using bootstrapSignalLink =
       operation === 'brand-media-bootstrap'
-        ? AbortSignal.any([signal, AbortSignal.timeout(4000)])
-        : signal;
+        ? createLinkedAbortSignal([signal], { timeoutMs: 4000 })
+        : undefined;
+    const bootstrapSignal = bootstrapSignalLink?.signal ?? signal;
     const cancelBody = () => {
       if (!request.complete) request.destroy();
     };
@@ -829,13 +843,17 @@ export function createDEntryAccountWorkbenchHandlers(
           .parse(params);
         const owner = dependencies.owner();
         if (!owner) throw unavailable();
-        const { document, active, current } = await enter(
+        using budget = createLinkedAbortSignal([signal], {
+          timeoutMs: 120_000,
+        });
+        using admission = await enter(
           owner,
           token,
           organization,
           accountId,
-          AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+          budget.signal,
         );
+        const { document, active, current } = admission;
         if (!document.uploadAttachment) throw denied();
         const login = await current(active, { recordActivity: true });
         active.addEventListener('abort', cancelBody, { once: true });
@@ -843,8 +861,10 @@ export function createDEntryAccountWorkbenchHandlers(
           const receipt = await document.uploadAttachment(
             { ...login, requestId: attachmentRequestId },
             fields,
-            (intake) =>
-              attachmentBody(request, AbortSignal.any([active, intake])),
+            async function* (intake) {
+              using receiving = createLinkedAbortSignal([active, intake]);
+              yield* attachmentBody(request, receiving.signal);
+            },
             active,
           );
           await current(active);
@@ -886,10 +906,13 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         try {
           // The accepted button action owns admission even if its observer closes.
+          using budget = createLinkedAbortSignal([service], {
+            timeoutMs: 60_000,
+          });
           const run = await owner.startBrandMediaAi(
             login,
             ticket,
-            AbortSignal.any([service, AbortSignal.timeout(60_000)]),
+            budget.signal,
           );
           if (!response.destroyed)
             json(response, BrandMediaAiRunSchema.parse(run));
@@ -967,7 +990,7 @@ export function createDEntryAccountWorkbenchHandlers(
           const value = accountBootstrapSchema.parse(
             await owner.bootstrap(login, selection, signal),
           );
-          const admission = await enter(
+          using admission = await enter(
             owner,
             token,
             organizationId,
@@ -1029,15 +1052,20 @@ export function createDEntryAccountWorkbenchHandlers(
       if (rpc?.endpoint === 'allrice-ant-collab/read')
         teamRead = { began: performance.now(), phase: 'document' };
       // Join admitted session and appearance writes even if the browser leaves.
+      using writeBudget =
+        !brandMedia &&
+        (operation === 'session-change' ||
+          (rpc && joinsAccountPresentationWrite(rpc)))
+          ? createLinkedAbortSignal([service], { timeoutMs: 60_000 })
+          : undefined;
       const operationSignal = brandMedia
         ? bootstrapSignal
-        : operation === 'session-change' ||
-            (rpc && joinsAccountPresentationWrite(rpc))
-          ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
-          : signal;
-      const observationSignal = intent
-        ? AbortSignal.any([operationSignal, intent.signal])
-        : operationSignal;
+        : (writeBudget?.signal ?? signal);
+      using observationSignalLink = intent
+        ? createLinkedAbortSignal([operationSignal, intent.signal])
+        : undefined;
+      const observationSignal =
+        observationSignalLink?.signal ?? operationSignal;
       signal.throwIfAborted();
       const requestedWorkspace =
         operation === 'status'
@@ -1045,7 +1073,7 @@ export function createDEntryAccountWorkbenchHandlers(
           : (selectionRequest?.selection.workspaceId ??
             brandMedia?.selection.workspaceId ??
             rpc?.workspaceId);
-      const { document, current, active, renew } = await enter(
+      using admission = await enter(
         owner,
         token,
         organizationId,
@@ -1066,6 +1094,7 @@ export function createDEntryAccountWorkbenchHandlers(
             }
           : undefined,
       );
+      const { document, current, active, renew } = admission;
       if (renewable) loss = { revoked: document.revoked, renew };
       const authorize = (checking: AbortSignal) =>
         current(checking, observedNavigation ? { observe: true } : undefined);
@@ -1082,14 +1111,13 @@ export function createDEntryAccountWorkbenchHandlers(
       };
       function bindNavigation() {
         if (intent) {
-          const signal = AbortSignal.any([active, intent.signal]);
           const assert = () => {
-            signal.throwIfAborted();
+            active.throwIfAborted();
             assertPortal();
             intent.assert();
           };
           assert();
-          return { signal, assert };
+          return { signal: active, assert };
         }
         if (navigation) throw denied();
         const assert = () => {
@@ -1469,9 +1497,11 @@ export function createDEntryAccountWorkbenchHandlers(
     const stop = new AbortController();
     const joined = () => stop.abort();
     socket.once('close', joined).on('error', joined);
-    const signal = AbortSignal.any([service, stop.signal]);
+    using signalLink = createLinkedAbortSignal([service, stop.signal]);
+    const signal = signalLink.signal;
     let peer: WebSocket | undefined;
     let document: DEntryAccountDocument | undefined;
+    let admission: Awaited<ReturnType<typeof enter>> | undefined;
     try {
       if (
         !matches(request) ||
@@ -1501,7 +1531,7 @@ export function createDEntryAccountWorkbenchHandlers(
         .parse(request.headers[accountPortalDeadlineHeader]);
       assertPortalDeadline(portalExpiresAt);
       const token = dEntryBearer(request);
-      const admission = await enter(
+      admission = await enter(
         owner,
         token,
         scope.organizationId,
@@ -1515,8 +1545,8 @@ export function createDEntryAccountWorkbenchHandlers(
       // that finished operation's async context.
       const check = AsyncResource.bind(admission.current);
       const current: typeof check = (caller, options) =>
-        awaitAccountAuthorityRead(AbortSignal.any([active, caller]), () =>
-          check(caller, options),
+        withLinkedAbortSignal([active, caller], (checking) =>
+          awaitAccountAuthorityRead(checking, () => check(caller, options)),
         );
       document = admission.document;
       if (
@@ -1595,7 +1625,11 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       }
       const presenceStop = new AbortController();
-      const presence = AbortSignal.any([active, presenceStop.signal]);
+      using presenceLink = createLinkedAbortSignal([
+        active,
+        presenceStop.signal,
+      ]);
+      const presence = presenceLink.signal;
       const browserPresence = admitted.browserPresence;
       let checkingPresence: Promise<void> | undefined;
       const unfinishedPresenceReads = new Set<Promise<unknown>>();
@@ -1608,10 +1642,10 @@ export function createDEntryAccountWorkbenchHandlers(
           payload.toString() !== accountBrowserPresencePing
         )
           return;
-        const checking = AbortSignal.any([
-          presence,
-          AbortSignal.timeout(accountBrowserPresenceCheckMs),
-        ]);
+        const presenceBudget = createLinkedAbortSignal([presence], {
+          timeoutMs: accountBrowserPresenceCheckMs,
+        });
+        const checking = presenceBudget.signal;
         const assertPresenceDocument = async () => {
           assertPortalDeadline(portalExpiresAt);
           if (dependencies.owner() !== owner) throw unavailable();
@@ -1641,6 +1675,7 @@ export function createDEntryAccountWorkbenchHandlers(
             }
           })
           .finally(() => {
+            presenceBudget.dispose();
             checkingPresence = undefined;
           });
       };
@@ -1684,9 +1719,10 @@ export function createDEntryAccountWorkbenchHandlers(
           incoming,
           publish,
           async send(frame, assertObserved, caller, publish) {
-            const delivery = caller
-              ? AbortSignal.any([active, caller])
-              : active;
+            using deliveryLink = caller
+              ? createLinkedAbortSignal([active, caller])
+              : undefined;
+            const delivery = deliveryLink?.signal ?? active;
             if (!assertObserved)
               await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
@@ -1696,7 +1732,7 @@ export function createDEntryAccountWorkbenchHandlers(
               assertObserved?.();
               return send(frame);
             };
-            if (!publish) return write();
+            if (!publish) return await write();
             let pending: Promise<void> | undefined;
             await publish(() => {
               pending = write();
@@ -1727,7 +1763,9 @@ export function createDEntryAccountWorkbenchHandlers(
           );
       } else closePeer(peer, status, document?.revoked);
     } finally {
+      // An in-flight select can still observe this peer after mux exits.
       stop.abort();
+      admission?.[Symbol.dispose]();
       if (document && peer && peers.get(document.scope.accountId) === peer) {
         if (peer.readyState === WebSocket.OPEN) peer.close();
         peers.delete(document.scope.accountId);

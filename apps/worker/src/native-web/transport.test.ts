@@ -1,7 +1,7 @@
 import { Agent, ClientRequest, createServer, IncomingMessage } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
-import { once } from 'node:events';
+import { getEventListeners, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Duplex } from 'node:stream';
 import type { Socket } from 'node:net';
@@ -600,6 +600,88 @@ it('rejects an actual short body and joins a caller-canceled bounded reader with
   caller.abort(reason);
   await expect(cancellation).rejects.toBe(reason);
 });
+
+it.each(['owner', 'caller'] as const)(
+  'keeps %s cancellation through response headers, unfinished upload and socket close',
+  async (source) => {
+    const headers = latch();
+    const authenticationClosed = latch();
+    const workerSocketClosed = latch();
+    const owner = new AbortController();
+    const caller = new AbortController();
+    let receiving = false;
+    let uploadJoined = false;
+    const server = createServer((request, response) => {
+      if (request.url?.startsWith('/connect?')) {
+        response
+          .writeHead(302, {
+            location: './api/remote.mux',
+            'set-cookie': 'fixture-api=owner; HttpOnly',
+          })
+          .end();
+        return;
+      }
+      request.once('data', () => {
+        response.writeHead(200);
+        response.write('{');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const transport = nativeWebTransport(
+      origin,
+      owner.signal,
+      () => {},
+      (_error, status) => {
+        if (receiving && status === 200) headers.resolve();
+      },
+    );
+    cleanup.push(async () => {
+      owner.abort();
+      await transport.close();
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    });
+    watchClient((request, event, args) => {
+      if (request.path.startsWith('/connect?')) {
+        if (event === 'close') authenticationClosed.resolve();
+      } else if (event === 'socket') {
+        (args[0] as Socket).once('close', () => workerSocketClosed.resolve());
+      }
+    });
+    await transport.authenticate(origin + '/?token=fixture-only');
+    await authenticationClosed.promise;
+    receiving = true;
+    const baseline = getEventListeners(owner.signal, 'abort').length;
+    const transfer = transport.uploadAccountAttachment(
+      'fixture-control',
+      {
+        sessionId: randomUUID(),
+        operationId: randomUUID(),
+        name: 'fixture.txt',
+      },
+      async function* (intake) {
+        try {
+          yield Uint8Array.of(1);
+          await delay(15_000, undefined, { signal: intake });
+        } finally {
+          uploadJoined = true;
+        }
+      },
+      caller.signal,
+    );
+    void transfer.catch(() => {});
+    await headers.promise;
+    const reason = { source };
+    (source === 'owner' ? owner : caller).abort(reason);
+    await expect(transfer).rejects.toBe(reason);
+    expect(uploadJoined).toBe(true);
+    await workerSocketClosed.promise;
+    expect(getEventListeners(owner.signal, 'abort')).toHaveLength(baseline);
+    expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+  },
+);
 
 it('reports the last native Ping timing for an established abnormal close', async () => {
   const server = createServer((_request, response) => {

@@ -52,6 +52,8 @@ import type {
   SessionCreateRequest,
 } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
   NativeWebGuestLaunchUnacknowledged,
   PersonVmError,
   sameVmBinding,
@@ -396,7 +398,8 @@ export async function openNativeWebOwner(input: {
     jobExited = new AbortController();
   // Business cancellation fences calls; the separate carrier survives to carry
   // typed close/closed/end until normal cleanup, actual loss or exact stop.
-  const signal = AbortSignal.any([input.lifetime, stale.signal]);
+  const lifetime = createLinkedAbortSignal([input.lifetime, stale.signal]);
+  const signal = lifetime.signal;
   let installedModelAdapter: string | undefined;
   const writeCarrier = randomUUID();
   let writeCarrierReady = false;
@@ -439,7 +442,7 @@ export async function openNativeWebOwner(input: {
     {
       observer: NativePromptObservation;
       calls: Map<string, PublishNativeMemoryCall>;
-      stop: AbortController;
+      revoked: AbortSignal;
     }
   >();
   const accountPromptKey = ({
@@ -732,18 +735,19 @@ export async function openNativeWebOwner(input: {
       ),
     input.launch.auth.timeoutMs,
   );
-  function readCurrentSessions(
+  async function readCurrentSessions(
     requestSignal: AbortSignal,
     assertCurrent: (signal: AbortSignal) => Promise<void>,
     readSettled?: () => void,
   ) {
-    const current = AbortSignal.any([signal, requestSignal]);
+    using currentLink = createLinkedAbortSignal([signal, requestSignal]);
+    const current = currentLink.signal;
     if (current.aborted) {
       readSettled?.();
       return Promise.reject(current.reason);
     }
     // Register before entering either asynchronous guard, including reentrant close.
-    return own(
+    return await own(
       Promise.resolve().then(async () => {
         try {
           current.throwIfAborted();
@@ -831,13 +835,14 @@ export async function openNativeWebOwner(input: {
       throw new PersonVmError('RUNTIME_NOT_READY');
     return transport.readExact(url, expectedBytes, current);
   }
-  function readCurrent<T>(
+  async function readCurrent<T>(
     requestSignal: AbortSignal,
     assertCurrent: (active: AbortSignal) => Promise<void>,
     read: (active: AbortSignal) => Promise<T>,
   ) {
-    const current = AbortSignal.any([signal, requestSignal]);
-    return own(
+    using currentLink = createLinkedAbortSignal([signal, requestSignal]);
+    const current = currentLink.signal;
+    return await own(
       Promise.resolve().then(async () => {
         current.throwIfAborted();
         if (!ready || closing) throw new PersonVmError('RUNTIME_NOT_READY');
@@ -1094,7 +1099,8 @@ export async function openNativeWebOwner(input: {
     async function observeChanges() {
       const scopeId = randomUUID();
       const readiness = new AbortController();
-      const current = AbortSignal.any([signal, readiness.signal]);
+      using currentLink = createLinkedAbortSignal([signal, readiness.signal]);
+      const current = currentLink.signal;
       const timeout = setTimeout(
         () => readiness.abort(new PersonVmError('RUNTIME_NOT_READY')),
         input.launch.auth.timeoutMs,
@@ -1158,7 +1164,7 @@ export async function openNativeWebOwner(input: {
     );
     return initial.promise;
   }
-  function readAfterDispatch<T>(
+  async function readAfterDispatch<T>(
     caller: AbortSignal,
     timeoutMs: number,
     read: (signal: AbortSignal) => Promise<T>,
@@ -1183,10 +1189,12 @@ export async function openNativeWebOwner(input: {
     };
     caller.addEventListener('abort', disconnected, { once: true });
     if (caller.aborted) disconnected();
-    return read(AbortSignal.any([signal, retirement.signal])).finally(() => {
+    try {
+      return await withLinkedAbortSignal([signal, retirement.signal], read);
+    } finally {
       caller.removeEventListener('abort', disconnected);
       clearTimeout(timer);
-    });
+    }
   }
   async function mutateSchedule<T>(
     inputArgs: unknown,
@@ -1223,21 +1231,19 @@ export async function openNativeWebOwner(input: {
     };
     const settle = async () => {
       if (!writeCarrierReady) return;
-      const joined = await mark(
-        'finish-schedule-write',
-        AbortSignal.any([carrier.signal, AbortSignal.timeout(2_500)]),
+      const joined = await withLinkedAbortSignal(
+        [carrier.signal],
+        (current) => mark('finish-schedule-write', current),
+        { timeoutMs: 2_500 },
       );
       if (joined !== 'true') throw new PersonVmError('RUNTIME_NOT_READY');
     };
     try {
       if (writeCarrierReady) {
-        const entered = await mark(
-          'begin-schedule-write',
-          AbortSignal.any([
-            carrier.signal,
-            deadline,
-            AbortSignal.timeout(2_500),
-          ]),
+        const entered = await withLinkedAbortSignal(
+          [carrier.signal, deadline],
+          (current) => mark('begin-schedule-write', current),
+          { timeoutMs: 2_500 },
         ).catch(uncertain);
         if (entered !== 'true') throw new PersonVmError('LEASE_LOST');
       }
@@ -1250,7 +1256,7 @@ export async function openNativeWebOwner(input: {
         const reply = await readAfterDispatch(
           caller,
           input.cleanupTimeoutMs,
-          (active) => read(AbortSignal.any([active, deadline])),
+          (active) => withLinkedAbortSignal([active, deadline], read),
         );
         await settle();
         return reply;
@@ -1305,7 +1311,7 @@ export async function openNativeWebOwner(input: {
   // The same exported object is used by startup proof and admitted page reads.
   // It is replaced with the actual native owner at every new VM epoch.
   const profileVerificationOwner = {};
-  function verifyEditor<T>(
+  async function verifyEditor<T>(
     caller: AbortSignal,
     guard: (signal: AbortSignal) => Promise<void>,
     verify: EditorEvidence<T>,
@@ -1325,11 +1331,11 @@ export async function openNativeWebOwner(input: {
         },
       );
     }
-    const current = AbortSignal.any([
-      caller,
-      AbortSignal.timeout(input.launch.auth.timeoutMs),
-    ]);
-    return readCurrent(current, guard, (active) =>
+    using currentLink = createLinkedAbortSignal([caller], {
+      timeoutMs: input.launch.auth.timeoutMs,
+    });
+    const current = currentLink.signal;
+    return await readCurrent(current, guard, (active) =>
       verify(
         {
           revoked: active,
@@ -1377,7 +1383,9 @@ export async function openNativeWebOwner(input: {
           input.launch.command,
           dispatch
             ? (active, issue) =>
-                dispatch(AbortSignal.any([active, signal]), issue)
+                withLinkedAbortSignal([active, signal], (current) =>
+                  dispatch(current, issue),
+                )
             : undefined,
           (launched) => {
             if (!sameVmBinding(launched.binding, binding))
@@ -1586,16 +1594,16 @@ export async function openNativeWebOwner(input: {
         caller: AbortSignal,
       ) {
         if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
-        return readCurrent(
-          AbortSignal.any([
-            caller,
-            AbortSignal.timeout(input.launch.auth.timeoutMs),
-          ]),
-          assertCurrent,
-          (current) => transport.readAccountPreview(secret, body, current),
+        return withLinkedAbortSignal(
+          [caller],
+          (active) =>
+            readCurrent(active, assertCurrent, (current) =>
+              transport.readAccountPreview(secret, body, current),
+            ),
+          { timeoutMs: input.launch.auth.timeoutMs },
         );
       },
-      readAccountControl(
+      async readAccountControl(
         secret: string,
         body: string,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
@@ -1603,11 +1611,11 @@ export async function openNativeWebOwner(input: {
         beforeSend?: () => void,
       ) {
         if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
-        const active = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(active, assertCurrent, (current) => {
+        using activeLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const active = activeLink.signal;
+        return await readCurrent(active, assertCurrent, (current) => {
           current.throwIfAborted();
           beforeSend?.();
           return transport.readAccountControl(secret, body, current);
@@ -1628,10 +1636,11 @@ export async function openNativeWebOwner(input: {
           throw new PersonVmError('AUTHORIZATION_DENIED');
         const stop = new AbortController();
         const calls = new Map<string, PublishNativeMemoryCall>();
+        const revoked = createLinkedAbortSignal([signal, stop.signal]).signal;
         const observation = observeNativePrompt(
           transport,
           wanted,
-          AbortSignal.any([signal, caller, stop.signal]),
+          caller,
           input.launch.auth.timeoutMs,
           undefined,
           memory || vocational
@@ -1639,9 +1648,10 @@ export async function openNativeWebOwner(input: {
                 (await calls.get(fact.attemptId)?.(fact, active, args)) ?? null
             : undefined,
           vocational,
+          revoked,
         );
         if (memory || vocational)
-          accountPrompts.set(key, { observer: observation, calls, stop });
+          accountPrompts.set(key, { observer: observation, calls, revoked });
         own(
           observation.settled.finally(() => {
             accountPrompts.delete(key);
@@ -1658,11 +1668,9 @@ export async function openNativeWebOwner(input: {
           throw new PersonVmError('AUTHORIZATION_DENIED');
         const entry = accountPrompts.get(accountPromptKey(expected));
         if (!entry) return null;
-        const revoked = AbortSignal.any([signal, entry.stop.signal]);
-        await entry.observer.assertClaimed(
-          AbortSignal.any([caller, revoked]),
-          expected,
-        );
+        const revoked = entry.revoked;
+        using claim = createLinkedAbortSignal([caller, revoked]);
+        await entry.observer.assertClaimed(claim.signal, expected);
         revoked.throwIfAborted();
         return {
           revoked,
@@ -1687,8 +1695,12 @@ export async function openNativeWebOwner(input: {
         startupComplete = false;
         stage('editor-proof');
         try {
+          using opening = createLinkedAbortSignal([
+            caller,
+            startingScope.signal,
+          ]);
           return await verifyEditor(
-            AbortSignal.any([caller, startingScope.signal]),
+            opening.signal,
             () => startingScope.assertCurrent(),
             verify,
             true,
@@ -1727,13 +1739,15 @@ export async function openNativeWebOwner(input: {
             // Native create is idempotent for the current real directory.
             // Resolve it from this authenticated Host rather than retaining a
             // workspace ID that may have been removed by the native UI.
-            const registration = await readUnaryReply(
-              'workspace/create',
-              { request: { path } },
-              AbortSignal.any([
-                active,
-                AbortSignal.timeout(input.cleanupTimeoutMs),
-              ]),
+            const registration = await withLinkedAbortSignal(
+              [active],
+              (current) =>
+                readUnaryReply(
+                  'workspace/create',
+                  { request: { path } },
+                  current,
+                ),
+              { timeoutMs: input.cleanupTimeoutMs },
             );
             const { workspace } = z
               .object({
@@ -1805,156 +1819,181 @@ export async function openNativeWebOwner(input: {
             throw error;
           }
         }
-        const activity = principals.acquire(
-          issue,
-          AbortSignal.any([requestSignal, signal]),
-          async (call, active) => {
-            if (
-              call.endpoint !== 'session/prompt' &&
-              call.endpoint !== 'subagents/prompt' &&
-              call.endpoint !== 'session/updateQueue'
-            )
-              return;
-            if (!input.beforePrompt) {
-              if (issue.access === 'page')
-                throw new PersonVmError('RUNTIME_NOT_READY');
-              return;
-            }
-            if (!context || !installedModelAdapter)
-              throw new PersonVmError('AUTHORIZATION_DENIED');
-            const readPagePin = (sessionId: string) =>
-              getDEntryPageNativeRoot(
-                context,
-                issue.identity,
-                binding.vmId,
-                sessionId,
-              );
-            let authorized: DEntryPrincipalIssue;
-            let child:
-              { sessionId: string; parentSessionId: string } | undefined;
-            let pin: Awaited<ReturnType<typeof readPagePin>>;
-            let rootSessionId: string;
-            if (call.endpoint === 'subagents/prompt') {
-              if (issue.access !== 'page')
-                throw new PersonVmError('AUTHORIZATION_DENIED');
-              const { childSessionId, parentSessionId } = call.args.request;
-              ({ rootSessionId, child } = await childTarget(
-                context,
-                childSessionId,
-                active,
-                parentSessionId,
-              ));
-            } else {
-              rootSessionId = call.args.request.sessionId;
-              if (
-                issue.access === 'page' &&
-                call.endpoint === 'session/updateQueue'
-              ) {
-                pin = await readPagePin(rootSessionId);
-                if (!pin)
+        const principalLifetime = createLinkedAbortSignal([
+          requestSignal,
+          signal,
+        ]);
+        const activity = (() => {
+          try {
+            return principals.acquire(
+              issue,
+              principalLifetime.signal,
+              async (call, active) => {
+                if (
+                  call.endpoint !== 'session/prompt' &&
+                  call.endpoint !== 'subagents/prompt' &&
+                  call.endpoint !== 'session/updateQueue'
+                )
+                  return;
+                if (!input.beforePrompt) {
+                  if (issue.access === 'page')
+                    throw new PersonVmError('RUNTIME_NOT_READY');
+                  return;
+                }
+                if (!context || !installedModelAdapter)
+                  throw new PersonVmError('AUTHORIZATION_DENIED');
+                const readPagePin = (sessionId: string) =>
+                  getDEntryPageNativeRoot(
+                    context,
+                    issue.identity,
+                    binding.vmId,
+                    sessionId,
+                  );
+                let authorized: DEntryPrincipalIssue;
+                let child:
+                  { sessionId: string; parentSessionId: string } | undefined;
+                let pin: Awaited<ReturnType<typeof readPagePin>>;
+                let rootSessionId: string;
+                if (call.endpoint === 'subagents/prompt') {
+                  if (issue.access !== 'page')
+                    throw new PersonVmError('AUTHORIZATION_DENIED');
+                  const { childSessionId, parentSessionId } = call.args.request;
                   ({ rootSessionId, child } = await childTarget(
                     context,
-                    rootSessionId,
+                    childSessionId,
                     active,
+                    parentSessionId,
                   ));
-              }
-            }
-            if (issue.access === 'page') {
-              pin ??= await readPagePin(rootSessionId);
-              if (
-                !pin ||
-                pin.vmId !== binding.vmId ||
-                pin.rootNativeSessionId !== rootSessionId
-              )
-                throw new PersonVmError('AUTHORIZATION_DENIED');
-              authorized = {
-                scopeId: issue.scopeId,
-                identity: pin.identity,
-                access: 'execute',
-                root: {
-                  nativeSessionId: pin.rootNativeSessionId,
-                  rootBindingRef: pin.rootBindingRef,
-                  rootOriginDigest: pin.rootOriginDigest,
-                  ...(pin.forkedFromNativeSessionId && {
-                    forkedFromNativeSessionId: pin.forkedFromNativeSessionId,
-                  }),
-                },
-              };
-            } else {
-              if (rootSessionId !== issue.root.nativeSessionId)
-                throw new PersonVmError('AUTHORIZATION_DENIED');
-              authorized = issue;
-            }
-            await input.vm.assertCurrentBinding(context, binding, active);
-            active.throwIfAborted();
-            const adapterId = installedModelAdapter;
-            const write = { binding, adapterId, context, issue: authorized };
-            if (call.endpoint === 'session/updateQueue')
-              return input.beforePrompt(
-                {
-                  ...write,
-                  endpoint: call.endpoint,
-                  child,
-                  itemId: call.args.request.itemId,
-                  action: call.args.request.action.kind,
-                },
-                active,
-              );
-            const requestId = call.args.request.requestId;
-            let observed: NativePromptObservation | undefined;
-            const admission = await input.beforePrompt(
-              {
-                ...write,
-                endpoint: call.endpoint,
-                requestId,
-                mode:
-                  call.endpoint === 'subagents/prompt'
-                    ? call.args.request.delivery
-                    : call.args.request.mode,
-                child,
-                observe(current, onTool, onMemoryCall) {
-                  observed = observeNativePrompt(
-                    transport,
-                    {
-                      adapterId,
-                      sessionId: child?.sessionId ?? rootSessionId,
-                      ...(child && { parentSessionId: child.parentSessionId }),
-                      scopeId: issue.scopeId,
-                      requestId,
+                } else {
+                  rootSessionId = call.args.request.sessionId;
+                  if (
+                    issue.access === 'page' &&
+                    call.endpoint === 'session/updateQueue'
+                  ) {
+                    pin = await readPagePin(rootSessionId);
+                    if (!pin)
+                      ({ rootSessionId, child } = await childTarget(
+                        context,
+                        rootSessionId,
+                        active,
+                      ));
+                  }
+                }
+                if (issue.access === 'page') {
+                  pin ??= await readPagePin(rootSessionId);
+                  if (
+                    !pin ||
+                    pin.vmId !== binding.vmId ||
+                    pin.rootNativeSessionId !== rootSessionId
+                  )
+                    throw new PersonVmError('AUTHORIZATION_DENIED');
+                  authorized = {
+                    scopeId: issue.scopeId,
+                    identity: pin.identity,
+                    access: 'execute',
+                    root: {
+                      nativeSessionId: pin.rootNativeSessionId,
+                      rootBindingRef: pin.rootBindingRef,
+                      rootOriginDigest: pin.rootOriginDigest,
+                      ...(pin.forkedFromNativeSessionId && {
+                        forkedFromNativeSessionId:
+                          pin.forkedFromNativeSessionId,
+                      }),
                     },
-                    AbortSignal.any([signal, current]),
-                    input.launch.auth.timeoutMs,
-                    onTool,
-                    onMemoryCall,
+                  };
+                } else {
+                  if (rootSessionId !== issue.root.nativeSessionId)
+                    throw new PersonVmError('AUTHORIZATION_DENIED');
+                  authorized = issue;
+                }
+                await input.vm.assertCurrentBinding(context, binding, active);
+                active.throwIfAborted();
+                const adapterId = installedModelAdapter;
+                const write = {
+                  binding,
+                  adapterId,
+                  context,
+                  issue: authorized,
+                };
+                if (call.endpoint === 'session/updateQueue')
+                  return input.beforePrompt(
+                    {
+                      ...write,
+                      endpoint: call.endpoint,
+                      child,
+                      itemId: call.args.request.itemId,
+                      action: call.args.request.action.kind,
+                    },
+                    active,
                   );
-                  own(observed.settled);
-                  return observed;
-                },
+                const requestId = call.args.request.requestId;
+                let observed: NativePromptObservation | undefined;
+                const admission = await input.beforePrompt(
+                  {
+                    ...write,
+                    endpoint: call.endpoint,
+                    requestId,
+                    mode:
+                      call.endpoint === 'subagents/prompt'
+                        ? call.args.request.delivery
+                        : call.args.request.mode,
+                    child,
+                    observe(current, onTool, onMemoryCall) {
+                      observed = observeNativePrompt(
+                        transport,
+                        {
+                          adapterId,
+                          sessionId: child?.sessionId ?? rootSessionId,
+                          ...(child && {
+                            parentSessionId: child.parentSessionId,
+                          }),
+                          scopeId: issue.scopeId,
+                          requestId,
+                        },
+                        current,
+                        input.launch.auth.timeoutMs,
+                        onTool,
+                        onMemoryCall,
+                        false,
+                        signal,
+                      );
+                      own(observed.settled);
+                      return observed;
+                    },
+                  },
+                  active,
+                );
+                if (!child || !admission) return admission;
+                return {
+                  ...admission,
+                  assertInserted(messageId, signal) {
+                    if (!observed) throw new PersonVmError('PROVIDER_FAILED');
+                    return observed.assertInserted(messageId, signal);
+                  },
+                };
               },
-              active,
+              context &&
+                nativeWebSkillSource(
+                  context,
+                  issue,
+                  binding,
+                  input.vm,
+                  input.account,
+                ),
             );
-            if (!child || !admission) return admission;
-            return {
-              ...admission,
-              assertInserted(messageId, signal) {
-                if (!observed) throw new PersonVmError('PROVIDER_FAILED');
-                return observed.assertInserted(messageId, signal);
-              },
-            };
-          },
-          context &&
-            nativeWebSkillSource(
-              context,
-              issue,
-              binding,
-              input.vm,
-              input.account,
-            ),
-        );
+          } catch (error) {
+            principalLifetime.dispose();
+            throw error;
+          }
+        })();
         return {
           run: activity.run,
           async close() {
-            await activity.close();
+            try {
+              await activity.close();
+            } finally {
+              principalLifetime.dispose();
+            }
             if (childCatalogFailure)
               throw new PersonVmError('CLEANUP_INCOMPLETE', {
                 cause: childCatalogFailure.error,
@@ -1994,17 +2033,17 @@ export async function openNativeWebOwner(input: {
       watchScheduleChanges,
       /** Activity samples from this authenticated, exact Host. None of
        * these public queries activates or waits for a Session's runtime. */
-      readNativeActivity(
+      async readNativeActivity(
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
         taskRoot?: string,
         purpose?: 'task-settlement',
       ) {
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(current, assertCurrent, (active) =>
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(current, assertCurrent, (active) =>
           readNativeProfileActivity(
             {
               holdsTerminal: principals.holdsTerminal,
@@ -2074,16 +2113,16 @@ export async function openNativeWebOwner(input: {
         );
       },
       /** The host supplies its guard under the current physical lease. */
-      readScheduleCatalog(
+      async readScheduleCatalog(
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
       ) {
         const method = SCHEDULE_REMOTE.methods['schedule/catalog'];
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(current, assertCurrent, async (active) => {
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(current, assertCurrent, async (active) => {
           const args = method.input({ strict: true }).create().parse({});
           const result = await readUnaryReply('schedule/catalog', args, active);
           const value = replyValue(result);
@@ -2094,7 +2133,7 @@ export async function openNativeWebOwner(input: {
           return parsed;
         });
       },
-      readScheduleDelivery(
+      async readScheduleDelivery(
         sessionId: string,
         id: string,
         messageId: string,
@@ -2102,11 +2141,11 @@ export async function openNativeWebOwner(input: {
         caller: AbortSignal,
       ) {
         const method = SCHEDULE_REMOTE.methods['schedule/history'];
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(current, assertCurrent, async (active) => {
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(current, assertCurrent, async (active) => {
           const seen = new Set<string>();
           let before: string | undefined;
           do {
@@ -2143,16 +2182,16 @@ export async function openNativeWebOwner(input: {
           } while (before);
         });
       },
-      readScheduleSnapshot(
+      async readScheduleSnapshot(
         employeeId: string,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
       ) {
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(current, assertCurrent, async (active) => {
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(current, assertCurrent, async (active) => {
           if (!installedModelAdapter)
             throw new PersonVmError('RUNTIME_NOT_READY');
           const wire = await transport.readManagedModelProof(
@@ -2186,7 +2225,7 @@ export async function openNativeWebOwner(input: {
           }
         });
       },
-      runSchedule(
+      async runSchedule(
         endpoint: NativeScheduleAction,
         args: Record<string, unknown>,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
@@ -2196,9 +2235,13 @@ export async function openNativeWebOwner(input: {
         const parsed = method.input({ strict: true }).create().parse(args);
         const write =
           endpoint === 'schedule/update' || endpoint === 'schedule/delete';
-        const deadline = AbortSignal.timeout(input.launch.auth.timeoutMs);
-        const current = AbortSignal.any([caller, deadline]);
-        return readCurrent(current, assertCurrent, async (active) => {
+        using deadlineLink = createLinkedAbortSignal([], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const deadline = deadlineLink.signal;
+        using currentLink = createLinkedAbortSignal([caller, deadline]);
+        const current = currentLink.signal;
+        return await readCurrent(current, assertCurrent, async (active) => {
           const read = (signal: AbortSignal) =>
             readUnaryReply(endpoint, parsed, signal, nativePageRpcByteLimit);
           const result = write
@@ -2280,16 +2323,16 @@ export async function openNativeWebOwner(input: {
           (current) => readBundle(reference, expectedBytes, current),
         );
       },
-      readNativeRootWakeFor(
+      async readNativeRootWakeFor(
         context: RequestContext,
         sessionId: string,
         caller: AbortSignal,
       ) {
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(
           current,
           (active) => input.vm.assertCurrentBinding(context, binding, active),
           async (active) => {
@@ -2332,14 +2375,20 @@ export async function openNativeWebOwner(input: {
         let settled: Promise<unknown> | undefined;
         let proofSeen = false;
         let tail = Buffer.alloc(0);
-        const current = AbortSignal.any([signal, caller, stop.signal]);
-        const setup = AbortSignal.any([
-          current,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        const observation = createLinkedAbortSignal([
+          signal,
+          caller,
+          stop.signal,
         ]);
+        const current = observation.signal;
+        using setupLink = createLinkedAbortSignal([current], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const setup = setupLink.signal;
         const close = async () => {
           stop.abort();
           await settled?.catch(() => {});
+          observation.dispose();
         };
         try {
           const proof = await readCurrent(
@@ -2394,7 +2443,7 @@ export async function openNativeWebOwner(input: {
           throw error;
         }
       },
-      readNativeAttemptFor(
+      async readNativeAttemptFor(
         context: RequestContext,
         address: SessionAddress,
         caller: AbortSignal,
@@ -2403,10 +2452,10 @@ export async function openNativeWebOwner(input: {
           input.vm.assertCurrentBinding(context, binding, active),
         freshOpening = false,
       ) {
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
         const target = { ...address };
         const adapterId = installedModelAdapter;
         const key =
@@ -2431,7 +2480,7 @@ export async function openNativeWebOwner(input: {
         let opening:
           | (Omit<ReusableNativeAttempt, 'key'> & { fenced: boolean })
           | undefined;
-        return readCurrent(current, assertCurrent, async (active) => {
+        return await readCurrent(current, assertCurrent, async (active) => {
           if (adapterId && previous && previous.key === key) {
             const result = await readManagedAttempt(
               adapterId,
@@ -2543,7 +2592,8 @@ export async function openNativeWebOwner(input: {
         )
           throw new PersonVmError('AUTHORIZATION_DENIED');
         if (!opening.fenced) return write();
-        const active = AbortSignal.any([signal, caller]);
+        using activeLink = createLinkedAbortSignal([signal, caller]);
+        const active = activeLink.signal;
         active.throwIfAborted();
         if (!ready || closing || !writeCarrierReady)
           throw new PersonVmError('RUNTIME_NOT_READY');
@@ -2573,9 +2623,10 @@ export async function openNativeWebOwner(input: {
           // arrival. The call cancellation must not cancel this cleanup.
           for (let attempt = 0; ; attempt++) {
             try {
-              const released = await statement(
-                'finish-first-write',
-                AbortSignal.any([carrier.signal, AbortSignal.timeout(1_250)]),
+              const released = await withLinkedAbortSignal(
+                [carrier.signal],
+                (current) => statement('finish-first-write', current),
+                { timeoutMs: 1_250 },
               );
               if (released === 'true') return;
               throw new PersonVmError('RUNTIME_NOT_READY');
@@ -2590,9 +2641,10 @@ export async function openNativeWebOwner(input: {
           (async () => {
             let needsRelease = true;
             try {
-              const accepted = await statement(
-                'begin-first-write',
-                AbortSignal.any([active, AbortSignal.timeout(1_000)]),
+              const accepted = await withLinkedAbortSignal(
+                [active],
+                (current) => statement('begin-first-write', current),
+                { timeoutMs: 1_000 },
               );
               if (accepted !== 'true') {
                 needsRelease = false;
@@ -2664,7 +2716,7 @@ export async function openNativeWebOwner(input: {
           },
         );
       },
-      exchangeNativeDeliveryFor(
+      async exchangeNativeDeliveryFor(
         request:
           | { action: 'delivery-pending' }
           | (DEntryNativeDeliveryClaim & {
@@ -2672,8 +2724,11 @@ export async function openNativeWebOwner(input: {
             }),
         caller: AbortSignal,
       ) {
-        const active = AbortSignal.any([caller, AbortSignal.timeout(5_000)]);
-        return readCurrent(
+        using activeLink = createLinkedAbortSignal([caller], {
+          timeoutMs: 5_000,
+        });
+        const active = activeLink.signal;
+        return await readCurrent(
           active,
           async () => {},
           async (signal) => {
@@ -2690,7 +2745,7 @@ export async function openNativeWebOwner(input: {
           },
         );
       },
-      readPersistedRunTerminalFor(
+      async readPersistedRunTerminalFor(
         selection: {
           sessionId: string;
           nativeRequestId: string;
@@ -2708,11 +2763,11 @@ export async function openNativeWebOwner(input: {
         caller: AbortSignal,
         retiredGoal?: true,
       ) {
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(current, assertCurrent, async (active) => {
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(current, assertCurrent, async (active) => {
           if (
             !installedModelAdapter ||
             (retiredGoal && (!input.account || !selection.goal))
@@ -2750,11 +2805,11 @@ export async function openNativeWebOwner(input: {
       ) {
         if (!input.account || proof.occurrence.parentSessionId !== undefined)
           throw new PersonVmError('AUTHORIZATION_DENIED');
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(
           current,
           (active) => input.vm.assertCurrentBinding(context, binding, active),
           async (active) => {
@@ -2792,7 +2847,7 @@ export async function openNativeWebOwner(input: {
           },
         );
       },
-      readManagedModelImageFor(
+      async readManagedModelImageFor(
         context: RequestContext,
         attempt: {
           sessionId: string;
@@ -2803,11 +2858,11 @@ export async function openNativeWebOwner(input: {
         target: ImageRequestTarget | null,
         caller: AbortSignal,
       ) {
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
-        return readCurrent(
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const current = currentLink.signal;
+        return await readCurrent(
           current,
           (active) => input.vm.assertCurrentBinding(context, binding, active),
           async (active) => {
@@ -2833,13 +2888,17 @@ export async function openNativeWebOwner(input: {
       },
       /** Running Host catalog only; never startup readiness or a browser grant.
        * Native modelCatalog has zero arguments and no wire cancellation slot. */
-      readModelCatalogFor(context: RequestContext, requestSignal: AbortSignal) {
-        const current = AbortSignal.any([signal, requestSignal]);
+      async readModelCatalogFor(
+        context: RequestContext,
+        requestSignal: AbortSignal,
+      ) {
+        using currentLink = createLinkedAbortSignal([signal, requestSignal]);
+        const current = currentLink.signal;
         if (current.aborted) return Promise.reject(current.reason);
         if (!ready || closing)
           return Promise.reject(new PersonVmError('RUNTIME_NOT_READY'));
         // Register synchronously before either current guard or native dispatch.
-        return own(
+        return await own(
           Promise.resolve().then(async () => {
             current.throwIfAborted();
             if (!ready || closing) throw new PersonVmError('RUNTIME_NOT_READY');
@@ -2870,10 +2929,10 @@ export async function openNativeWebOwner(input: {
         await joinLostAccountCarrier(current);
         await requireJoinedWrites();
         if (!principals.holdsTerminal()) return;
-        const active = AbortSignal.any([
-          input.lifetime,
-          AbortSignal.timeout(input.cleanupTimeoutMs),
-        ]);
+        using activeLink = createLinkedAbortSignal([input.lifetime], {
+          timeoutMs: input.cleanupTimeoutMs,
+        });
+        const active = activeLink.signal;
         // Reuse the original sealed connect address. The independent transport
         // makes only authenticated unary reads and owns no Host or PTY work.
         const inventory = nativeWebTransport(

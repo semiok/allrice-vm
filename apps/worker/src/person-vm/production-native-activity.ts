@@ -5,6 +5,8 @@ import {
   withBoundedPersonVmWakeAuthorityRead,
 } from '@allrice/database';
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
   PersonVmError,
   sameVmBinding,
   type PersonVmNativeActivityPort,
@@ -132,7 +134,8 @@ export function createProductionNativeActivity(
 
   return {
     async observe(binding, signal, purpose = 'inspection') {
-      const active = AbortSignal.any([lifetime, signal]);
+      using sampling = createLinkedAbortSignal([lifetime, signal]);
+      const active = sampling.signal;
       const id = binding.personId;
       let scope: History | undefined;
       let reading = false;
@@ -182,17 +185,21 @@ export function createProductionNativeActivity(
         scope = history.get(id);
         if (!scope || !matches(scope, binding, catalogs)) {
           clear(id);
-          const revoked = AbortSignal.any([
+          const activeScope = createLinkedAbortSignal([
             lifetime,
             ...catalogs.map(({ revoked }) => revoked),
           ]);
+          const revoked = activeScope.signal;
           const owned: History = {
             binding,
             catalogs,
             revoked,
             reading: false,
             interrupted: false,
-            forget: () => revoked.removeEventListener('abort', expired),
+            forget() {
+              revoked.removeEventListener('abort', expired);
+              activeScope.dispose();
+            },
           };
           function expired() {
             if (history.get(id) === owned) clear(id);
@@ -224,9 +231,8 @@ export function createProductionNativeActivity(
             readNativeScheduleObservations(
               {
                 catalog: () =>
-                  owner.readScheduleCatalog(
-                    guard,
-                    AbortSignal.any([active, revoked]),
+                  withLinkedAbortSignal([active, revoked], (checking) =>
+                    owner.readScheduleCatalog(guard, checking),
                   ),
               },
               active,
@@ -236,7 +242,9 @@ export function createProductionNativeActivity(
         active.throwIfAborted();
         const profiles = await Promise.allSettled(
           catalogs.map(({ owner, revoked }) =>
-            owner.readNativeActivity(guard, AbortSignal.any([active, revoked])),
+            withLinkedAbortSignal([active, revoked], (checking) =>
+              owner.readNativeActivity(guard, checking),
+            ),
           ),
         );
         if (options.assertCompleteCensus)

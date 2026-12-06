@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { JobListFrame } from '@deepseek-ai/dsh-api-job-controller/types';
 import type { GoalView } from '@deepseek-ai/dsh-goal/types';
 import type {
@@ -153,7 +154,8 @@ export async function readNativeProfileActivity(
   for (const session of ordered) {
     signal.throwIfAborted();
     const settled = new AbortController();
-    const current = AbortSignal.any([signal, settled.signal]);
+    using link = createLinkedAbortSignal([signal, settled.signal]);
+    const current = link.signal;
     function found(kind: NativeWork | undefined) {
       if (!kind) return;
       work.add(kind);

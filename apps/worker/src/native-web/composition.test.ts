@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
@@ -1009,6 +1010,56 @@ it('keeps full demand pending outside the update queue until the exact old job a
   } finally {
     cancel.abort();
     joined.resolve();
+    await f.service.close();
+  }
+});
+it('reuses the surviving group signal after temporary owners leave', async () => {
+  const f = capacityFixture({ maxRunning: 2 });
+  const [kept, next] = f.web.receipt.endpoints;
+  const web = {
+    ...f.web,
+    receipt: { ...f.web.receipt, endpoints: [kept!] },
+  };
+  const keptOwner = catalogOwner();
+  open.mockResolvedValueOnce(keptOwner);
+  try {
+    await f.service.memoryGuestPlan(f.binding, signal(), web);
+    await f.service.start(f.binding, signal(), f.scope, web);
+    const observeGroup = () =>
+      f.service.assertAuthenticatedGroup(f.binding, signal());
+    const initial = observeGroup();
+    const listenerCount = () =>
+      getEventListeners(keptOwner.revoked, 'abort').length;
+    const baseline = listenerCount();
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const temporary = { ...next!, employeeInstanceId: randomUUID() };
+      const revoked = new AbortController();
+      const reason = new PersonVmError('AUTHORIZATION_DENIED');
+      open.mockResolvedValueOnce({
+        ...catalogOwner(),
+        revoked: revoked.signal,
+        close: vi.fn(async () => revoked.abort(reason)),
+      });
+      f.readRoster.mockResolvedValue({
+        ...f.binding,
+        digest: 'current-roster',
+        entries: [kept!, temporary],
+      });
+      await f.enroll(temporary);
+      const expanded = observeGroup();
+      expect(expanded).not.toBe(initial);
+      expect(observeGroup()).toBe(expanded);
+      expect(listenerCount()).toBe(baseline + 1);
+
+      f.confirmArchive.mockResolvedValue(true);
+      await f.notifyArchive(temporary.employeeInstanceId);
+      expect(expanded.reason).toBe(reason);
+      expect(initial.aborted).toBe(false);
+      expect(observeGroup()).toBe(initial);
+      expect(listenerCount()).toBe(baseline);
+    }
+  } finally {
     await f.service.close();
   }
 });

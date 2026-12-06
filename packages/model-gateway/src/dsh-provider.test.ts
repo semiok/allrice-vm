@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Llm, {
   ReasoningEffortId,
@@ -532,4 +533,36 @@ it('binds the one-use reference to its exact adapter response recipient', async 
   await expect(
     refs.resolveCall(headers, binding.vm, controller.signal),
   ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+});
+it('releases the reference lifetime on redemption, cancellation and denied issuance', async () => {
+  const host = new AbortController();
+  const call = new AbortController();
+  const binding = modelBinding();
+  const assertCall = vi.fn(async () => {});
+  const refs = createNativeModelCallReferences({ assertCall }, host.signal);
+  const read = (reference: string) =>
+    refs.resolveCall(
+      { [MODEL_CALL_REFERENCE_HEADER]: reference },
+      binding.vm,
+      host.signal,
+    );
+  const hostListeners = () => getEventListeners(host.signal, 'abort').length;
+  const callListeners = () => getEventListeners(call.signal, 'abort').length;
+  const initial = [hostListeners(), callListeners()];
+  const first = await refs.issue(binding, call.signal);
+  expect([hostListeners(), callListeners()]).toEqual(initial.map((n) => n + 1));
+  await expect(read(first)).resolves.toEqual(binding);
+  expect([hostListeners(), callListeners()]).toEqual(initial);
+  const canceled = await refs.issue(binding, call.signal);
+  call.abort(false);
+  await expect(read(canceled)).rejects.toMatchObject({
+    code: 'AUTHORIZATION_DENIED',
+  });
+  expect([hostListeners(), callListeners()]).toEqual(initial);
+  const denied = Error('fixture refused the binding');
+  assertCall.mockRejectedValueOnce(denied);
+  await expect(refs.issue(binding, new AbortController().signal)).rejects.toBe(
+    denied,
+  );
+  expect(hostListeners()).toBe(initial[0]);
 });

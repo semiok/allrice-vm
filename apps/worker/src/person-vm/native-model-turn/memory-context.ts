@@ -1,3 +1,7 @@
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import type { BusinessTransaction } from '../production-dentry-business.js';
 import { memoryIndexPolicy } from '@allrice/contracts';
 import type { getDatabase } from '@allrice/database';
@@ -187,13 +191,14 @@ export function createTurnMemoryContext(dependencies: {
     return issued;
   }
 
-  function publishMemoryCall(
+  async function publishMemoryCall(
     prompt: PromptOwner,
     fact: NativeMemoryToolObservation,
     signal: AbortSignal,
     argumentsFromTool?: { value: unknown },
   ) {
-    return run(AbortSignal.any([signal, prompt.revoked]), async (active) => {
+    using publication = createLinkedAbortSignal([signal, prompt.revoked]);
+    return await run(publication.signal, async (active) => {
       const receipt = toolRequests.get(prompt)?.get(fact.attemptId);
       if (isVocationalNativeTool(fact.name)) {
         if (
@@ -408,7 +413,12 @@ export function createTurnMemoryContext(dependencies: {
     }
     if (memory && entry?.business && !entry.memoryEvidence) {
       if (!entry.delivery) return reject();
-      const active = AbortSignal.any([signal, entry.delivery, entry.route]);
+      using activeLink = createLinkedAbortSignal([
+        signal,
+        entry.delivery,
+        entry.route,
+      ]);
+      const active = activeLink.signal;
       if (dispatch) {
         const { codex } = dispatch.authority;
         if ((call.provider === 'openai-codex') !== !!codex) return reject();
@@ -427,24 +437,28 @@ export function createTurnMemoryContext(dependencies: {
         return;
       }
       if (phase !== 'seal') return reject();
-      return entry.business.withConfirmedMemory(active, async (document) => {
-        entry.confirmedMemoryDocument = document;
-        // An empty index is still the document sealed for this attempt.
-        return document;
-      });
+      return await entry.business.withConfirmedMemory(
+        active,
+        async (document) => {
+          entry.confirmedMemoryDocument = document;
+          // An empty index is still the document sealed for this attempt.
+          return document;
+        },
+      );
     }
     if (!memory || !entry?.memoryEvidence || !entry.memoryAuthor) {
       if (dispatch) return reject();
       return undefined;
     }
     if (!hasAdoptedMemory(entry)) return reject();
-    const active = AbortSignal.any([
+    using activeLink = createLinkedAbortSignal([
       signal,
       entry.delivery,
       entry.memoryAuthor.revoked,
     ]);
+    const active = activeLink.signal;
     const { attempt } = await readAuthorizedCall(call, active);
-    return readAdoptedMemoryIndex(
+    return await readAdoptedMemoryIndex(
       entry,
       attempt,
       call,
@@ -474,11 +488,9 @@ export function createTurnMemoryContext(dependencies: {
       call.native.scheduledMessageIds
     )
       return undefined;
-    const active = AbortSignal.any([
-      signal,
-      delivery,
-      entry.memoryAuthor.revoked,
-    ]);
+    const sources = [signal, delivery, entry.memoryAuthor.revoked];
+    using proof = createLinkedAbortSignal(sources);
+    const active = proof.signal;
     const { owner, attempt } = await awaitAccountAuthorityRead(active, () =>
       readAuthorizedCall(call, active),
     );
@@ -487,7 +499,9 @@ export function createTurnMemoryContext(dependencies: {
     return () => {
       if (consumed) return reject();
       consumed = true;
-      return readAdoptedMemoryIndex(entry, attempt, call, active, 'seal');
+      return withLinkedAbortSignal(sources, (current) =>
+        readAdoptedMemoryIndex(entry, attempt, call, current, 'seal'),
+      );
     };
   }
 

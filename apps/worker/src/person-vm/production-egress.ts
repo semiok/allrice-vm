@@ -16,6 +16,7 @@ import {
   type GuestEgressAccess,
 } from '@allrice/egress-gateway';
 import {
+  createLinkedAbortSignal,
   PersonVmError,
   type PersonVmBinding,
   type PersonVmRuntimePort,
@@ -110,13 +111,15 @@ export function createProductionEgressInstallation(
     work: (signal: AbortSignal) => Promise<T>,
     entry?: Entry,
   ) {
-    const combined = AbortSignal.any([
+    const active = createLinkedAbortSignal([
       signal,
       lifetime,
       closed.signal,
       ...(entry ? [entry.abort.signal] : []),
     ]);
-    const task = Promise.resolve().then(() => work(combined));
+    const task = Promise.resolve()
+      .then(() => work(active.signal))
+      .finally(active.dispose);
     pending.add(task);
     entry?.pending.add(task);
     const done = () => {

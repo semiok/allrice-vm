@@ -1,3 +1,7 @@
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { addAbortListener } from 'node:events';
@@ -274,7 +278,8 @@ export function createEgressGateway(
       url.origin !== 'http://egress.invalid'
     )
       throw denied();
-    const waitingSignal = AbortSignal.any([signal, state.controller.signal]);
+    using waiting = createLinkedAbortSignal([signal, state.controller.signal]);
+    const waitingSignal = waiting.signal;
     const binding = state.receipt.binding;
     for (;;) {
       stateFor(state.receipt);
@@ -309,13 +314,11 @@ export function createEgressGateway(
                 permit,
                 async (ownedSignal) => {
                   activeEntered = true;
-                  const activeSignal = AbortSignal.any([
-                    waitingSignal,
-                    queuedSignal,
-                    ownedSignal,
-                    permit.signal,
-                    AbortSignal.timeout(route.timeoutMs),
-                  ]);
+                  using transfer = createLinkedAbortSignal(
+                    [waitingSignal, queuedSignal, ownedSignal, permit.signal],
+                    { timeoutMs: route.timeoutMs },
+                  );
+                  const activeSignal = transfer.signal;
                   try {
                     await options.vm.assertAdmissionBinding(
                       context,
@@ -379,9 +382,9 @@ export function createEgressGateway(
               if (activeEntered) throw error; // Unknown active/listener cleanup stays sticky.
               // No active callback/transport entered. Admission owns and joins
               // its pre-entry resources; report the canceled business outcome.
-              await fail(
-                error,
-                AbortSignal.any([waitingSignal, queuedSignal, permit.signal]),
+              await withLinkedAbortSignal(
+                [waitingSignal, queuedSignal, permit.signal],
+                (active) => fail(error, active),
               );
               return { ok: false as const, error };
             }
@@ -391,7 +394,9 @@ export function createEgressGateway(
         if (!outcome.ok) throw outcome.error;
         return;
       } catch (error) {
-        await fail(error, AbortSignal.any([waitingSignal, permit.signal]));
+        await withLinkedAbortSignal([waitingSignal, permit.signal], (active) =>
+          fail(error, active),
+        );
         throw error;
       } finally {
         await options.admission.finish(permit);
@@ -576,9 +581,12 @@ export function createEgressGateway(
               return state.publicProxy.http(req, res);
             const disconnect = new AbortController();
             res.once('close', () => disconnect.abort());
-            const requestSignal = options.lifetime
-              ? AbortSignal.any([disconnect.signal, options.lifetime])
-              : disconnect.signal;
+            using requestLifetime = createLinkedAbortSignal(
+              options.lifetime
+                ? [disconnect.signal, options.lifetime]
+                : [disconnect.signal],
+            );
+            const requestSignal = requestLifetime.signal;
             try {
               requestSignal.throwIfAborted();
               const rawAuth = req.headers.authorization ?? '';
@@ -610,10 +618,22 @@ export function createEgressGateway(
                 (item) => req.url === item.path && req.method === item.method,
               );
               if (service) {
-                const serviceSignals = [requestSignal, state.controller.signal];
-                if (service.timeoutMs !== undefined)
-                  serviceSignals.push(AbortSignal.timeout(service.timeoutMs));
-                const serviceSignal = AbortSignal.any(serviceSignals);
+                // Resolution can redeem a model call against the exact
+                // service signal. The response's close ends it even when
+                // dispatch returned before the HTTP write drained.
+                const serviceLifetime = createLinkedAbortSignal(
+                  options.lifetime
+                    ? [
+                        disconnect.signal,
+                        options.lifetime,
+                        state.controller.signal,
+                      ]
+                    : [disconnect.signal, state.controller.signal],
+                  service.timeoutMs === undefined
+                    ? undefined
+                    : { timeoutMs: service.timeoutMs },
+                );
+                const serviceSignal = serviceLifetime.signal;
                 delete req.headers.authorization;
                 const resolved = await service.resolve?.(
                   req,
@@ -623,9 +643,10 @@ export function createEgressGateway(
                     if (value.includes(state.capability)) throw denied();
                   },
                 );
-                const active = resolved?.deadline
-                  ? AbortSignal.any([serviceSignal, resolved.deadline])
-                  : serviceSignal;
+                const dispatchLifetime = resolved?.deadline
+                  ? createLinkedAbortSignal([serviceSignal, resolved.deadline])
+                  : undefined;
+                const active = dispatchLifetime?.signal ?? serviceSignal;
                 let dispatching = false;
                 try {
                   active.throwIfAborted();
@@ -705,10 +726,9 @@ export function createEgressGateway(
                 (error, signal) => sendError(res, error, signal),
               );
             } catch (error) {
-              await sendError(
-                res,
-                error,
-                AbortSignal.any([disconnect.signal, state.controller.signal]),
+              await withLinkedAbortSignal(
+                [disconnect.signal, state.controller.signal],
+                (active) => sendError(res, error, active),
               );
             }
           });

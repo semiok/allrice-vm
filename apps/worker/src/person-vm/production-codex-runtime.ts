@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local';
@@ -135,7 +136,8 @@ async function openCodexGeneration(
     signal: AbortSignal,
     transaction?: BusinessTransaction,
   ) {
-    const active = AbortSignal.any([signal, revoked]);
+    using activeLink = createLinkedAbortSignal([signal, revoked]);
+    const active = activeLink.signal;
     active.throwIfAborted();
     const record = await host.credentials.describeRecord(credential);
     active.throwIfAborted();
@@ -258,7 +260,8 @@ export async function createProductionCodexRuntime(
   let closing: Promise<void> | undefined;
 
   async function current(signal: AbortSignal = revoked) {
-    const active = AbortSignal.any([signal, revoked]);
+    using activeLink = createLinkedAbortSignal([signal, revoked]);
+    const active = activeLink.signal;
     const task = operations.then(async () => {
       active.throwIfAborted();
       try {
@@ -302,7 +305,7 @@ export async function createProductionCodexRuntime(
       () => {},
       () => {},
     );
-    return task;
+    return await task;
   }
   let catalog:
     | Promise<Awaited<ReturnType<typeof openCodexGeneration>>['modelMetadata']>
@@ -356,10 +359,9 @@ export async function createProductionCodexRuntime(
       if (config.provider !== provider || config.model !== model)
         throw new ModelGatewayError('BINDING_INVALID');
       const selected = await current(signal);
-      const operation = AbortSignal.any([
-        selected.revoked,
-        ...(signal ? [signal] : []),
-      ]);
+      const sources = [selected.revoked, ...(signal ? [signal] : [])];
+      using preparing = createLinkedAbortSignal(sources, { ownSignal: true });
+      const operation = preparing.signal;
       const releasePrepare = selected.retain();
       const prepared = await selected.llm
         .prepareCall(config, operation)
@@ -368,9 +370,11 @@ export async function createProductionCodexRuntime(
       return {
         ...prepared,
         async *stream(options) {
-          const active = options.signal
-            ? AbortSignal.any([operation, options.signal])
-            : operation;
+          using streaming = createLinkedAbortSignal(
+            options.signal ? [...sources, options.signal] : sources,
+            { ownSignal: true },
+          );
+          const active = streaming.signal;
           const release = selected.retain();
           try {
             await current(active);

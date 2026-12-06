@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import { dirname, isAbsolute, join, posix } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { PersonVmError } from './contract.ts';
 import { NativeWebGuestLaunchUnacknowledged } from './admission-boundary.ts';
 import {
@@ -204,7 +205,8 @@ function operationScopedProbe(
     signal: AbortSignal,
     operation: (running: AbortSignal) => Promise<T>,
   ): Promise<T> {
-    const running = AbortSignal.any([scope.signal, signal]);
+    using link = createLinkedAbortSignal([scope.signal, signal]);
+    const running = link.signal;
     running.throwIfAborted();
     await scope.assertCurrent();
     running.throwIfAborted();
@@ -395,17 +397,19 @@ export function microsandboxJobControl({
     signal: AbortSignal,
     connectionLost: AbortSignal,
   ) {
-    const watch = AbortSignal.any([signal, connectionLost]);
+    using watching = createLinkedAbortSignal([signal, connectionLost]);
+    const watch = watching.signal;
     let retry = false;
     while (!watch.aborted) {
-      const probe = AbortSignal.any([
-        watch,
-        AbortSignal.timeout(cleanupTimeoutMs),
-      ]);
+      using reading = createLinkedAbortSignal([watch], {
+        timeoutMs: cleanupTimeoutMs,
+      });
+      const probe = reading.signal;
       const output = await command(
         ['inspect', name, '--job', jobId, '--format', 'json'],
         probe,
       ).catch(() => undefined);
+      reading.dispose();
       if (watch.aborted) break;
       if (output === undefined || probe.aborted) {
         // Permit one transient CLI failure. If the retry also fails, let
@@ -683,7 +687,8 @@ export function microsandboxWebProbes(input: {
   const { scope, name, command, cleanupTimeoutMs } = input;
   return Object.freeze({
     readNativeWebGuestAddress: async (signal = scope.signal) => {
-      const active = AbortSignal.any([scope.signal, signal]);
+      using link = createLinkedAbortSignal([scope.signal, signal]);
+      const active = link.signal;
       const job = await spawnMicrosandboxManagedProbe(
         {
           scope: { ...scope, signal: active },
@@ -732,11 +737,10 @@ export function microsandboxWebProbes(input: {
     ) => {
       const { path, maxBytes } = nativeWebAuthArtifact(request);
       // exec accepts whole seconds; keep the host's exact millisecond budget.
-      const active = AbortSignal.any([
-        scope.signal,
-        signal,
-        AbortSignal.timeout(request.timeoutMs),
-      ]);
+      using link = createLinkedAbortSignal([scope.signal, signal], {
+        timeoutMs: request.timeoutMs,
+      });
+      const active = link.signal;
       active.throwIfAborted();
       await scope.assertCurrent();
       active.throwIfAborted();

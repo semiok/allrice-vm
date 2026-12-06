@@ -44,6 +44,8 @@ import {
   type ModelGatewayAuthority,
 } from '@allrice/model-gateway';
 import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
   PersonVmError,
   sameVmBinding,
   type PersonVmBinding,
@@ -268,11 +270,11 @@ export function createProductionNativeModelExecution(
         host.account &&
         createProductionAccountSearchAuthority(host.account);
       const stopped = new AbortController();
-      const live = AbortSignal.any([
+      const live = createLinkedAbortSignal([
         host.lifetime,
         stopped.signal,
         input.routeRevoked,
-      ]);
+      ]).signal;
       const selected = new Map<string, SelectedPrompt>();
       const promptDispatches = new Map<string, Promise<void>>();
       const calls = new Map<string, NativeTurnCall>();
@@ -378,7 +380,8 @@ export function createProductionNativeModelExecution(
         });
       }
       guestModelAdapter = async (binding, signal) => {
-        const active = AbortSignal.any([live, signal]);
+        using activeLink = createLinkedAbortSignal([live, signal]);
+        const active = activeLink.signal;
         const scoped = await input.scoped?.guestCatalog(binding, active);
         const modelMetadata = scoped
           ? {
@@ -449,8 +452,9 @@ export function createProductionNativeModelExecution(
         const insertions = await Promise.all(
           candidates.map(async ({ scope, observation }) => {
             try {
-              const messageId = await observation.readInsertedMessageId(
-                AbortSignal.any([signal, scope.revoked]),
+              const messageId = await withLinkedAbortSignal(
+                [signal, scope.revoked],
+                (active) => observation.readInsertedMessageId(active),
               );
               if (messageId && !scope.revoked.aborted)
                 return { scope, messageId };
@@ -526,7 +530,11 @@ export function createProductionNativeModelExecution(
         // cannot steer the open turn owned by another response scope.
         while (conflictingLogin(adapterId, root, context)) {
           if (mode === 'steer') throw new PersonVmError('VM_ACTIVE');
-          const wake = AbortSignal.any([active, promptChange.signal]);
+          using wakeLink = createLinkedAbortSignal([
+            active,
+            promptChange.signal,
+          ]);
+          const wake = wakeLink.signal;
           if (!wake.aborted)
             await new Promise<void>((resolve) =>
               wake.addEventListener('abort', () => resolve(), { once: true }),
@@ -613,7 +621,11 @@ export function createProductionNativeModelExecution(
                 );
               }
               if (request.endpoint === 'session/updateQueue') {
-                const current = AbortSignal.any([active, profile.revoked]);
+                using currentLink = createLinkedAbortSignal([
+                  active,
+                  profile.revoked,
+                ]);
+                const current = currentLink.signal;
                 current.throwIfAborted();
                 if (
                   conflictingLogin(adapterId, root.rootNativeSessionId, context)
@@ -693,52 +705,84 @@ export function createProductionNativeModelExecution(
                 const route = input.scoped?.applies(binding)
                   ? live
                   : await input.assertRouteCurrent(active);
-                const authority = acquirePromptWatch(authorityKey, (watching) =>
-                  watchDEntryNativeRosterAuthority(
-                    context,
-                    {
-                      workspaceId: identity.workspaceId,
-                      employeeInstanceId: identity.employeeInstanceId,
-                      threadId: identity.threadId,
-                    },
-                    identity,
-                    AbortSignal.any([live, route, profile.revoked, watching]),
-                    {
-                      verifyBinding: (current) =>
-                        host.vm.assertCurrentBinding(context, binding, current),
-                      async verifyRoster(current) {
-                        const observed = await currentDEntryNativeOwner(
-                          dEntryNativeOwnerPort,
-                          context,
-                          identity,
-                          current,
-                        );
-                        if (
-                          !sameVmBinding(
-                            observed.view.receipt.binding,
-                            binding,
-                          ) ||
-                          observed.view.bindingRef !== profile.bindingRef ||
-                          observed.view.receipt.rosterDigest !==
-                            profile.receipt.rosterDigest
-                        )
-                          return reject();
-                      },
-                    },
-                  ),
+                const authority = acquirePromptWatch(
+                  authorityKey,
+                  async (watching) => {
+                    const lifetime = createLinkedAbortSignal([
+                      live,
+                      route,
+                      profile.revoked,
+                      watching,
+                    ]);
+                    try {
+                      const watch = await watchDEntryNativeRosterAuthority(
+                        context,
+                        {
+                          workspaceId: identity.workspaceId,
+                          employeeInstanceId: identity.employeeInstanceId,
+                          threadId: identity.threadId,
+                        },
+                        identity,
+                        lifetime.signal,
+                        {
+                          verifyBinding: (current) =>
+                            host.vm.assertCurrentBinding(
+                              context,
+                              binding,
+                              current,
+                            ),
+                          async verifyRoster(current) {
+                            const observed = await currentDEntryNativeOwner(
+                              dEntryNativeOwnerPort,
+                              context,
+                              identity,
+                              current,
+                            );
+                            if (
+                              !sameVmBinding(
+                                observed.view.receipt.binding,
+                                binding,
+                              ) ||
+                              observed.view.bindingRef !== profile.bindingRef ||
+                              observed.view.receipt.rosterDigest !==
+                                profile.receipt.rosterDigest
+                            )
+                              return reject();
+                          },
+                        },
+                      );
+                      return {
+                        ...watch,
+                        async close() {
+                          try {
+                            await watch.close();
+                          } finally {
+                            lifetime.dispose();
+                          }
+                        },
+                      };
+                    } catch (error) {
+                      lifetime.dispose();
+                      throw error;
+                    }
+                  },
                 );
                 retireUndispatched = async () => {
                   close.abort();
                   await authority.release();
                 };
                 const watch = await authority.ready;
-                const revoked = AbortSignal.any([
+                const revoked = createLinkedAbortSignal([
                   watch.revoked,
                   route,
                   profile.revoked,
                   close.signal,
+                ]).signal;
+                using admissionLink = createLinkedAbortSignal([
+                  active,
+                  revoked,
                 ]);
-                const admission = AbortSignal.any([active, revoked]);
+                const admission = admissionLink.signal;
                 while (
                   conflictingLogin(adapterId, root.rootNativeSessionId, context)
                 )
@@ -853,9 +897,12 @@ export function createProductionNativeModelExecution(
         signal: AbortSignal,
         work: (active: AbortSignal) => Promise<T>,
       ) {
-        const active = AbortSignal.any([live, signal]);
+        const lifetime = createLinkedAbortSignal([live, signal]);
+        const active = lifetime.signal;
         active.throwIfAborted();
-        const task = Promise.resolve().then(() => work(active));
+        const task = Promise.resolve()
+          .then(() => work(active))
+          .finally(lifetime.dispose);
         operations.add(task);
         const settle = () => operations.delete(task);
         void task.then(settle, settle);
@@ -867,7 +914,8 @@ export function createProductionNativeModelExecution(
         signal: AbortSignal,
         requireRunning = false,
       ) {
-        const active = AbortSignal.any([signal, scope.revoked]);
+        using checking = createLinkedAbortSignal([signal, scope.revoked]);
+        const active = checking.signal;
         active.throwIfAborted();
         const { context, identity, binding } = scope;
         const current = await currentDEntryNativeOwner(
@@ -901,7 +949,7 @@ export function createProductionNativeModelExecution(
         });
         if (!('nativeAddress' in resource) || !resource.nativeAddress)
           return reject();
-        return { resource, profile, active, address: resource.nativeAddress };
+        return { resource, profile, address: resource.nativeAddress };
       }
       async function resolveSession(
         scope: NativeModelSelection,
@@ -909,11 +957,14 @@ export function createProductionNativeModelExecution(
         kind: NativeModelAttemptKind,
         signal: AbortSignal,
       ) {
-        const { resource, profile, active, address } = await resolveLiveSession(
+        const { resource, profile, address } = await resolveLiveSession(
           scope,
           sessionId,
           signal,
         );
+        using checking = createLinkedAbortSignal([signal, scope.revoked]);
+        const active = checking.signal;
+        active.throwIfAborted();
         const attempt = await profile.owner.readNativeAttemptFor(
           scope.context,
           address,
@@ -934,7 +985,8 @@ export function createProductionNativeModelExecution(
       ) {
         if (kind === 'session-title') return reject();
         const { profile, readPin, messages } = scheduled;
-        const active = AbortSignal.any([signal, profile.revoked]);
+        using activeLink = createLinkedAbortSignal([signal, profile.revoked]);
+        const active = activeLink.signal;
         const verify = async (current: AbortSignal) => {
           await readPin(current);
         };
@@ -973,10 +1025,10 @@ export function createProductionNativeModelExecution(
         kind: Exclude<NativeModelAttemptKind, 'session-title'>,
         active: AbortSignal,
       ) {
-        const publication = AbortSignal.any([
-          active,
-          AbortSignal.timeout(20_000),
-        ]);
+        using publicationLink = createLinkedAbortSignal([active], {
+          timeoutMs: 20_000,
+        });
+        const publication = publicationLink.signal;
         const employee = await account?.scheduledEmployee(
           binding,
           wanted.sessionId,
@@ -999,7 +1051,8 @@ export function createProductionNativeModelExecution(
         }
         if (profiles.length !== 1) return reject();
         const profile = profiles[0]!;
-        const current = AbortSignal.any([active, profile.revoked]);
+        using currentLink = createLinkedAbortSignal([active, profile.revoked]);
+        const current = currentLink.signal;
         const readRoot = async (signal: AbortSignal) => {
           const catalog = host.startup.catalog(
             binding,
@@ -1025,7 +1078,11 @@ export function createProductionNativeModelExecution(
         // An overdue native wake can reach egress before the same startup
         // publishes running and releases the physical lease. Wait only for
         // that existing generation. Never dispatch under the starting lease.
-        const publishing = AbortSignal.any([publication, profile.revoked]);
+        using publishingLink = createLinkedAbortSignal([
+          publication,
+          profile.revoked,
+        ]);
+        const publishing = publishingLink.signal;
         let pin = await readRoot(publishing);
         while (!pin) {
           await wait(100, undefined, { signal: publishing, ref: false });
@@ -1122,7 +1179,11 @@ export function createProductionNativeModelExecution(
             rootOriginDigest: publishedPin.rootOriginDigest,
           },
           async assertObserved(signal) {
-            const guard = AbortSignal.any([signal, profile.revoked]);
+            using guardLink = createLinkedAbortSignal([
+              signal,
+              profile.revoked,
+            ]);
+            const guard = guardLink.signal;
             await assertOwnerSchedule(
               profile.owner,
               verify,
@@ -1197,11 +1258,12 @@ export function createProductionNativeModelExecution(
           binding,
           identity.employeeInstanceId,
         );
-        const active = AbortSignal.any([
+        using activeLink = createLinkedAbortSignal([
           signal,
           scope.revoked,
           profile.revoked,
         ]);
+        const active = activeLink.signal;
         const verify = async (current: AbortSignal) => {
           await scope.assertCurrent(current);
           const selected = host.startup.catalog(
@@ -1539,7 +1601,12 @@ export function createProductionNativeModelExecution(
             return reject();
           const route = await assertCallRoute(call, active, transaction);
           if (owned.scheduled && checkpoint !== 'before-wire') {
-            const final = AbortSignal.any([active, route, profile.revoked]);
+            using finalLink = createLinkedAbortSignal([
+              active,
+              route,
+              profile.revoked,
+            ]);
+            const final = finalLink.signal;
             await assertOwnerSchedule(
               profile.owner,
               (current) => owned.scope.assertCurrent(current),
@@ -1588,7 +1655,7 @@ export function createProductionNativeModelExecution(
               JSON.stringify(call) !== JSON.stringify(owned.call)
             )
               return reject();
-            const current = AbortSignal.any([
+            using currentLink = createLinkedAbortSignal([
               active,
               owned.delivery,
               account.guest.revoked,
@@ -1596,13 +1663,14 @@ export function createProductionNativeModelExecution(
                 ? [account.taskRuntimeRevoked]
                 : []),
             ]);
+            const current = currentLink.signal;
             await account.assertAdmission(current);
             const write = () => {
               current.throwIfAborted();
               if (calls.get(call.native.callId) !== owned) return reject();
               return account.withTeamFirstWrite?.(current, send) ?? send();
             };
-            if (!owned.scheduled) return write();
+            if (!owned.scheduled) return await write();
             await withPreparedOwnerSchedule(
               account.guest,
               (checking) => account.assertHostCurrent(checking),
@@ -1625,12 +1693,13 @@ export function createProductionNativeModelExecution(
           );
           if (!owned.account?.goal || !owned.business || !owned.delivery)
             return reject();
-          const locked = AbortSignal.any([
+          using lockedLink = createLinkedAbortSignal([
             active,
             route,
             profile.revoked,
             owned.delivery,
           ]);
+          const locked = lockedLink.signal;
           await owned.business.withDispatch(locked, async (tx, current) => {
             if (calls.get(call.native.callId) !== owned) return reject();
             const deadline = await readDEntryLoginDispatchDeadline(
@@ -1662,7 +1731,10 @@ export function createProductionNativeModelExecution(
               ? (transaction as unknown as BusinessTransaction)
               : undefined;
           if (tx) await boundBusinessFirstWrite(tx);
-          const reading = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
+          using readingLink = createLinkedAbortSignal([active], {
+            timeoutMs: 5_000,
+          });
+          const reading = readingLink.signal;
           const { profile, owned, route } = await readAuthorizedCall(
             call,
             reading,
@@ -1670,16 +1742,19 @@ export function createProductionNativeModelExecution(
             tx,
           );
           if (!owned.scheduled || !owned.delivery) return reject();
-          const locked = AbortSignal.any([
-            active,
-            route,
-            profile.revoked,
-            owned.delivery,
-            ...(owned.account?.taskRuntimeRevoked
-              ? [owned.account.taskRuntimeRevoked]
-              : []),
-            AbortSignal.timeout(5000),
-          ]);
+          using lockedLink = createLinkedAbortSignal(
+            [
+              active,
+              route,
+              profile.revoked,
+              owned.delivery,
+              ...(owned.account?.taskRuntimeRevoked
+                ? [owned.account.taskRuntimeRevoked]
+                : []),
+            ],
+            { timeoutMs: 5000 },
+          );
+          const locked = lockedLink.signal;
           const verify = async (
             current: AbortSignal,
             tx?: BusinessTransaction,
@@ -2308,14 +2383,18 @@ export function createProductionNativeModelExecution(
             stage = 'model_route';
             const route = await assertCallRoute(call, active);
             const callId = call.native.callId;
-            const deadline = AbortSignal.timeout(30_000);
-            const effective = AbortSignal.any([
-              live,
-              scope.revoked,
-              ...coalesced.map((member) => member.revoked),
-              route,
-              deadline,
-            ]);
+            const issuanceStop = new AbortController();
+            const issuance = createLinkedAbortSignal(
+              [
+                live,
+                scope.revoked,
+                ...coalesced.map((member) => member.revoked),
+                route,
+                issuanceStop.signal,
+              ],
+              { timeoutMs: 30_000 },
+            );
+            const effective = issuance.signal;
             const readAuthority =
               (accountChild || accountAdmission) && attributed
                 ? (current: AbortSignal) =>
@@ -2325,15 +2404,39 @@ export function createProductionNativeModelExecution(
                 : matched.fromCheckpoint
                   ? attributed?.assertCurrent
                   : scope.scheduled?.readPin;
-            const releaseModelRead = readAuthority
-              ? host.current.registerModelRead(
+            let releaseModelRead: (() => void) | undefined;
+            try {
+              releaseModelRead =
+                readAuthority &&
+                host.current.registerModelRead(
                   call.context,
                   effective,
                   readAuthority,
-                )
-              : undefined;
+                );
+            } catch (error) {
+              issuance.dispose();
+              throw error;
+            }
+            let issued = false;
+            const abort = () => {
+              if (!issued) {
+                issuanceStop.abort(signal.reason);
+                revoke();
+              }
+            };
+            let retired = false;
             const revoke = () => {
+              if (retired) return;
+              retired = true;
               calls.delete(callId);
+              signal.removeEventListener('abort', abort);
+              effective.removeEventListener('abort', revoke);
+              entry.delivery?.removeEventListener('abort', revoke);
+              entry.releaseDelivery?.();
+              // An issued ticket can already be in the reference registry,
+              // even if admission cleanup prevents writing it to the Guest.
+              issuanceStop.abort(new PersonVmError('AUTHORIZATION_DENIED'));
+              issuance.dispose();
               releaseModelRead?.();
             };
             const entry: NonNullable<ReturnType<typeof calls.get>> = {
@@ -2355,10 +2458,6 @@ export function createProductionNativeModelExecution(
             effective.addEventListener('abort', revoke, { once: true });
             try {
               // Denial at egress removes the pending context before it can issue a ticket.
-              const abort = () => {
-                if (!issued) revoke();
-              };
-              let issued = false;
               signal.addEventListener('abort', abort, { once: true });
               effective.throwIfAborted();
               input.bindReference(call, signal);
@@ -2375,7 +2474,11 @@ export function createProductionNativeModelExecution(
                   let dispatchStage: ModelReferenceStage = 'gateway_admission';
                   try {
                     current.throwIfAborted();
-                    const authorization = AbortSignal.any([current, effective]);
+                    using authorizationLink = createLinkedAbortSignal([
+                      current,
+                      effective,
+                    ]);
+                    const authorization = authorizationLink.signal;
                     const reference = await host.issueReference(
                       call,
                       authorization,
@@ -2605,6 +2708,7 @@ export function createProductionNativeModelExecution(
                     response.end(JSON.stringify({ reference }));
                   } catch (error) {
                     logModelReferenceFailure(dispatchStage, error, current);
+                    issuanceStop.abort(error);
                     revoke();
                     if (scheduled) return rejectScheduleEgress(error);
                     throw error;
@@ -2646,9 +2750,8 @@ export function createProductionNativeModelExecution(
               JSON.stringify(call) !== JSON.stringify(entry.call)
             )
               return reject();
-            return lock(
-              AbortSignal.any([signal, entry.delivery]),
-              tx as BusinessTransaction,
+            return withLinkedAbortSignal([signal, entry.delivery], (active) =>
+              lock(active, tx as BusinessTransaction),
             );
           };
         },
@@ -2661,8 +2764,9 @@ export function createProductionNativeModelExecution(
             JSON.stringify(call) !== JSON.stringify(entry.call)
           )
             return reject();
-          const current = AbortSignal.any([signal, entry.delivery]);
-          return entry.account.lockAdmission(
+          using currentLink = createLinkedAbortSignal([signal, entry.delivery]);
+          const current = currentLink.signal;
+          return await entry.account.lockAdmission(
             current,
             transaction as BusinessTransaction,
           );
@@ -2721,19 +2825,26 @@ export function createProductionNativeModelExecution(
             entry.deliveryStop = new AbortController();
             entry.observationStop = new AbortController();
           }
-          const active = AbortSignal.any([
+          const delivery = createLinkedAbortSignal([
             live,
             entry.scope.revoked,
             entry.route,
             signal,
             ...(entry.deliveryStop ? [entry.deliveryStop.signal] : []),
           ]);
-          active.throwIfAborted();
-          entry.delivery = active;
-          active.addEventListener('abort', entry.revoke, { once: true });
+          if (delivery.signal.aborted) {
+            entry.revoke();
+            delivery.signal.throwIfAborted();
+          }
+          entry.delivery = delivery.signal;
+          entry.releaseDelivery = delivery.dispose;
+          delivery.signal.addEventListener('abort', entry.revoke, {
+            once: true,
+          });
         },
         async resolveSendRoute({ modelAdapterId, binding }, signal) {
-          const active = AbortSignal.any([signal, live]);
+          using activeLink = createLinkedAbortSignal([signal, live]);
+          const active = activeLink.signal;
           if (!input.scoped?.applies(binding))
             await input.assertRouteCurrent(active);
           if (!modelAdapterId) throw new PersonVmError('RUNTIME_NOT_READY');
