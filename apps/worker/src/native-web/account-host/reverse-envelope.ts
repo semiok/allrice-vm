@@ -12,7 +12,11 @@ import {
   type DEntryAccountReadBudget,
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
-import { PersonVmError, type PersonVmManagedJob } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  PostgresPersonVmStore,
+  type PersonVmManagedJob,
+} from '@allrice/person-vm';
 import type { z } from 'zod';
 import {
   accountAuthorityTemporarilyUnavailable,
@@ -277,13 +281,24 @@ export function createAccountHostReverseService(
         read: (checking: AbortSignal) => Promise<T>,
       ) => {
         const checking = AbortSignal.any([active, entry.stop.signal]);
-        return awaitAccountAuthorityRead(
-          checking,
-          () => read(checking),
-          (error) =>
-            !accountVmShortReadPoolBusy(error) &&
-            accountAuthorityTemporarilyUnavailable(error),
-        );
+        const lockedPreference =
+          body.command === 'read-ant-collab-grant' &&
+          !body.args.forExecution &&
+          entry.teamPreferenceWrites &&
+          [...entry.teamPreferenceWrites].some(
+            ({ rootId }) => rootId === body.args.id,
+          );
+        const authorize = () =>
+          awaitAccountAuthorityRead(
+            checking,
+            () => read(checking),
+            (error) =>
+              !accountVmShortReadPoolBusy(error) &&
+              accountAuthorityTemporarilyUnavailable(error),
+          );
+        return lockedPreference
+          ? PostgresPersonVmStore.withDedicatedReads(authorize)
+          : authorize();
       };
       const verify = async (active: AbortSignal, delivering?: true) => {
         if (waitsForReadAuthority) {
@@ -311,7 +326,10 @@ export function createAccountHostReverseService(
             assertExact(entry, checking, true, undefined, { shortRead: true }),
           );
         }
-        if (!finishing) return assertExact(entry, active, true);
+        if (!finishing)
+          return modelRead
+            ? assertExact(entry, active, true, undefined, { shortRead: true })
+            : assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
         // while the original Guest can still reach its authenticated egress.
         active.throwIfAborted();

@@ -261,7 +261,9 @@ export function createAccountHostCapabilityHandler(
           throw error;
         });
         stage = 'delivery';
-        await assertExact(entry, checking, true, job.jobId);
+        await assertExact(entry, checking, true, job.jobId, {
+          shortRead: true,
+        });
         return result;
       }).catch((error: unknown) => {
         if (projectionFailure !== undefined && projectionFailure !== error)

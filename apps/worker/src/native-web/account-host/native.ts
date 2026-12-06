@@ -45,6 +45,19 @@ export function createAccountHostNative(
       : waitForPromptFact(read(), signal);
   }
 
+  function withShortProof<T>(
+    entry: Entry,
+    caller: AbortSignal,
+    read: (active: AbortSignal) => Promise<T>,
+  ) {
+    const active = AbortSignal.any([caller, entry.stop.signal]);
+    return PostgresPersonVmStore.withProofReadSignal(
+      entry.host.personId,
+      active,
+      () => read(active),
+    );
+  }
+
   async function assertPhysical(
     binding: PersonVmBinding,
     signal: AbortSignal,
@@ -87,9 +100,9 @@ export function createAccountHostNative(
     signal.throwIfAborted();
   }
 
-  async function assertExact(
+  async function readExact(
     entry: Entry,
-    signal: AbortSignal,
+    caller: AbortSignal,
     allowStarting = false,
     guestReadJobId?: string,
     options?: {
@@ -99,59 +112,81 @@ export function createAccountHostNative(
     },
   ) {
     entry.stop.signal.throwIfAborted();
+    const signal = options?.shortRead
+      ? AbortSignal.any([caller, entry.stop.signal])
+      : caller;
     const lease = options?.toolLeaseId
       ? { entry, id: options.toolLeaseId }
       : undefined;
-    let busy: AccountAuthorityLeaseBusy | undefined;
-    try {
-      await assertPhysical(
-        entry.host,
+    const dedicated = PostgresPersonVmStore.usesDedicatedReads();
+    const check = async (transaction?: BusinessTransaction) => {
+      let busy: AccountAuthorityLeaseBusy | undefined;
+      try {
+        await assertPhysical(
+          entry.host,
+          signal,
+          guestReadJobId !== undefined,
+          options?.shortRead || dedicated
+            ? signal
+            : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId),
+          lease,
+          transaction,
+        );
+      } catch (error) {
+        if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
+        busy = error;
+      }
+      const personId = entry.host.personId;
+      const readHost = () => input.store.read(personId);
+      const row = await readCurrent(
         signal,
-        guestReadJobId !== undefined,
-        options?.shortRead ? signal : undefined,
+        () => {
+          if (transaction) return input.store.read(personId, transaction);
+          return options?.shortRead
+            ? withShortProof(entry, signal, readHost)
+            : readHost();
+        },
         lease,
-        options?.transaction,
       );
-    } catch (error) {
-      if (!(error instanceof AccountAuthorityLeaseBusy)) throw error;
-      busy = error;
-    }
-    const personId = entry.host.personId;
-    const readHost = () => input.store.read(personId);
-    const row = await readCurrent(
-      signal,
-      () => {
-        if (options?.transaction)
-          return input.store.read(personId, options.transaction);
-        return options?.shortRead
-          ? PostgresPersonVmStore.withProofReadSignal(
-              personId,
-              signal,
-              readHost,
-            )
-          : readHost();
-      },
-      lease,
-    );
-    const stopping =
-      row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
+      const stopping =
+        row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
+      if (
+        entries.get(personId) !== entry ||
+        !entry.job ||
+        !row ||
+        !sameDEntryAccountHost(entry.host, row.key) ||
+        row.jobId !== entry.job.jobId ||
+        (guestReadJobId !== undefined && row.jobId !== guestReadJobId) ||
+        (row.phase !== 'running' &&
+          !(allowStarting && row.phase === 'starting') &&
+          !stopping)
+      ) {
+        if (guestReadJobId !== undefined)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        throw unavailable();
+      }
+      signal.throwIfAborted();
+      if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
+      return row;
+    };
     if (
-      entries.get(entry.host.personId) !== entry ||
-      !entry.job ||
-      !row ||
-      !sameDEntryAccountHost(entry.host, row.key) ||
-      row.jobId !== entry.job.jobId ||
-      (guestReadJobId !== undefined && row.jobId !== guestReadJobId) ||
-      (row.phase !== 'running' &&
-        !(allowStarting && row.phase === 'starting') &&
-        !stopping)
-    ) {
-      if (guestReadJobId !== undefined)
-        throw new PersonVmError('AUTHORIZATION_DENIED');
-      throw unavailable();
-    }
-    signal.throwIfAborted();
-    if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
+      !options?.transaction &&
+      options?.shortRead &&
+      dedicated &&
+      input.store.withDedicatedRead
+    )
+      return input.store.withDedicatedRead(signal, check);
+    return check(options?.transaction);
+  }
+
+  async function assertExact(...args: Parameters<typeof readExact>) {
+    await readExact(...args);
+  }
+
+  function assertOpening(entry: Entry, signal: AbortSignal) {
+    return PostgresPersonVmStore.withDedicatedReads(() =>
+      assertExact(entry, signal, true, undefined, { shortRead: true }),
+    );
   }
 
   function withAccountSessionAuthority<T>(
@@ -168,7 +203,8 @@ export function createAccountHostNative(
         source: { kind: 'human', context },
       },
       signal,
-      apply,
+      (...args) =>
+        PostgresPersonVmStore.withDedicatedReads(() => apply(...args)),
       (run) => input.store.withWriter(entry.host, ({ tx }) => run(tx)),
     );
   }
@@ -179,16 +215,36 @@ export function createAccountHostNative(
     args: object,
     signal: AbortSignal,
     owner: NativeWebOwner,
-    assertCurrent = (active: AbortSignal) => assertExact(entry, active, true),
+    assertCurrent?: (active: AbortSignal) => Promise<void>,
     beforeSend?: () => void,
   ): Promise<unknown> {
-    const raw = await owner.readAccountControl(
-      entry.secret,
-      JSON.stringify({ generation: entry.host.generation, command, args }),
-      assertCurrent,
-      AbortSignal.any([signal, owner.revoked]),
-      beforeSend,
-    );
+    const recovering =
+      command === 'recover-delegation-inbox' ||
+      command === 'read-resume' ||
+      command === 'resume' ||
+      command === 'discard-team-return' ||
+      command === 'goal-close';
+    const dedicated = recovering || PostgresPersonVmStore.usesDedicatedReads();
+    const check =
+      assertCurrent ??
+      (dedicated
+        ? (active: AbortSignal) =>
+            assertExact(entry, active, true, undefined, { shortRead: true })
+        : (checking: AbortSignal) =>
+            withShortProof(entry, checking, (active) =>
+              assertExact(entry, active, true),
+            ));
+    const send = () =>
+      owner.readAccountControl(
+        entry.secret,
+        JSON.stringify({ generation: entry.host.generation, command, args }),
+        check,
+        AbortSignal.any([signal, owner.revoked]),
+        beforeSend,
+      );
+    const raw = await (recovering
+      ? PostgresPersonVmStore.withDedicatedReads(send)
+      : send());
     const active = nativeSessionActiveFailure.safeParse(raw);
     if (active.success) throw active.data;
     // A retained Guest can still serve the original exact preference read.
@@ -270,10 +326,16 @@ export function createAccountHostNative(
     entry: Entry,
     owner: NativeWebOwner,
     signal: AbortSignal,
-    options?: { shortRead: true },
+    options: { shortRead: true } = { shortRead: true },
   ) {
     owner.revoked.throwIfAborted();
-    await assertExact(entry, signal, false, undefined, options);
+    await assertExact(
+      entry,
+      AbortSignal.any([signal, owner.revoked]),
+      false,
+      undefined,
+      options,
+    );
     if (entry.owner !== owner) throw unavailable();
     owner.revoked.throwIfAborted();
   }
@@ -292,6 +354,8 @@ export function createAccountHostNative(
 
   return {
     assertExact,
+    assertOpening,
+    readExact,
     assertCarrier,
     call,
     readStoredTeamPreference,

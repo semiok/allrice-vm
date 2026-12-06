@@ -24,7 +24,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   type DEntryTaskClaim,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 import { isCertainNativePromptRejection } from '../../d-entry/principal-control.js';
@@ -214,7 +214,10 @@ export function createAccountHostTaskRuntime(
       readActivity: (root, signal, purpose) =>
         owner.readNativeActivity(verify, signal, root, purpose),
     });
-    async function observeTask(task: DEntryTaskClaim, signal: AbortSignal) {
+    async function observeNativeTask(
+      task: DEntryTaskClaim,
+      signal: AbortSignal,
+    ) {
       const attempt = task.attempt;
       if (task.input.brandMediaAi)
         await reconcileAdoptedBrandMediaImage(entry.host, task, signal);
@@ -363,6 +366,12 @@ export function createAccountHostTaskRuntime(
       }
       return observeCurrentTask(task, signal);
     }
+    const observeTask = (task: DEntryTaskClaim, signal: AbortSignal) =>
+      task.state === 'recovering'
+        ? PostgresPersonVmStore.withDedicatedReads(() =>
+            observeNativeTask(task, signal),
+          )
+        : observeNativeTask(task, signal);
     const nativeInbox: DEntryTaskNativeInbox = {
       prepareOutsideDispatchFence: true,
       async send(task, signal, authority) {

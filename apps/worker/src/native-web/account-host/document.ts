@@ -10,6 +10,7 @@ import {
   readCurrentPersonVmWakeEmployee,
 } from '@allrice/database';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
+import { PostgresPersonVmStore } from '@allrice/person-vm';
 import type { z } from 'zod';
 import type { StageAAccountControlPort } from '../account-runtime.js';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
@@ -284,7 +285,24 @@ export function createAccountHostDocument(
           signal,
           readbackGrantEpoch,
           assertCurrent: () => assertCurrent(context, signal),
-          invoke: (command, args) => call(entry, command, args, signal, owner),
+          async invoke(command, args) {
+            const send = () => call(entry, command, args, signal, owner);
+            if (command !== 'set-ant-collab')
+              return readbackGrantEpoch
+                ? PostgresPersonVmStore.withDedicatedReads(send)
+                : send();
+
+            // The matching grant check comes back over a new HTTP request.
+            // Keep it off the ordinary reader queue while the writer owns the lock.
+            const writes = (entry.teamPreferenceWrites ??= new Set());
+            const write = { rootId: args.id };
+            writes.add(write);
+            try {
+              return await PostgresPersonVmStore.withDedicatedReads(send);
+            } finally {
+              writes.delete(write);
+            }
+          },
         });
       },
       async listWorkspaceDirectory(
@@ -351,7 +369,8 @@ export function createAccountHostDocument(
               offset,
               length,
             }),
-            (active) => assertExact(entry, active),
+            (active) =>
+              assertExact(entry, active, false, undefined, { shortRead: true }),
             signal,
           );
         if (path.baseRelative)
