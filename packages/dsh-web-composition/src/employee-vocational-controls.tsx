@@ -161,6 +161,7 @@ export function VocationalEmployeePicker({
   onChange,
   commit,
   flat,
+  available = true,
   busy,
   reading,
 }: {
@@ -170,13 +171,15 @@ export function VocationalEmployeePicker({
   onChange?(ids: readonly string[], enabled: boolean): void;
   commit?(ids: readonly string[], enabled: boolean): Promise<boolean>;
   flat?: boolean;
+  available?: boolean;
   busy?: boolean;
   reading?: boolean;
 }) {
   const { change, save } = useEmployeeChange();
   const saving = !!change && change.confirmed === undefined;
+  if (!available && !change) return null;
   function update(ids: readonly string[], enabled: boolean) {
-    if (disabled || busy || saving) return;
+    if (!available || disabled || busy || saving) return;
     if (commit) void save(ids, enabled, () => commit(ids, enabled));
     else onChange?.(ids, enabled);
   }
@@ -185,8 +188,12 @@ export function VocationalEmployeePicker({
       <div className={css.pickerHeader}>
         <h3>按员工启用</h3>
         <VocationalSelectAll
-          choices={choices.filter((choice) => !choice.disabled)}
-          disabled={disabled || bulkDisabled || busy || saving}
+          choices={choices.filter(
+            (choice) =>
+              !choice.disabled ||
+              ((saving || reading) && change?.ids.includes(choice.id)),
+          )}
+          disabled={!available || disabled || bulkDisabled || busy || saving}
           onChange={update}
         />
       </div>
@@ -207,7 +214,7 @@ export function VocationalEmployeePicker({
               className={css.pickerSwitch}
               label={label}
               checked={checked}
-              disabled={disabled || locked}
+              disabled={!available || disabled || locked}
               {...((busy || saving) && { 'aria-disabled': true })}
               aria-busy={(saving && change.ids.includes(id)) || undefined}
               onCheckedChange={(enabled) => update([id], enabled)}

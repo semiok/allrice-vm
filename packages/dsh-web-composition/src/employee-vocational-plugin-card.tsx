@@ -224,7 +224,7 @@ export function EmployeeVocationalPluginDialog({
             )}
             {plugin.installed !== true && plugin.canManage && (
               <Button
-                variant="outline"
+                variant={plugin.entry ? 'outline' : 'default'}
                 disabled={plugin.saving}
                 onClick={manage}
               >
@@ -258,11 +258,14 @@ export function EmployeeVocationalPluginDialog({
       ) : (
         <>
           <p className={css.pluginDetailSummary}>{plugin.description}</p>
-          {plugin.installed && (
+          {/* Keep local receipts while the directory rechecks a completed write. */}
+          {plugin.installed !== false && !plugin.denied && (
             <VocationalEmployeePicker
               choices={plugin.choices}
+              available={plugin.installed === true}
               disabled={!plugin.canManage || plugin.opening}
               busy={plugin.saving}
+              reading={plugin.installed === undefined}
               bulkDisabled={bulkDisabled}
               commit={plugin.setEmployees}
               flat

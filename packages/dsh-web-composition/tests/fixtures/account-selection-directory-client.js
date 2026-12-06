@@ -4,6 +4,7 @@ window.__ModuleLoader__.load({
   factory: (require) => ({
     inject: [
       'layout',
+      'theme',
       'sidebarRight',
       'allriceEmployeeAccountSelection',
       'allriceEmployeePluginCarrier',

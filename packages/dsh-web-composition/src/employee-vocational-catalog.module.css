@@ -347,6 +347,13 @@
   margin: 0;
 }
 
+.pluginDetailFooter {
+  box-sizing: border-box;
+  min-block-size: calc(
+    2 * var(--ar-space-5) + var(--ar-space-8) + var(--ar-space-1)
+  );
+}
+
 .workflowBody {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

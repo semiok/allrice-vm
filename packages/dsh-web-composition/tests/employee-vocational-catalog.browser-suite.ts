@@ -1317,6 +1317,7 @@ export function registerVocationalCatalogTests() {
             name: '小 A',
             exact: true,
           });
+          const switchTop = (await brandToggle.boundingBox())!.y;
           const brandWrite = Promise.withResolvers<void>();
           heldBrandWrite = brandWrite.promise;
           try {
@@ -1326,6 +1327,10 @@ export function registerVocationalCatalogTests() {
               .filter({ hasText: '正在更新' })
               .waitFor();
             expect(await brandToggle.getAttribute('aria-checked')).toBe('true');
+            expect((await brandToggle.boundingBox())!.y).toBeCloseTo(
+              switchTop,
+              0,
+            );
             await capture(page, plugin, out, 'plugin-updating', {
               dialogWidth: 432,
             });
@@ -1348,6 +1353,10 @@ export function registerVocationalCatalogTests() {
             .getByRole('status')
             .filter({ hasText: '已更新' })
             .waitFor();
+          expect((await brandToggle.boundingBox())!.y).toBeCloseTo(
+            switchTop,
+            0,
+          );
           await page.keyboard.press('Escape');
           await plugin.waitFor({ state: 'hidden' });
           await media.getByText(/已安装 · 未启用/).waitFor();
@@ -1573,7 +1582,7 @@ export function registerVocationalCatalogTests() {
           await a.click();
           await expect.poll(() => a.getAttribute('aria-checked')).toBe('false');
           await a
-            .locator('..')
+            .locator('xpath=ancestor::li[1]')
             .getByRole('status')
             .filter({ hasText: '已更新' })
             .waitFor();
@@ -1621,7 +1630,7 @@ export function registerVocationalCatalogTests() {
           await currentBrand.click();
           await brandReconcile.waitFor();
           await currentBrand
-            .locator('..')
+            .locator('xpath=ancestor::li[1]')
             .getByRole('status')
             .filter({ hasText: '更新未确认' })
             .waitFor();
