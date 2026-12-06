@@ -22,6 +22,15 @@ import {
   DEntryDelegationToolName,
 } from '../account-delegation-wire.js';
 import { nativeDelegationIssuer } from './native-proof.js';
+import { accountModelReadTimeoutMs } from './model-wire.js';
+import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
+import {
+  accountTurnContextReceipts,
+  accountTurnProtocolHeader,
+  accountTurnProtocolUnconfirmed,
+  type AccountTurnBindingPending,
+  type AccountTurnPrep,
+} from './turn-context-wire.js';
 import {
   accountTeamResultMeta,
   accountTeamToolHistory,
@@ -81,6 +90,132 @@ function waitForAccountGuestControlRetry(signal: AbortSignal, waitMs = 100) {
       signal.throwIfAborted();
       throw error;
     },
+  );
+}
+
+export function createAccountGuestTurnReader(
+  config: AccountGuestReverse & { modelSelection?: true },
+  z: typeof Zod,
+) {
+  const receipts = accountTurnContextReceipts(z);
+  async function read<T>(
+    command: 'read-turn-prep' | 'read-turn-dispatch',
+    args: { id: string; model: boolean; brandMedia?: boolean },
+    caller: AbortSignal,
+    decode: (response: Response) => Promise<T>,
+  ) {
+    // The model budget starts before sending and includes the one allowed
+    // connect retry, headers and receipt decoding.
+    const deadline = args.model ? new AbortController() : undefined;
+    const timeout = Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    const expiresAt = deadline
+      ? performance.now() + accountModelReadTimeoutMs
+      : Number.POSITIVE_INFINITY;
+    const timer = deadline
+      ? setTimeout(
+          () => deadline.abort(timeout),
+          accountModelReadTimeoutMs,
+        ).unref()
+      : undefined;
+    const active = deadline
+      ? AbortSignal.any([caller, deadline.signal])
+      : caller;
+    const send = () => {
+      active.throwIfAborted();
+      if (performance.now() >= expiresAt) throw timeout;
+      return postAccountGuestControl(config, command, args, active);
+    };
+    let response: Response | undefined;
+    try {
+      response = await send().catch((error: unknown) => {
+        if (!accountGuestConnectRefused(error)) throw error;
+        // Only a failed TCP connect proves no request could have reached Host.
+        return send();
+      });
+      active.throwIfAborted();
+      if (performance.now() >= expiresAt) throw timeout;
+      const value = await decode(response);
+      active.throwIfAborted();
+      if (performance.now() >= expiresAt) throw timeout;
+      return value;
+    } catch (error) {
+      active.throwIfAborted();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (response?.body && !response.bodyUsed)
+        await response.body.cancel().catch(() => {});
+    }
+  }
+
+  return {
+    readPrep(
+      id: string,
+      caller: AbortSignal,
+      brandMedia: boolean,
+      select = true,
+    ) {
+      const model = config.modelSelection === true && select;
+      return read<
+        | AccountTurnPrep
+        | AccountTurnBindingPending
+        | typeof accountTurnProtocolUnconfirmed
+      >(
+        'read-turn-prep',
+        { id, brandMedia, model },
+        caller,
+        async (response) => {
+          if (response.ok)
+            return receipts.prepReply.parse(await response.json());
+          if (
+            response.status === 502 &&
+            !response.headers.has(accountTurnProtocolHeader)
+          ) {
+            const failure: unknown = await response.json().catch(() => null);
+            if (
+              failure &&
+              typeof failure === 'object' &&
+              'code' in failure &&
+              failure.code === 'UNAVAILABLE'
+            )
+              return accountTurnProtocolUnconfirmed;
+          }
+          throwAccountTurnReadFailure(response);
+        },
+      );
+    },
+    readDispatch(id: string, caller: AbortSignal, select = true) {
+      const model = config.modelSelection === true && select;
+      return read(
+        'read-turn-dispatch',
+        { id, model },
+        caller,
+        async (response) => {
+          if (!response.ok) throwAccountTurnReadFailure(response);
+          const value = receipts.dispatchReply.parse(await response.json());
+          return 'status' in value ? undefined : value;
+        },
+      );
+    },
+  };
+}
+
+function accountGuestConnectRefused(error: unknown) {
+  const cause = error instanceof TypeError ? error.cause : undefined;
+  return (
+    cause instanceof Error &&
+    'code' in cause &&
+    cause.code === 'ECONNREFUSED' &&
+    'syscall' in cause &&
+    cause.syscall === 'connect'
+  );
+}
+
+function throwAccountTurnReadFailure(response: Response): never {
+  throw Error(
+    response.status >= 500
+      ? 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE'
+      : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
   );
 }
 
@@ -239,13 +374,7 @@ export function createAccountGuestBrandMedia(
     const source = getOrigin()?.(id, 'dispatch');
     return source?.rootSessionId === id ? source : null;
   }
-  const grantReceipt = z.strictObject({
-    grant: z
-      .string()
-      .regex(/^sha256:[a-f0-9]{64}$/u)
-      .nullable(),
-    aiRoot: z.literal(true).optional(),
-  });
+  const grantReceipt = accountBrandMediaGrantReceipt(z);
   const rootKinds = new WeakMap<
     Agent,
     'ordinary' | 'brand-media' | 'unconfirmed'
@@ -280,7 +409,7 @@ export function createAccountGuestBrandMedia(
     ctx,
     {
       input: (agent) => requestOrigin(agent.id)?.messageId,
-      async grant(agent, signal, phase) {
+      async grant(agent, signal, phase, prepared) {
         if (agent.session.header.parentSession !== undefined) return null;
         const claimed =
           phase === 'assembly'
@@ -289,19 +418,23 @@ export function createAccountGuestBrandMedia(
         if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
         const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
         try {
-          const response = await postAccountGuestControl(
-            config,
-            'read-brand-media-grant',
-            { id: agent.id },
-            active,
-          );
-          if (!response.ok) {
-            await response.body?.cancel();
-            logAccountBrandMediaUnavailable('grant-http', response.status);
-            return null;
+          let value = prepared;
+          if (!value) {
+            const response = await postAccountGuestControl(
+              config,
+              'read-brand-media-grant',
+              { id: agent.id },
+              active,
+            );
+            if (!response.ok) {
+              await response.body?.cancel();
+              logAccountBrandMediaUnavailable('grant-http', response.status);
+              return null;
+            }
+            value = grantReceipt.parse(await response.json());
           }
-          const { grant, aiRoot } = grantReceipt.parse(await response.json());
           active.throwIfAborted();
+          const { grant, aiRoot } = value;
           rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
           return claimed ? grant : null;
         } catch (error) {
@@ -364,7 +497,7 @@ export async function readAccountGuestSessionBinding(
   id: string,
   signal: AbortSignal,
   peers?: readonly string[],
-  vocational?: true,
+  vocational?: true | 'projection',
 ) {
   // Periodic A2 reads must release their listeners on the Guest lifetime.
   signal.throwIfAborted();
@@ -421,7 +554,15 @@ export async function readAccountGuestSessionBinding(
           )
         )
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        return { binding, peerEmployeeIds, revoked, tools };
+        return {
+          binding,
+          peerEmployeeIds,
+          revoked,
+          tools,
+          ...(response.headers.get(accountTurnProtocolHeader) === '1' && {
+            supportsTurnContext: true as const,
+          }),
+        };
       } catch (error) {
         active.signal.throwIfAborted();
         if (retried || !accountGuestReadTransportFailed(error)) throw error;
@@ -440,6 +581,7 @@ export async function readAccountGuestVocationalTools(
   id: string,
   signal: AbortSignal,
   assertBinding?: (binding: DEntryEmployeeSessionBinding) => void,
+  mode?: 'projection',
 ) {
   const session = await readAccountGuestSessionBinding(
     config,
@@ -447,7 +589,7 @@ export async function readAccountGuestVocationalTools(
     id,
     signal,
     undefined,
-    true,
+    mode ?? true,
   );
   if (!session || session.binding.parentNativeSessionId !== null)
     throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');

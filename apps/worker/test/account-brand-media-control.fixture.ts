@@ -1,3 +1,4 @@
+import { accountTurnProtocolHeader } from '../src/native-web/account-capabilities/turn-context-wire.js';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import type { DEntryAccountHostKey } from '@allrice/contracts';
@@ -308,7 +309,11 @@ export async function openBrandMediaControlFixture(
         },
       );
       const body = Buffer.from(await upstream.arrayBuffer());
+      const retry = upstream.headers.get('x-allrice-account-retry');
+      const protocol = upstream.headers.get(accountTurnProtocolHeader);
       response.writeHead(upstream.status, {
+        ...(retry && { 'x-allrice-account-retry': retry }),
+        ...(protocol && { [accountTurnProtocolHeader]: protocol }),
         'content-type':
           upstream.headers.get('content-type') ?? 'application/json',
       });

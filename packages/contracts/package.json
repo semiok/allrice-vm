@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./d-entry-employee-session-wire": {
+      "types": "./dist/d-entry-employee-session-wire.d.ts",
+      "default": "./dist/d-entry-employee-session-wire.js"
+    },
     "./d-entry-delegation-tool": {
       "types": "./dist/d-entry-delegation-tool.d.ts",
       "default": "./dist/d-entry-delegation-tool.js"

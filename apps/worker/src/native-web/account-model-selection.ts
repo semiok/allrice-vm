@@ -1,10 +1,22 @@
 import { z } from 'zod';
-import { ACCOUNT_OPENAI_SOL_HIGH, ACCOUNT_SOL_HIGH } from '@allrice/contracts';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  ACCOUNT_SOL_HIGH,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import {
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import { sameModelRoute, selectScopedModel } from '@allrice/model-gateway';
+import { withLinkedAbortSignal } from '@allrice/person-vm';
+import {
+  accountAuthorityTemporarilyUnavailable,
+  accountVmShortReadPoolBusy,
+  awaitAccountAuthorityRead,
+} from '../person-vm/model-authorization/authority-read.js';
+import { accountModelReadTimeoutMs } from './account-capabilities/model-wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 
 const unpinned = { provider: '', model: '' };
@@ -49,6 +61,95 @@ export function accountModelSelectionEnabled(
   return Boolean(
     adapter?.accountModelSelection &&
     !pinnedAccountModelRoute(adapter, sessionId),
+  );
+}
+
+/** The reverse control read owns its read-only transaction. The inbox
+ * writer separately locks model selection before synchronizing the Guest. */
+export async function readAccountModelForRoot(
+  binding: DEntryEmployeeSessionBinding,
+  adapter: NativeWebModelAdapter | undefined,
+  sql: NonNullable<ModelQuery>,
+) {
+  const option = adapter?.accountModelSelection;
+  if (
+    !adapter ||
+    !option ||
+    binding.parentNativeSessionId !== null ||
+    !accountModelSelectionEnabled(adapter, binding.nativeSessionId)
+  )
+    return null;
+  const route = await resolveAccountModelRoute(
+    binding,
+    option,
+    {
+      provider: adapter.provider,
+      model: adapter.model,
+      reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+    },
+    false,
+    sql,
+  );
+  return route?.selected ?? null;
+}
+
+export class AccountModelReadTimeout extends Error {
+  constructor() {
+    super('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+  }
+}
+
+export function readAccountModelForGuest(
+  binding: DEntryEmployeeSessionBinding,
+  adapter: NativeWebModelAdapter | undefined,
+  signal: AbortSignal,
+  verifyRetry: (signal: AbortSignal) => Promise<void>,
+) {
+  if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
+    return null;
+  let attempted = false;
+  let selected = false;
+  return withLinkedAbortSignal(
+    [signal],
+    (active) =>
+      awaitAccountAuthorityRead(
+        active,
+        async () => {
+          if (attempted) await verifyRetry(active);
+          attempted = true;
+          let rejected: { error: unknown } | undefined;
+          try {
+            return await withDatabaseShortRead(active, async (tx) => {
+              try {
+                const route = await readAccountModelForRoot(
+                  binding,
+                  adapter,
+                  tx,
+                );
+                selected = true;
+                return route;
+              } catch (error) {
+                rejected = { error };
+                throw error;
+              }
+            });
+          } catch (error) {
+            active.throwIfAborted();
+            // Preserve a decision already made inside SQL if rollback loses
+            // the connection before the driver reports the original error.
+            throw rejected ? rejected.error : error;
+          }
+        },
+        (error) =>
+          // Losing the transaction completion after selection is terminal.
+          !selected &&
+          !accountVmShortReadPoolBusy(error) &&
+          accountAuthorityTemporarilyUnavailable(error),
+      ),
+    {
+      timeoutMs: accountModelReadTimeoutMs,
+      timeoutReason: new AccountModelReadTimeout(),
+    },
   );
 }
 
@@ -164,12 +265,16 @@ export async function resolveAccountModelRoute(
   maintenance = false,
   sql?: ModelQuery,
 ) {
-  const [authorized, saved] = await Promise.all([
-    readAuthorizedAccountModels(target, option, sql),
+  const readModels = () => readAuthorizedAccountModels(target, option, sql);
+  const readSelection = () =>
     maintenance && preferred.provider !== ACCOUNT_OPENAI_SOL_HIGH.provider
       ? null
-      : readDEntryAccountModelSelection(target, sql),
-  ]);
+      : readDEntryAccountModelSelection(target, sql);
+  // Shared SQL connections must retain the originating error instead of
+  // observing a sibling query's aborted-transaction error.
+  const [authorized, saved] = sql
+    ? [await readModels(), await readSelection()]
+    : await Promise.all([readModels(), readSelection()]);
   const pool = maintenance
     ? authorized
     : ordinaryModels(authorized, selectableAccountModels(authorized));

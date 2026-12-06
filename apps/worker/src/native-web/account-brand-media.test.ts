@@ -133,6 +133,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     source: 'custom',
   });
   let grant: string | null = 'sha256:' + 'a'.repeat(64);
+  let finishGrantRead: ((signal: AbortSignal) => Promise<never>) | undefined;
   let human = createUserMessage({
     source: { kind: 'user' },
     content: [{ type: 'text', text: '看看品牌自媒体发布记录' }],
@@ -146,7 +147,12 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     ctx,
     {
       input: () => human.id,
-      grant: async (agent) => (agent === b ? null : grant),
+      grant: async (agent, signal, phase) =>
+        phase === 'dispatch' && finishGrantRead
+          ? finishGrantRead(signal)
+          : agent === b
+            ? null
+            : grant,
       read,
     },
     lifetime.signal,
@@ -181,6 +187,24 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     ).toBe(false);
     expect(brand.requiresGrant('skill', { name: skillName })).toBe(true);
     expect(brand.requiresGrant('skill', { name: 'brand-media' })).toBe(false);
+    const owner = new AbortController();
+    const retired = Error('model owner retired during BrandMedia disclosure');
+    finishGrantRead = (active) =>
+      new Promise<never>((_, reject) =>
+        active.addEventListener('abort', () => reject(active.reason), {
+          once: true,
+        }),
+      );
+    const disclosure = brand.prepare(
+      options,
+      joinContextSections,
+      undefined,
+      owner.signal,
+    );
+    owner.abort(retired);
+    await expect(disclosure).rejects.toBe(retired);
+    expect(signal.aborted).toBe(false);
+    finishGrantRead = undefined;
     expect((await brand.prepare(options, joinContextSections)).grant).toBe(
       grant,
     );

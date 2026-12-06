@@ -4,6 +4,7 @@ import {
   type createAccountAntCollab,
 } from './account-ant-collab.js';
 import type { createAccountBrandMedia } from './account-brand-media.js';
+import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
@@ -48,6 +49,7 @@ import {
   requiresRootAgent,
   type AccountEmployeeToolModules,
   type CordisPlugin,
+  type PreparedVocationalTools,
   type ShellExecutorClass,
   type VocationalRegistration,
 } from './account-capabilities/registry.js';
@@ -912,6 +914,20 @@ function projectTeamModelRequest(
   };
 }
 
+type ToolAssemblyContext = NonNullable<
+  Parameters<Context['systemPrompt']['assemble']>[0]
+>;
+const vocationalAssemblyReadMs = 1_200;
+type AssemblyReads = {
+  assemblyReadSignal?(context: ToolAssemblyContext): AbortSignal | undefined;
+  preparedBrandMedia?(
+    context: ToolAssemblyContext,
+  ): AccountBrandMediaGrantReceipt | undefined;
+  preparedVocational?(
+    context: ToolAssemblyContext,
+  ): PreparedVocationalTools | undefined;
+};
+
 export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
@@ -946,7 +962,7 @@ export function installAccountEmployeeToolGuard(
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
-  },
+  } & AssemblyReads,
 ) {
   // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
   // A generated Goal round has no human Team prompt receipt.
@@ -1154,6 +1170,7 @@ export function installAccountEmployeeToolGuard(
     'system-prompt/assemble',
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
+      const readSignal = options.assemblyReadSignal?.(context);
       const turn = agent && options.readToolTurn?.(agent.id);
       const automated =
         isAutomatedToolTurn(turn) || (agent && goalRound(agent));
@@ -1161,7 +1178,13 @@ export function installAccountEmployeeToolGuard(
       const before = agent && options.antCollab?.definitions(agent);
       if (
         agent &&
-        (await options.brandMedia?.observe(agent, signal, !retainBrandReader))
+        (await options.brandMedia?.observe(
+          agent,
+          signal,
+          !retainBrandReader,
+          options.preparedBrandMedia?.(context),
+          readSignal,
+        ))
       )
         return ctx.systemPrompt.assemble(context);
       const active = signal ?? options.lifetime;
@@ -1173,12 +1196,22 @@ export function installAccountEmployeeToolGuard(
         agent &&
         scope === agent &&
         humanTools &&
+        options.vocational &&
         options.delegationDepthOf(agent) === 0
       ) {
-        // A lost optional projection hides its tools. The native core and
-        // other account capabilities still use their independent grants.
-        await options.vocational?.refresh(agent, active).catch(() => {
-          active.throwIfAborted();
+        const caller = readSignal ?? active;
+        const prepared = options.preparedVocational?.(context);
+        // A negotiated projection fallback uses the cancellable short reader.
+        // Standalone assembly and live disclosure keep their original budget.
+        const reading =
+          prepared === 'projection'
+            ? AbortSignal.any([
+                caller,
+                AbortSignal.timeout(vocationalAssemblyReadMs),
+              ])
+            : caller;
+        await options.vocational.refresh(agent, reading, prepared).catch(() => {
+          caller.throwIfAborted();
           return false;
         });
       }
@@ -2279,13 +2312,16 @@ export async function installAccountEmployeeTools(
       | 'restoreAfterReadFailure'
       | 'executeTool'
     >;
-  },
+  } & AssemblyReads,
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const registry = createAccountEmployeeToolRegistry(ctx);
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
+    assemblyReadSignal: input.assemblyReadSignal,
+    preparedBrandMedia: input.preparedBrandMedia,
+    preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,

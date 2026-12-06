@@ -8,7 +8,9 @@ import {
 } from './linked-abort-signal.ts';
 
 type Read<T> = (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>;
-export type PostgresShortReadOptions = { repeatableRead?: true };
+export type PostgresShortReadOptions =
+  | { repeatableRead?: true; publication?: never }
+  | { publication: true; repeatableRead?: never };
 export type PostgresStartupFence = string;
 type ClientOptions = postgres.Sql['options'];
 type EndpointOptions = Pick<ClientOptions, 'host' | 'port' | 'path'>;
@@ -919,9 +921,13 @@ export function createPostgresShortReadPool(
         }, startupTimeout).unref();
     });
     try {
-      const mode = request?.repeatableRead
-        ? 'isolation level repeatable read read only'
-        : 'read only';
+      // A publication may take SELECT FOR SHARE locks. It still owns the
+      // same bounded, cancellable slot and never makes application writes.
+      const mode = request?.publication
+        ? 'isolation level read committed read write'
+        : request?.repeatableRead
+          ? 'isolation level repeatable read read only'
+          : 'read only';
       const transaction = connection.sql.begin(mode, (tx) => {
         active.throwIfAborted();
         transactionUntil = performance.now() + transactionTimeoutMs;

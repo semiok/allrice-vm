@@ -2289,8 +2289,8 @@ function managedModelRoute(
 }
 
 function accountModelOwner(select, rules, session, isManagedSubagent) {
-  if (session.header.origin !== 'subagent') return session.id;
-  if (!isManagedSubagent?.(session.id)) return undefined;
+  const child = session.header.origin === 'subagent';
+  if (child && !isManagedSubagent?.(session.id)) return undefined;
   const pin = managedModelRoute(
     select,
     rules,
@@ -2298,7 +2298,8 @@ function accountModelOwner(select, rules, session, isManagedSubagent) {
     session,
     isManagedSubagent,
   );
-  return pin.provider ? undefined : session.header.parentSession;
+  if (pin.provider) return undefined;
+  return child ? session.header.parentSession : session.id;
 }
 
 export function managedModelRequest(
@@ -2308,9 +2309,9 @@ export function managedModelRequest(
   lifetime,
   readAccountModel,
   isManagedSubagent,
+  withTurnDispatch,
 ) {
-  return async ({ agent, signal }, next) => {
-    const config = await next();
+  async function configure(agent, signal, config, prepared) {
     const active =
       signal === lifetime
         ? signal
@@ -2322,7 +2323,10 @@ export function managedModelRequest(
       agent.session,
       isManagedSubagent,
     );
-    const selected = owner && (await readAccountModel?.(owner, active));
+    const selected =
+      prepared === undefined
+        ? owner && (await readAccountModel?.(owner, active))
+        : prepared;
     active.throwIfAborted();
     const route =
       selected ??
@@ -2339,6 +2343,23 @@ export function managedModelRequest(
         ? { ...config, ...selected }
         : config
       : route;
+  }
+  return async ({ agent, signal }, next) => {
+    const finish = (config, prepared) =>
+      configure(agent, signal, config, prepared);
+    return withTurnDispatch && isNativeOrdinaryRoot(agent.session.header)
+      ? withTurnDispatch(
+          agent,
+          signal,
+          next,
+          finish,
+          lifetime,
+          Boolean(
+            readAccountModel &&
+            accountModelOwner(select, rules, agent.session, isManagedSubagent),
+          ),
+        )
+      : finish(await next());
   };
 }
 
@@ -2349,8 +2370,9 @@ export function managedModelPrompt(
   lifetime,
   readAccountModel,
   isManagedSubagent,
+  withTurnPrep,
 ) {
-  return async (_assembly, context, next) => {
+  async function assemble(context, next, prepared) {
     const prompt = await next();
     const active = context.signal
       ? globalThis.AbortSignal.any([context.signal, lifetime])
@@ -2363,7 +2385,10 @@ export function managedModelPrompt(
       context.agent.session,
       isManagedSubagent,
     );
-    const selected = owner && (await readAccountModel?.(owner, active));
+    const selected =
+      prepared === undefined
+        ? owner && (await readAccountModel?.(owner, active))
+        : prepared;
     active.throwIfAborted();
     const route =
       selected ??
@@ -2382,7 +2407,26 @@ export function managedModelPrompt(
         model: route.model,
       },
     };
-  };
+  }
+  return (_assembly, context, next) =>
+    withTurnPrep &&
+    context.agent &&
+    isNativeOrdinaryRoot(context.agent.session.header)
+      ? withTurnPrep(
+          context,
+          (prepared) => assemble(context, next, prepared),
+          lifetime,
+          Boolean(
+            readAccountModel &&
+            accountModelOwner(
+              select,
+              rules,
+              context.agent.session,
+              isManagedSubagent,
+            ),
+          ),
+        )
+      : assemble(context, next);
 }
 
 function mountWorkspacePermissions(ctx) {
@@ -3399,9 +3443,15 @@ export function applyNativeWebOwner(
                         !request.purpose && request.sessionId
                           ? delegations.automationInput(request.sessionId)
                           : undefined,
+                        request.signal
+                          ? globalThis.AbortSignal.any([request.signal, signal])
+                          : signal,
                       )),
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? async (request) => {
+                        const active = request.signal
+                          ? globalThis.AbortSignal.any([request.signal, signal])
+                          : signal;
                         const session = currentSession(request.sessionId);
                         const turn = session && delegations.turn(session);
                         const readVocational =
@@ -3425,13 +3475,14 @@ export function applyNativeWebOwner(
                             turn,
                             request.purpose ?? 'assistant',
                             delegations,
-                            request.signal ?? signal,
+                            active,
                           ));
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
                             request,
                             !!readVocational &&
                               promptFacts.hasVocationalClaim(session, adopted),
+                            active,
                           )) ?? request;
                         return (
                           (await account.prepareTeamModelRequest(
@@ -3497,6 +3548,7 @@ export function applyNativeWebOwner(
                   signal,
                   managed?.readAccountModel,
                   account?.subagentChildEpoch,
+                  account?.withTurnPrep,
                 ),
                 outer,
               ),
@@ -3509,12 +3561,14 @@ export function applyNativeWebOwner(
                   signal,
                   managed?.readAccountModel,
                   account?.subagentChildEpoch,
+                  account?.withTurnDispatch,
                 ),
                 outer,
               ),
             );
           }
-          if (!scoped && modelInfo.reasoning?.defaultEffort !== undefined) {
+          const pinDefault = modelInfo.reasoning?.defaultEffort !== undefined;
+          if (!scoped && (pinDefault || account?.withTurnPrep)) {
             // A retained session can propose its previous route. Use the
             // current Host route for new requests, preserving explicit effort
             // choices on that route and leaving the journal intact.
@@ -3522,30 +3576,53 @@ export function applyNativeWebOwner(
             disposers.push(
               scope.on(
                 'system-prompt/assemble',
-                async (_assembly, _context, next) => {
-                  const prompt = await next();
-                  signal.throwIfAborted();
-                  return {
-                    ...prompt,
-                    variables: { ...prompt.variables, provider, model },
+                (_assembly, context, next) => {
+                  const assemble = async () => {
+                    const prompt = await next();
+                    signal.throwIfAborted();
+                    return pinDefault
+                      ? {
+                          ...prompt,
+                          variables: { ...prompt.variables, provider, model },
+                        }
+                      : prompt;
                   };
+                  return account?.withTurnPrep &&
+                    context.agent &&
+                    isNativeOrdinaryRoot(context.agent.session.header)
+                    ? account.withTurnPrep(context, assemble, signal)
+                    : assemble();
                 },
                 outer,
               ),
               scope.on(
                 'agent/request',
                 async (request, next) => {
-                  const config = await next();
-                  request.signal.throwIfAborted();
-                  signal.throwIfAborted();
-                  if (config.provider === provider && config.model === model)
-                    return config;
-                  return {
-                    ...config,
-                    provider,
-                    model,
-                    reasoningEffort: undefined,
+                  const configure = (config) => {
+                    request.signal.throwIfAborted();
+                    signal.throwIfAborted();
+                    if (
+                      !pinDefault ||
+                      (config.provider === provider && config.model === model)
+                    )
+                      return config;
+                    return {
+                      ...config,
+                      provider,
+                      model,
+                      reasoningEffort: undefined,
+                    };
                   };
+                  return account?.withTurnDispatch &&
+                    isNativeOrdinaryRoot(request.agent.session.header)
+                    ? account.withTurnDispatch(
+                        request.agent,
+                        request.signal,
+                        next,
+                        configure,
+                        signal,
+                      )
+                    : configure(await next());
                 },
                 outer,
               ),

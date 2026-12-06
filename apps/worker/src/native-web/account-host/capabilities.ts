@@ -1,12 +1,14 @@
 import { TeamTaskPluginConflict } from '@allrice/database/team-task-plugin';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import { createHmac, randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
 import {
   DEntryDelegationOriginSchema,
   DEntryEmployeeSessionBindingSchema,
   sameDEntryEmployeeSessionTarget,
+  type DEntryEmployeeSessionBinding,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -18,28 +20,38 @@ import {
   assertBrandMediaAiTicket,
   assertDEntryBusinessRunOrigin,
   brandMediaAiScope,
-  isAccountBrandMediaAiRoot,
   readBrandMediaAiReceipt,
   finishDEntryA2Write,
   getDatabase,
   lockDEntryA2AttachmentOperation,
   lockBrandMediaAiSettlement,
   pinDEntryEmployeeSession,
-  readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
   readCurrentPersonVmWakeEmployee,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
   waitForDEntryAccountRead,
+  withDatabaseShortRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
-import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PersonVmError,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
+import {
+  accountTurnBindingPending,
+  accountTurnProtocolHeader,
+} from '../account-capabilities/turn-context-wire.js';
+import { readAccountModelForGuest } from '../account-model-selection.js';
+import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
 import {
   logBrandMediaReadFailure,
+  type AccountHostReverseCall,
   type AccountHostCapabilityHandler,
   type BrandMediaReadStage,
 } from './reverse-envelope.js';
@@ -56,7 +68,7 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
-import { modelForRoot } from './tasks.js';
+import { readAccountTurnContext } from './turn-context.js';
 import {
   streamAccountToolGrants,
   touchAccountToolGrants,
@@ -70,6 +82,10 @@ function sendAccountGuestWriteFrozen(response: ServerResponse) {
     })
     .end();
 }
+
+const accountReadPublicationMs = 700;
+const pendingTurnBindingPayload = JSON.stringify(accountTurnBindingPending);
+
 export function createAccountHostCapabilityHandler(
   input: AccountHostInput,
   {
@@ -80,6 +96,92 @@ export function createAccountHostCapabilityHandler(
   delegate: AccountHostDelegate,
 ): AccountHostCapabilityHandler {
   const { assertExact, withAccountSessionAuthority, goalRuntime } = native;
+
+  async function publishAccountRead(
+    request: AccountHostReverseCall,
+    active: AbortSignal,
+    binding: DEntryEmployeeSessionBinding | undefined,
+    write: (frozen: boolean) => void,
+    bindingCheck: 'write-open' | 'report-frozen' | 'model-read' = 'write-open',
+  ) {
+    const { entry, job, personId, logGuestReadFailure } = request;
+    active.throwIfAborted();
+    const owner = new AbortController();
+    using cancel = addAbortListener(active, () => owner.abort(active.reason));
+    using deadline = createLinkedAbortSignal(
+      [owner.signal, entry.stop.signal],
+      {
+        timeoutMs: accountReadPublicationMs,
+      },
+    );
+    const startedAt = performance.now();
+    let published = false;
+    let rejected: { error: unknown } | undefined;
+    try {
+      await withDatabaseShortRead(
+        deadline.signal,
+        async (tx, locked) => {
+          let frozen = false;
+          try {
+            const [settings] = await tx<{ lifetime_ms: number }[]>`
+              select min(setting::integer) as lifetime_ms from pg_catalog.pg_settings
+              where name in ('transaction_timeout', 'idle_in_transaction_session_timeout')`;
+            const lifetime = Math.min(
+              accountReadPublicationMs,
+              settings?.lifetime_ms ?? 0,
+            );
+            await assertDEntryAccountHostReader(
+              tx,
+              entry.host,
+              job.jobId,
+              locked,
+            );
+            if (binding) {
+              try {
+                await assertDEntryA2WriteOpen(tx, binding, {
+                  pinRoot: true,
+                  publication:
+                    bindingCheck === 'model-read' ? 'model-read' : true,
+                  signal: locked,
+                });
+              } catch (error) {
+                if (
+                  bindingCheck !== 'report-frozen' ||
+                  !(error instanceof DEntryA2WriteFrozenError)
+                )
+                  throw error;
+                frozen = true;
+              }
+            }
+            active.throwIfAborted();
+            locked.throwIfAborted();
+            if (performance.now() >= startedAt + lifetime)
+              throw new DOMException('Account read deadline', 'TimeoutError');
+            if (entries.get(personId) !== entry || entry.job !== job)
+              throw denied();
+          } catch (error) {
+            // Preserve the proof's decision if the short-read deadline wins
+            // while the driver is still rolling back the transaction.
+            rejected = { error };
+            throw error;
+          }
+          // Ending an HTTP reply closes its signal. Once queued, let this
+          // transaction release its locks normally without retiring the slot.
+          cancel[Symbol.dispose]();
+          published = true;
+          write(frozen);
+        },
+        undefined,
+        { publication: true },
+      );
+    } catch (error) {
+      if (!published) {
+        active.throwIfAborted();
+        throw rejected ? rejected.error : error;
+      }
+      logGuestReadFailure('delivery', error, active);
+    }
+  }
   const terminalRegistrationMs = 120_000;
   const terminalClockSkewMs = 30_000;
   function terminalAdmissions(entry: Entry) {
@@ -240,6 +342,72 @@ export function createAccountHostCapabilityHandler(
       });
       return;
     }
+    if (
+      body.command === 'read-turn-prep' ||
+      body.command === 'read-turn-dispatch'
+    ) {
+      // Mark requests understood by this Host even when projection or
+      // publication fails. No timing data or partial reply is sent.
+      response.setHeader(accountTurnProtocolHeader, '1');
+      let stage: 'projection' | 'delivery' = 'projection';
+      const deliver = async (checking: AbortSignal) => {
+        stage = 'projection';
+        const assertCurrent = (signal: AbortSignal) =>
+          assertExact(entry, signal, true, job.jobId, { shortRead: true });
+        const verifyCurrentHost = (signal: AbortSignal) =>
+          readWithCurrentHost(signal, assertCurrent);
+        await (body.args.model
+          ? verifyCurrentHost(checking)
+          : assertCurrent(checking));
+        // Resolution permits an absent origin only when its probe blocked.
+        // Egress and the exact Host still have to admit this empty receipt.
+        const value = origin
+          ? await readAccountTurnContext(
+              entry,
+              origin.binding,
+              body,
+              context.requestId,
+              checking,
+              verifyCurrentHost,
+              request.receivedAt,
+            )
+          : accountTurnBindingPending;
+        const granted = !('status' in value);
+        const payload = JSON.stringify(value);
+        stage = 'delivery';
+        const publish = (sending: AbortSignal) =>
+          publishAccountRead(
+            request,
+            sending,
+            granted ? origin?.binding : undefined,
+            (frozen) => {
+              if (granted && !frozen) touchAccountToolGrants(entry, id);
+              response
+                .writeHead(200, {
+                  'content-type': 'application/json',
+                  'cache-control': 'no-store',
+                })
+                .end(frozen ? pendingTurnBindingPayload : payload);
+            },
+            body.args.model ? 'write-open' : 'report-frozen',
+          );
+        // The selected route and payload stay outside publication retries.
+        if (granted && !body.args.model) await publish(checking);
+        else await readWithCurrentHost(checking, publish);
+      };
+      // A pure binding read can retry under bounded short transactions.
+      // Model decisions can only retry the publication above.
+      await (
+        body.args.model
+          ? withLinkedAbortSignal([active, entry.stop.signal], deliver)
+          : readWithCurrentHost(active, deliver)
+      ).catch((error: unknown) => {
+        if (response.headersSent) return;
+        logGuestReadFailure(stage, error, active);
+        throw guestReadFailure(error);
+      });
+      return;
+    }
     if (body.command === 'read-session') {
       if (!origin) throw denied();
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
@@ -262,6 +430,8 @@ export function createAccountHostCapabilityHandler(
           throw error;
         });
         stage = 'delivery';
+        // Goal commands can query the session from Guest while their Host
+        // writer owns the row. Keep this legacy query reentrant.
         await assertExact(entry, checking, true, job.jobId, {
           shortRead: true,
         });
@@ -279,19 +449,24 @@ export function createAccountHostCapabilityHandler(
         return;
       }
       touchAccountToolGrants(entry, id);
-      response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify(projection));
+      response
+        .writeHead(200, {
+          'content-type': 'application/json',
+          [accountTurnProtocolHeader]: '1',
+        })
+        .end(JSON.stringify(projection));
       return;
     }
     await verify(active);
     if (body.command === 'read-brand-media-grant') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
-      const value = await getDatabase().begin(async (tx) => {
-        const grant = await readAccountBrandMediaGrant(tx, origin.binding);
-        const aiRoot = await isAccountBrandMediaAiRoot(tx, origin.binding);
-        return { grant, ...(aiRoot && { aiRoot: true }) };
-      });
+      const binding = origin.binding;
+      // Final BrandMedia disclosure uses the existing independent authority
+      // transaction, including its lock budget.
+      const value = await getDatabase().begin((tx) =>
+        readGuestBrandMediaGrant(tx, binding),
+      );
       await verify(active);
       response.writeHead(200, {
         'content-type': 'application/json',
@@ -694,17 +869,47 @@ export function createAccountHostCapabilityHandler(
     }
     if (selectingModel) {
       checking.throwIfAborted();
-      if (
-        !origin ||
-        !sameDEntryEmployeeSessionTarget(origin.binding, value) ||
-        origin.binding.parentNativeSessionId !== value.parentNativeSessionId
-      )
-        throw denied();
-      const selected = await modelForRoot(entry, value);
-      await verify(checking, true);
-      checking.throwIfAborted();
-      response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify(selected));
+      const assertBinding = (current: typeof latest | null) => {
+        if (
+          !current ||
+          !sameDEntryEmployeeSessionTarget(current.binding, value) ||
+          current.binding.parentNativeSessionId !== value.parentNativeSessionId
+        )
+          throw denied();
+      };
+      assertBinding(origin);
+      const assertCurrentModelHost = (signal: AbortSignal) =>
+        readWithCurrentHost(signal, (active) =>
+          assertExact(entry, active, true, job.jobId, { shortRead: true }),
+        );
+      await assertCurrentModelHost(checking);
+      const selected = await readAccountModelForGuest(
+        value,
+        entry.adapter,
+        checking,
+        async (active) => {
+          await assertCurrentModelHost(active);
+          assertBinding(await currentOrigin(entry, id, active));
+        },
+      );
+      const payload = JSON.stringify(selected);
+      // Retry a transient lock on delivery under the caller's model deadline.
+      // The resolved route belongs to this one legacy read.
+      await readWithCurrentHost(checking, (sending) =>
+        publishAccountRead(
+          request,
+          sending,
+          value,
+          () =>
+            response
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(payload),
+          'model-read',
+        ),
+      ).catch((error: unknown) => {
+        if (response.headersSent) return;
+        throw guestReadFailure(error);
+      });
       return;
     }
     if (body.command === 'begin-terminal-a2-write') {

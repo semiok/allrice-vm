@@ -18,10 +18,16 @@ import {
 export type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 export type CordisPlugin = Parameters<Context['plugin']>[0];
 
+export type PreparedVocationalTools = readonly string[] | 'projection';
+
 export type VocationalRegistration = {
   definition(agent: Agent, name: string): ToolDefinition | undefined;
   definitions(agent: Agent): readonly ToolDefinition[];
-  refresh(agent: Agent, signal: AbortSignal): Promise<boolean>;
+  refresh(
+    agent: Agent,
+    signal: AbortSignal,
+    prepared?: PreparedVocationalTools,
+  ): Promise<boolean>;
 };
 
 const scheduleTools = [
@@ -232,7 +238,11 @@ export function createAccountVocationalTools(
   ctx: Context,
   cliPath: string,
   lifetime: AbortSignal,
-  readAllowed: (agent: Agent, signal: AbortSignal) => Promise<unknown>,
+  readAllowed: (
+    agent: Agent,
+    signal: AbortSignal,
+    mode?: 'projection',
+  ) => Promise<unknown>,
 ) {
   type Tool = NonNullable<NativeWebModelAdapter['vocationalTools']>[number];
   const catalog = new Map<string, Tool>();
@@ -261,6 +271,66 @@ export function createAccountVocationalTools(
     disposed.add(agent);
     releaseVocational(agent);
   });
+  async function refreshVocational(
+    agent: Agent,
+    signal: AbortSignal,
+    prepared?: PreparedVocationalTools,
+  ) {
+    const mount = mountVocational;
+    if (!mount) return { changed: false, names: new Set<string>() };
+    if (disposed.has(agent)) throw Error(unavailable);
+    let order = reads.get(agent);
+    if (!order) {
+      order = { issued: 0, applied: 0 };
+      reads.set(agent, order);
+    }
+    const sequence = ++order.issued;
+    const ownsMount = () => mountVocational === mount && !disposed.has(agent);
+    let allowed: string[];
+    try {
+      const accessible =
+        prepared === undefined || prepared === 'projection'
+          ? await readAllowed(agent, signal, prepared)
+          : prepared;
+      signal.throwIfAborted();
+      if (
+        !Array.isArray(accessible) ||
+        !accessible.every(
+          (ref: unknown): ref is string =>
+            typeof ref === 'string' && catalog.has(ref),
+        )
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      allowed = accessible;
+    } catch (error) {
+      if (ownsMount() && sequence >= order.applied) {
+        order.applied = sequence;
+        releaseVocational(agent);
+      }
+      throw error;
+    }
+    lifetime.throwIfAborted();
+    if (!ownsMount()) throw Error(unavailable);
+    const desired = new Set(allowed.map((ref) => catalog.get(ref)!.name));
+    if (sequence < order.applied) return { changed: false, names: desired };
+    order.applied = sequence;
+    const tools = vocational.get(agent) ?? new Map();
+    vocational.set(agent, tools);
+    let changed = false;
+    for (const [name, tool] of tools) {
+      if (desired.has(name)) continue;
+      tools.delete(name);
+      tool.dispose();
+      changed = true;
+    }
+    for (const ref of allowed) {
+      const tool = catalog.get(ref)!;
+      if (tools.has(tool.name)) continue;
+      tools.set(tool.name, mount(agent, tool));
+      changed = true;
+    }
+    return { changed, names: desired };
+  }
   const vocationalRegistration = {
     definition(agent: Agent, name: string) {
       return vocational.get(agent)?.get(name)?.definition;
@@ -270,58 +340,12 @@ export function createAccountVocationalTools(
         ({ definition }) => definition,
       );
     },
-    async refresh(agent: Agent, signal: AbortSignal) {
-      const mount = mountVocational;
-      if (!mount) return false;
-      if (disposed.has(agent)) throw Error(unavailable);
-      let order = reads.get(agent);
-      if (!order) {
-        order = { issued: 0, applied: 0 };
-        reads.set(agent, order);
-      }
-      const sequence = ++order.issued;
-      const ownsMount = () => mountVocational === mount && !disposed.has(agent);
-      let allowed: string[];
-      try {
-        const accessible = await readAllowed(agent, signal);
-        signal.throwIfAborted();
-        if (
-          !Array.isArray(accessible) ||
-          !accessible.every(
-            (ref: unknown): ref is string =>
-              typeof ref === 'string' && catalog.has(ref),
-          )
-        )
-          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        allowed = accessible;
-      } catch (error) {
-        if (ownsMount() && sequence >= order.applied) {
-          order.applied = sequence;
-          releaseVocational(agent);
-        }
-        throw error;
-      }
-      lifetime.throwIfAborted();
-      if (!ownsMount()) throw Error(unavailable);
-      if (sequence < order.applied) return false;
-      order.applied = sequence;
-      const tools = vocational.get(agent) ?? new Map();
-      vocational.set(agent, tools);
-      const desired = new Set(allowed.map((ref) => catalog.get(ref)!.name));
-      let changed = false;
-      for (const [name, tool] of tools) {
-        if (desired.has(name)) continue;
-        tools.delete(name);
-        tool.dispose();
-        changed = true;
-      }
-      for (const ref of allowed) {
-        const tool = catalog.get(ref)!;
-        if (tools.has(tool.name)) continue;
-        tools.set(tool.name, mount(agent, tool));
-        changed = true;
-      }
-      return changed;
+    async refresh(
+      agent: Agent,
+      signal: AbortSignal,
+      prepared?: PreparedVocationalTools,
+    ) {
+      return (await refreshVocational(agent, signal, prepared)).changed;
     },
   };
   return {
@@ -389,6 +413,7 @@ export function createAccountVocationalTools(
       async prepareVocationalModelRequest(
         request: GenerateOptions,
         eligible: boolean,
+        active?: AbortSignal,
       ) {
         const names = new Set([...catalog.values()].map(({ name }) => name));
         if (!names.size) return request;
@@ -399,7 +424,10 @@ export function createAccountVocationalTools(
         if (announced.length && !request.purpose && eligible) {
           if (!scopes || !request.signal)
             throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-          await vocationalRegistration.refresh(scopes, request.signal);
+          const current = await refreshVocational(
+            scopes,
+            active ?? request.signal,
+          );
           if (
             announced.some(({ name, description, parameters }) => {
               const definition = vocationalRegistration.definition(
@@ -407,6 +435,7 @@ export function createAccountVocationalTools(
                 name,
               );
               return (
+                !current.names.has(name) ||
                 !definition ||
                 definition.description !== description ||
                 !isDeepStrictEqual(definition.parameters, parameters)

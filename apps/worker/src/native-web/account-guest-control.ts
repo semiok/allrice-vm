@@ -61,6 +61,7 @@ import {
 import {
   createAccountGuestBrandMedia,
   createAccountGuestDelegationTool,
+  createAccountGuestTurnReader,
   postAccountGuestControl,
   readAccountAntCollabStatus,
   readAccountGuestSessionBinding,
@@ -72,6 +73,11 @@ import {
   type BrandMediaOrigin,
   type NativeHumanOrigin,
 } from './account-capabilities/guest-control.js';
+import {
+  accountModelReadTimeoutMs,
+  accountSelectedModelReceipt,
+  type AccountSelectedModel as AccountModel,
+} from './account-capabilities/model-wire.js';
 import {
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -85,6 +91,7 @@ import {
   createAccountDelegationToolFence,
   createAccountToolLeases,
 } from './account-capabilities/team-lease.js';
+import { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import { accountToolLeaseRootSchema } from './account-capabilities/team-lease-wire.js';
 import {
   accountHistoryRecord,
@@ -165,6 +172,7 @@ type Configuration = {
   previewMaxBytes: number;
   egressCapability: string;
   secret: string;
+  turnContext?: true;
   modelSelection?: true;
   openAiSolHigh?: Pick<
     typeof ACCOUNT_OPENAI_SOL_HIGH,
@@ -173,12 +181,6 @@ type Configuration = {
   webSearchEnabled?: true;
   goalEnabled?: true;
   brandMedia?: AccountBrandMediaDescriptor;
-};
-
-type AccountModel = {
-  provider: 'openai-codex' | 'openai';
-  model: string;
-  reasoningEffort: string;
 };
 
 function matches(expected: string, supplied: string | null) {
@@ -227,14 +229,16 @@ export async function apply(ctx: Context, config: Configuration) {
   }
 
   async function readModel(id: string, signal?: AbortSignal) {
-    const deadline = AbortSignal.timeout(3_000);
+    const deadline = AbortSignal.timeout(accountModelReadTimeoutMs);
     const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const response = await reverse('read-model', { id }, active);
     if (!response.ok) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
     }
-    const selected = (await response.json()) as AccountModel | null;
+    const selected = accountSelectedModelReceipt(z)
+      .nullable()
+      .parse(await response.json());
     active.throwIfAborted();
     closing.signal.throwIfAborted();
     return selected;
@@ -282,6 +286,35 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
+  let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
+  const delegationFence = createAccountDelegationToolFence();
+  const turnReader =
+    config.turnContext && createAccountGuestTurnReader(config, z);
+  const turnContext =
+    turnReader &&
+    createGuestTurnContext({
+      lifetime: closing.signal,
+      eligible: (agent) =>
+        agent.session.header.parentSession === undefined &&
+        !delegationFence.blocks(agent) &&
+        readToolTurn?.(agent.id) === 'human',
+      assertBinding(agent, binding) {
+        if (
+          binding.personId !== host.personId ||
+          binding.organizationId !== host.organizationId ||
+          binding.vmId !== host.vmId
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        assertNativeEmployeeAgent(ctx, agent, binding);
+      },
+      readPrep: (id, signal, model) =>
+        turnReader.readPrep(id, signal, Boolean(config.brandMedia), model),
+      readDispatch: turnReader.readDispatch,
+      async readLegacyBinding(id, signal) {
+        const session = await readSession(id, signal);
+        return session && !session.revoked.aborted ? session : null;
+      },
+    });
   const { appendPluginRecord } = (await import(
     pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session')).href
   )) as typeof NativeSession;
@@ -303,6 +336,7 @@ export async function apply(ctx: Context, config: Configuration) {
     linux,
     plugins: accountEmployeePresetTools(config.plugins),
     employees: config.employees,
+    finishesDispatchBinding: turnContext?.finishesDispatchBinding,
     authority: {
       readSession,
       // Employee directories are real A2 roots. This bridge grants no virtual
@@ -432,7 +466,6 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   let readAntOrigin: NativeHumanOrigin | undefined;
   let readBrandMediaOrigin: BrandMediaOrigin | undefined;
-  let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   const delegationTool = createAccountGuestDelegationTool(
@@ -498,7 +531,6 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     toolLeases.watch(agent);
   };
-  const delegationFence = createAccountDelegationToolFence();
   ctx.on(
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
@@ -535,13 +567,14 @@ export async function apply(ctx: Context, config: Configuration) {
     ctx,
     config.cliPath,
     closing.signal,
-    (agent, signal) =>
+    (agent, signal, mode) =>
       readAccountGuestVocationalTools(
         config,
         closing.signal,
         agent.id,
         signal,
         (binding) => assertNativeEmployeeAgent(ctx, agent, binding),
+        mode,
       ),
   );
   const brandMedia =
@@ -557,6 +590,22 @@ export async function apply(ctx: Context, config: Configuration) {
     await installAccountEmployeeTools(ctx, {
       antCollab: ant,
       brandMedia,
+      ...(turnContext && {
+        assemblyReadSignal: turnContext.assemblyReadSignal,
+        preparedBrandMedia: (context) => {
+          const prep = turnContext.prepFor(context);
+          if (prep && !('status' in prep))
+            return prep.brandMediaGrant ?? undefined;
+        },
+        preparedVocational: (context) => {
+          const prep = turnContext.prepFor(context);
+          if (prep)
+            return (
+              ('status' in prep ? undefined : prep.sessionBinding.vocational) ??
+              'projection'
+            );
+        },
+      }),
       readToolTurn(id) {
         const agent = ctx.agents.get(id as SessionId);
         return agent && delegationFence.blocks(agent)
@@ -1426,11 +1475,22 @@ export async function apply(ctx: Context, config: Configuration) {
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
+    ...(turnContext && {
+      withTurnPrep: turnContext.withPrep,
+      withTurnDispatch: turnContext.withDispatch,
+    }),
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (
         request: GenerateOptions,
         automationInputId?: string,
-      ) => brandMedia.prepare(request, joinContextSections, automationInputId),
+        active?: AbortSignal,
+      ) =>
+        brandMedia.prepare(
+          request,
+          joinContextSections,
+          automationInputId,
+          active,
+        ),
       brandMediaSearchGrant: brandMedia.searchGrant,
     }),
     setAntProof(
