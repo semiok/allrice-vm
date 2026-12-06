@@ -113,97 +113,6 @@
   overflow-wrap: anywhere;
 }
 
-.cardShell,
-.catalogCard {
-  min-inline-size: 0;
-}
-
-.cardShell {
-  display: flex;
-  flex-direction: column;
-}
-
-.catalogCard {
-  position: relative;
-  display: grid;
-  flex: 1;
-  grid-template-rows: auto 1fr auto;
-  gap: var(--ar-space-3);
-  padding: var(--ar-space-4);
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--ar-radius-lg);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-  overflow-wrap: anywhere;
-  transition:
-    background-color 120ms ease-out,
-    box-shadow 120ms ease-out,
-    transform 120ms ease-out;
-}
-
-.catalogCard:is(:hover, :focus-within) {
-  background: var(--dsw-alias-interactive-bg-hover-solid);
-  box-shadow: var(--ar-shadow-1);
-}
-
-.catalogCard:hover {
-  transform: translateY(-2px);
-}
-
-.catalogCardTarget.catalogCardTarget {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-}
-
-.catalogCardTarget::before {
-  display: none;
-}
-
-.catalogCardHeader,
-.catalogCardFooter {
-  display: flex;
-  align-items: center;
-  gap: var(--ar-space-2);
-}
-
-.catalogCardHeader h3 {
-  min-inline-size: 0;
-  margin: 0;
-  font: var(--ar-font-heading);
-}
-
-.catalogCard p {
-  margin: 0;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.catalogCardFooter {
-  justify-content: space-between;
-  min-block-size: var(--ar-space-8);
-}
-
-.catalogCardAction {
-  z-index: 1;
-  flex: none;
-}
-
-.cardIcon {
-  display: grid;
-  flex: none;
-  inline-size: var(--ar-space-8);
-  block-size: var(--ar-space-8);
-  place-items: center;
-  border-radius: var(--ar-radius-md);
-  background: var(--dsw-alias-bg-module-platform);
-}
-
-.cardMeta {
-  min-inline-size: 0;
-  color: var(--dsw-alias-label-secondary);
-  font: var(--ar-font-caption);
-}
-
 .meta,
 .muted {
   color: var(--dsw-alias-label-secondary);
@@ -473,10 +382,6 @@
   }
 }
 
-.compactDialog[data-slot='workbench-dialog-content'] {
-  --ar-workbench-dialog-size: 432px;
-}
-
 .employeePicker {
   display: grid;
   min-inline-size: 0;
@@ -615,13 +520,5 @@
   .categoryTab[data-starts-group] {
     margin-block-start: 0;
     margin-inline-start: var(--ar-space-2);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .catalogCard,
-  .catalogCard:hover {
-    transform: none;
-    transition: none;
   }
 }

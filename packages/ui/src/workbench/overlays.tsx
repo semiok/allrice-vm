@@ -25,7 +25,7 @@ export const DialogTrigger = BaseDialog.Trigger;
 export const DialogContent = forwardRef<
   HTMLDivElement,
   ComponentPropsWithoutRef<typeof BaseDialog.Popup> & {
-    size?: 'default' | 'confirm' | 'wide';
+    size?: 'compact' | 'default' | 'confirm' | 'wide';
     container?: PortalContainer;
   }
 >(function DialogContent(

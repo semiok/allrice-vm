@@ -14,7 +14,7 @@ import {
   IconCloseOutlineRegular,
   observeComposition,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, type ComponentProps, type ReactNode } from 'react';
 import { useEmployeeDialogLayer } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import {
   VocationalEmployeePicker,
@@ -61,7 +61,7 @@ export function EmployeeVocationalDialog({
 }: {
   title: string;
   description?: string;
-  size?: 'compact' | 'confirm' | 'default' | 'wide';
+  size?: ComponentProps<typeof DialogContent>['size'];
   onClose(): void;
   blocked?: boolean;
   initialFocus?: () => HTMLElement | null;
@@ -89,8 +89,7 @@ export function EmployeeVocationalDialog({
       <DialogContent
         ref={popup}
         aria-modal="true"
-        size={size === 'compact' ? 'confirm' : size}
-        className={size === 'compact' ? css.compactDialog : undefined}
+        size={size}
         initialFocus={initialFocus}
         finalFocus={returnFocus}
       >
