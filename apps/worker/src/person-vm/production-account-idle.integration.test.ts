@@ -589,6 +589,7 @@ suite('production account idle ownership', () => {
           request.push(null);
           const reply = new ServerResponse(request);
           const body = vi.spyOn(reply, 'end');
+          const headers = vi.spyOn(reply, 'writeHead');
           try {
             const authorization = await service.resolve!(request, host, active);
             try {
@@ -611,12 +612,18 @@ suite('production account idle ownership', () => {
             expect(reply.statusCode).toBe(status);
             expect(body).toHaveBeenCalledOnce();
             if (command === 'read-session' && status === 200)
-              expect(reply.getHeader(accountTurnProtocolHeader)).toBe('1');
+              expect(headers).toHaveBeenCalledWith(
+                200,
+                expect.objectContaining({
+                  [accountTurnProtocolHeader]: '1',
+                }),
+              );
             return status === 200
               ? JSON.parse(String(body.mock.calls[0]?.[0]))
               : status;
           } finally {
             body.mockRestore();
+            headers.mockRestore();
             request.socket.destroy();
           }
         };
