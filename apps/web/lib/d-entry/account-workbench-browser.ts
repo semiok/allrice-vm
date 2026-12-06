@@ -75,6 +75,8 @@ type ReleasedAssets = {
   bundles: z.infer<typeof publicProfileBundles>;
 };
 
+class TemporarySelectionFailure extends Error {}
+
 function sameSelection(a: DEntrySelectionInput, b: DEntrySelectionInput) {
   return (
     a.workspaceId === b.workspaceId &&
@@ -451,6 +453,8 @@ export function createAccountWorkbenchBrowser(
           active,
         ),
       );
+      if (reply.status >= 500)
+        throw new TemporarySelectionFailure('Session unavailable');
       if (!reply.ok) throw Error('Session unavailable');
       const receipt = accountSelectReceiptSchema.parse(await reply.json());
       active.throwIfAborted();
@@ -657,7 +661,10 @@ export function createAccountWorkbenchBrowser(
     hostRoot = undefined;
     return selectThread(selection, options);
   };
-  function syncCatalogSelection(selection = catalogSelection) {
+  function syncCatalogSelection(
+    selection = catalogSelection,
+    retainViewOnTemporaryFailure = false,
+  ) {
     const expected = knownRoot(selection);
     if (
       catalogFocus &&
@@ -688,7 +695,14 @@ export function createAccountWorkbenchBrowser(
               sameSelection(pendingAddress.root.target, selection)
             )
               pendingAddress = undefined;
-            if (expected && expected === knownRoot(selection))
+            if (
+              expected &&
+              expected === knownRoot(selection) &&
+              !(
+                retainViewOnTemporaryFailure &&
+                error instanceof TemporarySelectionFailure
+              )
+            )
               focusFailures.forEach((listener) => listener(expected));
           }
         }
@@ -707,13 +721,24 @@ export function createAccountWorkbenchBrowser(
     return catalogFocus;
   }
 
-  function focusSelection(selection: DEntrySelectionInput) {
+  function focusSelection(
+    selection: DEntrySelectionInput,
+    options?: { retainViewOnTemporaryFailure?: true },
+  ) {
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
     if (!hostOwns(selection) || catalogFocus) {
-      const confirmation = waitForCatalogFocus(syncCatalogSelection());
-      void confirmation.catch(() => {});
-      return confirmation;
+      const retain = options?.retainViewOnTemporaryFailure;
+      const confirmation = waitForCatalogFocus(
+        syncCatalogSelection(selection, retain),
+      );
+      const observed = retain
+        ? confirmation.catch((error: unknown) => {
+            if (!(error instanceof TemporarySelectionFailure)) throw error;
+          })
+        : confirmation;
+      void observed.catch(() => {});
+      return observed;
     }
     publishSelectedAddress();
   }
@@ -1159,26 +1184,27 @@ export function createAccountWorkbenchBrowser(
       ...(manager ? [manager] : []),
     ]);
     const revision = ++scheduleRead;
-    const response = await request(
-      'rpc',
-      {
-        endpoint: 'schedule/catalog',
-        envelope: manager
-          ? JSON.stringify({
-              ...message,
-              payload: {
-                args: { ...message.payload.args, includeUnopened: true },
-              },
-            })
-          : envelope,
-      },
-      active,
-    );
-    if (!response.ok) {
-      if (revision === scheduleRead) publishScheduleDirectory(null);
-      return response;
-    }
     try {
+      const response = await request(
+        'rpc',
+        {
+          endpoint: 'schedule/catalog',
+          envelope: manager
+            ? JSON.stringify({
+                ...message,
+                payload: {
+                  args: { ...message.payload.args, includeUnopened: true },
+                },
+              })
+            : envelope,
+        },
+        active,
+      );
+      active.throwIfAborted();
+      if (!response.ok) {
+        if (revision === scheduleRead) publishScheduleDirectory(null);
+        return response;
+      }
       const result = await response.json();
       active.throwIfAborted();
       const { scheduleDirectory, ...native } = result;

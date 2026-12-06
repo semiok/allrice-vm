@@ -266,7 +266,13 @@ function ManagerReceiptFixture() {
       ...initial[1]!,
       id: '00000000-0000-4000-8000-000000000003',
     };
-    const active = [first];
+    const second = {
+      ...first,
+      id: '00000000-0000-4000-8000-000000000005',
+      summary: '即将被另一页面删除的记忆',
+    };
+    const active =
+      query.get('manager-late') === 'missing' ? [first, second] : [first];
     let release = () => {};
     let denied = false;
     window.fetch = async (input, init) => {
@@ -277,6 +283,8 @@ function ManagerReceiptFixture() {
           denied = true;
           return new Response(null, { status: 403 });
         }
+        if (query.get('manager-late') === 'unknown')
+          return new Response(null, { status: 503 });
         const pair = JSON.parse(String(init.body)) as MemorySidebarInput;
         const memory = {
           ...first,
@@ -296,8 +304,12 @@ function ManagerReceiptFixture() {
         );
       }
       if (denied) return new Response(null, { status: 403 });
-      if (!String(input).includes('/manage?'))
-        return Response.json({ schemaVersion: 2, memory: first });
+      if (!String(input).includes('/manage?')) {
+        const memory = active.find((row) => String(input).includes(row.id));
+        return memory
+          ? Response.json({ schemaVersion: 2, memory })
+          : new Response(null, { status: 404 });
+      }
       return Response.json({
         schemaVersion: 2,
         workspaceId,
@@ -307,7 +319,12 @@ function ManagerReceiptFixture() {
         counts: { active: active.length, pending: 0, maxActive: 100 },
       });
     };
-    return { release: () => release() };
+    return {
+      release: () => release(),
+      deleteOther: () => {
+        if (active[1] === second) active.splice(1, 1);
+      },
+    };
   });
   return (
     <>
@@ -323,6 +340,11 @@ function ManagerReceiptFixture() {
       <button id="release-memory-write" onClick={http.release}>
         释放回执
       </button>
+      {query.get('manager-late') === 'missing' && (
+        <button id="delete-other-memory" onClick={http.deleteOther}>
+          另一页面删除记忆
+        </button>
+      )}
       <output aria-label="写请求次数">{count}</output>
       <EmployeeMemoryManager
         key={view.key}

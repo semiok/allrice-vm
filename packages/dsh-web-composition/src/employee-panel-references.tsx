@@ -346,7 +346,7 @@ export function apply(ctx: Context) {
       let mentionRefresh:
         | {
             sessionId: string;
-            employees: readonly InputTriggerCandidate[];
+            employees?: readonly InputTriggerCandidate[];
             references: ReadonlyMap<string, readonly InputTriggerCandidate[]>;
           }
         | undefined;
@@ -383,22 +383,41 @@ export function apply(ctx: Context) {
             const group = menu.groups.find(
               ({ source }) => source === employees.name,
             );
-            if (group?.status !== 'ready') return;
-            const rows = refreshEmployeeMentionRows(
-              readWorkspace(sessionId),
-              group.items,
-              menu.hit.query,
+            const rows =
+              group?.status === 'ready'
+                ? refreshEmployeeMentionRows(
+                    readWorkspace(sessionId),
+                    group.items,
+                    menu.hit.query,
+                  )
+                : undefined;
+            const references = new Map(
+              menu.groups
+                .filter(({ status }) => status === 'ready')
+                .map(({ source, items }) => [source, items]),
             );
-            if (!rows) return;
+            const conversations = references.get(sessionReferenceSource);
+            const visibleConversations = conversations?.filter(({ value }) => {
+              const target = conversationPick.safeParse(
+                JSON.parse(value ?? 'null'),
+              );
+              return (
+                target.success &&
+                mayReference(sessionId, target.data.nativeSessionId)
+              );
+            });
+            const withdrewConversation =
+              visibleConversations &&
+              visibleConversations.length !== conversations?.length;
+            if (!rows && !withdrewConversation) return;
+            if (withdrewConversation)
+              references.set(sessionReferenceSource, visibleConversations);
             // Unchanged ready groups keep the native (source, index) cursor.
             mentionRefresh = {
               sessionId,
-              employees: rows,
-              references: new Map(
-                menu.groups
-                  .filter(({ status }) => status === 'ready')
-                  .map(({ source, items }) => [source, items]),
-              ),
+              employees:
+                rows ?? (group?.status === 'ready' ? group.items : undefined),
+              references,
             };
             try {
               controller.refreshOpenMenu();

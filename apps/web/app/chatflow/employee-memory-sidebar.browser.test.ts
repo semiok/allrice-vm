@@ -941,7 +941,29 @@ suite('MET251 v10 memory sidebar presentation', () => {
     }
   });
 
-  it.each(['save', 'deny'])(
+  it('rechecks a missing memory without discarding a different draft', async () => {
+    const f = await fixture('manager-late=missing');
+    const editor = f.page.getByRole('form', { name: 'Rice · 修改记忆' });
+    try {
+      await f.rows.first().locator('button').click();
+      await f.page.getByRole('button', { name: '修改', exact: true }).click();
+      await editor.getByLabel(/一句话/).fill('保留另一条记忆的草稿');
+      await f.page.keyboard.press('Escape');
+      await editor.waitFor({ state: 'detached' });
+      await f.page.locator('#delete-other-memory').click();
+      await f.rows
+        .getByText('即将被另一页面删除的记忆', { exact: true })
+        .click();
+      await expect
+        .poll(() => editor.getByLabel(/一句话/).inputValue())
+        .toBe('保留另一条记忆的草稿');
+      expect(await f.rows.count()).toBe(1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['save', 'deny', 'unknown'])(
     'settles a late %s receipt across a same-employee conversation switch',
     async (outcome) => {
       const f = await fixture('manager-late=' + outcome);
@@ -966,11 +988,26 @@ suite('MET251 v10 memory sidebar presentation', () => {
         expect(
           await form.getByRole('button', { name: '保存' }).isDisabled(),
         ).toBe(true);
+        expect(await form.getByLabel(/详细说明/).isEditable()).toBe(false);
         await form.evaluate((node: HTMLFormElement) => node.requestSubmit());
         expect(await f.page.getByLabel('写请求次数').textContent()).toBe('1');
         await f.page
           .locator('#release-memory-write')
           .evaluate((button: HTMLButtonElement) => button.click());
+        if (outcome === 'unknown') {
+          await form
+            .getByRole('alert')
+            .getByText('暂时无法确认保存结果。')
+            .waitFor();
+          await expect
+            .poll(() => form.getByLabel(/详细说明/).isEditable())
+            .toBe(true);
+          expect(await form.getByLabel(/详细说明/).inputValue()).toBe(
+            '受保护的未提交正文',
+          );
+          expect(await f.page.getByLabel('写请求次数').textContent()).toBe('1');
+          return;
+        }
         await form.waitFor({ state: 'detached' });
         if (outcome === 'deny') {
           await manager.getByRole('alert').waitFor();

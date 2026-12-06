@@ -492,6 +492,7 @@ export function useVocationalBrandMedia({
           isWritable(entries.get(id)),
       ),
     saving: saving || entryOpening,
+    reading: loading,
     opening: entryOpening,
     denied: false,
     requiresEmployees: true,

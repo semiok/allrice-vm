@@ -135,7 +135,11 @@ export function useNativeTaskQueue(
               error: current.error?.kind === 'read' ? null : current.error,
             });
         } catch {
-          if (permitted && requestVersion === version)
+          if (
+            permitted &&
+            requestVersion === version &&
+            current.error?.kind !== 'cancel'
+          )
             show({ error: { kind: 'read', message: '任务队列读取失败' } });
         } finally {
           pending = undefined;

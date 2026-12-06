@@ -105,6 +105,7 @@ const tabs = [
   },
 ] as const;
 type Tab = (typeof tabs)[number]['value'];
+type CollectionView = Tab | 'article';
 type CollectionPosition = {
   scrollTop: number;
   articleListTop: number;
@@ -912,10 +913,11 @@ function BrandMediaWorkspaceContent({
   const scrollArea = useRef<HTMLDivElement>(null);
   const collectionRows = useRef<HTMLDivElement>(null);
   const articleList = useRef<HTMLDivElement>(null);
+  const view: CollectionView = tab === 'articles' && selected ? 'article' : tab;
   const [positions, setPositions] = useState<
-    Partial<Record<Tab, CollectionPosition>>
+    Partial<Record<CollectionView, CollectionPosition>>
   >({});
-  const lastTab = useRef(tab);
+  const lastView = useRef<CollectionView>(view);
   const composition = useBrandMediaComposition();
   const focusArticle = useRef<HTMLElement | null>(null);
   const pendingTopicFocus = useRef<string | undefined>(undefined);
@@ -926,7 +928,7 @@ function BrandMediaWorkspaceContent({
     const scroller = scrollArea.current;
     const rows = collectionRows.current;
     if (!scroller || !rows) return;
-    const view = scroller.dataset.brandMediaTab as Tab;
+    const view = scroller.dataset.brandMediaView as CollectionView;
     const geometry = {
       scrollTop: scroller.scrollTop,
       articleListTop: articleList.current?.scrollTop ?? 0,
@@ -960,13 +962,17 @@ function BrandMediaWorkspaceContent({
   }, []);
 
   useLayoutEffect(() => {
-    if (lastTab.current === tab) return;
-    lastTab.current = tab;
+    if (lastView.current === view) return;
+    lastView.current = view;
     if (scrollArea.current)
-      scrollArea.current.scrollTop = positions[tab]?.scrollTop ?? 0;
+      scrollArea.current.scrollTop =
+        view === 'article' ? 0 : (positions[view]?.scrollTop ?? 0);
     if (articleList.current)
-      articleList.current.scrollTop = positions[tab]?.articleListTop ?? 0;
-  }, [tab, positions]);
+      articleList.current.scrollTop =
+        positions[view]?.articleListTop ??
+        positions.articles?.articleListTop ??
+        0;
+  }, [view, positions]);
 
   const refresh = useCallback(
     (
@@ -1814,7 +1820,8 @@ function BrandMediaWorkspaceContent({
     (!context?.data || !list);
   const collectionPending = !collection;
   const articlePending = Boolean(selected && !detail && !deniedArticle);
-  const position = positions[tab];
+  const position =
+    positions[view] ?? (view === 'article' ? positions.articles : undefined);
 
   const content = (
     <>
@@ -2234,6 +2241,7 @@ function BrandMediaWorkspaceContent({
           ref={scrollArea}
           className={css['scroll-area']}
           data-brand-media-tab={tab}
+          data-brand-media-view={view}
           id={'brand-' + tab}
           role="tabpanel"
           aria-labelledby={'brand-' + tab + '-tab'}

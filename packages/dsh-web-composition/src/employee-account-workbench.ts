@@ -151,6 +151,7 @@ export interface EmployeeAccountWorkbenchPort {
   /** Synchronize a plugin selection or cancellation without writing history. */
   onSelectionFocused?(
     selection: DEntrySelectionInput,
+    options?: { retainViewOnTemporaryFailure?: true },
   ): Promise<void> | undefined;
   /** Restore a retained focus and repair only the address seen at plugin entry. */
   onSelectionRestored?(
@@ -832,7 +833,9 @@ export function bindEmployeeAccountWorkbench(
                     { workspaceId, employeeInstanceId, threadId },
                     true,
                   )
-                : port.onSelectionFocused?.(retained.target),
+                : port.onSelectionFocused?.(retained.target, {
+                    retainViewOnTemporaryFailure: true,
+                  }),
             );
           }
           publish();
@@ -1388,6 +1391,14 @@ export function bindEmployeeAccountWorkbench(
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
         bindEmployeeAutomations(native, {
+          captureCreateIntent() {
+            const order = selectionOrder;
+            return () =>
+              !active.aborted &&
+              order === selectionOrder &&
+              native.layout.panelInfo.getSnapshot().activePanelId ===
+                'schedules';
+          },
           create: (employee) =>
             select(
               {

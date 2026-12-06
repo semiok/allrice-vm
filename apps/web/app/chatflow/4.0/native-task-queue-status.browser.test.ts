@@ -175,6 +175,64 @@ suite('A4 queue display with the real hook and native button', () => {
         }
       });
     }
+  it('keeps an uncertain cancellation visible through a failed and recovered read', async () => {
+    const page = await browser.newPage();
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const task = {
+      id: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: ids.thread,
+      source: 'prompt',
+      state: 'queued',
+      enqueuedAt: '2026-11-30T00:00:00.000Z',
+    };
+    let readState = 'queued';
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', (route) => {
+        if (route.request().method() === 'DELETE') {
+          readState = 'failed';
+          return route.fulfill({ status: 503 });
+        }
+        if (readState === 'failed') return route.fulfill({ status: 503 });
+        return route.fulfill({
+          json: {
+            activeLimit: 4,
+            tasks: readState === 'queued' ? [task] : [],
+            nextCursor: null,
+          },
+        });
+      });
+      await page.goto(origin + '/?' + new URLSearchParams(ids));
+      const queue = page.getByRole('group', { name: '任务队列' });
+      const failedRead = page.waitForResponse(
+        (response) =>
+          response.url().includes('/native-task-queue') &&
+          response.request().method() === 'GET' &&
+          response.status() === 503,
+      );
+      await queue.getByRole('button', { name: '取消', exact: true }).click();
+      await (await failedRead).finished();
+      const uncertain = queue
+        .getByRole('alert')
+        .getByText('暂时无法确认取消结果，请重试。');
+      await uncertain.waitFor();
+      readState = 'empty';
+      await page.evaluate(() =>
+        document.dispatchEvent(new Event('visibilitychange')),
+      );
+      await queue.getByRole('list').waitFor({ state: 'detached' });
+      expect(await uncertain.isVisible()).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each([403, 404])(
     'discards older paginated results after DELETE discovers revocation (%i)',
     async (status) => {

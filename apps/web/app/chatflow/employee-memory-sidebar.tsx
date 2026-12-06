@@ -33,12 +33,15 @@ export type MemorySidebarDetail = EmployeeMemoryRecord;
 export type MemorySidebarInput = MemoryPair;
 type DraftChange =
   | { type: 'saved'; draft: EmployeeMemoryDraft }
+  | { type: 'save-failed'; draft: EmployeeMemoryDraft; message: string }
   | { type: 'write-state' }
   | { type: 'revoked' };
 export type EmployeeMemoryDraftPort = {
   readDraft?(row?: MemoryRow | null): EmployeeMemoryDraft | null;
   writeDraft?(draft: EmployeeMemoryDraft | null, row?: MemoryRow | null): void;
   confirmDraft?(draft: EmployeeMemoryDraft): void;
+  failDraft?(draft: EmployeeMemoryDraft, message: string): void;
+  readDraftError?(draft: EmployeeMemoryDraft): string | undefined;
   isSaving?(row: MemoryRow | null): boolean;
   beginSave?(draft: EmployeeMemoryDraft): (() => void) | null;
   subscribeDrafts?(listener: (change: DraftChange) => void): () => void;
@@ -47,6 +50,7 @@ export type EmployeeMemoryDraftPort = {
 /** One in-memory store per authorized employee. Each draft keeps its own CAS. */
 export function createEmployeeMemoryDrafts() {
   const drafts = new Map<string | null, EmployeeMemoryDraft>();
+  const failures = new WeakMap<EmployeeMemoryDraft, string>();
   const pending = new Map<string | null, symbol>();
   const listeners = new Set<(change: DraftChange) => void>();
   const notify = (change: DraftChange) =>
@@ -68,12 +72,19 @@ export function createEmployeeMemoryDrafts() {
       drafts.delete(key);
       notify({ type: 'saved', draft });
     },
+    failDraft(draft: EmployeeMemoryDraft, message: string) {
+      if (drafts.get(draft.row?.id ?? null) !== draft) return;
+      failures.set(draft, message);
+      notify({ type: 'save-failed', draft, message });
+    },
+    readDraftError: (draft: EmployeeMemoryDraft) => failures.get(draft),
     isSaving(row: MemoryRow | null) {
       return pending.has(row?.id ?? null);
     },
     beginSave(draft: EmployeeMemoryDraft) {
       const key = draft.row?.id ?? null;
       if (drafts.get(key) !== draft || pending.has(key)) return null;
+      failures.delete(draft);
       const lock = Symbol();
       pending.set(key, lock);
       notify({ type: 'write-state' });
@@ -167,7 +178,6 @@ function Sidebar(props: Props) {
   const [selected, setSelected] = useState<MemorySidebarRow | null>(null);
   const [detail, setDetail] = useState<MemorySidebarDetail | null>(null);
   const [editing, setEditing] = useState(false);
-  const [draftConflict, setDraftConflict] = useState(false);
   const [deleting, setDeleting] = useState<{
     row: MemorySidebarRow;
     fromDetail: boolean;
@@ -210,11 +220,11 @@ function Sidebar(props: Props) {
     const row = draft.row;
     const current = row && props.rows.find((entry) => entry.id === row.id);
     if (row && !current) return;
-    setDraftConflict(draftVersionChanged(row, current ?? null));
     editDraft.current = draft;
     setSelected(row);
     setSummary(draft.summary);
     setDetails(draft.details);
+    setError(drafts.readDraftError?.(draft) ?? '');
     setEditing(true);
   }, [available, drafts, props.active, props.rows]);
 
@@ -242,13 +252,14 @@ function Sidebar(props: Props) {
     setSelected(null);
     setDetail(null);
     setEditing(false);
-    setDraftConflict(false);
     setReading(false);
     setError('');
   }, []);
   useLayoutEffect(
     () =>
       drafts.subscribeDrafts?.((change) => {
+        if (change.type === 'save-failed' && editDraft.current === change.draft)
+          setError(change.message);
         if (
           change.type === 'saved' &&
           editDraft.current === change.draft &&
@@ -271,7 +282,6 @@ function Sidebar(props: Props) {
     setSelected(row);
     setDetail(null);
     setEditing(false);
-    setDraftConflict(false);
     setError('');
     setReading(true);
     try {
@@ -298,10 +308,9 @@ function Sidebar(props: Props) {
     setDetail(value);
     setSummary(draft?.summary ?? value?.summary ?? '');
     setDetails(draft?.details ?? value?.details ?? '');
-    setError('');
+    setError(draft ? (drafts.readDraftError?.(draft) ?? '') : '');
     setReading(false);
     setEditing(true);
-    setDraftConflict(draftVersionChanged(draft?.row ?? null, value));
   }
   function discard() {
     if (pendingWrite.current) return;
@@ -350,6 +359,13 @@ function Sidebar(props: Props) {
     setDeleting(null);
     setError('');
   }
+  const currentRow = props.rows.find((row) => row.id === selected?.id);
+  const draftConflict = Boolean(
+    editing &&
+    selected &&
+    available &&
+    (!currentRow || draftVersionChanged(selected, currentRow)),
+  );
   const canSave =
     available &&
     !saving &&
@@ -598,6 +614,15 @@ function Sidebar(props: Props) {
                       else if (draftFor(selected) === submitted)
                         drafts.writeDraft?.(null, selected);
                     }
+                  } catch (cause) {
+                    if (submitted)
+                      drafts.failDraft?.(
+                        submitted,
+                        cause instanceof MemoryClientError
+                          ? cause.message
+                          : memoryUnknown,
+                      );
+                    throw cause;
                   } finally {
                     end?.();
                   }
@@ -614,7 +639,7 @@ function Sidebar(props: Props) {
                 <Input
                   className={css.summaryInput}
                   value={summary}
-                  disabled={busy}
+                  disabled={busy || saving}
                   data-modal-autofocus
                   onChange={(event) => updateDraft(event.target.value, details)}
                   required
@@ -627,7 +652,7 @@ function Sidebar(props: Props) {
                 </span>
                 <DshTextarea
                   value={details}
-                  disabled={busy}
+                  disabled={busy || saving}
                   onChange={(event) => updateDraft(summary, event.target.value)}
                   rows={6}
                 />

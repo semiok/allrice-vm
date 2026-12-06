@@ -265,7 +265,7 @@ export function EmployeeVocationalPluginDialog({
               available={plugin.installed === true}
               disabled={!plugin.canManage || plugin.opening}
               busy={plugin.saving}
-              reading={plugin.installed === undefined}
+              reading={plugin.reading}
               unconfirmed={!plugin.canManage}
               bulkDisabled={bulkDisabled}
               commit={plugin.setEmployees}

@@ -41,6 +41,7 @@ import styles from './employee-automations.module.css';
 
 type Employee = { id: string; name: string; workspaceId: string };
 type Navigation = {
+  captureCreateIntent(): () => boolean;
   create(employee: Employee): void;
   open(employee: Employee, threadId: string): void;
 };
@@ -124,6 +125,7 @@ function wrapSchedule(
     const [readingEmployees, setReadingEmployees] = useState(false);
     const container = useRef<HTMLDivElement>(null);
     const firstChoice = useRef<HTMLButtonElement>(null);
+    const choosingIntent = useRef<(() => boolean) | null>(null);
     const newTaskPending = useRef<AbortController | null>(null);
     const directoryRead = useRef<Promise<void>>(undefined);
     const readDirectory = useCallback(() => {
@@ -201,6 +203,7 @@ function wrapSchedule(
     function start() {
       if (newTaskPending.current) return;
       const intent = new AbortController();
+      const isCurrent = navigation.captureCreateIntent();
       newTaskPending.current = intent;
       const ready =
         directoryRead.current ?? (directory ? undefined : readDirectory());
@@ -208,14 +211,17 @@ function wrapSchedule(
       void (ready ?? Promise.resolve())
         .then(
           () => {
-            if (intent.signal.aborted) return;
+            if (intent.signal.aborted || !isCurrent()) return;
             const people = getScheduleDirectory()?.employees ?? [];
             setFailure(people.length === 0);
             if (people.length === 1) navigation.create(people[0]!);
-            else if (people.length > 1) setChoosing(true);
+            else if (people.length > 1) {
+              choosingIntent.current = isCurrent;
+              setChoosing(true);
+            }
           },
           () => {
-            if (!intent.signal.aborted) setFailure(true);
+            if (!intent.signal.aborted && isCurrent()) setFailure(true);
           },
         )
         .finally(() => {
@@ -348,7 +354,8 @@ function wrapSchedule(
                     endIcon={<IconChevronRightOutlineRegular />}
                     onClick={() => {
                       setChoosing(false);
-                      navigation.create(employee);
+                      if (choosingIntent.current?.())
+                        navigation.create(employee);
                     }}
                   >
                     <span>{employee.name}</span>

@@ -282,7 +282,9 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           .waitFor();
         expect(await scroller.evaluate((node) => node.scrollTop)).toBe(before);
         expect(await chipWidth()).toBeCloseTo(beforeWidth, 1);
-        await open(a);
+        await workspace
+          .getByRole('button', { name: a.title, exact: true })
+          .evaluate((node: HTMLButtonElement) => node.click());
         const body = scroller.getByText('正文行 140', { exact: false });
         const imageHeading = scroller.getByRole('heading', {
           name: '配图 0 张',
@@ -362,11 +364,19 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await draft.fill('补一段第二篇的结尾。');
         await open(a);
         expect(await draft.inputValue()).toBe('把第一篇的开场缩短。');
+        await scroller.evaluate((node) => (node.scrollTop = 1850));
         await tab('排期表').click();
         await workspace
           .getByRole('button', { name: '上个月', exact: true })
           .waitFor();
+        holdRead();
         await tab('文章库').click();
+        const pendingList = scroller.getByText('正在读取文章…', {
+          exact: true,
+        });
+        await pendingList.waitFor();
+        expect(await scroller.evaluate((node) => node.scrollTop)).toBe(before);
+        release();
         await open(b);
         expect(await draft.inputValue()).toBe('补一段第二篇的结尾。');
         deny = true;

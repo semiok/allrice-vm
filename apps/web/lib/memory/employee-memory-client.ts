@@ -62,7 +62,7 @@ export class MemoryClientError extends Error {
   }
 }
 export class MemoryAccessLost extends MemoryClientError {
-  constructor() {
+  constructor(readonly status?: number) {
     super(memoryReadFailed, true);
   }
 }
@@ -75,7 +75,8 @@ async function fetchMemorySource(
   signal.throwIfAborted();
   const response = await fetch(url, { ...options, cache: 'no-store', signal });
   signal.throwIfAborted();
-  if ([401, 403, 404].includes(response.status)) throw new MemoryAccessLost();
+  if ([401, 403, 404].includes(response.status))
+    throw new MemoryAccessLost(response.status);
   if (response.status !== 200) throw Error(memorySourceReadFailed);
   const source = MemorySourceViewProjectionSchema.parse(await response.json());
   signal.throwIfAborted();
@@ -127,7 +128,8 @@ export function adminEmployeeMemorySourceReader(target: {
 }
 
 async function rejectResponse(response: Response): Promise<never> {
-  if ([401, 403, 404].includes(response.status)) throw new MemoryAccessLost();
+  if ([401, 403, 404].includes(response.status))
+    throw new MemoryAccessLost(response.status);
   const parsed = ApiErrorSchema.safeParse(
     await response.json().catch(() => null),
   );
@@ -221,7 +223,8 @@ export function employeeMemoryClient(
       )
         throw new MemoryAccessLost();
     }
-    if ([401, 403, 404].includes(response.status)) throw new MemoryAccessLost();
+    if ([401, 403, 404].includes(response.status))
+      throw new MemoryAccessLost(response.status);
     if (response.status !== 200) throw new Error(memoryReadFailed);
     const value: unknown = await response.json();
     check(active);

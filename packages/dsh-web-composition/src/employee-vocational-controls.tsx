@@ -54,13 +54,14 @@ function ChangeStatus({
   reading?: boolean;
   unconfirmed?: boolean;
 }) {
-  const phase = change?.ids.includes(id)
-    ? change.confirmed === undefined || (change.confirmed && reading)
-      ? 'pending'
-      : change.enabled === checked && (change.confirmed || !unconfirmed)
-        ? 'done'
-        : 'failed'
-    : undefined;
+  let phase: 'pending' | 'done' | 'failed' | undefined;
+  if (change?.ids.includes(id)) {
+    if (change.confirmed === undefined || (change.confirmed && reading))
+      phase = 'pending';
+    else if (unconfirmed || (!change.confirmed && change.enabled !== checked))
+      phase = 'failed';
+    else if (change.enabled === checked) phase = 'done';
+  }
   const message =
     phase &&
     { pending: '正在更新', done: '已更新', failed: '更新未确认' }[phase];

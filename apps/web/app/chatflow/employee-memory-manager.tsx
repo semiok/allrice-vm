@@ -150,6 +150,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     if (!storage) return;
     return {
       confirmDraft: storage.confirmDraft,
+      failDraft: storage.failDraft,
+      readDraftError: storage.readDraftError,
       isSaving: storage.isSaving,
       beginSave: storage.beginSave,
       subscribeDrafts: storage.subscribeDrafts,
@@ -167,18 +169,6 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       },
     };
   }, [accessRevision, available, list, props.drafts, props.pageWrites]);
-  const readSource = useCallback<MemorySourceRead>(
-    async (row, signal) => {
-      try {
-        return await client.source(row, signal);
-      } catch (cause) {
-        if (available() && !signal.aborted && cause instanceof MemoryAccessLost)
-          clearPrivate();
-        throw cause;
-      }
-    },
-    [client, clearPrivate, available],
-  );
   const load = useCallback(
     (
       signal?: AbortSignal,
@@ -188,6 +178,35 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         return list.refresh(props.listSource ? undefined : signal, options);
     },
     [list, available, props.listSource],
+  );
+  const recheckMissing = useCallback(
+    (row?: MemorySidebarRow | null) => {
+      // An item 404 can hide loss of the employee scope. Withhold the old
+      // view while the list rechecks authority, and preserve unrelated drafts.
+      if (row && drafts?.readDraft?.(row)?.row?.id === row.id)
+        drafts.writeDraft?.(null, row);
+      list.clear();
+      void load(undefined, { silent: false });
+    },
+    [drafts, list, load],
+  );
+  const readSource = useCallback<MemorySourceRead>(
+    async (row, signal) => {
+      try {
+        return await client.source(row, signal);
+      } catch (cause) {
+        if (
+          available() &&
+          !signal.aborted &&
+          cause instanceof MemoryAccessLost
+        ) {
+          if (cause.status === 404) recheckMissing();
+          else clearPrivate();
+        }
+        throw cause;
+      }
+    },
+    [client, clearPrivate, available, recheckMissing],
   );
   useEffect(() => {
     if (props.active === false) return;
@@ -231,7 +250,9 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     } catch (cause) {
       // Only a verified 201/200/204 receipt resolves.
       if (cause instanceof MemoryAccessLost) {
-        if (available()) clearPrivate();
+        if (cause.status === 404 && intent.row) {
+          if (available()) recheckMissing(intent.row);
+        } else if (available()) clearPrivate();
         else clearDrafts();
       } else if (
         available() &&
@@ -289,8 +310,10 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
               available() &&
               !signal.aborted &&
               cause instanceof MemoryAccessLost
-            )
-              clearPrivate();
+            ) {
+              if (cause.status === 404) recheckMissing(row);
+              else clearPrivate();
+            }
             throw cause;
           }
         }}
