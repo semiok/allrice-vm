@@ -10,6 +10,10 @@ export type WireEvent = {
   trace?: string;
   requestId?: string;
   nativeCallKey?: string;
+  wireAttemptId?: number;
+  tlsReadyMonoMs?: number;
+  clientReused?: boolean;
+  peerKey?: string;
   atMonoMs: number;
 };
 
@@ -24,6 +28,14 @@ export type WorkerEvent = {
   referenceKey?: string;
   referenceAttemptKey?: string;
   referenceRequestKey?: string;
+  wire?: string;
+  wireAttemptId?: number;
+  authorizationId?: number;
+  phase?: string;
+  a4WriteId?: number;
+  hostKey?: string;
+  shortReadId?: number;
+  shortReadTransactionId?: number;
   kind?: string;
   checkpoint?: string;
   code?: string;
@@ -84,6 +96,7 @@ export function postgresAttribution(
   const connection = ({ connectionId, workerPid }: WorkerEvent) =>
     connectionId === undefined ? undefined : workerPid + ':' + connectionId;
   const opened = worker.filter(({ stage }) => stage === 'pg.physical_open');
+  const requestOwner = requestScope(worker);
   const closes = index(
     worker.filter(({ stage }) => stage === 'pg.physical_close'),
     connection,
@@ -138,6 +151,34 @@ export function postgresAttribution(
     const acquisitions = worker.filter(
       (event) => event.stage === 'pg.short_read_acquire' && within(event),
     );
+    const requestScopes = acquisitions.map(requestOwner);
+    const sampled = acquisitions.filter(
+      (event) => event.callerStack !== undefined,
+    );
+    const callers = new Map<
+      string,
+      { caller: string; sampled: number; queued: number; rejected: number }
+    >();
+    for (const event of sampled) {
+      const caller = event.callerStack?.[0];
+      if (!caller) continue;
+      const counts = callers.get(caller) ?? {
+        caller,
+        sampled: 0,
+        queued: 0,
+        rejected: 0,
+      };
+      counts.sampled++;
+      counts.queued += Number(event.queued === true);
+      counts.rejected += Number(event.outcome !== 'ok');
+      callers.set(caller, counts);
+    }
+    const sql = worker.filter(
+      (event) =>
+        event.stage === 'pg.sql_ready' &&
+        event.shortReadTransactionId !== undefined &&
+        within(event),
+    );
     return {
       phase: window.phase,
       concurrency: window.concurrency,
@@ -149,6 +190,33 @@ export function postgresAttribution(
       pgLogOpened: window.opened,
       workerPhysical: measured.length,
       shortRead: {
+        attempts: acquisitions.length,
+        withReadIdentity: acquisitions.filter(
+          ({ shortReadId }) => shortReadId !== undefined,
+        ).length,
+        withRequestScope: requestScopes.filter(
+          (owner) => typeof owner === 'string',
+        ).length,
+        ambiguousRequestScope: requestScopes.filter((owner) => owner === null)
+          .length,
+        withoutRequestInSession: acquisitions.filter(
+          (event, i) => event.sessionKey && requestScopes[i] === undefined,
+        ).length,
+        withA4Writer: acquisitions.filter(
+          ({ a4WriteId }) => a4WriteId !== undefined,
+        ).length,
+        withIdentityInQueue: acquisitions.filter(
+          (event) => event.queued && event.shortReadId !== undefined,
+        ).length,
+        observedTransactions: new Set(sql.map(transactionKey)).size,
+        sampledCallers: sampled.length,
+        resolvedCallers: sampled.filter((event) => event.callerStack?.length)
+          .length,
+        topCallers: [...callers.values()]
+          .sort(
+            (a, b) => b.sampled - a.sampled || a.caller.localeCompare(b.caller),
+          )
+          .slice(0, 12),
         acquired: acquisitions.filter(({ outcome }) => outcome === 'ok').length,
         queued: acquisitions.filter(({ queued }) => queued).length,
         rejected: acquisitions.filter(({ outcome }) => outcome !== 'ok').length,
@@ -168,6 +236,65 @@ export function postgresAttribution(
       ),
     };
   });
+}
+
+function callScopes(event: WorkerEvent) {
+  const { workerPid, nativeCallKey, referenceKey, referenceAttemptKey } = event;
+  const keys = [];
+  if (nativeCallKey) keys.push(workerPid + ':call:' + nativeCallKey);
+  if (referenceKey) keys.push(workerPid + ':reference:' + referenceKey);
+  if (referenceAttemptKey)
+    keys.push(workerPid + ':attempt:' + referenceAttemptKey);
+  return keys;
+}
+
+function requestScope(worker: WorkerEvent[]) {
+  const owners = new Map<string, string | null>();
+  for (const event of worker) {
+    if (
+      !event.requestKey ||
+      (event.stage !== 'worker.native_call_bound' &&
+        event.stage !== 'worker.reference_issued')
+    )
+      continue;
+    for (const scope of callScopes(event)) {
+      const owner = owners.get(scope);
+      owners.set(
+        scope,
+        owner === undefined || owner === event.requestKey
+          ? event.requestKey
+          : null,
+      );
+    }
+  }
+  return (event: WorkerEvent) => {
+    if (event.requestKey !== undefined) return event.requestKey;
+    let resolved: string | undefined;
+    for (const scope of callScopes(event)) {
+      const owner = owners.get(scope);
+      if (owner === undefined) continue;
+      if (owner === null || (resolved !== undefined && resolved !== owner))
+        return null;
+      resolved = owner;
+    }
+    return resolved;
+  };
+}
+
+function transactionKey({ workerPid, shortReadTransactionId }: WorkerEvent) {
+  return shortReadTransactionId === undefined
+    ? undefined
+    : workerPid + ':' + shortReadTransactionId;
+}
+
+function a4WriterKey({ workerPid, a4WriteId }: WorkerEvent) {
+  return a4WriteId === undefined ? undefined : workerPid + ':' + a4WriteId;
+}
+
+function authorizationKey({ workerPid, authorizationId }: WorkerEvent) {
+  return authorizationId === undefined
+    ? undefined
+    : workerPid + ':' + authorizationId;
 }
 
 type GuestEvent =
@@ -362,6 +489,7 @@ export function segmentedTraces(
   locks: LockWait[],
   clocks: ReadonlyMap<string, ClockBridge>,
 ) {
+  const requestOwner = requestScope(worker);
   const byWire = index(wire, (event) => event.wire);
   const byWireTrace = index(
     wire,
@@ -369,6 +497,14 @@ export function segmentedTraces(
   );
   const wireByCall = index(wire, (event) => event.nativeCallKey);
   const byRequest = index(worker, (event) => event.requestKey);
+  const a4Starts = index(
+    worker.filter(({ stage }) => stage === 'a4.write_started'),
+    a4WriterKey,
+  );
+  const firstWritesByWire = index(
+    worker.filter(({ stage }) => stage === 'gateway.first_write_authorization'),
+    (event) => event.wire,
+  );
   const byRoot = index(worker, (event) => event.sessionKey);
   const byCall = index(worker, (event) => event.nativeCallKey);
   const streamByReference = index(
@@ -441,6 +577,30 @@ export function segmentedTraces(
         : afterClick(browser?.ackMs);
     const scopedRequest = engine === 'allrice' ? requestKey : undefined;
     const scopedSession = engine === 'allrice' ? sessionKey : undefined;
+    const writers = new Set(
+      byRequest(scopedRequest)
+        .filter(
+          ({ stage }) =>
+            stage === 'a4.write_task' || stage === 'a4.write_started',
+        )
+        .map(a4WriterKey),
+    );
+    const a4WriterWait = [...writers].flatMap((id) => {
+      const started = one(a4Starts(id), () => true);
+      const waitMs = difference(started?.enqueuedMonoMs, started?.atMonoMs);
+      if (!started || waitMs === undefined) return [];
+      return [
+        {
+          workerPid: started.workerPid,
+          a4WriteId: started.a4WriteId,
+          kind: started.kind,
+          hostKey: started.hostKey,
+          enqueuedMonoMs: started.enqueuedMonoMs,
+          startedMonoMs: started.atMonoMs,
+          waitMs,
+        },
+      ];
+    });
     const bound = byRequest(scopedRequest).filter(
       (event) => event.stage === 'worker.native_call_bound',
     );
@@ -510,18 +670,28 @@ export function segmentedTraces(
     );
     const stages = new Set<WorkerEvent>([
       ...byRequest(scopedRequest),
-      ...bound.flatMap(({ nativeCallKey }) => byCall(nativeCallKey)),
+      ...bound.flatMap((call) =>
+        [
+          ...byCall(call.nativeCallKey),
+          ...attempts(call.referenceAttemptKey),
+        ].filter(
+          (event) =>
+            event.workerPid === call.workerPid &&
+            (event.nativeCallKey === undefined ||
+              event.nativeCallKey === call.nativeCallKey) &&
+            (event.referenceAttemptKey === undefined ||
+              call.referenceAttemptKey === undefined ||
+              event.referenceAttemptKey === call.referenceAttemptKey) &&
+            requestOwner(event) === scopedRequest,
+        ),
+      ),
       ...byRequest(scopedRequest)
         .filter((event) => event.stage === 'worker.reference_issued')
-        .flatMap((event) => streamByReference(event.referenceKey)),
-      ...byRoot(scopedSession)
-        .filter(
-          (row) =>
-            row.stage === 'worker.reference_selected' && Boolean(requestKey),
-        )
-        .flatMap((row) =>
-          attempts(row.referenceAttemptKey).filter(
-            (event) => !event.requestKey && !event.nativeCallKey,
+        .flatMap((issued) =>
+          streamByReference(issued.referenceKey).filter(
+            (event) =>
+              event.workerPid === issued.workerPid &&
+              requestOwner(event) === scopedRequest,
           ),
         ),
     ]);
@@ -562,6 +732,14 @@ export function segmentedTraces(
         events,
         (event) => event.stage === 'provider.first_body_write',
       );
+      const headers = one(
+        events,
+        (event) => event.stage === 'provider.headers_ready',
+      );
+      const socketBound = one(
+        events,
+        (event) => event.stage === 'provider.socket_bound',
+      );
       const rejected = one(
         events,
         (event) => event.stage === 'provider.fetch_rejected',
@@ -592,6 +770,8 @@ export function segmentedTraces(
         receipt,
         fetch,
         write,
+        headers,
+        socketBound,
         rejected,
         bind,
         issued,
@@ -615,7 +795,18 @@ export function segmentedTraces(
       (wire) => wire.issued?.nativeCallKey,
     );
     const timelines = resolved.map(
-      ({ id, receipt, fetch, write, rejected, bind, issued, linked }) => {
+      ({
+        id,
+        receipt,
+        fetch,
+        write,
+        headers,
+        socketBound,
+        rejected,
+        bind,
+        issued,
+        linked,
+      }) => {
         // Fixture receipt order is fixed even when another wire is incomplete.
         const leg =
           linked && receipt ? sample.provider.indexOf(receipt) + 1 : undefined;
@@ -629,6 +820,94 @@ export function segmentedTraces(
         const provider = linked ? receipt : undefined;
         const fetchAt = linked ? fetch?.atMonoMs : undefined;
         const writeAt = linked ? write?.atMonoMs : undefined;
+        const onWire = (event: WireEvent | undefined) =>
+          linked &&
+          event &&
+          event.nativeCallKey === fetch?.nativeCallKey &&
+          event.wireAttemptId === fetch?.wireAttemptId
+            ? event
+            : undefined;
+        const headerEvent = onWire(headers);
+        const headersAt = headerEvent?.atMonoMs;
+        const socketEvent = onWire(socketBound) ?? headerEvent;
+        const newSocket = provider?.reused === false;
+        const acceptedAt = newSocket ? provider.tcpAcceptedMonoMs : undefined;
+        const tlsAt = newSocket ? provider.tlsReadyMonoMs : undefined;
+        const clientTlsAt = socketEvent?.tlsReadyMonoMs;
+        const clientReused = socketEvent?.clientReused;
+        const authorizations = firstWritesByWire(id).filter(
+          (event) =>
+            issued &&
+            fetch?.wireAttemptId !== undefined &&
+            event.workerPid === issued.workerPid &&
+            event.nativeCallKey === issued.nativeCallKey &&
+            event.wireAttemptId === fetch.wireAttemptId &&
+            event.authorizationId !== undefined,
+        );
+        const byAuthorization = index(authorizations, authorizationKey);
+        const authorizationIds = new Set(authorizations.map(authorizationKey));
+        const firstWriteAuthorization = [...authorizationIds].map((key) => {
+          const events = byAuthorization(key);
+          const start = one(events, ({ phase }) => phase === 'start');
+          const release = one(events, ({ phase }) => phase === 'release');
+          const guard = one(
+            events,
+            ({ phase }) => phase === 'guard' || phase === 'guard-error',
+          );
+          const end = one(
+            events,
+            ({ phase }) => phase === 'end' || phase === 'error',
+          );
+          const inWindow =
+            linked &&
+            start &&
+            fetchAt !== undefined &&
+            start.atMonoMs >= fetchAt &&
+            (headersAt === undefined || start.atMonoMs >= headersAt);
+          const confirmed =
+            inWindow &&
+            release &&
+            guard?.phase === 'guard' &&
+            writeAt !== undefined &&
+            release.atMonoMs <= writeAt &&
+            writeAt <= guard.atMonoMs;
+          const guardOutcome = confirmed
+            ? 'passed'
+            : guard?.phase === 'guard-error'
+              ? 'error'
+              : 'unconfirmed';
+          const outcome =
+            end?.phase === 'error'
+              ? 'error'
+              : end?.phase === 'end' &&
+                  confirmed &&
+                  guard.atMonoMs <= end.atMonoMs
+                ? 'end'
+                : 'unconfirmed';
+          return {
+            authorizationId: events[0]?.authorizationId,
+            startedMonoMs: start?.atMonoMs,
+            releasedMonoMs: release?.atMonoMs,
+            guardMonoMs: guard?.atMonoMs,
+            endedMonoMs: end?.atMonoMs,
+            outcome,
+            guardOutcome,
+            code: end?.code,
+            guardCode: guard?.code,
+            authorizationToReleaseMs: inWindow
+              ? difference(start?.atMonoMs, release?.atMonoMs)
+              : undefined,
+            releaseToGuardMs: confirmed
+              ? difference(release.atMonoMs, guard.atMonoMs)
+              : undefined,
+            guardToSettlementMs: confirmed
+              ? difference(guard.atMonoMs, end?.atMonoMs)
+              : undefined,
+            durationMs: inWindow
+              ? difference(start?.atMonoMs, end?.atMonoMs)
+              : undefined,
+          };
+        });
         const kind =
           provider?.deltaKind === 'tool' ? 'tool-call-delta' : 'text-delta';
         const workerFetch = one(
@@ -692,6 +971,32 @@ export function segmentedTraces(
           fetchMonoMs: fetch?.atMonoMs,
           fetchRejectedMonoMs: rejected?.atMonoMs,
           firstBodyWriteMonoMs: write?.atMonoMs,
+          headersReadyMonoMs: headersAt,
+          socket:
+            provider || socketEvent
+              ? {
+                  connection: provider?.connection,
+                  reused: provider?.reused,
+                  resumedTls: provider?.resumedTls,
+                  tcpAcceptedMonoMs: provider?.tcpAcceptedMonoMs,
+                  tlsReadyMonoMs: provider?.tlsReadyMonoMs,
+                  clientTlsReadyMonoMs: clientTlsAt,
+                  clientReused,
+                  peerKey: socketEvent?.peerKey ?? provider?.peerKey,
+                  fetchToTcpMs: difference(fetchAt, acceptedAt),
+                  tcpToTlsMs: difference(acceptedAt, tlsAt),
+                  fetchToClientTlsMs:
+                    clientReused === false
+                      ? difference(fetchAt, clientTlsAt)
+                      : undefined,
+                  clientTlsToHeadersMs:
+                    clientReused === false &&
+                    difference(fetchAt, clientTlsAt) !== undefined
+                      ? difference(clientTlsAt, headersAt)
+                      : undefined,
+                }
+              : undefined,
+          firstWriteAuthorization,
           workerFrameMonoMs: workerFrame?.atMonoMs,
           guestFrameMonoMs: guestFrame?.atGuestMonoMs,
           clickToAckMs: difference(origin, ack),
@@ -773,6 +1078,7 @@ export function segmentedTraces(
       clock: bridge,
       ackMonoMs: ack,
       clickToAckMs: difference(origin, ack),
+      a4WriterWait,
       acceptedAttempts: sample.provider.length,
       referenceAttempts,
       timelines,
@@ -784,6 +1090,25 @@ export function segmentedTraces(
           sealBranch: seals(event.nativeCallKey)[0]?.kind,
         })),
       postgres: {
+        shortReads: new Set(
+          [...stages].flatMap((event) =>
+            event.shortReadId === undefined
+              ? []
+              : [event.workerPid + ':' + event.shortReadId],
+          ),
+        ).size,
+        shortReadsSessionOnly: new Set(
+          byRoot(scopedSession).flatMap((event) =>
+            !stages.has(event) &&
+            requestOwner(event) === undefined &&
+            event.shortReadId !== undefined
+              ? [event.workerPid + ':' + event.shortReadId]
+              : [],
+          ),
+        ).size,
+        shortReadTransactions: new Set(
+          sql.flatMap((event) => transactionKey(event) ?? []),
+        ).size,
         checkoutMs: distribution(
           [...stages].flatMap((event) =>
             event.stage === 'pg.pool_checkout'
@@ -880,9 +1205,34 @@ export function traceSummary(
         .filter((row) => row.engine === engine)
         .flatMap((row) => row.timelines.flatMap((wire) => read(wire) ?? [])),
     );
+  type Authorization = Timeline['firstWriteAuthorization'][number];
+  const authorizationMetrics: [
+    string,
+    (row: Authorization) => number | undefined,
+  ][] = [
+    [
+      'Gateway 首写授权开始 → 放行正文（含写入凭证）',
+      (row) =>
+        row.guardOutcome === 'passed'
+          ? row.authorizationToReleaseMs
+          : undefined,
+    ],
+    ['放行正文 → socket 写入凭证', (row) => row.releaseToGuardMs],
+    ['socket 写入凭证 → 外层结算', (row) => row.guardToSettlementMs],
+  ];
   const metrics: [string, (row: Timeline) => number | undefined][] = [
     ['ACK → 首次可核对 fetch', (row) => row.ackToFetchMs],
     ['fetch → 首写', (row) => row.fetchToFirstBodyWriteMs],
+    ['fetch → TCP 接入（新连接）', (row) => row.socket?.fetchToTcpMs],
+    ['TCP 接入 → TLS 完成（新连接）', (row) => row.socket?.tcpToTlsMs],
+    [
+      'fetch → 客户端 TLS 就绪（新连接）',
+      (row) => row.socket?.fetchToClientTlsMs,
+    ],
+    [
+      '客户端 TLS 就绪 → 请求头就绪（新连接）',
+      (row) => row.socket?.clientTlsToHeadersMs,
+    ],
     [
       '首写 → provider 首响应正文',
       (row) => row.firstBodyWriteToFirstProviderBodyMs,
@@ -951,8 +1301,32 @@ export function traceSummary(
       ) +
       ' |',
     ...metrics.map(([name, read]) => '| ' + name + ' | ' + report(read) + ' |'),
+    '| A4 串行写入排队 → 开始 | ' +
+      reportValues((engine) =>
+        measured
+          .filter((row) => row.engine === engine)
+          .flatMap((row) => row.a4WriterWait.map(({ waitMs }) => waitMs)),
+      ) +
+      ' |',
+    ...authorizationMetrics.map(
+      ([name, read]) =>
+        '| ' +
+        name +
+        ' | ' +
+        reportValues((engine) =>
+          measured
+            .filter((row) => row.engine === engine)
+            .flatMap((row) =>
+              row.timelines.flatMap(({ firstWriteAuthorization }) =>
+                firstWriteAuthorization.flatMap((row) => read(row) ?? []),
+              ),
+            ),
+        ) +
+        ' |',
+    ),
     '',
     '表中聚合测量样本。定时工具调用和确认调用各占一条原始 wire，最后一条关联浏览器原生终帧。逐笔时标和失败检查点见 trace-segments.jsonl。',
+    'A4 记录串行写入协程的排队时间，含派发、回执结算和终态写入，任务入库到领取另计。首写授权分别记录正文放行、写入凭证和外层结算。客户端先于请求头绑定连接，未送出请求头的 wire 可用 peerKey 和连接存活窗口核对 provider-connections.jsonl。',
     '',
     'Guest 使用独立单调时钟。转发段使用相同 reference 的发送和接收顺序给出上下界。Worker 事件循环窗口与测量重叠时列出，窗口统计由同一 Worker 共享。PG 锁日志仅按唯一 backend PID 与 SQL 在途区间归属，歧义单列。',
     '',
@@ -1042,6 +1416,48 @@ export function traceSummary(
             ),
           '',
           '各窗口物理建连总数、完整排行、关闭原因与短读池排队和退役见 pg-attribution.json。',
+          '',
+          '## 短读池调用点',
+          '',
+          '每 64 次读取随机选一次采调用栈。读与事务 ID 在 Worker 内唯一，请求作用域仅来自实有身份。无请求作用域的读取仍可用读 ID 串起取槽及 SQL。',
+          '',
+          '| 并发 / 宽度 | 读取身份 / 取槽尝试 | 唯一请求 | 请求归属冲突 | 仅会话 | 事务 | 解析 / 采样 |',
+          '| --- | --- | --- | --- | --- | --- | --- |',
+          ...postgres
+            .filter(({ phase }) => phase === 'measure')
+            .map(
+              ({ concurrency, width, shortRead }) =>
+                '| ' +
+                [
+                  concurrency + ' / ' + width,
+                  shortRead.withReadIdentity + ' / ' + shortRead.attempts,
+                  shortRead.withRequestScope,
+                  shortRead.ambiguousRequestScope,
+                  shortRead.withoutRequestInSession,
+                  shortRead.observedTransactions,
+                  shortRead.resolvedCallers + ' / ' + shortRead.sampledCallers,
+                ].join(' | ') +
+                ' |',
+            ),
+          '',
+          '| 并发 / 宽度 | 调用点 | 采样 | 排队 | 拒绝 |',
+          '| --- | --- | --- | --- | --- |',
+          ...postgres
+            .filter(({ phase }) => phase === 'measure')
+            .flatMap(({ concurrency, width, shortRead }) =>
+              shortRead.topCallers.map(
+                ({ caller, sampled, queued, rejected }) =>
+                  '| ' +
+                  [
+                    concurrency + ' / ' + width,
+                    '`' + caller + '`',
+                    sampled,
+                    queued,
+                    rejected,
+                  ].join(' | ') +
+                  ' |',
+              ),
+            ),
           '',
         ]
       : []),

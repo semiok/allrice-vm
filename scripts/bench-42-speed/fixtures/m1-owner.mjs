@@ -26,12 +26,85 @@ import { syntheticCodexCredentials } from '../native-dsh.ts';
 import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
+import { shutdownTraceFile } from '../trace-probe.mjs';
 import { fixtureTraceSealed } from '../trace-writer.mjs';
 import { resolveServiceBuildSource } from '../../dev-release/prepare-identity-root.mjs';
 
 const watchdogHeartbeat = 'worker-heartbeat.sock';
 const watchdogDeadlineMs = 2000;
 const monoMs = () => Number(process.hrtime.bigint()) / 1_000_000;
+
+export function shutdownProbeSummary(raw, runId, workerPid, requestedMonoMs) {
+  if (!raw) return { state: 'missing' };
+  let events;
+  try {
+    events = raw
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  } catch {
+    return { state: 'invalid' };
+  }
+  if (
+    !raw.endsWith('\n') ||
+    events.some(
+      (event) =>
+        !event ||
+        event.runId !== runId ||
+        event.workerPid !== workerPid ||
+        typeof event.stopAttemptKey !== 'string' ||
+        !/^[0-9a-f]{24}$/u.test(event.stopAttemptKey) ||
+        !Number.isFinite(event.atMonoMs) ||
+        !Number.isSafeInteger(event.checkId),
+    )
+  )
+    return { state: 'invalid' };
+  const checks = events.filter(
+    ({ step, phase, initiator, atMonoMs }) =>
+      step === 'shutdown-precheck' &&
+      phase === 'start' &&
+      initiator === 'SIGTERM' &&
+      atMonoMs >= requestedMonoMs,
+  );
+  if (checks.length !== 1)
+    return { state: 'unconfirmed', checks: checks.length };
+  const [attempt] = checks;
+  const sequence = events.filter(
+    ({ checkId, stopAttemptKey, initiator }) =>
+      checkId === attempt.checkId &&
+      stopAttemptKey === attempt.stopAttemptKey &&
+      initiator === attempt.initiator,
+  );
+  const terminal = sequence.find(
+    ({ step, phase }) =>
+      step === 'shutdown-precheck' && (phase === 'end' || phase === 'error'),
+  );
+  const decision = sequence.findLast(({ phase }) => phase === 'decision');
+  const failed = sequence.find(
+    ({ stepId, phase }) => stepId !== undefined && phase === 'error',
+  );
+  const pending = sequence.findLast(
+    ({ stepId, phase }) =>
+      stepId !== undefined &&
+      phase === 'start' &&
+      !sequence.some(
+        (event) => event.stepId === stepId && event.phase !== 'start',
+      ),
+  );
+  return {
+    state: terminal ? 'observed' : 'unconfirmed',
+    checks: checks.length,
+    checkId: attempt.checkId,
+    stopAttemptKey: attempt.stopAttemptKey,
+    initiator: attempt.initiator,
+    outcome: terminal?.phase,
+    code: terminal?.code,
+    errorType: terminal?.errorType,
+    elapsedMs: terminal && terminal.atMonoMs - attempt.atMonoMs,
+    lastStep: decision?.step ?? failed?.step ?? pending?.step,
+    nativeState: decision?.nativeState,
+  };
+}
 
 export function heartbeatOverdue(last, now, sampled) {
   return (
@@ -1369,9 +1442,11 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
               } catch (error) {
                 traceSeal = failureCode(error);
               } finally {
+                const requestedMonoMs = monoMs();
                 const exited = await worker.close(75_000);
                 workerStop = {
                   pid: worker.pid,
+                  requestedMonoMs,
                   traceSeal,
                   exitCode: exited.code,
                   exitSignal: exited.signal,
@@ -1420,12 +1495,37 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         );
         throw error;
       }
-      if (workerStop)
+      if (workerStop) {
+        const original = join(input.root, shutdownTraceFile);
+        try {
+          const raw = await readFile(original, 'utf8').catch((error) => {
+            if (error.code === 'ENOENT') return undefined;
+            throw error;
+          });
+          if (raw !== undefined)
+            await writeFile(join(input.evidence, shutdownTraceFile), raw, {
+              flag: 'wx',
+              mode: 0o600,
+            });
+          workerStop.shutdownProbe = shutdownProbeSummary(
+            raw,
+            input.runId,
+            workerStop.pid,
+            workerStop.requestedMonoMs,
+          );
+        } catch (error) {
+          workerStop.shutdownProbe = {
+            state: 'archive-error',
+            error: failureCode(error),
+            original,
+          };
+        }
         await writeFile(
           join(input.evidence, 'm1-worker-stop.json'),
           JSON.stringify(workerStop) + '\n',
           { flag: 'wx', mode: 0o600 },
         );
+      }
       if (watchdogStop) {
         await writeFile(
           join(input.evidence, 'm1-watchdog-stop.json'),
@@ -1437,6 +1537,12 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           'm1-watchdog-stop-unconfirmed',
         );
       }
+      // The runner preserves scratch evidence on a failed owner close. All
+      // process and disk handles above have already been released.
+      check(
+        workerStop?.shutdownProbe?.state !== 'archive-error',
+        'm1-shutdown-probe-unarchived',
+      );
       return {
         runId: input.runId,
         released: true,

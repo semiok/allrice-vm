@@ -62,6 +62,9 @@ export type ProviderAttempt = {
   reused: boolean;
   resumedTls: boolean;
   alpn: string;
+  tcpAcceptedMonoMs?: number;
+  tlsReadyMonoMs?: number;
+  peerKey?: string;
   status: 'started' | 'completed' | 'rejected' | 'interrupted';
   rejection?: string;
   model?: string;
@@ -91,9 +94,10 @@ export type ProviderReceipt = { engine: Engine; wire: string; trace?: string };
 
 type ProviderConnection = {
   id: number;
+  peerKey?: string;
   openedMonoMs: number;
   closedMonoMs?: number;
-  tls?: { alpn: string; resumed: boolean };
+  tls?: { alpn: string; resumed: boolean; readyMonoMs: number };
   engine?: Engine;
   requests: number;
 };
@@ -497,6 +501,9 @@ export async function startProvider(
         reused,
         resumedTls: socket.isSessionReused(),
         alpn: socket.alpnProtocol || 'http/1.1',
+        tcpAcceptedMonoMs: identity.openedMonoMs,
+        tlsReadyMonoMs: identity.tls?.readyMonoMs,
+        peerKey: identity.peerKey,
         status: 'started',
         receivedBodyMonoMs,
         wireBytes: size,
@@ -577,9 +584,14 @@ export async function startProvider(
   );
   server.keepAliveTimeout = 5000;
   server.on('connection', (socket) => {
-    const peer = peerKey(socket as Socket);
+    const tcp = socket as Socket;
+    const peer = peerKey(tcp);
     const event = {
       id: ++serial,
+      peerKey: createHash('sha256')
+        .update(tcp.localPort + ':' + tcp.remotePort)
+        .digest('hex')
+        .slice(0, 24),
       openedMonoMs: monoMs(),
       requests: 0,
     } as ProviderConnection;
@@ -596,11 +608,13 @@ export async function startProvider(
     closing.set(socket, close);
   });
   server.on('secureConnection', (socket) => {
+    const readyMonoMs = monoMs();
     const event = pendingPeers.get(peerKey(socket));
     if (!event) return;
     event.tls = {
       alpn: socket.alpnProtocol || 'http/1.1',
       resumed: socket.isSessionReused(),
+      readyMonoMs,
     };
     sockets.set(socket, event);
     socket.once('close', () => sockets.delete(socket));

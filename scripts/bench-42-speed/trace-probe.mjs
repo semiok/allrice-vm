@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { subscribe } from 'node:diagnostics_channel';
+import { appendFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
@@ -17,6 +18,8 @@ import { createTraceWriter } from './trace-writer.mjs';
 const symbol = Symbol.for('allrice.bench-42.trace');
 const use = "globalThis[Symbol.for('allrice.bench-42.trace')]";
 const now = () => Number(process.hrtime.bigint()) / 1_000_000;
+const shortReadSampleEvery = 64;
+export const shutdownTraceFile = 'worker-shutdown-check.jsonl';
 const key = (value) =>
   typeof value === 'string' && value.length > 0
     ? createHash('sha256').update(value).digest('hex').slice(0, 24)
@@ -30,6 +33,363 @@ export function replaceObservation(source, anchor, replacement, label) {
   if (source.split(anchor).length !== 2)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED ' + label);
   return source.replace(anchor, () => replacement);
+}
+
+export function firstWriteSource(source) {
+  const send = 'sending = send({ ...dispatchInit, signal: connecting, body });';
+  const observe =
+    'const observed = options.observeModelDelivery?.(wireSignal);';
+  const allow = 'bodyController.enqueue(first);';
+  const accepted =
+    /if \(!wire\.wroteBody\)\s+throw new ModelGatewayError\('AUTHORIZATION_DENIED'\);\s+dispatched = true;/u.exec(
+      source,
+    )?.[0];
+  const socketProof =
+    /await waitForWire\(\s*options.requireCompleteBody\s*\? wire.bodyCompleted\s*:\s*wire.bodyWritten,\s*deadline.signal,\s*sending,?\s*\);/u.exec(
+      source,
+    )?.[0];
+  const proofFailure =
+    /catch \(error\) \{\s+(?:\/\/[^\n]*\n\s*)*const denial =/u.exec(
+      source,
+    )?.[0];
+  const retry =
+    /catch \(error\) \{\s+(?:\/\/[^\n]*\n\s*)*if \(authorized \|\|\s*wire\.wroteBody \|\|/u.exec(
+      source,
+    )?.[0];
+  const fail =
+    /catch \(error\) \{\s+stopWire.abort\(error\);\s+releaseBody\(\);/u.exec(
+      source,
+    )?.[0];
+  if (!accepted || !socketProof || !proofFailure || !retry || !fail)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED first-write');
+  for (const [anchor, replacement, label] of [
+    ['let sending;', 'let sending;\nlet benchFirstWrite;', 'scope'],
+    [
+      send,
+      'const benchWire = ' +
+        use +
+        '.newWireAttempt();\n' +
+        'sending = ' +
+        use +
+        '.withinWireAttempt(benchWire, () => ' +
+        'send({ ...dispatchInit, signal: connecting, body }));',
+      'send',
+    ],
+    [
+      observe,
+      'benchFirstWrite = ' + use + '.firstWriteStart(benchWire);\n' + observe,
+      'start',
+    ],
+    [allow, use + '.firstWriteRelease(benchFirstWrite);\n' + allow, 'release'],
+    [
+      socketProof,
+      socketProof + '\n' + use + '.firstWriteGuard(benchFirstWrite);',
+      'socket-proof',
+    ],
+    [
+      proofFailure,
+      proofFailure.replace(
+        '{',
+        '{\n' + use + '.firstWriteGuard(benchFirstWrite, error, true);',
+      ),
+      'socket-failure',
+    ],
+    [
+      accepted,
+      accepted + '\n' + use + '.firstWriteEnd(benchFirstWrite);',
+      'dispatch-settled',
+    ],
+    ...[retry, fail].map((anchor, index) => [
+      anchor,
+      anchor.replace(
+        '{',
+        '{\n' + use + '.firstWriteEnd(benchFirstWrite, error, true);',
+      ),
+      index === 0 ? 'retry' : 'failed',
+    ]),
+  ]) {
+    source = replaceObservation(
+      source,
+      anchor,
+      replacement,
+      'first-write-' + label,
+    );
+  }
+  return source;
+}
+
+export function ownedSocketSource(source) {
+  const create = 'const dispatcher = {';
+  const connect = 'onConnect(abortRequest) {';
+  return replaceObservation(
+    replaceObservation(
+      source,
+      create,
+      'const benchSocketAttempt = ' + use + '.wireAttempt();\n' + create,
+      'owned-socket-context',
+    ),
+    connect,
+    connect +
+      "\n Reflect.get(globalThis, Symbol.for('allrice.bench-42.owned-socket'))?.(benchSocketAttempt, lane.connection?.secure);",
+    'owned-socket-connect',
+  );
+}
+
+export function a4WriterSource(source) {
+  const entry = 'function write(operation) {';
+  const finish = 'write(() => dispatcher.finish(...args))';
+  const benchWrite =
+    'const benchWrite = ' +
+    use +
+    '.a4Enqueued(input.host.instanceId, benchKind, benchRequestId);\n';
+  source = replaceObservation(
+    source,
+    entry,
+    'function write(operation, benchKind, benchRequestId) {',
+    'a4-writer-entry',
+  );
+  source = replaceObservation(
+    source,
+    finish,
+    'write(() => dispatcher.finish(...args), "finish", args[0].requestId)',
+    'a4-writer-finish',
+  );
+  const split = 'const current = writes.then(operation);';
+  if (source.includes(split)) {
+    const delegate =
+      /return commit\(\(\) => \{\s+lifetime\.throwIfAborted\(\);\s+return operation\(\);\s+\}\);/u.exec(
+        source,
+      )?.[0];
+    if (!delegate) throw Error('BENCH_TRACE_ANCHOR_CHANGED a4-writer-delegate');
+    source = replaceObservation(
+      source,
+      'function commit(operation) {',
+      'function commit(operation, benchKind, benchRequestId, benchLifetime) {',
+      'a4-commit-entry',
+    );
+    source = replaceObservation(
+      source,
+      delegate,
+      'return commit(operation, benchKind, benchRequestId, lifetime);',
+      'a4-writer-delegate',
+    );
+    source = replaceObservation(
+      source,
+      '.then(offer)',
+      '.then((value) => ' + use + '.withoutA4Writer(() => offer(value)))',
+      'a4-detached-offer',
+    );
+    // The split commit lane may settle after lifetime cancellation. Its
+    // guarded write delegate still performs the original abort check.
+    return replaceObservation(
+      source,
+      split,
+      benchWrite +
+        'const current = writes.then(() => ' +
+        use +
+        '.a4Run(benchWrite, benchLifetime, operation));',
+      'a4-commit-queue',
+    );
+  }
+  const enqueue = 'const current = writes.then(() => {';
+  const start = /lifetime.throwIfAborted\(\);\s+return operation\(\);/u.exec(
+    source,
+  )?.[0];
+  if (!start) throw Error('BENCH_TRACE_ANCHOR_CHANGED a4-writer-start');
+  source = replaceObservation(
+    source,
+    enqueue,
+    benchWrite + enqueue,
+    'a4-writer-enqueue',
+  );
+  return replaceObservation(
+    source,
+    start,
+    'return ' + use + '.a4Run(benchWrite, lifetime, operation);',
+    'a4-writer-start',
+  );
+}
+
+export function a4DispatcherSource(source) {
+  source = replaceObservation(
+    source,
+    'commit(apply)',
+    'commit(apply, "observation", task.requestId)',
+    'a4-observation-binding',
+  );
+  // In the split lane, rejected and failed offers rejoin the writer after
+  // the native send. The armed claim identifies both settlements.
+  if (source.includes('const commit = lane?.commit ?? commitInline;')) {
+    for (const [operation, kind] of [
+      ['disposeRejection(armed, receipt)', 'offer-rejected'],
+      [
+        'settleDispatchFailure(armed, signal, invoked, checkpoint, error)',
+        'offer-failed',
+      ],
+    ]) {
+      const call = 'commit(() => ' + operation + ')';
+      source = replaceObservation(
+        source,
+        call,
+        call.slice(0, -1) + ', "' + kind + '", armed.requestId)',
+        'a4-' + kind,
+      );
+    }
+  }
+  for (const [anchor, task] of [
+    ['const scan = await queue.prepareDispatch(host);', 'scan?.task'],
+    ['const recovered = await queue.recoverNext(host);', 'recovered?.task'],
+  ])
+    source = replaceObservation(
+      source,
+      anchor,
+      anchor + '\n' + use + '.a4Task(' + task + '?.requestId);',
+      'a4-dispatcher-binding',
+    );
+  return source;
+}
+
+export function shutdownEntrySource(source) {
+  const precheck =
+    'await result.host.assertWorkerShutdownSafe(AbortSignal.timeout(5000));';
+  return replaceObservation(
+    source,
+    precheck,
+    'await ' +
+      use +
+      '.withinShutdownAttempt(attempt.attemptId, signal, () => ' +
+      'result.host.assertWorkerShutdownSafe(AbortSignal.timeout(5000)));',
+    'worker-stop-attempt',
+  );
+}
+
+export function hostShutdownSource(source) {
+  const entry = 'async assertWorkerShutdownSafe(signal, drainExpiresAt) {';
+  const begin = source.indexOf(entry);
+  const end = /\n\s*\},\s*close,\s*recoverModelOwner,/u.exec(
+    source.slice(begin),
+  )?.index;
+  if (begin < 0 || end === undefined)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED host-shutdown');
+  let method = source.slice(begin, begin + end);
+  const wake = 'await assertNoCommittedWake(signal);';
+  const steps = method.split(wake);
+  if (steps.length !== 4)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED shutdown-committed-wake');
+  method = steps.reduce(
+    (body, step, index) =>
+      index === 0
+        ? step
+        : body +
+          'await ' +
+          use +
+          '.shutdownStep("committed-wake-' +
+          index +
+          '", () => assertNoCommittedWake(signal));' +
+          step,
+    '',
+  );
+  for (const [call, step] of [
+    ['scheduledWake?.pause(signal)', 'scheduled-wake-pause'],
+    ['pauseAccountDiskPool(signal)', 'account-disk-pool-pause'],
+    ['vm.settleRetainedStartupMounts(signal)', 'retained-startup-mounts'],
+    [
+      'admission.recoverJoinedPermits(binding.personId, signal)',
+      'recover-joined-permits',
+    ],
+    ['vm.recoverStoppedEntryWork(binding, signal)', 'recover-stopped-entry'],
+    ['vm.assertWorkerShutdownSafe(binding, signal)', 'owned-vm-shutdown-check'],
+  ]) {
+    method = replaceObservation(
+      method,
+      'await ' + call + ';',
+      'await ' + use + '.shutdownStep("' + step + '", () => ' + call + ');',
+      'shutdown-' + step,
+    );
+  }
+  const idle =
+    /if \(inspectingIdle.size \|\| accountWorkbench\?\.stoppingIdle\(\)\)\s+throw new PersonVmError\('ACTIVITY_UNKNOWN'\);/u.exec(
+      method,
+    )?.[0];
+  if (!idle) throw Error('BENCH_TRACE_ANCHOR_CHANGED shutdown-idle');
+  method = replaceObservation(
+    method,
+    idle,
+    'if (inspectingIdle.size || accountWorkbench?.stoppingIdle()) {\n' +
+      use +
+      '.shutdownMarker(inspectingIdle.size ? "idle-inspection-in-flight" : "account-idle-stop-in-flight");\n' +
+      "throw new PersonVmError('ACTIVITY_UNKNOWN'); }",
+    'shutdown-idle',
+  );
+  return (
+    source.slice(0, begin) +
+    method.replace(
+      entry,
+      entry + '\nreturn ' + use + '.shutdownCheck(signal, async () => {',
+    ) +
+    '\n});' +
+    source.slice(begin + end)
+  );
+}
+
+export function vmShutdownSource(source) {
+  const entry = 'async assertWorkerShutdownSafe(binding, signal) {';
+  const begin = source.indexOf(entry);
+  const end = source.indexOf('async shutdownOwned(', begin);
+  if (begin < 0 || end < begin)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED vm-shutdown');
+  let method = source.slice(begin, end);
+  const transaction =
+    /await admission\.transaction\(binding\.personId, signal, async \(tx\) => \{[\s\S]*?\}, true\);/u.exec(
+      method,
+    )?.[0];
+  if (!transaction)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED shutdown-admission-transaction');
+  method = replaceObservation(
+    method,
+    transaction,
+    'await ' +
+      use +
+      '.shutdownStep("vm-admission-transaction", () => ' +
+      transaction.slice('await '.length, -1) +
+      ');',
+    'shutdown-admission-transaction',
+  );
+  for (const [call, step] of [
+    ['this.options.store.read(binding.personId)', 'vm-binding'],
+    ['this.options.native.status(binding, signal)', 'vm-native-status'],
+    ['store.idleStopReceipt(binding)', 'vm-idle-stop-receipt'],
+    ['store.hasUnjoinedIdleStop(binding)', 'vm-unjoined-idle-stop'],
+  ])
+    method = replaceObservation(
+      method,
+      'await ' + call,
+      'await ' + use + '.shutdownStep("' + step + '", () => ' + call + ')',
+      'shutdown-' + step,
+    );
+  method = replaceObservation(
+    method,
+    'await admission.counts(tx, participant)',
+    'await ' +
+      use +
+      '.shutdownStep("vm-admission-counts-" + participant, () => admission.counts(tx, participant))',
+    'shutdown-admission-counts',
+  );
+  const status =
+    /if \(state !== 'stopped' && state !== 'absent'\)\s+throw new PersonVmError\('ACTIVITY_UNKNOWN'\);/u.exec(
+      method,
+    )?.[0];
+  if (!status) throw Error('BENCH_TRACE_ANCHOR_CHANGED shutdown-native-status');
+  method = replaceObservation(
+    method,
+    status,
+    "if (state !== 'stopped' && state !== 'absent') {\n" +
+      use +
+      '.shutdownMarker("vm-drain-proof-missing", state);\n' +
+      "throw new PersonVmError('ACTIVITY_UNKNOWN'); }",
+    'shutdown-native-status',
+  );
+  return source.slice(0, begin) + method + source.slice(end);
 }
 
 function executionSource(source) {
@@ -522,7 +882,33 @@ function postgresSource(source, connection) {
   return source;
 }
 
-function shortReadSource(source) {
+export function shortReadSource(source) {
+  const read =
+    /withShortReadDeadline\(\[signal, stopped.signal\], \(active\) => run\(active, (?:read, config, request|operation, config)\)\)/u.exec(
+      source,
+    )?.[0];
+  if (!read) throw Error('BENCH_TRACE_ANCHOR_CHANGED short-read-read-scope');
+  const transaction =
+    /connection\.sql\.begin\(mode, (async )?\(tx\) => \{/u.exec(source);
+  if (!transaction)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED short-read-transaction-scope');
+  for (const [anchor, replacement, label] of [
+    [read, use + '.withinShortRead(() => ' + read + ')', 'read-scope'],
+    [
+      transaction[0],
+      use +
+        '.shortReadBegin(connection.sql, mode, ' +
+        (transaction[1] ?? '') +
+        '(tx) => {',
+      'transaction-scope',
+    ],
+  ])
+    source = replaceObservation(
+      source,
+      anchor,
+      replacement,
+      'short-read-' + label,
+    );
   const dedicated =
     /return postgres\(\{[\s\S]+?serializers: \{ \.\.\.options.serializers \},\s*\}\);/u.exec(
       source,
@@ -771,15 +1157,49 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   const factories = new WeakMap();
   const localRoot = checkout.endsWith('/') ? checkout : checkout + '/';
   let physicalId = 0;
+  let nextWriteId = 0;
+  let nextReadId = 0;
+  let nextReadTransaction = 0;
+  let sampleOffset = 0;
+  let nextWireId = 0;
+  let nextAuthorizationId = 0;
+  let nextShutdownId = 0;
+  let nextShutdownStep = 0;
+  let shutdownWrites = Promise.resolve();
+  const shutdownFile = join(root, shutdownTraceFile);
   const record = (stage, data = {}, context = clock.getStore(), at = now()) => {
     writer.record({
       ...context?.keys,
+      ...context?.observation,
       stage,
       ...data,
       atMonoMs: at,
       workerPid: process.pid,
     });
   };
+  const shutdown = (checkId, step, phase, fields = {}) => {
+    const line =
+      JSON.stringify({
+        runId,
+        workerPid: process.pid,
+        ...clock.getStore()?.shutdownAttempt,
+        atMonoMs: now(),
+        checkId,
+        step,
+        phase,
+        ...fields,
+      }) + '\n';
+    // The measurement writer is already sealed. A separate low-volume
+    // journal must not delay or determine whether the product can stop.
+    shutdownWrites = shutdownWrites
+      .then(() => appendFile(shutdownFile, line, { mode: 0o600 }))
+      .catch(() => {});
+  };
+  const shutdownError = (error, signal) => ({
+    code: identifier(error?.code ?? signal?.reason?.code),
+    errorType: identifier(error?.name ?? signal?.reason?.name),
+    aborted: signal?.aborted,
+  });
   let gc;
   if (process.env.ALLRICE_BENCH_WATCHDOG === '1') {
     startWorkerHeartbeat(root);
@@ -871,6 +1291,9 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           kind: event.stage,
           requestKey: key(event.requestId),
           nativeCallKey: event.nativeCallKey,
+          wire: event.wire,
+          peerKey: event.peerKey,
+          tlsReadyMonoMs: event.tlsReadyMonoMs,
           atMonoMs: event.atMonoMs,
           workerPid: process.pid,
         },
@@ -953,8 +1376,75 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       requests.set(request, { keys: { referenceKey } });
       globalThis[symbol].fault(checkpoint, error, signal, request);
     },
-    nativeCallKey: () => clock.getStore()?.keys.nativeCallKey,
+    nativeCallKey: () => clock.getStore()?.keys?.nativeCallKey,
     event: record,
+    newWireAttempt() {
+      return { id: ++nextWireId, context: clock.getStore() };
+    },
+    wireAttempt() {
+      return clock.getStore()?.wireAttempt;
+    },
+    withinWireAttempt(attempt, callback) {
+      return clock.run({ ...attempt.context, wireAttempt: attempt }, callback);
+    },
+    bindProviderWire(wire) {
+      const attempt = clock.getStore()?.wireAttempt;
+      if (!attempt) return undefined;
+      if (attempt.wire && attempt.wire !== wire) attempt.ambiguous = true;
+      else attempt.wire = wire;
+      return attempt.id;
+    },
+    firstWriteStart(attempt) {
+      const startedMonoMs = now();
+      const event = {
+        wireAttemptId: attempt.id,
+        wire: attempt.ambiguous ? undefined : attempt.wire,
+        authorizationId: ++nextAuthorizationId,
+        startedMonoMs,
+      };
+      record(
+        'gateway.first_write_authorization',
+        { ...event, phase: 'start' },
+        attempt.context,
+        startedMonoMs,
+      );
+      return { event, context: attempt.context, finished: false };
+    },
+    firstWriteRelease(authorization) {
+      if (authorization)
+        record(
+          'gateway.first_write_authorization',
+          { ...authorization.event, phase: 'release' },
+          authorization.context,
+        );
+    },
+    firstWriteGuard(authorization, error, failed = false) {
+      if (authorization)
+        record(
+          'gateway.first_write_authorization',
+          {
+            ...authorization.event,
+            phase: failed ? 'guard-error' : 'guard',
+            code: identifier(error?.code),
+            errorType: identifier(error?.name),
+          },
+          authorization.context,
+        );
+    },
+    firstWriteEnd(authorization, error, failed = false) {
+      if (!authorization || authorization.finished) return;
+      authorization.finished = true;
+      record(
+        'gateway.first_write_authorization',
+        {
+          ...authorization.event,
+          phase: failed ? 'error' : 'end',
+          code: identifier(error?.code),
+          errorType: identifier(error?.name),
+        },
+        authorization.context,
+      );
+    },
     workerFrame(chunk) {
       const kind = chunk.type;
       const frames = clock.getStore()?.frames;
@@ -970,7 +1460,108 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       record('worker.first_frame', { kind });
     },
     withinTask(requestId, callback) {
-      return clock.run({ keys: { requestKey: key(requestId) } }, callback);
+      const parent = clock.getStore();
+      return clock.run(
+        {
+          observation:
+            parent?.observation?.a4WriteId === undefined
+              ? undefined
+              : { a4WriteId: parent.observation.a4WriteId },
+          keys: { requestKey: key(requestId) },
+        },
+        callback,
+      );
+    },
+    a4Enqueued(instanceId, kind = 'scan', requestId) {
+      const enqueuedMonoMs = now();
+      const context = {
+        keys: { requestKey: key(requestId) },
+        observation: { a4WriteId: ++nextWriteId },
+      };
+      const hostKey = key(instanceId);
+      record('a4.write_enqueued', { hostKey, kind }, context, enqueuedMonoMs);
+      return { context, enqueuedMonoMs, hostKey, kind };
+    },
+    a4Run(mark, lifetime, callback) {
+      if (lifetime?.aborted)
+        record('a4.write_cancelled', { hostKey: mark.hostKey }, mark.context);
+      lifetime?.throwIfAborted();
+      record(
+        'a4.write_started',
+        {
+          enqueuedMonoMs: mark.enqueuedMonoMs,
+          hostKey: mark.hostKey,
+          kind: mark.kind,
+        },
+        mark.context,
+      );
+      return clock.run(mark.context, callback);
+    },
+    withoutA4Writer(callback) {
+      const context = clock.getStore();
+      return clock.run({ ...context, observation: undefined }, callback);
+    },
+    a4Task(requestId) {
+      const context = clock.getStore();
+      const requestKey = key(requestId);
+      if (!requestKey || context?.observation?.a4WriteId === undefined) return;
+      context.keys = { requestKey };
+      record('a4.write_task');
+    },
+    withinShutdownAttempt(attemptId, initiator, callback) {
+      return clock.run(
+        {
+          ...clock.getStore(),
+          shutdownAttempt: {
+            stopAttemptKey: key(attemptId),
+            initiator: identifier(initiator),
+          },
+        },
+        callback,
+      );
+    },
+    shutdownCheck(signal, callback) {
+      const parent = clock.getStore();
+      if (!parent?.shutdownAttempt) return callback();
+      const checkId = ++nextShutdownId;
+      const context = { ...parent, shutdownCheckId: checkId };
+      return clock.run(context, async () => {
+        shutdown(checkId, 'shutdown-precheck', 'start');
+        try {
+          const result = await callback();
+          shutdown(checkId, 'shutdown-precheck', 'end');
+          return result;
+        } catch (error) {
+          shutdown(
+            checkId,
+            'shutdown-precheck',
+            'error',
+            shutdownError(error, signal),
+          );
+          throw error;
+        }
+      });
+    },
+    async shutdownStep(step, callback) {
+      const checkId = clock.getStore()?.shutdownCheckId;
+      if (checkId === undefined) return callback();
+      const stepId = ++nextShutdownStep;
+      shutdown(checkId, step, 'start', { stepId });
+      try {
+        const value = await callback();
+        shutdown(checkId, step, 'end', { stepId });
+        return value;
+      } catch (error) {
+        shutdown(checkId, step, 'error', { stepId, ...shutdownError(error) });
+        throw error;
+      }
+    },
+    shutdownMarker(step, nativeState) {
+      const checkId = clock.getStore()?.shutdownCheckId;
+      if (checkId !== undefined)
+        shutdown(checkId, step, 'decision', {
+          nativeState: identifier(nativeState),
+        });
     },
     fault(checkpoint, error, signal, request, code, errorType) {
       record(
@@ -1092,6 +1683,51 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         },
       };
     },
+    withinShortRead(callback) {
+      const shortReadId = ++nextReadId;
+      const offset = (shortReadId - 1) % shortReadSampleEvery;
+      // Draw one position per block so a repeated invocation pattern does not
+      // put the same call site at every sample.
+      if (offset === 0)
+        sampleOffset = Math.floor(Math.random() * shortReadSampleEvery);
+      const sampled = offset === sampleOffset;
+      const parent = clock.getStore();
+      const observation = {
+        ...(parent?.observation?.a4WriteId === undefined
+          ? {}
+          : { a4WriteId: parent.observation.a4WriteId }),
+        shortReadId,
+      };
+      return clock.run(
+        {
+          ...parent,
+          observation,
+          shortReadCaller: sampled
+            ? sourceStack(localRoot).filter(
+                (frame) =>
+                  !frame.includes('/postgres-short-read.') &&
+                  !/^packages\/database\/(?:src|dist)\/core\/client\./u.test(
+                    frame,
+                  ),
+              )
+            : undefined,
+        },
+        callback,
+      );
+    },
+    shortReadBegin(sql, mode, callback) {
+      const context = clock.getStore();
+      return clock.run(
+        {
+          ...context,
+          observation: {
+            ...context?.observation,
+            shortReadTransactionId: ++nextReadTransaction,
+          },
+        },
+        () => sql.begin(mode, callback),
+      );
+    },
     pgShortQueue(depth) {
       return { depth, start: now(), context: clock.getStore() ?? null };
     },
@@ -1103,6 +1739,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           depth: lease.depth,
           queued,
           outcome,
+          callerStack: lease.context?.shortReadCaller,
         },
         lease.context,
       );
@@ -1205,15 +1842,19 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     },
   };
   const worker = pathToFileURL(join(checkout, 'apps/worker/dist/')).href;
+  const workerEntry = worker + 'index.js';
   const execution = worker + 'person-vm/native-model-turn/execution.js';
   const host = worker + 'person-vm/production-host.js';
   const launch = worker + 'native-web/launch.js';
   const tasks = worker + 'native-web/account-host/tasks.js';
+  const a4Runtime = worker + 'native-web/account-task-runtime.js';
+  const a4Dispatch = worker + 'native-web/employee-task-queue.js';
   const supervisor = worker + 'native-web/account-host-supervisor.js';
   const native = worker + 'native-web/account-host/native.js';
   const shortReads = pathToFileURL(
     join(checkout, 'packages/person-vm/dist/postgres-short-read.js'),
   ).href;
+  const personVm = new URL('./person-vm.js', shortReads).href;
   const notifications = pathToFileURL(
     join(checkout, 'packages/database/dist/core/notification-client.js'),
   ).href;
@@ -1221,6 +1862,8 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     join(checkout, 'packages/model-gateway/dist/turn/execute.js'),
   ).href;
   const gatewayWire = new URL('./wire.js', gateway).href;
+  const transport = new URL('../transport.js', gateway).href;
+  const ownedTransport = new URL('../owned-transport.js', gateway).href;
   const egress = pathToFileURL(
     join(checkout, 'packages/egress-gateway/dist/gateway.js'),
   ).href;
@@ -1240,12 +1883,18 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       if (
         ![
           execution,
+          workerEntry,
           host,
           egress,
           gateway,
           gatewayWire,
           launch,
           tasks,
+          a4Runtime,
+          a4Dispatch,
+          personVm,
+          transport,
+          ownedTransport,
           supervisor,
         ].includes(url) &&
         !pg
@@ -1253,7 +1902,14 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         return result;
       let source = Buffer.from(result.source).toString('utf8');
       if (url === execution) source = executionSource(source);
-      else if (url === host) source = streamAdmissionSource(source);
+      else if (url === workerEntry) source = shutdownEntrySource(source);
+      else if (url === host)
+        source = hostShutdownSource(streamAdmissionSource(source));
+      else if (url === personVm) source = vmShutdownSource(source);
+      else if (url === transport) source = firstWriteSource(source);
+      else if (url === ownedTransport) source = ownedSocketSource(source);
+      else if (url === a4Runtime) source = a4WriterSource(source);
+      else if (url === a4Dispatch) source = a4DispatcherSource(source);
       else if (url === supervisor) source = supervisorSource(source);
       else if (url === shortReads) source = shortReadSource(source);
       else if (url === notifications) source = notificationsSource(source);
