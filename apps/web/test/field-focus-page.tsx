@@ -215,7 +215,12 @@ const select = (id: string, name: string): FocusControl => ({
 });
 const controls: Record<string, FocusControl[]> = {
   memory: [
-    { id: 'summary', name: '一句话', selector: 'input[data-modal-autofocus]' },
+    {
+      id: 'summary',
+      name: '一句话',
+      selector: 'input[data-modal-autofocus]',
+      ownerSelector: ':has(> input[data-modal-autofocus])',
+    },
     {
       id: 'details',
       name: '详细说明（选填）',

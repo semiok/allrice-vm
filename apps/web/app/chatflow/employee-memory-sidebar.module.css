@@ -42,6 +42,7 @@
   border-radius: 8px;
   font-size: 13px;
   font-weight: 600;
+  line-height: inherit;
 }
 .heading {
   display: flex;
@@ -226,6 +227,8 @@
   color: var(--ar-danger);
 }
 .message button {
+  /* Center the 28px button target on the surrounding 22px text line. */
+  margin-block: -3px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -374,9 +377,14 @@
 .field .summaryInput:focus-within {
   border-color: var(--dsw-alias-state-business-primary);
 }
-.field textarea:focus-visible {
-  border-color: var(--ar-border-strong);
-  outline: var(--ar-focus-ring-width) solid var(--ar-focus-ring);
+.field textarea:focus {
+  border-color: var(--dsw-alias-state-business-primary);
+  outline: none;
+}
+@media (forced-colors: active) {
+  .field textarea:focus-visible {
+    outline: 2px solid var(--ar-focus-ring);
+  }
 }
 .field textarea {
   height: 144px;

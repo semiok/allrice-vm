@@ -340,7 +340,21 @@ suite('R3 preintegration through the installed workbench', () => {
         await page.unroute(isMentionRead);
         await editor.press('Enter');
         await editor.getByText('新建对话', { exact: true }).waitFor();
-        await editor.fill('');
+        await editor.press('ControlOrMeta+a');
+        await editor.press('Backspace');
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              window.__allriceSettingsWorkbench!.references(),
+            ),
+          )
+          .toEqual([]);
+        await expect
+          .poll(async () => (await editor.innerText()).trim())
+          .toBe('');
+        await menu.waitFor({ state: 'hidden' });
+        // The native editor can lose focus when the final reference is removed.
+        await editor.click();
         await page.keyboard.insertText('@');
         await output.waitFor();
         expect(await options.first().getAttribute('id')).toBe(

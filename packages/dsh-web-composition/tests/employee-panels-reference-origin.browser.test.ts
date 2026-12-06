@@ -23,9 +23,12 @@ import {
 } from './employee-panels-causal-network';
 import { compareSidebarPixels } from './sidebar-pixels';
 import {
+  captureMemoryAvatarReference,
   classifyPanelsOriginEffect,
   comparePanelsOriginContent,
   cropPanelsOriginFrame,
+  rev2LightMemoryAvatarDifferences,
+  type CapturedPanelPngs,
 } from './employee-panels-reference-origin';
 
 // One reverse-origin experiment. A/B and the original 9 cases/80 pairs stay intact.
@@ -268,14 +271,21 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
       aligned: Awaited<ReturnType<typeof capture>> | undefined;
     let returned: Awaited<ReturnType<typeof capture>> | undefined;
     let valid = false;
-    const compare = (
-      a: Awaited<ReturnType<typeof capture>>,
-      b: Awaited<ReturnType<typeof capture>>,
-    ) => ({
+    const compare = (a: CapturedPanelPngs, b: CapturedPanelPngs) => ({
       formalElement: compareSidebarPixels(a.element, b.element),
       fullFramePanelWindow: compareSidebarPixels(a.window, b.window),
       fullFrame: compareSidebarPixels(a.frame, b.frame),
     });
+    const compareWithReference = (
+      native: CapturedPanelPngs,
+      reference: Awaited<ReturnType<typeof capture>>,
+    ) => {
+      if (!reference.employeeAvatarReference)
+        throw Error(
+          'Missing reference capture with the approved avatar colors',
+        );
+      return compare(native, reference.employeeAvatarReference);
+    };
     const unchanged = (
       a: Awaited<ReturnType<typeof capture>>,
       b: Awaited<ReturnType<typeof capture>>,
@@ -320,6 +330,16 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         path: join(out, label + '-element.png'),
         animations: 'disabled',
       });
+      const employeeAvatarReference =
+        page === reference && label !== 'reference-restored'
+          ? await captureMemoryAvatarReference(
+              page,
+              memory(page),
+              value.root,
+              { frame, element },
+              join(out, 'employee-avatar-reference', label),
+            )
+          : null;
       const after = await snapshot(page);
       await save(label + '.json', {
         beforeCapture: value,
@@ -339,7 +359,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         elementSha256: sha(element),
       };
       assertCausalInvariant(value, after);
-      return { value, frame, window, element };
+      return { value, frame, window, element, employeeAvatarReference };
     }
     try {
       const fixture = await writeEmployeePanelsFixture(out);
@@ -616,7 +636,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
           differences.filter(
             (entry) => !entry.field.endsWith('.--dsw-corner-shape'),
           ),
-        ).toEqual([]);
+        ).toEqual(rev2LightMemoryAvatarDifferences);
       };
       await recordContent('reference-zero', zero);
       for (const [label, x, y] of [
@@ -645,11 +665,12 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         unchanged(zero, returned!, 'reference return'),
       );
       await save('comparisons.json', {
-        before: compare(start, original),
-        atZero: compare(start, zero),
-        aligned: compare(start, aligned!),
-        returned: compare(start, returned!),
-        note: 'Full-frame background/layout is retained and reported separately; fullFramePanelWindow is a lossless ROI of each original fullPage PNG. No pixels are masked or tolerated.',
+        before: compareWithReference(start, original),
+        atZero: compareWithReference(start, zero),
+        aligned: compareWithReference(start, aligned!),
+        returned: compareWithReference(start, returned!),
+        referenceCaptures: 'employee-avatar-reference/',
+        note: 'Cross-side comparisons use the independently rendered avatar on the archived rev2 frame. Each panel window is a lossless crop of its respective full frame.',
       });
       valid = true;
     } catch (error) {
@@ -782,19 +803,27 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         valid = false;
         failures.push(Error('Exact reverse-origin PNG inventory differs'));
       }
-      const alignedPixels = start && aligned ? compare(start, aligned) : null;
+      const zeroReference = zero?.employeeAvatarReference;
+      const returnedReference = returned?.employeeAvatarReference;
+      const alignedPixels =
+        start && aligned ? compareWithReference(start, aligned) : null;
       const originEffect = classifyPanelsOriginEffect(
         valid,
         {
-          atZero: start && zero ? compare(start, zero) : null,
+          atZero: start && zero ? compareWithReference(start, zero) : null,
           aligned: alignedPixels,
-          returned: start && returned ? compare(start, returned) : null,
+          returned:
+            start && returned ? compareWithReference(start, returned) : null,
         },
         {
           formalElement:
-            !!zero && !!returned && sha(zero.element) === sha(returned.element),
+            !!zeroReference &&
+            !!returnedReference &&
+            sha(zeroReference.element) === sha(returnedReference.element),
           fullFramePanelWindow:
-            !!zero && !!returned && sha(zero.window) === sha(returned.window),
+            !!zeroReference &&
+            !!returnedReference &&
+            sha(zeroReference.window) === sha(returnedReference.window),
         },
       );
       await save('network-audit.json', audits);
@@ -832,11 +861,11 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
       );
     expect(valid).toBe(true);
     expect(
-      compare(start!, aligned!).formalElement.changedPixels,
+      compareWithReference(start!, aligned!).formalElement.changedPixels,
       'same-origin formal element pixels',
     ).toBe(0);
     expect(
-      compare(start!, aligned!).fullFramePanelWindow.changedPixels,
+      compareWithReference(start!, aligned!).fullFramePanelWindow.changedPixels,
       'same-origin saved full-frame panel pixels',
     ).toBe(0);
   }, 180_000);

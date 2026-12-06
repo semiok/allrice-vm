@@ -238,6 +238,27 @@ suite('fields retain one native focus owner without a fill jump', () => {
           }
         });
 
+  it('keeps keyboard focus visible in the memory details field in forced colors', async () => {
+    const page = await browser.newPage({ forcedColors: 'active' });
+    try {
+      await page.goto(`${origin}/?case=memory&mode=add&theme=light`);
+      await page.getByRole('button', { name: '＋ 新增', exact: true }).click();
+      const field = page.getByRole('dialog').locator('textarea');
+      await field.focus();
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Tab');
+      expect(
+        await field.evaluate((node) => ({
+          keyboard: node.matches(':focus-visible'),
+          outline: getComputedStyle(node).outlineStyle,
+          width: getComputedStyle(node).outlineWidth,
+        })),
+      ).toEqual({ keyboard: true, outline: 'solid', width: '2px' });
+    } finally {
+      await page.close();
+    }
+  });
+
   for (const width of [1440, 390])
     for (const theme of ['light', 'dark'])
       it(`native select edges open the actual picker at ${width}px ${theme}`, async () => {

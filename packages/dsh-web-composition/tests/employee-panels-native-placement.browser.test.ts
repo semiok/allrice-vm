@@ -28,8 +28,11 @@ import {
   type PanelPixelScope,
 } from './employee-panels-pixel-approvals';
 import {
+  captureMemoryAvatarReference,
   comparePanelsOriginContent,
   cropPanelsOriginFrame,
+  rev2LightMemoryAvatarDifferences,
+  type CapturedPanelPngs,
 } from './employee-panels-reference-origin';
 import {
   assertPlacementAncestors,
@@ -425,6 +428,7 @@ suite(
         owner: Awaited<ReturnType<typeof nativeHost>> | undefined;
       let original: Awaited<ReturnType<typeof capture>> | undefined,
         refStart: Awaited<ReturnType<typeof capture>> | undefined;
+      let referenceWithEmployeeAvatar: CapturedPanelPngs | undefined;
       let baseline: Awaited<ReturnType<typeof capture>> | undefined,
         transform: Awaited<ReturnType<typeof capture>> | undefined,
         layout: Awaited<ReturnType<typeof capture>> | undefined,
@@ -432,17 +436,11 @@ suite(
       let valid = false,
         fiveUnreadDeliverables = false,
         wrapperIdentity: number | undefined;
-      const compareContent = (
-        a: Awaited<ReturnType<typeof capture>>,
-        b: Awaited<ReturnType<typeof capture>>,
-      ) => ({
+      const compareContent = (a: CapturedPanelPngs, b: CapturedPanelPngs) => ({
         formalElement: compareSidebarPixels(a.element, b.element),
         fullFramePanelWindow: compareSidebarPixels(a.window, b.window),
       });
-      const compare = (
-        a: Awaited<ReturnType<typeof capture>>,
-        b: Awaited<ReturnType<typeof capture>>,
-      ) => ({
+      const compare = (a: CapturedPanelPngs, b: CapturedPanelPngs) => ({
         ...compareContent(a, b),
         fullFrame: compareSidebarPixels(a.frame, b.frame),
       });
@@ -821,6 +819,13 @@ suite(
         expect(await controlBounds()).toEqual(bounds);
         original = await capture(native, 'native-original');
         refStart = await capture(reference, 'reference-start');
+        referenceWithEmployeeAvatar = await captureMemoryAvatarReference(
+          reference,
+          memory(reference),
+          refStart.value.root,
+          refStart,
+          join(out, 'employee-avatar-reference', 'reference-start'),
+        );
         expect(refStart.value.root).toEqual({ ...nativeRoot, x: 0, y: 0 });
         const repeated = await capture(native, 'native-original-repeat');
         assertCausalInvariant(original.value, repeated.value);
@@ -892,7 +897,7 @@ suite(
             differences.filter(
               (row) => !row.field.endsWith('.--dsw-corner-shape'),
             ),
-          ).toEqual([]);
+          ).toEqual(rev2LightMemoryAvatarDifferences);
           phaseRecords.push({
             phase: label,
             mode,
@@ -909,11 +914,12 @@ suite(
         );
         expect(returned!.owner).toEqual(transform!.owner);
         await save('comparisons.json', {
-          baseline: compare(refStart, baseline),
-          transform: compare(refStart, transform!),
-          layout: compare(refStart, layout!),
-          returned: compare(refStart, returned!),
+          baseline: compare(referenceWithEmployeeAvatar, baseline),
+          transform: compare(referenceWithEmployeeAvatar, transform!),
+          layout: compare(referenceWithEmployeeAvatar, layout!),
+          returned: compare(referenceWithEmployeeAvatar, returned!),
           mechanism: compare(transform!, layout!),
+          referenceCaptures: 'employee-avatar-reference/',
           note: 'Formal element and lossless saved-frame panel window remain separate. No mechanism is required to match reference; full-page background is retained.',
         });
         valid = true;
@@ -1019,11 +1025,22 @@ suite(
           failures.push(Error('Exact D PNG inventory differs'));
         }
         const values = {
-          baseline: refStart && baseline ? compare(refStart, baseline) : null,
+          baseline:
+            referenceWithEmployeeAvatar && baseline
+              ? compare(referenceWithEmployeeAvatar, baseline)
+              : null,
           transform:
-            refStart && transform ? compare(refStart, transform) : null,
-          layout: refStart && layout ? compare(refStart, layout) : null,
-          returned: refStart && returned ? compare(refStart, returned) : null,
+            referenceWithEmployeeAvatar && transform
+              ? compare(referenceWithEmployeeAvatar, transform)
+              : null,
+          layout:
+            referenceWithEmployeeAvatar && layout
+              ? compare(referenceWithEmployeeAvatar, layout)
+              : null,
+          returned:
+            referenceWithEmployeeAvatar && returned
+              ? compare(referenceWithEmployeeAvatar, returned)
+              : null,
           mechanism: transform && layout ? compare(transform, layout) : null,
         };
         const effect = classifyNativePlacementEffect(valid, values, {
@@ -1073,10 +1090,10 @@ suite(
         classifyNativePlacementEffect(
           valid,
           {
-            baseline: compare(refStart!, baseline!),
-            transform: compare(refStart!, transform!),
-            layout: compare(refStart!, layout!),
-            returned: compare(refStart!, returned!),
+            baseline: compare(referenceWithEmployeeAvatar!, baseline!),
+            transform: compare(referenceWithEmployeeAvatar!, transform!),
+            layout: compare(referenceWithEmployeeAvatar!, layout!),
+            returned: compare(referenceWithEmployeeAvatar!, returned!),
             mechanism: compare(transform!, layout!),
           },
           {
