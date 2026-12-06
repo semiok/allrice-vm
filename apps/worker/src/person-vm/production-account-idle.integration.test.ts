@@ -1861,7 +1861,9 @@ suite('production account idle ownership', () => {
         });
       }
     }
-  }, 45_000);
+    // The shared fixture runs the lock barriers and the long legacy SQL read
+    // serially. Each request still enforces its own cancellation deadline.
+  }, 70_000);
 
   it.each([undefined, 300_000, 600_000])(
     'fences idle stop (%s ms)',
