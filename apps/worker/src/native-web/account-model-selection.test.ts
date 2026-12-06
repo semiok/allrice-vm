@@ -1,19 +1,21 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
-import {
-  readDEntryAccountModelPool,
-  readDEntryAccountModelSelection,
-  withDatabaseShortRead,
-} from '@allrice/database';
+import * as database from '@allrice/database';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { readAccountModelForGuest } from './account-model-selection.js';
 import type { NativeWebModelAdapter } from './launch.js';
 
 vi.mock('@allrice/database', async (actual) => ({
-  ...(await actual<typeof import('@allrice/database')>()),
+  ...(await actual<typeof database>()),
   readDEntryAccountModelPool: vi.fn(),
   readDEntryAccountModelSelection: vi.fn(),
   withDatabaseShortRead: vi.fn(),
 }));
+
+const {
+  readDEntryAccountModelPool,
+  readDEntryAccountModelSelection,
+  withDatabaseShortRead,
+} = database;
 
 const connectionLost = Object.assign(Error('Connection closed'), {
   code: 'CONNECTION_CLOSED',

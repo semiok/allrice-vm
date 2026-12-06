@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
-  accountLegacyTurnProtocol,
+  accountTurnProtocolUnconfirmed,
+  type AccountTurnBindingPending,
   type AccountTurnDispatch,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
@@ -17,6 +18,7 @@ type Turn = {
 };
 type Preparation = Turn & { value?: AccountTurnPrep };
 type Dispatch = Turn & { configuring: boolean };
+type LegacyBinding = { binding: Binding; supportsTurnContext?: true };
 
 export function createGuestTurnContext(input: {
   lifetime: AbortSignal;
@@ -26,13 +28,20 @@ export function createGuestTurnContext(input: {
     id: string,
     active: AbortSignal,
     model?: boolean,
-  ): Promise<AccountTurnPrep | typeof accountLegacyTurnProtocol | undefined>;
+  ): Promise<
+    | AccountTurnPrep
+    | AccountTurnBindingPending
+    | typeof accountTurnProtocolUnconfirmed
+  >;
   readDispatch(
     id: string,
     active: AbortSignal,
     model?: boolean,
   ): Promise<AccountTurnDispatch | undefined>;
-  readLegacyBinding(id: string, active: AbortSignal): Promise<Binding | null>;
+  readLegacyBinding(
+    id: string,
+    active: AbortSignal,
+  ): Promise<LegacyBinding | null>;
 }) {
   const prep = new WeakMap<Assembly, Preparation>();
   const legacyTurns = new WeakMap<
@@ -65,6 +74,14 @@ export function createGuestTurnContext(input: {
     return { agent, session: agent.session, caller, active };
   }
 
+  async function readCurrentBinding(turn: Turn) {
+    const current = await input.readLegacyBinding(turn.session.id, turn.active);
+    assertTurn(turn);
+    if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    input.assertBinding(turn.agent, current.binding);
+    return current;
+  }
+
   return {
     async withPrep<T>(
       context: Assembly,
@@ -89,16 +106,26 @@ export function createGuestTurnContext(input: {
         wantsModel,
       );
       assertAssembly(turn, context);
-      const legacy = receipt === accountLegacyTurnProtocol;
-      const value = legacy ? undefined : receipt;
-      if (legacy) legacyTurns.set(signal, { agent, session: turn.session });
-      else legacyTurns.delete(signal);
-      if (value) input.assertBinding(agent, value.sessionBinding.binding);
+      const unconfirmed = receipt === accountTurnProtocolUnconfirmed;
+      const value = unconfirmed || 'status' in receipt ? undefined : receipt;
+      legacyTurns.delete(signal);
+      const current: LegacyBinding =
+        value?.sessionBinding ?? (await readCurrentBinding(turn));
+      const { binding } = current;
+      assertAssembly(turn, context);
+      if (unconfirmed) {
+        // An older Worker cannot mark a successful authenticated read-session.
+        // A generic failure alone is not a protocol negotiation.
+        if (current.supportsTurnContext)
+          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+        legacyTurns.set(signal, { agent, session: turn.session });
+      }
+      input.assertBinding(agent, binding);
       prep.set(context, { ...turn, value });
       try {
         const result = await assemble(value?.modelRoute);
         assertAssembly(turn, context);
-        if (value) input.assertBinding(agent, value.sessionBinding.binding);
+        input.assertBinding(agent, binding);
         return result;
       } finally {
         prep.delete(context);
@@ -148,9 +175,8 @@ export function createGuestTurnContext(input: {
       assertTurn(turn);
       const binding = outcome
         ? outcome.sessionBinding.binding
-        : await input.readLegacyBinding(turn.session.id, turn.active);
+        : (await readCurrentBinding(turn)).binding;
       assertTurn(turn);
-      if (!binding) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       input.assertBinding(agent, binding);
       const result = await finish(config, outcome?.modelRoute);
       assertTurn(turn);

@@ -57,6 +57,7 @@ import {
 import { createStageAAccountWorkbenchOwner } from '../d-entry/account-workbench-owner.js';
 import { createAccountHostCapabilityHandler } from '../native-web/account-host/capabilities.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
+import { accountTurnProtocolHeader } from '../native-web/account-capabilities/turn-context-wire.js';
 import { createAccountHostDocument } from '../native-web/account-host/document.js';
 import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
 import { createAccountHostLifecycle } from '../native-web/account-host/lifecycle.js';
@@ -609,6 +610,8 @@ suite('production account idle ownership', () => {
             }
             expect(reply.statusCode).toBe(status);
             expect(body).toHaveBeenCalledOnce();
+            if (command === 'read-session' && status === 200)
+              expect(reply.getHeader(accountTurnProtocolHeader)).toBe('1');
             return status === 200
               ? JSON.parse(String(body.mock.calls[0]?.[0]))
               : status;
@@ -648,6 +651,19 @@ suite('production account idle ownership', () => {
           sessionBinding: { binding: root },
           modelRoute: null,
         });
+        const saturated = vi.spyOn(accountSessions, 'currentOrigin');
+        saturated.mockRejectedValueOnce(
+          Object.assign(Error('DATABASE_SHORT_READ_POOL_BUSY'), {
+            code: '53300',
+          }),
+        );
+        try {
+          await expect(
+            guestRead('read-turn-prep', signal),
+          ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+        } finally {
+          saturated.mockRestore();
+        }
         try {
           await expect(
             guestRead(
@@ -764,6 +780,33 @@ suite('production account idle ownership', () => {
           'allrice_employee_instances',
           { key: 'id', value: root.employeeInstanceId },
         );
+        for (const command of ['read-turn-dispatch', 'read-session'] as const) {
+          await underReadLock(
+            async (blocked, release) => {
+              const reading = guestRead(command, AbortSignal.timeout(4_000));
+              const settled = vi.fn();
+              void reading.then(settled, settled);
+              try {
+                await blockedBackend(blocked, command + ' publication');
+                // The first short transaction times out before this row is
+                // released. A binding-only read must continue waiting.
+                await delay(750);
+                expect(settled).not.toHaveBeenCalled();
+                release();
+                await expect(reading).resolves.toMatchObject(
+                  command === 'read-session'
+                    ? { binding: root }
+                    : { sessionBinding: { binding: root } },
+                );
+              } finally {
+                release();
+                await reading.catch(() => {});
+              }
+            },
+            'allrice_employee_instances',
+            { key: 'id', value: root.employeeInstanceId },
+          );
+        }
         await underReadLock(
           async (blocked, release) => {
             const reading = guestRead('read-turn-dispatch', signal);
@@ -990,10 +1033,10 @@ suite('production account idle ownership', () => {
                   'read-turn-prep',
                   AbortSignal.timeout(1_000),
                   undefined,
-                  503,
+                  200,
                   true,
                 ),
-              ).resolves.toBe(503);
+              ).resolves.toEqual({ status: 'binding_pending' });
               await expect(
                 guestRead('read-session', signal, undefined, 503),
               ).resolves.toBe(503);

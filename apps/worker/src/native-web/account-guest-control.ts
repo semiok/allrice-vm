@@ -312,7 +312,7 @@ export async function apply(ctx: Context, config: Configuration) {
       readDispatch: turnReader.readDispatch,
       async readLegacyBinding(id, signal) {
         const session = await readSession(id, signal);
-        return session && !session.revoked.aborted ? session.binding : null;
+        return session && !session.revoked.aborted ? session : null;
       },
     });
   const { appendPluginRecord } = (await import(

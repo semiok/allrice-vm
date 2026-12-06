@@ -3,10 +3,12 @@ import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import { accountSelectedModelReceipt } from './model-wire.js';
 import { dEntryEmployeeSessionSchemas } from './session-binding-wire.js';
 
-export const accountLegacyTurnProtocol = Symbol('account legacy turn protocol');
-export const accountTurnPrepFallback = 'turn-prep-fallback';
+export const accountTurnProtocolUnconfirmed = Symbol(
+  'account turn protocol unconfirmed',
+);
 export const accountTurnProtocolHeader = 'x-allrice-account-turn-protocol';
 export const accountTurnBindingPending = { status: 'binding_pending' } as const;
+export type AccountTurnBindingPending = typeof accountTurnBindingPending;
 
 export function accountTurnContextCommands(z: typeof Zod) {
   const id = z.string().min(1).max(256);
@@ -34,18 +36,20 @@ export function accountTurnContextReceipts(z: typeof Zod) {
     sessionBinding,
     modelRoute: accountSelectedModelReceipt(z).nullable(),
   });
+  const prep = dispatch.extend({
+    sessionBinding: sessionBinding.extend({
+      vocational: z.array(z.string()).default([]),
+    }),
+    brandMediaGrant: accountBrandMediaGrantReceipt(z).nullable(),
+  });
+  const pending = z.strictObject({
+    status: z.literal(accountTurnBindingPending.status),
+  });
   return {
     dispatch,
-    dispatchReply: z.union([
-      dispatch,
-      z.strictObject({ status: z.literal(accountTurnBindingPending.status) }),
-    ]),
-    prep: dispatch.extend({
-      sessionBinding: sessionBinding.extend({
-        vocational: z.array(z.string()).default([]),
-      }),
-      brandMediaGrant: accountBrandMediaGrantReceipt(z).nullable(),
-    }),
+    dispatchReply: z.union([dispatch, pending]),
+    prep,
+    prepReply: z.union([prep, pending]),
   };
 }
 

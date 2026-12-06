@@ -47,7 +47,6 @@ import {
 } from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountTurnBindingPending,
-  accountTurnPrepFallback,
   accountTurnProtocolHeader,
 } from '../account-capabilities/turn-context-wire.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
@@ -73,10 +72,7 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
-import {
-  AccountTurnPrepUnavailable,
-  readAccountTurnContext,
-} from './turn-context.js';
+import { readAccountTurnContext } from './turn-context.js';
 import {
   streamAccountToolGrants,
   touchAccountToolGrants,
@@ -92,6 +88,7 @@ function sendAccountGuestWriteFrozen(response: ServerResponse) {
 }
 
 const accountReadPublicationMs = 700;
+const pendingTurnBindingPayload = JSON.stringify(accountTurnBindingPending);
 
 export function createAccountHostCapabilityHandler(
   input: AccountHostInput,
@@ -338,17 +335,18 @@ export function createAccountHostCapabilityHandler(
       body.command === 'read-turn-prep' ||
       body.command === 'read-turn-dispatch'
     ) {
-      const preparing = body.command === 'read-turn-prep';
       // Mark requests understood by this Host even when projection or
       // publication fails. No timing data or partial reply is sent.
       response.setHeader(accountTurnProtocolHeader, '1');
-      const read = async (checking: AbortSignal) => {
+      let stage: 'projection' | 'delivery' = 'projection';
+      const deliver = async (checking: AbortSignal) => {
+        stage = 'projection';
         const assertCurrent = (signal: AbortSignal) =>
           assertExact(entry, signal, true, job.jobId, { shortRead: true });
         await assertCurrent(checking);
         // Resolution permits an absent origin only when its probe blocked.
         // Egress and the exact Host still have to admit this empty receipt.
-        const projection = origin
+        const value = origin
           ? await readAccountTurnContext(
               entry,
               origin.binding,
@@ -356,51 +354,36 @@ export function createAccountHostCapabilityHandler(
               context.requestId,
               checking,
               assertCurrent,
-            ).catch((error: unknown): typeof accountTurnPrepFallback => {
-              if (preparing && error instanceof AccountTurnPrepUnavailable)
-                return accountTurnPrepFallback;
-              throw error;
-            })
-          : preparing
-            ? accountTurnPrepFallback
-            : accountTurnBindingPending;
-        return projection;
-      };
-      const value = await withLinkedAbortSignal(
-        [active, entry.stop.signal],
-        read,
-      ).catch((error: unknown) => {
-        logGuestReadFailure('projection', error, active);
-        throw guestReadFailure(error);
-      });
-      const granted = Boolean(
-        value && typeof value === 'object' && !('status' in value),
-      );
-      const payload =
-        value && typeof value === 'object' ? JSON.stringify(value) : '';
-      await publishAccountRead(
-        request,
-        active,
-        granted ? origin?.binding : undefined,
-        () => {
-          const headers = {
-            'content-type': 'application/json',
-            'cache-control': 'no-store',
-          };
-          if (!value || value === accountTurnPrepFallback) {
+            )
+          : accountTurnBindingPending;
+        const granted = !('status' in value);
+        const payload = JSON.stringify(value);
+        stage = 'delivery';
+        await publishAccountRead(
+          request,
+          checking,
+          granted ? origin?.binding : undefined,
+          (frozen) => {
+            if (granted && !frozen) touchAccountToolGrants(entry, id);
             response
-              .writeHead(503, {
-                ...headers,
-                'x-allrice-account-retry': accountTurnPrepFallback,
+              .writeHead(200, {
+                'content-type': 'application/json',
+                'cache-control': 'no-store',
               })
-              .end();
-            return;
-          }
-          if (granted) touchAccountToolGrants(entry, id);
-          response.writeHead(200, headers).end(payload);
-        },
+              .end(frozen ? pendingTurnBindingPayload : payload);
+          },
+          !body.args.model,
+        );
+      };
+      // A pure binding read can retry under bounded short transactions.
+      // Model decisions keep a single attempt at publication after selection.
+      await (
+        body.args.model
+          ? withLinkedAbortSignal([active, entry.stop.signal], deliver)
+          : readWithCurrentHost(active, deliver)
       ).catch((error: unknown) => {
-        logGuestReadFailure('delivery', error, active);
+        if (response.headersSent) return;
+        logGuestReadFailure(stage, error, active);
         throw guestReadFailure(error);
       });
       return;
@@ -409,13 +392,13 @@ export function createAccountHostCapabilityHandler(
       if (!origin) throw denied();
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
       let projectionFailure: unknown;
-      const projection = await readWithCurrentHost(active, async (checking) => {
+      await readWithCurrentHost(active, async (checking) => {
         stage = 'exact-host';
         await assertExact(entry, checking, true, job.jobId, {
           shortRead: true,
         });
         stage = 'projection';
-        const result = await readAccountGuestSession({
+        const projection = await readAccountGuestSession({
           session: origin.binding,
           request: body.args,
           adapter: entry.adapter,
@@ -426,28 +409,30 @@ export function createAccountHostCapabilityHandler(
           if (error !== checking.reason) projectionFailure = error;
           throw error;
         });
-        return result;
+        const payload = projection && JSON.stringify(projection);
+        stage = 'delivery';
+        await publishAccountRead(
+          request,
+          checking,
+          projection ? origin.binding : undefined,
+          (frozen) => {
+            if (frozen || !projection)
+              return sendAccountGuestWriteFrozen(response);
+            touchAccountToolGrants(entry, id);
+            response
+              .writeHead(200, {
+                'content-type': 'application/json',
+                [accountTurnProtocolHeader]: '1',
+              })
+              .end(payload);
+          },
+          true,
+        );
       }).catch((error: unknown) => {
+        if (response.headersSent) return;
         if (projectionFailure !== undefined && projectionFailure !== error)
           logGuestReadFailure('projection', projectionFailure, active);
         logGuestReadFailure(stage, error, active);
-        throw guestReadFailure(error);
-      });
-      const payload = projection && JSON.stringify(projection);
-      await publishAccountRead(
-        request,
-        active,
-        projection ? origin.binding : undefined,
-        (frozen) => {
-          if (frozen || !projection)
-            return sendAccountGuestWriteFrozen(response);
-          touchAccountToolGrants(entry, id);
-          response.writeHead(200, { 'content-type': 'application/json' });
-          response.end(payload);
-        },
-        true,
-      ).catch((error: unknown) => {
-        logGuestReadFailure('delivery', error, active);
         throw guestReadFailure(error);
       });
       return;

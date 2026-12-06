@@ -5,7 +5,6 @@ import {
   withDatabaseShortRead,
 } from '@allrice/database';
 import { withLinkedAbortSignal } from '@allrice/person-vm';
-import { accountAuthorityTemporarilyUnavailable } from '../../person-vm/model-authorization/authority-read.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
 import { accountTurnBindingPending } from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
@@ -23,12 +22,6 @@ export type AccountTurnContextCommand = Extract<
   AccountHostReverseCommand,
   { command: 'read-turn-prep' | 'read-turn-dispatch' }
 >;
-
-export class AccountTurnPrepUnavailable extends Error {
-  constructor(cause: unknown) {
-    super('D_ENTRY_ACCOUNT_TURN_PREP_UNAVAILABLE', { cause });
-  }
-}
 
 export const accountTurnBindingBlocked = Symbol('account turn binding blocked');
 
@@ -139,22 +132,9 @@ export function readAccountTurnContext(
     async (active) => {
       const adapter = entry.adapter;
       const readBinding = turnBindingRead(binding, requestId);
-      const sessionBinding = await probeAccountTurnBinding(
-        active,
-        readBinding,
-      ).catch((error: unknown) => {
-        active.throwIfAborted();
-        if (
-          body.command === 'read-turn-prep' &&
-          accountAuthorityTemporarilyUnavailable(error)
-        )
-          throw new AccountTurnPrepUnavailable(error);
-        throw error;
-      });
+      const sessionBinding = await probeAccountTurnBinding(active, readBinding);
       if (sessionBinding === accountTurnBindingBlocked)
-        return body.command === 'read-turn-prep'
-          ? null
-          : accountTurnBindingPending;
+        return accountTurnBindingPending;
 
       const verifyBeforeModelRetry = async (signal: AbortSignal) => {
         await verifyModelRetry(signal);

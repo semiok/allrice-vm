@@ -4,8 +4,10 @@ import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createGuestTurnContext } from './turn-context.js';
 import {
-  accountLegacyTurnProtocol,
+  accountTurnBindingPending,
   accountTurnContextReceipts,
+  accountTurnProtocolUnconfirmed,
+  type AccountTurnBindingPending,
   type AccountTurnDispatch,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
@@ -53,7 +55,14 @@ function fixture() {
     modelRoute: { ...value.modelRoute!, model: 'changed' },
   });
   const readPrep = vi.fn<
-    (id: string, signal: AbortSignal) => Promise<AccountTurnPrep | undefined>
+    (
+      id: string,
+      signal: AbortSignal,
+    ) => Promise<
+      | AccountTurnPrep
+      | AccountTurnBindingPending
+      | typeof accountTurnProtocolUnconfirmed
+    >
   >(async () => value);
   const readDispatch = vi.fn<
     (
@@ -61,7 +70,10 @@ function fixture() {
       signal: AbortSignal,
     ) => Promise<AccountTurnDispatch | undefined>
   >(async () => dispatchValue);
-  const readLegacyBinding = vi.fn(async () => value.sessionBinding.binding);
+  const readLegacyBinding = vi.fn(async () => ({
+    binding: value.sessionBinding.binding,
+    supportsTurnContext: true as const,
+  }));
   const authority = createGuestTurnContext({
     lifetime: lifetime.signal,
     eligible: (subject) => subject === agent,
@@ -264,7 +276,14 @@ it('waits for a pending A2 binding before handing off to the separate model read
     f.readLegacyBinding.mockImplementationOnce(
       () =>
         new Promise((resolve) =>
-          setTimeout(() => resolve(f.value.sessionBinding.binding), 5_000),
+          setTimeout(
+            () =>
+              resolve({
+                binding: f.value.sessionBinding.binding,
+                supportsTurnContext: true,
+              }),
+            5_000,
+          ),
         ),
     );
     const pending = f.authority.withDispatch(
@@ -297,21 +316,42 @@ it('waits for a pending A2 binding before handing off to the separate model read
   expect(finish).not.toHaveBeenCalled();
 });
 
-it('uses the independent assembly reads if the prep has no optional projection', async () => {
+it('waits for pending prep before starting the independent model selection', async () => {
   const f = fixture();
-  f.readPrep.mockResolvedValueOnce(undefined);
-  await f.authority.withPrep(f.context, async (route) => {
-    expect(route).toBeUndefined();
-    expect(f.authority.prepFor(f.context)).toBeUndefined();
-  });
-  expect(f.readPrep).toHaveBeenCalledOnce();
+  const assemble = vi.fn();
+  vi.useFakeTimers();
+  try {
+    f.readPrep.mockResolvedValueOnce(accountTurnBindingPending);
+    f.readLegacyBinding.mockImplementationOnce(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                binding: f.value.sessionBinding.binding,
+                supportsTurnContext: true,
+              }),
+            5_000,
+          ),
+        ),
+    );
+    const prepared = f.authority.withPrep(f.context, assemble);
+    await vi.advanceTimersByTimeAsync(3_001);
+    expect(f.readLegacyBinding).toHaveBeenCalledOnce();
+    expect(assemble).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_999);
+    await prepared;
+    expect(assemble).toHaveBeenCalledExactlyOnceWith(undefined);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('links the old assembly reads to the same model owner after fallback', async () => {
   const f = fixture();
   const owner = new AbortController();
   const reason = Error('old assembly read retired');
-  f.readPrep.mockResolvedValueOnce(undefined);
+  f.readPrep.mockResolvedValueOnce(accountTurnBindingPending);
   await expect(
     f.authority.withPrep(
       f.context,
@@ -351,15 +391,14 @@ it('limits an older Worker observation to the root that made it', async () => {
   const other = { session: { id: 'other' } } as Agent;
   const otherSignal = new AbortController().signal;
   const legacy = vi.fn(async () => ({
-    ...f.value.sessionBinding.binding,
-    nativeSessionId: 'other',
+    binding: { ...f.value.sessionBinding.binding, nativeSessionId: 'other' },
   }));
   const authority = createGuestTurnContext({
     lifetime: f.lifetime.signal,
     eligible: () => true,
     assertBinding: vi.fn(),
     readPrep: async (id) =>
-      id === 'other' ? accountLegacyTurnProtocol : f.value,
+      id === 'other' ? accountTurnProtocolUnconfirmed : f.value,
     readDispatch: f.readDispatch,
     readLegacyBinding: legacy,
   });
@@ -375,4 +414,22 @@ it('limits an older Worker observation to the root that made it', async () => {
   await authority.withDispatch(other, otherSignal, configure, finish);
   expect(f.readDispatch).toHaveBeenCalledOnce();
   expect(legacy).toHaveBeenCalledWith('other', expect.any(AbortSignal));
+});
+
+it('keeps the fast protocol after an ambiguous error from a current Host', async () => {
+  const f = fixture();
+  f.readPrep.mockResolvedValueOnce(accountTurnProtocolUnconfirmed);
+  const assemble = vi.fn();
+  await expect(f.authority.withPrep(f.context, assemble)).rejects.toThrow(
+    'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+  );
+  expect(f.readLegacyBinding).toHaveBeenCalledOnce();
+  expect(assemble).not.toHaveBeenCalled();
+  await f.authority.withDispatch(
+    f.agent,
+    f.turn.signal,
+    async () => '',
+    vi.fn(),
+  );
+  expect(f.readDispatch).toHaveBeenCalledOnce();
 });

@@ -254,6 +254,8 @@ export function createAccountHostReverseService(
           return new EgressError('DENIED');
         }
         function guestReadFailure(error: unknown) {
+          if (turnRead && accountVmShortReadPoolBusy(error))
+            return new EgressError('LIMIT_EXCEEDED');
           if (
             (error instanceof PersonVmError &&
               error.code === 'AUTHORIZATION_DENIED') ||

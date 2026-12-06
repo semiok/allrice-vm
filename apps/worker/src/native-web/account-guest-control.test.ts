@@ -41,10 +41,10 @@ import {
 import { accountModelAdapterForGuest } from './account-model-selection.js';
 import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
 import {
-  accountLegacyTurnProtocol,
   accountTurnBindingPending,
   accountTurnContextCommands,
   accountTurnProtocolHeader,
+  accountTurnProtocolUnconfirmed,
 } from './account-capabilities/turn-context-wire.js';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import type { NativeWebModelAdapter } from './launch.js';
@@ -384,7 +384,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   }
 });
 
-it('falls back only on an explicit pre-selection prep response', async () => {
+it('uses the explicit pending receipt before selecting a model in prep', async () => {
   const reader = createAccountGuestTurnReader(accountReverse, z);
   const signal = new AbortController().signal;
   const send = vi.spyOn(globalThis, 'fetch');
@@ -400,15 +400,10 @@ it('falls back only on an explicit pre-selection prep response', async () => {
     );
     expect(send).toHaveBeenCalledOnce();
 
-    send.mockResolvedValueOnce(
-      new Response(null, {
-        status: 503,
-        headers: { 'x-allrice-account-retry': 'turn-prep-fallback' },
-      }),
+    send.mockResolvedValueOnce(Response.json(accountTurnBindingPending));
+    await expect(reader.readPrep('session', signal, true)).resolves.toEqual(
+      accountTurnBindingPending,
     );
-    await expect(
-      reader.readPrep('session', signal, true),
-    ).resolves.toBeUndefined();
     expect(send).toHaveBeenCalledTimes(2);
 
     send.mockResolvedValueOnce(new Response(null, { status: 403 }));
@@ -573,7 +568,7 @@ it.each(['headers', 'body'])(
   },
 );
 
-it('identifies an older Worker during prep without retrying a dynamic dispatch failure', async () => {
+it('distinguishes a possible old Worker from overload without replaying dispatch', async () => {
   const send = vi.spyOn(globalThis, 'fetch');
   const signal = new AbortController().signal;
   const reader = createAccountGuestTurnReader(
@@ -581,9 +576,11 @@ it('identifies an older Worker during prep without retrying a dynamic dispatch f
     z,
   );
   try {
-    send.mockResolvedValueOnce(new Response(null, { status: 502 }));
+    send.mockResolvedValueOnce(
+      Response.json({ code: 'UNAVAILABLE' }, { status: 502 }),
+    );
     await expect(reader.readPrep('session', signal, true)).resolves.toBe(
-      accountLegacyTurnProtocol,
+      accountTurnProtocolUnconfirmed,
     );
     expect(send).toHaveBeenCalledOnce();
     send.mockResolvedValueOnce(
@@ -596,11 +593,17 @@ it('identifies an older Worker during prep without retrying a dynamic dispatch f
       'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
     expect(send).toHaveBeenCalledTimes(2);
+    send.mockResolvedValueOnce(
+      Response.json({ code: 'LIMIT_EXCEEDED' }, { status: 502 }),
+    );
+    await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+    );
     send.mockResolvedValueOnce(new Response(null, { status: 502 }));
     await expect(reader.readDispatch('session', signal)).rejects.toThrow(
       'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
     );
-    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledTimes(4);
   } finally {
     send.mockRestore();
   }

@@ -25,10 +25,10 @@ import { nativeDelegationIssuer } from './native-proof.js';
 import { accountModelReadTimeoutMs } from './model-wire.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import {
-  accountLegacyTurnProtocol,
   accountTurnContextReceipts,
-  accountTurnPrepFallback,
   accountTurnProtocolHeader,
+  accountTurnProtocolUnconfirmed,
+  type AccountTurnBindingPending,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
 import {
@@ -125,18 +125,15 @@ export function createAccountGuestTurnReader(
       if (performance.now() >= expiresAt) throw timeout;
       return postAccountGuestControl(config, command, args, active);
     };
+    let response: Response | undefined;
     try {
-      const response = await send().catch((error: unknown) => {
+      response = await send().catch((error: unknown) => {
         if (!accountGuestConnectRefused(error)) throw error;
         // Only a failed TCP connect proves no request could have reached Host.
         return send();
       });
       active.throwIfAborted();
-      if (performance.now() >= expiresAt) {
-        await response.body?.cancel().catch(() => {});
-        throw timeout;
-      }
-      if (!response.ok) await response.body?.cancel().catch(() => {});
+      if (performance.now() >= expiresAt) throw timeout;
       const value = await decode(response);
       active.throwIfAborted();
       if (performance.now() >= expiresAt) throw timeout;
@@ -146,6 +143,8 @@ export function createAccountGuestTurnReader(
       throw error;
     } finally {
       clearTimeout(timer);
+      if (response?.body && !response.bodyUsed)
+        await response.body.cancel().catch(() => {});
     }
   }
 
@@ -158,24 +157,29 @@ export function createAccountGuestTurnReader(
     ) {
       const model = config.modelSelection === true && select;
       return read<
-        AccountTurnPrep | typeof accountLegacyTurnProtocol | undefined
+        | AccountTurnPrep
+        | AccountTurnBindingPending
+        | typeof accountTurnProtocolUnconfirmed
       >(
         'read-turn-prep',
         { id, brandMedia, model },
         caller,
         async (response) => {
-          if (response.ok) return receipts.prep.parse(await response.json());
+          if (response.ok)
+            return receipts.prepReply.parse(await response.json());
           if (
             response.status === 502 &&
             !response.headers.has(accountTurnProtocolHeader)
-          )
-            return accountLegacyTurnProtocol;
-          if (
-            response.status === 503 &&
-            response.headers.get('x-allrice-account-retry') ===
-              accountTurnPrepFallback
-          )
-            return undefined;
+          ) {
+            const failure: unknown = await response.json().catch(() => null);
+            if (
+              failure &&
+              typeof failure === 'object' &&
+              'code' in failure &&
+              failure.code === 'UNAVAILABLE'
+            )
+              return accountTurnProtocolUnconfirmed;
+          }
           throwAccountTurnReadFailure(response);
         },
       );
@@ -550,7 +554,15 @@ export async function readAccountGuestSessionBinding(
           )
         )
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        return { binding, peerEmployeeIds, revoked, tools };
+        return {
+          binding,
+          peerEmployeeIds,
+          revoked,
+          tools,
+          ...(response.headers.get(accountTurnProtocolHeader) === '1' && {
+            supportsTurnContext: true as const,
+          }),
+        };
       } catch (error) {
         active.signal.throwIfAborted();
         if (retried || !accountGuestReadTransportFailed(error)) throw error;
