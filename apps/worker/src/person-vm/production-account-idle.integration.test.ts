@@ -1008,14 +1008,18 @@ suite('production account idle ownership', () => {
           );
           void reading.catch(() => {});
           try {
-            await vi.waitFor(() => expect(vocation).toHaveBeenCalledOnce(), {
-              timeout: 500,
-            });
+            await vi.waitFor(
+              () => expect(readyCatalog).toHaveBeenCalledOnce(),
+              {
+                timeout: 500,
+              },
+            );
             releaseBrand.resolve();
             await expect(reading).resolves.toMatchObject({
               sessionBinding: { binding: root, vocational: ['skill.author'] },
               brandMediaGrant: { grant: null },
             });
+            expect(vocation).toHaveBeenCalledOnce();
           } finally {
             releaseBrand.resolve();
             await reading.catch(() => {});
