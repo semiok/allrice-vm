@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import {
   batches,
@@ -50,7 +53,13 @@ import {
   traceSummary,
 } from './trace-report.ts';
 import type { WireEvent } from './trace-report.ts';
-import { a4WriterSource } from './trace-probe.mjs';
+import {
+  a4WriterSource,
+  firstWriteSource,
+  guestReferenceSource,
+  guestSource,
+  workerTraceHooks,
+} from './trace-probe.mjs';
 
 const args = [
   '--person-vm-template',
@@ -60,6 +69,119 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+describe('B0 anchors against the built workspace', () => {
+  const checkout = new URL('../../', import.meta.url);
+  const common = [
+    'apps/worker/dist/index.js',
+    'apps/worker/dist/person-vm/native-model-turn/execution.js',
+    'apps/worker/dist/person-vm/production-host.js',
+    'apps/worker/dist/native-web/launch.js',
+    'apps/worker/dist/native-web/account-host/tasks.js',
+    'apps/worker/dist/native-web/account-task-runtime.js',
+    'apps/worker/dist/native-web/employee-task-queue.js',
+    'apps/worker/dist/native-web/account-host-supervisor.js',
+    'packages/person-vm/dist/person-vm.js',
+    'packages/model-gateway/dist/turn/execute.js',
+    'packages/model-gateway/dist/turn/wire.js',
+    'packages/model-gateway/dist/transport.js',
+    'packages/model-gateway/dist/owned-transport.js',
+    'packages/egress-gateway/dist/gateway.js',
+  ];
+  const heavyOnly = [
+    'packages/person-vm/dist/postgres-short-read.js',
+    'apps/worker/dist/native-web/account-host/native.js',
+    'packages/database/dist/core/notification-client.js',
+    'packages/database/node_modules/postgres/src/index.js',
+    'packages/database/node_modules/postgres/src/connection.js',
+  ];
+  const checkModule = (source: string) =>
+    execFileSync(process.execPath, ['--input-type=module', '--check'], {
+      input: source,
+    });
+
+  describe.each(['light', 'heavy'])('%s', (probe) => {
+    it.each([...common, ...heavyOnly])('%s', (path) => {
+      const file = realpathSync(new URL(path, checkout));
+      const source = readFileSync(file, 'utf8');
+      const hooks = workerTraceHooks(fileURLToPath(checkout), probe);
+      const loaded = hooks.load(pathToFileURL(file).href, {}, () => ({
+        source,
+      }));
+      if (probe === 'light' && heavyOnly.includes(path)) {
+        expect(loaded.source).toBe(source);
+      } else {
+        expect(loaded.source).not.toBe(source);
+        checkModule(loaded.source);
+      }
+    });
+  });
+
+  it.each([
+    { proof: 'reused', observedDispatch: true },
+    { proof: 'renewed', observedDispatch: false },
+  ])(
+    'starts first-write attribution with $proof delivery proof',
+    async ({ observedDispatch }) => {
+      const source = readFileSync(
+        new URL('packages/model-gateway/dist/transport.js', checkout),
+        'utf8',
+      );
+      const rewritten = firstWriteSource(source);
+      const begin = rewritten.indexOf(
+        'for (let retried = false;; retried = true) {',
+      );
+      const end = rewritten.indexOf('if (!wire.wroteBody)', begin);
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(end).toBeGreaterThan(begin);
+      const events: string[] = [];
+      await runInNewContext(
+        '(async () => { let benchFirstWrite; ' +
+          rewritten.slice(begin, end) +
+          ' })()',
+        {
+          wireSignal: new AbortController().signal,
+          retryBudget: undefined,
+          retriedWire: false,
+          observedDispatch,
+          options: {
+            canDispatchModel: () => true,
+            observeModelDelivery: async () => {
+              events.push('observe');
+            },
+          },
+          waitForWire: (proof: Promise<void>) => proof,
+          dispatchFirst: async () => {
+            events.push('dispatch');
+          },
+          benchWire: {},
+          [Symbol.for('allrice.bench-42.trace')]: {
+            firstWriteStart: () => events.push('start'),
+          },
+        },
+      );
+      expect(events).toEqual(
+        observedDispatch
+          ? ['start', 'dispatch']
+          : ['start', 'observe', 'dispatch'],
+      );
+    },
+  );
+
+  it('rewrites the Guest adapter and native owner that the launcher stages', () => {
+    const runId = 'a'.repeat(32);
+    const adapter = readFileSync(
+      new URL('packages/model-gateway/dist/dsh-provider.js', checkout),
+      'utf8',
+    );
+    const owner = readFileSync(
+      new URL('apps/worker/dist/guest-native-web-owner.mjs', checkout),
+      'utf8',
+    );
+    checkModule(guestSource(adapter, runId));
+    checkModule(guestReferenceSource(owner, runId));
+  });
+});
 
 it('attributes shutdown to the exact refusal and leaves interrupted probes unconfirmed', () => {
   const runId = 'a'.repeat(32);

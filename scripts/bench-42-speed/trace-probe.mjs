@@ -37,8 +37,10 @@ export function replaceObservation(source, anchor, replacement, label) {
 
 export function firstWriteSource(source) {
   const send = 'sending = send({ ...dispatchInit, signal: connecting, body });';
-  const observe =
-    'const observed = options.observeModelDelivery?.(wireSignal);';
+  const authorize =
+    /for \(let retried = false;\s*;\s*retried = true\) \{\s+wireSignal\.throwIfAborted\(\);\s+retryBudget\?\.assertCurrent\(\);/u.exec(
+      source,
+    )?.[0];
   const allow = 'bodyController.enqueue(first);';
   const accepted =
     /if \(!wire\.wroteBody\)\s+throw new ModelGatewayError\('AUTHORIZATION_DENIED'\);\s+dispatched = true;/u.exec(
@@ -60,7 +62,14 @@ export function firstWriteSource(source) {
     /catch \(error\) \{\s+stopWire.abort\(error\);\s+releaseBody\(\);/u.exec(
       source,
     )?.[0];
-  if (!accepted || !socketProof || !proofFailure || !retry || !fail)
+  if (
+    !authorize ||
+    !accepted ||
+    !socketProof ||
+    !proofFailure ||
+    !retry ||
+    !fail
+  )
     throw Error('BENCH_TRACE_ANCHOR_CHANGED first-write');
   for (const [anchor, replacement, label] of [
     ['let sending;', 'let sending;\nlet benchFirstWrite;', 'scope'],
@@ -76,8 +85,8 @@ export function firstWriteSource(source) {
       'send',
     ],
     [
-      observe,
-      'benchFirstWrite = ' + use + '.firstWriteStart(benchWire);\n' + observe,
+      authorize,
+      authorize + '\nbenchFirstWrite = ' + use + '.firstWriteStart(benchWire);',
       'start',
     ],
     [allow, use + '.firstWriteRelease(benchFirstWrite);\n' + allow, 'release'],
@@ -355,8 +364,14 @@ export function vmShutdownSource(source) {
       ');',
     'shutdown-admission-transaction',
   );
+  const bindingReads = [
+    'this.readPhysicalStopSnapshot(binding.personId, signal)',
+    'this.options.store.read(binding.personId)',
+  ].filter((call) => method.includes('await ' + call));
+  if (bindingReads.length !== 1)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED shutdown-vm-binding');
   for (const [call, step] of [
-    ['this.options.store.read(binding.personId)', 'vm-binding'],
+    [bindingReads[0], 'vm-binding'],
     ['this.options.native.status(binding, signal)', 'vm-native-status'],
     ['store.idleStopReceipt(binding)', 'vm-idle-stop-receipt'],
     ['store.hasUnjoinedIdleStop(binding)', 'vm-unjoined-idle-stop'],
@@ -1284,6 +1299,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   });
   record('worker.trace_started', { probe });
   globalThis[symbol] = {
+    guestReferenceSource: (source) => guestReferenceSource(source, runId),
+    guestSource: (file) =>
+      file.path.endsWith('/model-gateway/dsh-provider.js')
+        ? { ...file, contents: guestSource(file.contents, runId) }
+        : file,
     wire(event) {
       writer.record(
         {
@@ -1841,6 +1861,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       );
     },
   };
+  registerHooks(workerTraceHooks(checkout, probe));
+  return writer;
+}
+
+export function workerTraceHooks(checkout, probe) {
   const worker = pathToFileURL(join(checkout, 'apps/worker/dist/')).href;
   const workerEntry = worker + 'index.js';
   const execution = worker + 'person-vm/native-model-turn/execution.js';
@@ -1868,7 +1893,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     join(checkout, 'packages/egress-gateway/dist/gateway.js'),
   ).href;
   const modules = pathToFileURL(join(checkout, 'node_modules/.pnpm/')).href;
-  registerHooks({
+  return {
     load(url, context, next) {
       const result = next(url, context);
       const pg =
@@ -1953,12 +1978,6 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         const anchor = '...modelFiles,';
         const ownerFile =
           '{ path: plugin, contents: ownerSource, mode: 0o600 },';
-        globalThis[symbol].guestReferenceSource = (source) =>
-          guestReferenceSource(source, runId);
-        globalThis[symbol].guestSource = (file) =>
-          file.path.endsWith('/model-gateway/dsh-provider.js')
-            ? { ...file, contents: guestSource(file.contents, runId) }
-            : file;
         source = replaceObservation(
           source,
           anchor,
@@ -1976,6 +1995,5 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       } else source = postgresSource(source, url.endsWith('/connection.js'));
       return { ...result, source };
     },
-  });
-  return writer;
+  };
 }
