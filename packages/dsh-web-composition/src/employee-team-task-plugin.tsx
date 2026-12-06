@@ -180,12 +180,7 @@ function useManagedPlugin(
           if (lifetime.aborted || revision !== authority.current) return;
           observe(next);
           setReading(false);
-          // r1-exempt(display): a fresh authoritative read resolves these messages.
-          setError((previous) =>
-            previous === loadError || previous === uncertainWriteMessage
-              ? ''
-              : previous,
-          );
+          setError('');
         },
         (cause: unknown) => {
           if (lifetime.aborted || revision !== authority.current) return;
