@@ -858,6 +858,10 @@ export function managedLegEvidence(
     worker.filter((row) => row.stage === 'worker.native_call_bound'),
     (row) => row.nativeCallKey,
   );
+  const recipients = index(
+    worker.filter((row) => row.stage === 'worker.reference_selected'),
+    (row) => row.referenceAttemptKey,
+  );
   return guest
     .filter((row) => row.stage === 'guest.managed_adoption')
     .map((row) => {
@@ -881,6 +885,17 @@ export function managedLegEvidence(
           call.sessionKey === row.sessionKey &&
           call.referenceAttemptKey !== undefined &&
           call.referenceAttemptKey === bound[0]?.referenceAttemptKey &&
+          call.referenceKey === row.referenceKey &&
+          call.workerPid === bound[0]?.workerPid,
+      );
+      const referenceAttemptKey =
+        nativeBound.length === 1
+          ? nativeBound[0]?.referenceAttemptKey
+          : undefined;
+      const selected = recipients(referenceAttemptKey).filter(
+        (call) =>
+          call.referenceKey === row.referenceKey &&
+          call.sessionKey === row.sessionKey &&
           call.workerPid === bound[0]?.workerPid,
       );
       return {
@@ -889,6 +904,9 @@ export function managedLegEvidence(
         managed: bound.length,
         nativeBound: nativeBound.length,
         nativeCallKey,
+        referenceAttemptKey,
+        recipientKey:
+          selected.length === 1 ? selected[0]?.referenceRequestKey : undefined,
         firstWrites: written.length,
       };
     });
@@ -927,6 +945,8 @@ export function verifyManagedLegs(
   );
   const claimedCalls = new Set<string>();
   const claimedReferences = new Set<string>();
+  const claimedAttempts = new Set<string>();
+  const claimedRecipients = new Set<string>();
   const failures: string[] = [];
   let verified = 0;
   for (const trace of planned) {
@@ -948,7 +968,7 @@ export function verifyManagedLegs(
       ) ||
       new Set(
         rows.map((leg) =>
-          JSON.stringify([leg.scopeKey, leg.turn, leg.sequence]),
+          JSON.stringify([leg.scopeKey, leg.turnKey, leg.turn, leg.sequence]),
         ),
       ).size !== 1
     ) {
@@ -960,6 +980,8 @@ export function verifyManagedLegs(
       const [leg, repeated] = byStep(step);
       if (
         !leg?.nativeCallKey ||
+        !leg.referenceAttemptKey ||
+        !leg.recipientKey ||
         repeated ||
         leg.staged !== 1 ||
         leg.managed !== 1 ||
@@ -967,11 +989,15 @@ export function verifyManagedLegs(
         leg.firstWrites !== 1 ||
         claimedCalls.has(leg.nativeCallKey) ||
         claimedReferences.has(leg.referenceKey) ||
+        claimedAttempts.has(leg.referenceAttemptKey) ||
+        claimedRecipients.has(leg.recipientKey) ||
         bodies.filter((event) => event.nativeCallKey === leg.nativeCallKey)
           .length !== 1 ||
         guestFetch(leg.referenceKey).length !== 1 ||
         workerFetch(leg.referenceKey).filter(
-          (event) => event.sessionKey === sample.sessionKey,
+          (event) =>
+            event.sessionKey === sample.sessionKey &&
+            event.nativeCallKey === leg.nativeCallKey,
         ).length !== 1
       ) {
         failures.push(trace);
@@ -979,11 +1005,34 @@ export function verifyManagedLegs(
       }
       claimedCalls.add(leg.nativeCallKey);
       claimedReferences.add(leg.referenceKey);
+      claimedAttempts.add(leg.referenceAttemptKey);
+      claimedRecipients.add(leg.recipientKey);
       verified++;
     }
   }
   const expected = planned.length * stepsPerTurn;
-  const orphaned = legs.length !== verified || writes.length !== verified;
+  const requests = new Set(
+    samples
+      .filter((sample) => sample.engine === 'allrice')
+      .map((sample) => sample.requestKey)
+      .filter((id) => id !== undefined),
+  );
+  const nativeBinds = worker.filter(
+    (event) =>
+      event.stage === 'worker.native_call_bound' &&
+      event.requestKey &&
+      requests.has(event.requestKey),
+  );
+  const issued = worker.filter(
+    (event) =>
+      event.stage === 'worker.reference_issued' &&
+      event.modelProtocol === 'managed',
+  );
+  const orphaned =
+    legs.length !== verified ||
+    writes.length !== verified ||
+    nativeBinds.length !== verified ||
+    issued.length !== verified;
   return {
     expected,
     verified,

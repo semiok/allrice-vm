@@ -154,6 +154,7 @@ export function createAccountGuestTurnReader(
       caller: AbortSignal,
       brandMedia: boolean,
       select = true,
+      picker?: true,
     ) {
       const model = config.modelSelection === true && select;
       return read<
@@ -162,7 +163,7 @@ export function createAccountGuestTurnReader(
         | typeof accountTurnProtocolUnconfirmed
       >(
         'read-turn-prep',
-        { id, brandMedia, model },
+        { id, brandMedia, model, ...(picker && { picker }) },
         caller,
         async (response) => {
           if (response.ok)

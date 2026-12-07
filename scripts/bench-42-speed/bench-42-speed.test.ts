@@ -115,83 +115,122 @@ it('counts a native tool event once across a reconnect snapshot', () => {
   expect(observeNativeFollowEvent(follow, { ...call, seq: 19 })).toBe('new');
 });
 
-it('joins a managed handle issuance and an actual first write to the v2 stage', () => {
-  const requestKey = '1'.repeat(24);
-  const sessionKey = '2'.repeat(24);
+it('nails each planned step to one native occurrence, recipient, and first write', () => {
+  const identity = { requestKey: '1'.repeat(24), sessionKey: '2'.repeat(24) };
   const scopeKey = '3'.repeat(24);
-  const referenceKey = '4'.repeat(24);
-  const nativeCallKey = '5'.repeat(24);
-  const referenceAttemptKey = '7'.repeat(24);
-  const identity = { requestKey, sessionKey };
+  const turnKey = '4'.repeat(24);
   const sample = { ...run('allrice', 1, 10), ...identity };
-  const guest = [
-    {
-      stage: 'guest.managed_adoption' as const,
+  const stage = {
+    ...identity,
+    workerPid: 1,
+    atMonoMs: 1,
+    stage: 'worker.turn_preparation',
+    claimKey: scopeKey,
+    kind: 'v2',
+    ok: true,
+  };
+  const step = (index: number) => {
+    const referenceKey = String(10 + index).repeat(12);
+    const nativeCallKey = String(20 + index).repeat(12);
+    const referenceAttemptKey = String(30 + index).repeat(12);
+    const referenceRequestKey = String(40 + index).repeat(12);
+    const worker = {
+      ...identity,
+      referenceKey,
+      nativeCallKey,
+      referenceAttemptKey,
+      workerPid: 1,
+      atMonoMs: 10 + index,
+    };
+    const adoption = {
       ...identity,
       referenceKey,
       scopeKey,
-      turnKey: '6'.repeat(24),
-      step: 1,
+      turnKey,
+      step: index,
       turn: 1,
       sequence: 2,
-      atGuestMonoMs: 10,
-    },
-    { stage: 'guest.stream_fetch' as const, referenceKey, atGuestMonoMs: 11 },
-  ];
-  const worker = {
-    workerPid: 1,
-    atMonoMs: 10,
-    referenceAttemptKey,
-    ...identity,
+      atGuestMonoMs: 10 + index,
+      stage: 'guest.managed_adoption' as const,
+    };
+    return {
+      adoption,
+      guest: [
+        adoption,
+        {
+          stage: 'guest.stream_fetch' as const,
+          referenceKey,
+          atGuestMonoMs: 12 + index,
+        },
+      ],
+      events: [
+        { ...worker, stage: 'worker.reference_selected', referenceRequestKey },
+        { ...worker, stage: 'worker.native_call_bound' },
+        {
+          ...worker,
+          stage: 'worker.reference_issued',
+          modelProtocol: 'managed' as const,
+        },
+        { ...worker, stage: 'worker.stream_fetch' },
+      ],
+      write: {
+        engine: 'allrice' as const,
+        stage: 'provider.first_body_write',
+        nativeCallKey,
+        trace: sample.trace,
+        wire: String(index),
+        atMonoMs: 14 + index,
+      },
+    };
   };
-  const events = [
-    {
-      ...worker,
-      stage: 'worker.turn_preparation',
-      claimKey: scopeKey,
-      kind: 'v2',
-      ok: true,
-    },
-    {
-      ...worker,
-      stage: 'worker.native_call_bound',
-      referenceKey,
-      nativeCallKey,
-    },
-    {
-      ...worker,
-      stage: 'worker.reference_issued',
-      modelProtocol: 'managed' as const,
-      referenceKey,
-      nativeCallKey,
-    },
-    { ...worker, stage: 'worker.stream_fetch', referenceKey },
-  ];
-  const writes = [
-    {
-      engine: 'allrice' as const,
-      stage: 'provider.first_body_write',
-      nativeCallKey,
-      trace: sample.trace,
-      wire: 'write',
-      atMonoMs: 12,
-    },
-  ];
-  const legs = managedLegEvidence(guest, events, writes);
-  expect(legs).toMatchObject([
-    { staged: 1, managed: 1, nativeBound: 1, firstWrites: 1 },
-  ]);
+  const first = step(1);
+  const second = step(2);
+  const guest = [...first.guest, ...second.guest];
+  const events = [stage, ...first.events, ...second.events];
+  const writes = [first.write, second.write];
+  const verify = (
+    guestEvents = guest,
+    workerEvents = events,
+    provider = writes,
+  ) =>
+    verifyManagedLegs(
+      [sample.trace],
+      2,
+      [sample],
+      managedLegEvidence(guestEvents, workerEvents, provider),
+      guestEvents,
+      workerEvents,
+      provider,
+    );
+  expect(verify()).toMatchObject({ expected: 2, verified: 2, ok: true });
+  expect(verify(first.guest, [stage, ...first.events], [first.write]).ok).toBe(
+    false,
+  );
   expect(
-    verifyManagedLegs([sample.trace], 1, [sample], legs, guest, events, writes),
-  ).toMatchObject({ expected: 1, verified: 1, ok: true });
+    verify([
+      ...first.guest,
+      { ...second.adoption, turnKey: 'f'.repeat(24) },
+      second.guest[1]!,
+    ]).ok,
+  ).toBe(false);
   expect(
-    verifyManagedLegs([sample.trace], 2, [sample], legs, guest, events, writes),
-  ).toMatchObject({ expected: 2, verified: 0, ok: false });
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((row) => ({
+        ...row,
+        referenceAttemptKey: first.events[0]!.referenceAttemptKey,
+      })),
+    ]).ok,
+  ).toBe(false);
   expect(
-    verifyManagedLegs([sample.trace], 1, [sample], legs, guest, events, [
-      ...writes,
-      { ...writes[0]!, trace: 'orphan' },
+    verify(guest, [
+      ...events,
+      { ...second.events[2]!, referenceKey: 'e'.repeat(24) },
     ]),
+  ).toMatchObject({ orphaned: true, ok: false });
+  expect(
+    verify(guest, events, [...writes, { ...first.write, trace: 'orphan' }]),
   ).toMatchObject({ orphaned: true, ok: false });
 });
 
@@ -505,7 +544,7 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       }
     });
 
-    it('stages the actual Guest adapters with reference and turn-read marks', () => {
+    it('stages the actual Guest adapters with reference and turn-read marks', async () => {
       const runId = 'a'.repeat(32);
       const launcher = new URL(
         'apps/worker/dist/native-web/launch.js',
@@ -542,7 +581,40 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
         "'llm',\n          'systemPrompt',\n          'connection',",
       );
       checkModule(stagedOwner);
-      checkModule(guestTurnControlSource(control, runId));
+      const observedControl = guestTurnControlSource(control, runId);
+      checkModule(observedControl);
+      const prep = observedControl.match(/^\s+readPrep:[^\n]+,$/m)?.[0];
+      const dispatch = observedControl.match(/^\s+readDispatch:[^\n]+,$/m)?.[0];
+      expect(prep).toBeDefined();
+      expect(dispatch).toBeDefined();
+      const turnReader = { readPrep: vi.fn(), readDispatch: vi.fn() };
+      const reads = runInNewContext(`({${prep}\n${dispatch}})`, {
+        config: { brandMedia: false },
+        benchReadTurn: () => undefined,
+        turnReader,
+        bench42TurnRead: (
+          _: string,
+          _id: string,
+          _turn: unknown,
+          read: () => unknown,
+        ) => read(),
+      });
+      const signal = new AbortController().signal;
+      await reads.readPrep('root', signal, true, true);
+      await reads.readDispatch('root', signal, true, true);
+      expect(turnReader.readPrep).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        signal,
+        false,
+        true,
+        true,
+      );
+      expect(turnReader.readDispatch).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        signal,
+        true,
+        true,
+      );
       const worker = 'apps/worker/dist/native-web/';
       const emitted = (path: string) =>
         readFileSync(new URL(path, checkout), 'utf8');

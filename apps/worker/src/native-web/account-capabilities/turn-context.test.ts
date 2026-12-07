@@ -272,29 +272,54 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
     sequence: 14,
   });
   expect(() => take(1)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-  await f.authority.withPrep(f.context, async (model) =>
-    expect(model).toEqual(selected),
-  );
-  f.authority.enter(f.agent, 1, f.turn.signal, [time]);
   const picker = { connectionId: randomUUID(), pickerRevision: 8 };
-  f.readDispatch.mockResolvedValue({
-    ...f.dispatchValue,
-    modelRoute: selected,
+  const replacement = f.dispatchValue.modelRoute!;
+  f.readPrep.mockResolvedValue({
+    ...f.value,
+    modelRoute: replacement,
     picker,
+    sessionBinding: {
+      ...f.value.sessionBinding,
+      vocational: ['current-skill'],
+    },
   });
-  await expect(invocation(2)).resolves.toEqual(selected);
-  expect(take(2)).toEqual({
+  f.readDispatch.mockResolvedValue({ ...f.dispatchValue, picker });
+  const prepare = () =>
+    f.authority.withPrep(f.context, async (model) => {
+      expect(model).toEqual(replacement);
+      const projected = f.authority.prepFor(f.context);
+      expect(projected).toMatchObject({
+        sessionBinding: { vocational: ['current-skill'] },
+      });
+    });
+  await prepare();
+  f.authority.enter(f.agent, 1, f.turn.signal, [time]);
+  await expect(invocation(2)).resolves.toEqual(replacement);
+  expect(() => take(2)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(take(2, replacement)).toEqual({
     locator: receipt?.locator,
-    modelChoice: { ...picker, reasoningEffort: selected.reasoningEffort },
+    modelChoice: { ...picker, reasoningEffort: replacement.reasoningEffort },
   });
   await expect(invocation(2)).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  await prepare();
+  f.readDispatch.mockResolvedValueOnce({
+    ...f.dispatchValue,
+    picker: { ...picker, pickerRevision: 9 },
+  });
+  await expect(invocation(3)).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  await prepare();
   await invocation(3);
   f.assertCarrier.mockImplementation(() => {
     throw Error('retired carrier');
   });
-  expect(() => take(3)).toThrow('retired carrier');
+  expect(() => take(3, replacement)).toThrow('retired carrier');
   expect(f.watchBinding).toHaveBeenCalledWith(f.value.sessionBinding.binding);
-  expect(f.readPrep).not.toHaveBeenCalled();
+  expect(f.readPrep).toHaveBeenCalledWith(
+    f.agent.session.id,
+    expect.any(AbortSignal),
+    undefined,
+    true,
+  );
   expect(f.readDispatch).toHaveBeenCalledWith(
     f.agent.session.id,
     expect.any(AbortSignal),

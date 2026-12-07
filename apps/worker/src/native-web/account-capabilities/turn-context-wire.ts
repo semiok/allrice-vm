@@ -24,7 +24,12 @@ export function accountTurnContextCommands(z: typeof Zod) {
     z.strictObject({
       command: z.literal('read-turn-prep'),
       generation: z.uuid(),
-      args: z.strictObject({ id, brandMedia: z.boolean(), model: z.boolean() }),
+      args: z.strictObject({
+        id,
+        brandMedia: z.boolean(),
+        model: z.boolean(),
+        picker: z.literal(true).optional(),
+      }),
     }),
     z.strictObject({
       command: z.literal('read-turn-dispatch'),

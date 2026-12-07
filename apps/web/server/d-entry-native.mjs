@@ -173,6 +173,7 @@ export function createDEntryNativeGateway({
       owners.add(abort);
       return work.run(async () => {
         let worker, peer, response, workerClosed;
+        let closingBrowserForWorkerFailure = false;
         let rejection = 403;
         try {
           if (stopping) throw Error('D_ENTRY_STOPPING');
@@ -405,10 +406,22 @@ export function createDEntryNativeGateway({
           );
           const terminate = () => worker.terminate();
           abort.signal.addEventListener('abort', terminate, { once: true });
+          const loseWorker = (reason) => {
+            if (
+              account &&
+              !abort.signal.aborted &&
+              peer?.readyState === WebSocket.OPEN
+            ) {
+              if (accountCloseCode === 1000) accountCloseCode = 1011;
+              closingBrowserForWorkerFailure = true;
+              peer.close(accountCloseCode);
+            }
+            stop(reason);
+          };
           // Let an accepted page owner forward its exact closed/end frames
           // already delivered before the Worker WebSocket close event.
           if ((!page && !account) || input.scopeId) worker.once('close', stop);
-          worker.on('error', stop);
+          worker.on('error', loseWorker);
           if (page || account)
             worker.once('unexpected-response', (_, response) => {
               if ([400, 401, 403, 404, 503].includes(response.statusCode))
@@ -513,8 +526,11 @@ export function createDEntryNativeGateway({
                 for (const [ws, answered] of pongs) {
                   if (ws.readyState !== WebSocket.OPEN) continue;
                   if (!answered) {
-                    ws.terminate();
-                    stop();
+                    if (ws === worker && account) loseWorker();
+                    else {
+                      ws.terminate();
+                      stop();
+                    }
                     return;
                   }
                   ping(ws);
@@ -673,6 +689,7 @@ export function createDEntryNativeGateway({
             await rejectHttp(rejection);
         } finally {
           abort.abort();
+          if (closingBrowserForWorkerFailure) await browserClosed;
           peer?.terminate();
           socket.destroy();
           worker?.terminate();

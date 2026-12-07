@@ -152,6 +152,7 @@ type WriteCommand =
 
 export const name = 'allrice-account-guest-control';
 export const inject = [
+  'agentDefaultModel',
   'agentPresets',
   'agentTeams',
   'storageDomain',
@@ -161,6 +162,7 @@ export const inject = [
   'connection',
   'fileUploads',
   'goals',
+  'llm',
   'sandboxPolicy',
   'sessionController',
   'sessionPersistence',
@@ -360,8 +362,14 @@ export async function apply(ctx: Context, config: Configuration) {
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       },
       watchBinding: (binding) => toolLeaseObserver.watch?.(binding),
-      readPrep: (id, signal, model) =>
-        turnReader.readPrep(id, signal, Boolean(config.brandMedia), model),
+      readPrep: (id, signal, model, picker) =>
+        turnReader.readPrep(
+          id,
+          signal,
+          Boolean(config.brandMedia),
+          model,
+          picker,
+        ),
       readDispatch: turnReader.readDispatch,
       async readLegacyBinding(id, signal) {
         const session = await readSession(id, signal);
@@ -1260,6 +1268,7 @@ export async function apply(ctx: Context, config: Configuration) {
         binding?: DEntryEmployeeSessionBinding;
         selected: AccountModel;
         skipMatching?: true | false;
+        receipts?: string[];
       },
       signal: AbortSignal,
     ) => {
@@ -1301,15 +1310,72 @@ export async function apply(ctx: Context, config: Configuration) {
         )
       )
         return null;
-      const result = await ctx.sessionController.selectModel({
-        sessionId: id,
-        provider: selected.provider,
-        model: selected.model,
-        reasoningEffort: selected.reasoningEffort,
-      });
       const live = agent.session;
+      const { receipts, binding } = args;
+      if (receipts !== undefined) {
+        if (
+          !binding ||
+          !Array.isArray(receipts) ||
+          !receipts.length ||
+          !receipts.every(
+            (receipt) =>
+              typeof receipt === 'string' &&
+              receipt.length > 0 &&
+              receipt.length <= 256,
+          )
+        )
+          throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+        // Use the same native image-admission queue and selection primitives
+        // as the controller. Check the receipts after async model resolution,
+        // immediately before the Session and default selection are changed.
+        await ctx.agents.serializeImageAdmission(agent, async () => {
+          const config = await ctx.llm.resolveCallConfig({
+            provider: selected.provider,
+            model: selected.model,
+            reasoningEffort: selected.reasoningEffort as Parameters<
+              Context['llm']['resolveCallConfig']
+            >[0]['reasoningEffort'],
+          });
+          const model = {
+            provider: config.provider,
+            model: config.model,
+            reasoningEffort: config.reasoningEffort,
+          };
+          signal.throwIfAborted();
+          if (
+            agent !== ctx.agents.get(id) ||
+            live !== ctx.sessions.get(id) ||
+            !isDeepStrictEqual(model, selected)
+          )
+            throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+          assertNativeEmployeeAgent(ctx, agent, binding);
+          if (
+            !receipts.every((receipt) =>
+              ctx.fileUploads.resolve(
+                agent,
+                receipt as Parameters<Context['fileUploads']['resolve']>[1],
+              ),
+            )
+          )
+            throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+          ctx.agents.selectForNextRequest(agent, model);
+          void ctx.agentDefaultModel
+            .saveSelection(model)
+            .catch(() =>
+              ctx.logger.warn('Session model selected but default save failed'),
+            );
+        });
+      } else {
+        const result = await ctx.sessionController.selectModel({
+          sessionId: id,
+          provider: selected.provider,
+          model: selected.model,
+          reasoningEffort: selected.reasoningEffort,
+        });
+        if (!isDeepStrictEqual(result.selected, selected))
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      }
       if (
-        !isDeepStrictEqual(result.selected, selected) ||
         agent !== ctx.agents.get(id) ||
         live !== ctx.sessions.get(id) ||
         !(await ctx.sessions.flush(live)) ||

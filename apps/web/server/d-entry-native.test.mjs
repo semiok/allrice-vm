@@ -278,9 +278,11 @@ it.for([
   { closeCode: 4403, backpressured: true, announce: true },
   { closeCode: 1012, backpressured: true, announce: true },
   { closeCode: 4401, backpressured: true },
+  { closeCode: 1011, backpressured: true, workerError: true },
+  { closeCode: 4403, backpressured: true, announce: true, workerError: true },
 ])(
   'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia)',
-  async ({ closeCode, backpressured, announce, brandMedia }) => {
+  async ({ closeCode, backpressured, announce, brandMedia, workerError }) => {
     let upstream;
     const f = await fixture((url, options) => {
       upstream = new WebSocket(url, options);
@@ -394,7 +396,8 @@ it.for([
         spy.mockRestore();
       });
     }
-    const noticeExpected = announce || (!backpressured && closeCode === 4403);
+    const noticeExpected =
+      (announce && !workerError) || (!backpressured && closeCode === 4403);
     const done = new Promise((resolve) => {
       browser.on('message', (body) => {
         frames.push(body.toString());
@@ -417,8 +420,10 @@ it.for([
         upstream.on('message', notice);
         peer.send(revocation);
         await seen.promise;
-        release.resolve();
-        await done;
+        if (!workerError) {
+          release.resolve();
+          await done;
+        }
       }
     } else {
       await firstReply;
@@ -428,8 +433,10 @@ it.for([
     }
     const closed = once(browser, 'close');
     const workerClosed = once(upstream, 'close');
-    peer.close(closeCode);
-    expect((await workerClosed)[0]).toBe(closeCode);
+    if (workerError)
+      upstream.emit('error', Error('fixture Worker transport loss'));
+    else peer.close(closeCode);
+    expect((await workerClosed)[0]).toBe(workerError ? 1006 : closeCode);
     release.resolve();
     expect((await closed)[0]).toBe(announce ? 4403 : closeCode);
     expect(frames).toEqual([

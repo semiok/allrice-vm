@@ -202,7 +202,10 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       );
     await expect(publish()).resolves.toBeUndefined();
     expect(enqueue).toHaveBeenCalledOnce();
-    await db`update allrice_sessions set expires_at=clock_timestamp() - interval '1 second' where id=${context.sessionId}`;
+    await db`update allrice_sessions
+      set created_at=clock_timestamp() - interval '2 seconds',
+          expires_at=clock_timestamp() - interval '1 second'
+      where id=${context.sessionId}`;
     await expect(publish()).rejects.toMatchObject({
       code: 'authentication_required',
     });

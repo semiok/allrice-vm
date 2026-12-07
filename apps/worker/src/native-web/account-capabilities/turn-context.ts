@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
@@ -47,6 +48,7 @@ type ClaimedPreparation = {
   receipt?: AccountTurnNativeReceipt;
   step?: Step & { model: ModelRoute; picker: AccountPickerReceipt | null };
   usedStep?: number;
+  next?: { afterStep: number; caller: AbortSignal; value: AccountTurnPrep };
 };
 type Claim = {
   session: Agent['session'];
@@ -86,6 +88,7 @@ export function createGuestTurnContext(input: {
     id: string,
     active: AbortSignal,
     model?: boolean,
+    picker?: true,
   ): Promise<
     | AccountTurnPrep
     | AccountTurnBindingPending
@@ -386,6 +389,7 @@ export function createGuestTurnContext(input: {
         prepared.candidate.preparation.sessionBinding.binding,
       );
       delete prepared.step;
+      delete prepared.next;
       prepared.usedStep = position.step;
       return {
         locator: receipt,
@@ -434,12 +438,38 @@ export function createGuestTurnContext(input: {
           : undefined;
       if (pushed && !('authority' in pushed.candidate))
         pushed.caller = turn.caller;
+      const staged =
+        pushed && 'authority' in pushed.candidate
+          ? pushed.candidate
+          : undefined;
+      const afterStep = staged ? pushed?.usedStep : undefined;
+      const includePicker = staged?.authority.route ? true : undefined;
       const receipt =
-        pushed?.candidate.preparation ??
-        (await input.readPrep(turn.session.id, turn.active, wantsModel));
+        afterStep !== undefined
+          ? await input.readPrep(
+              turn.session.id,
+              turn.active,
+              wantsModel,
+              includePicker,
+            )
+          : (pushed?.candidate.preparation ??
+            (await input.readPrep(turn.session.id, turn.active, wantsModel)));
       assertAssembly(turn, context);
+      assertPushed(turn, pushed);
       const unconfirmed = receipt === accountTurnProtocolUnconfirmed;
       const value = unconfirmed || 'status' in receipt ? undefined : receipt;
+      if (pushed && afterStep !== undefined) {
+        if (
+          !value ||
+          (includePicker && (!value.picker || !value.modelRoute)) ||
+          !isDeepStrictEqual(
+            pushed.candidate.preparation.sessionBinding.binding,
+            value.sessionBinding.binding,
+          )
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        pushed.next = { afterStep, caller: signal, value };
+      }
       legacyTurns.delete(signal);
       const current: LegacyBinding =
         value?.sessionBinding ?? (await readCurrentBinding(turn));
@@ -536,13 +566,23 @@ export function createGuestTurnContext(input: {
         pushed && 'authority' in pushed.candidate
           ? pushed.candidate
           : undefined;
-      // Only the original native occurrence is reusable. Re-read a selectable
-      // route after the first model leg without re-opening the inbox or
-      // borrowing its earlier picker revision.
-      const readPicker =
-        !!staged?.authority.route && pushed?.usedStep !== undefined;
-      const outcome = readPicker
-        ? await input.readDispatch(turn.session.id, turn.active, true, true)
+      // Keep a later step's prompt snapshot and its dispatch on the same
+      // authorized choice. Only the native occurrence crosses step boundaries.
+      const laterStep = !!staged && pushed?.usedStep !== undefined;
+      const next = pushed?.next;
+      if (
+        laterStep &&
+        (!next || next.afterStep !== pushed?.usedStep || next.caller !== signal)
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      const readPicker = staged?.authority.route ? true : undefined;
+      const outcome = laterStep
+        ? await input.readDispatch(
+            turn.session.id,
+            turn.active,
+            wantsModel,
+            readPicker,
+          )
         : (pushed?.candidate.preparation ??
           (legacy?.agent === agent && legacy.session === turn.session
             ? undefined
@@ -551,8 +591,18 @@ export function createGuestTurnContext(input: {
                 turn.active,
                 wantsModel,
               )));
-      const picker = readPicker ? outcome?.picker : staged?.authority.route;
-      if (readPicker && (!picker || !outcome?.modelRoute))
+      const picker = laterStep ? outcome?.picker : staged?.authority.route;
+      if (
+        laterStep &&
+        (!outcome ||
+          !next ||
+          !isDeepStrictEqual(
+            outcome.sessionBinding.binding,
+            next.value.sessionBinding.binding,
+          ) ||
+          !isDeepStrictEqual(outcome.modelRoute, next.value.modelRoute) ||
+          !isDeepStrictEqual(outcome.picker, next.value.picker))
+      )
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       assertTurn(turn);
       assertPushed(turn, pushed);

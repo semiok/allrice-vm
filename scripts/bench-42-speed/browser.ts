@@ -329,6 +329,8 @@ type WireFrame = Invocation & {
   };
 };
 
+type FollowBinding = { peerKey: string; streamKey: string };
+
 type Attempt = {
   session: string;
   prompt: string;
@@ -347,6 +349,7 @@ type Attempt = {
   error?: string;
   errorAtMonoMs?: number;
   requestFailure?: string;
+  promptFollows?: FollowBinding[];
   followedEvents: Map<number, NativeEvent>;
   assistant: boolean;
   schedule?: {
@@ -377,22 +380,36 @@ function watchWire(
   };
   let active: Attempt | undefined;
   const followed = new Map<string, number>();
+  const pageKey = randomUUID();
+  const traceKey = (id: string) =>
+    createHash('sha256').update(id).digest('hex').slice(0, 24);
   const wireClosures: {
     session: string;
     closeCode?: number;
     atMonoMs: number;
+    peerKey: string;
+    streamKeys: string[];
   }[] = [];
   type Subscription = { root: string; started?: number; confirmed: boolean };
   const sockets = new Map<
     string,
     {
       streams: Map<string, Subscription>;
-      roots: Set<string>;
+      roots: Map<string, Set<string>>;
+      peerKey: string;
       epochOffsetMs?: number;
       closeCode?: number;
       url: URL;
     }
   >();
+  const activeFollows = (session: string) =>
+    [...sockets.values()].flatMap(({ streams, peerKey }) =>
+      [...streams].flatMap(([id, state]) =>
+        state.root === session && state.confirmed
+          ? [{ peerKey, streamKey: traceKey(id) }]
+          : [],
+      ),
+    );
   const drop = (streams: Map<string, Subscription>, key: string) => {
     const stream = streams.get(key);
     if (stream?.confirmed)
@@ -409,7 +426,12 @@ function watchWire(
   cdp.on('Network.webSocketCreated', ({ requestId, url: address }) => {
     const url = new URL(address);
     if (url.host === new URL(origin).host && url.pathname === paths.mux)
-      sockets.set(requestId, { streams: new Map(), roots: new Set(), url });
+      sockets.set(requestId, {
+        streams: new Map(),
+        roots: new Map(),
+        peerKey: traceKey(pageKey + ':' + requestId),
+        url,
+      });
   });
   cdp.on(
     'Network.webSocketWillSendHandshakeRequest',
@@ -437,7 +459,9 @@ function watchWire(
         root: address.sessionId,
         confirmed: false,
       });
-      socket.roots.add(address.sessionId);
+      const streamsForRoot = socket.roots.get(address.sessionId) ?? new Set();
+      streamsForRoot.add(traceKey(frame.streamId));
+      socket.roots.set(address.sessionId, streamsForRoot);
     }
   });
   cdp.on(
@@ -547,11 +571,13 @@ function watchWire(
   cdp.on('Network.webSocketClosed', ({ requestId }) => {
     const socket = sockets.get(requestId);
     if (!socket) return;
-    for (const session of socket.roots) {
+    for (const [session, streams] of socket.roots) {
       wireClosures.push({
         session,
         closeCode: socket.closeCode,
         atMonoMs: monoMs(),
+        peerKey: socket.peerKey,
+        streamKeys: [...streams],
       });
     }
     if (wireClosures.length > 32)
@@ -576,6 +602,7 @@ function watchWire(
       if (!run || request.method !== 'POST' || !matchesRpc(request.url)) return;
       const prompt = promptFrame(request.postData)?.payload?.args?.request;
       if (prompt?.sessionId === run.session && prompt.requestId) {
+        run.promptFollows ??= activeFollows(run.session);
         run.promptSent ??= {
           requestId: prompt.requestId,
           epochMs: wallTime * 1000,
@@ -667,9 +694,17 @@ function watchWire(
     evidence(session: string) {
       return {
         followed: this.ready(session),
+        follows: activeFollows(session),
+        promptFollows:
+          active?.session === session ? active.promptFollows : undefined,
         closed: wireClosures
           .filter((entry) => entry.session === session)
-          .map(({ closeCode, atMonoMs }) => ({ closeCode, atMonoMs })),
+          .map(({ closeCode, atMonoMs, peerKey, streamKeys }) => ({
+            closeCode,
+            atMonoMs,
+            peerKey,
+            streamKeys,
+          })),
       };
     },
     account(session: string) {
@@ -1214,7 +1249,16 @@ export async function openLane(
                 ...wire.evidence(bound),
               });
               try {
-                await send.click({ trial: true });
+                const button = await send.elementHandle();
+                try {
+                  if (observe)
+                    await button.evaluate((node) => {
+                      window.__bench42TrialButton = node;
+                    });
+                  await button.click({ trial: true });
+                } finally {
+                  await button.dispose();
+                }
               } catch (error) {
                 observe?.('trial.error', {
                   sessionKey,
@@ -1236,7 +1280,7 @@ export async function openLane(
           await send.evaluate(
             (button, config) => {
               if (config.observe) {
-                window.__bench42TrialButton = button;
+                const trial = window.__bench42TrialButton;
                 window.__bench42Action = undefined;
                 window.__bench42ActionListener?.abort();
                 const listener = new AbortController();
@@ -1251,7 +1295,7 @@ export async function openLane(
                     if (!event.isTrusted || !target) return;
                     window.__bench42Action = {
                       atEpochMs: performance.timeOrigin + performance.now(),
-                      sameNode: target === button,
+                      sameNode: target === trial,
                       inRoot:
                         target
                           .closest('[data-conversation-session]')

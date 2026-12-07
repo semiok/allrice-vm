@@ -764,6 +764,8 @@ export function createAccountHostTaskRuntime(
                   throw denied();
                 if (selected) {
                   stage = 'sync-model';
+                  if (receipts.length && !entry.modelSyncLive)
+                    throw unavailable();
                   await readCurrentWorkspaceWriteContext(
                     authority.context,
                     binding.workspaceId,
@@ -779,6 +781,7 @@ export function createAccountHostTaskRuntime(
                       ...(entry.modelSyncLive && {
                         binding,
                         skipMatching: receipts.length === 0,
+                        ...(receipts.length && { receipts }),
                       }),
                     },
                     active,

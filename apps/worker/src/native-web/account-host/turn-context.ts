@@ -387,12 +387,9 @@ export function readAccountTurnContext(
             verifyBeforeModelRetry,
           )
         : null;
-      if (body.command === 'read-turn-dispatch') {
-        const selected = await model;
-        active.throwIfAborted();
+      const modelReceipt = (selected: Awaited<typeof model>) => {
         if (body.args.picker && !selected) throw denied();
         return {
-          sessionBinding,
           modelRoute: selected?.selected ?? null,
           ...(body.args.picker &&
             selected && {
@@ -402,6 +399,11 @@ export function readAccountTurnContext(
               },
             }),
         };
+      };
+      if (body.command === 'read-turn-dispatch') {
+        const selected = await model;
+        active.throwIfAborted();
+        return { sessionBinding, ...modelReceipt(selected) };
       }
 
       const stopVocational = new AbortController();
@@ -443,7 +445,7 @@ export function readAccountTurnContext(
               vocational: vocationalTools,
             }),
           },
-          modelRoute: selected?.selected ?? null,
+          ...modelReceipt(selected),
           brandMediaGrant,
         };
       } catch (error) {
