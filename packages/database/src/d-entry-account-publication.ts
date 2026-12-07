@@ -248,13 +248,6 @@ async function lockBrowser(
     select (1000 * extract(epoch from (member.expires_at - clock_timestamp())))::float8 as remaining
     from member`;
   if (!authorized) return deny();
-  if (scope.accountKind) {
-    const admin = await isPlatformAdmin(
-      { actor: { type: 'user', id: personId } },
-      tx,
-    );
-    if (admin !== (scope.accountKind === 'platform_admin')) return deny();
-  }
   const { remaining } = authorized;
   // Keep checking the locked sources and release before reporting an expired
   // login so a concurrent authority denial still takes precedence.
@@ -431,24 +424,37 @@ export async function publishDEntryAccountOutput(
   const scope = DEntryAccountPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
+  let observedLoginDeadline = Infinity;
+  let confirmedDenial: DataAccessError | undefined;
+  const isDenial = (error: unknown): error is DataAccessError =>
+    error instanceof DataAccessError &&
+    (error.code === 'authorization_denied' || error.code === 'not_found');
   async function authorize(tx: TransactionSql, active: AbortSignal) {
-    if (owner)
-      await assertDEntryAccountHostReader(
-        tx,
-        {
-          organizationId,
-          personId,
-          vmId: owner.vmId,
-          instanceId: owner.instanceId,
-          generation: owner.generation,
-          leaseEpoch: owner.leaseEpoch,
-        },
-        owner.jobId,
-        active,
-      );
-    else await assertDEntryCutoverAdmission(tx, 'account', active);
-    const login = await lockBrowser(tx, scope, token);
     try {
+      if (owner)
+        await assertDEntryAccountHostReader(
+          tx,
+          {
+            organizationId,
+            personId,
+            vmId: owner.vmId,
+            instanceId: owner.instanceId,
+            generation: owner.generation,
+            leaseEpoch: owner.leaseEpoch,
+          },
+          owner.jobId,
+          active,
+        );
+      else await assertDEntryCutoverAdmission(tx, 'account', active);
+      const login = await lockBrowser(tx, scope, token);
+      observedLoginDeadline = Math.min(observedLoginDeadline, login);
+      if (scope.accountKind) {
+        const admin = await isPlatformAdmin(
+          { actor: { type: 'user', id: personId } },
+          tx,
+        );
+        if (admin !== (scope.accountKind === 'platform_admin')) return deny();
+      }
       if (
         !hasDEntryPersonRelease(
           await readDEntryReleasePolicy(tx, true, active),
@@ -459,82 +465,84 @@ export async function publishDEntryAccountOutput(
       const issue = await lockSources(tx, scope);
       return { login, issue };
     } catch (error) {
-      // The transaction may need to roll back after a lock error. Keep the
-      // authentication result already obtained by this publication attempt.
-      if (
-        error instanceof DataAccessError &&
-        (error.code === 'authorization_denied' || error.code === 'not_found')
-      )
-        throw error;
-      const now = performance.now();
-      if (now >= portal) return deny();
-      if (now >= login) throw new DataAccessError('authentication_required');
+      if (isDenial(error)) confirmedDenial = error;
       throw error;
     }
   }
 
   function write({ login, issue }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
+    if (confirmedDenial) throw confirmedDenial;
     const now = performance.now();
-    if (now >= portal) return deny();
-    if (now >= login) throw new DataAccessError('authentication_required');
+    if (now >= Math.min(portal, login, observedLoginDeadline))
+      throw new DataAccessError('authentication_required');
     if (issue) throw issue;
     enqueue();
   }
 
-  if (brandMedia) {
-    const { root, calendar, authenticatedAt, digest } = brandMedia;
-    if (
-      !owner ||
-      root.vmId !== owner.vmId ||
-      root.organizationId !== organizationId ||
-      root.workspaceId !== workspaceId ||
-      root.personId !== personId
-    )
-      return deny();
-    let authority: Awaited<ReturnType<typeof authorize>> = {
-      login: -Infinity,
-      issue: undefined,
-    };
-    await publishDEntryBrandMediaBootstrap(
-      {
-        organizationId,
-        workspaceId,
-        sessionId: scope.loginSessionId,
-        requestId: randomUUID(),
-        authenticatedAt,
-        actor: { type: 'user', id: personId },
-        memberships: [],
-      },
-      root,
-      calendar,
-      signal,
-      async (tx) => {
-        await assertDEntryBrandMediaCutoverAdmission(tx);
-        authority = await authorize(tx, signal);
-      },
-      (view, assertFresh) => {
-        const body = JSON.stringify(
-          BrandMediaWorkspaceBootstrapResultSchema.parse(view),
-        );
-        if (dEntryAccountPublicationDigest(body) !== digest) return deny();
-        assertFresh();
-        write(authority);
-        return undefined;
-      },
-      sql,
-    );
-    return;
-  }
+  try {
+    if (brandMedia) {
+      const { root, calendar, authenticatedAt, digest } = brandMedia;
+      if (
+        !owner ||
+        root.vmId !== owner.vmId ||
+        root.organizationId !== organizationId ||
+        root.workspaceId !== workspaceId ||
+        root.personId !== personId
+      )
+        return deny();
+      let authority: Awaited<ReturnType<typeof authorize>> = {
+        login: -Infinity,
+        issue: undefined,
+      };
+      await publishDEntryBrandMediaBootstrap(
+        {
+          organizationId,
+          workspaceId,
+          sessionId: scope.loginSessionId,
+          requestId: randomUUID(),
+          authenticatedAt,
+          actor: { type: 'user', id: personId },
+          memberships: [],
+        },
+        root,
+        calendar,
+        signal,
+        async (tx) => {
+          await assertDEntryBrandMediaCutoverAdmission(tx);
+          authority = await authorize(tx, signal);
+        },
+        (view, assertFresh) => {
+          const body = JSON.stringify(
+            BrandMediaWorkspaceBootstrapResultSchema.parse(view),
+          );
+          if (dEntryAccountPublicationDigest(body) !== digest) return deny();
+          assertFresh();
+          write(authority);
+          return undefined;
+        },
+        sql,
+      );
+      return;
+    }
 
-  await withDEntryAccountReadPublication(
-    sql,
-    signal,
-    async (tx, publication) => {
-      const authority = await authorize(tx, publication.signal);
-      publication.publish(() => write(authority));
-    },
-  );
+    await withDEntryAccountReadPublication(
+      sql,
+      signal,
+      async (tx, publication) => {
+        const authority = await authorize(tx, publication.signal);
+        publication.publish(() => write(authority));
+      },
+    );
+  } catch (error) {
+    // A disconnect can reject BEGIN before its callback returns. Use the
+    // facts already established for this frame to decide its close reason.
+    if (confirmedDenial) throw confirmedDenial;
+    if (isDenial(error)) throw error;
+    if (performance.now() >= Math.min(portal, observedLoginDeadline))
+      throw new DataAccessError('authentication_required');
+    throw error;
+  }
 }
 
 type HttpPublication = { scope?: DEntryAccountPublication };

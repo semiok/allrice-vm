@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
+import { DataAccessError } from './data.ts';
 import {
   assertDEntryA2WriteOpen,
   finishDEntryA2Write,
@@ -228,6 +229,61 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await expect(publish(true)).rejects.toBeInstanceOf(
       DEntryAccountPublicationStale,
     );
+    const portalExpiresAt = Date.now() + 30_000;
+    const portalEnqueue = vi.fn();
+    const publishPortal = () =>
+      publishDEntryAccountOutput(
+        { ...proof, portalExpiresAt },
+        login.token,
+        new AbortController().signal,
+        portalEnqueue,
+        db,
+      );
+    await expect(publishPortal()).resolves.toBeUndefined();
+    const afterPortalExpiry = () => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(portalExpiresAt);
+      try {
+        return publishPortal();
+      } finally {
+        clock.mockRestore();
+      }
+    };
+    await expect(afterPortalExpiry()).rejects.toMatchObject({
+      code: 'authentication_required',
+    });
+    expect(portalEnqueue).toHaveBeenCalledOnce();
+
+    // Hold only this fixture schema's row. This publication is the sole
+    // transaction blocked by the holder after it has checked its login.
+    const disconnectAfterLogin = () =>
+      db.begin(async (hold) => {
+        await hold`select key from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey} for update`;
+        const [holder] = await hold<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        if (!holder) throw Error('publication blocker missing');
+        const outcome = publish().catch((error: unknown) => error);
+        const reader = await vi.waitFor(
+          async () => {
+            const rows = await db<
+              { pid: number }[]
+            >`select pid from pg_stat_activity
+          where usename=current_user and ${holder.pid}=any(pg_blocking_pids(pid))
+          and query like '%allrice_settings%'`;
+            expect(rows).toHaveLength(1);
+            return rows[0]!;
+          },
+          { timeout: 400, interval: 10 },
+        );
+        const [stopped] = await db<
+          { stopped: boolean }[]
+        >`select pg_terminate_backend(${reader.pid}) as stopped`;
+        expect(stopped?.stopped).toBe(true);
+        return outcome;
+      });
+    const disconnected = await disconnectAfterLogin();
+    expect(disconnected).toBeInstanceOf(Error);
+    expect(disconnected).not.toBeInstanceOf(DataAccessError);
     await db.begin(async (tx) => {
       await tx`update allrice_codex_subscriptions set enabled=false where enabled and slot<>1`;
       await tx`update allrice_codex_subscriptions set enabled=true where slot=1`;
@@ -292,6 +348,9 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await expect(publish(true)).rejects.toMatchObject({
       code: 'authentication_required',
     });
+    expect(await disconnectAfterLogin()).toMatchObject({
+      code: 'authentication_required',
+    });
     await whilePolicyBusy((publication) =>
       expect(publication).rejects.toMatchObject({
         code: 'authentication_required',
@@ -304,6 +363,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     );
     await db`update allrice_memberships set active=false where organization_id=${f.org} and user_id=${f.user}`;
     await expect(publish(true)).rejects.toMatchObject(denied);
+    await expect(afterPortalExpiry()).rejects.toMatchObject(denied);
     await whilePolicyBusy((publication) =>
       expect(publication).rejects.toMatchObject(denied),
     );
@@ -311,6 +371,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       expect(publication).rejects.toMatchObject(denied),
     );
     expect(enqueue).toHaveBeenCalledOnce();
+    expect(portalEnqueue).toHaveBeenCalledOnce();
   });
 
   it('settles only the exact model-sync registration across a lost commit acknowledgement', async () => {
