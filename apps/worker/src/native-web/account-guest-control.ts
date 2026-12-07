@@ -11,6 +11,7 @@ import type {
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
@@ -224,47 +225,70 @@ export function installAccountModelWriteFence(ctx: Context) {
   }>();
   const active = new Set<Promise<unknown>>();
   const stop = new AbortController();
-  const remove = ctx.root.on(
-    'internal/dispatch',
-    (mode, name, args) => {
-      const write = current.getStore();
-      if (!write || mode !== 'emit' || name !== 'session/event') return;
-      const [session, event] = args as [
-        unknown,
-        NativeSession.SessionEvent | undefined,
-      ];
-      if (event?.type !== 'model/selection') return;
-      if (
-        session !== write.session ||
-        write.accepted ||
-        !isDeepStrictEqual(event.data, write.selected)
-      )
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      stop.signal.throwIfAborted();
-      write.assertCurrent();
-      write.accepted = true;
-    },
-    { global: true },
-  );
-  ctx.effect(() => async () => {
-    stop.abort();
-    await Promise.allSettled(active);
-    remove();
+  ctx.effect(function* () {
+    yield ctx.on(
+      'internal/dispatch',
+      (mode, name, args) => {
+        const write = current.getStore();
+        if (!write || mode !== 'emit' || name !== 'session/event') return;
+        const [session, event] = args as [
+          unknown,
+          NativeSession.SessionEvent | undefined,
+        ];
+        if (event?.type !== 'model/selection') return;
+        if (
+          session !== write.session ||
+          write.accepted ||
+          !isDeepStrictEqual(event.data, write.selected)
+        )
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        stop.signal.throwIfAborted();
+        write.assertCurrent();
+        write.accepted = true;
+      },
+      { global: true },
+    );
+    // Cordis tears down this effect in reverse order.
+    yield async () => {
+      stop.abort();
+      await Promise.allSettled(active);
+    };
   });
-  return async function run<T>(
-    session: NativeSession.Session,
+  return async function run(
+    agent: Agent,
     selected: AccountModel,
     assertCurrent: () => void,
-    invoke: () => Promise<T>,
+    invoke: () => Promise<void>,
   ) {
     stop.signal.throwIfAborted();
-    const write = { session, selected, assertCurrent, accepted: false };
-    const result = current.run(write, invoke);
+    let started = false;
+    let result: Promise<void>;
+    try {
+      // AgentLoop cancels and joins maintenance before detaching this Session.
+      result = agent.runMaintenance((maintenance) => {
+        started = true;
+        const write = {
+          session: agent.session,
+          selected,
+          accepted: false,
+          assertCurrent() {
+            maintenance.throwIfAborted();
+            assertCurrent();
+          },
+        };
+        return current.run(write, async () => {
+          await invoke();
+          if (!write.accepted) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        });
+      });
+    } catch (error) {
+      if (started) throw error;
+      return false;
+    }
     active.add(result);
     try {
-      const value = await result;
-      if (!write.accepted) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      return value;
+      await result;
+      return true;
     } finally {
       active.delete(result);
     }
@@ -1311,7 +1335,7 @@ export async function apply(ctx: Context, config: Configuration) {
       args: NativeInboxLookup & { id: string },
       signal: AbortSignal,
     ) => readAccountNativeInbox(ctx, args, signal),
-    'prepare-model-sync-v3': async (
+    'prepare-model-sync-v4': async (
       {
         binding,
         operation,
@@ -1330,7 +1354,7 @@ export async function apply(ctx: Context, config: Configuration) {
         guestMonoMs: performance.now(),
       });
     },
-    'sync-model-v3': async (
+    'sync-model-v4': async (
       args: {
         id: string;
         binding: DEntryEmployeeSessionBinding;
@@ -1418,26 +1442,30 @@ export async function apply(ctx: Context, config: Configuration) {
             throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
         };
         assertWrite();
-        const result = await modelWrite(live, selected, assertWrite, () =>
-          ctx.sessionController.selectModel({
-            sessionId: id,
-            provider: selected.provider,
-            model: selected.model,
-            reasoningEffort: selected.reasoningEffort,
-          }),
+        const joined = await modelWrite(
+          agent,
+          selected,
+          assertWrite,
+          async () => {
+            const result = await ctx.sessionController.selectModel({
+              sessionId: id,
+              provider: selected.provider,
+              model: selected.model,
+              reasoningEffort: selected.reasoningEffort,
+            });
+            if (
+              !isDeepStrictEqual(result.selected, selected) ||
+              agent !== ctx.agents.get(id) ||
+              live !== ctx.sessions.get(id) ||
+              !(await ctx.sessions.flush(live)) ||
+              live !== ctx.sessions.get(id) ||
+              agent !== ctx.agents.get(id)
+            )
+              throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+          },
         );
-        if (!isDeepStrictEqual(result.selected, selected))
-          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-        if (
-          agent !== ctx.agents.get(id) ||
-          live !== ctx.sessions.get(id) ||
-          !(await ctx.sessions.flush(live)) ||
-          live !== ctx.sessions.get(id) ||
-          agent !== ctx.agents.get(id)
-        )
-          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
         signal.throwIfAborted();
-        return operation;
+        return joined ? operation : { ...operation, deferred: true };
       } finally {
         held?.[Symbol.dispose]();
       }

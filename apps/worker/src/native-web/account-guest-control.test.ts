@@ -13,17 +13,19 @@ import {
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
-import {
+import LlmRuntime, {
   createAssistantMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm';
 import {
+  SessionId,
   SessionLogOffset,
   SessionSeq,
   SessionStore,
@@ -199,45 +201,87 @@ const accountReverse = {
   egressCapability: 'fixture',
 };
 
-it('refuses the real native model append when a queued selection outlives the login', async () => {
-  const ctx = new Context();
-  const sessions = new SessionStore(ctx);
-  const session = sessions.create(undefined, { meta: { cwd: '/tmp' } });
-  const selection = {
-    provider: 'openai-codex',
-    model: 'gpt-6.2-sol',
-    reasoningEffort: 'high',
-  } as const;
-  const guarded = installAccountModelWriteFence(ctx);
-  const expired = Error('login expired');
-  let loginCurrent = true;
-  let unqueue!: () => void;
-  const queue = new Promise<void>((resolve) => {
-    unqueue = resolve;
-  });
-  const assertLogin = () => {
-    if (!loginCurrent) throw expired;
-  };
-  const append = async () => {
-    await queue;
-    session.append('model/selection', selection);
-  };
-  const selectionEvents = () =>
-    session.snapshotEvents().filter(({ type }) => type === 'model/selection');
-  try {
-    const response = guarded(session, selection, assertLogin, append);
-    const observed = expect(response).rejects.toBe(expired);
-    loginCurrent = false;
-    unqueue();
-    await observed;
-    expect(selectionEvents()).toHaveLength(0);
-    loginCurrent = true;
-    await guarded(session, selection, assertLogin, append);
-    expect(selectionEvents()).toHaveLength(1);
-  } finally {
-    await ctx.fiber.dispose();
-  }
-});
+it.each([false, true])(
+  'refuses a late model append with root shutdown %s',
+  async (shutdown) => {
+    const ctx = new Context();
+    const selection = {
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'high',
+    } as const;
+    const expired = Error('login expired');
+    let loginCurrent = true;
+    let unqueue!: () => void;
+    const queue = new Promise<void>((resolve) => {
+      unqueue = resolve;
+    });
+    const assertLogin = () => {
+      if (!loginCurrent) throw expired;
+    };
+    let stopped: Promise<unknown> | undefined;
+    try {
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      const sessions = ctx.sessions;
+      const { agent } = await ctx.agents.create({
+        sessionId: SessionId(randomUUID()),
+        cwd: '/tmp',
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+      });
+      const { session } = agent;
+      let guarded!: ReturnType<typeof installAccountModelWriteFence>;
+      await ctx.plugin((plugin) => {
+        guarded = installAccountModelWriteFence(plugin);
+      });
+      const append = async () => {
+        await queue;
+        session.append('model/selection', selection);
+      };
+      const selectionEvents = () =>
+        session
+          .snapshotEvents()
+          .filter(({ type }) => type === 'model/selection');
+      const response = guarded(agent, selection, assertLogin, append);
+      const observed = shutdown
+        ? expect(response).rejects.toBeDefined()
+        : expect(response).rejects.toBe(expired);
+      const secondWrite = vi.fn(async () => {});
+      await expect(
+        guarded(agent, selection, assertLogin, secondWrite),
+      ).resolves.toBe(false);
+      expect(secondWrite).not.toHaveBeenCalled();
+      if (shutdown) {
+        let detached = false;
+        stopped = ctx.fiber.dispose().then(() => {
+          detached = true;
+        });
+        await delay(1);
+        expect(detached).toBe(false);
+        expect(sessions.get(agent.id)).toBe(session);
+      }
+      loginCurrent = false;
+      unqueue();
+      await observed;
+      expect(selectionEvents()).toHaveLength(0);
+      if (!shutdown) {
+        loginCurrent = true;
+        await expect(
+          guarded(agent, selection, assertLogin, append),
+        ).resolves.toBe(true);
+        expect(selectionEvents()).toHaveLength(1);
+      }
+    } finally {
+      unqueue();
+      await (stopped ?? ctx.fiber.dispose());
+    }
+  },
+);
 
 it('mounts the production Guest and resolves both turn hooks over HTTP', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-account-turn-'));

@@ -1,7 +1,7 @@
 import type { z as Zod } from 'zod';
 
 export const accountModelReadTimeoutMs = 3_000;
-export const accountModelSyncCapability = 'native-append-v3';
+export const accountModelSyncCapability = 'native-append-v4';
 
 export function accountModelSyncOperation(z: typeof Zod) {
   return z.strictObject({

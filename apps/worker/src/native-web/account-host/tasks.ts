@@ -61,6 +61,7 @@ import {
 } from '../production-account-recovery.js';
 import {
   createEmployeeSessionAuthority,
+  NativePromptReprepare,
   nativePromptPreparationMs,
   type EmployeeInboxTransaction,
 } from '../employee-session-authority.js';
@@ -145,6 +146,13 @@ export async function joinAccountModelSync(
     const receipt = await invoke(() => {
       sent = true;
     });
+    if (isDeepStrictEqual(receipt, { ...operation, deferred: true }))
+      return {
+        ok: false,
+        joined: true,
+        deferred: true,
+        error: new NativePromptReprepare(),
+      } as const;
     if (!isDeepStrictEqual(receipt, operation)) throw unavailable();
     return { ok: true, joined: true } as const;
   } catch (error) {
@@ -690,7 +698,7 @@ export function createAccountHostTaskRuntime(
             };
             const raw = await call(
               entry,
-              'prepare-model-sync-v3',
+              'prepare-model-sync-v4',
               { binding, operation },
               preparing,
               owner,
@@ -913,7 +921,7 @@ export function createAccountHostTaskRuntime(
                     (beforeSend) =>
                       call(
                         entry,
-                        'sync-model-v3',
+                        'sync-model-v4',
                         {
                           id: binding.nativeSessionId,
                           selected,
@@ -945,6 +953,8 @@ export function createAccountHostTaskRuntime(
                     },
                   );
                   modelSyncJoined = result.joined;
+                  // The original Guest proved its maintenance never started.
+                  if ('deferred' in result) modelSyncSent = false;
                   if (!result.joined) {
                     const failure = new PersonVmError('CLEANUP_INCOMPLETE', {
                       cause: result.joinError,

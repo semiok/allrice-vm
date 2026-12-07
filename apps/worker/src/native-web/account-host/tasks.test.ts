@@ -100,6 +100,33 @@ it('retains the model write fence when a queued Guest command cannot join', asyn
   expect(stopped).not.toHaveBeenCalled();
 });
 
+it('reprepares only an exact Guest deferral before its native model write', async () => {
+  const operation = { id: 'operation', scopeId: 'claim', requestId: 'request' };
+  const retire = vi.fn(async () => {});
+  const attempt = (receipt: unknown) =>
+    joinAccountModelSync(
+      operation,
+      async (beforeSend) => {
+        beforeSend();
+        return receipt;
+      },
+      retire,
+    );
+  const deferred = await attempt({ ...operation, deferred: true });
+  expect(deferred).toMatchObject({ ok: false, joined: true, deferred: true });
+  expect(
+    'error' in deferred && retryAccountPromptPreparation(deferred.error),
+  ).toBe(true);
+  expect(retire).not.toHaveBeenCalled();
+  const wrong = await attempt({
+    ...operation,
+    scopeId: 'other-claim',
+    deferred: true,
+  });
+  expect(wrong).not.toHaveProperty('deferred');
+  expect(retire).toHaveBeenCalledOnce();
+});
+
 it('continues exact model-sync cleanup after a database outage leaves the inbox fence', async () => {
   const offline = Error('test database offline');
   const settle = vi
