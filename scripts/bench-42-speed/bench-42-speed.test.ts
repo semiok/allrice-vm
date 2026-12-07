@@ -311,7 +311,7 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       );
       checkModule(
         guestFollowFrameSource(
-          emitted('packages/d-entry-principal/dist/host.js'),
+          emitted('packages/d-entry-principal/lib/host.js'),
           runId,
         ),
       );

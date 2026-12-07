@@ -1134,11 +1134,19 @@ export function guestTracePath(runId) {
 
 export function guestFollowFrameSource(source, runId) {
   const path = guestTracePath(runId);
-  const anchor = 'return { value: { allriceFollowFrame: id }, claimed };';
+  const anchor =
+    /return \{ value: \{ allriceFollowFrame: (id\d*) \}, claimed \};/u.exec(
+      source,
+    );
+  if (!anchor)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-publication-frame');
   const observed = replaceObservation(
     source,
-    anchor,
-    'bench42FollowFrame(id, publication.root, value);' + anchor,
+    anchor[0],
+    'bench42FollowFrame(' +
+      anchor[1] +
+      ', publication.root, value);' +
+      anchor[0],
     'guest-publication-frame',
   );
   return (
