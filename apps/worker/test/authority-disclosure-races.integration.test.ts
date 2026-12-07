@@ -956,6 +956,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             receipts: active.receipts,
           });
         }
+      // The preceding revoked terminal case archived this business thread.
+      // Start the isolated production follow with an active root.
+      await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
       if (page) {
         const followLogin = await createSession(personId);
         const followContext = await authenticateSession(followLogin.token, {
@@ -1154,7 +1157,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       // Open the public BrandMedia route against the real Worker and the
       // same isolated PostgreSQL module: revoke the binding before Web E.
-      await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
       const brandLogin = await createSession(personId);
       const brandContext = await authenticateSession(brandLogin.token, {
         organizationId,
