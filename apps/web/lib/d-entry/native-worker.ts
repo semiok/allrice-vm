@@ -2,9 +2,15 @@ import { addAbortListener } from 'node:events';
 import {
   ApiErrorSchema,
   accountAttachmentBinary,
+  accountPortalDeadlineHeader,
   type DEntrySelectionInput,
   type RequestContext,
 } from '@allrice/contracts';
+import {
+  accountPublicationHeader,
+  accountPublicationKindHeader,
+  type DEntryAccountPublication,
+} from '@allrice/database';
 import { DEntryDependencyUnavailable } from './release-policy';
 
 const prewarmHttpTimeoutMs = 15_000;
@@ -130,7 +136,13 @@ export function requestAccountWorkbench(
     | 'retire'
     | 'session-change',
   fields: Record<string, unknown>,
-  options?: { allowAuthorityRejection: true },
+  options?: {
+    allowAuthorityRejection?: true;
+    statusPublication?: Pick<
+      DEntryAccountPublication,
+      'accountKind' | 'portalExpiresAt'
+    >;
+  },
 ) {
   const preparation =
     operation === 'prepare' ||
@@ -140,11 +152,20 @@ export function requestAccountWorkbench(
     '/internal/d-entry/account/' + operation,
     workerBase(),
   );
+  const publication =
+    operation === 'status' ? options?.statusPublication : undefined;
   const init = {
     method: 'POST',
     headers: {
       authorization: 'Bearer ' + input.token,
       'content-type': 'application/json',
+      ...(publication && { [accountPublicationHeader]: '1' }),
+      ...(publication?.accountKind && {
+        [accountPublicationKindHeader]: publication.accountKind,
+      }),
+      ...(publication?.portalExpiresAt !== undefined && {
+        [accountPortalDeadlineHeader]: String(publication.portalExpiresAt),
+      }),
     },
     body: JSON.stringify({
       ...fields,

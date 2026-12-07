@@ -327,6 +327,16 @@ function assertPortalDeadline(expiresAt: number | undefined) {
     throw new DataAccessError('authentication_required');
 }
 
+function publicationPortalDeadline(request: IncomingMessage) {
+  return z
+    .string()
+    .regex(/^\d+$/)
+    .transform(Number)
+    .pipe(z.int().positive())
+    .optional()
+    .parse(request.headers[accountPortalDeadlineHeader]);
+}
+
 const unavailable = () => new DEntryNativeUnavailable();
 const denied = () => new DataAccessError('authorization_denied');
 export function accountNeedsPreparation(error: unknown) {
@@ -856,6 +866,8 @@ export function createDEntryAccountWorkbenchHandlers(
       operation === 'brand-media-bootstrap';
     let loss: { revoked: AbortSignal; renew: () => Promise<never> } | undefined;
     let portalExpiresAt: number | undefined;
+    let statusAccountKind: DEntryAccountPublication['accountKind'];
+    let statusBound = false;
     let assertRenewalIntent: (() => void) | undefined;
     function assertPortal() {
       assertPortalDeadline(portalExpiresAt);
@@ -896,6 +908,13 @@ export function createDEntryAccountWorkbenchHandlers(
       signal.throwIfAborted();
       if (stopping) throw unavailable();
       const token = dEntryBearer(request);
+      if (operation === 'status') {
+        portalExpiresAt = publicationPortalDeadline(request);
+        statusAccountKind =
+          DEntryAccountPublicationSchema.shape.accountKind.parse(
+            request.headers[accountPublicationKindHeader],
+          );
+      }
       const capture = publicationCapture.getStore()!;
       async function publishBody(
         login: RequestContext,
@@ -917,6 +936,7 @@ export function createDEntryAccountWorkbenchHandlers(
           portalExpiresAt,
           sources ?? (capture.sources.length ? capture.sources : selected),
           capture.owner,
+          statusAccountKind,
         );
         const wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
         await publishAccount(
@@ -969,7 +989,8 @@ export function createDEntryAccountWorkbenchHandlers(
           ? inputs.select.parse(await readBody(request, 4096, signal))
           : undefined;
       const requestedNavigation = brandMedia ?? selectionRequest;
-      portalExpiresAt = requestedNavigation?.portalExpiresAt;
+      if (operation !== 'status')
+        portalExpiresAt = requestedNavigation?.portalExpiresAt;
       assertPortal();
       const navigation = requestedNavigation?.navigation;
       const intent = (() => {
@@ -1338,6 +1359,9 @@ export function createDEntryAccountWorkbenchHandlers(
           : undefined,
       );
       const { document, current, active, renew } = admission;
+      statusBound =
+        operation === 'status' &&
+        requestedWorkspace === document.scope.workspaceId;
       if (renewable) loss = { revoked: document.revoked, renew };
       const authorize = (checking: AbortSignal) =>
         current(checking, observedNavigation ? { observe: true } : undefined);
@@ -1808,10 +1832,18 @@ export function createDEntryAccountWorkbenchHandlers(
         // from an unauthorized document. No admitted write is replayed.
         failure = await loss.renew().catch((reason: unknown) => reason);
       }
-      try {
-        assertPortal();
-      } catch (cause) {
-        failure = cause;
+      const statusDenied =
+        statusBound &&
+        failure instanceof DataAccessError &&
+        !(failure instanceof DEntryA2WriteFrozenError) &&
+        (failure.code === 'authorization_denied' ||
+          failure.code === 'not_found');
+      if (!statusDenied) {
+        try {
+          assertPortal();
+        } catch (cause) {
+          failure = cause;
+        }
       }
       if (
         failure instanceof AccountDocumentRenewal &&
@@ -1858,9 +1890,17 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       }
       if (!attachmentRequestId) {
-        if (teamRead && failure instanceof DEntryA2WriteFrozenError)
+        if (
+          (teamRead || statusBound) &&
+          failure instanceof DEntryA2WriteFrozenError
+        )
           failure = unavailable();
-        sendDEntryHttpProblem(response, failure);
+        sendDEntryHttpProblem(
+          response,
+          failure,
+          undefined,
+          statusDenied ? { boundStatusDenied: true } : undefined,
+        );
       } else {
         if (!request.complete && !response.headersSent)
           response.setHeader('connection', 'close');
@@ -1942,13 +1982,7 @@ export function createDEntryAccountWorkbenchHandlers(
           request.headers[accountPublicationKindHeader],
         );
       const brandMediaConnectionId = scope.brandMedia && randomUUID();
-      const portalExpiresAt = z
-        .string()
-        .regex(/^\d+$/)
-        .transform(Number)
-        .pipe(z.int().positive())
-        .optional()
-        .parse(request.headers[accountPortalDeadlineHeader]);
+      const portalExpiresAt = publicationPortalDeadline(request);
       assertPortalDeadline(portalExpiresAt);
       const token = dEntryBearer(request);
       admission = await enter(

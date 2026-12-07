@@ -14,6 +14,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import {
+  accountPortalDeadlineHeader,
   brandMediaRelease,
   DEntryAccountWorkbenchRootSchema,
   dEntryEmployeeAgentPresetId,
@@ -22,6 +23,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  accountPublicationKindHeader,
   addEmployeeInstanceModule,
   assertDEntryAccountHostReader,
   assertDEntryBrandMediaCutoverAdmission,
@@ -39,6 +41,7 @@ import {
   revokeSession,
   setEmployeeInstanceModuleEnabled,
   type DEntryAccountPublicationSource,
+  type DEntryAccountPublication,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright-core';
@@ -54,6 +57,11 @@ import {
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import { resolvePortal } from '../../web/lib/portal/config.ts';
+import {
+  createPortalSession,
+  portalSessionCookieName,
+} from '../../web/lib/portal/session.ts';
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
@@ -137,6 +145,7 @@ type Trial = {
   observed: string[];
   atGate?: ReturnType<typeof deferred<void>>;
   resume?: ReturnType<typeof deferred<void>>;
+  beforeWorkerPublication?: (proof: DEntryAccountPublication) => Promise<void>;
 };
 
 function queueTrial(
@@ -452,8 +461,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         owner: () => installed,
         authenticate: authenticateSession,
         assertOpen: async () => {},
-        publishAccount: (proof, token, signal, write) => {
+        publishAccount: async (proof, token, signal, write) => {
           const active = trial!;
+          if (active.beforeWorkerPublication)
+            await active.beforeWorkerPublication(proof);
           return publishDEntryAccountOutput(
             proof,
             token,
@@ -719,6 +730,23 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         heldResponse.receipts.filter(({ kind }) => kind === 'handoff'),
       ).toEqual([]);
 
+      function readStatus(
+        login: Trial['login'],
+        extra: Record<string, string> = {},
+      ) {
+        return fetch(origin + '/api/v1/d-entry/account/status', {
+          method: 'POST',
+          headers: {
+            origin,
+            cookie: 'allrice_session=' + login.token,
+            'content-type': 'application/json',
+            'x-allrice-organization-id': organizationId,
+            'x-allrice-workspace-id': workspaceId,
+            ...extra,
+          },
+          body: JSON.stringify({ accountId: scope.accountId, workspaceId }),
+        });
+      }
       for (const status of [503, 401, 403]) {
         const login = await createSession(personId);
         const context = await authenticateSession(login.token, {
@@ -730,20 +758,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         owner = document(context);
         const active = (trial = queueTrial('http-body', login, true));
         active.holdAt = 0;
-        const directoryStatus = fetch(
-          origin + '/api/v1/d-entry/account/status',
-          {
-            method: 'POST',
-            headers: {
-              origin,
-              cookie: 'allrice_session=' + login.token,
-              'content-type': 'application/json',
-              'x-allrice-organization-id': organizationId,
-              'x-allrice-workspace-id': workspaceId,
-            },
-            body: JSON.stringify({ accountId: scope.accountId, workspaceId }),
-          },
-        );
+        const directoryStatus = readStatus(login);
         await Promise.race([
           active.atGate!.promise,
           directoryStatus.then((reply) => {
@@ -797,6 +812,89 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(
           active.receipts.filter(({ kind }) => kind === 'handoff'),
         ).toHaveLength(0);
+      }
+
+      const boundLogin = await createSession(personId);
+      const boundContext = await authenticateSession(boundLogin.token, {
+        organizationId,
+        workspaceId,
+      });
+      if (!boundContext) throw Error('missing directory publication login');
+      scope = { ...scope, accountId: randomUUID() };
+      owner = document(boundContext);
+      const revokedBeforeWorker = (trial = queueTrial(
+        'http-body',
+        boundLogin,
+        false,
+      ));
+      revokedBeforeWorker.beforeWorkerPublication = async () => {
+        await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+      };
+      try {
+        const response = await readStatus(boundLogin);
+        expect(response.status).toBe(403);
+        expect(await response.text()).toBe('');
+        expect(revokedBeforeWorker.receipts).toEqual([]);
+      } finally {
+        await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+      }
+
+      const portalEnabled = process.env.ALLRICE_PORTAL_AUTH_ENABLED;
+      const portalSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
+      const localPortal = process.env.ALLRICE_LOCAL_PORTAL;
+      vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '1');
+      vi.stubEnv(
+        'ALLRICE_PORTAL_SESSION_SECRET',
+        'fixture-signing-key-for-directory-status',
+      );
+      vi.stubEnv('ALLRICE_LOCAL_PORTAL', 'snow');
+      try {
+        const portal = resolvePortal(new URL(origin).host);
+        if (!portal) throw Error('missing fixture tenant portal');
+        const issue = Date.now() - 7 * 24 * 60 * 60 * 1000 + 3_000;
+        const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(issue);
+        const signed = createPortalSession({
+          portal,
+          subject: personId,
+          organizationId,
+          workspaceId,
+        });
+        clock.mockRestore();
+        const expireBeforeWorker = (trial = queueTrial(
+          'http-body',
+          boundLogin,
+          false,
+        ));
+        expireBeforeWorker.beforeWorkerPublication = async (proof) => {
+          expect(proof).toMatchObject({
+            loginSessionId: boundContext.sessionId,
+            accountKind: 'employee',
+            portalExpiresAt: signed.expiresAt.getTime(),
+          });
+          await new Promise<void>((resolve) =>
+            setTimeout(
+              resolve,
+              Math.max(0, signed.expiresAt.getTime() - Date.now() + 5),
+            ),
+          );
+        };
+        const response = await readStatus(boundLogin, {
+          cookie: `allrice_session=${boundLogin.token}; ${portalSessionCookieName}=${signed.value}`,
+          [accountPublicationKindHeader]: 'platform_admin',
+          [accountPortalDeadlineHeader]: '9999999999999',
+        });
+        expect(response.status).toBe(401);
+        expect(expireBeforeWorker.receipts).toEqual([]);
+        expect(
+          await authenticateSession(boundLogin.token, {
+            organizationId,
+            workspaceId,
+          }),
+        ).not.toBeNull();
+      } finally {
+        vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', portalEnabled);
+        vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', portalSecret);
+        vi.stubEnv('ALLRICE_LOCAL_PORTAL', localPortal);
       }
 
       const samples: AuthoritySample[] = [];

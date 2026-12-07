@@ -210,9 +210,17 @@ export async function readDEntrySessionPublicationSource(
 }
 
 function monotonicPortalDeadline(expiresAt?: number) {
-  return expiresAt === undefined
-    ? Infinity
-    : performance.now() + (expiresAt - Date.now());
+  if (expiresAt === undefined)
+    return { publishBefore: Infinity, confirmedExpiredAt: Infinity };
+  const started = performance.now();
+  const remaining = expiresAt - Date.now();
+  const received = performance.now();
+  if (remaining <= 0)
+    return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  return {
+    publishBefore: started + remaining,
+    confirmedExpiredAt: received + remaining,
+  };
 }
 
 async function lockBrowser(
@@ -487,9 +495,9 @@ export async function publishDEntryAccountOutput(
     signal.throwIfAborted();
     if (confirmedDenial) throw confirmedDenial;
     const now = performance.now();
-    if (now >= Math.min(portal, confirmedLoginExpiry))
+    if (now >= Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry))
       throw new DataAccessError('authentication_required');
-    if (now >= publishBefore)
+    if (now >= Math.min(portal.publishBefore, publishBefore))
       throw Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN');
     if (issue) throw issue;
     enqueue();
@@ -554,7 +562,10 @@ export async function publishDEntryAccountOutput(
     // facts already established for this frame to decide its close reason.
     if (confirmedDenial) throw confirmedDenial;
     if (isDenial(error)) throw error;
-    if (performance.now() >= Math.min(portal, confirmedLoginExpiry))
+    if (
+      performance.now() >=
+      Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
+    )
       throw new DataAccessError('authentication_required');
     throw error;
   }

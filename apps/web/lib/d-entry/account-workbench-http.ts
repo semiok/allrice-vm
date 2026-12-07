@@ -416,6 +416,16 @@ export async function controlAccountWorkbench(
           input,
           operation,
           fields,
+          {
+            statusPublication: {
+              portalExpiresAt: brandMediaPortalDeadline(
+                request,
+                input.context,
+                fields.workspaceId,
+              ),
+              accountKind: portalAccountKind(request.headers.get('host')),
+            },
+          },
         );
         if (accountRenewal(upstream)) return renewedDocument(upstream);
         const directory = await readDEntryWorkerJson(
@@ -499,6 +509,12 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
+    if (
+      operation === 'status' &&
+      error instanceof DEntryWorkerProblem &&
+      error.status === 403
+    )
+      return reply(new Response(null, { status: 403 }));
     const response = reply(dEntryErrorResponse(error));
     if (operation === 'attachment' && error instanceof DEntryWorkerProblem)
       response.headers.set(
