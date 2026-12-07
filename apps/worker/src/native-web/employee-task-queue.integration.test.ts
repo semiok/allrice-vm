@@ -2341,10 +2341,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await finish(peer.id);
       releasePreparation.resolve();
       await waitForPromptFact(awaitingAck.promise, active);
-      // A4 writers and activity recording can take the actual Host row.
+      // Queue scans can briefly lock the Host row. This probe must acquire it
+      // before the test releases the pending ACK.
       await db.begin(async (tx) => {
-        await tx`select 1 from allrice_d_entry_account_hosts
-          where person_id=${f.initial.personId} for update nowait`;
+        await tx`set local lock_timeout = '500ms'`;
+        const rows = await tx`select 1 from allrice_d_entry_account_hosts
+          where person_id=${f.initial.personId} for update`;
+        expect(rows).toHaveLength(1);
       });
       // The original login and exact physical VM still order revocation.
       await expect(
