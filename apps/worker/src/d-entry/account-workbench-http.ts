@@ -48,6 +48,7 @@ import {
 } from '@allrice/contracts';
 import {
   accountDirectoryPublicationSources,
+  accountInjectedRelayHeader,
   accountNavigationClaimPrefix,
   accountNavigationReceiptPrefix,
   accountPublicationClaimPrefix,
@@ -1456,7 +1457,9 @@ export function createDEntryAccountWorkbenchHandlers(
               )
                 throw denied();
               const body = JSON.stringify(view);
-              if (requestedPublication || capture.owner) {
+              const injectedRelay =
+                !requestedPublication && intent && !intent.proof;
+              if (!injectedRelay) {
                 if (!intent?.proof) throw denied();
                 const scope = browserPublication(
                   login,
@@ -1491,6 +1494,8 @@ export function createDEntryAccountWorkbenchHandlers(
               }
               assertEligible();
               assertLive();
+              if (injectedRelay)
+                response.setHeader(accountInjectedRelayHeader, '1');
               writeJson(response, body, 200);
             },
           );

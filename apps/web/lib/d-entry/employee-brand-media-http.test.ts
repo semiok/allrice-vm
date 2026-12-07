@@ -7,6 +7,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  accountInjectedRelayHeader,
   accountPublicationHeader,
   BrandMediaError,
   DataAccessError,
@@ -381,6 +382,18 @@ it('opens BrandMedia using a Worker receipt bound to its final publication scope
     expect(await renew.json()).toEqual({ state: 'renew' });
     relay.mockResolvedValueOnce(Response.json(body));
     expect((await POST(open(), route)).status).toBe(403);
+    const injected = () =>
+      Response.json(body, { headers: { [accountInjectedRelayHeader]: '1' } });
+    relay.mockResolvedValueOnce(injected());
+    await withDEntryAccountHttpPublication(async (scope) => {
+      expect((await POST(open(), route)).status).toBe(403);
+      expect(scope()).toBeUndefined();
+    });
+    relay.mockResolvedValueOnce(injected());
+    const direct = await POST(open(), route);
+    expect(direct.status).toBe(200);
+    expect(await direct.json()).toEqual(body);
+    expect(direct.headers.has(accountInjectedRelayHeader)).toBe(false);
   } finally {
     relay.mockRestore();
   }

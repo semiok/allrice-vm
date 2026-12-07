@@ -16,6 +16,7 @@ import {
   WorkbenchFileUploadSchema,
 } from '@allrice/contracts';
 import {
+  accountInjectedRelayHeader,
   accountPublicationStatusHeader,
   BrandContentError,
   addEmployeeInstanceModule,
@@ -24,6 +25,7 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   EmployeeModuleError,
+  hasDEntryAccountHttpPublication,
   IdentityError,
   isPlatformAdmin,
   listBrandContentBrands,
@@ -392,21 +394,31 @@ async function bootstrapEmployeeBrandMedia(
       );
       const view = receipt?.brandMedia;
       const navigation = receipt?.navigation;
+      // Only the private Worker can identify a response from an injected
+      // relay. Requests owned by the final HTTP writer always need a receipt.
+      const injectedRelay =
+        !receipt &&
+        upstream.ok &&
+        !problem &&
+        !hasDEntryAccountHttpPublication() &&
+        upstream.headers.get(accountInjectedRelayHeader) === '1';
       if (
-        !receipt ||
-        (renewal
-          ? Boolean(view || navigation || problem)
-          : navigation?.accountId !== fields.accountId ||
-            navigation.connectionId !== fields.navigation.connectionId ||
-            navigation.sequence !== fields.navigation.sequence ||
-            (problem
-              ? Boolean(view)
-              : !view ||
-                view.root.employeeInstanceId !== selection.employeeInstanceId ||
-                (selection.threadId !== undefined &&
-                  view.root.threadId !== selection.threadId) ||
-                view.calendar.month !== fields.calendar.month ||
-                view.calendar.timezone !== fields.calendar.timezone))
+        !injectedRelay &&
+        (!receipt ||
+          (renewal
+            ? Boolean(view || navigation || problem)
+            : navigation?.accountId !== fields.accountId ||
+              navigation.connectionId !== fields.navigation.connectionId ||
+              navigation.sequence !== fields.navigation.sequence ||
+              (problem
+                ? Boolean(view)
+                : !view ||
+                  view.root.employeeInstanceId !==
+                    selection.employeeInstanceId ||
+                  (selection.threadId !== undefined &&
+                    view.root.threadId !== selection.threadId) ||
+                  view.calendar.month !== fields.calendar.month ||
+                  view.calendar.timezone !== fields.calendar.timezone)))
       ) {
         await upstream.body?.cancel();
         throw new DataAccessError('authorization_denied');

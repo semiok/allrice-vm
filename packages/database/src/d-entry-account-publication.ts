@@ -31,6 +31,7 @@ import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
+export const accountInjectedRelayHeader = 'x-allrice-injected-account-relay';
 export const accountPublicationPeerHeader =
   'x-allrice-account-publication-peer';
 export const accountPublicationKindHeader = 'x-allrice-account-kind';
@@ -502,6 +503,10 @@ const processScope = globalThis as typeof globalThis & {
 // Next's route bundle and the custom HTTP server share the same Node request.
 const webScope = (processScope[webScopeKey] ??=
   new AsyncLocalStorage<HttpPublication>());
+export function hasDEntryAccountHttpPublication() {
+  return webScope.getStore() !== undefined;
+}
+
 export function withDEntryAccountHttpPublication<T>(
   run: (current: () => DEntryAccountPublication | undefined) => T,
 ): T {

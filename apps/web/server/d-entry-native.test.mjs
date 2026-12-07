@@ -251,17 +251,18 @@ it.for([true, false])(
     const [peer, request] = await joined;
     await opened;
     const publicationPeer = request.headers[accountPublicationPeerHeader];
+    const frame = JSON.stringify({ type: 'end', streamId: 'fixture-follow' });
     if (injectedDial) {
       expect(publicationPeer).toBeUndefined();
       const delivered = once(browser, 'message');
-      peer.send('native rc.2 fixture frame');
-      expect((await delivered)[0].toString()).toBe('native rc.2 fixture frame');
+      peer.send(frame);
+      expect((await delivered)[0].toString()).toBe(frame);
     } else {
       expect(publicationPeer).toBeTypeOf('string');
       const received = vi.fn();
       browser.on('message', received);
       const closed = once(browser, 'close');
-      peer.send('native rc.2 fixture frame');
+      peer.send(frame);
       expect((await closed)[0]).toBe(4403);
       expect(received).not.toHaveBeenCalled();
     }
