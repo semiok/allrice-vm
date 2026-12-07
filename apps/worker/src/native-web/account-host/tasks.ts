@@ -39,9 +39,13 @@ import {
   prepareAccountTeamReturn,
 } from '../account-team-return-authority.js';
 import type { NativeDelegationInboxLookup } from '../account-guest-control.js';
-import { createAccountTaskObserver } from '../account-task-observer.js';
+import {
+  createAccountTaskObserver,
+  readAccountDispatchReceipt,
+} from '../account-task-observer.js';
 import {
   joinFailedAccountPrompt,
+  withAccountPromptOfferWire,
   withAccountPromptScope,
 } from '../account-prompt-scope.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
@@ -183,6 +187,64 @@ export async function prepareDelegatedInboxPrompt(
   active.throwIfAborted();
 }
 
+const inboxErrorCodes = new Set([
+  'gateway/bad-request',
+  'gateway/cancelled',
+  'gateway/internal',
+  'gateway/unavailable',
+  'session/agent-busy',
+  'session/attachment-invalid',
+  'session/invalid-time-zone',
+  'session/model-unavailable',
+  'session/not-found',
+  'session/writer-held',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'ERR_STREAM_DESTROYED',
+  'PRINCIPAL_JOIN_UNKNOWN',
+  'PRINCIPAL_REMOTE_RESULT_INVALID',
+  'PRINCIPAL_SCOPE_CLOSED',
+]);
+
+/** The transport and principal can both wrap an error. Keep its coded
+ * causes without logging native messages, remote details or payloads. */
+export function accountInboxFailureDiagnostic(
+  error: unknown,
+  signal: AbortSignal,
+  wireError?: Error,
+) {
+  function causeChain(reason: unknown) {
+    const chain = [];
+    const seen = new Set<Error>();
+    while (reason instanceof Error && !seen.has(reason) && chain.length < 8) {
+      seen.add(reason);
+      const detail = accountControlDiagnostic(reason);
+      const code: unknown =
+        Object.getOwnPropertyDescriptor(reason, 'code')?.value ??
+        reason.message;
+      chain.push({
+        errorType:
+          reason instanceof RemoteError ? 'RemoteError' : detail.errorType,
+        errorCode:
+          typeof code === 'string' && inboxErrorCodes.has(code)
+            ? code
+            : detail.errorCode,
+        ...('httpStatus' in detail && { httpStatus: detail.httpStatus }),
+      });
+      reason = Object.getOwnPropertyDescriptor(reason, 'cause')?.value;
+    }
+    return chain;
+  }
+  return {
+    ...accountControlDiagnostic(error, signal),
+    failureChain: causeChain(error),
+    ...(wireError && { transportChain: causeChain(wireError) }),
+    ...(signal.aborted && { cancellationChain: causeChain(signal.reason) }),
+  };
+}
+
 export function createAccountHostTaskRuntime(
   input: AccountHostInput,
   entries: ReadonlyMap<string, Entry>,
@@ -259,6 +321,14 @@ export function createAccountHostTaskRuntime(
       tx: EmployeeInboxTransaction,
     ) => assertExact(entry, active, true, undefined, { transaction: tx });
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
+    const readCurrentInbox: Parameters<
+      typeof readAccountDispatchReceipt
+    >[0] = async (root, wanted, signal) => {
+      await assertAttached(signal);
+      const fact = await readInbox(entry, root, wanted, signal, owner);
+      await assertAttached(signal);
+      return fact;
+    };
     async function readCheckpoint(
       binding: DEntryEmployeeSessionBinding,
       requestId: string,
@@ -289,8 +359,7 @@ export function createAccountHostTaskRuntime(
     }
     const observeCurrentTask = createAccountTaskObserver({
       host: entry.host,
-      readInbox: (root, wanted, signal) =>
-        readInbox(entry, root, wanted, signal, owner),
+      readInbox: readCurrentInbox,
       async readCheckpoint(task, acceptance, signal) {
         if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
         const teamReturn = task.input.teamReturnToLead === true;
@@ -486,6 +555,18 @@ export function createAccountHostTaskRuntime(
         let rejected = false;
         let stage = 'authority';
         const started = performance.now();
+        const reportInboxFailure = (
+          phase: string,
+          error: unknown,
+          active: AbortSignal,
+          wireError?: Error,
+        ) =>
+          console.warn('[person-vm] account native inbox result unconfirmed', {
+            executionId: task.id,
+            stage: phase,
+            elapsedMs: Math.round(performance.now() - started),
+            ...accountInboxFailureDiagnostic(error, active, wireError),
+          });
         const preparing = AbortSignal.any([
           signal,
           AbortSignal.timeout(nativePromptPreparationMs),
@@ -610,6 +691,40 @@ export function createAccountHostTaskRuntime(
             },
             signal,
             async (scope, observer, markInboxAccepted, beginInboxOffer) => {
+              const readPinnedInbox: Parameters<
+                typeof readAccountDispatchReceipt
+              >[0] = async (root, wanted, active) =>
+                inboxFacts
+                  .nullable()
+                  .parse(
+                    await call(
+                      entry,
+                      'read-inbox',
+                      { id: root, ...wanted },
+                      active,
+                      owner,
+                      assertAttached,
+                    ),
+                  );
+              const recoverySignal = () =>
+                AbortSignal.any([
+                  signal,
+                  AbortSignal.timeout(nativePromptPreparationMs),
+                ]);
+              const reconcileReceipt = (
+                read: Parameters<typeof readAccountDispatchReceipt>[0],
+                checking: AbortSignal,
+                messageId?: string,
+              ) =>
+                readAccountDispatchReceipt(
+                  read,
+                  task,
+                  checking,
+                  messageId,
+                ).catch((error: unknown) => {
+                  reportInboxFailure('inbox-reconcile', error, checking);
+                  return undefined;
+                });
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
@@ -653,7 +768,13 @@ export function createAccountHostTaskRuntime(
                     })
                   : null;
               stage = 'inbox-authority';
-              await withInboxAuthority(async (active, tx) => {
+              let joinedScope = false;
+              let nativeAcknowledged = false;
+              const acknowledge = () => {
+                nativeAcknowledged = true;
+                markInboxAccepted();
+              };
+              const offer = withInboxAuthority(async (active, tx) => {
                 await assertEmployeeInboxClaim(tx, entry.host, task, active);
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
@@ -736,50 +857,100 @@ export function createAccountHostTaskRuntime(
                 await assertAttached(active);
                 const offering = beginInboxOffer(active);
                 offered = true;
-                await scope
-                  .invoke(invocation, offering)
-                  .catch(async (error: unknown) => {
-                    rejected =
-                      !!error &&
-                      typeof error === 'object' &&
-                      'code' in error &&
-                      typeof error.code === 'string' &&
-                      isCertainNativePromptRejection(invocation, error.code);
-                    // A failed scope close can outlive the local control
-                    // callback. Quarantine this exact runtime until native exit.
-                    if (!rejected) {
-                      await joinFailedAccountPrompt({
-                        closeScope: () => scope.close(),
-                        async joinJob(signal) {
-                          await job.cancelAndWait(signal);
-                        },
-                        quarantine(cause) {
-                          stage = 'inbox-join';
-                          const failure = new PersonVmError(
-                            'CLEANUP_INCOMPLETE',
-                            { cause },
-                          );
-                          entry.failure = failure;
-                          entry.stop.abort(failure);
-                          console.warn(
-                            '[person-vm] native inbox scope close unconfirmed',
-                            {
-                              executionId: task.id,
-                              ...accountControlDiagnostic(cause),
-                            },
-                          );
-                        },
-                        cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
-                        exactStop: AbortSignal.any([
-                          (entry.exactStop ??= new AbortController()).signal,
-                          owner.jobExited,
-                        ]),
-                      });
+                const wire: { error?: Error } = {};
+                try {
+                  await withAccountPromptOfferWire(wire, () =>
+                    scope.invoke(invocation, offering),
+                  );
+                } catch (error) {
+                  rejected =
+                    !!error &&
+                    typeof error === 'object' &&
+                    'code' in error &&
+                    typeof error.code === 'string' &&
+                    isCertainNativePromptRejection(invocation, error.code);
+                  if (rejected) throw error;
+                  reportInboxFailure(
+                    'inbox-offer',
+                    error,
+                    offering,
+                    wire.error,
+                  );
+                  if (source === 'prompt' && !signal.aborted) {
+                    // An exact durable splice can keep the original scope
+                    // serving tools while the acknowledged input runs.
+                    const receipt = await reconcileReceipt(
+                      readPinnedInbox,
+                      recoverySignal(),
+                    );
+                    if (receipt) {
+                      acknowledge();
+                      return receipt;
                     }
-                    throw error;
+                  }
+                  // Keep the write fence until scope join or exact job exit.
+                  joinedScope = await joinFailedAccountPrompt({
+                    closeScope: () => scope.close(),
+                    async joinJob(signal) {
+                      await job.cancelAndWait(signal);
+                    },
+                    quarantine(cause) {
+                      stage = 'inbox-join';
+                      const failure = new PersonVmError('CLEANUP_INCOMPLETE', {
+                        cause,
+                      });
+                      entry.failure = failure;
+                      entry.stop.abort(failure);
+                      reportInboxFailure(stage, cause, offering);
+                    },
+                    cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
+                    exactStop: AbortSignal.any([
+                      (entry.exactStop ??= new AbortController()).signal,
+                      owner.jobExited,
+                    ]),
                   });
-                markInboxAccepted();
+                  throw error;
+                }
+                acknowledge();
               }, 'exact-job');
+              const reconciled = await offer.catch(async (error: unknown) => {
+                if (
+                  (!joinedScope && !nativeAcknowledged) ||
+                  source !== 'prompt' ||
+                  signal.aborted
+                )
+                  throw error;
+                if (nativeAcknowledged)
+                  reportInboxFailure(
+                    'inbox-authority-settlement',
+                    error,
+                    signal,
+                  );
+                const checking = recoverySignal();
+                const receipt = await reconcileReceipt(
+                  readCurrentInbox,
+                  checking,
+                );
+                if (receipt) {
+                  markInboxAccepted();
+                  return receipt;
+                }
+                // An empty journal lookup can also mean unavailable or
+                // incomplete evidence. Only the live exact occurrence can
+                // attest a negative after the write's scope has joined.
+                if (joinedScope && receipt === null) {
+                  try {
+                    const inserted =
+                      await observer.readInsertedMessageId(checking);
+                    await assertAttached(checking);
+                    if (inserted === undefined) return noAcceptance(true);
+                  } catch (cause) {
+                    reportInboxFailure('inbox-occurrence', cause, checking);
+                  }
+                }
+                throw error;
+              });
+              if (reconciled) return reconciled;
               stage = 'inbox-receipt';
               const messageId = await observer
                 .readInsertedMessageId(signal)
@@ -789,7 +960,7 @@ export function createAccountHostTaskRuntime(
                     '[person-vm] native prompt insertion receipt unavailable',
                     {
                       executionId: task.id,
-                      ...accountControlDiagnostic(error, signal),
+                      ...accountInboxFailureDiagnostic(error, signal),
                     },
                   );
                   return undefined;
@@ -797,56 +968,42 @@ export function createAccountHostTaskRuntime(
               // This fact only reconciles the already offered attempt. Its
               // durable acceptance still goes through the current A3/A4
               // writer. The private read needs the exact original Guest.
-              const fact = inboxFacts.nullable().parse(
-                await call(
-                  entry,
-                  'read-inbox',
-                  {
-                    id: task.nativeSessionId,
-                    requestId: task.requestId,
-                    messageId,
-                    source,
-                    scopeId,
-                  },
+              try {
+                const receipt = await readAccountDispatchReceipt(
+                  readPinnedInbox,
+                  task,
                   signal,
-                  owner,
-                  assertAttached,
-                ),
-              );
-              if (
-                !fact ||
-                (messageId !== undefined && fact.messageId !== messageId)
-              )
-                throw unavailable();
-              return {
-                kind: 'accepted',
-                executionId: task.id,
-                attemptId: attempt.attemptId,
-                receiptId: fact.messageId,
-                messageId: fact.messageId,
-                cursor: fact.cursor,
-              };
+                  messageId,
+                );
+                if (!receipt) throw unavailable();
+                return receipt;
+              } catch (error) {
+                reportInboxFailure(stage, error, signal);
+                if (source === 'prompt' && !signal.aborted) {
+                  const receipt = await reconcileReceipt(
+                    readCurrentInbox,
+                    recoverySignal(),
+                    messageId,
+                  );
+                  if (receipt) return receipt;
+                }
+                throw error;
+              }
             },
             preparing,
           );
         } catch (error) {
           if (offered && !rejected) {
-            console.warn(
-              '[person-vm] account native inbox result unconfirmed',
-              {
-                executionId: task.id,
-                stage,
-                elapsedMs: Math.round(performance.now() - started),
-                ...accountControlDiagnostic(error, signal),
-              },
-            );
+            reportInboxFailure(stage, error, signal);
             throw error;
           }
           const timedOut = [error, signal.reason, preparing.reason].some(
             (reason) =>
               reason instanceof DOMException && reason.name === 'TimeoutError',
           );
-          const diagnostic = accountControlDiagnostic(error, signal);
+          const diagnostic = rejected
+            ? accountInboxFailureDiagnostic(error, signal)
+            : accountControlDiagnostic(error, signal);
           // A joined shutdown before a native offer leaves the original
           // ticket eligible for the next Host. A lost ACK took the branch above.
           const retryable =

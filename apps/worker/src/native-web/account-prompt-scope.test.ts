@@ -43,7 +43,7 @@ it('quarantines the Host and keeps the write fence until a failed job cancellati
     expect(joinJob.mock.calls[1]?.[0].aborted).toBe(false);
   } finally {
     finish();
-    await held;
+    await expect(held).resolves.toBe(false);
     lifetime.abort();
   }
   expect(releaseAuthority).toHaveBeenCalledOnce();
@@ -70,9 +70,62 @@ it('satisfies a held join using confirmed exit of the exact VM', async () => {
     expect(quarantine).toHaveBeenCalledOnce();
   } finally {
     exactStop.abort();
-    await joining;
+    await expect(joining).resolves.toBe(false);
   }
   expect(joinJob).toHaveBeenCalledOnce();
+});
+
+it('reports a joined scope while its original Guest remains available', async () => {
+  const joinJob = vi.fn();
+  const quarantine = vi.fn();
+  await expect(
+    joinFailedAccountPrompt({
+      closeScope: async () => {},
+      joinJob,
+      quarantine,
+      cleanupTimeoutMs: 3_000,
+      exactStop: new AbortController().signal,
+    }),
+  ).resolves.toBe(true);
+  expect(joinJob).not.toHaveBeenCalled();
+  expect(quarantine).not.toHaveBeenCalled();
+});
+
+it('closes the prompt observer after a proved no-intake result', async () => {
+  const terminal = deferredPromptFact<'ended'>();
+  const closeActivity = vi.fn(async () => {});
+  const closeObserver = vi.fn(async () => {
+    terminal.resolve('ended');
+  });
+  const { signal } = new AbortController();
+  const owner = {
+    modelAdapterId: 'fixture-model',
+    revoked: signal,
+    acquirePrincipal: () => ({ run: async () => ({}), close: closeActivity }),
+    observeAccountPrompt: () => ({
+      ready: Promise.resolve(),
+      settled: terminal.promise,
+      close: closeObserver,
+    }),
+  } as unknown as Parameters<typeof withAccountPromptScope>[0];
+  const rejection = { kind: 'not-accepted' as const, retryable: true };
+  await expect(
+    withAccountPromptScope(
+      owner,
+      {
+        access: 'execute',
+        scopeId: 'fixture-scope',
+        root: { nativeSessionId: 'fixture-root' },
+      } as DEntryPrincipalIssue,
+      {} as RequestContext,
+      'fixture-request',
+      { memory: true },
+      signal,
+      async () => rejection,
+    ),
+  ).resolves.toBe(rejection);
+  expect(closeObserver).toHaveBeenCalledOnce();
+  expect(closeActivity).toHaveBeenCalledOnce();
 });
 
 it('retains the accepted native tool scope after PostgreSQL loses the transaction reply', async () => {

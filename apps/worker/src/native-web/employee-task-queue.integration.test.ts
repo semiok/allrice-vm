@@ -4,10 +4,17 @@ import {
   readTeamTaskPluginGrant,
   withTeamTaskEmployeeMutation,
 } from '@allrice/database/team-task-plugin';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { EventEmitter, once } from 'node:events';
 import { rm } from 'node:fs/promises';
-import { createServer, ServerResponse, type IncomingMessage } from 'node:http';
+import {
+  type ClientRequest,
+  createServer,
+  ServerResponse,
+  type IncomingMessage,
+} from 'node:http';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -224,6 +231,9 @@ import {
 } from '@allrice/person-vm';
 import { createAccountHostNative } from './account-host/native.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
+import { createAccountHostTaskRuntime } from './account-host/tasks.js';
+import { inboxFacts } from './account-host/wire.js';
+import type { NativeWebModelAdapter } from './launch.js';
 import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
 import {
   createEmployeeSessionAuthority,
@@ -2753,6 +2763,578 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     held.mockRestore();
   }, 30_000);
 
+  it.for([1, 4])(
+    'reconciles native schedule creation across lost Inbox replies at concurrency %i',
+    { timeout: 120_000 },
+    async (width, test) => {
+      const f = await setup({ productionFence: true });
+      await openModelGate(test);
+      const { initial: host, context } = f;
+      const { db } = isolated;
+      await f.queue.configureAccount(host.personId, width);
+      const identity = await requireEmployeePanelsAccess(
+        context,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeInstanceId: f.a.employeeInstanceId,
+          threadId: f.a.threadId,
+        },
+        db,
+      );
+      const active = test.signal;
+      const cleanup: (() => Promise<void>)[] = [];
+      const roots: string[] = [];
+      const plans = ['before', 'after', 'receipt', 'unknown'].map((fault) => ({
+        fault,
+        requestId: randomUUID(),
+        title: '耐久提醒 ' + fault,
+        attempts: [] as string[],
+      }));
+      const scheduled = new Map<string, string>();
+      const scheduleCalls: string[] = [];
+      const references = new Map<
+        string,
+        { sessionId: string; title: boolean }
+      >();
+      const wireErrors: unknown[] = [];
+      const capability = randomBytes(32).toString('base64url');
+      const secret = randomBytes(32).toString('hex');
+      const server = createServer((request, response) => {
+        void (async () => {
+          const chunks = [];
+          for await (const chunk of request) chunks.push(Buffer.from(chunk));
+          if (request.url === '/fixture-vocational-grants') {
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ tools: [] }));
+            return;
+          }
+          expect(request.headers.authorization).toBe('Bearer ' + capability);
+          if (request.url === '/v1/account-control') {
+            expect(request.headers['x-allrice-account-control']).toBe(secret);
+            const { generation, command, args } = JSON.parse(
+              Buffer.concat(chunks).toString(),
+            );
+            expect(generation).toBe(host.generation);
+            let value: object;
+            if (
+              command === 'read-ant-collab-grant' ||
+              command === 'read-subagent-grant'
+            ) {
+              value = { epoch: null };
+            } else if (command === 'read-session') {
+              const session = await readCurrentAccountGuestSessionOrigin(
+                host,
+                args.id,
+                active,
+              );
+              if (!session) throw Error('Unexpected fixture session');
+              value = await readAccountGuestSession({
+                session: session.binding,
+                request: args,
+                requestId: randomUUID(),
+                signal: active,
+              });
+            } else {
+              throw Error('Unexpected fixture account command ' + command);
+            }
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify(value));
+            return;
+          }
+          if (request.url?.startsWith('/v1/reference')) {
+            const { sessionId } = JSON.parse(Buffer.concat(chunks).toString());
+            const reference = randomBytes(32).toString('base64url');
+            references.set(reference, {
+              sessionId,
+              title: request.url.endsWith('/session-title'),
+            });
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ reference }));
+            return;
+          }
+          expect(request.url).toBe('/v1/stream');
+          const ref = String(request.headers['x-allrice-model-call-reference']);
+          const call = references.get(ref);
+          if (!call) throw Error('Missing fixture model reference');
+          references.delete(ref);
+          const payload = JSON.parse(Buffer.concat(chunks).toString()) as {
+            messages?: { role: string }[];
+          };
+          const title = scheduled.get(call.sessionId);
+          const lastInput = payload.messages?.findLast(
+            ({ role }) => role === 'user' || role === 'tool',
+          );
+          const create = !call.title && lastInput?.role === 'user';
+          if (create) {
+            expect(title).toBeDefined();
+            scheduleCalls.push(call.sessionId);
+          }
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            [
+              create
+                ? {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: randomUUID(),
+                    name: 'schedule_create',
+                    argumentsDelta: JSON.stringify({
+                      title,
+                      prompt: '确认这条测试提醒。',
+                      after_seconds: 7200,
+                    }),
+                  }
+                : { type: 'text-delta', index: 0, text: '已创建提醒。' },
+              { type: 'finish', reason: create ? 'tool-calls' : 'stop' },
+            ]
+              .map((frame) => JSON.stringify(frame) + '\n')
+              .join(''),
+          );
+        })().catch((error: unknown) => {
+          wireErrors.push(error);
+          response.destroy();
+        });
+      });
+      const origin = await listen(server);
+      cleanup.push(() => closeServer(server));
+      const adapter: NativeWebModelAdapter = {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        // The fixture's account control installer supplies Agent access
+        // when an enabled vocational tool is configured.
+        vocationalTools: vocationalTools.filter(
+          ({ ref }) => ref === 'market.quote',
+        ),
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+          inputModalities: ['text'],
+        },
+      };
+      const failures: unknown[] = [];
+      try {
+        const cli = createRequire(
+          new URL(
+            '../../../../packages/dsh-web-composition/package.json',
+            import.meta.url,
+          ),
+        ).resolve('@deepseek-ai/dsh/package.json');
+        const fixture = await setupNativeWebFixture(
+          join(dirname(cli), 'lib/bin.js'),
+          roots,
+          cleanup,
+          undefined,
+          {
+            accountHost: true,
+            accountHostKey: host,
+            accountControlSecret: secret,
+            accountVocationalControl: true,
+            identity,
+            loginSessionId: context.sessionId,
+            startupTimeoutMs: 20_000,
+          },
+          adapter,
+        );
+        const plansById = new Map<string, (typeof plans)[number]>(
+          plans.map((plan) => [plan.requestId, plan]),
+        );
+        const reset = () =>
+          Object.assign(Error('fixture response lost'), { code: 'ECONNRESET' });
+        const lost = () =>
+          new PersonVmError('PROVIDER_FAILED', { cause: reset() });
+        const socketFault = new AsyncLocalStorage<'before' | 'after'>();
+        const httpRequests = channel('http.client.request.created');
+        const injectSocketFault = (event: unknown) => {
+          const fault = socketFault.getStore();
+          const request = (event as { request: ClientRequest }).request;
+          if (request.path !== '/api/allricePrincipal/invokeScoped') return;
+          if (fault === 'before')
+            request.once('socket', (socket) => socket.destroy());
+          if (fault === 'after')
+            request.prependOnceListener(
+              'response',
+              (response: IncomingMessage) => response.destroy(reset()),
+            );
+        };
+        httpRequests.subscribe(injectSocketFault);
+        cleanup.push(async () => {
+          httpRequests.unsubscribe(injectSocketFault);
+        });
+        const warnings = vi.spyOn(console, 'warn');
+        cleanup.push(async () => {
+          warnings.mockRestore();
+        });
+        const owner: NativeWebOwner = {
+          ...fixture.owner,
+          acquirePrincipal(...args) {
+            const activity = fixture.owner.acquirePrincipal(...args);
+            return {
+              ...activity,
+              async run(signal) {
+                const scope = await activity.run(signal);
+                return {
+                  ...scope,
+                  async invoke(call, checking) {
+                    if (call.endpoint !== 'session/prompt')
+                      return scope.invoke(call, checking);
+                    const plan = plansById.get(call.args.request.requestId);
+                    if (!plan) throw Error('Unexpected fixture prompt');
+                    plan.attempts.push(call.scopeId);
+                    if (plan.fault === 'unknown') throw lost();
+                    if (
+                      plan.fault === 'after' ||
+                      (plan.fault === 'before' && plan.attempts.length === 1)
+                    )
+                      return socketFault.run(plan.fault, () =>
+                        scope.invoke(call, checking),
+                      );
+                    return scope.invoke(call, checking);
+                  },
+                };
+              },
+            };
+          },
+          observeAccountPrompt(wanted, ...args) {
+            const observation = fixture.owner.observeAccountPrompt(
+              wanted,
+              ...args,
+            );
+            return plansById.get(wanted.requestId)?.fault === 'unknown'
+              ? {
+                  ...observation,
+                  async readInsertedMessageId() {
+                    throw lost();
+                  },
+                }
+              : observation;
+          },
+        };
+        const verify = (checking: AbortSignal) =>
+          fixture.current(context, host, checking);
+        async function control<T>(
+          command: string,
+          args: object,
+          checking = active,
+        ): Promise<T> {
+          const reply = await owner
+            .readAccountControl(
+              secret,
+              JSON.stringify({ generation: host.generation, command, args }),
+              verify,
+              checking,
+            )
+            .catch((cause: unknown) => {
+              throw Error('Fixture native control failed for ' + command, {
+                cause,
+              });
+            });
+          if (!reply || typeof reply !== 'object' || !('value' in reply))
+            throw Error('Missing fixture result for ' + command);
+          return reply.value as T;
+        }
+        const placement = await control<{ id: string; cwd: string }>(
+          'fixture-enroll',
+          { id: f.a.employeeInstanceId },
+        );
+        const sessions: DEntryEmployeeSessionNativePort = {
+          ensurePreset: (preset, checking) =>
+            control('ensure-preset', { preset }, checking),
+          create: (args) => control('create-session', args),
+          async inspect(id, workspaceId, checking, verify) {
+            await verify?.(checking);
+            const fact = await control<
+              Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
+            >('inspect-session', { id, workspaceId }, checking);
+            expect(fact.cwd).toBe(placement.cwd);
+            return { ...fact, cwd: f.a.cwd };
+          },
+          selectBlankPreset: (id, preset, checking) =>
+            control('select-blank-preset', { id, preset }, checking),
+        };
+        const authority = createEmployeeSessionAuthority(sessions);
+        const submissions: {
+          plan: (typeof plans)[number];
+          binding: DEntryEmployeeSessionBinding;
+        }[] = [];
+        for (const plan of plans) {
+          const thread = await createChatSession(
+            context,
+            {
+              title: plan.title,
+              workspaceId: f.a.workspaceId,
+              employeeInstanceId: f.a.employeeInstanceId,
+            },
+            { executionGeneration: '4.0' },
+          );
+          const binding = await authority.open(
+            context,
+            host,
+            { ...f.a, threadId: thread.id, nativeWorkspaceId: placement.id },
+            active,
+          );
+          scheduled.set(binding.nativeSessionId, plan.title);
+          submissions.push({ plan, binding });
+        }
+        const job = { ...fixture.job, jobId: owner.nativeInstanceId };
+        await db`update allrice_d_entry_account_hosts set job_id=${job.jobId}
+          where person_id=${host.personId}`;
+        const entry = {
+          host,
+          secret,
+          owner,
+          job,
+          launch: fixture.launch,
+          adapter,
+          stop: fixture.lifetime,
+          profiles: new Map(),
+        } as Entry;
+        const entries = new Map([[host.personId, entry]]);
+        const unexpected = async () => {
+          throw Error('Unexpected fixture native operation');
+        };
+        const hostInput: AccountHostInput = {
+          native: { openAccountWebGuest: unexpected },
+          store: f.hostStore,
+          lifetime: fixture.lifetime.signal,
+          vmStore: new PostgresPersonVmStore(() =>
+            database.createDedicatedDatabase(db),
+          ),
+          readEgress: async () => ({ origin, capability }),
+          prepareGuestModelAdapter: async () => adapter,
+          configuration: {
+            publicOrigin: origin,
+            cliPath: cli,
+            startupTimeoutMs: 20_000,
+            terminalEnabled: false,
+            nativeMemoryEnabled: false,
+            cleanupTimeoutMs: 5_000,
+          },
+        };
+        const native = createAccountHostNative(hostInput, entries);
+        let lostReceipt = false;
+        const disconnected = new AbortController();
+        const receipts = vi.fn<typeof native.call>(async (...args) => {
+          const [, command, data, , , pinned] = args;
+          const reply = await native.call(...args);
+          if (
+            command === 'read-inbox' &&
+            pinned &&
+            plansById.get((data as { requestId: string }).requestId)?.fault ===
+              'receipt' &&
+            !lostReceipt
+          ) {
+            lostReceipt = true;
+            disconnected.abort();
+            throw lost();
+          }
+          return reply;
+        });
+        const runtime = createAccountHostTaskRuntime(hostInput, entries, {
+          ...native,
+          call: receipts,
+          antActivity: async () => ({ busy: false, revision: 0 }),
+        })(
+          entry,
+          {
+            host,
+            jobId: job.jobId,
+            sessions,
+            employeeWorkspace: async () => placement.id,
+            editor: unexpected,
+            activity: unexpected,
+            async assertScheduledReady() {},
+          },
+          owner,
+        );
+        cleanup.push(() => runtime.close());
+        async function submit({ plan, binding }: (typeof submissions)[number]) {
+          const prompt = (checking: AbortSignal) =>
+            runtime.prompt(
+              context,
+              JSON.stringify({
+                type: 'client-request',
+                rpcId: randomUUID(),
+                method: 'session/prompt',
+                payload: {
+                  args: {
+                    request: {
+                      sessionId: binding.nativeSessionId,
+                      requestId: plan.requestId,
+                      content: [
+                        { type: 'text', text: '请在两小时后提醒我核对报告。' },
+                      ],
+                      mode: 'queue',
+                    },
+                  },
+                },
+              }),
+              checking,
+            );
+          if (plan.fault === 'receipt')
+            await expect(
+              prompt(AbortSignal.any([active, disconnected.signal])),
+            ).rejects.toMatchObject({ name: 'AbortError' });
+          const response = await prompt(active);
+          expect(await response.json()).toMatchObject({
+            result:
+              plan.fault === 'unknown'
+                ? { ok: false, error: { code: 'gateway/unavailable' } }
+                : { ok: true, value: { accepted: true } },
+          });
+          const readTask = async () => {
+            const [row] = await db<
+              {
+                id: string;
+                state: string;
+                native_attempt_id: string;
+                native_message_id: string | null;
+                native_cursor: string | null;
+              }[]
+            >`select id,state,native_attempt_id,native_message_id,native_cursor
+              from allrice_d_entry_task_queue where request_id=${plan.requestId}`;
+            if (!row) throw Error('Missing queued prompt');
+            return row;
+          };
+          await expect
+            .poll(async () => (await readTask())?.state, {
+              timeout: 10_000,
+            })
+            .toBe(plan.fault === 'unknown' ? 'uncertain' : 'succeeded');
+          return await readTask();
+        }
+        const tasks: Awaited<ReturnType<typeof submit>>[] = [];
+        if (width === 1) {
+          for (const submission of submissions)
+            tasks.push(await submit(submission));
+        } else {
+          tasks.push(...(await Promise.all(submissions.map(submit))));
+        }
+        expect(plans.map(({ attempts }) => attempts.length)).toEqual([
+          2, 1, 1, 1,
+        ]);
+        expect(lostReceipt).toBe(true);
+        expect(wireErrors).toEqual([]);
+        for (const task of tasks.slice(0, 2))
+          expect(warnings).toHaveBeenCalledWith(
+            '[person-vm] account native inbox result unconfirmed',
+            expect.objectContaining({
+              executionId: task.id,
+              stage: 'inbox-offer',
+              transportChain: [
+                { errorType: 'SystemError', errorCode: 'ECONNRESET' },
+              ],
+            }),
+          );
+        expect(scheduleCalls.sort()).toEqual(
+          submissions
+            .filter(({ plan }) => plan.fault !== 'unknown')
+            .map(({ binding }) => binding.nativeSessionId)
+            .sort(),
+        );
+        expect(await f.queue.readHostActivity(host)).toEqual({
+          queued: 0,
+          active: 1,
+          uncertain: 1,
+        });
+        async function readBack(nativeOwner: NativeWebOwner) {
+          const schedules = await nativeOwner.readScheduleCatalog(
+            verify,
+            active,
+          );
+          expect(schedules.map(({ title }) => title).sort()).toEqual(
+            plans
+              .filter(({ fault }) => fault !== 'unknown')
+              .map(({ title }) => title)
+              .sort(),
+          );
+          const observed = [];
+          for (const [index, { plan, binding }] of submissions.entries()) {
+            const matches = [];
+            for (const scopeId of plan.attempts) {
+              const reply = await nativeOwner.readAccountControl(
+                secret,
+                JSON.stringify({
+                  generation: host.generation,
+                  command: 'read-inbox',
+                  args: {
+                    id: binding.nativeSessionId,
+                    requestId: plan.requestId,
+                    scopeId,
+                    source: 'prompt',
+                  },
+                }),
+                verify,
+                active,
+              );
+              if (!reply || typeof reply !== 'object' || !('value' in reply))
+                throw Error('Missing retained native Inbox reply');
+              const fact = inboxFacts.nullable().parse(reply.value);
+              if (fact)
+                matches.push({
+                  scopeId,
+                  fact: {
+                    messageId: fact.messageId,
+                    cursor: fact.cursor,
+                    terminal: fact.terminal,
+                  },
+                });
+            }
+            const task = tasks[index]!;
+            if (plan.fault === 'unknown') expect(matches).toEqual([]);
+            else
+              expect(matches).toEqual([
+                {
+                  scopeId: task.native_attempt_id,
+                  fact: expect.objectContaining({
+                    messageId: task.native_message_id,
+                    cursor: Number(task.native_cursor),
+                    terminal: 'succeeded',
+                  }),
+                },
+              ]);
+            observed.push(matches);
+          }
+          return {
+            schedules: schedules
+              .map(({ id, sessionId, title }) => ({ id, sessionId, title }))
+              .sort((a, b) => a.title.localeCompare(b.title)),
+            observed,
+          };
+        }
+        const original = await readBack(owner);
+        await runtime.close();
+        // New client reads after the task runtime disconnects.
+        await expect(readBack(owner)).resolves.toEqual(original);
+        const oldPid = fixture.child.pid;
+        await owner.close();
+        await fixture.exited;
+        const restarted = await fixture.restartRetained(adapter);
+        expect(restarted.child.pid).not.toBe(oldPid);
+        await expect(readBack(restarted.owner)).resolves.toEqual(original);
+      } catch (error) {
+        failures.push(error, ...wireErrors);
+      }
+      for (const release of cleanup.reverse()) {
+        try {
+          await release();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      for (const root of roots)
+        await rm(root, { recursive: true, force: true });
+      if (failures.length === 1) throw failures[0];
+      if (failures.length)
+        throw new AggregateError(
+          failures,
+          'Native Inbox reconciliation fixture failed',
+        );
+    },
+  );
+
   it.each(['reply-lost', 'receipt-frozen', 'reply-lost-and-frozen'] as const)(
     'adopts the exact native splice without replaying the prompt after %s',
     async (mode) => {
@@ -3602,6 +4184,64 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       second.id,
     ]);
   }, 30_000);
+
+  it.each(['uncommitted', 'committed'] as const)(
+    'retains the original native acceptance across a PostgreSQL write timeout (%s)',
+    async (mode) => {
+      const f = await setup({ productionFence: true });
+      const requestId = randomUUID();
+      const ticket = await f.prompt(f.a, requestId);
+      const dbFailure = Object.assign(
+        Error('fixture PostgreSQL reply timed out'),
+        {
+          code: 'ETIMEDOUT',
+        },
+      );
+      const report = vi.fn();
+      const accepted = vi
+        .fn(f.queue.accepted)
+        .mockImplementationOnce(async (...args) => {
+          if (mode === 'committed')
+            expect(await f.queue.accepted(...args)).toBe(true);
+          throw dbFailure;
+        });
+      const worker = f.worker(f.initial, undefined, report, true, {
+        ...f.queue,
+        accepted,
+      });
+      let nativeReceipt: ReturnType<typeof acceptance> | undefined;
+      f.send.mockImplementationOnce(
+        async (task) => (nativeReceipt = acceptance(task)),
+      );
+      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+      const readReply = () =>
+        f.queue.readPromptAcceptance(f.context, f.a, ticket.id, requestId);
+      await expect(readReply()).resolves.toEqual(
+        mode === 'committed'
+          ? { state: 'running', nativeAccepted: true }
+          : { state: 'dispatching', nativeAccepted: false },
+      );
+      expect(report).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: ticket.id }),
+        dbFailure,
+      );
+      if (!nativeReceipt) throw Error('Missing native receipt');
+      f.observe.mockResolvedValueOnce(nativeReceipt);
+      await worker.observeRunning(signal);
+      await expect(readReply()).resolves.toEqual({
+        state: 'running',
+        nativeAccepted: true,
+      });
+      const [row] =
+        await isolated.db`select native_receipt_id,native_message_id,native_cursor
+        from allrice_d_entry_task_queue where id=${ticket.id}`;
+      expect(row?.native_receipt_id).toBe(nativeReceipt.receiptId);
+      expect(row?.native_message_id).toBe(nativeReceipt.messageId);
+      expect(Number(row?.native_cursor)).toBe(nativeReceipt.cursor);
+      expect(f.send).toHaveBeenCalledOnce();
+    },
+    30_000,
+  );
 
   it('requeues a fenced prior reservation without replaying an ambiguous inbox write', async () => {
     const f = await setup();
