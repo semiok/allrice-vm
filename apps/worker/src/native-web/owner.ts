@@ -68,6 +68,7 @@ import type {
 } from '@deepseek-ai/dsh-attachment';
 import { decodeProductionModelImage } from '../person-vm/production-model-images.js';
 import type { NativeWebLaunch } from './launch.js';
+import type { AccountTurnLocator } from './account-capabilities/turn-context-wire.js';
 import type { GuestSearchRequest } from '../person-vm/production-web-search.js';
 import {
   isNativeActivityProjection,
@@ -290,6 +291,10 @@ export async function openNativeWebOwner(input: {
     failure: NativeWebSetupFailure,
     signal: AbortSignal,
   ): Promise<void>;
+  prepareAccountTurn?(
+    locator: AccountTurnLocator,
+    signal: AbortSignal,
+  ): Promise<void> | undefined;
   beforePrompt?(
     input: {
       binding: PersonVmBinding;
@@ -1658,7 +1663,29 @@ export async function openNativeWebOwner(input: {
             stop.abort();
           }),
         );
-        return observation;
+        const preparing =
+          wanted.parentSessionId === undefined && wanted.allowPreStepCompaction
+            ? input.prepareAccountTurn?.(
+                {
+                  sessionId: wanted.sessionId,
+                  scopeId: wanted.scopeId,
+                  requestId: wanted.requestId,
+                },
+                AbortSignal.any([caller, revoked]),
+              )
+            : undefined;
+        if (!preparing) return observation;
+        return {
+          ...observation,
+          // A4 awaits readiness before it can mark or send the inbox offer.
+          ready: own(
+            Promise.all([observation.ready, preparing]).then(() => {}),
+          ),
+          async close() {
+            stop.abort();
+            await Promise.all([observation.close(), preparing.catch(() => {})]);
+          },
+        };
       },
       async accountMemoryPrompt(
         expected: NativePromptOccurrence,

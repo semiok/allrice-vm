@@ -92,6 +92,11 @@ import {
   createAccountToolLeases,
 } from './account-capabilities/team-lease.js';
 import { createGuestTurnContext } from './account-capabilities/turn-context.js';
+import {
+  accountStageTurnPreparation,
+  accountTurnPreparationCapability,
+  accountTurnPreparationWire,
+} from './account-capabilities/turn-context-wire.js';
 import { accountToolLeaseRootSchema } from './account-capabilities/team-lease-wire.js';
 import {
   accountHistoryRecord,
@@ -294,6 +299,7 @@ export async function apply(ctx: Context, config: Configuration) {
     turnReader &&
     createGuestTurnContext({
       lifetime: closing.signal,
+      modelSelection: config.modelSelection,
       eligible: (agent) =>
         agent.session.header.parentSession === undefined &&
         !delegationFence.blocks(agent) &&
@@ -535,6 +541,7 @@ export async function apply(ctx: Context, config: Configuration) {
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
       delegationFence.claimed(agent, message, turn);
+      turnContext?.claim(agent, message, turn);
       toolLeases.watch(agent);
     },
     { global: true },
@@ -543,19 +550,36 @@ export async function apply(ctx: Context, config: Configuration) {
     'agent/inbox/discarded',
     ({ agent, message }) => {
       delegationFence.discarded(agent, message);
+      turnContext?.discard(agent, message);
     },
     { global: true },
   );
   ctx.on(
     'session/event',
     (session, event) => {
-      if (event.type !== 'turn/end') return;
+      if (event.type !== 'turn/end' && event.type !== 'user/message') return;
       const agent = ctx.agents.get(session.id);
-      if (agent?.session === session)
+      if (agent?.session !== session) return;
+      if (event.type === 'turn/end') {
         delegationFence.finished(agent, event.data.turn);
+        turnContext?.finishTurn(agent, event.data.turn);
+      } else {
+        turnContext?.recordAdoption(agent, event.data, event.seq);
+      }
     },
     { global: true },
   );
+  if (turnContext)
+    ctx.on(
+      'agent/pre-step',
+      async ({ agent, turn, signal }, next) => {
+        const decision = await next();
+        if (decision.kind === 'enter')
+          turnContext.enter(agent, turn, signal, decision.messages);
+        return decision;
+      },
+      { global: true, prepend: true },
+    );
   ctx.on('agent/disposed', ({ agent }) => toolLeases.retire(agent));
   ctx.effect(() => async () => {
     closing.abort();
@@ -720,7 +744,16 @@ export async function apply(ctx: Context, config: Configuration) {
     requestId: z.string().min(1).max(256),
     teamReturn: teamReturnProof.optional(),
   });
+  const { candidate: turnPreparationCandidate } = accountTurnPreparationWire(z);
   const commands = {
+    ...(turnContext && {
+      [accountStageTurnPreparation](input: unknown, signal: AbortSignal) {
+        const candidate = turnPreparationCandidate.parse(input);
+        const { sessionId, scopeId } = candidate.locator;
+        const agent = ctx.agents.get(sessionId as SessionId);
+        return { scopeId, staged: turnContext.stage(agent, candidate, signal) };
+      },
+    }),
     'prepare-delegated-tool-prompt': (input: unknown, signal: AbortSignal) => {
       const { binding, scopeId, requestId, teamReturn } =
         delegationDispatch.parse(input);
@@ -737,6 +770,7 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     prove: async () => ({
       host,
+      ...(turnContext && { turnPreparation: accountTurnPreparationCapability }),
       ...(config.modelSelection &&
         config.openAiSolHigh && {
           openAiSolHigh: config.openAiSolHigh,
@@ -1478,6 +1512,7 @@ export async function apply(ctx: Context, config: Configuration) {
     ...(turnContext && {
       withTurnPrep: turnContext.withPrep,
       withTurnDispatch: turnContext.withDispatch,
+      readTurnPreparationReceipt: turnContext.receipt,
     }),
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (

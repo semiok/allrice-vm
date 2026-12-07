@@ -1,20 +1,42 @@
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import {
+  UuidSchema,
+  type DEntryEmployeeSessionBinding,
+  type RequestContext,
+} from '@allrice/contracts';
 import {
   DEntryA2WriteFrozenError,
+  assertDEntryA2WriteOpen,
+  assertDEntryAccountHostReader,
+  getDatabase,
+  isDEntryAccountReadConflict,
+  readContentPrincipal,
+  readDEntryEmployeeSessionOrigin,
+  readDEntryLoginDispatchDeadline,
   waitForDEntryAccountRead,
+  withDEntryAccountReadPublication,
   withDatabaseShortRead,
 } from '@allrice/database';
-import { withLinkedAbortSignal } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  withLinkedAbortSignal,
+} from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
-import { readAccountModelForGuest } from '../account-model-selection.js';
-import { accountTurnBindingPending } from '../account-capabilities/turn-context-wire.js';
+import {
+  accountModelSelectionEnabled,
+  readAccountModelForGuest,
+} from '../account-model-selection.js';
+import {
+  accountTurnBindingPending,
+  type AccountTurnCandidate,
+  type AccountTurnLocator,
+} from '../account-capabilities/turn-context-wire.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
   prepareAccountGuestVocationalRead,
   readAccountGuestSession,
   readAccountGuestVocational,
 } from './sessions.js';
-import { denied, type Entry } from './state.js';
+import { address, denied, type Entry } from './state.js';
 import type { AccountHostReverseCommand } from './wire.js';
 
 type Transaction = Parameters<typeof readAccountGuestVocational>[1];
@@ -25,6 +47,162 @@ export type AccountTurnContextCommand = Extract<
 >;
 
 export const accountTurnBindingBlocked = Symbol('account turn binding blocked');
+
+/** Prepare from the committed arm before the caller opens its native inbox fence. */
+export async function pushAccountTurnPreparation(input: {
+  entry: Entry;
+  jobId: string;
+  locator: AccountTurnLocator;
+  caller: AbortSignal;
+  stage(
+    candidate: AccountTurnCandidate,
+    active: AbortSignal,
+    beforeSend: () => void,
+  ): Promise<void>;
+}) {
+  const { entry, jobId, locator, caller } = input;
+  const { host, adapter } = entry;
+  if (
+    !UuidSchema.safeParse(locator.scopeId).success ||
+    accountModelSelectionEnabled(adapter, locator.sessionId)
+  )
+    return;
+  let sent = false;
+  let staging: Promise<void> | undefined;
+  using lifetime = createLinkedAbortSignal([caller, entry.stop.signal]);
+  const signal = lifetime.signal;
+  try {
+    const catalog = await optionalProjection(
+      signal,
+      performance.now() + optionalTurnProjectionMs,
+      async (checking) => prepareAccountGuestVocationalRead(adapter, checking),
+    );
+    await withDEntryAccountReadPublication(
+      getDatabase(),
+      signal,
+      async (tx, publication) => {
+        const active = publication.signal;
+        // An armed ordinary A4 occurrence is a locator for this projection.
+        // The original inbox path still independently authorizes its offer.
+        const readOccurrence = (pinnedId?: string) => tx<
+          {
+            id: string;
+            login_session_id: string;
+            workspace_id: string;
+            employee_instance_id: string;
+            thread_id: string;
+          }[]
+        >`
+          select id, login_session_id, workspace_id, employee_instance_id, thread_id
+          from allrice_d_entry_task_queue
+          where source='prompt'
+            and person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId}
+            and native_session_id=${locator.sessionId} and request_id=${locator.requestId}
+            and login_session_id is not null
+            and state='dispatching' and native_operation='dispatch'
+            and claim_id=${locator.scopeId} and native_attempt_id=${locator.scopeId}
+            and claim_generation=${host.generation} and native_generation=${host.generation}
+            and claim_instance_id=${host.instanceId} and native_instance_id=${host.instanceId}
+            and claim_epoch=${host.leaseEpoch} and native_epoch=${host.leaseEpoch}
+            and native_message_id is null and no_acceptance_retryable is null
+            and not (input ? 'brandMediaAi')
+          ${pinnedId ? tx`and id=${pinnedId} for share nowait` : tx``}`;
+        const [task] = await readOccurrence();
+        if (!task) return;
+        const context: RequestContext = {
+          requestId: task.id,
+          sessionId: task.login_session_id,
+          actor: { type: 'user', id: host.personId },
+          organizationId: host.organizationId,
+          workspaceId: task.workspace_id,
+          memberships: [],
+          authenticatedAt: new Date().toISOString(),
+        };
+        if (!(await readContentPrincipal(context, tx, true))?.writable)
+          throw denied();
+        await assertDEntryAccountHostReader(tx, host, jobId, active);
+        const root = await readDEntryEmployeeSessionOrigin(
+          address(entry, locator.sessionId),
+          tx,
+        );
+        const binding = root?.binding;
+        if (
+          !binding ||
+          binding.parentNativeSessionId !== null ||
+          binding.workspaceId !== task.workspace_id ||
+          binding.employeeInstanceId !== task.employee_instance_id ||
+          binding.threadId !== task.thread_id
+        )
+          throw denied();
+        await assertDEntryA2WriteOpen(tx, binding, {
+          pinRoot: true,
+          publication: true,
+          signal: active,
+        });
+        const [armed] = await readOccurrence(task.id);
+        if (
+          !armed ||
+          armed.login_session_id !== task.login_session_id ||
+          armed.workspace_id !== task.workspace_id ||
+          armed.employee_instance_id !== task.employee_instance_id ||
+          armed.thread_id !== task.thread_id
+        )
+          return;
+        const brandMediaGrant = await readGuestBrandMediaGrant(tx, binding);
+        const vocational = brandMediaGrant?.aiRoot
+          ? []
+          : catalog === projectionUnavailable
+            ? undefined
+            : await readAccountGuestVocational(
+                {
+                  session: binding,
+                  adapter,
+                  requestId: context.requestId,
+                  signal: active,
+                  readVocational: catalog,
+                },
+                tx,
+              );
+        const loginDeadline = await readDEntryLoginDispatchDeadline(
+          tx,
+          context,
+        );
+        const candidate: AccountTurnCandidate = {
+          locator,
+          preparation: {
+            sessionBinding: {
+              binding: { ...binding, parentNativeSessionId: null },
+              peerEmployeeIds: [],
+              vocational,
+            },
+            modelRoute: null,
+            brandMediaGrant,
+          },
+        };
+        await (staging = input.stage(candidate, active, () => {
+          if (performance.now() >= loginDeadline) throw denied();
+          publication.publish(() => {
+            sent = true;
+          });
+        }));
+      },
+    );
+  } catch (error) {
+    // A missing acknowledgement after handoff cannot authorize a pull retry.
+    await staging?.catch(() => {});
+    signal.throwIfAborted();
+    if (
+      sent ||
+      !(
+        error instanceof DEntryA2WriteFrozenError ||
+        (error instanceof DOMException && error.name === 'TimeoutError') ||
+        isDEntryAccountReadConflict(error)
+      )
+    )
+      throw error;
+  }
+}
 
 async function readBindingDecision<T>(
   signal: AbortSignal,
