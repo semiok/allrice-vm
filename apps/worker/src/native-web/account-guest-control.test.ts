@@ -235,7 +235,7 @@ it('refuses the real native model append when a queued selection outlives the lo
     await guarded(session, selection, assertLogin, append);
     expect(selectionEvents()).toHaveLength(1);
   } finally {
-    await ctx.scope.dispose();
+    await ctx.fiber.dispose();
   }
 });
 
