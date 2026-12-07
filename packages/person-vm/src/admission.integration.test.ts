@@ -880,7 +880,7 @@ suite(
         const writer = factory('vm-lock-retry');
         const store = new PostgresPersonVmAdmissionStore(() => {
           const client = writer.open();
-          client.options.connection.lock_timeout = '75ms';
+          client.options.connection.lock_timeout = 75;
           return client;
         });
         const acquired = latch();
@@ -2983,7 +2983,7 @@ suite(
       const physical = factory('vm-egress-retry');
       const f = await setup(() => {
         const client = physical.open();
-        client.options.connection.lock_timeout = '75ms';
+        client.options.connection.lock_timeout = 75;
         return client;
       });
       await f.service.assertAdmissionBinding(f.rc, f.binding, signal());
