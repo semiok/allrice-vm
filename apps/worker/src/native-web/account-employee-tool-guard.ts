@@ -615,6 +615,16 @@ function installAccountScheduleToolAuthority(
                   ctx.tools.get(name, agent) !== definition
                 )
                   throw Error(unavailable);
+                if (source.kind === 'goal') {
+                  const goal = ctx.get('goals')?.get(agent);
+                  if (
+                    goal?.activation !== 'armed' ||
+                    goal.id !== source.goalId ||
+                    goal.revision !== source.revision ||
+                    goal.roundsStarted !== source.round
+                  )
+                    throw Error(unavailable);
+                }
               },
               execute: (signal) => native.execute(args, { ...exec, signal }),
             });
@@ -1286,6 +1296,11 @@ export function installAccountEmployeeToolGuard(
           options.readToolTurn,
         )
       : undefined;
+  function managedDefinition(agent: Agent, name: string) {
+    return scheduleDefinition && isScheduleMutation(name)
+      ? scheduleDefinition(agent, name)
+      : options?.admitted().get(name);
+  }
   // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
   // A generated Goal round has no human Team prompt receipt.
   function goalRound(agent: Agent) {
@@ -1316,9 +1331,7 @@ export function installAccountEmployeeToolGuard(
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
     if (
-      (scheduleDefinition && isScheduleMutation(name)
-        ? scheduleDefinition(agent, name) === definition
-        : options.admitted().get(name) === definition) ||
+      managedDefinition(agent, name) === definition ||
       options.goalDefinition?.(agent, name) === definition ||
       (!goalRound(agent) &&
         options.delegationDepthOf(agent) === 0 &&
@@ -1560,7 +1573,6 @@ export function installAccountEmployeeToolGuard(
       const prompt = await next();
       if (!agent) return { ...prompt, tools: [] };
       const delegated = options.delegationDepthOf(agent) > 0;
-      const admitted = options.admitted();
       const subagents = options.subagents?.authority;
       const childEpoch = subagents?.childEpoch(agent.id);
       const useLease = !special && usesToolLease(agent);
@@ -1651,7 +1663,7 @@ export function installAccountEmployeeToolGuard(
             return false;
           if (!humanTools && requiresHumanAccountInput(schema.name))
             return false;
-          const managed = admitted.get(schema.name);
+          const managed = managedDefinition(agent, schema.name);
           const vocational =
             scope === agent && humanTools && !delegated
               ? options.vocational?.definition(agent, schema.name)

@@ -61,163 +61,202 @@ afterEach(async () => {
     throw new AggregateError(failures, 'Fixture cleanup failed');
 });
 
-it('checks expiry after the stock DSH schedule FIFO, before storage put', async () => {
-  const ctx = new Context();
-  cleanup.push(async () => ctx.fiber.dispose());
-  const nativeSessionId = SessionId(randomUUID());
-  const lifetime = new AbortController();
-  const agent = {
-    id: nativeSessionId,
-    options: {},
-    session: { id: nativeSessionId, header: {} },
-    status: 'running',
-  } as unknown as Agent;
-  const scope = createScope(ctx, agent);
-  Object.defineProperty(agent, 'ctx', { value: scope.ctx });
-  cleanup.push(async () => scope.dispose());
-  const occupying = deferredPromptFact<void>();
-  const unblock = deferredPromptFact<void>();
-  const queued = deferredPromptFact<void>();
-  const tasks = new Map<string, object>();
-  let puts = 0;
-  ctx.provide('agents', {
-    get: (id: string) => (id === nativeSessionId ? agent : undefined),
-    withoutInitiator: (work: () => Promise<void>) => work(),
-  } as unknown as Context['agents']);
-  ctx.provide('sessions', {} as Context['sessions']);
-  ctx.provide('sessionController', {} as Context['sessionController']);
-  ctx.provide('sessionPersistence', {} as Context['sessionPersistence']);
-  ctx.provide('storageDomain', {
-    open: async () => ({
-      table: () => ({
-        entries: () => tasks.entries(),
-        async put(key: string, value: object) {
-          if (++puts === 1) {
-            occupying.resolve();
-            await unblock.promise;
-          }
-          tasks.set(key, value);
-        },
+it.each(['schedule', 'goal'] as const)(
+  'publishes the managed tools and rechecks the %s source after the native FIFO',
+  async (kind) => {
+    const ctx = new Context();
+    cleanup.push(async () => ctx.fiber.dispose());
+    const nativeSessionId = SessionId(randomUUID());
+    const lifetime = new AbortController();
+    const agent = {
+      id: nativeSessionId,
+      options: {},
+      session: { id: nativeSessionId, header: {} },
+      status: 'running',
+    } as unknown as Agent;
+    const scope = createScope(ctx, agent);
+    Object.defineProperty(agent, 'ctx', { value: scope.ctx });
+    cleanup.push(async () => scope.dispose());
+    const occupying = deferredPromptFact<void>();
+    const unblock = deferredPromptFact<void>();
+    const queued = deferredPromptFact<void>();
+    const tasks = new Map<string, object>();
+    let puts = 0;
+    ctx.provide('agents', {
+      get: (id: string) => (id === nativeSessionId ? agent : undefined),
+      withoutInitiator: (work: () => Promise<void>) => work(),
+    } as unknown as Context['agents']);
+    ctx.provide('sessions', {} as Context['sessions']);
+    ctx.provide('sessionController', {} as Context['sessionController']);
+    ctx.provide('sessionPersistence', {} as Context['sessionPersistence']);
+    const liveGoal = {
+      id: randomUUID(),
+      revision: 1,
+      roundsStarted: 2,
+      activation: 'armed',
+    };
+    ctx.provide('goals', {
+      get: () => liveGoal,
+    } as unknown as Context['goals']);
+    ctx.provide('storageDomain', {
+      open: async () => ({
+        table: () => ({
+          entries: () => tasks.entries(),
+          async put(key: string, value: object) {
+            if (++puts === 1) {
+              occupying.resolve();
+              await unblock.promise;
+            }
+            tasks.set(key, value);
+          },
+        }),
+        async close() {},
       }),
-      async close() {},
-    }),
-  } as unknown as Context['storageDomain']);
-  await ctx.plugin(ScheduleService, {});
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
-  await ctx.plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {});
-  const native = ctx.tools.get('schedule_create')!;
-  const binding: DEntryEmployeeSessionBinding = {
-    organizationId: randomUUID(),
-    personId: randomUUID(),
-    workspaceId: randomUUID(),
-    employeeInstanceId: randomUUID(),
-    threadId: randomUUID(),
-    vmId: randomUUID(),
-    nativeWorkspaceId: randomUUID(),
-    nativeSessionId,
-    parentNativeSessionId: null,
-    cwd: '/work/fixture',
-    preset: {
-      agentPreset: 'fixture-preset',
-      employeeVersionId: randomUUID(),
-      employeeRevision: 1,
-    },
-  };
-  const messageId = randomUUID();
-  const callId = randomUUID() as ToolExecutionInput['callId'];
-  let discarded = 0;
-  installAccountEmployeeToolGuard(ctx, {
-    admitted: () => new Map([[native.name, native]]),
-    delegationDepthOf: () => 0,
-    current: new AsyncLocalStorage(),
-    lifetime: lifetime.signal,
-    readToolTurn: () => 'schedule',
-    readCurrent: async () => ({ binding, revoked: lifetime.signal }),
-    writes: {
-      async register() {
-        throw Error('Unexpected shell registration');
-      },
-      async registerSchedule(id, _attempt, schedule) {
-        expect(id).toBe(nativeSessionId);
-        expect(schedule).toEqual({
-          source: { kind: 'schedule', messageId, cursor: 3 },
-          callCursor: 9,
-        });
-        queued.resolve();
-        return performance.now() + 100;
-      },
-      async discard() {
-        discarded++;
-      },
-      async finish() {
-        throw Error('Expired native write reported completion');
-      },
-    },
-  });
-  await ctx.serial(scopeTarget(agent, agent), 'agent/created', {
-    agent,
-    source: 'startup',
-  });
-  const record = (event: unknown) =>
-    ctx.emit(
-      scopeTarget(agent.session, agent),
-      'session/event',
-      agent.session,
-      event as SessionEvent,
+    } as unknown as Context['storageDomain']);
+    await ctx.plugin(ScheduleService, {});
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+    await ctx.plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {});
+    const mutations = ['schedule_create', 'schedule_update', 'schedule_delete'];
+    const admitted = new Map(
+      mutations.map((name) => [name, ctx.tools.get(name)!]),
     );
-  record({ type: 'turn/start', seq: 2, data: { turn: 1 } });
-  record({
-    type: 'user/message',
-    seq: 3,
-    data: { id: messageId, source: { kind: 'schedule' } },
-  });
-  record({ type: 'assistant/message', seq: 8, data: { turn: 1, step: 1 } });
-  record({
-    type: 'tool/call',
-    seq: 9,
-    data: { turn: 1, step: 1, name: 'schedule_create', callId },
-  });
-  const request = {
-    title: 'Earlier reminder',
-    prompt: 'Earlier reminder',
-    after_seconds: 86_400,
-  };
-  const previous = ctx.schedule.create(nativeSessionId, request);
-  try {
-    await occupying.promise;
-    const mutation = ctx.tools.execute({
-      name: 'schedule_create',
+    const binding: DEntryEmployeeSessionBinding = {
+      organizationId: randomUUID(),
+      personId: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+      vmId: randomUUID(),
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId,
+      parentNativeSessionId: null,
+      cwd: '/work/fixture',
+      preset: {
+        agentPreset: 'fixture-preset',
+        employeeVersionId: randomUUID(),
+        employeeRevision: 1,
+      },
+    };
+    const messageId = randomUUID();
+    const callId = randomUUID() as ToolExecutionInput['callId'];
+    const inputSource =
+      kind === 'goal'
+        ? {
+            kind,
+            goalId: liveGoal.id,
+            revision: liveGoal.revision,
+            round: liveGoal.roundsStarted,
+          }
+        : { kind };
+    const proof = {
+      ...inputSource,
+      ...(kind === 'goal' && { turn: 1, turnStart: 2 }),
+      messageId,
+      cursor: 3,
+    };
+    let discarded = 0;
+    installAccountEmployeeToolGuard(ctx, {
+      admitted: () => admitted,
+      delegationDepthOf: () => 0,
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+      readToolTurn: () => kind,
+      readCurrent: async () => ({ binding, revoked: lifetime.signal }),
+      writes: {
+        async register() {
+          throw Error('Unexpected shell registration');
+        },
+        async registerSchedule(id, _attempt, schedule) {
+          expect(id).toBe(nativeSessionId);
+          expect(schedule).toEqual({
+            source: proof,
+            callCursor: 9,
+          });
+          queued.resolve();
+          return performance.now() + (kind === 'goal' ? 700 : 100);
+        },
+        async discard() {
+          discarded++;
+        },
+        async finish() {
+          throw Error('Expired native write reported completion');
+        },
+      },
+    });
+    await ctx.serial(scopeTarget(agent, agent), 'agent/created', {
       agent,
-      callId,
-      arguments: { ...request, title: 'Expired reminder' },
+      source: 'startup',
+    });
+    const { tools } = await ctx.systemPrompt.assemble({
+      scope: agent,
+      agent,
       signal: lifetime.signal,
     });
-    await Promise.race([
-      queued.promise,
-      mutation.then((value) => {
-        throw Error(
-          'Native registration did not start: ' + JSON.stringify(value),
-        );
-      }),
-    ]);
-    expect(puts).toBe(1);
-    await wait(110);
-    unblock.resolve();
-    await expect(mutation).resolves.toMatchObject({
-      value: { code: 'internal_error' },
+    expect(tools.map(({ name }) => name)).toEqual(
+      expect.arrayContaining(mutations),
+    );
+    const record = (event: unknown) =>
+      ctx.emit(
+        scopeTarget(agent.session, agent),
+        'session/event',
+        agent.session,
+        event as SessionEvent,
+      );
+    record({ type: 'turn/start', seq: 2, data: { turn: 1 } });
+    record({
+      type: 'user/message',
+      seq: 3,
+      data: { id: messageId, source: inputSource },
     });
-  } finally {
-    unblock.resolve();
-    await previous;
-  }
-  expect(discarded).toBe(1);
-  expect(puts).toBe(1);
-  expect(await ctx.schedule.catalog()).toEqual([
-    expect.objectContaining({ id: (await previous).id }),
-  ]);
-});
+    record({ type: 'assistant/message', seq: 8, data: { turn: 1, step: 1 } });
+    record({
+      type: 'tool/call',
+      seq: 9,
+      data: { turn: 1, step: 1, name: 'schedule_create', callId },
+    });
+    const request = {
+      title: 'Earlier reminder',
+      prompt: 'Earlier reminder',
+      after_seconds: 86_400,
+    };
+    const previous = ctx.schedule.create(nativeSessionId, request);
+    try {
+      await occupying.promise;
+      const mutation = ctx.tools.execute({
+        name: 'schedule_create',
+        agent,
+        callId,
+        arguments: { ...request, title: 'Expired reminder' },
+        signal: lifetime.signal,
+      });
+      await Promise.race([
+        queued.promise,
+        mutation.then((value) => {
+          throw Error(
+            'Native registration did not start: ' + JSON.stringify(value),
+          );
+        }),
+      ]);
+      expect(puts).toBe(1);
+      if (kind === 'goal') liveGoal.revision++;
+      else await wait(110);
+      unblock.resolve();
+      await expect(mutation).resolves.toMatchObject({
+        value: { code: 'internal_error' },
+      });
+    } finally {
+      unblock.resolve();
+      await previous;
+    }
+    expect(discarded).toBe(1);
+    expect(puts).toBe(1);
+    expect(await ctx.schedule.catalog()).toEqual([
+      expect.objectContaining({ id: (await previous).id }),
+    ]);
+  },
+);
 
 it.skipIf(!cli)(
   'holds the schedule write receipt through native creation and retains an ambiguous operation',
