@@ -19,12 +19,17 @@ export type LogicalOrigin =
   | 'a4-task'
   | 'model-reference'
   | 'model-stream'
+  | 'native-owner'
+  | 'login-renewal'
+  | 'codex-subscription'
   | 'unknown';
 
 export type ShortReadOrigin = {
   logicalOrigin: LogicalOrigin;
   endpoint?: string;
   logicalKind?: string;
+  logicalCaller?: string;
+  logicalPhase?: string;
   logicalScopeId?: number;
   logicalOperationId?: number;
   logicalRequestKey?: string;

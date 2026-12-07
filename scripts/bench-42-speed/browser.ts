@@ -289,6 +289,7 @@ type Invocation = {
 };
 
 type NativeEvent = {
+  seq?: number;
   type: string;
   data?: {
     turn?: number;
@@ -327,6 +328,7 @@ type Attempt = {
   ackConfirmed?: boolean;
   ackReceipt?: { requestId: string; epochMs: number };
   endedMonoMs?: number;
+  endedCursor?: number;
   endedEpochMs?: number;
   turn?: number;
   error?: string;
@@ -512,6 +514,7 @@ function watchWire(
           if (data.reason?.kind !== 'completed' || !run.assistant)
             recordAttemptError(run, 'native-turn-unconfirmed');
           run.endedMonoMs = monoMs();
+          run.endedCursor = event.seq;
           if (epochOffsetMs !== undefined)
             run.endedEpochMs = epochOffsetMs + timestamp * 1000;
         }
@@ -1212,6 +1215,7 @@ export async function openLane(
                 : undefined,
             nativeTurnBound: attempt.turn !== undefined,
             nativeTerminalMonoMs: attempt.endedMonoMs,
+            nativeTerminalCursor: attempt.endedCursor,
             nativeTerminalElapsedMs: terminal,
             finishedMs:
               attempt.error || painted === undefined || terminal === undefined

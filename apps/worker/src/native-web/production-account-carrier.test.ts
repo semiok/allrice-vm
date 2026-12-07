@@ -625,11 +625,20 @@ describe('account browser directory', () => {
     );
     vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
       roots: [root, focused],
-    } as DEntryAccountDirectory);
+    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
     const open = createProductionAccountCarrier(async () => native);
     const context = { sessionId: 'sidebar-login' } as RequestContext;
     const carrier = await open({
       initial: root,
+      host: {
+        organizationId: root.organizationId,
+        personId: root.personId,
+        vmId: root.vmId,
+        instanceId: 'fixture-instance',
+        generation: 'fixture-generation',
+        leaseEpoch: 1,
+      },
+      jobId: 'fixture-job',
       workspaceId: root.workspaceId,
       context,
       signal: stop.signal,

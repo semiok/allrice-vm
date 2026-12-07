@@ -346,8 +346,11 @@ export function createAccountHostCapabilityHandler(
   ) {
     const { entry, personId, organizationId, job, context } = request;
     const started = performance.now();
+    // A queued A3 writer can stand ahead of this reader while the previous
+    // occurrence holds its persistence window. Wait for that bounded
+    // window before claiming our own fresh proof.
     await getDatabase().begin(async (tx) => {
-      await tx`select set_config('lock_timeout', '250ms', true),
+      await tx`select set_config('lock_timeout', '900ms', true),
         set_config('statement_timeout', '1000ms', true),
         set_config('transaction_timeout', '2500ms', true),
         set_config('idle_in_transaction_session_timeout', '2500ms', true)`;

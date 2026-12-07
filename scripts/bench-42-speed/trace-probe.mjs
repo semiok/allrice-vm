@@ -14,6 +14,7 @@ import { clearInterval, setInterval } from 'node:timers';
 import { pathToFileURL } from 'node:url';
 import { getCallSites } from 'node:util';
 import { createTraceWriter } from './trace-writer.mjs';
+import { installGuestPhases } from './guest-phase-probe.mjs';
 
 const symbol = Symbol.for('allrice.bench-42.trace');
 const use = "globalThis[Symbol.for('allrice.bench-42.trace')]";
@@ -975,6 +976,71 @@ function idleReadSource(source) {
   return source;
 }
 
+function readCaller(source, anchor, origin, caller, phase) {
+  return replaceObservation(
+    source,
+    anchor,
+    use +
+      '.withReadCaller(' +
+      JSON.stringify(origin) +
+      ', ' +
+      JSON.stringify(caller) +
+      ', ' +
+      JSON.stringify(phase) +
+      ', () => ' +
+      anchor +
+      ')',
+    'read-caller-' + caller + '-' + phase,
+  );
+}
+
+function accountWatchSource(source) {
+  const anchor = 'async currentVm() {';
+  const tail = /return binding;\s*\},\s*intervalMs: 1_000,/u.exec(source)?.[0];
+  if (!tail) throw Error('BENCH_TRACE_ANCHOR_CHANGED watch-account');
+  source = replaceObservation(
+    source,
+    anchor,
+    'currentVm() { return ' +
+      use +
+      '.withReadCaller("idle-background", "watchAccount", "currentVm", async () => {',
+    'watch-account-start',
+  );
+  return replaceObservation(
+    source,
+    tail,
+    'return binding; }); }, intervalMs: 1_000,',
+    'watch-account-end',
+  );
+}
+
+function nativeOwnerReadSource(source) {
+  const start = source.indexOf(
+    'async function readCurrent(requestSignal, assertCurrent, read) {',
+  );
+  const end = source.indexOf('function assertVmForRead(', start);
+  if (start < 0 || end < start)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED native-owner-read');
+  const section = source.slice(start, end);
+  const anchor = 'await assertCurrent(current);';
+  const parts = section.split(anchor);
+  if (parts.length !== 3)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED native-owner-proof');
+  return (
+    source.slice(0, start) +
+    parts[0] +
+    'await ' +
+    use +
+    '.withReadCaller("native-owner", "readCurrent", "before", () => assertCurrent(current));' +
+    parts[1] +
+    'await ' +
+    use +
+    '.withReadCaller("native-owner", "readCurrent", "after", () => assertCurrent(current));' +
+    parts[2] +
+    source.slice(end)
+  );
+}
+
 function observeLeaseRetry(
   source,
   site,
@@ -1066,6 +1132,97 @@ export function guestTracePath(runId) {
   return '/tmp/allrice-b42-' + runId + '.jsonl';
 }
 
+export function guestFollowFrameSource(source, runId) {
+  const path = guestTracePath(runId);
+  const anchor = 'return { value: { allriceFollowFrame: id }, claimed };';
+  const observed = replaceObservation(
+    source,
+    anchor,
+    'bench42FollowFrame(id, publication.root, value);' + anchor,
+    'guest-publication-frame',
+  );
+  return (
+    `import { appendFile as benchFollowAppend } from 'node:fs';
+import { createHash as benchFollowHash } from 'node:crypto';
+function bench42FollowFrame(id, root, value) {
+  const hash = (value) => benchFollowHash('sha256').update(value).digest('hex').slice(0, 24);
+  benchFollowAppend('${path}', JSON.stringify({
+    stage: 'guest.follow_frame', frameKey: hash(id), sessionKey: hash(root),
+    cursor: value?.event?.seq, turn: value?.event?.data?.turn,
+    terminal: value?.event?.type === 'turn/end',
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+  }) + '\\n', { mode: 0o600 }, () => {});
+}
+` + observed
+  );
+}
+
+function followClaimSource(source) {
+  const anchor =
+    /await socket\s*\.sendPinned\(source, browserCancel\.signal, async \(signal\) => \{/u.exec(
+      source,
+    )?.[0];
+  if (!anchor) throw Error('BENCH_TRACE_ANCHOR_CHANGED follow-claim');
+  return replaceObservation(
+    source,
+    anchor,
+    anchor + use + '.trackFollowClaim(signal, pinned.allriceFollowFrame);',
+    'follow-claim',
+  );
+}
+
+function workerPublicationSource(source) {
+  const start = source.indexOf('async function claimFrame(delivery, claim) {');
+  const end = source.indexOf(
+    'async function sendPinned(sources, caller, claim) {',
+    start,
+  );
+  if (start < 0 || end < start)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication');
+  let section = source.slice(start, end);
+  for (const [anchor, insertion, after, phase] of [
+    [
+      'const id = randomUUID();',
+      '.publicationFrame("offer", id);',
+      true,
+      'offer',
+    ],
+    [
+      'const held = await claim(checking);',
+      '.publicationFrame("claimed", id, checking);',
+      true,
+      'claim',
+    ],
+    [
+      'await publishAccount(proof, token, delivery, () => {',
+      '.publicationFrame("pg-start", pin?.id);',
+      false,
+      'pg-start',
+    ],
+    [
+      'const receipt = JSON.stringify({ id: pin.id, remainingMs });',
+      '.publicationFrame("pg-handoff", pin.id);',
+      true,
+      'pg-handoff',
+    ],
+    ['await sent;', '.publicationFrame("joined", pin?.id);', true, 'joined'],
+  ]) {
+    section = replaceObservation(
+      section,
+      anchor,
+      after ? anchor + use + insertion : use + insertion + anchor,
+      'worker-publication-' + phase,
+    );
+  }
+  section = replaceObservation(
+    section,
+    'await sent;',
+    use + '.publicationFrame("pg-end", pin?.id);await sent;',
+    'worker-publication-pg-end',
+  );
+  return source.slice(0, start) + section + source.slice(end);
+}
+
 export function guestSource(source, runId) {
   const path = guestTracePath(runId);
   const request = 'const response = await fetch(this.endpoint, {';
@@ -1136,6 +1293,34 @@ export function guestReferenceSource(source, runId) {
     '              delegations.toolTurn,\n              delegations.bench42Turn,',
     'guest-turn-claim-bridge',
   );
+  source = replaceObservation(
+    source,
+    'const removeAntProof = ctx',
+    'const benchPhases = installGuestPhases(scope, original, delegations.bench42Turn, bench42ReferenceKey, bench42GuestMark);\nconst removeAntProof = ctx',
+    'guest-phase-install',
+  );
+  for (const [pattern, kind] of [
+    [
+      /await observePromptOrigins\(\s*scope,\s*session,\s*session\.seq - 1,\s*turn,\s*request\.purpose \?\? 'assistant',/u,
+      'vocational-history',
+    ],
+    [
+      /const origin = await observePromptOrigins\(\s*scope,\s*session,\s*session\.seq - 1,\s*turn,\s*'compaction',/u,
+      'team-history',
+    ],
+  ]) {
+    const anchor = pattern.exec(source)?.[0];
+    if (!anchor) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-' + kind);
+    source = replaceObservation(
+      source,
+      anchor,
+      anchor.replace(
+        'observePromptOrigins(',
+        'benchPhases.history("' + kind + '", observePromptOrigins, ',
+      ),
+      'guest-' + kind,
+    );
+  }
   const entry =
     /async function resolveCallReference\(\s*selection,\s*active,\s*purpose,\s*invocation,?\s*(?:reasoningEffort,?\s*)?\) \{/u.exec(
       source,
@@ -1164,6 +1349,10 @@ export function guestReferenceSource(source, runId) {
   return (
     `import { appendFile as bench42ReferenceAppend } from 'node:fs';
 import { createHash as bench42ReferenceHash } from 'node:crypto';
+${installGuestPhases.toString()}
+function bench42GuestMark(mark) {
+  bench42ReferenceAppend('${path}', JSON.stringify(mark) + '\\n', { mode: 0o600 }, () => {});
+}
 function bench42ReferenceKey(value) {
   return bench42ReferenceHash('sha256').update(value).digest('hex').slice(0, 24);
 }
@@ -1257,6 +1446,50 @@ async function bench42TurnRead(command, id, turn, read) {
     note('error');
     throw error;
   }
+}
+` + source
+  );
+}
+
+export function guestTurnStateSource(source, runId) {
+  const path = guestTracePath(runId);
+  for (const [anchor, mark, label] of [
+    [
+      'const matching = pending && matchesOccurrence(pending, message);',
+      'bench42TurnState("claim", agent.session.id, pending, { turn, matched: !!matching, priorTurn: prior?.turn });',
+      'claim',
+    ],
+    [
+      'const [message] = inputs;',
+      'bench42TurnState("enter", agent.session.id, prep?.candidate, { turn, callerMatches: prep?.caller === caller, inputCount: inputs.length, messageMatches: !!(message && prep && message.id === prep.messageId), claimTurn: claim?.turn });',
+      'enter',
+    ],
+    [
+      "if (prepared && 'authority' in prepared.candidate && !pushed && input.eligible(agent))",
+      'bench42TurnState("dispatch", agent.session.id, prepared?.candidate, { turn: position?.turn, step: position?.step, callerMatches: prepared?.caller === signal, entered: !!prepared?.entered, pushed: !!pushed, wantsModel });',
+      'dispatch',
+    ],
+  ])
+    source = replaceObservation(
+      source,
+      anchor,
+      label === 'dispatch' ? mark + anchor : anchor + mark,
+      'guest-turn-state-' + label,
+    );
+  return (
+    `import { appendFile as benchTurnStateAppend } from 'node:fs';
+import { createHash as benchTurnStateHash } from 'node:crypto';
+function bench42TurnState(phase, id, candidate, facts) {
+  const hash = (value) => benchTurnStateHash('sha256').update(value).digest('hex').slice(0, 24);
+  benchTurnStateAppend('${path}', JSON.stringify({
+    stage: 'guest.turn_state', phase, sessionKey: hash(id),
+    requestKey: candidate && hash(candidate.locator.requestId),
+    scopeKey: candidate && hash(candidate.locator.scopeId),
+    version: candidate ? ('authority' in candidate ? 2 : 1) : undefined,
+    modelRoute: !!candidate?.preparation.modelRoute,
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+    ...facts,
+  }) + '\\n', { mode: 0o600 }, () => {});
 }
 ` + source
   );
@@ -1360,6 +1593,21 @@ export function guestScheduleMutationSource(source, runId) {
       'value = await input.execute(guarded);',
       'attempted = "native-execute"; note("native-execute.start"); value = await input.execute(guarded); note("native-execute.end", { reachedWrite, committed: !!committedScheduleId(value, input.name, input.expectedScheduleId), nativeRejection: value && typeof value === "object" && nativeScheduleRejections.has(value.code) ? value.code : undefined });',
       'execute',
+    ],
+    [
+      'await writes.finish(nativeSessionId, operationId).catch(() => {',
+      'note("receipt.join.start"); await writes.finish(nativeSessionId, operationId).catch(() => {',
+      'receipt',
+    ],
+    [
+      "console.warn('[d-entry-a2] schedule write receipt delivery unconfirmed');",
+      'note("receipt.join.unconfirmed"); console.warn(\'[d-entry-a2] schedule write receipt delivery unconfirmed\');',
+      'receipt-error',
+    ],
+    [
+      '}\n    else if (!reachedWrite) {',
+      'note("receipt.join.end"); }\n    else if (!reachedWrite) {',
+      'receipt-end',
     ],
     [
       'if (!reachedWrite)\n            await discard();',
@@ -1888,6 +2136,17 @@ export function logicalReadScopes(clock = new AsyncLocalStorage()) {
     logicalScope: scope,
     logicalCurrent: () => store.getStore(),
     logicalRun: (current, callback) => store.run(current, callback),
+    withReadCaller(origin, logicalCaller, logicalPhase, callback) {
+      const current = store.getStore() ?? knownReadOrigin(clock.getStore());
+      return store.run(
+        {
+          ...(current ?? scope(origin, undefined, logicalPhase)),
+          logicalCaller,
+          logicalPhase,
+        },
+        callback,
+      );
+    },
     logicalPhase: (current, logicalKind, callback) =>
       store.run(operation(current, logicalKind), callback),
     logicalMux: (endpoint) =>
@@ -2128,30 +2387,46 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     });
   });
   record('worker.trace_started', { probe });
+  const followClaims = new WeakMap();
   globalThis[symbol] = {
     ...logical,
     firstWriteCause: failures.firstWriteCause,
     hashIdentity: key,
     guestReferenceSource: (source) => guestReferenceSource(source, runId),
+    guestFollowFrameSource: (source) => guestFollowFrameSource(source, runId),
+    trackFollowClaim(signal, frame) {
+      followClaims.set(signal, key(frame));
+    },
+    publicationFrame(phase, claim, signal) {
+      if (!claim) return;
+      record('worker.follow_frame', {
+        phase,
+        claimKey: key(claim),
+        frameKey: signal && followClaims.get(signal),
+      });
+    },
     guestAccountFile: (file) =>
       file.path.endsWith('/account-guest-control.js')
         ? { ...file, contents: guestTurnControlSource(file.contents, runId) }
-        : file.path.endsWith('/account-employee-tool-guard.js')
-          ? {
-              ...file,
-              contents: guestScheduleMutationSource(file.contents, runId),
-            }
-          : file,
+        : file.path.endsWith('/account-capabilities/turn-context.js')
+          ? { ...file, contents: guestTurnStateSource(file.contents, runId) }
+          : file.path.endsWith('/account-employee-tool-guard.js')
+            ? {
+                ...file,
+                contents: guestScheduleMutationSource(file.contents, runId),
+              }
+            : file,
     guestSource: (file) =>
       file.path.endsWith('/model-gateway/dsh-provider.js')
         ? { ...file, contents: guestSource(file.contents, runId) }
         : file,
-    turnPreparation(staged, locator) {
+    turnPreparation(staged, locator, candidate) {
       record('worker.turn_preparation', {
         requestKey: key(locator.requestId),
         claimKey: key(locator.scopeId),
         sessionKey: key(locator.sessionId),
         ok: staged.staged && staged.scopeId === locator.scopeId,
+        kind: 'authority' in candidate ? 'v2' : 'v1',
       });
     },
     wire(event) {
@@ -2660,7 +2935,31 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       const scope = logical.logicalCurrent();
       const attribution = scope ??
         knownReadOrigin(context) ?? { logicalOrigin: 'unknown' };
-      return { depth, start: now(), context, attribution: { ...attribution } };
+      const stack =
+        probe === 'heavy' &&
+        attribution.logicalOrigin === 'unknown' &&
+        !context?.shortReadCaller
+          ? sourceStack(localRoot).filter(
+              (frame) =>
+                !frame.includes('/postgres-short-read.') &&
+                !/^packages\/database\/(?:src|dist)\/core\/client\./u.test(
+                  frame,
+                ),
+            )
+          : undefined;
+      return {
+        depth,
+        start: now(),
+        context,
+        attribution: {
+          ...attribution,
+          logicalCaller:
+            attribution.logicalCaller ??
+            stack?.[0] ??
+            context?.shortReadCaller?.[0],
+        },
+        stack,
+      };
     },
     pgShortAcquire(lease, queued, outcome) {
       record(
@@ -2670,7 +2969,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           depth: lease.depth,
           queued,
           outcome,
-          callerStack: lease.context?.shortReadCaller,
+          callerStack: lease.context?.shortReadCaller ?? lease.stack,
           ...lease.attribution,
         },
         lease.context,
@@ -2798,6 +3097,8 @@ export function workerTraceHooks(checkout, probe) {
   const scheduledModel = worker + 'person-vm/production-scheduled-model.js';
   const nativeOwner = worker + 'native-web/owner.js';
   const accountRuntime = worker + 'native-web/account-runtime.js';
+  const subscription =
+    worker + 'person-vm/model-authorization/codex-subscription.js';
   const authority = worker + 'd-entry/follow-authority.js';
   const guestControl = worker + 'native-web/account-host/reverse-envelope.js';
   const supervisor = worker + 'native-web/account-host-supervisor.js';
@@ -2851,6 +3152,7 @@ export function workerTraceHooks(checkout, probe) {
           scheduledModel,
           nativeOwner,
           accountRuntime,
+          subscription,
           native,
           authority,
           guestControl,
@@ -2879,19 +3181,55 @@ export function workerTraceHooks(checkout, probe) {
         source = replaceObservation(
           source,
           anchor,
-          anchor + use + '.turnPreparation(staged, locator);',
+          anchor + use + '.turnPreparation(staged, locator, candidate);',
           'turn-preparation-ack',
         );
-      } else if (url === accountMux) source = accountMuxSource(source);
-      else if (url === accountDocument) source = accountDocumentSource(source);
-      else if (url === documentOwner) source = documentOwnerSource(source);
+      } else if (url === accountMux)
+        source = followClaimSource(accountMuxSource(source));
+      else if (url === accountDocument) {
+        source = workerPublicationSource(accountDocumentSource(source));
+        source = readCaller(
+          source,
+          'observeAccountRead(signal, identify)',
+          'login-renewal',
+          'renewDocument',
+          'observe',
+        );
+        const current =
+          /read\(check, \(\) => context\(token, org, document\.scope\.workspaceId, check, options\)\)/u.exec(
+            source,
+          )?.[0];
+        if (!current) throw Error('BENCH_TRACE_ANCHOR_CHANGED login-current');
+        source = readCaller(
+          source,
+          current,
+          'login-renewal',
+          'current',
+          'authenticate',
+        );
+      } else if (url === documentOwner) source = documentOwnerSource(source);
       else if (url === nativeDocument) source = nativeDocumentSource(source);
       else if (url === accountModel) source = accountModelRetrySource(source);
       else if (url === scheduledModel) source = scheduledRetrySource(source);
-      else if (url === nativeOwner) source = nativeOwnerRetrySource(source);
+      else if (url === nativeOwner)
+        source = nativeOwnerReadSource(nativeOwnerRetrySource(source));
       else if (url === accountRuntime)
-        source = hostLeaseRetrySource(source, 'row');
-      else if (url === authority) source = followAuthoritySource(source);
+        source = accountWatchSource(hostLeaseRetrySource(source, 'row'));
+      else if (url === subscription) {
+        const selection =
+          /withDatabaseShortRead\(signal, \(tx\) => readSubscription\(tx, connectionId\), database \?\? getDatabase\(\)\)/u.exec(
+            source,
+          )?.[0];
+        if (!selection)
+          throw Error('BENCH_TRACE_ANCHOR_CHANGED subscription-read');
+        source = readCaller(
+          source,
+          selection,
+          'codex-subscription',
+          'readSelectedSubscription',
+          'selection',
+        );
+      } else if (url === authority) source = followAuthoritySource(source);
       else if (url === guestControl) source = guestControlHostSource(source);
       else if (url === supervisor) source = supervisorSource(source);
       else if (url === shortReads) source = shortReadSource(source, probe);
@@ -2967,6 +3305,14 @@ export function workerTraceHooks(checkout, probe) {
             use +
             '.guestReferenceSource(ownerSource) : ownerSource, mode: 0o600 },',
           'guest-reference-staging',
+        );
+        source = replaceObservation(
+          source,
+          '{ path: principalPlugin, contents: principalSource, mode: 0o600 },',
+          '{ path: principalPlugin, contents: modelAdapter ? ' +
+            use +
+            '.guestFollowFrameSource(principalSource) : principalSource, mode: 0o600 },',
+          'guest-follow-staging',
         );
         const account = 'await readStageAAccountGuestFiles(accountModules)';
         source = replaceObservation(

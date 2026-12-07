@@ -1107,6 +1107,8 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           [
             '--import',
             join(checkout, 'scripts/bench-42-speed/provider-wire.mjs'),
+            '--import',
+            join(checkout, 'scripts/bench-42-speed/web-publication-trace.mjs'),
             join(checkout, 'apps/web/server.mjs'),
             '--hostname',
             '127.0.0.1',
@@ -1115,7 +1117,14 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           ],
           {
             cwd: join(checkout, 'apps/web'),
-            env: { ...env, ...wire },
+            env: {
+              ...env,
+              ...wire,
+              ALLRICE_BENCH_PUBLICATION_LOG: join(
+                input.evidence,
+                'trace-web.jsonl',
+              ),
+            },
             logPath: join(root, 'web.log'),
           },
         );

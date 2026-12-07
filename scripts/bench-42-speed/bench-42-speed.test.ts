@@ -69,13 +69,17 @@ import {
   accountModelRetrySource,
   firstWriteFailures,
   firstWriteSource,
+  guestFollowFrameSource,
   guestReferenceSource,
+  guestScheduleMutationSource,
   guestSource,
   guestTracePath,
   guestTurnControlSource,
+  guestTurnStateSource,
   logicalReadScopes,
   workerTraceHooks,
 } from './trace-probe.mjs';
+import { webPublicationSource } from './web-publication-trace.mjs';
 
 const args = [
   '--person-vm-template',
@@ -93,6 +97,7 @@ describe('B0 anchors against the built workspace', () => {
     'apps/worker/dist/person-vm/native-model-turn/execution.js',
     'apps/worker/dist/person-vm/native-model-turn/managed-stream.js',
     'apps/worker/dist/person-vm/model-authorization/account-model.js',
+    'apps/worker/dist/person-vm/model-authorization/codex-subscription.js',
     'apps/worker/dist/person-vm/production-scheduled-model.js',
     'apps/worker/dist/person-vm/production-host.js',
     'apps/worker/dist/native-web/launch.js',
@@ -289,6 +294,30 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       checkModule(stagedAdapter);
       checkModule(guestReferenceSource(owner, runId));
       checkModule(guestTurnControlSource(control, runId));
+      const worker = 'apps/worker/dist/native-web/';
+      const emitted = (path: string) =>
+        readFileSync(new URL(path, checkout), 'utf8');
+      checkModule(
+        guestTurnStateSource(
+          emitted(worker + 'account-capabilities/turn-context.js'),
+          runId,
+        ),
+      );
+      checkModule(
+        guestScheduleMutationSource(
+          emitted(worker + 'account-employee-tool-guard.js'),
+          runId,
+        ),
+      );
+      checkModule(
+        guestFollowFrameSource(
+          emitted('packages/d-entry-principal/dist/host.js'),
+          runId,
+        ),
+      );
+      checkModule(
+        webPublicationSource(emitted('apps/web/server/d-entry-native.mjs')),
+      );
     });
 
     it('joins one loopback managed POST with the staged Guest and Worker probes', async () => {

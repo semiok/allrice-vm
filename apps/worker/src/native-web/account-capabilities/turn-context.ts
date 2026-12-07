@@ -269,14 +269,18 @@ export function createGuestTurnContext(input: {
       const [message] = inputs;
       if (
         claim?.turn === turn &&
-        prep?.caller === caller &&
+        prep &&
+        ('authority' in prep.candidate || prep.caller === caller) &&
         !caller.aborted &&
         inputs.length === 1 &&
         message &&
         message.id === prep.messageId &&
         matchesOccurrence(prep.candidate, message)
-      )
+      ) {
+        input.assertCarrier?.(prep.candidate);
+        prep.caller = caller;
         prep.entered = true;
+      }
     },
     recordAdoption(agent: Agent, message: NativeInput, sequence: number) {
       const claim = currentClaim(agent);
@@ -382,10 +386,13 @@ export function createGuestTurnContext(input: {
       const pushed =
         candidate &&
         canUsePreparation(candidate, wantsModel) &&
-        (!candidate.caller || candidate.caller === turn.caller)
+        ('authority' in candidate.candidate ||
+          !candidate.caller ||
+          candidate.caller === turn.caller)
           ? candidate
           : undefined;
-      if (pushed) pushed.caller = turn.caller;
+      if (pushed && !('authority' in pushed.candidate))
+        pushed.caller = turn.caller;
       const receipt =
         pushed?.candidate.preparation ??
         (await input.readPrep(turn.session.id, turn.active, wantsModel));
@@ -471,6 +478,13 @@ export function createGuestTurnContext(input: {
         input.eligible(agent)
           ? prepared
           : undefined;
+      if (
+        prepared &&
+        'authority' in prepared.candidate &&
+        !pushed &&
+        input.eligible(agent)
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       if (prepared?.caller === signal)
         prepared.dispatched = pushed ? 'push' : 'pull';
       const legacy = legacyTurns.get(signal);

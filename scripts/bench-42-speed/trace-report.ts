@@ -34,6 +34,7 @@ export type WorkerEvent = {
   authorizationId?: number;
   phase?: string;
   claimKey?: string;
+  frameKey?: string;
   a4WriteId?: number;
   hostKey?: string;
   shortReadId?: number;
@@ -160,7 +161,14 @@ export function postgresAttribution(
     const requestScopes = acquisitions.map(requestOwner);
     const logicalOrigins = new Map<
       string,
-      Pick<ShortReadOrigin, 'logicalOrigin' | 'endpoint' | 'logicalKind'> & {
+      Pick<
+        ShortReadOrigin,
+        | 'logicalOrigin'
+        | 'endpoint'
+        | 'logicalKind'
+        | 'logicalCaller'
+        | 'logicalPhase'
+      > & {
         attempts: number;
         queued: number;
         rejected: number;
@@ -168,12 +176,20 @@ export function postgresAttribution(
     >();
     for (const event of acquisitions) {
       const logicalOrigin = event.logicalOrigin ?? 'unknown';
-      const { endpoint, logicalKind } = event;
-      const key = JSON.stringify([logicalOrigin, endpoint, logicalKind]);
+      const { endpoint, logicalKind, logicalCaller, logicalPhase } = event;
+      const key = JSON.stringify([
+        logicalOrigin,
+        endpoint,
+        logicalKind,
+        logicalCaller,
+        logicalPhase,
+      ]);
       const counts = logicalOrigins.get(key) ?? {
         logicalOrigin,
         endpoint,
         logicalKind,
+        logicalCaller,
+        logicalPhase,
         attempts: 0,
         queued: 0,
         rejected: 0,
@@ -358,6 +374,9 @@ const guestSchedulePhases = [
   'persist.guard',
   'native-execute.start',
   'native-execute.end',
+  'receipt.join.start',
+  'receipt.join.end',
+  'receipt.join.unconfirmed',
   'error',
 ] as const;
 
@@ -382,6 +401,46 @@ type GuestManagedAdoption = {
   atGuestMonoMs: number;
 };
 
+const guestPhaseKinds = [
+  'preStep',
+  'request-config',
+  'prepareCall',
+  'context-refresh',
+  'event-append',
+  'vocational-history',
+  'team-history',
+] as const;
+type GuestPhaseMark = GuestTurnIdentity & {
+  stage: 'guest.phase';
+  kind: (typeof guestPhaseKinds)[number];
+  phase: 'start' | 'end' | 'error';
+  phaseKey: string;
+  atGuestMonoMs: number;
+  turn?: number;
+  step?: number;
+  cursor?: number;
+  eventKind?: string;
+};
+
+type GuestFollowFrame = {
+  stage: 'guest.follow_frame';
+  frameKey: string;
+  sessionKey: string;
+  terminal: boolean;
+  cursor?: number;
+  turn?: number;
+  atGuestMonoMs: number;
+};
+
+type GuestTurnState = {
+  stage: 'guest.turn_state';
+  phase: 'claim' | 'enter' | 'dispatch';
+  atGuestMonoMs: number;
+  sessionKey: string;
+  requestKey?: string;
+  scopeKey?: string;
+};
+
 type GuestEvent =
   | {
       stage: 'guest.stream_fetch' | 'guest.frame';
@@ -396,6 +455,9 @@ type GuestEvent =
     } & GuestTurnIdentity)
   | GuestTurnMark
   | GuestManagedAdoption
+  | GuestPhaseMark
+  | GuestFollowFrame
+  | GuestTurnState
   | GuestScheduleMark;
 
 const isTraceKey = (value: unknown): value is string =>
@@ -490,6 +552,46 @@ export function guestEvents(output: string): GuestEvent[] {
         );
         return row;
       }
+      if (row.stage === 'guest.phase') {
+        readGuestTurnIdentity(row);
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.phaseKey) &&
+            guestPhaseKinds.includes(row.kind) &&
+            ['start', 'end', 'error'].includes(row.phase) &&
+            [row.turn, row.step, row.cursor].every(
+              (value) =>
+                value === undefined ||
+                (Number.isSafeInteger(value) && value >= 0),
+            ),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.follow_frame') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.frameKey) &&
+            typeof row.terminal === 'boolean' &&
+            [row.turn, row.cursor].every(
+              (value) =>
+                value === undefined ||
+                (Number.isSafeInteger(value) && value >= 0),
+            ),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.turn_state') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            ['claim', 'enter', 'dispatch'].includes(row.phase) &&
+            ((row.requestKey === undefined && row.scopeKey === undefined) ||
+              (isTraceKey(row.requestKey) && isTraceKey(row.scopeKey))),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
       check(
         'referenceKey' in row &&
           typeof row.referenceKey === 'string' &&
@@ -506,6 +608,192 @@ export function guestEvents(output: string): GuestEvent[] {
         kind: row.kind,
         referenceKey: row.referenceKey,
         atGuestMonoMs: row.atGuestMonoMs,
+      };
+    });
+}
+
+type WebPublicationMark = {
+  stage: 'web.follow_frame';
+  claimKey: string;
+  phase: string;
+  atMonoMs: number;
+  webPid: number;
+};
+
+export function webPublicationEvents(output: string): WebPublicationMark[] {
+  check(!output || output.endsWith('\n'), 'web-publication-trace-truncated');
+  return output
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const row = JSON.parse(line) as WebPublicationMark;
+      check(
+        row?.stage === 'web.follow_frame' &&
+          isTraceKey(row.claimKey) &&
+          Number.isSafeInteger(row.webPid) &&
+          row.webPid > 0 &&
+          Number.isFinite(row.atMonoMs) &&
+          row.atMonoMs >= 0 &&
+          [
+            'claim-sent',
+            'pg-start',
+            'pg-handoff',
+            'pg-end',
+            'socket-complete',
+            'joined',
+          ].includes(row.phase),
+        'web-publication-trace-invalid',
+      );
+      return row;
+    });
+}
+
+export function publicationBreakdown(
+  samples: Sample[],
+  guest: GuestEvent[],
+  worker: WorkerEvent[],
+  web: WebPublicationMark[],
+) {
+  const byFrame = index(
+    worker.filter((row) => row.stage === 'worker.follow_frame'),
+    (row) => row.frameKey,
+  );
+  const byClaim = index(
+    worker.filter((row) => row.stage === 'worker.follow_frame'),
+    (row) => row.claimKey,
+  );
+  const webClaim = index(web, (row) => row.claimKey);
+  const bySessionCursor = index(samples, (sample) =>
+    sample.engine === 'allrice' &&
+    sample.sessionKey &&
+    sample.browser?.nativeTerminalCursor !== undefined
+      ? sample.sessionKey + ':' + sample.browser.nativeTerminalCursor
+      : undefined,
+  );
+  const byAppend = index(
+    guest.filter(
+      (row) =>
+        row.stage === 'guest.phase' &&
+        row.kind === 'event-append' &&
+        row.phase === 'end',
+    ),
+    (row) =>
+      row.sessionKey && row.cursor !== undefined
+        ? row.sessionKey + ':' + row.cursor
+        : undefined,
+  );
+  return guest
+    .filter((row) => row.stage === 'guest.follow_frame')
+    .flatMap((frame) => {
+      const sessionCursor = frame.sessionKey + ':' + frame.cursor;
+      const sample = one(bySessionCursor(sessionCursor), () => true);
+      const append = one(byAppend(sessionCursor), () => true);
+      return byFrame(frame.frameKey).map(({ claimKey, workerPid }) => {
+        const workerStages = byClaim(claimKey).filter(
+          (row) => row.workerPid === workerPid,
+        );
+        const webStages = webClaim(claimKey);
+        const workerAt = (phase: string) =>
+          one(workerStages, (row) => row.phase === phase)?.atMonoMs;
+        const webAt = (phase: string) =>
+          one(webStages, (row) => row.phase === phase)?.atMonoMs;
+        return {
+          ...frame,
+          claimKey,
+          requestKey: sample?.requestKey,
+          appendToOfferMs: difference(
+            append?.atGuestMonoMs,
+            frame.atGuestMonoMs,
+          ),
+          workerClaimMs: difference(workerAt('offer'), workerAt('claimed')),
+          workerPgMs: difference(workerAt('pg-start'), workerAt('pg-handoff')),
+          workerPgReleaseMs: difference(
+            workerAt('pg-handoff'),
+            workerAt('pg-end'),
+          ),
+          workerSendJoinMs: difference(
+            workerAt('pg-handoff'),
+            workerAt('joined'),
+          ),
+          webPgMs: difference(webAt('pg-start'), webAt('pg-handoff')),
+          webPgReleaseMs: difference(webAt('pg-handoff'), webAt('pg-end')),
+          webSocketMs: difference(
+            webAt('pg-handoff'),
+            webAt('socket-complete'),
+          ),
+          webToNativeTerminalMs: difference(
+            webAt('pg-handoff'),
+            sample?.browser?.nativeTerminalMonoMs,
+          ),
+          workerStages,
+          webStages,
+        };
+      });
+    });
+}
+
+export function guestTimingBreakdown(guest: GuestEvent[]) {
+  const phases = guest.filter((row) => row.stage === 'guest.phase');
+  const phaseEnds = index(
+    phases.filter((row) => row.phase !== 'start'),
+    (row) => row.phaseKey,
+  );
+  const nativeTurns = index(
+    guest.filter((row) => row.stage === 'guest.managed_adoption'),
+    (row) => row.sessionKey + ':' + row.turn,
+  );
+  return phases
+    .filter((row) => row.phase === 'start')
+    .map((row) => {
+      const ended = one(phaseEnds(row.phaseKey), () => true);
+      const adoption = nativeTurns(row.sessionKey + ':' + row.turn)[0];
+      return {
+        ...row,
+        requestKey: row.requestKey ?? adoption?.requestKey,
+        turnKey: row.turnKey ?? adoption?.turnKey,
+        outcome: ended?.phase,
+        cursor: ended?.cursor,
+        durationMs: difference(row.atGuestMonoMs, ended?.atGuestMonoMs),
+      };
+    });
+}
+
+export function managedLegEvidence(
+  guest: GuestEvent[],
+  worker: WorkerEvent[],
+  wire: WireEvent[],
+) {
+  const staged = index(
+    worker.filter((row) => row.stage === 'worker.turn_preparation' && row.ok),
+    (row) => row.claimKey,
+  );
+  const calls = index(
+    worker.filter(
+      (row) =>
+        row.stage === 'worker.native_call_bound' &&
+        row.modelProtocol === 'managed',
+    ),
+    (row) => row.referenceKey,
+  );
+  const writes = index(
+    wire.filter((row) => row.stage === 'provider.first_body_write'),
+    (row) => row.nativeCallKey,
+  );
+  return guest
+    .filter((row) => row.stage === 'guest.managed_adoption')
+    .map((row) => {
+      const ack = staged(row.scopeKey).filter(
+        (ack) =>
+          ack.requestKey === row.requestKey &&
+          ack.sessionKey === row.sessionKey,
+      );
+      const bound = calls(row.referenceKey);
+      const written = bound.flatMap((call) => writes(call.nativeCallKey));
+      return {
+        ...row,
+        staged: ack.length,
+        managed: bound.length,
+        firstWrites: written.length,
       };
     });
 }
@@ -1868,8 +2156,8 @@ export function traceSummary(
       ? [
           '## 短读取槽逻辑来源',
           '',
-          '| 并发 / 宽度 | 来源 | Endpoint | 类别 | 取槽 / 窗口总数 | 排队 | 拒绝 |',
-          '| --- | --- | --- | --- | --- | --- | --- |',
+          '| 并发 / 宽度 | 来源 | Endpoint | 类别 | 调用方 | 阶段 | 取槽 / 窗口总数 | 排队 | 拒绝 |',
+          '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
           ...postgres
             .filter(({ phase }) => phase === 'measure')
             .flatMap(({ concurrency, width, shortRead }) =>
@@ -1881,6 +2169,8 @@ export function traceSummary(
                     group.logicalOrigin,
                     group.endpoint ?? '—',
                     group.logicalKind ?? '—',
+                    group.logicalCaller ?? '—',
+                    group.logicalPhase ?? '—',
                     group.attempts + ' / ' + shortRead.attempts,
                     group.queued,
                     group.rejected,

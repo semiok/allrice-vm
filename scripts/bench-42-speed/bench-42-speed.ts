@@ -80,6 +80,10 @@ import { concurrentScheduleReads, firstScheduleList } from './schedule.ts';
 import type { ScheduleRead } from './schedule.ts';
 import {
   guestEvents,
+  guestTimingBreakdown,
+  managedLegEvidence,
+  publicationBreakdown,
+  webPublicationEvents,
   pgLockEvents,
   postgresAttribution,
   readTraceEvents,
@@ -1396,6 +1400,22 @@ async function run(options: Options, signal: AbortSignal) {
       'spans.jsonl',
       pendingWireLegs.flatMap((leg) => spans(leg, options.timeoutMs)),
     );
+  }
+  await append('guest-timings.jsonl', guestTimingBreakdown(guestTrace));
+  await append(
+    'managed-legs.jsonl',
+    managedLegEvidence(guestTrace, workerTrace, wireTrace),
+  );
+  try {
+    const web = webPublicationEvents(
+      await optionalFile(join(options.out, 'trace-web.jsonl')),
+    );
+    await append(
+      'publication-timings.jsonl',
+      publicationBreakdown(samples, guestTrace, workerTrace, web),
+    );
+  } catch (error) {
+    setupFailure ??= failureCode(error);
   }
   const result = report(options, samples, pg, cleanup.length === 0);
   const attribution = postgresAttribution(workerTrace, pg);
