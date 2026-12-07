@@ -132,7 +132,7 @@ it('consumes a handle only for the exact request, service signal and incarnation
         }),
       },
     });
-    const authorize = vi.fn(async (_selected: ManagedStreamSelection) => ({
+    const authorize = vi.fn(async () => ({
       call,
       lifetime: owner.signal,
       prepare: async () => {},
@@ -180,14 +180,15 @@ it('consumes a handle only for the exact request, service signal and incarnation
     await expect(
       registry.resolve(request, call.vm, service.signal, authorize),
     ).rejects.toThrow('DENIED');
-    request.headers[header] = encode(selection(replacement.proof.offer));
+    const replacementSelection = selection(replacement.proof.offer);
+    request.headers[header] = encode(replacementSelection);
     const replaced = await registry.resolve(
       request,
       call.vm,
       service.signal,
       authorize,
     );
-    expect(authorize.mock.lastCall?.[0].subagentGrantEpoch).toBeUndefined();
+    expect(authorize).toHaveBeenLastCalledWith(replacementSelection);
     owner.abort();
     expect(() => replaced.consume(request, service.signal)).toThrow();
   } finally {
