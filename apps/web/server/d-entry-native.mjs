@@ -36,6 +36,7 @@ const accountRevocation = Buffer.from(
 );
 const isAccountRevocation = (message, binary) =>
   !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
+const connectWorkerSocket = (url, options) => new WebSocket(url, options);
 
 const navigationRelays = new Map();
 
@@ -123,11 +124,19 @@ function registerNavigationRelay(id, token, selectors, worker, ready, signal) {
 export function createDEntryNativeGateway({
   port,
   probe = fetch,
-  publishAccount = publishDEntryAccountOutput,
-  connect = (url, options) => new WebSocket(url, options),
+  connect = connectWorkerSocket,
+  publishAccount,
 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw Error('INVALID_LOOPBACK_PORT');
+  // A fully injected relay supplies its own admission and transport. Its
+  // rc.2 stream uses the injected contract unless it supplies a publisher.
+  // The mode is fixed at construction, before any browser or Worker traffic.
+  const publish =
+    publishAccount ??
+    (probe === fetch || connect === connectWorkerSocket
+      ? publishDEntryAccountOutput
+      : undefined);
   const wss = new WebSocketServer({ noServer: true });
   const work = createPendingWork(),
     owners = new Set();
@@ -204,7 +213,7 @@ export function createDEntryNativeGateway({
               }
             : undefined;
           const brandMedia = account && selectors.brandMedia === '1';
-          const publicationPeer = account ? randomUUID() : undefined;
+          const publicationPeer = account && publish ? randomUUID() : undefined;
           if (
             account &&
             (Object.keys(selectors).length !== (brandMedia ? 4 : 3) ||
@@ -448,7 +457,7 @@ export function createDEntryNativeGateway({
             });
             peer.once('close', stop);
             peer.on('error', stop);
-            if (brandMedia && !abort.signal.aborted)
+            if (brandMedia && publicationPeer && !abort.signal.aborted)
               registerNavigationRelay(
                 publicationPeer,
                 token,
@@ -539,7 +548,7 @@ export function createDEntryNativeGateway({
                   );
                 if (
                   to !== peer ||
-                  !account ||
+                  !publicationPeer ||
                   isAccountRevocation(message, binary)
                 ) {
                   await send(message);
@@ -590,7 +599,7 @@ export function createDEntryNativeGateway({
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 let sent;
-                await publishAccount(proof, token, abort.signal, () => {
+                await publish(proof, token, abort.signal, () => {
                   abort.signal.throwIfAborted();
                   if (
                     peer.readyState !== WebSocket.OPEN ||

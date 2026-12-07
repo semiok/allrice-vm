@@ -295,7 +295,10 @@ export async function startAllRiceWeb({
     transportServer.nativeFollowGateway = createNativeSubagentFollowGateway({
       port,
     });
-    transportServer.dEntryNativeGateway = createDEntryNativeGateway({ port });
+    transportServer.dEntryNativeGateway = createDEntryNativeGateway({
+      port,
+      publishAccount: publishDEntryAccountOutput,
+    });
   }
   server.on('request', (req, res) => {
     const run = () => handleDEntryBrowserHttp(req, res, () => handle(req, res));
