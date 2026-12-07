@@ -676,6 +676,7 @@ const adapter = new GatewayLlmAdapter(endpoint, 'fixture', {
   async resolveCallReference(selection) {
     const managedSelection = Buffer.from(JSON.stringify({
       ...selection, adapterId: 'b'.repeat(64), offer: carrier.proof.offer,
+      modelChoice: null,
       recipient: randomBytes(32).toString('base64url'),
       locator: { sessionId: selection.sessionId, scopeId: randomUUID(), requestId: 'request', messageId: 'message', turn: 1, sequence: 1 },
     })).toString('base64url');

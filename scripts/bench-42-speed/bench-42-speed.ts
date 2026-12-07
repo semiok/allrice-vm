@@ -1455,10 +1455,26 @@ async function run(options: Options, signal: AbortSignal) {
     const web = webPublicationEvents(
       await optionalFile(join(options.out, 'trace-web.jsonl')),
     );
-    await append(
-      'publication-timings.jsonl',
-      publicationBreakdown(samples, guestTrace, workerTrace, web),
-    );
+    const timings = publicationBreakdown(samples, guestTrace, workerTrace, web);
+    await append('publication-timings.jsonl', timings);
+    if (managedAcceptance?.ok) {
+      const delivered = new Set(
+        timings
+          .filter(
+            (row) => row.terminal && row.webToNativeTerminalMs !== undefined,
+          )
+          .map((row) => row.requestKey),
+      );
+      if (
+        samples.some(
+          (sample) =>
+            sample.engine === 'allrice' &&
+            sample.status === 'ok' &&
+            !delivered.has(sample.requestKey),
+        )
+      )
+        setupFailure ??= 'terminal-publication-trace-unconfirmed';
+    }
   } catch (error) {
     setupFailure ??= failureCode(error);
   }

@@ -740,7 +740,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
   }
   async function drainOwnedWorker(active) {
     const prefix = '[MET-195] worker startup ';
-    const startup = (await readFile(join(input.root, 'worker.log'), 'utf8'))
+    const startup = (await worker.output())
       .split('\n')
       .filter((line) => line.startsWith(prefix))
       .map((line) => JSON.parse(line.slice(prefix.length)));
@@ -1595,6 +1595,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             socketRoot,
             captureRecovery,
             workerPid: worker?.pid,
+            failure: failureCode(error),
           }) + '\n',
           { mode: 0o600, flag: 'wx' },
         );

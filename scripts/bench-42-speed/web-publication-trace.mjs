@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync } from 'node:fs';
+import { appendFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { isAbsolute } from 'node:path';
 import { replaceObservation } from './trace-probe.mjs';
@@ -25,8 +25,9 @@ export function webPublicationSource(source) {
     ],
     [
       'sent = send(delivered.frame);',
-      use +
-        '("pg-handoff", benchClaim); sent = send(delivered.frame);' +
+      'sent = send(delivered.frame);' +
+        use +
+        '("pg-handoff", benchClaim);' +
         'void sent.then(() => ' +
         use +
         '("socket-complete", benchClaim), () => {});',
@@ -53,19 +54,33 @@ export function webPublicationSource(source) {
 const journal = process.env.ALLRICE_BENCH_PUBLICATION_LOG;
 if (journal) {
   if (!isAbsolute(journal)) throw Error('BENCH_WEB_TRACE_PATH');
+  let writes = Promise.resolve();
+  let failed = false;
   globalThis[symbol] = (phase, claim) => {
-    if (claim === undefined) return;
-    appendFileSync(
-      journal,
-      JSON.stringify({
-        stage: 'web.follow_frame',
-        phase,
-        claimKey: createHash('sha256').update(claim).digest('hex').slice(0, 24),
-        atMonoMs: Number(process.hrtime.bigint()) / 1e6,
-        webPid: process.pid,
-      }) + '\n',
-      { mode: 0o600 },
-    );
+    if (claim === undefined || failed) return;
+    const atMonoMs = Number(process.hrtime.bigint()) / 1e6;
+    writes = writes
+      .then(async () => {
+        if (failed) return;
+        await appendFile(
+          journal,
+          JSON.stringify({
+            stage: 'web.follow_frame',
+            phase,
+            claimKey: createHash('sha256')
+              .update(claim)
+              .digest('hex')
+              .slice(0, 24),
+            atMonoMs,
+            webPid: process.pid,
+          }) + '\n',
+          { mode: 0o600 },
+        );
+      })
+      .catch(() => {
+        failed = true;
+        process.stderr.write('bench-42 web publication trace write failed\n');
+      });
   };
   const gateway = new URL(
     '../../apps/web/server/d-entry-native.mjs',

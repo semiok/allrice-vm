@@ -12,6 +12,7 @@ import {
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
+import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
 import { publishDEntryAccountOutput } from './d-entry-account-publication.ts';
 import {
   claimDEntryEmployeeSessionRoot,
@@ -163,6 +164,18 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
 
   it('separates an expired browser login from a trusted publication denial', async () => {
     const { db, f, login, context, host, jobId } = await setup();
+    const cutover = createDEntryCutoverGateStore(db);
+    const plan = {
+      cutoverId: randomUUID(),
+      fence: randomUUID(),
+      generation: '41',
+      plan: '1'.repeat(64),
+    };
+    await cutover.freeze(plan);
+    expect(
+      (await cutover.openOnce(plan, '2'.repeat(64), async () => '2'.repeat(64)))
+        .state,
+    ).toBe('new-open');
     const proof = {
       organizationId: f.org,
       workspaceId: f.workspace,
