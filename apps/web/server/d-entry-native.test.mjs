@@ -1,11 +1,13 @@
 /* global Response */
 import { Buffer } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
   accountPortalDeadlineHeader,
 } from '@allrice/contracts';
+import { accountPublicationPeerHeader } from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
@@ -21,7 +23,7 @@ afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
   vi.unstubAllEnvs();
 });
-async function fixture(connect) {
+async function fixture(connect, installPublisher = true) {
   const worker = await nativeEntryServer(),
     server = new AllRiceHttpServer(),
     peers = [];
@@ -38,6 +40,12 @@ async function fixture(connect) {
     port: server.address().port,
     probe,
     connect,
+    ...(installPublisher && {
+      publishAccount: async (_proof, _token, signal, write) => {
+        signal.throwIfAborted();
+        write();
+      },
+    }),
   });
   const next = vi.fn((_request, socket) => socket.destroy());
   server.on('upgrade', next);
@@ -205,6 +213,62 @@ it('forwards account presence only after a matching browser pong', async () => {
   expect(seen).toHaveBeenCalledOnce();
 });
 
+it.for([true, false])(
+  'keeps the account relay construction contract with an injected dial: %s',
+  async (injectedDial) => {
+    const f = await fixture(
+      injectedDial ? (url, options) => new WebSocket(url, options) : undefined,
+      false,
+    );
+    const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await once(worker, 'listening');
+    cleanups.push(async () => {
+      for (const peer of worker.clients) peer.terminate();
+      await new Promise((resolve) => worker.close(resolve));
+    });
+    vi.stubEnv(
+      'ALLRICE_WORKER_INTERNAL_URL',
+      'http://127.0.0.1:' + worker.address().port,
+    );
+    f.probe.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const query = new URLSearchParams({
+      accountId: randomUUID(),
+      organizationId: f.worker.identity.organizationId,
+      workspaceId: f.worker.identity.workspaceId,
+    });
+    const joined = once(worker, 'connection');
+    const browser = new WebSocket(
+      f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+      {
+        headers: {
+          origin: f.origin,
+          cookie: 'allrice_session=original_browser_session_token',
+        },
+      },
+    );
+    cleanups.push(() => browser.terminate());
+    const opened = once(browser, 'open');
+    const [peer, request] = await joined;
+    await opened;
+    const publicationPeer = request.headers[accountPublicationPeerHeader];
+    const frame = JSON.stringify({ type: 'end', streamId: 'fixture-follow' });
+    if (injectedDial) {
+      expect(publicationPeer).toBeUndefined();
+      const delivered = once(browser, 'message');
+      peer.send(frame);
+      expect((await delivered)[0].toString()).toBe(frame);
+    } else {
+      expect(publicationPeer).toBeTypeOf('string');
+      const received = vi.fn();
+      browser.on('message', received);
+      const closed = once(browser, 'close');
+      peer.send(frame);
+      expect((await closed)[0]).toBe(4403);
+      expect(received).not.toHaveBeenCalled();
+    }
+  },
+);
+
 it.for([
   { closeCode: 4403, backpressured: false },
   { closeCode: 4403, backpressured: false, brandMedia: true },
@@ -248,7 +312,30 @@ it.for([
     const joined = once(worker, 'connection');
     const muxQuery = new URLSearchParams(query);
     if (brandMedia) muxQuery.set('brandMedia', '1');
-    worker.once('connection', (ws) => ws.send('initial authority frame'));
+    const wrap = (request, frame) =>
+      JSON.stringify({
+        peer: request.headers[accountPublicationPeerHeader],
+        proof: {
+          personId: f.worker.identity.personId,
+          organizationId: query.get('organizationId'),
+          workspaceId: query.get('workspaceId'),
+          loginSessionId: randomUUID(),
+          ...(signedDeadline && { portalExpiresAt: Number(signedDeadline) }),
+          owner: {
+            accountId: query.get('accountId'),
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+            jobId: 'fixture-account-job',
+          },
+          sources: [],
+        },
+        frame,
+      });
+    worker.once('connection', (ws, request) =>
+      ws.send(wrap(request, 'initial authority frame')),
+    );
     const browser = new WebSocket(
       f.origin.replace('http:', 'ws:') +
         '/api/v1/d-entry/account-mux?' +
@@ -312,10 +399,10 @@ it.for([
       });
     });
     const firstReply = backpressured ? undefined : once(browser, 'message');
-    peer.send('native reply frame');
+    peer.send(wrap(request, 'native reply frame'));
     if (backpressured) {
       await held.promise;
-      peer.send('queued private frame');
+      peer.send(wrap(request, 'queued private frame'));
       if (announce) {
         const seen = deferred();
         const revocation = 'allrice-account-v1 {"type":"revoked"}';

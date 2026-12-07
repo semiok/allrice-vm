@@ -26,10 +26,14 @@ import type {
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
 import {
+  accountDirectoryPublicationSources,
+  accountPublicationPinMaxMs,
   createDEntryAccountReadBudget,
   DataAccessError,
+  type DEntryAccountPublicationSource,
   DEntryDelegationHistoryUnavailable,
   readDEntryAccountDirectory,
+  readDEntryAccountModelSelection,
   readDEntryDelegationTeam,
   publishDEntryAccountHistoryCatalog,
   readDEntryEmployeeSessionOrigin,
@@ -57,6 +61,11 @@ import {
   openAccountStreamAuthority,
 } from '../d-entry/account-stream-authority.js';
 import { FollowAuthorityPending } from '../d-entry/follow-authority.js';
+import {
+  captureDEntryAccountPublicationOwner,
+  captureDEntryAccountPublicationSource,
+  requireDEntryAccountMutablePublication,
+} from '../d-entry/account-workbench-http.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
 import {
   controlTitleTargets,
@@ -192,6 +201,15 @@ type NativeSessionRow = ReturnType<
   typeof nativeSessionList.parse
 >['items'][number];
 type AccountRoot = DEntryAccountDirectory['roots'][number];
+
+function rootSource(root: AccountRoot): DEntryAccountPublicationSource {
+  return {
+    employeeInstanceId: root.employeeInstanceId,
+    threadId: root.threadId,
+    nativeSessionId: root.nativeSessionId,
+    nativeWorkspaceId: root.nativeWorkspaceId,
+  };
+}
 
 function sameActivityParent(
   prior: AccountRoot | undefined,
@@ -600,6 +618,13 @@ export function createProductionAccountCarrier(
       signal.throwIfAborted();
       if (!facts || facts.rootNativeSessionId !== target.nativeSessionId)
         throw denied();
+      captureDEntryAccountPublicationSource(() => ({
+        employeeInstanceId: facts.identity.employeeInstanceId,
+        employeeRevision: facts.identity.employeeRevision,
+        employeeVersionId: facts.identity.employeeVersionId,
+        threadId: target.threadId,
+        nativeSessionId: facts.rootNativeSessionId,
+      }));
       return facts;
     }
 
@@ -651,6 +676,7 @@ export function createProductionAccountCarrier(
       const source = selection;
       const hint = teamCatalog;
       if (found.workspaceId !== input.workspaceId || teamThreadId) {
+        requireDEntryAccountMutablePublication();
         if (
           teamThreadId !== source.threadId ||
           found.parentNativeSessionId !== null ||
@@ -691,6 +717,8 @@ export function createProductionAccountCarrier(
         };
       }
       const root = await sessionRootInDirectory(permitted, found, signal);
+      if (found.nativeSessionId !== root.nativeSessionId)
+        requireDEntryAccountMutablePublication();
       const proof = await pin(context, root, signal);
       return {
         proof,
@@ -824,6 +852,7 @@ export function createProductionAccountCarrier(
       endpoint: string,
       item: Parameters<typeof projectAccountCatalog>[1],
       signal: AbortSignal,
+      sealed?: Pick<DEntryAccountDirectory, 'roots'>,
     ): Promise<
       | {
           value: JsonValue;
@@ -832,10 +861,16 @@ export function createProductionAccountCarrier(
         }
       | undefined
     > {
+      const managed = (id: string) =>
+        accountModelSelectionEnabled(native.adapter, id);
+      if (sealed) {
+        // Child activity needs a live Guest ancestry pin. The existing
+        // observation is not a hold through an independently delayed Web send.
+        const value = projectAccountCatalog(endpoint, item, sealed, managed);
+        return value === undefined ? undefined : { value };
+      }
       const current = await directory(context, signal);
-      const value = projectAccountCatalog(endpoint, item, current, (id) =>
-        accountModelSelectionEnabled(native.adapter, id),
-      );
+      const value = projectAccountCatalog(endpoint, item, current, managed);
       if (value !== undefined) return { value };
       if (endpoint !== '$events') return;
       async function visibleChildParent(id: string) {
@@ -989,6 +1024,10 @@ export function createProductionAccountCarrier(
       const allowedDefault = defaultModel?.defaultEffort
         ? defaultModel
         : undefined;
+      captureDEntryAccountPublicationSource(() => ({
+        ...rootSource(target),
+        modelRoutes: allowedDefault ? [...choices, allowedDefault] : choices,
+      }));
       return codec.parse({
         ...catalog,
         default: allowedDefault
@@ -1428,8 +1467,35 @@ export function createProductionAccountCarrier(
         graph: held.graph,
         injections: held.injections,
       },
-      task: native.task,
-      assertCurrent: native.assertCurrent,
+      task: {
+        async prompt(context, envelope, signal) {
+          const input = clientRequestSchema.parse(JSON.parse(envelope));
+          const args = DEntryPageRpcRequestSchema.shape.payload.parse(
+            input.payload,
+          ).args;
+          const { request } = z
+            .object({
+              request: z.object({ sessionId: z.string().min(1) }),
+            })
+            .parse(args);
+          const target =
+            request.sessionId === selection.nativeSessionId
+              ? selection
+              : publishedRoots.get(request.sessionId);
+          if (target)
+            captureDEntryAccountPublicationSource(() => rootSource(target));
+          else await authorize(context, request.sessionId, signal);
+          return native.task.prompt(context, envelope, signal);
+        },
+      },
+      async assertCurrent(context, signal) {
+        await native.assertCurrent(context, signal);
+        signal.throwIfAborted();
+        captureDEntryAccountPublicationOwner(
+          { host: native.host, jobId: native.jobId },
+          rootSource(selection),
+        );
+      },
       ...(native.delegationStatus && {
         delegationStatus: (context, id, signal) =>
           own(
@@ -1849,15 +1915,28 @@ export function createProductionAccountCarrier(
                   .input({ strict: true })
                   .create()
                   .parse(checked.payload.args);
-                const { selected } = await saveDEntryAccountModelSelection(
-                  context,
-                  native.host,
-                  target,
-                  option.connectionId,
-                  requested,
-                  signal,
-                  option.openAiSolHigh,
-                );
+                const { connectionId, selected, revision } =
+                  await saveDEntryAccountModelSelection(
+                    context,
+                    native.host,
+                    target,
+                    option.connectionId,
+                    requested,
+                    signal,
+                    option.openAiSolHigh,
+                  );
+                captureDEntryAccountPublicationSource(() => ({
+                  ...rootSource(target),
+                  modelSelectionRevision: revision,
+                  modelRoutes: [
+                    {
+                      connectionId,
+                      provider: selected.provider,
+                      model: selected.model,
+                      efforts: [selected.reasoningEffort],
+                    },
+                  ],
+                }));
                 publishModelChange(target.nativeSessionId, true);
                 signal.throwIfAborted();
                 return encodeResult(
@@ -2100,7 +2179,14 @@ export function createProductionAccountCarrier(
                   context,
                   host: native.host,
                   owner: native.owner,
-                  directory: (active) => directory(context, active),
+                  directory: async (active) => {
+                    const visible = await directory(context, active);
+                    for (const source of accountDirectoryPublicationSources(
+                      visible,
+                    ))
+                      captureDEntryAccountPublicationSource(() => source);
+                    return visible;
+                  },
                   assertCurrent: (active) =>
                     native.assertCurrent(context, active),
                 },
@@ -2449,21 +2535,34 @@ export function createProductionAccountCarrier(
                 };
                 // Native failure still needs its own error frame. Only the
                 // browser's cancel may discard a pending scoped delivery.
+                let source: DEntryAccountPublicationSource[] = [];
+                let terminalStarted = false;
                 const send = (
-                  value: unknown,
+                  value: {
+                    type: 'item' | 'error' | 'end';
+                    streamId: string;
+                    [key: string]: unknown;
+                  },
                   assertObserved?: () => void,
                   publish?: (write: () => void) => Promise<void>,
-                ) =>
-                  socket
+                  sources = source,
+                ) => {
+                  if (value.type !== 'item') {
+                    if (terminalStarted) return Promise.resolve();
+                    terminalStarted = true;
+                  }
+                  return socket
                     .send(
                       JSON.stringify(value),
                       assertObserved,
                       browserCancel.signal,
                       publish,
+                      socket.publication ? sources : undefined,
                     )
                     .catch((error: unknown) => {
                       if (!browserCancel.signal.aborted) throw error;
                     });
+                };
                 const joined = (async () => {
                   let { payload } = frame;
                   let teamThreadId: string | undefined;
@@ -2488,6 +2587,9 @@ export function createProductionAccountCarrier(
                       payload,
                       true,
                     );
+                    // Native terminal attachment is a mutable Guest recipient.
+                    // Its current protocol cannot hold the pin through Web.
+                    if (socket.publication) throw denied();
                     const context = await socket.current(child);
                     const target = await authorizeTerminal(
                       context,
@@ -2592,6 +2694,12 @@ export function createProductionAccountCarrier(
                     );
                     if (target.nativeSessionId !== target.rootNativeSessionId)
                       throw denied();
+                    source = [
+                      rootSource({
+                        ...target.target,
+                        threadId: target.target.threadId,
+                      }),
+                    ];
                     await send({
                       type: 'error',
                       streamId,
@@ -2618,42 +2726,53 @@ export function createProductionAccountCarrier(
                       target.parentNativeSessionId !== null
                     )
                       throw denied();
-                    const authority = await openAccountStreamAuthority(
-                      target.proof.identity,
-                      context.sessionId,
-                      child,
-                      async (checking) => {
-                        const current = await socket.current(checking, {
-                          observe: true,
-                        });
-                        const fresh = await authorize(
-                          current,
-                          sessionId,
-                          checking,
-                        );
-                        if (
-                          fresh.parentNativeSessionId !==
-                            target.parentNativeSessionId ||
-                          fresh.rootNativeSessionId !==
-                            target.rootNativeSessionId ||
-                          fresh.bindingRef !== target.bindingRef ||
-                          fresh.proof.rootBindingRef !==
-                            target.proof.rootBindingRef ||
-                          !sameDEntryIdentity(
-                            fresh.proof.identity,
-                            target.proof.identity,
-                          )
-                        )
-                          throw denied();
+                    source = [
+                      {
+                        ...rootSource(target.target),
+                        employeeVersionId:
+                          target.proof.identity.employeeVersionId,
+                        employeeRevision:
+                          target.proof.identity.employeeRevision,
                       },
-                      undefined,
-                      { workbenchDelivery: true },
-                    );
+                    ];
+                    const authority =
+                      !socket.publication &&
+                      (await openAccountStreamAuthority(
+                        target.proof.identity,
+                        context.sessionId,
+                        child,
+                        async (checking) => {
+                          const current = await socket.current(checking, {
+                            observe: true,
+                          });
+                          const fresh = await authorize(
+                            current,
+                            sessionId,
+                            checking,
+                          );
+                          if (
+                            fresh.parentNativeSessionId !==
+                              target.parentNativeSessionId ||
+                            fresh.rootNativeSessionId !==
+                              target.rootNativeSessionId ||
+                            fresh.bindingRef !== target.bindingRef ||
+                            fresh.proof.rootBindingRef !==
+                              target.proof.rootBindingRef ||
+                            !sameDEntryIdentity(
+                              fresh.proof.identity,
+                              target.proof.identity,
+                            )
+                          )
+                            throw denied();
+                        },
+                        undefined,
+                        { workbenchDelivery: true },
+                      ));
                     try {
                       await use(
                         context,
                         target.proof,
-                        authority.signal,
+                        authority ? authority.signal : child,
                         async (scope, scopeId, active) => {
                           let previous: string | undefined;
                           const rows = scope.streamPage(
@@ -2677,14 +2796,16 @@ export function createProductionAccountCarrier(
                             );
                             const projected = JSON.stringify(value);
                             if (projected === previous) continue;
-                            await authority.deliver(
-                              (assertObserved) =>
-                                send(
-                                  { type: 'item', streamId, value },
-                                  assertObserved,
-                                ),
-                              delivery,
-                            );
+                            if (authority)
+                              await authority.deliver(
+                                (assertObserved) =>
+                                  send(
+                                    { type: 'item', streamId, value },
+                                    assertObserved,
+                                  ),
+                                delivery,
+                              );
+                            else await send({ type: 'item', streamId, value });
                             previous = projected;
                           }
                           delivery.throwIfAborted();
@@ -2692,7 +2813,7 @@ export function createProductionAccountCarrier(
                       );
                       await send({ type: 'end', streamId });
                     } finally {
-                      await authority.close();
+                      if (authority) await authority.close();
                     }
                     return;
                   }
@@ -2709,6 +2830,17 @@ export function createProductionAccountCarrier(
                         teamThreadId,
                       )
                     : undefined;
+                  const pinnedFollow = follow && socket.publication;
+                  if (
+                    pinnedFollow &&
+                    (!checked ||
+                      teamThreadId ||
+                      checked.resource.teamSource ||
+                      checked.resource.nativeSessionId !==
+                        checked.resource.rootNativeSessionId ||
+                      checked.resource.parentNativeSessionId)
+                  )
+                    throw denied();
                   if (!follow) noArgs.parse(payload);
                   const args = jsonObject.parse(
                     DEntryPageRpcRequestSchema.shape.payload.parse(payload)
@@ -2717,6 +2849,14 @@ export function createProductionAccountCarrier(
                   const facts = checked
                     ? checked.resource.proof
                     : await pin(context, selection, child);
+                  if (socket.publication)
+                    source = [
+                      {
+                        ...rootSource(checked?.resource.target ?? selection),
+                        employeeVersionId: facts.identity.employeeVersionId,
+                        employeeRevision: facts.identity.employeeRevision,
+                      },
+                    ];
                   using team = checked?.resource.teamSource
                     ? createLinkedAbortSignal([
                         child,
@@ -2724,6 +2864,7 @@ export function createProductionAccountCarrier(
                       ])
                     : undefined;
                   const authority =
+                    !socket.publication &&
                     checked &&
                     (await openAccountStreamAuthority(
                       facts.identity,
@@ -2780,10 +2921,11 @@ export function createProductionAccountCarrier(
                   await use(
                     context,
                     facts,
-                    authority?.signal ?? child,
+                    (authority && authority.signal) || child,
                     async (scope, scopeId, active) => {
-                      if (authority && !scope.opened.followWithdrawals)
+                      if (follow && !scope.opened.followWithdrawals)
                         throw denied();
+                      const followId = follow ? randomUUID() : undefined;
                       const stream =
                         endpoint === '$events'
                           ? scope.stream(
@@ -2799,8 +2941,10 @@ export function createProductionAccountCarrier(
                                 kind: 'page',
                                 scopeId,
                                 endpoint,
-                                args,
-                                ...(follow && { followId: randomUUID() }),
+                                args: pinnedFollow
+                                  ? { ...args, allriceFollowPublication: true }
+                                  : args,
+                                ...(followId && { followId }),
                               },
                               active,
                             );
@@ -2871,10 +3015,19 @@ export function createProductionAccountCarrier(
                             )
                           )
                             continue;
+                          const stored = socket.publication
+                            ? await readDEntryAccountModelSelection(root)
+                            : undefined;
                           const chosen = await readAccountModelSelection(
                             root,
                             option,
                           );
+                          if (
+                            socket.publication &&
+                            chosen &&
+                            chosen.revision !== stored?.revision
+                          )
+                            continue;
                           await pin(context, root, active);
                           active.throwIfAborted();
                           // Missing or withdrawn choices use the current
@@ -2883,11 +3036,36 @@ export function createProductionAccountCarrier(
                             root.nativeSessionId,
                             chosen?.selected ?? null,
                           );
-                          await send({
-                            type: 'item',
-                            streamId,
-                            value: modelProjection(root.nativeSessionId),
-                          });
+                          await send(
+                            {
+                              type: 'item',
+                              streamId,
+                              value: modelProjection(root.nativeSessionId),
+                            },
+                            undefined,
+                            undefined,
+                            [
+                              {
+                                ...rootSource(root),
+                                ...(socket.publication && {
+                                  modelSelectionRevision:
+                                    stored?.revision ?? null,
+                                  ...(chosen && {
+                                    modelRoutes: [
+                                      {
+                                        connectionId: chosen.connectionId,
+                                        provider: chosen.selected.provider,
+                                        model: chosen.selected.model,
+                                        efforts: [
+                                          chosen.selected.reasoningEffort,
+                                        ],
+                                      },
+                                    ],
+                                  }),
+                                }),
+                              },
+                            ],
+                          );
                         }
                       };
                       const notifyModel = (id = selection.nativeSessionId) =>
@@ -2904,13 +3082,21 @@ export function createProductionAccountCarrier(
                             observe: true,
                           });
                           const current = await directory(context, active);
-                          const publish = async (value: JsonValue) => {
+                          const publish = async (
+                            value: JsonValue,
+                            sources = [rootSource(expected)],
+                          ) => {
                             if (selection !== expected || active.aborted)
                               return;
                             // Recheck the selected root after the native read.
                             await pin(context, expected, active);
                             if (selection === expected)
-                              await send({ type: 'item', streamId, value });
+                              await send(
+                                { type: 'item', streamId, value },
+                                undefined,
+                                undefined,
+                                sources,
+                              );
                           };
                           if (endpoint === '$events') {
                             if (!catalogOnly) {
@@ -2985,7 +3171,16 @@ export function createProductionAccountCarrier(
                                     expected.nativeWorkspaceId,
                                 );
                               if (!workspace) throw denied();
-                              await publish({ type: 'upsert', workspace });
+                              await publish(
+                                { type: 'upsert', workspace },
+                                current.roots
+                                  .filter(
+                                    ({ nativeWorkspaceId }) =>
+                                      nativeWorkspaceId ===
+                                      expected.nativeWorkspaceId,
+                                  )
+                                  .map(rootSource),
+                              );
                               break;
                             }
                           }
@@ -2999,9 +3194,13 @@ export function createProductionAccountCarrier(
                             !isRemoteJsonValue(item.value)
                           )
                             throw denied();
-                          const current = authority
-                            ? context
-                            : await socket.current(active, { observe: true });
+                          const current =
+                            authority || socket.publication
+                              ? context
+                              : await socket.current(active, { observe: true });
+                          const sealed = socket.publication
+                            ? { roots: [...publishedRoots.values()] }
+                            : undefined;
                           let value: JsonValue | undefined;
                           const confirm =
                             'confirmDelivery' in stream
@@ -3045,12 +3244,73 @@ export function createProductionAccountCarrier(
                                   : undefined,
                               );
                             }, delivery);
+                          } else if (pinnedFollow) {
+                            if (!socket.sendPinned) throw denied();
+                            const pinned = z
+                              .strictObject({
+                                allriceFollowFrame: UuidSchema,
+                              })
+                              .parse(item.value);
+                            await socket
+                              .sendPinned(
+                                source,
+                                browserCancel.signal,
+                                async (signal) => {
+                                  using holding = createLinkedAbortSignal([
+                                    signal,
+                                    delivery,
+                                  ]);
+                                  holding.signal.throwIfAborted();
+                                  const started = performance.now();
+                                  const receipt = await scope.invokePage(
+                                    {
+                                      kind: 'page',
+                                      scopeId,
+                                      endpoint: 'allrice/follow-publication',
+                                      args: {
+                                        followId: followId!,
+                                        frameId: pinned.allriceFollowFrame,
+                                      },
+                                    },
+                                    holding.signal,
+                                  );
+                                  holding.signal.throwIfAborted();
+                                  if (
+                                    receipt.endpoint !==
+                                      'allrice/follow-publication' ||
+                                    receipt.attachments.length
+                                  )
+                                    throw denied();
+                                  const issued = z
+                                    .strictObject({
+                                      validForMs: z
+                                        .int()
+                                        .positive()
+                                        .max(accountPublicationPinMaxMs),
+                                      value: z.json(),
+                                    })
+                                    .parse(receipt.value);
+                                  value = issued.value;
+                                  return {
+                                    deadline: started + issued.validForMs,
+                                    frame: JSON.stringify({
+                                      type: 'item',
+                                      streamId,
+                                      value,
+                                    }),
+                                  };
+                                },
+                              )
+                              .catch((error: unknown) => {
+                                if (!browserCancel.signal.aborted) throw error;
+                              });
                           } else {
                             const projected = await projectNativeStreamItem(
                               current,
                               endpoint,
                               item.value,
                               active,
+                              sealed,
                             );
                             value = projected?.value;
                             if (projected?.childRoot) {
@@ -3129,8 +3389,18 @@ export function createProductionAccountCarrier(
                                 }
                               }
                             }
-                            if (!authority)
-                              await send({ type: 'item', streamId, value });
+                            if (!authority && !pinnedFollow) {
+                              const sources =
+                                sealed && !follow && sealed.roots.length
+                                  ? sealed.roots.map(rootSource)
+                                  : source;
+                              await send(
+                                { type: 'item', streamId, value },
+                                undefined,
+                                undefined,
+                                sources,
+                              );
+                            }
                             if (
                               endpoint === '$events' &&
                               native.adapter?.accountModelSelection
@@ -3207,11 +3477,12 @@ export function createProductionAccountCarrier(
                           modelObservers.delete(modelOwner);
                         await refresh;
                       }
-                      await socket.current(active, { observe: true });
+                      if (!socket.publication)
+                        await socket.current(active, { observe: true });
                       active.throwIfAborted();
                       await send({ type: 'end', streamId });
                     },
-                  ).finally(() => authority?.close());
+                  ).finally(() => (authority ? authority.close() : undefined));
                 })()
                   .catch(async (error: unknown) => {
                     if (

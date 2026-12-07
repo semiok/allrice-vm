@@ -1,10 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { randomUUID } from 'node:crypto';
 import {
   PrincipalSkillClient,
   installPrincipalSkillProvider,
 } from './skill-provider.js';
 import { pageDownlink, pageUplink, pumpPageInput } from './page-uplink.js';
-import type { Context } from '@deepseek-ai/cordis';
+import { getPropertyDescriptor, type Context } from '@deepseek-ai/cordis';
 import {
   Remote,
   TypertRemoteService,
@@ -225,6 +226,121 @@ function assertContribution(
     throw Error('PRINCIPAL_METADATA_INVALID');
 }
 const followCatalogIntervalMs = 5000;
+const followPublicationMs = 750;
+
+type FollowWorkspaceRegistry = {
+  readonly archivedSessionIds: readonly SessionId[];
+  archiveSession?(
+    sessionId: SessionId,
+    options?: { stopActivity?: boolean },
+  ): Promise<void>;
+};
+
+function followDenied() {
+  return new RemoteError(
+    'remote-access/denied',
+    'Native session follow unavailable',
+    {
+      action: 'session/follow',
+      reason: 'session-changed',
+    },
+  );
+}
+
+/** A native root's archive writer and publication use the same in-memory
+ * fence. The lease survives stream close until expiry because a frame can
+ * still be crossing to Web. New holds fail as soon as a writer queues. */
+function installFollowPublicationPins(ctx: Context) {
+  const registry = ctx.get('workspaceRegistry') as
+    FollowWorkspaceRegistry | undefined;
+  if (!registry) return;
+  const archive = getPropertyDescriptor(registry, 'archiveSession')
+    ?.value as FollowWorkspaceRegistry['archiveSession'];
+  if (!archive) return;
+  const original = Object.getOwnPropertyDescriptor(registry, 'archiveSession');
+  const roots = new Map<
+    SessionId,
+    { deadline: number; writers: number; timer?: ReturnType<typeof setTimeout> }
+  >();
+  let closed = false;
+  function root(id: SessionId) {
+    const entry = roots.get(id) ?? { deadline: 0, writers: 0 };
+    roots.set(id, entry);
+    return entry;
+  }
+  const guarded: NonNullable<FollowWorkspaceRegistry['archiveSession']> =
+    async function (this: FollowWorkspaceRegistry, id, options) {
+      const entry = root(id);
+      entry.writers++;
+      try {
+        while (performance.now() < entry.deadline)
+          await delay(Math.ceil(entry.deadline - performance.now()));
+        return await archive.call(this, id, options);
+      } finally {
+        entry.writers--;
+        if (!entry.writers && performance.now() >= entry.deadline)
+          roots.delete(id);
+      }
+    };
+  // All callers of the public registry method, including stopActivity,
+  // serialize before DSH starts its original durable archive operation.
+  Object.defineProperty(registry, 'archiveSession', {
+    configurable: true,
+    writable: true,
+    value: guarded,
+  });
+  // Cordis creates a fresh callable proxy on every method read. The own
+  // descriptor identifies the installed writer without invoking that proxy.
+  const installed = (service: FollowWorkspaceRegistry | undefined) =>
+    service &&
+    Object.getOwnPropertyDescriptor(service, 'archiveSession')?.value ===
+      guarded;
+  ctx.effect(() => async () => {
+    closed = true;
+    const last = Math.max(
+      0,
+      ...[...roots.values()].map((entry) => entry.deadline),
+    );
+    while (performance.now() < last)
+      await delay(Math.ceil(last - performance.now()));
+    if (installed(registry)) {
+      if (original) Object.defineProperty(registry, 'archiveSession', original);
+      else Reflect.deleteProperty(registry, 'archiveSession');
+    }
+    for (const entry of roots.values()) clearTimeout(entry.timer);
+    roots.clear();
+  });
+  return (id: SessionId) => {
+    if (
+      closed ||
+      !installed(
+        ctx.get('workspaceRegistry') as FollowWorkspaceRegistry | undefined,
+      ) ||
+      registry.archivedSessionIds.includes(id)
+    )
+      throw followDenied();
+    const entry = root(id);
+    if (entry.writers) throw followDenied();
+    entry.deadline = performance.now() + followPublicationMs;
+    clearTimeout(entry.timer);
+    const retire = () => {
+      if (entry.writers || roots.get(id) !== entry) return;
+      const left = entry.deadline - performance.now();
+      if (left <= 0) roots.delete(id);
+      else entry.timer = setTimeout(retire, Math.ceil(left)).unref();
+    };
+    entry.timer = setTimeout(retire, followPublicationMs).unref();
+    return entry.deadline;
+  };
+}
+
+type FollowOffer = {
+  id: string;
+  value: JsonValue;
+  claimed: Promise<void>;
+  resolve(): void;
+};
+type PublishedFollow = { root: SessionId; offer?: FollowOffer };
 const accountFollowCatalogMaxAgeMs = 950;
 
 function transientFollowCatalogError(error: unknown) {
@@ -284,6 +400,7 @@ class Scope implements Projection {
     stop: AbortController;
     signal: AbortSignal;
     checkingDelivery: boolean;
+    publication?: PublishedFollow;
   }>();
   private followTimer?: ReturnType<typeof setTimeout>;
   private followRead?: Promise<void>;
@@ -712,14 +829,45 @@ class Scope implements Projection {
       this.startFollowRead();
     return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
+  async claimFollowPublication(
+    followId: string,
+    frameId: string,
+    signal: AbortSignal,
+  ) {
+    const follow = this.deliveryFollow(followId);
+    const publication = follow?.publication;
+    if (!follow || !publication) throw followDenied();
+    const offer = publication.offer;
+    if (!offer || offer.id !== frameId) throw followDenied();
+    const active = AbortSignal.any([signal, follow.signal, this.abort.signal]);
+    let pending;
+    while ((pending = this.pendingFollowRead()))
+      await waitForRead(pending, active);
+    active.throwIfAborted();
+    if (publication.offer !== offer || this.archivedFollow(follow.chain))
+      throw followDenied();
+    const deadline = this.host.holdFollowPublication(publication.root);
+    publication.offer = undefined;
+    offer.resolve();
+    return { deadline, value: offer.value };
+  }
   watchFollow(
     args: unknown,
     stop: AbortController,
     signal: AbortSignal,
     followId?: string,
+    publish = false,
   ) {
     const address = followAddress(args);
     if (!address) return;
+    if (
+      publish &&
+      (!followId ||
+        this.deliveryFollow(followId) ||
+        address.kind !== 'session' ||
+        address.sessionId !== this.issue.root?.nativeSessionId)
+    )
+      throw followDenied();
     const chain = new Map<SessionId, SessionSummary>();
     let item = this.sessions.get(
       address.kind === 'session' ? address.sessionId : address.childSessionId,
@@ -736,21 +884,39 @@ class Scope implements Projection {
     while (item && !chain.has(item.sessionId)) {
       chain.set(item.sessionId, { ...item });
       if (item.origin !== 'subagent') {
+        if (publish && (chain.size !== 1 || item.parentSessionId))
+          throw followDenied();
+        const publication: PublishedFollow | undefined = publish
+          ? { root: item.sessionId }
+          : undefined;
         const follow = {
           chain,
           stop,
           signal,
           followId,
           checkingDelivery: false,
+          ...(publication && { publication }),
         };
         this.follows.add(follow);
         this.scheduleFollowRead();
         return {
+          offer(value: JsonValue) {
+            if (!publication) return { value };
+            if (publication.offer) throw followDenied();
+            let resolve!: () => void;
+            const id = randomUUID();
+            const claimed = new Promise<void>((done) => {
+              resolve = done;
+            });
+            publication.offer = { id, value, claimed, resolve };
+            return { value: { allriceFollowFrame: id }, claimed };
+          },
           assertNotArchived: () => {
             if (this.archivedFollow(chain)) this.withdrawFollow(stop, followId);
             stop.signal.throwIfAborted();
           },
           close: () => {
+            publication?.offer?.resolve();
             this.follows.delete(follow);
             if (!this.follows.size && this.followTimer) {
               clearTimeout(this.followTimer);
@@ -870,6 +1036,13 @@ class PrincipalService extends TypertRemoteService {
     close(): Promise<void>;
   };
   private graphRetirement = Promise.resolve();
+  private readonly holdPublication: ReturnType<
+    typeof installFollowPublicationPins
+  >;
+  holdFollowPublication(root: SessionId) {
+    if (!this.holdPublication) throw followDenied();
+    return this.holdPublication(root);
+  }
   constructor(
     private readonly hostContext: Context,
     private readonly config: HostConfig & {
@@ -877,6 +1050,9 @@ class PrincipalService extends TypertRemoteService {
     },
   ) {
     super(hostContext, 'allricePrincipal');
+    this.holdPublication = Array.isArray(config.profile)
+      ? installFollowPublicationPins(hostContext)
+      : undefined;
     this.skills = installPrincipalSkillProvider(hostContext, this.scopes);
     hostContext.remoteAccess.registerPolicy(
       'allrice-d-entry',
@@ -1323,6 +1499,25 @@ class PrincipalService extends TypertRemoteService {
     );
     const raw = object.parse(input.call);
     const scope = this.scope(z.string().parse(raw.scopeId), invocation.peer);
+    if (raw.kind === 'page' && raw.endpoint === 'allrice/follow-publication') {
+      const { followId, frameId } = z
+        .strictObject({ followId: UuidSchema, frameId: UuidSchema })
+        .parse(raw.args);
+      const { deadline, value } = await scope.claimFollowPublication(
+        followId,
+        frameId,
+        signal,
+      );
+      signal.throwIfAborted();
+      const validForMs = Math.floor(deadline - performance.now());
+      if (validForMs <= 0) throw followDenied();
+      return {
+        kind: 'page',
+        endpoint: raw.endpoint,
+        value: { validForMs, value },
+        attachments: [],
+      };
+    }
     if (raw.kind === 'page') return this.invokePage(scope, raw, signal);
     const key = z
       .enum([
@@ -1704,6 +1899,16 @@ class PrincipalService extends TypertRemoteService {
       if (page) {
         if (raw.endpoint === 'session/follow') await scope.refresh(active);
         iterator = await scope.current(async () => {
+          let followPublication = false;
+          if (raw.endpoint === 'session/follow') {
+            const { allriceFollowPublication, ...args } = object.parse(
+              raw.args,
+            );
+            followPublication =
+              z.literal(true).optional().parse(allriceFollowPublication) ===
+              true;
+            if (followPublication) raw.args = args;
+          }
           pageMethod = this.pageMethod(scope, raw, 'stream');
           const { endpoint, args, descriptor } = pageMethod;
           if (!descriptor.uplink && inbox && inbox.hasItems())
@@ -1719,7 +1924,13 @@ class PrincipalService extends TypertRemoteService {
             const lifetime = delivery
               ? AbortSignal.any([delivery.abort.signal, follow.signal, signal])
               : active;
-            followWatch = scope.watchFollow(args, follow, lifetime, followId);
+            followWatch = scope.watchFollow(
+              args,
+              follow,
+              lifetime,
+              followId,
+              followPublication,
+            );
             if (followWatch) {
               followDeliveryId = followId;
               followWatch.assertNotArchived();
@@ -1886,11 +2097,26 @@ class PrincipalService extends TypertRemoteService {
           );
           if (value === undefined || attachments.length)
             throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+          const item = pageDownlink(pageMethod.endpoint, value);
+          const publication = followWatch?.offer(item);
           yield {
             type: 'page-item',
             scopeId: scope.issue.scopeId,
-            value: pageDownlink(pageMethod.endpoint, value),
+            value: publication?.value ?? item,
           };
+          if (publication?.claimed) {
+            try {
+              await waitForRead(publication.claimed, active);
+            } catch (error) {
+              if (
+                gate.abort.signal.aborted &&
+                !signal.aborted &&
+                !follow.signal.aborted
+              )
+                break;
+              throw error;
+            }
+          }
           continue;
         }
         let value: Extract<DEntryScopedStreamFrame, { type: 'item' }>['value'];

@@ -16,6 +16,8 @@ import {
   WorkbenchFileUploadSchema,
 } from '@allrice/contracts';
 import {
+  accountInjectedRelayHeader,
+  accountPublicationStatusHeader,
   BrandContentError,
   addEmployeeInstanceModule,
   cancelBrandMediaAiRun,
@@ -23,6 +25,7 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   EmployeeModuleError,
+  hasDEntryAccountHttpPublication,
   IdentityError,
   isPlatformAdmin,
   listBrandContentBrands,
@@ -46,6 +49,7 @@ import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
 import { getRequestContext, sessionCookieName } from '../identity/session';
 import { brandMediaPortalDeadline } from './brand-media-portal';
+import { bindBrowserReply } from './account-workbench-http';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
   DEntryWorkerProblem,
@@ -373,18 +377,67 @@ async function bootstrapEmployeeBrandMedia(
       { ...fields, selection, portalExpiresAt },
     );
     signal.throwIfAborted();
-    // The Worker owns the focus commit and the final disclosure fence. Relay
-    // its frame without buffering a second authorized payload in Web.
+    const renewal = accountRenewal(upstream);
+    const problem = z
+      .enum(['403', '409'])
+      .nullable()
+      .parse(upstream.headers.get(accountPublicationStatusHeader));
+    if (upstream.ok || renewal) {
+      const receipt = bindBrowserReply(
+        request,
+        upstream,
+        { context },
+        {
+          workspaceId: selection.workspaceId,
+          ...(upstream.ok && !problem && { accountId: fields.accountId }),
+        },
+      );
+      const view = receipt?.brandMedia;
+      const navigation = receipt?.navigation;
+      // Only the private Worker can identify a response from an injected
+      // relay. Requests owned by the final HTTP writer always need a receipt.
+      const injectedRelay =
+        !receipt &&
+        upstream.ok &&
+        !problem &&
+        !hasDEntryAccountHttpPublication() &&
+        upstream.headers.get(accountInjectedRelayHeader) === '1';
+      if (
+        !injectedRelay &&
+        (!receipt ||
+          (renewal
+            ? Boolean(view || navigation || problem)
+            : navigation?.accountId !== fields.accountId ||
+              navigation.connectionId !== fields.navigation.connectionId ||
+              navigation.sequence !== fields.navigation.sequence ||
+              (problem
+                ? Boolean(view)
+                : !view ||
+                  view.root.employeeInstanceId !==
+                    selection.employeeInstanceId ||
+                  (selection.threadId !== undefined &&
+                    view.root.threadId !== selection.threadId) ||
+                  view.calendar.month !== fields.calendar.month ||
+                  view.calendar.timezone !== fields.calendar.timezone)))
+      ) {
+        await upstream.body?.cancel();
+        throw new DataAccessError('authorization_denied');
+      }
+    }
     return new Response(upstream.body, {
-      status: upstream.status,
+      status: problem ? Number(problem) : upstream.status,
       headers: {
         ...workbenchFileHeaders,
         'content-type': 'application/json',
-        ...(accountRenewal(upstream) && { 'x-allrice-account-renew': '1' }),
+        ...(renewal && { 'x-allrice-account-renew': '1' }),
       },
     });
   } catch (error) {
-    if (error instanceof DEntryWorkerProblem) return workerProblem(error);
+    if (error instanceof DEntryWorkerProblem) {
+      if (error.status === 403 || error.status === 409)
+        return errorResponse(new DataAccessError('authorization_denied'));
+      return workerProblem(error);
+    }
     const failure =
       error instanceof DOMException && error.name === 'TimeoutError'
         ? new DEntryDependencyUnavailable('native-route', { cause: error })

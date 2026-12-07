@@ -5,7 +5,9 @@ import {
   configuredCloudCommandRuntimeLimits,
   runtimeFeatureEnabled,
 } from '@allrice/contracts';
+import { Buffer } from 'node:buffer';
 import console from 'node:console';
+import { once } from 'node:events';
 import { Server } from 'node:http';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
@@ -17,6 +19,8 @@ import {
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
   installDevProducerLifecycle,
+  publishDEntryAccountOutput,
+  withDEntryAccountHttpPublication,
 } from '@allrice/database';
 import next from 'next';
 
@@ -32,8 +36,172 @@ import {
 import { createDevRequestHandler } from './server/dev-maintenance.mjs';
 import { createWebRuntimeClose } from './server/close-runtime.mjs';
 import { createNativeSubagentFollowGateway } from './server/native-subagent-follow.mjs';
-import { createDEntryNativeGateway } from './server/d-entry-native.mjs';
+import {
+  claimDEntryBrowserNavigation,
+  createDEntryNativeGateway,
+} from './server/d-entry-native.mjs';
 import { observePreviewHttp } from './server/preview-diagnostics.mjs';
+
+function accountHttpPath(request) {
+  try {
+    const url = new URL(request.url, 'http://localhost');
+    const path = decodeURIComponent(url.pathname)
+      .replace(/\/{2,}/g, '/')
+      .replace(/\/$/, '');
+    return (
+      path === '/chatflow/4.0/account' ||
+      path.startsWith('/api/v1/d-entry/account/') ||
+      (request.method === 'PATCH' &&
+        /^\/api\/v1\/sessions\/[^/]+$/u.test(path) &&
+        url.searchParams.get('entry') === '4.0' &&
+        request.headers['x-allrice-account-id'] !== undefined) ||
+      (request.method === 'POST' &&
+        /^\/api\/v1\/d-entry\/panels\/[^/]+\/brand-media\/workspace$/u.test(
+          path,
+        ) &&
+        url.searchParams.get('operation') === 'bootstrap')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function browserSession(request) {
+  const matches = String(request.headers.cookie ?? '')
+    .split(';')
+    .map((cookie) => cookie.trim())
+    .filter((cookie) => cookie.startsWith('allrice_session='));
+  if (matches.length !== 1) return;
+  const token = matches[0].slice('allrice_session='.length);
+  if (/^[A-Za-z0-9_-]{16,4096}$/.test(token)) return token;
+}
+
+/** Next can wait for a body read or drain after constructing its Response.
+ * The original ServerResponse write/end are the last synchronous handoff. */
+export function handleDEntryBrowserHttp(
+  request,
+  response,
+  handle,
+  publish = publishDEntryAccountOutput,
+) {
+  if (!accountHttpPath(request)) return handle();
+  return withDEntryAccountHttpPublication((current) => {
+    const stop = new globalThis.AbortController();
+    response.once('close', () => stop.abort());
+    const token = browserSession(request);
+    const nativeWrite = response.write.bind(response);
+    const nativeEnd = response.end.bind(response);
+    const nativeHead = response.writeHead.bind(response);
+    const nativeFlush = response.flushHeaders.bind(response);
+    let issuing = false;
+    let handedOff = false;
+    let ending = false;
+    let pending = Promise.resolve();
+
+    function writeNative(write) {
+      issuing = true;
+      try {
+        return write();
+      } finally {
+        issuing = false;
+      }
+    }
+    function protectedReply() {
+      // Error/redirect bodies on this route are generated from public
+      // problem codes and the request's own selectors. Success needs custody.
+      return (
+        current() !== undefined ||
+        (response.statusCode >= 200 &&
+          response.statusCode < 300 &&
+          response.statusCode !== 204)
+      );
+    }
+    function fail() {
+      if (response.destroyed || response.writableEnded) return;
+      stop.abort();
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      for (const header of response.getHeaderNames())
+        response.removeHeader(header);
+      writeNative(() => {
+        nativeHead(403, { 'cache-control': 'private, no-store' });
+        nativeEnd();
+      });
+    }
+    function queue(write, notifyDrain) {
+      const scope = current();
+      pending = pending
+        .then(async () => {
+          if (!scope || !token) throw Error('D_ENTRY_PUBLICATION_SCOPE');
+          if (response.writableNeedDrain)
+            await once(response, 'drain', { signal: stop.signal });
+          const assertNavigation = scope.navigation
+            ? await claimDEntryBrowserNavigation(scope, token, stop.signal)
+            : undefined;
+          let ready = false;
+          await publish(scope, token, stop.signal, () => {
+            stop.signal.throwIfAborted();
+            if (response.destroyed || response.writableEnded)
+              throw Error('D_ENTRY_PUBLICATION_CLOSED');
+            assertNavigation?.();
+            ready = writeNative(write);
+            handedOff = true;
+          });
+          if (notifyDrain && ready && !response.destroyed)
+            response.emit('drain');
+        })
+        .catch(fail);
+    }
+    response.writeHead = (code, reason, headers) => {
+      if (issuing) return nativeHead(code, reason, headers);
+      response.statusCode = code;
+      if (!protectedReply()) return nativeHead(code, reason, headers);
+      if (typeof reason === 'string') response.statusMessage = reason;
+      const fields = typeof reason === 'string' ? headers : reason;
+      if (Array.isArray(fields)) {
+        for (let index = 0; index < fields.length; index += 2)
+          response.appendHeader(fields[index], fields[index + 1]);
+      } else {
+        for (const [key, value] of Object.entries(fields ?? {}))
+          response.setHeader(key, value);
+      }
+      return response;
+    };
+    response.flushHeaders = () => {
+      if (issuing || !protectedReply()) nativeFlush();
+    };
+    response.write = (chunk, ...args) => {
+      if (!protectedReply()) return nativeWrite(chunk, ...args);
+      const bytes = typeof chunk === 'string' ? chunk : Buffer.from(chunk);
+      queue(() => nativeWrite(bytes, ...args), true);
+      return false;
+    };
+    response.end = (chunk, ...args) => {
+      if (!protectedReply()) return nativeEnd(chunk, ...args);
+      if (ending) return response;
+      ending = true;
+      if (
+        chunk === undefined ||
+        chunk === null ||
+        typeof chunk === 'function'
+      ) {
+        // No fresh payload follows the last proved chunk.
+        if (handedOff) {
+          pending = pending
+            .then(() => writeNative(() => nativeEnd(chunk, ...args)))
+            .catch(fail);
+          return response;
+        }
+      }
+      const bytes = ArrayBuffer.isView(chunk) ? Buffer.from(chunk) : chunk;
+      queue(() => nativeEnd(bytes, ...args), false);
+      return response;
+    };
+    return handle();
+  });
+}
 
 const upgradeNotFound =
   'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n';
@@ -127,10 +295,13 @@ export async function startAllRiceWeb({
     transportServer.nativeFollowGateway = createNativeSubagentFollowGateway({
       port,
     });
-    transportServer.dEntryNativeGateway = createDEntryNativeGateway({ port });
+    transportServer.dEntryNativeGateway = createDEntryNativeGateway({
+      port,
+      publishAccount: publishDEntryAccountOutput,
+    });
   }
   server.on('request', (req, res) => {
-    const run = () => handle(req, res);
+    const run = () => handleDEntryBrowserHttp(req, res, () => handle(req, res));
     void (transportServer ? observePreviewHttp(req, res, run) : run()).catch(
       () => {
         if (!res.headersSent) res.writeHead(500);

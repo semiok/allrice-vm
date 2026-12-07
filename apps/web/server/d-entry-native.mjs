@@ -1,7 +1,7 @@
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
-import { randomBytes } from 'node:crypto';
-import { on, once } from 'node:events';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { addAbortListener, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -19,6 +19,16 @@ import {
   DEntryNativeOwnerRequestSchema,
   UuidSchema,
 } from '@allrice/contracts';
+import {
+  accountNavigationClaimPrefix,
+  accountNavigationReceiptPrefix,
+  accountPublicationClaimPrefix,
+  accountPublicationKindHeader,
+  accountPublicationPinMaxMs,
+  accountPublicationPeerHeader,
+  DEntryAccountPublicationSchema,
+  publishDEntryAccountOutput,
+} from '@allrice/database';
 import { createPendingWork } from './pending-work.mjs';
 
 const accountRevocation = Buffer.from(
@@ -26,16 +36,107 @@ const accountRevocation = Buffer.from(
 );
 const isAccountRevocation = (message, binary) =>
   !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
+const connectWorkerSocket = (url, options) => new WebSocket(url, options);
+
+const navigationRelays = new Map();
+
+export function claimDEntryBrowserNavigation(scope, token, signal) {
+  const claim = navigationRelays.get(scope.navigation.peer);
+  if (!claim) throw Error('D_ENTRY_NAVIGATION_RETIRED');
+  return claim(scope, token, signal);
+}
+
+function registerNavigationRelay(id, token, selectors, worker, ready, signal) {
+  const pending = new Map();
+  const receive = (payload) => {
+    const data = payload.toString();
+    if (!data.startsWith(accountNavigationReceiptPrefix)) return;
+    const [id, ttl, extra] = data
+      .slice(accountNavigationReceiptPrefix.length)
+      .split(' ');
+    const duration = Number(ttl);
+    if (
+      extra === undefined &&
+      Number.isSafeInteger(duration) &&
+      duration > 0 &&
+      duration <= accountPublicationPinMaxMs
+    )
+      pending.get(id)?.(duration);
+  };
+  worker.on('pong', receive);
+  signal.addEventListener(
+    'abort',
+    () => {
+      navigationRelays.delete(id);
+      worker.off('pong', receive);
+    },
+    { once: true },
+  );
+  navigationRelays.set(id, async (scope, login, caller) => {
+    const navigation = scope.navigation;
+    if (
+      login !== token ||
+      navigation.accountId !== selectors.accountId ||
+      scope.workspaceId !== selectors.workspaceId ||
+      scope.organizationId !== selectors.organizationId ||
+      pending.size >= 32 ||
+      !ready()
+    )
+      throw Error('D_ENTRY_NAVIGATION_SCOPE');
+    const checking = globalThis.AbortSignal.any([
+      caller,
+      signal,
+      globalThis.AbortSignal.timeout(accountPublicationPinMaxMs),
+    ]);
+    checking.throwIfAborted();
+    const claimId = randomUUID();
+    let stop;
+    const duration = new Promise((resolve, reject) => {
+      pending.set(claimId, resolve);
+      stop = addAbortListener(checking, () => reject(checking.reason));
+    });
+    const started = globalThis.performance.now();
+    try {
+      worker.ping(
+        accountNavigationClaimPrefix +
+          claimId +
+          ' ' +
+          navigation.connectionId +
+          ' ' +
+          navigation.sequence,
+      );
+      const deadline = started + (await duration);
+      checking.throwIfAborted();
+      return () => {
+        checking.throwIfAborted();
+        if (!ready() || globalThis.performance.now() >= deadline)
+          throw Error('D_ENTRY_NAVIGATION_RETIRED');
+      };
+    } finally {
+      stop[Symbol.dispose]();
+      pending.delete(claimId);
+    }
+  });
+}
 
 /** Web transports only to its fixed Worker. The Worker decodes and authorizes
  * EVERY logical Mux open; this is never a browser-to-guest opaque WS tunnel. */
 export function createDEntryNativeGateway({
   port,
   probe = fetch,
-  connect = (url, options) => new WebSocket(url, options),
+  connect = connectWorkerSocket,
+  publishAccount,
 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw Error('INVALID_LOOPBACK_PORT');
+  // A fully injected relay supplies its own admission and transport. Its
+  // rc.2 stream uses the injected contract unless it supplies a publisher.
+  // The mode is fixed at construction, before any browser or Worker traffic.
+  const publish =
+    publishAccount ??
+    (probe === fetch || connect === connectWorkerSocket
+      ? publishDEntryAccountOutput
+      : undefined);
   const wss = new WebSocketServer({ noServer: true });
   const work = createPendingWork(),
     owners = new Set();
@@ -112,6 +213,7 @@ export function createDEntryNativeGateway({
               }
             : undefined;
           const brandMedia = account && selectors.brandMedia === '1';
+          const publicationPeer = account && publish ? randomUUID() : undefined;
           if (
             account &&
             (Object.keys(selectors).length !== (brandMedia ? 4 : 3) ||
@@ -231,10 +333,21 @@ export function createDEntryNativeGateway({
           if (brandMedia) target.searchParams.set('brandMedia', '1');
           const portalDeadline =
             account && response.headers.get(accountPortalDeadlineHeader);
+          const accountKind = account
+            ? DEntryAccountPublicationSchema.shape.accountKind.parse(
+                response.headers.get(accountPublicationKindHeader) ?? undefined,
+              )
+            : undefined;
           abort.signal.throwIfAborted();
           worker = connect(target, {
             headers: {
               authorization: `Bearer ${token}`,
+              ...(publicationPeer && {
+                [accountPublicationPeerHeader]: publicationPeer,
+              }),
+              ...(accountKind && {
+                [accountPublicationKindHeader]: accountKind,
+              }),
               ...(portalDeadline && {
                 [accountPortalDeadlineHeader]: portalDeadline,
               }),
@@ -344,6 +457,18 @@ export function createDEntryNativeGateway({
             });
             peer.once('close', stop);
             peer.on('error', stop);
+            if (brandMedia && publicationPeer && !abort.signal.aborted)
+              registerNavigationRelay(
+                publicationPeer,
+                token,
+                accountSelectors,
+                worker,
+                () =>
+                  accountCloseCode === 1000 &&
+                  peer.readyState === WebSocket.OPEN &&
+                  worker.readyState === WebSocket.OPEN,
+                abort.signal,
+              );
             if ((page || account) && !abort.signal.aborted) {
               // Each WebSocket hop has its own pong deadline. Control frames
               // never reach the native RPC stream or prove owner closure.
@@ -398,6 +523,9 @@ export function createDEntryNativeGateway({
               );
               if (account) ping(peer);
             }
+            // Clock the cross-hop pin from this Web process's outgoing claim.
+            // The Guest can only start its hold after Worker gets that claim.
+            const followClaims = new Map();
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {
                 // A typed account close retires the remaining downlink. Any
@@ -412,11 +540,77 @@ export function createDEntryNativeGateway({
                   continue;
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');
                 abort.signal.throwIfAborted();
-                await new Promise((resolve, reject) =>
-                  to.send(message, { binary: false }, (error) =>
-                    error ? reject(error) : resolve(),
-                  ),
+                const send = (value) =>
+                  new Promise((resolve, reject) =>
+                    to.send(value, { binary: false }, (error) =>
+                      error ? reject(error) : resolve(),
+                    ),
+                  );
+                if (
+                  to !== peer ||
+                  !publicationPeer ||
+                  isAccountRevocation(message, binary)
+                ) {
+                  await send(message);
+                  continue;
+                }
+                const delivered = JSON.parse(message.toString());
+                if (delivered.type === 'follow-publication-offer') {
+                  const id = UuidSchema.parse(delivered.id);
+                  if (
+                    delivered.peer !== publicationPeer ||
+                    followClaims.size >= 32 ||
+                    followClaims.has(id)
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_CLAIM');
+                  followClaims.set(id, globalThis.performance.now());
+                  worker.ping(accountPublicationClaimPrefix + id);
+                  continue;
+                }
+                let deadline = Infinity;
+                if (delivered.pin !== undefined) {
+                  const id = UuidSchema.parse(delivered.pin.id);
+                  const started = followClaims.get(id);
+                  followClaims.delete(id);
+                  const { remainingMs } = delivered.pin;
+                  if (
+                    started === undefined ||
+                    !Number.isSafeInteger(remainingMs) ||
+                    remainingMs <= 0 ||
+                    remainingMs > accountPublicationPinMaxMs
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_PIN');
+                  deadline = started + remainingMs;
+                }
+                const proof = DEntryAccountPublicationSchema.parse(
+                  delivered.proof,
                 );
+                if (
+                  delivered.peer !== publicationPeer ||
+                  typeof delivered.frame !== 'string' ||
+                  proof.owner?.accountId !== accountSelectors.accountId ||
+                  proof.organizationId !== accountSelectors.organizationId ||
+                  proof.workspaceId !== accountSelectors.workspaceId ||
+                  proof.accountKind !== accountKind ||
+                  (portalDeadline || undefined) !==
+                    (proof.portalExpiresAt === undefined
+                      ? undefined
+                      : String(proof.portalExpiresAt))
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                let sent;
+                await publish(proof, token, abort.signal, () => {
+                  abort.signal.throwIfAborted();
+                  if (
+                    peer.readyState !== WebSocket.OPEN ||
+                    accountCloseCode !== 1000 ||
+                    globalThis.performance.now() >= deadline
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                  sent = send(delivered.frame);
+                  void sent.catch(() => {});
+                });
+                await sent;
               }
             };
             const [, downlink] = await Promise.allSettled([
@@ -434,6 +628,11 @@ export function createDEntryNativeGateway({
                 .then(async () => {
                   if (!account || abort.signal.aborted) return;
                   peer.close(accountCloseCode);
+                  await browserClosed;
+                })
+                .catch(async (error) => {
+                  if (!account || abort.signal.aborted) throw error;
+                  peer.close(4403);
                   await browserClosed;
                 })
                 .finally(stop),
