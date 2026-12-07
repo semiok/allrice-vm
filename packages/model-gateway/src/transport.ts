@@ -13,7 +13,7 @@ import { channel } from 'node:diagnostics_channel';
 import type { Sql } from 'postgres';
 import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { ModelGatewayError } from './contract.ts';
 import type {
   ModelCallBinding,
@@ -489,9 +489,15 @@ export function createMeteredTransport(options: {
         contextStop !== undefined &&
         options.reuseModelDeliveryObservation === true;
       const goalWrite = modelWrite && options.binding.native.goal !== undefined;
-      const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+      const proofPending = Object.assign(
+        Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING'),
+        {
+          code: 'D_ENTRY_FOLLOW_AUTHORITY_PENDING',
+        },
+      );
       let assertFirstPayload: (() => void) | undefined;
       let wireProofPending = false;
+      let wireMayHaveQueued = false;
       const observeWire = () =>
         observeNativeClose(
           modelWrite && contextStop
@@ -504,6 +510,8 @@ export function createMeteredTransport(options: {
                 if (!assertFirstPayload)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 assertFirstPayload();
+                // Even corked headers can enter the socket's write queue.
+                wireMayHaveQueued = true;
               }
             : undefined,
           modelWrite && options.requireCompleteBody,
@@ -978,19 +986,40 @@ export function createMeteredTransport(options: {
                   );
                 }
               };
+              const retryDelay = () =>
+                delay(100, undefined, { signal: wireSignal }).catch(
+                  (error: unknown) => {
+                    wireSignal.throwIfAborted();
+                    throw error;
+                  },
+                );
+              let reuseSettledProof = false;
               for (let retried = false; ; retried = true) {
                 wireSignal.throwIfAborted();
                 retryBudget?.assertCurrent();
-                // The pre-connect proof belongs to this request. Renew only
-                // when that proof is pending or the write is being retried.
+                const observeDelivery = options.observeModelDelivery;
+                const joinsPendingProof =
+                  observedDispatch &&
+                  options.waitForModelDelivery &&
+                  observeDelivery;
                 if (
-                  retried ||
-                  retriedWire ||
-                  !observedDispatch ||
-                  options.canDispatchModel?.() !== true
+                  observeDelivery &&
+                  (((retried || retriedWire) && !reuseSettledProof) ||
+                    !observedDispatch ||
+                    options.canDispatchModel?.() !== true)
                 ) {
-                  const observed = options.observeModelDelivery?.(wireSignal);
-                  if (observed) await waitForWire(observed, wireSignal);
+                  await waitForWire(observeDelivery(wireSignal), wireSignal);
+                  while (
+                    joinsPendingProof &&
+                    options.canDispatchModel?.() === false
+                  ) {
+                    // Another renewal can start as the joined read settles.
+                    // Keep waiting outside preparation and dispatch locks.
+                    await setImmediate();
+                    wireSignal.throwIfAborted();
+                    retryBudget?.assertCurrent();
+                    await waitForWire(observeDelivery(wireSignal), wireSignal);
+                  }
                 }
                 try {
                   if (options.withFirstWritePreparation)
@@ -1001,26 +1030,30 @@ export function createMeteredTransport(options: {
                   else await dispatchFirst();
                   break;
                 } catch (error) {
-                  // Join a fresh proof after the locked grant rolls back. Once
-                  // a block is enqueued, this socket is never reused for retry.
+                  // Once a block is enqueued, this socket is never reused for
+                  // retry.
                   if (
                     authorized ||
                     wire.wroteBody ||
                     (retried && !options.waitForModelDelivery)
                   )
                     throw error;
+                  if (error === proofPending && joinsPendingProof) {
+                    // The grant has unwound. Join the renewal now if it is
+                    // still pending. It may have settled during rollback.
+                    reuseSettledProof = true;
+                    // Process socket errors even when the proof is ready and
+                    // this retry would otherwise run only in microtasks.
+                    await setImmediate();
+                    continue;
+                  }
                   const retry =
                     error === proofPending ||
                     options.retryModelDelivery?.(error);
                   if (!retry) throw error;
                   if (typeof retry === 'object') observeRetryBudget(retry);
-                  if (options.waitForModelDelivery)
-                    await delay(100, undefined, { signal: wireSignal }).catch(
-                      (reason: unknown) => {
-                        wireSignal.throwIfAborted();
-                        throw reason;
-                      },
-                    );
+                  reuseSettledProof = false;
+                  if (options.waitForModelDelivery) await retryDelay();
                 }
               }
               if (!wire.wroteBody)
@@ -1038,6 +1071,7 @@ export function createMeteredTransport(options: {
                 !requestSignal.aborted &&
                 error === proofPending &&
                 wireProofPending &&
+                !wireMayHaveQueued &&
                 wire.rejectedBeforeFlush &&
                 (await withLinkedAbortSignal(
                   [],
@@ -1046,7 +1080,7 @@ export function createMeteredTransport(options: {
                 )) &&
                 !requestSignal.aborted
               ) {
-                // The original socket is gone and no HTTP bytes were flushed.
+                // The original socket is gone and no HTTP write was allowed.
                 // Read a fresh proof outside the rolled-back SQL transaction.
                 wire.dispose();
                 wireLifetime.dispose();

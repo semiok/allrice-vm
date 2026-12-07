@@ -417,15 +417,24 @@ function meteredPost(
   endpoint: string,
   {
     signal = AbortSignal.timeout(4_000),
+    assertDispatchCurrent,
     ...checkpoints
   }: Partial<
     Pick<
       Parameters<typeof createMeteredTransport>[0],
       | 'withContextCurrent'
       | 'canDispatchModel'
+      | 'observeModelDelivery'
+      | 'reuseModelDeliveryObservation'
+      | 'waitForModelDelivery'
       | 'withFirstWritePreparation'
+      | 'requireCompleteBody'
       | 'signal'
-    >
+    > &
+      Pick<
+        Parameters<typeof createMeteredTransport>[0]['provider'],
+        'assertDispatchCurrent'
+      >
   > = {},
 ) {
   const store = new FixtureStore();
@@ -443,6 +452,7 @@ function meteredPost(
       classify: () => ({ kind: 'model', protocol: 'openai-chat-completions' }),
       async *stream() {},
       requireTransportProof: true,
+      assertDispatchCurrent,
       fetchOwned(...args) {
         const sending = owner.fetchOwned(...args);
         borrowing.resolve();
@@ -453,11 +463,11 @@ function meteredPost(
   return {
     store,
     borrowing: borrowing.promise,
-    post: (signal?: AbortSignal) =>
+    post: (signal?: AbortSignal, body = '{}') =>
       meter.run(() =>
         fetch(endpoint, {
           method: 'POST',
-          body: '{}',
+          body,
           headers: { 'content-type': 'application/json' },
           signal,
         }),
@@ -529,6 +539,211 @@ it.each(['allowed', 'revoked'] as const)(
     }
   },
 );
+
+it.each([
+  'settled during rollback',
+  'pending renewal',
+  'overlapping renewal',
+  'revoked while waiting',
+  'login rotated while waiting',
+  'credential rotated while waiting',
+  'hard refusal',
+] as const)(
+  'joins first-write renewal outside the grant on one socket (%s)',
+  async (mode) => {
+    const bodies: string[] = [];
+    const server = createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      bodies.push(Buffer.concat(chunks).toString());
+      response.end('ok');
+    });
+    let connections = 0;
+    let bytes = 0;
+    fixture.onConnect = () => connections++;
+    server.on('connection', (socket) => {
+      socket.on('data', (chunk) => (bytes += chunk.byteLength));
+    });
+    const endpoint = await listen(server);
+    const owner = createOwnedModelTransport('renewing-write', 1);
+    const release = installScopedFetch();
+    const revoked = new AbortController();
+    const declined = deferred();
+    const rollback = deferred();
+    const waiting = deferred();
+    const renewal = deferred();
+    const reason = Error('fixture authority no longer current');
+    let current = true;
+    let login = 1;
+    let credential = 1;
+    let locked = false;
+    let grants = 0;
+    let loginChecks = 0;
+    const observe = vi.fn(async (signal: AbortSignal) => {
+      expect(locked).toBe(false);
+      signal.throwIfAborted();
+      if (current) return;
+      if (mode === 'overlapping renewal' && observe.mock.calls.length === 2)
+        return; // The next renewal has already fenced the settled proof.
+      waiting.resolve();
+      await renewal.promise;
+      signal.throwIfAborted();
+    });
+    const call = meteredPost(owner, endpoint, {
+      signal: AbortSignal.any([revoked.signal, AbortSignal.timeout(4_000)]),
+      reuseModelDeliveryObservation: true,
+      waitForModelDelivery: true,
+      canDispatchModel: () => current,
+      observeModelDelivery: observe,
+      async assertDispatchCurrent() {
+        const generation = credential;
+        return {
+          assertCurrent() {
+            if (credential !== generation) throw reason;
+          },
+        };
+      },
+      async withContextCurrent(_signal, _authority, dispatch) {
+        locked = true;
+        try {
+          if (++grants === 1) {
+            if (mode === 'hard refusal') throw reason;
+            current = false;
+            await dispatch().catch(async (error: unknown) => {
+              expect(error).toMatchObject({
+                message: 'D_ENTRY_FOLLOW_AUTHORITY_PENDING',
+              });
+              declined.resolve();
+              await rollback.promise;
+              throw error;
+            });
+            throw Error('Expired proof reached the first write');
+          }
+          expect(current).toBe(true);
+          await dispatch(undefined, () => {
+            expect(locked).toBe(true);
+            if (login !== 1) throw reason;
+            loginChecks++;
+          });
+        } finally {
+          locked = false;
+        }
+      },
+    });
+    const pending = call.post();
+    void pending.catch(() => {});
+    try {
+      if (mode !== 'hard refusal') {
+        await Promise.race([declined.promise, pending]);
+        expect(observe).toHaveBeenCalledOnce();
+        expect(bytes).toBe(0);
+        if (mode === 'settled during rollback') current = true;
+        rollback.resolve();
+        if (mode !== 'settled during rollback') {
+          await Promise.race([waiting.promise, pending]);
+          expect(grants).toBe(1);
+          expect(bytes).toBe(0);
+          if (mode === 'revoked while waiting') revoked.abort(reason);
+          if (mode === 'login rotated while waiting') login++;
+          if (mode === 'credential rotated while waiting') credential++;
+          current = true;
+          renewal.resolve();
+        }
+      }
+      const successful =
+        mode === 'settled during rollback' ||
+        mode === 'pending renewal' ||
+        mode === 'overlapping renewal';
+      if (successful) {
+        await expect((await pending).text()).resolves.toBe('ok');
+        expect(bodies).toEqual(['{}']);
+        expect(loginChecks).toBeGreaterThanOrEqual(2);
+        expect(bytes).toBeGreaterThan(0);
+      } else {
+        await expect(pending).rejects.toBe(reason);
+        expect(bodies).toEqual([]);
+        expect(bytes).toBe(0);
+        expect(loginChecks).toBe(0);
+      }
+      expect(grants).toBe(
+        mode === 'hard refusal' || mode === 'revoked while waiting' ? 1 : 2,
+      );
+      expect(observe).toHaveBeenCalledTimes(
+        mode === 'hard refusal' || mode === 'settled during rollback'
+          ? 1
+          : mode === 'overlapping renewal'
+            ? 3
+            : 2,
+      );
+      expect(connections).toBe(1);
+      expect([...call.store.rows.values()]).toMatchObject([
+        { dispatchObserved: successful },
+      ]);
+    } finally {
+      fixture.onConnect = undefined;
+      rollback.resolve();
+      renewal.resolve();
+      try {
+        await owner.close();
+        await call.drain();
+      } finally {
+        release();
+        await closeServer(server);
+      }
+    }
+  },
+);
+
+it('does not retry a partial guarded upload after a successful proof renewal', async () => {
+  const received: Buffer[] = [];
+  const server = createServer((request) => {
+    request.once('data', (chunk: Buffer) => {
+      received.push(chunk);
+      request.socket.destroy();
+    });
+  });
+  let connections = 0;
+  server.on('connection', () => connections++);
+  const endpoint = await listen(server);
+  const owner = createOwnedModelTransport('partial-guarded-write', 1);
+  const release = installScopedFetch();
+  let current = true;
+  let grants = 0;
+  const call = meteredPost(owner, endpoint, {
+    requireCompleteBody: true,
+    reuseModelDeliveryObservation: true,
+    waitForModelDelivery: true,
+    canDispatchModel: () => current,
+    async observeModelDelivery(signal) {
+      signal.throwIfAborted();
+      current = true;
+    },
+    async withContextCurrent(_signal, _authority, dispatch) {
+      if (++grants === 1) current = false;
+      await dispatch();
+    },
+  });
+  const body = JSON.stringify({ input: 'x'.repeat(512 * 1024) });
+  try {
+    await expect(call.post(undefined, body)).rejects.toBeInstanceOf(Error);
+    expect(grants).toBe(2);
+    expect(connections).toBe(1);
+    expect(received).toHaveLength(1);
+    expect(received[0]!.byteLength).toBeGreaterThan(0);
+    expect(received[0]!.byteLength).toBeLessThan(Buffer.byteLength(body));
+    expect([...call.store.rows.values()]).toMatchObject([
+      { dispatchObserved: true, outcome: 'failed' },
+    ]);
+  } finally {
+    try {
+      await owner.close();
+      await call.drain();
+    } finally {
+      release();
+      await closeServer(server);
+    }
+  }
+});
 
 it.each(['open source', 'buffered tail'] as const)(
   'holds full-upload authority until TCP closes after an early 413 (%s)',
@@ -969,69 +1184,99 @@ it.each([false, true])(
   },
 );
 
-it('cancels a proven zero-byte reconnect before the connector is ready', async () => {
-  const received = vi.fn();
-  const server = createServer((_request, response) => {
-    received();
-    response.end('unexpected');
-  });
-  const endpoint = await listen(server);
-  const owner = createOwnedModelTransport('model-reconnect', 1);
-  const release = installScopedFetch();
-  const stop = new AbortController();
-  const reconnect = deferred();
-  let connections = 0;
-  let connectionsClosed = 0;
-  let current = true;
-  fixture.onConnect = (socket) => {
-    socket.once('close', () => connectionsClosed++);
-    if (++connections !== 2) return;
-    const emit = socket.emit;
-    socket.emit = function (event: string | symbol, ...args: unknown[]) {
-      if (event !== 'connect')
-        return Reflect.apply(emit, this, [event, ...args]);
-      // TCP has connected. Hold the connector callback before HTTP can write.
-      reconnect.resolve();
-      return true;
+it.each(['before socket write', 'after headers queued'] as const)(
+  'refuses a first-write guard %s and only reconnects before any enqueue',
+  async (mode) => {
+    const received = vi.fn();
+    const server = createServer((_request, response) => {
+      received();
+      response.end('unexpected');
+    });
+    const endpoint = await listen(server);
+    const owner = createOwnedModelTransport('model-reconnect', 1);
+    const release = installScopedFetch();
+    const stop = new AbortController();
+    const reconnect = deferred();
+    const queuedHeaders = mode === 'after headers queued';
+    let firstSocket: Net.Socket | undefined;
+    let queuedBytes = 0;
+    let connections = 0;
+    let connectionsClosed = 0;
+    let current = true;
+    fixture.onConnect = (socket) => {
+      socket.once('close', () => connectionsClosed++);
+      firstSocket ??= socket;
+      if (++connections !== 2) return;
+      const emit = socket.emit;
+      socket.emit = function (event: string | symbol, ...args: unknown[]) {
+        if (event !== 'connect')
+          return Reflect.apply(emit, this, [event, ...args]);
+        // TCP has connected. Hold the connector callback before HTTP can write.
+        reconnect.resolve();
+        return true;
+      };
     };
-  };
-  const call = meteredPost(owner, endpoint, {
-    canDispatchModel: () => current,
-    async withContextCurrent(_signal, _authority, dispatch) {
-      let checks = 0;
-      await dispatch(undefined, () => {
-        if (++checks === 2) current = false;
-      });
-    },
-  });
-  const finish = call.store.finishAttempt.bind(call.store);
-  vi.spyOn(call.store, 'finishAttempt').mockImplementation(async (receipt) => {
-    expect(connectionsClosed).toBe(2);
-    await finish(receipt);
-  });
-  try {
-    const pending = call.post(stop.signal);
-    void pending.catch(() => {});
-    await Promise.race([reconnect.promise, pending]);
-    stop.abort();
-    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
-    expect(received).not.toHaveBeenCalled();
-    expect(connections).toBe(2);
-    expect([...call.store.rows.values()]).toMatchObject([
-      { dispatchObserved: false, outcome: 'canceled', httpStatus: null },
-    ]);
-  } finally {
-    fixture.onConnect = undefined;
-    stop.abort();
+    const call = meteredPost(owner, endpoint, {
+      canDispatchModel() {
+        if (!current && firstSocket)
+          queuedBytes = Math.max(queuedBytes, firstSocket.writableLength);
+        return current;
+      },
+      async withContextCurrent(_signal, _authority, dispatch) {
+        let checks = 0;
+        await dispatch(undefined, () => {
+          if (++checks === (queuedHeaders ? 2 : 1)) current = false;
+        });
+      },
+    });
+    const finish = call.store.finishAttempt.bind(call.store);
+    vi.spyOn(call.store, 'finishAttempt').mockImplementation(
+      async (receipt) => {
+        expect(connectionsClosed).toBe(queuedHeaders ? 1 : 2);
+        await finish(receipt);
+      },
+    );
     try {
-      await owner.close();
-      await call.drain();
+      const pending = call.post(stop.signal);
+      void pending.catch(() => {});
+      if (queuedHeaders) {
+        await expect(
+          Promise.race([
+            pending,
+            reconnect.promise.then(() => {
+              throw Error('Corked headers were queued before reconnect');
+            }),
+          ]),
+        ).rejects.toMatchObject({ code: 'D_ENTRY_FOLLOW_AUTHORITY_PENDING' });
+        expect(queuedBytes).toBeGreaterThan(0);
+      } else {
+        await Promise.race([reconnect.promise, pending]);
+        stop.abort();
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+        expect(queuedBytes).toBe(0);
+      }
+      expect(received).not.toHaveBeenCalled();
+      expect(connections).toBe(queuedHeaders ? 1 : 2);
+      expect([...call.store.rows.values()]).toMatchObject([
+        {
+          dispatchObserved: false,
+          outcome: queuedHeaders ? 'failed' : 'canceled',
+          httpStatus: null,
+        },
+      ]);
     } finally {
-      release();
-      await closeServer(server);
+      fixture.onConnect = undefined;
+      stop.abort();
+      try {
+        await owner.close();
+        await call.drain();
+      } finally {
+        release();
+        await closeServer(server);
+      }
     }
-  }
-});
+  },
+);
 
 it('retains the physical socket cap through handshake failure with queued fetches', async () => {
   const firstHello = deferred();
@@ -1149,7 +1394,7 @@ it.each(['headers', 'stream'] as const)(
   },
 );
 
-it.each(['native Fetch', 'metered Fetch'] as const)(
+it.each(['native Fetch', 'metered Fetch', 'metered after renewal'] as const)(
   'cancels an EOF-delimited HTTPS POST once and joins the failed lane before reuse (%s)',
   async (mode) => {
     const dir = await mkdtemp(join(tmpdir(), 'allrice-owned-transport-'));
@@ -1224,10 +1469,27 @@ it.each(['native Fetch', 'metered Fetch'] as const)(
       endpoint.protocol = 'https:';
       endpoint.hostname = 'localhost';
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(4_000)]);
+      let current = true;
+      let grants = 0;
       const post =
-        mode === 'metered Fetch'
-          ? meteredPost(owner, endpoint.origin + '/interrupted', { signal })
-          : undefined;
+        mode === 'native Fetch'
+          ? undefined
+          : meteredPost(owner, endpoint.origin + '/interrupted', {
+              signal,
+              ...(mode === 'metered after renewal' && {
+                reuseModelDeliveryObservation: true,
+                waitForModelDelivery: true,
+                canDispatchModel: () => current,
+                async observeModelDelivery(active) {
+                  active.throwIfAborted();
+                  current = true;
+                },
+                async withContextCurrent(_active, _authority, dispatch) {
+                  if (++grants === 1) current = false;
+                  await dispatch();
+                },
+              }),
+            });
       const finishAttempt = post?.store.finishAttempt.bind(post.store);
       const receipt =
         post && finishAttempt
@@ -1262,6 +1524,7 @@ it.each(['native Fetch', 'metered Fetch'] as const)(
       expect(cancelRequest).toHaveBeenCalledTimes(1);
       expect(cancelRequest.mock.lastCall?.[0]).toBe(reason);
       expect(observeComplete).not.toHaveBeenCalled();
+      if (mode === 'metered after renewal') expect(grants).toBe(2);
       if (post) {
         expect(receipt).toHaveBeenCalledTimes(1);
         expect([...post.store.rows.values()]).toEqual([

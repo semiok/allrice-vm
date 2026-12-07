@@ -183,10 +183,14 @@ export function createTurnDelivery(dependencies: {
         return reject();
       entry.delivery.throwIfAborted();
       if (entry.account) {
+        signal.throwIfAborted();
+        if (entry.canDispatchDelivery?.() === true) return;
         const authority = await readAccountObservation(call, entry, signal);
         let pending;
         while ((pending = authority.pending(signal))) await pending;
         signal.throwIfAborted();
+        entry.delivery.throwIfAborted();
+        if (calls.get(call.native.callId) !== entry) return reject();
         authority.assertCurrent();
         return;
       }
