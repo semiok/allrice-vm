@@ -58,10 +58,12 @@ seconds; elsewhere it reads libuv's `availableMemory()` (MemAvailable or the
 cgroup headroom) every time. Claims pause below
 `ALLRICE_WORKER_MIN_AVAILABLE_MEMORY_MB` or at
 `ALLRICE_WORKER_MEMORY_PAUSE_PRESSURE`. At `warn` pressure below that level,
-background work waits and foreground work fills at most half the slots; `off`
-ignores the pressure level but keeps the floor. Automatic concurrency uses the
-same estimate. Changes are logged as `[MET-219] memory gate …`, at most once a
-minute.
+the queue defers background work and foreground jobs fill at most half its
+slots. Foreground account VM startup can proceed at that pressure when
+available memory meets the floor. Cold starts wait below the floor or when
+pressure reaches the configured pause level. The `off` setting ignores pressure
+and keeps the floor. Automatic concurrency uses the same estimate. Changes are
+logged as `[MET-219] memory gate …`, at most once a minute.
 
 The Worker does not invoke Codex CLI. DSH is the only Harness; the Codex
 subscription is authorized and executed as DSH's `openai-codex` Provider.

@@ -332,7 +332,7 @@ it.each(['first account', 'retained employee account'] as const)(
   'keeps a %s queued under host memory pressure and a full resident budget',
   { timeout: 12_000 },
   async (mode) => {
-    let pressure: 'warn' | 'normal' = 'warn';
+    let pressure: 'critical' | 'warn' = 'critical';
     const gate = createMemoryGate({
       sampleMs: 0,
       settings: memoryGateSettings({}),
@@ -382,7 +382,7 @@ it.each(['first account', 'retained employee account'] as const)(
       });
       expect(f.start).not.toHaveBeenCalled();
       expect(timeout.mock.calls.some(([, ms]) => ms === 300_000)).toBe(false);
-      pressure = 'normal';
+      pressure = 'warn';
       await expect
         .poll(() => f.start.mock.calls.length, { timeout: 5_000 })
         .toBe(1);
@@ -538,7 +538,7 @@ it(
         return {
           availableBytes: 1967 * 1024 * 1024,
           source: 'memorystatus',
-          pressure: 'warn',
+          pressure: 'critical',
         };
       },
       log() {},

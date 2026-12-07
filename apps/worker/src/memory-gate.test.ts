@@ -1,4 +1,5 @@
 import { totalmem } from 'node:os';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
 import {
   parseMemorystatus,
@@ -12,6 +13,7 @@ import {
   createMemoryGate,
   memoryAdmission,
   memoryGateSettings,
+  waitForVmStartupMemory,
   type MemoryAdmission,
 } from './memory-gate.js';
 import { detectWorkerCapacity, workerCapacity } from './worker-capacity.js';
@@ -39,6 +41,83 @@ const memory = (overrides: Partial<HostMemory>): HostMemory => ({
   availableBytes: 8 * GiB,
   pressure: 'normal',
   ...overrides,
+});
+
+describe('foreground VM startup admission', () => {
+  it('admits at warn with the default pause threshold and enough available memory', async () => {
+    const gate = createMemoryGate({
+      settings: defaults,
+      read: async () =>
+        memory({
+          pressure: 'warn',
+          availableBytes: defaults.minAvailableBytes,
+        }),
+      log: vi.fn(),
+    });
+    const caller = new AbortController();
+    const alreadyReady = vi.fn(async () => false);
+    const waiting = waitForVmStartupMemory(gate, caller.signal, alreadyReady);
+    try {
+      await expect(
+        Promise.race([waiting.then(() => true), nextTurn(false)]),
+      ).resolves.toBe(true);
+      expect(alreadyReady).not.toHaveBeenCalled();
+    } finally {
+      caller.abort();
+      await waiting.catch(() => {});
+    }
+  });
+
+  it.each([
+    {
+      condition: 'critical pressure',
+      reading: memory({ pressure: 'critical' }),
+      settings: defaults,
+    },
+    {
+      condition: 'warn with available memory below the floor',
+      reading: memory({
+        pressure: 'warn',
+        availableBytes: defaults.minAvailableBytes - 1,
+      }),
+      settings: defaults,
+    },
+    {
+      condition: 'an explicit warn pause threshold',
+      reading: memory({ pressure: 'warn' }),
+      settings: memoryGateSettings({
+        ALLRICE_WORKER_MEMORY_PAUSE_PRESSURE: 'warn',
+      }),
+    },
+  ])(
+    'keeps waiting under $condition until cancelled',
+    async ({ reading, settings }) => {
+      const gate = createMemoryGate({
+        settings,
+        read: async () => reading,
+        log: vi.fn(),
+      });
+      const caller = new AbortController();
+      const waiting = waitForVmStartupMemory(
+        gate,
+        caller.signal,
+        async () => false,
+      );
+      try {
+        await expect(
+          Promise.race([waiting.then(() => true), nextTurn(false)]),
+        ).resolves.toBe(false);
+        const rejected = expect(waiting).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        caller.abort();
+        await rejected;
+      } finally {
+        caller.abort();
+        await waiting.catch(() => {});
+      }
+    },
+  );
 });
 
 describe('host memory (MET-219)', () => {
