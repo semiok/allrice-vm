@@ -151,7 +151,7 @@ export async function createRuntimeFixtureDatabase(
       } catch (error) {
         recordFailure('database-close', error);
       }
-      if (admin && /^p25_[a-f0-9]{32}$/.test(schema)) {
+      if (!databaseName && admin && /^p25_[a-f0-9]{32}$/.test(schema)) {
         let stage: 'schema-drop' | 'schema-absence' = 'schema-drop';
         try {
           // The generated UUID is owned by this call, including an ambiguous
@@ -185,6 +185,9 @@ export async function createRuntimeFixtureDatabase(
             >`select not exists
               (select 1 from pg_database where datname=${databaseName}) as absent`;
             proof.isolatedDatabaseRemoved = row?.absent === true;
+            // Confirmed database removal proves absence of its schema without
+            // first taking a cascading relation lock for every fixture object.
+            proof.schemaRemoved = proof.isolatedDatabaseRemoved;
             if (!proof.isolatedDatabaseRemoved)
               recordFailure('isolated-database-drop');
           }
