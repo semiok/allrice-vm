@@ -369,6 +369,19 @@ type GuestScheduleMark = {
   atGuestMonoMs: number;
 };
 
+type GuestManagedAdoption = {
+  stage: 'guest.managed_adoption';
+  referenceKey: string;
+  scopeKey: string;
+  sessionKey: string;
+  requestKey: string;
+  turnKey: string;
+  step: number;
+  turn: number;
+  sequence: number;
+  atGuestMonoMs: number;
+};
+
 type GuestEvent =
   | {
       stage: 'guest.stream_fetch' | 'guest.frame';
@@ -382,6 +395,7 @@ type GuestEvent =
       atGuestMonoMs: number;
     } & GuestTurnIdentity)
   | GuestTurnMark
+  | GuestManagedAdoption
   | GuestScheduleMark;
 
 const isTraceKey = (value: unknown): value is string =>
@@ -454,6 +468,24 @@ export function guestEvents(output: string): GuestEvent[] {
           isTraceKey(row.sessionKey) &&
             isTraceKey(row.operationKey) &&
             guestSchedulePhases.includes(row.phase),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.managed_adoption') {
+        readGuestTurnIdentity(row);
+        check(
+          isTraceKey(row.referenceKey) &&
+            isTraceKey(row.scopeKey) &&
+            isTraceKey(row.sessionKey) &&
+            isTraceKey(row.requestKey) &&
+            isTraceKey(row.turnKey) &&
+            Number.isSafeInteger(row.step) &&
+            row.step >= 0 &&
+            Number.isSafeInteger(row.turn) &&
+            row.turn > 0 &&
+            Number.isSafeInteger(row.sequence) &&
+            row.sequence >= 0,
           'guest-trace-invalid',
         );
         return row;

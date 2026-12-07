@@ -1137,7 +1137,7 @@ export function guestReferenceSource(source, runId) {
     'guest-turn-claim-bridge',
   );
   const entry =
-    /async function resolveCallReference\(\s*selection,\s*active,\s*purpose,\s*invocation,?\s*\) \{/u.exec(
+    /async function resolveCallReference\(\s*selection,\s*active,\s*purpose,\s*invocation,?\s*(?:reasoningEffort,?\s*)?\) \{/u.exec(
       source,
     )?.[0];
   if (!entry) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-reference-owner');
@@ -1149,17 +1149,36 @@ export function guestReferenceSource(source, runId) {
     source.indexOf(entry, start + entry.length) !== -1
   )
     throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-reference-owner');
-  const body = replaceObservation(
+  let body = replaceObservation(
     source.slice(start, end),
     'const response = await globalThis.fetch(endpoint, {',
     'const response = await bench42ReferenceFetch(owned.recipient, delegations.bench42Turn(selection.sessionId), endpoint, {',
     'guest-reference-fetch',
+  );
+  body = replaceObservation(
+    body,
+    "managedSelection: request.toString('base64url'),",
+    'managedSelection: bench42ManagedAdoption(request, locator, opening.step),',
+    'guest-managed-adoption',
   );
   return (
     `import { appendFile as bench42ReferenceAppend } from 'node:fs';
 import { createHash as bench42ReferenceHash } from 'node:crypto';
 function bench42ReferenceKey(value) {
   return bench42ReferenceHash('sha256').update(value).digest('hex').slice(0, 24);
+}
+function bench42ManagedAdoption(bytes, locator, step) {
+  const selection = bytes.toString('base64url');
+  const { sessionId, scopeId, turn, messageId, requestId, sequence } = locator;
+  bench42ReferenceAppend('${path}', JSON.stringify({
+    stage: 'guest.managed_adoption', step, sequence, turn,
+    referenceKey: bench42ReferenceKey('managed:' + selection),
+    requestKey: bench42ReferenceKey(requestId),
+    scopeKey: bench42ReferenceKey(scopeId), sessionKey: bench42ReferenceKey(sessionId),
+    turnKey: bench42ReferenceKey(JSON.stringify([sessionId, scopeId, turn, messageId])),
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+  }) + '\\n', { mode: 0o600 }, () => {});
+  return selection;
 }
 async function bench42ReferenceFetch(recipient, turn, endpoint, options) {
   const referenceRequestKey = bench42ReferenceKey(recipient);
@@ -2127,6 +2146,14 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       file.path.endsWith('/model-gateway/dsh-provider.js')
         ? { ...file, contents: guestSource(file.contents, runId) }
         : file,
+    turnPreparation(staged, locator) {
+      record('worker.turn_preparation', {
+        requestKey: key(locator.requestId),
+        claimKey: key(locator.scopeId),
+        sessionKey: key(locator.sessionId),
+        ok: staged.staged && staged.scopeId === locator.scopeId,
+      });
+    },
     wire(event) {
       writer.record(
         {
@@ -2758,6 +2785,7 @@ export function workerTraceHooks(checkout, probe) {
     worker + 'person-vm/native-model-turn/managed-stream.js';
   const host = worker + 'person-vm/production-host.js';
   const launch = worker + 'native-web/launch.js';
+  const lifecycle = worker + 'native-web/account-host/lifecycle.js';
   const tasks = worker + 'native-web/account-host/tasks.js';
   const a4Runtime = worker + 'native-web/account-task-runtime.js';
   const a4Dispatch = worker + 'native-web/employee-task-queue.js';
@@ -2811,6 +2839,7 @@ export function workerTraceHooks(checkout, probe) {
           gateway,
           gatewayWire,
           launch,
+          lifecycle,
           tasks,
           a4Runtime,
           a4Dispatch,
@@ -2845,7 +2874,15 @@ export function workerTraceHooks(checkout, probe) {
       else if (url === ownedTransport) source = ownedSocketSource(source);
       else if (url === a4Runtime) source = a4WriterSource(source);
       else if (url === a4Dispatch) source = a4DispatcherSource(source);
-      else if (url === accountMux) source = accountMuxSource(source);
+      else if (url === lifecycle) {
+        const anchor = 'const staged = turnPreparationStaged.parse(reply);';
+        source = replaceObservation(
+          source,
+          anchor,
+          anchor + use + '.turnPreparation(staged, locator);',
+          'turn-preparation-ack',
+        );
+      } else if (url === accountMux) source = accountMuxSource(source);
       else if (url === accountDocument) source = accountDocumentSource(source);
       else if (url === documentOwner) source = documentOwnerSource(source);
       else if (url === nativeDocument) source = nativeDocumentSource(source);

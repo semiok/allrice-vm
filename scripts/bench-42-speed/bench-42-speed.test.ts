@@ -96,6 +96,7 @@ describe('B0 anchors against the built workspace', () => {
     'apps/worker/dist/person-vm/production-scheduled-model.js',
     'apps/worker/dist/person-vm/production-host.js',
     'apps/worker/dist/native-web/launch.js',
+    'apps/worker/dist/native-web/account-host/lifecycle.js',
     'apps/worker/dist/native-web/account-host/tasks.js',
     'apps/worker/dist/native-web/account-host/document.js',
     'apps/worker/dist/native-web/account-host/reverse-envelope.js',
@@ -326,12 +327,17 @@ const { createManagedStream, createModelStreamService } = await import(
 );
 const signal = new AbortController().signal;
 const registry = createManagedStream(signal);
+const vm = { vmId: randomUUID(), personId: randomUUID(), organizationId: randomUUID(), instanceId: randomUUID(), leaseEpoch: 1 };
 const call = {
-  vm: { vmId: 'vm', personId: 'user', organizationId: 'org', instanceId: 'instance', leaseEpoch: 1 },
-  context: { actor: { type: 'user', id: 'user' }, organizationId: 'org', memberships: [], requestId: 'request' },
+  vm,
+  context: { actor: { type: 'user', id: vm.personId }, organizationId: vm.organizationId, memberships: [], requestId: 'request' },
   execution: {},
   native: { callId: 'call', sessionId: 'session' },
 };
+const carrier = registry.openCarrier({
+  host: { ...vm, generation: randomUUID() }, jobId: 'job', adapterId: 'b'.repeat(64), carrier: randomUUID(),
+}, signal);
+assert.equal(carrier.confirm(carrier.proof), true);
 const requestKey = trace.hashIdentity(call.context.requestId);
 const wire = {
   engine: 'allrice', trace: '0'.repeat(32), wire: 'a'.repeat(32),
@@ -391,7 +397,7 @@ const adapter = new GatewayLlmAdapter(endpoint, 'fixture', {
   provider: 'openai', model: 'fixture', managedStream: true,
   async resolveCallReference(selection) {
     const managedSelection = Buffer.from(JSON.stringify({
-      ...selection, adapterId: 'b'.repeat(64), offer: registry.offer,
+      ...selection, adapterId: 'b'.repeat(64), offer: carrier.proof.offer,
       recipient: randomBytes(32).toString('base64url'),
       locator: { sessionId: selection.sessionId, scopeId: randomUUID(), requestId: 'request', messageId: 'message', turn: 1, sequence: 1 },
     })).toString('base64url');
