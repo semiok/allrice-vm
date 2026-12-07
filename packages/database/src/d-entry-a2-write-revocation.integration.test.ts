@@ -335,6 +335,14 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         await db`select archived_at from allrice_employee_instances where id=${a.binding.employeeInstanceId}`;
       expect(archive?.archived_at).toBeNull();
       await expect(a.open()).rejects.toMatchObject(denied);
+      await expect(
+        db.begin((tx) =>
+          assertDEntryA2WriteOpen(tx, a.binding, {
+            pinRoot: true,
+            publication: true,
+          }),
+        ),
+      ).rejects.toMatchObject(denied);
       await expect(a.start(randomUUID())).rejects.toMatchObject(denied);
       await expect(b.open()).resolves.toBeUndefined();
       const siblingOperation = randomUUID();

@@ -771,7 +771,7 @@ export function createAccountHostTaskRuntime(
                   stage = 'team-return-authority';
                   await report.assertBeforeOffer(tx, active);
                 }
-                if (staged && 'authority' in staged)
+                if (modelSync || (staged && 'authority' in staged))
                   await assertDEntryA2WriteOpen(tx, binding, {
                     pinRoot: true,
                     publication: true,
