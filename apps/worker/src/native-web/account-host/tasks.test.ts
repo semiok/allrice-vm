@@ -37,21 +37,27 @@ it('skips the model write only when both live choices agree', () => {
 it('waits for the original Guest exit when a model write loses its ACK', async () => {
   const operation = { id: 'operation', scopeId: 'claim', requestId: 'request' };
   const lost = new PersonVmError('PROVIDER_FAILED');
-  const retiring = Promise.withResolvers<void>();
-  const exited = Promise.withResolvers<void>();
+  let reportRetiring!: () => void;
+  const retiring = new Promise<void>((resolve) => {
+    reportRetiring = resolve;
+  });
+  let reportExit!: () => void;
+  const exited = new Promise<void>((resolve) => {
+    reportExit = resolve;
+  });
   const send = vi.fn(async (beforeSend: () => void) => {
     beforeSend();
     throw lost;
   });
   const result = joinAccountModelSync(operation, send, () => {
-    retiring.resolve();
-    return exited.promise;
+    reportRetiring();
+    return exited;
   });
   const settled = vi.fn();
   const completion = result.then(settled);
-  await retiring.promise;
+  await retiring;
   expect(settled).not.toHaveBeenCalled();
-  exited.resolve();
+  reportExit();
   await completion;
   expect(settled).toHaveBeenCalledWith({
     ok: false,
