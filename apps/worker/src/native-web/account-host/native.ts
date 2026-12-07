@@ -20,6 +20,10 @@ import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../../d-entry/session-change.js';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
 import type { NativeInboxLookup } from '../account-guest-control.js';
+import {
+  accountWorkbenchCarrierRead,
+  hasPreparedAccountRoute,
+} from '../account-authority-cache.js';
 import { createAccountGoalRuntime } from '../account-goal-runtime.js';
 import type { NativeWebOwner } from '../owner.js';
 import { waitForPromptFact } from '../prompt-observation.js';
@@ -183,8 +187,28 @@ export function createAccountHostNative(
     return await check(options?.transaction);
   }
 
-  async function assertExact(...args: Parameters<typeof readExact>) {
-    await readExact(...args);
+  async function assertExact(
+    ...[entry, caller, allowStarting, guestReadJobId, options]: Parameters<
+      typeof readExact
+    >
+  ) {
+    const job = entry.job;
+    if (
+      allowStarting &&
+      options?.shortRead &&
+      !options.transaction &&
+      !options.toolLeaseId &&
+      guestReadJobId === undefined &&
+      !PostgresPersonVmStore.usesDedicatedReads() &&
+      job &&
+      hasPreparedAccountRoute(entry.host, job.jobId)
+    ) {
+      caller.throwIfAborted();
+      entry.stop.signal.throwIfAborted();
+      if (entries.get(entry.host.personId) !== entry) throw unavailable();
+      return;
+    }
+    await readExact(entry, caller, allowStarting, guestReadJobId, options);
   }
 
   function assertOpening(entry: Entry, signal: AbortSignal) {
@@ -335,7 +359,16 @@ export function createAccountHostNative(
   ) {
     owner.revoked.throwIfAborted();
     using current = createLinkedAbortSignal([signal, owner.revoked]);
-    await assertExact(entry, current.signal, false, undefined, options);
+    const read =
+      entry.job && accountWorkbenchCarrierRead(entry.host, entry.job.jobId);
+    if (read)
+      await read(current.signal, (transaction, active) =>
+        assertExact(entry, active, false, undefined, {
+          shortRead: true,
+          transaction,
+        }),
+      );
+    else await assertExact(entry, current.signal, false, undefined, options);
     if (entry.owner !== owner) throw unavailable();
     owner.revoked.throwIfAborted();
   }

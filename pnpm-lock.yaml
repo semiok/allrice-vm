@@ -685,6 +685,9 @@ importers:
       jszip:
         specifier: 3.10.1
         version: 3.10.1
+      lru-cache:
+        specifier: 11.2.2
+        version: 11.2.2
       mammoth:
         specifier: 1.12.2
         version: 1.12.2
@@ -6498,6 +6501,10 @@ packages:
   lowercase-keys@3.0.0:
     resolution: {integrity: sha512-ozCC6gdQ+glXOQsveKD0YsDy8DSQFjDTz4zyzEHNV5+JP5D62LmfDZ6o1cycFx9ouG940M5dE8C8CTewdj2YWQ==}
     engines: {node: ^12.20.0 || ^14.13.1 || >=16.0.0}
+
+  lru-cache@11.2.2:
+    resolution: {integrity: sha512-F9ODfyqML2coTIsQpSkRHnLSZMtkU8Q+mSfcaIyKwy58u+8k5nvAYeiNhsyMARvzNcXJ9QfWVrcPsC9e9rAxtg==}
+    engines: {node: 20 || >=22}
 
   lru_map@0.4.1:
     resolution: {integrity: sha512-I+lBvqMMFfqaV8CJCISjI3wbjmwVu/VyOoU7+qtu9d7ioW5klMgsTTiUOUp+DJvfTTzKXoPbyC6YfgkNcyPSOg==}
@@ -14040,6 +14047,8 @@ snapshots:
       underscore: 1.13.8
 
   lowercase-keys@3.0.0: {}
+
+  lru-cache@11.2.2: {}
 
   lru_map@0.4.1: {}
 

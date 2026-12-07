@@ -38,8 +38,11 @@ const changeSchema = z.object({
   organizationId: z.string().nullable(),
   workspaceId: z.string().nullable(),
   personId: z.string().nullable(),
+  scopeKind: z.enum(['instance', 'assignment', 'member']).nullish(),
+  subjectId: z.string().nullish(),
 });
-type Change = z.infer<typeof changeSchema>;
+export type DEntryAuthorityChange = z.infer<typeof changeSchema>;
+type Change = DEntryAuthorityChange;
 type Subscription = {
   changed(change: Change): void;
   sessionTitleChanged?(change: Change): void;
@@ -77,13 +80,20 @@ export function createDEntryAuthorityFeed(
     unavailable = error;
     inFlight?.fail(error);
     for (const fence of waiting) fence.fail(error);
-    for (const listener of listeners) listener.lost(error);
+    for (const listener of listeners) {
+      try {
+        listener.lost(error);
+      } catch {
+        // A consumer cannot prevent the remaining listeners from retiring.
+      }
+    }
     listeners.clear();
     void closeConnection().catch(() => {}); // The process close hook joins this promise.
   };
   client.on('error', lost);
   client.on('end', () => lost(Error('D_ENTRY_AUTHORITY_DISCONNECTED')));
   client.on('notification', (message) => {
+    if (failed) return;
     if (message.channel === ticketFenceChannel) {
       if (witness && witness.marker === message.payload) witness.observed();
       return;
@@ -276,6 +286,7 @@ export async function watchPersonVmEntryAdmission(
       changed(change) {
         if (
           change.table === 'person_virtual_machines' &&
+          change.schema === '*' &&
           change.personId === personId
         )
           changed();
@@ -292,6 +303,80 @@ export async function watchPersonVmEntryAdmission(
       detach();
     },
   };
+}
+
+/** The route cache shares the process listener. A schema with the VM trigger
+ * supplies semantic hints. During migration overlap a raw person hint is
+ * ambiguous and is passed through for conservative invalidation. */
+export async function subscribeDEntryAccountRouteChanges(
+  signal: AbortSignal,
+  changed: (change: DEntryAuthorityChange) => void,
+  lost: (error: unknown) => void,
+  sql = getDatabase(),
+  source?: Feed,
+) {
+  signal.throwIfAborted();
+  const [row] = await sql<{ schema: string; scoped_vm: boolean }[]>`
+    select current_schema() schema, exists (
+      select 1 from pg_trigger
+      where tgrelid=to_regclass('person_virtual_machines')
+        and tgname='allrice_d_entry_vm_route_changed'
+        and tgenabled in ('O','A')
+    ) scoped_vm`;
+  signal.throwIfAborted();
+  if (!row?.schema) throw new DataAccessError('authorization_denied');
+  const feed = source ?? defaultFeed();
+  const close = await feed.subscribe(
+    {
+      changed(change) {
+        if (
+          !signal.aborted &&
+          (change.schema === row.schema ||
+            (!row.scoped_vm && change.schema === '*'))
+        )
+          changed(change);
+      },
+      lost,
+    },
+    signal,
+  );
+  return { close, throughCommit: feed.observeThroughCommit };
+}
+
+export function matchesDEntryA2AuthorityHint(
+  change: DEntryAuthorityChange,
+  scope: {
+    organizationId: string;
+    workspaceId: string;
+    personId: string;
+    employeeInstanceId: string;
+    employeeId?: string | null;
+  },
+  accountTeam = false,
+) {
+  if (
+    change.organizationId !== scope.organizationId ||
+    (!accountTeam &&
+      change.workspaceId &&
+      change.workspaceId !== scope.workspaceId)
+  )
+    return false;
+  switch (change.scopeKind) {
+    case 'member':
+      return change.subjectId === scope.personId;
+    case 'instance':
+      return accountTeam || change.subjectId === scope.employeeInstanceId;
+    case 'assignment':
+      // Some legacy callers have only an instance and prove the employee at
+      // the sink. Conservatively dirty that workspace until they recheck.
+      return (
+        accountTeam ||
+        !scope.employeeId ||
+        change.subjectId === scope.employeeId
+      );
+    default:
+      return true;
+  }
 }
 
 /** Filter commit hints to the active resource. Callers still verify the full
@@ -320,11 +405,19 @@ export async function subscribeDEntryScopedChanges(
     {
       changed(change) {
         if (signal.aborted) return;
-        if (change.table === 'person_virtual_machines') {
+        if (
+          change.table === 'person_virtual_machines' &&
+          change.schema === '*'
+        ) {
           if (change.personId === identity.personId) changed();
           return;
         }
         if (change.schema !== row.schema) return;
+        if (change.table === 'allrice_d_entry_a2_revocation_freezes') {
+          if (matchesDEntryA2AuthorityHint(change, identity, accountTeam))
+            changed();
+          return;
+        }
         if (change.table === 'allrice_sessions') {
           if (change.id === loginId) changed();
           return;
@@ -523,7 +616,9 @@ function affects(
   context: RequestContext,
   identity: DEntryIdentity,
 ) {
-  if (change.table === 'allrice_settings') return true; // Trigger selects this exact policy only.
+  if (change.table === 'allrice_settings') return true; // Rollout or cutover.
+  if (change.table === 'allrice_d_entry_a2_revocation_freezes')
+    return matchesDEntryA2AuthorityHint(change, identity);
   if (change.table === 'allrice_users') return change.id === identity.personId;
   if (change.table === 'allrice_sessions')
     return change.id === context.sessionId;
@@ -552,7 +647,7 @@ function affectsRoster(
 ) {
   const { table, id, organizationId, personId } = change;
   switch (table) {
-    case 'allrice_settings': // The trigger publishes only d_entry_rollout_policy.
+    case 'allrice_settings': // Rollout or cutover.
       return true;
     case 'allrice_users':
       return id === identity.personId;
@@ -767,8 +862,16 @@ async function watchDEntryAuthority(
     detach = await source.subscribe(
       {
         changed(change) {
-          if (change.table === 'person_virtual_machines') {
-            if (change.personId === expected.personId) {
+          if (
+            change.table === 'person_virtual_machines' ||
+            change.table === 'allrice_d_entry_account_hosts'
+          ) {
+            if (
+              (change.schema === '*' || !schema || change.schema === schema) &&
+              change.personId === expected.personId &&
+              (!change.organizationId ||
+                change.organizationId === expected.organizationId)
+            ) {
               for (const observer of observers) observer();
               enqueueBinding();
             }
