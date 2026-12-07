@@ -172,7 +172,7 @@ describe('B0 anchors against the built workspace', () => {
       );
       const stagedAdapter = guestSource(adapter, runId);
       expect(stagedAdapter).toContain(
-        'bench42Guest(reference, managedSelection)',
+        'const observe = bench42Guest(reference, managedSelection);',
       );
       checkModule(stagedAdapter);
       checkModule(guestReferenceSource(owner, runId));
@@ -2812,6 +2812,58 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
       ackToFetchMs: 31,
       eofToTerminalJoinMs: 10,
     });
+  }
+  const managedWorker = input.map((mark) => {
+    if (mark.stage === 'host.reference_enter')
+      return {
+        ...mark,
+        stage: 'worker.stream_resolving',
+        nativeCallKey: undefined,
+      };
+    if (mark.stage === 'worker.reference_issued')
+      return { ...mark, modelProtocol: 'managed' as const };
+    return mark;
+  });
+  const managedGuest = guest
+    .filter((mark) => 'referenceKey' in mark)
+    .map((mark) =>
+      mark.stage === 'guest.stream_fetch'
+        ? { ...mark, atGuestMonoMs: 87 }
+        : mark,
+    );
+  const managed = segmentedTraces(
+    [sample],
+    wire,
+    managedWorker,
+    managedGuest,
+    [],
+    clock,
+  );
+  expect(managed.rows[0]?.timelines[0]).toMatchObject({ complete: true });
+  expect(managed.rows[0]?.referenceAttempts).toMatchObject([
+    {
+      modelProtocol: 'managed',
+      streamResolveMonoMs: 9.2,
+      selectionMonoMs: 9.5,
+      issuedMonoMs: 22,
+      clockBounds: undefined,
+    },
+  ]);
+  for (const missing of [
+    'worker.stream_resolving',
+    'worker.reference_selected',
+    'guest.stream_fetch',
+    'guest.frame',
+  ]) {
+    const incomplete = segmentedTraces(
+      [sample],
+      wire,
+      managedWorker.filter((mark) => mark.stage !== missing),
+      managedGuest.filter((mark) => mark.stage !== missing),
+      [],
+      clock,
+    );
+    expect(incomplete.coverage.allrice.complete).toBe(0);
   }
   expect(result.unboundFailures).toMatchObject([
     { checkpoint: 'memory-context', code: 'TIMEOUT' },

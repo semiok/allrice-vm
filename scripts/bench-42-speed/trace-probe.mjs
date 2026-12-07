@@ -19,6 +19,7 @@ const symbol = Symbol.for('allrice.bench-42.trace');
 const use = "globalThis[Symbol.for('allrice.bench-42.trace')]";
 const now = () => Number(process.hrtime.bigint()) / 1_000_000;
 const shortReadSampleEvery = 64;
+const managedSelectionHeader = 'x-allrice-managed-model-selection';
 export const shutdownTraceFile = 'worker-shutdown-check.jsonl';
 const key = (value) =>
   typeof value === 'string' && value.length > 0
@@ -46,7 +47,7 @@ function streamReferenceKey({ headers }) {
   return key(
     streamIdentity(
       headers['x-allrice-model-call-reference'],
-      headers['x-allrice-managed-model-selection'],
+      headers[managedSelectionHeader],
     ),
   );
 }
@@ -1692,7 +1693,7 @@ export function firstWriteFailures() {
 }
 
 function knownReadOrigin(context) {
-  if (context?.keys?.referenceAttemptKey)
+  if (context?.keys?.referenceAttemptKey && !context.managedStream)
     return { logicalOrigin: 'model-reference' };
   if (context?.keys?.referenceKey) return { logicalOrigin: 'model-stream' };
   if (
@@ -2050,8 +2051,16 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       });
     },
     async streamAdmission(request, signal, callback) {
+      const referenceKey = streamReferenceKey(request);
+      const managedStream =
+        referenceKey !== undefined &&
+        request.headers[managedSelectionHeader] !== undefined;
       const context = {
-        keys: { referenceKey: streamReferenceKey(request) },
+        keys: {
+          referenceKey,
+          referenceAttemptKey: managedStream ? key(randomUUID()) : undefined,
+        },
+        managedStream,
       };
       requests.set(request, context);
       return clock.run(context, async () => {

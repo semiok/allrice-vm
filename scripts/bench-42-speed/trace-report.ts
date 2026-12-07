@@ -28,6 +28,7 @@ export type WorkerEvent = {
   referenceKey?: string;
   referenceAttemptKey?: string;
   referenceRequestKey?: string;
+  modelProtocol?: 'managed';
   wire?: string;
   wireAttemptId?: number;
   authorizationId?: number;
@@ -889,8 +890,17 @@ export function segmentedTraces(
           event.stage === 'worker.reference_issued' &&
           event.nativeCallKey === call.nativeCallKey,
       );
+      const modelProtocol = issued?.modelProtocol;
+      const streamResolveMonoMs =
+        modelProtocol === 'managed'
+          ? one(events, (event) => event.stage === 'worker.stream_resolving')
+              ?.atMonoMs
+          : undefined;
       const referenceRequestKey = selected?.referenceRequestKey;
-      const guestRequest = byReferenceRequest(referenceRequestKey);
+      const guestRequest =
+        modelProtocol === 'managed'
+          ? []
+          : byReferenceRequest(referenceRequestKey);
       const send = one(
         guestRequest,
         (event) => event.stage === 'guest.reference_send',
@@ -929,6 +939,7 @@ export function segmentedTraces(
             )
           : undefined;
       return {
+        modelProtocol,
         referenceRequestKey,
         referenceAttemptKey: call.referenceAttemptKey,
         nativeCallKey: call.nativeCallKey,
@@ -936,6 +947,7 @@ export function segmentedTraces(
         guestSendMonoMs: guestSend,
         guestRecvMonoMs: guestRecv,
         hostEnterMonoMs: entered,
+        streamResolveMonoMs,
         selectionMonoMs: selectedAt,
         issuedMonoMs: issuedAt,
         ackToSelectionMs: difference(ack, selectedAt),
@@ -1233,6 +1245,21 @@ export function segmentedTraces(
             attempt.nativeCallKey === bind?.nativeCallKey &&
             attempt.referenceKey === issued?.referenceKey,
         );
+        const resolutionObserved =
+          reference?.modelProtocol === 'managed'
+            ? orderedDifference(
+                reference.streamResolveMonoMs,
+                reference.selectionMonoMs,
+              ) !== undefined &&
+              orderedDifference(
+                reference.selectionMonoMs,
+                reference.issuedMonoMs,
+              ) !== undefined &&
+              orderedDifference(
+                reference.issuedMonoMs,
+                workerFetch?.atMonoMs,
+              ) !== undefined
+            : reference?.clockBounds !== undefined;
         const textResponse = Boolean(provider && id === textWire?.id);
         const toolReceiptMs = sample.schedule?.receiptBound
           ? sample.schedule.receipt?.elapsedMs
@@ -1248,7 +1275,7 @@ export function segmentedTraces(
           ? afterClick(browser?.nativeTerminalElapsedMs)
           : undefined;
         const guest = guestFrameBounds(
-          workerFetch?.atMonoMs,
+          reference?.streamResolveMonoMs ?? workerFetch?.atMonoMs,
           workerFrame?.atMonoMs,
           guestFetch?.atGuestMonoMs,
           guestFrame?.atGuestMonoMs,
@@ -1341,7 +1368,7 @@ export function segmentedTraces(
             (!textResponse || terminal !== undefined) &&
             (engine === 'native-dsh' ||
               (bind &&
-                reference?.clockBounds &&
+                resolutionObserved &&
                 workerFetch &&
                 workerFrame &&
                 guestFrame &&
