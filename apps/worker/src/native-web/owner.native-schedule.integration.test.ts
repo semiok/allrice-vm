@@ -111,6 +111,26 @@ it.skipIf(!cli)(
         },
       }),
     ).rejects.toThrow('revoked before scheduler start');
+    expect([...registrations.values()]).toEqual([true]);
+
+    const stopping = new AbortController();
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        callId: randomUUID(),
+        signal: stopping.signal,
+        writes: {
+          ...input.writes,
+          async register(sessionId, id) {
+            await input.writes.register(sessionId, id);
+            stopping.abort(Error('revoked at registration ACK'));
+          },
+        },
+        async execute() {
+          throw Error('scheduler started after cancellation');
+        },
+      }),
+    ).rejects.toThrow('revoked at registration ACK');
     expect([...registrations.values()]).toEqual([true, true]);
 
     let starts = 0;
@@ -130,6 +150,28 @@ it.skipIf(!cli)(
     );
     expect(starts).toBe(1);
     expect([...registrations.values()]).toEqual([true, true, false]);
+
+    const committedId = 'schedule-' + randomUUID();
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        callId: randomUUID(),
+        writes: {
+          ...input.writes,
+          async finish() {
+            throw Error('completion ACK lost');
+          },
+        },
+        async execute() {
+          return {
+            isError: false as const,
+            content: [],
+            value: { id: committedId },
+          };
+        },
+      }),
+    ).resolves.toMatchObject({ value: { id: committedId } });
+    expect([...registrations.values()]).toEqual([true, true, false, false]);
   },
 );
 

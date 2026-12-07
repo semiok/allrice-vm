@@ -388,6 +388,23 @@ const nativeScheduleRejections = new Set([
   'subagent_session',
 ]);
 
+function committedScheduleId(
+  result: ToolExecutionResult,
+  name: ScheduleMutation,
+  expected: string | undefined,
+) {
+  const value = result.isError ? undefined : result.value;
+  if (
+    value &&
+    typeof value === 'object' &&
+    'id' in value &&
+    typeof value.id === 'string' &&
+    value.id.length &&
+    (name === 'schedule_create' || value.id === expected)
+  )
+    return value.id;
+}
+
 /** A2 owns the write across the native scheduler's FIFO and durable put.
  * A lost reply or an unclassified native result leaves the operation open. */
 export async function runAccountScheduleMutation(input: {
@@ -403,10 +420,13 @@ export async function runAccountScheduleMutation(input: {
   const { binding, writes, signal } = input;
   const { nativeSessionId } = binding;
   const operationId = scheduleWriteId(binding, input.callId);
+  // A frozen read can wait for outstanding writes to settle. Perform it
+  // before registering our write. Registration then checks the live A2
+  // scope and orders against freeze under the canonical locks.
+  await input.assertStart(signal);
   signal.throwIfAborted();
   await writes.register(nativeSessionId, operationId, signal);
   try {
-    await input.assertStart(signal);
     signal.throwIfAborted();
   } catch (error) {
     await writes.finish(nativeSessionId, operationId);
@@ -414,24 +434,21 @@ export async function runAccountScheduleMutation(input: {
   }
   const result = await input.execute();
   const value = result.isError ? undefined : result.value;
-  if (value && typeof value === 'object') {
-    if (
-      'id' in value &&
-      typeof value.id === 'string' &&
-      value.id.length &&
-      (input.name === 'schedule_create' ||
-        value.id === input.expectedScheduleId)
-    ) {
-      // The durable native tool result associates this exact operation with
-      // its ScheduleId. Keep the A2 registration until that result exists.
-      await writes.finish(nativeSessionId, operationId);
-    } else if (
-      'code' in value &&
-      typeof value.code === 'string' &&
-      nativeScheduleRejections.has(value.code)
-    ) {
-      await writes.finish(nativeSessionId, operationId);
-    }
+  if (committedScheduleId(result, input.name, input.expectedScheduleId)) {
+    // Preserve the canonical result for the native journal if the Host
+    // settlement ACK is lost. The write transport retries that receipt.
+    // An open registration remains in custody until it can be reconciled.
+    await writes.finish(nativeSessionId, operationId).catch(() => {
+      console.warn('[d-entry-a2] schedule write receipt delivery unconfirmed');
+    });
+  } else if (
+    value &&
+    typeof value === 'object' &&
+    'code' in value &&
+    typeof value.code === 'string' &&
+    nativeScheduleRejections.has(value.code)
+  ) {
+    await writes.finish(nativeSessionId, operationId);
   }
   return result;
 }
@@ -1773,22 +1790,30 @@ export function installAccountEmployeeToolGuard(
             typeof writes.finish === 'function'
           ) {
             const args = exec.arguments;
+            const expectedScheduleId =
+              args &&
+              typeof args === 'object' &&
+              'id' in args &&
+              typeof args.id === 'string'
+                ? args.id
+                : undefined;
             result = await runAccountScheduleMutation({
               name: exec.name,
               binding,
               callId: exec.callId,
-              expectedScheduleId:
-                args &&
-                typeof args === 'object' &&
-                'id' in args &&
-                typeof args.id === 'string'
-                  ? args.id
-                  : undefined,
+              expectedScheduleId,
               writes,
               signal: active,
               assertStart: assertCurrent,
               execute: dispatch,
             });
+            // This is the result of an authorized, committed native
+            // mutation. Confirmation still takes its own model grant.
+            if (
+              exec.name === 'schedule_create' &&
+              committedScheduleId(result, exec.name, expectedScheduleId)
+            )
+              return result;
           } else {
             // A sealed Guest without write receipts keeps its native
             // handler and qualifies at the final local dispatch seam.
