@@ -115,6 +115,67 @@ it('counts a native tool event once across a reconnect snapshot', () => {
   expect(observeNativeFollowEvent(follow, { ...call, seq: 19 })).toBe('new');
 });
 
+it('starts paint timing for one trusted send from the replacement composer', () => {
+  class Button {
+    readonly tagName = 'BUTTON';
+    getAttribute() {
+      return '发送消息';
+    }
+  }
+  const original = new Button();
+  const replacement = new Button();
+  const sibling = new Button();
+  let current = original;
+  let time = 10;
+  const listeners = new Map<string, (event: object) => void>();
+  const window = {} as {
+    __bench42Paint: {
+      arm: (
+        button: Button,
+        settings: { session: string; expected: string },
+      ) => void;
+      read: () => { actionEpochMs: number } | undefined;
+    };
+  };
+  function click(button: Button, isTrusted: boolean) {
+    listeners.get('click')?.({ isTrusted, composedPath: () => [button] });
+  }
+  const root = {
+    contains: (node: object) => node === current,
+    querySelectorAll: () => [],
+  };
+  const frame = vi.fn();
+  runInNewContext(
+    readFileSync(new URL('./paint-probe.js', import.meta.url), 'utf8'),
+    {
+      window,
+      document: {
+        querySelector: () => root,
+        visibilityState: 'visible',
+        addEventListener: (name: string, listener: (event: object) => void) =>
+          listeners.set(name, listener),
+      },
+      CSS: { escape: (value: string) => value },
+      HTMLElement: Button,
+      performance: { timeOrigin: 1000, now: () => time },
+      requestAnimationFrame: frame,
+    },
+  );
+  window.__bench42Paint.arm(original, {
+    session: 'session',
+    expected: 'answer',
+  });
+  current = replacement;
+  click(sibling, true);
+  click(replacement, false);
+  expect(window.__bench42Paint.read()).toBeUndefined();
+  click(replacement, true);
+  time += 10;
+  click(replacement, true);
+  expect(window.__bench42Paint.read()?.actionEpochMs).toBe(1010);
+  expect(frame).toHaveBeenCalledOnce();
+});
+
 it('nails each planned step to one native occurrence, recipient, and first write', () => {
   const identity = { requestKey: '1'.repeat(24), sessionKey: '2'.repeat(24) };
   const scopeKey = '3'.repeat(24);

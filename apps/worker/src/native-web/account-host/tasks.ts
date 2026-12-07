@@ -855,12 +855,18 @@ export function createAccountHostTaskRuntime(
                         assertAttached,
                         beforeSend,
                       ),
-                    () =>
-                      job.cancelAndWait(
+                    async () => {
+                      const exit = await job.cancelAndWait(
                         AbortSignal.timeout(
                           input.configuration.cleanupTimeoutMs,
                         ),
-                      ),
+                      );
+                      if (
+                        !Number.isInteger(exit?.exitCode) ||
+                        typeof exit?.timedOut !== 'boolean'
+                      )
+                        throw unavailable();
+                    },
                   );
                   modelSyncJoined = result.joined;
                   if (!result.joined) {
