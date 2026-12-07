@@ -908,7 +908,7 @@ export function createDEntryAccountWorkbenchHandlers(
     let portalExpiresAt: number | undefined;
     let statusBound = false;
     let statusAdmitted = false;
-    let explainStatusDenial: (() => Promise<never>) | undefined;
+    let explainDocumentDenial: (() => Promise<never>) | undefined;
     let assertRenewalIntent: (() => void) | undefined;
     function assertPortal() {
       assertPortalDeadline(portalExpiresAt);
@@ -1418,8 +1418,11 @@ export function createDEntryAccountWorkbenchHandlers(
       statusBound =
         operation === 'status' &&
         requestedWorkspace === document.scope.workspaceId;
-      if (statusBound)
-        explainStatusDenial = () => explainAuthorityDenial(signal);
+      if (
+        !requestedWorkspace ||
+        requestedWorkspace === document.scope.workspaceId
+      )
+        explainDocumentDenial = () => explainAuthorityDenial(signal);
       if (renewable) loss = { revoked: document.revoked, renew };
       const authorize = (checking: AbortSignal) =>
         current(checking, observedNavigation ? { observe: true } : undefined);
@@ -1895,8 +1898,13 @@ export function createDEntryAccountWorkbenchHandlers(
         // from an unauthorized document. No admitted write is replayed.
         failure = await loss.renew().catch((reason: unknown) => reason);
       }
-      if (explainStatusDenial && needsBrowserDenialProof(failure))
-        failure = await explainStatusDenial().catch((cause: unknown) => cause);
+      if (explainDocumentDenial && needsBrowserDenialProof(failure))
+        failure = await explainDocumentDenial().catch(
+          (cause: unknown) => cause,
+        );
+      const documentRevoked =
+        explainDocumentDenial !== undefined &&
+        failure instanceof DEntryAccountBrowserRevoked;
       const statusDenied =
         statusBound &&
         (failure instanceof DEntryAccountBrowserRevoked ||
@@ -1907,7 +1915,7 @@ export function createDEntryAccountWorkbenchHandlers(
             !(failure instanceof DEntryA2WriteFrozenError) &&
             (failure.code === 'authorization_denied' ||
               failure.code === 'not_found')));
-      if (!statusDenied) {
+      if (!statusDenied && !documentRevoked) {
         try {
           assertPortal();
         } catch (cause) {
@@ -1968,7 +1976,9 @@ export function createDEntryAccountWorkbenchHandlers(
           response,
           failure,
           undefined,
-          statusDenied ? { boundStatusDenied: true } : undefined,
+          statusDenied || documentRevoked
+            ? { documentDenied: statusDenied ? 403 : 410 }
+            : undefined,
         );
       } else {
         if (!request.complete && !response.headersSent)

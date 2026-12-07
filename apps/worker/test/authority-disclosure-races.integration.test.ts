@@ -760,7 +760,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await revokeSession(login.token);
       heldResponse.resume!.resolve();
       const withdrawn = await activity;
-      expect(withdrawn.status).toBe(403);
+      expect(withdrawn.status).toBe(401);
       expect(await withdrawn.text()).toBe('');
       expect(
         heldResponse.receipts.filter(({ kind }) => kind === 'handoff'),
@@ -1980,7 +1980,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await revokeSession(brandLogin.token);
       heldError.resume!.resolve();
       const withdrawnError = await privateError;
-      expect(withdrawnError.status).toBe(403);
+      expect(withdrawnError.status).toBe(401);
       expect(await withdrawnError.text()).toBe('');
       navigationSocket.close();
 

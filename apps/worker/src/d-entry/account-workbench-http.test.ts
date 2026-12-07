@@ -11,6 +11,7 @@ import type {
 import {
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryAccountBrowserRevoked,
   type authenticateSession,
 } from '@allrice/database';
 import * as database from '@allrice/database';
@@ -19,6 +20,7 @@ import { deferred } from '../../../../packages/d-entry-principal/test/host-fixtu
 import { WebSocket } from 'ws';
 import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
+import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-authority-cache.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
@@ -149,15 +151,18 @@ async function fixture(t: {
     },
     lookup: (id) => (id === scope.accountId ? document : undefined),
   };
+  const explainBrowserDenial = vi.fn<
+    typeof database.explainDEntryAccountBrowserDenial
+  >(async () => {
+    throw new DataAccessError('authentication_required');
+  });
   const route = createDEntryAccountWorkbenchHandlers(
     new AbortController().signal,
     {
       owner: () => owner,
       authenticate,
       assertOpen,
-      explainBrowserDenial: async () => {
-        throw new DataAccessError('authentication_required');
-      },
+      explainBrowserDenial,
     },
   );
   const responseClosed = vi.fn();
@@ -242,6 +247,7 @@ async function fixture(t: {
     revoke,
     rpc,
     authenticate,
+    explainBrowserDenial,
     assertOpen,
     assertCurrent,
     shutdown: () => route.close(),
@@ -981,6 +987,44 @@ it('uses the same account ID and exact original login for directory and native R
     (await f.post('status', { workspaceId: f.scope.workspaceId })).status,
   ).toBe(404);
 });
+
+it.for(['select', 'rpc'] as const)(
+  'classifies carrier refusal after the document is bound (%s)',
+  async (operation, t) => {
+    const f = await fixture(t);
+    const read = vi.fn(async () => {
+      throw new AccountWorkbenchCarrierLoginDenied();
+    });
+    f.document.select = read;
+    f.document.rpc = read;
+    const fields =
+      operation === 'select'
+        ? {
+            selection: {
+              workspaceId: f.scope.workspaceId,
+              employeeInstanceId: randomUUID(),
+            },
+          }
+        : {
+            endpoint: 'session/list',
+            envelope: JSON.stringify({
+              type: 'client-request',
+              method: 'session/list',
+              rpcId: 'bound-document-read',
+              payload: {},
+            }),
+          };
+    f.explainBrowserDenial.mockRejectedValueOnce(
+      new DEntryAccountBrowserRevoked(),
+    );
+    const denied = await f.post(operation, fields);
+    expect(denied.status).toBe(410);
+    const expired = await f.post(operation, fields);
+    expect(expired.status).toBe(401);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(f.explainBrowserDenial).toHaveBeenCalledTimes(2);
+  },
+);
 
 it.for([
   {

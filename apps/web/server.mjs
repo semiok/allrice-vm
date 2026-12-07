@@ -18,6 +18,7 @@ import {
   createBridgeConnectionAuthority,
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryAccountBrowserRevoked,
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
   installDevProducerLifecycle,
@@ -91,8 +92,6 @@ export function handleDEntryBrowserHttp(
   if (!path) return handle();
   const statusRead =
     request.method === 'POST' && path === '/api/v1/d-entry/account/status';
-  const accountRpc =
-    request.method === 'POST' && path === '/api/v1/d-entry/account/rpc';
   return withDEntryAccountHttpPublication((current) => {
     const stop = new globalThis.AbortController();
     response.once('close', () => stop.abort());
@@ -134,8 +133,10 @@ export function handleDEntryBrowserHttp(
       for (const header of response.getHeaderNames())
         response.removeHeader(header);
       let status = 403;
-      if (bound && (statusRead || accountRpc)) {
-        if (
+      if (bound) {
+        if (error instanceof DEntryAccountBrowserRevoked)
+          status = statusRead ? 403 : 410;
+        else if (
           error instanceof DataAccessError &&
           error.code === 'authentication_required'
         )

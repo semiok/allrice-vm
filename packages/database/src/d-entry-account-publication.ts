@@ -259,7 +259,7 @@ async function lockBrowser(
     select (1000 * extract(epoch from (member.expires_at - clock_timestamp())))::float8 as remaining
     from member`;
   const received = performance.now();
-  if (!authorized) return deny();
+  if (!authorized) throw new DEntryAccountBrowserRevoked();
   const { remaining } = authorized;
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
@@ -291,18 +291,8 @@ export async function explainDEntryAccountBrowserDenial(
   signal: AbortSignal,
   sql = getDatabase(),
 ): Promise<never> {
-  const login = await withDEntryAccountReadPublication(
-    sql,
-    signal,
-    async (tx) =>
-      lockBrowser(tx, identity, token).catch((error: unknown) => {
-        if (
-          error instanceof DataAccessError &&
-          error.code === 'authorization_denied'
-        )
-          throw new DEntryAccountBrowserRevoked();
-        throw error;
-      }),
+  const login = await withDEntryAccountReadPublication(sql, signal, (tx) =>
+    lockBrowser(tx, identity, token),
   );
   if (performance.now() >= login.confirmedExpiredAt)
     throw new DataAccessError('authentication_required');
