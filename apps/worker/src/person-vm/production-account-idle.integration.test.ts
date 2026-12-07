@@ -105,10 +105,25 @@ const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
 suite('production account idle ownership', () => {
-  it('reuses warmed ordinary VM and Guest proofs while keeping physical reads dedicated', async () => {
+  // Provisioning and the serial SQL barriers share this test budget. Each
+  // request still has its own deadline.
+  it('reuses warmed ordinary VM and Guest proofs while keeping physical reads dedicated', ({
+    signal,
+    onTestFinished,
+  }) => {
+    const running = checkWarmedProofs(signal);
+    onTestFinished(async () => {
+      // A Vitest timeout can reject before the test body joins its fixture.
+      if (signal.aborted) await running;
+    }, 30_000);
+    return running;
+  }, 120_000);
+
+  async function checkWarmedProofs(testSignal: AbortSignal) {
     const fixture = await createRuntimeFixtureDatabase({
       ownDatabase: true,
       ownSchemaOnly: true,
+      signal: testSignal,
     });
     const { db } = fixture;
     const endpoint = new URL(fixture.databaseUrl!);
@@ -270,7 +285,7 @@ suite('production account idle ownership', () => {
       const readers = createAccountUpgradeReaders(trusted, vmStore, accounts);
       const stop = new AbortController();
       const ownerRevoked = new AbortController();
-      const signal = stop.signal;
+      const signal = AbortSignal.any([stop.signal, testSignal]);
       const unexpected = async () => {
         throw Error('Unexpected Guest operation');
       };
@@ -2227,15 +2242,14 @@ suite('production account idle ownership', () => {
         for (const client of clients) client.destroy();
         await joined;
         expect(await fixture.close()).toMatchObject({
+          schemaRemoved: true,
           isolatedDatabaseRemoved: true,
           databaseClosed: true,
           adminClosed: true,
         });
       }
     }
-    // The shared fixture runs the lock barriers and the long legacy SQL read
-    // serially. Each request still enforces its own cancellation deadline.
-  }, 70_000);
+  }
 
   it.each([undefined, 300_000, 600_000])(
     'fences idle stop (%s ms)',
