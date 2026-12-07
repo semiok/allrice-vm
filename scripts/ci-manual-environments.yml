@@ -164,6 +164,7 @@ files:
     - apps/worker/src/d-entry/entry-retirement.integration.test.ts
     - apps/worker/src/d-entry/business-attribution.integration.test.ts
     - apps/worker/src/person-vm/native-model-turn/execution-record.integration.test.ts
+    - apps/worker/src/person-vm/native-model-turn/managed-stream.integration.test.ts
     - apps/worker/src/person-vm/production-account-idle.integration.test.ts
     - apps/worker/src/person-vm/scheduled-wake.integration.test.ts
     - apps/worker/src/person-vm/production-disk-preprovision.integration.test.ts

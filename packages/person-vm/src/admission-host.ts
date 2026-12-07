@@ -49,6 +49,33 @@ import {
 } from './store.ts';
 import type { PersonVmWebRoster } from './web-endpoints.ts';
 
+type GatewayPreparation = {
+  binding: PersonVmBinding;
+  request: AbortSignal;
+  prepare(signal: AbortSignal): Promise<void>;
+  wake?(
+    signal: AbortSignal,
+    resume: (context: RequestContext) => Promise<PersonVmBinding>,
+  ): Promise<PersonVmBinding>;
+};
+type GatewayPreparationScope = GatewayPreparation & {
+  context: string;
+  available: boolean;
+  unconfirmedRegistration?: {
+    error: unknown;
+    permit: PersonVmAdmissionPermit;
+  };
+};
+type GatewayPermitOwner = {
+  signal: AbortSignal;
+  follow(source: string): void;
+  close(): Promise<void>;
+};
+type PermitRegistration = {
+  disposition: 'queued' | 'deferred';
+  source: string;
+  freeze: PersonVmAdmissionLease | null;
+};
 type OwnedPermit = {
   authorize(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   operationId: string;
@@ -65,6 +92,11 @@ type OwnedPermit = {
   entryLaunchListenerJoined?: true;
   entryLaunchNativeJoined?: true;
   rosterIdleBefore?: number;
+  gatewayWake?: GatewayPreparation['wake'];
+  gateway?: {
+    owner: GatewayPermitOwner;
+    prepare?: GatewayPreparation['prepare'];
+  };
   detach(): void;
 };
 type Frame = { personId: string; lease: VmLease; active: boolean };
@@ -73,6 +105,21 @@ const cursorEqual = (
   b: PersonVmActivityCursor | null,
 ) => a?.sourceId === b?.sourceId && a?.revision === b?.revision;
 type IdleCandidate = { key: string; mono: number };
+
+function ownAdmissionListener<T>(
+  operation: Promise<T>,
+  unconfirmed?: () => void,
+  startup?: AbortSignal,
+): Promise<T> {
+  if (!unconfirmed) return operation;
+  return operation.catch((error: unknown) => {
+    // listen() only rethrows its caller's cancellation after close() joins.
+    // A close rejection supersedes it and is still an unknown join.
+    if (startup?.aborted && error === startup.reason) throw error;
+    unconfirmed();
+    throw new PersonVmError('CLEANUP_INCOMPLETE', { cause: error });
+  });
+}
 
 /** @internal Actual candidate calculation; deliberately not a package export.
  * Notification revisions wake readers, while accepted revisions interrupt idle. */
@@ -201,6 +248,7 @@ export class PersonVmAdmissionHost
     personId: string,
     signal: AbortSignal,
     operation: (signal: AbortSignal) => Promise<T>,
+    unconfirmed?: () => void,
   ) {
     const abort = new AbortController();
     let checking = Promise.resolve();
@@ -213,7 +261,12 @@ export class PersonVmAdmissionHost
           abort.abort(error);
         });
     };
-    const listener = await this.options.shared.listen(personId, verify, signal);
+    signal.throwIfAborted();
+    const listener = await ownAdmissionListener(
+      this.options.shared.listen(personId, verify, signal),
+      unconfirmed,
+      signal,
+    );
     using currentLink = createLinkedAbortSignal([
       signal,
       abort.signal,
@@ -228,7 +281,7 @@ export class PersonVmAdmissionHost
     } finally {
       closing = true;
       await checking;
-      await listener.close();
+      await ownAdmissionListener(listener.close(), unconfirmed);
     }
   }
   private async authorize(
@@ -522,6 +575,7 @@ export class PersonVmAdmissionHost
     binding: PersonVmBinding,
     participant: PersonVmAdmissionParticipant,
     signal: AbortSignal,
+    unconfirmed?: () => void,
   ): Promise<PersonVmAdmissionSubscription> {
     const closeSignal = new AbortController();
     const waits = new Set<Promise<void>>(),
@@ -530,15 +584,16 @@ export class PersonVmAdmissionHost
     const wake = () => {
       for (const pulse of [...pulses]) pulse();
     };
-    const listener = await this.options.shared.listen(
-      binding.personId,
-      wake,
+    signal.throwIfAborted();
+    const listener = await ownAdmissionListener(
+      this.options.shared.listen(binding.personId, wake, signal),
+      unconfirmed,
       signal,
     );
     const initial = await this.participant(participant)
       .observe(binding, signal)
       .catch(async (error) => {
-        await listener.close();
+        await ownAdmissionListener(listener.close(), unconfirmed);
         throw error;
       });
     const initialCursor = initial.coverage.cursor;
@@ -611,7 +666,7 @@ export class PersonVmAdmissionHost
           wake();
           await Promise.allSettled([...waits]);
           await Promise.allSettled([...checks]);
-          await listener.close();
+          await ownAdmissionListener(listener.close(), unconfirmed);
         })()),
     };
   }
@@ -621,11 +676,75 @@ export class PersonVmAdmissionHost
     input: { participant: PersonVmAdmissionParticipant; operationId: string },
     signal: AbortSignal,
   ) {
+    const preparation =
+      input.participant === 'gateway'
+        ? this.gatewayPreparation.getStore()
+        : undefined;
+    if (preparation) {
+      preparation.request.throwIfAborted();
+      if (
+        !preparation.available ||
+        preparation.context !== JSON.stringify(context) ||
+        !sameBinding(preparation.binding, binding)
+      )
+        throw new PersonVmError('LEASE_CONFLICT');
+      preparation.available = false;
+    }
     const authorize = (bound: PersonVmBinding, active: AbortSignal) =>
       this.authorize(context, bound, active);
     await authorize(binding, signal);
     if (!['gateway', 'entry'].includes(input.participant) || !input.operationId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
+    if (preparation) {
+      preparation.request.throwIfAborted();
+      const owner = await this.openGatewayPermitOwner(binding, signal);
+      let admitted: PersonVmAdmissionPermit | undefined;
+      try {
+        const permit = await this.admitBound(
+          binding,
+          input,
+          signal,
+          authorize,
+          undefined,
+          undefined,
+          {
+            owner,
+            prepare: preparation.prepare,
+            wake: preparation.wake,
+            retain(permit) {
+              admitted = permit;
+            },
+          },
+        );
+        admitted = permit;
+        const owned = this.owned(permit);
+        if (permit.disposition === 'deferred') {
+          // Deferred demand still has its own wait, reauthorization and wake.
+          await owner.close();
+          owned.gateway = undefined;
+        } else owner.follow(owned.source);
+        return permit;
+      } catch (error) {
+        let failure = error;
+        try {
+          await owner.close();
+        } catch (cleanup) {
+          failure = new AggregateError(
+            [error, cleanup],
+            'gateway admission owner close failed',
+          );
+        }
+        if (admitted) {
+          this.owned(admitted).unsafe = 'unknown';
+          await this.finish(admitted).catch(() => {});
+          preparation.unconfirmedRegistration = {
+            error: failure,
+            permit: admitted,
+          };
+        }
+        throw failure;
+      }
+    }
     if (input.participant !== 'entry')
       return this.admitBound(binding, input, signal, authorize);
     if (input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION)
@@ -644,6 +763,113 @@ export class PersonVmAdmissionHost
           owner,
         ),
     );
+  }
+
+  takeUnconfirmedGatewayRegistration(error: unknown) {
+    const scope = this.gatewayPreparation.getStore();
+    if (!scope || scope.unconfirmedRegistration?.error !== error) return;
+    const permit = scope.unconfirmedRegistration?.permit;
+    scope.unconfirmedRegistration = undefined;
+    return permit;
+  }
+
+  private readonly gatewayPreparation =
+    new AsyncLocalStorage<GatewayPreparationScope>();
+
+  /** The authenticated request owns the scope. Gateway snapshots its context. */
+  withGatewayPreparation<T>(
+    context: RequestContext,
+    preparation: GatewayPreparation,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    preparation.request.throwIfAborted();
+    if (this.gatewayPreparation.getStore())
+      throw new PersonVmError('LEASE_CONFLICT');
+    const scope: GatewayPreparationScope = {
+      ...preparation,
+      context: JSON.stringify(context),
+      available: true,
+    };
+    return this.gatewayPreparation.run(scope, async () => {
+      try {
+        return await work();
+      } finally {
+        scope.available = false;
+      }
+    });
+  }
+
+  async prepareGatewayStream(
+    permit: PersonVmAdmissionPermit,
+    signal: AbortSignal,
+  ) {
+    const gateway = this.owned(permit).gateway;
+    if (!gateway) return;
+    const prepare = gateway.prepare;
+    if (!prepare) throw new PersonVmError('LEASE_CONFLICT');
+    gateway.prepare = undefined;
+    signal.throwIfAborted();
+    await prepare(signal);
+    signal.throwIfAborted();
+  }
+
+  private async openGatewayPermitOwner(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<GatewayPermitOwner> {
+    const failed = new AbortController();
+    let source: string | undefined;
+    let dirty = false;
+    let closing: Promise<void> | undefined;
+    let checking: Promise<void> | undefined;
+    const check = () => {
+      dirty = true;
+      if (!source || checking || closing || failed.signal.aborted) return;
+      checking = (async () => {
+        while (dirty && !closing) {
+          dirty = false;
+          const observed = await this.options.shared.readBinding(
+            binding.personId,
+            active.signal,
+          );
+          checkAdmissionBinding(observed, binding);
+          if (!observed.current || observed.state.sourceId !== source)
+            throw new PersonVmError('LEASE_LOST');
+        }
+      })()
+        .catch((error: unknown) => failed.abort(error))
+        .finally(() => {
+          checking = undefined;
+          if (dirty) check();
+        });
+    };
+    const listener = await this.options.shared.listen(
+      binding.personId,
+      check,
+      signal,
+    );
+    const active = createLinkedAbortSignal([
+      signal,
+      listener.signal,
+      failed.signal,
+    ]);
+    return {
+      signal: active.signal,
+      follow(value) {
+        source = value;
+        if (dirty) check();
+      },
+      close() {
+        return (closing ??= Promise.resolve().then(async () => {
+          try {
+            await checking;
+            await listener.close();
+          } finally {
+            active.dispose();
+          }
+        }));
+      },
+    };
   }
 
   /** Trusted worker-only native roster preparation. Use the existing entry
@@ -804,6 +1030,10 @@ export class PersonVmAdmissionHost
     authorize: OwnedPermit['authorize'],
     retainUnknown?: (permitId: string, owner: string) => void,
     rosterIdleBefore?: number,
+    gateway?: NonNullable<OwnedPermit['gateway']> & {
+      wake?: GatewayPreparation['wake'];
+      retain(permit: PersonVmAdmissionPermit): void;
+    },
   ) {
     const owner = randomUUID(),
       permitId = randomUUID();
@@ -811,15 +1041,45 @@ export class PersonVmAdmissionHost
       input.participant === 'entry' &&
       input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION;
     let inserting = false;
-    let issued: {
-      disposition: 'queued' | 'deferred';
-      source: string;
-      freeze: PersonVmAdmissionLease | null;
+    let issued: PermitRegistration;
+    let attempted: PermitRegistration | undefined;
+    const keep = ({ disposition, source, freeze }: PermitRegistration) => {
+      const controller = new AbortController();
+      const cancel = () => controller.abort(signal.reason);
+      signal.addEventListener('abort', cancel, { once: true });
+      if (signal.aborted) cancel();
+      const permit = Object.freeze({
+        permitId,
+        binding: Object.freeze({ ...binding }),
+        participant: input.participant,
+        disposition,
+        signal: controller.signal,
+      });
+      this.permits.set(permit, {
+        authorize,
+        operationId: input.operationId,
+        owner,
+        source,
+        freeze,
+        controller,
+        pending: new Set(),
+        closing: false,
+        activated: false,
+        joined: false,
+        rosterIdleBefore,
+        gateway: gateway && { owner: gateway.owner, prepare: gateway.prepare },
+        gatewayWake: gateway?.wake,
+        detach: () => signal.removeEventListener('abort', cancel),
+      });
+      return permit;
     };
     try {
+      using registration = gateway
+        ? createLinkedAbortSignal([signal, gateway.owner.signal])
+        : undefined;
       issued = await this.options.shared.transaction(
         binding.personId,
-        signal,
+        registration?.signal ?? signal,
         async (tx) => {
           this.check(tx, binding);
           if (preparingRoster)
@@ -844,49 +1104,27 @@ export class PersonVmAdmissionHost
             await tx.sql`delete from person_vm_admission_permits where permit_id=${previous.permit_id}`;
           }
           const freeze = frozen ? tx.state.round!.lease : null;
+          attempted = { disposition, source: tx.state.sourceId, freeze };
           inserting = true;
           if (input.participant === 'entry') this.localEntryOwners.add(owner);
           await tx.sql`insert into person_vm_admission_permits(permit_id,person_id,vm_id,organization_id,instance_id,
         lease_epoch,participant,operation_id,owner_ref,disposition,freeze_id,freeze_version) values(${permitId},${binding.personId},${binding.vmId},
         ${binding.organizationId},${binding.instanceId},${binding.leaseEpoch},${input.participant},${input.operationId},${owner},${disposition},${freeze?.freezeId ?? null},${freeze?.version ?? null})`;
           tx.touch(input.participant, disposition === 'queued');
-          return { disposition, source: tx.state.sourceId, freeze } as const;
+          return attempted;
         },
         false,
         preparingRoster,
       );
     } catch (error) {
       if (inserting && retainUnknown) retainUnknown(permitId, owner);
-      else if (!retainUnknown) this.unacknowledged.add(owner);
+      // A managed COMMIT whose reply was lost can only be reconciled using
+      // the original permit after the dispatcher has physically stopped.
+      else if (gateway && attempted) gateway.retain(keep(attempted));
+      else if (!retainUnknown && !gateway) this.unacknowledged.add(owner);
       throw error;
     }
-    const { disposition, source, freeze } = issued;
-    const controller = new AbortController();
-    const cancel = () => controller.abort(signal.reason);
-    signal.addEventListener('abort', cancel, { once: true });
-    if (signal.aborted) cancel();
-    const permit = Object.freeze({
-      permitId,
-      binding: Object.freeze({ ...binding }),
-      participant: input.participant,
-      disposition,
-      signal: controller.signal,
-    });
-    this.permits.set(permit, {
-      authorize,
-      operationId: input.operationId,
-      owner,
-      source,
-      freeze,
-      controller,
-      pending: new Set(),
-      closing: false,
-      activated: false,
-      joined: false,
-      rosterIdleBefore,
-      detach: () => signal.removeEventListener('abort', cancel),
-    });
-    return permit;
+    return keep(issued);
   }
   private async assertRosterPreparationOpen(
     tx: AdmissionTransaction,
@@ -960,10 +1198,12 @@ export class PersonVmAdmissionHost
           });
       };
       const personId = permit.binding.personId;
+      const gateway = owned.gateway;
       const listener =
-        permit.participant === 'entry' && this.options.watchEntry
+        gateway?.owner ??
+        (permit.participant === 'entry' && this.options.watchEntry
           ? await this.options.watchEntry(personId, verify, current)
-          : await this.options.shared.listen(personId, verify, current);
+          : await this.options.shared.listen(personId, verify, current));
       const lost = () => owned.controller.abort(listener.signal.reason);
       listener.signal.addEventListener('abort', lost, { once: true });
       if (listener.signal.aborted) lost();
@@ -981,22 +1221,27 @@ export class PersonVmAdmissionHost
         }
       };
       let entered = false;
+      let activationWritten = false;
       try {
-        await owned.authorize(permit.binding, operationSignal);
-        await this.options.shared.transaction(
-          permit.binding.personId,
-          operationSignal,
-          async (tx) => {
-            this.check(tx, permit.binding);
-            if (tx.state.sourceId !== owned.source)
-              throw new PersonVmError('LEASE_LOST');
-            if (preparingRoster)
-              await this.assertRosterPreparationOpen(
-                tx,
-                owned.rosterIdleBefore,
-                permit.permitId,
-              );
-            const [record] = await tx.sql`with accepted as (
+        // Managed registration ran behind the already-live listener and
+        // proved this exact binding under lock. Activation still reauthorizes
+        // and must commit before the provider callback can enter.
+        if (!gateway || active) {
+          await owned.authorize(permit.binding, operationSignal);
+          await this.options.shared.transaction(
+            permit.binding.personId,
+            operationSignal,
+            async (tx) => {
+              this.check(tx, permit.binding);
+              if (tx.state.sourceId !== owned.source)
+                throw new PersonVmError('LEASE_LOST');
+              if (preparingRoster)
+                await this.assertRosterPreparationOpen(
+                  tx,
+                  owned.rosterIdleBefore,
+                  permit.permitId,
+                );
+              const [record] = await tx.sql`with accepted as (
               select permit_id, disposition from person_vm_admission_permits
               where permit_id=${permit.permitId} and owner_ref=${owned.owner}
                 and disposition<>'deferred'
@@ -1009,16 +1254,23 @@ export class PersonVmAdmissionHost
               returning 1
             )
             select exists (select 1 from activation) as activated from accepted`;
-            if (!record) throw new PersonVmError('LEASE_LOST');
-            if (record.activated) tx.touch(permit.participant, true);
-          },
-          false,
-          preparingRoster,
-        );
+              if (!record) throw new PersonVmError('LEASE_LOST');
+              if (active && !record.activated)
+                throw new PersonVmError('LEASE_CONFLICT');
+              if (record.activated) {
+                activationWritten = true;
+                tx.touch(permit.participant, true);
+              }
+            },
+            false,
+            preparingRoster,
+          );
+        }
         operationSignal.throwIfAborted();
         entered = true;
         return await operation(operationSignal);
       } catch (error) {
+        if (gateway && activationWritten && !entered) owned.unsafe = 'unknown';
         // Rejection after entry is not proof that actual children joined.
         // Confirmed business failure/cancellation must fulfil a local outcome;
         // an outer catch (including another queued callback) cannot undo this.
@@ -1037,7 +1289,7 @@ export class PersonVmAdmissionHost
         closing = true;
         listener.signal.removeEventListener('abort', lost);
         await checking;
-        await closeListener();
+        if (!gateway) await closeListener();
         if (active && owned.unsafe === 'entry-guest-launch')
           owned.entryLaunchListenerJoined = true;
       }
@@ -1078,6 +1330,12 @@ export class PersonVmAdmissionHost
       owned.controller.abort(new PersonVmError('LEASE_LOST'));
       await Promise.allSettled([...owned.pending]);
       owned.detach();
+      try {
+        await owned.gateway?.owner.close();
+      } catch (error) {
+        owned.unsafe = 'unknown';
+        throw new PersonVmError('CLEANUP_INCOMPLETE', { cause: error });
+      }
       if (owned.unsafe) {
         if (
           owned.unsafe === 'entry-guest-launch' &&
@@ -1424,6 +1682,22 @@ export class PersonVmAdmissionHost
     const promise = (async () => {
       using currentLink = createLinkedAbortSignal([signal, permit.signal]);
       const current = currentLink.signal;
+      const unconfirmed = () => {
+        owned.unsafe = 'unknown';
+      };
+      const wake = () => {
+        const resume = (authorized: RequestContext) =>
+          this.wakeCurrent(
+            authorized,
+            permit.binding,
+            current,
+            owned.freeze!,
+            unconfirmed,
+          );
+        return owned.gatewayWake
+          ? owned.gatewayWake(current, resume)
+          : resume(context);
+      };
       const oldReleased = () =>
         this.options.shared.transaction(
           permit.binding.personId,
@@ -1449,6 +1723,7 @@ export class PersonVmAdmissionHost
           permit.binding,
           permit.participant,
           current,
+          unconfirmed,
         );
       } catch (error) {
         if (
@@ -1456,25 +1731,14 @@ export class PersonVmAdmissionHost
           error.code === 'LEASE_LOST' &&
           (await oldReleased()).released
         )
-          return await this.wakeCurrent(
-            context,
-            permit.binding,
-            current,
-            owned.freeze!,
-          );
+          return await wake();
         throw error;
       }
       try {
         for (;;) {
           await this.authorize(context, permit.binding, current);
           const barrier = await oldReleased();
-          if (barrier.released)
-            return await this.wakeCurrent(
-              context,
-              permit.binding,
-              current,
-              owned.freeze!,
-            );
+          if (barrier.released) return await wake();
           try {
             // Predicate and watermark come from ONE locked snapshot. A peer
             // ACK between this read and wait remains visible in the PG revision.
@@ -1487,12 +1751,7 @@ export class PersonVmAdmissionHost
               error.code === 'LEASE_LOST' &&
               (await oldReleased()).released
             )
-              return await this.wakeCurrent(
-                context,
-                permit.binding,
-                current,
-                owned.freeze!,
-              );
+              return await wake();
             throw error;
           }
         }
@@ -1550,16 +1809,21 @@ export class PersonVmAdmissionHost
     previousBinding: PersonVmBinding,
     signal: AbortSignal,
     receipt?: PersonVmAdmissionLease,
+    unconfirmed?: () => void,
   ) {
     await this.authorize(context, previousBinding, signal, 'start');
     let sequence = 0;
     const pulses = new Set<() => void>();
-    const listener = await this.options.shared.listen(
-      previousBinding.personId,
-      () => {
-        sequence += 1;
-        for (const pulse of [...pulses]) pulse();
-      },
+    const listener = await ownAdmissionListener(
+      this.options.shared.listen(
+        previousBinding.personId,
+        () => {
+          sequence += 1;
+          for (const pulse of [...pulses]) pulse();
+        },
+        signal,
+      ),
+      unconfirmed,
       signal,
     );
     using currentLink = createLinkedAbortSignal([signal, listener.signal]);
@@ -1626,6 +1890,7 @@ export class PersonVmAdmissionHost
                 operationSignal,
                 (ownedSignal) =>
                   this.options.startOwned(context, owned, ownedSignal),
+                unconfirmed,
               );
             },
           );
@@ -1639,7 +1904,7 @@ export class PersonVmAdmissionHost
         }
       }
     } finally {
-      await listener.close();
+      await ownAdmissionListener(listener.close(), unconfirmed);
     }
   }
   /** No native admission barrier is invented here. The real lifecycle callback

@@ -74,10 +74,13 @@ type ManagedGuestModelCall = {
     >,
     signal: AbortSignal,
     purpose?: GenerateOptions['purpose'],
+    invocation?: AbortSignal,
   ): Promise<
     | string
     | { reference: string; recipient?: string; release(): void | Promise<void> }
+    | { managedSelection: string; release(): void | Promise<void> }
   >;
+  readonly managedStream?: true;
 };
 import type {
   DshGatewayRoute,
@@ -245,6 +248,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     let reference: string | undefined;
     let recipient: string | undefined;
+    let managedSelection: string | undefined;
+    const invocation = options.signal;
     let signal =
       options.signal && this.managed?.lifetime
         ? AbortSignal.any([options.signal, this.managed.lifetime])
@@ -290,21 +295,33 @@ export class GatewayLlmAdapter extends LlmAdapter {
           }),
           ...(brand?.grant && { brandMediaGrant: brand.grant }),
         };
-        const issued = options.purpose
+        const issued = this.managed.managedStream
           ? await this.managed.resolveCallReference(
               selection,
               signal,
               options.purpose,
+              invocation,
             )
-          : await this.managed.resolveCallReference(selection, signal);
-        reference = typeof issued === 'string' ? issued : issued.reference;
-        if (typeof issued !== 'string') {
+          : options.purpose
+            ? await this.managed.resolveCallReference(
+                selection,
+                signal,
+                options.purpose,
+              )
+            : await this.managed.resolveCallReference(selection, signal);
+        if (typeof issued === 'string') reference = issued;
+        else {
           release = issued.release;
-          recipient = issued.recipient;
+          if ('managedSelection' in issued)
+            managedSelection = issued.managedSelection;
+          else {
+            reference = issued.reference;
+            recipient = issued.recipient;
+          }
         }
         await team?.assertCurrent?.(signal);
         signal.throwIfAborted();
-        if (!isModelCallReference(reference))
+        if (managedSelection === undefined && !isModelCallReference(reference))
           throw new ModelGatewayError('BINDING_INVALID');
         team?.recordDispatch?.();
         validateToolCallIds = team?.validateToolCallIds;
@@ -314,6 +331,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         signal,
         reference,
         recipient,
+        managedSelection,
         validateToolCallIds,
       );
     } finally {
@@ -325,6 +343,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
     signal: AbortSignal | undefined,
     reference: string | undefined,
     recipient: string | undefined,
+    managedSelection: string | undefined,
     validateToolCallIds: true | undefined,
   ): AsyncIterable<StreamChunk> {
     const {
@@ -349,6 +368,9 @@ export class GatewayLlmAdapter extends LlmAdapter {
           ? {}
           : { [MODEL_CALL_REFERENCE_HEADER]: reference }),
         ...(recipient ? { [MODEL_CALL_RECIPIENT_HEADER]: recipient } : {}),
+        ...(managedSelection !== undefined && {
+          'x-allrice-managed-model-selection': managedSelection,
+        }),
         ...(this.egressCapability === undefined
           ? {}
           : { authorization: 'Bearer ' + this.egressCapability }),

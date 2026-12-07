@@ -48,7 +48,6 @@ import {
   createEgressGateway,
   createPublicHttpsTransport,
   type EgressAuthority,
-  EgressError,
   EgressPrepareRollbackError,
   type EgressPolicy,
   type ManagedHostService,
@@ -91,6 +90,10 @@ import { dEntryNativePublicUrl } from '../native-web/launch.js';
 import { renderEmployeeInstructions } from '../native-web/employee-instructions.js';
 import { createProductionAccountCarrier } from '../native-web/production-account-carrier.js';
 import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
+import {
+  createModelStreamService,
+  type ResolveManagedStream,
+} from './native-model-turn/managed-stream.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 import {
   stopAccountForUpgrade,
@@ -243,6 +246,11 @@ export type ProductionPersonVmHostSources = Readonly<{
         binding: PersonVmBinding,
         signal: AbortSignal,
       ): Promise<ModelCallBinding>;
+      resolveManaged?: ResolveManagedStream;
+      redeemManaged?(
+        call: ModelCallBinding,
+        signal: AbortSignal,
+      ): Promise<void>;
     };
   }>;
 }>;
@@ -1504,45 +1512,19 @@ export function createProductionPersonVmHost(input: {
         },
       });
       model = modelOwner;
-      const modelService: ManagedHostService = {
-        id: 'model',
-        path: '/v1/stream',
-        method: 'POST',
-        admissionOwner: 'service',
-        async resolve(request, binding, signal) {
-          signal.throwIfAborted();
-          const call = structuredClone(
-            await modelSource.resolveCall(request.headers, binding, signal),
-          );
-          signal.throwIfAborted();
-          if (
-            !sameVmBinding(call.vm, binding) ||
-            (!modelSource.selectProvider &&
-              (call.provider !== modelRoute.provider ||
-                call.model !== modelRoute.model)) ||
-            call.context.actor.type !== 'user' ||
-            call.context.actor.id !== binding.personId ||
-            call.context.organizationId !== binding.organizationId
-          )
-            throw new EgressError('DENIED');
-          // Egress checks this call's actual current context before dispatch.
-          // Freeze the shared context across policy and the actual dispatch.
-          Object.freeze(call.context.actor);
-          for (const membership of call.context.memberships)
-            Object.freeze(membership);
-          Object.freeze(call.context.memberships);
-          Object.freeze(call.context);
-          Object.freeze(call.vm);
-          Object.freeze(call.execution);
-          Object.freeze(call.native);
-          egressSource.bindModelCall?.(Object.freeze(call), signal);
-          return {
-            context: call.context,
-            dispatch: (response, active) =>
-              modelOwner.handle(request, response, call, active),
-          };
-        },
-      };
+      const modelService = createModelStreamService({
+        model: modelOwner,
+        admission,
+        resolveLegacy: (request, binding, signal) =>
+          modelSource.resolveCall(request.headers, binding, signal),
+        resolveManaged: modelSource.resolveManaged,
+        redeemManaged: modelSource.redeemManaged,
+        checkRoute: (call) =>
+          !!modelSource.selectProvider ||
+          (call.provider === modelRoute.provider &&
+            call.model === modelRoute.model),
+        bind: egressSource.bindModelCall,
+      });
       // The same shared boundary owns all egress calls. Sources may never
       // replace it or supply a different VM/store/connection factory.
       const vmCleanupTimeoutMs =
