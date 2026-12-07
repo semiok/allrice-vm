@@ -210,7 +210,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
           ? {
               ...proof,
               sources: [
-                { ...proof.sources[0]!, modelSelectionRevision: randomUUID() },
+                { ...proof.sources[0]!, modelSelectionRevision: 1 },
               ],
             }
           : proof,
