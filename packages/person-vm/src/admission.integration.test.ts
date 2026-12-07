@@ -873,6 +873,93 @@ suite(
       });
     });
 
+    it.each(['current', 'revoked'] as const)(
+      'joins a busy VM row checkout before retrying with %s authority',
+      async (authority) => {
+        const f = await setup();
+        const writer = factory('vm-lock-retry');
+        const store = new PostgresPersonVmAdmissionStore(() => {
+          const client = writer.open();
+          client.options.connection.lock_timeout = '75ms';
+          return client;
+        });
+        const acquired = latch();
+        const release = latch();
+        const held = own(
+          db.begin(async (tx) => {
+            await tx`select 1 from person_virtual_machines
+              where person_id=${f.binding.personId} for update`;
+            acquired.resolve();
+            await release.promise;
+          }),
+        );
+        const callback = vi.fn(async () => 'registered');
+        const reauthorize = vi.fn(async () => {
+          const first = writer.names.at(0);
+          expect(writer.names).toHaveLength(1);
+          expect(writer.events).toContain(first + ':rollback');
+          expect(writer.events).toContain(first + ':end');
+          expect(callback).not.toHaveBeenCalled();
+          if (authority === 'revoked')
+            throw new PersonVmError('AUTHORIZATION_DENIED');
+          release.resolve();
+          await held;
+        });
+        try {
+          await Promise.race([acquired.promise, held]);
+          const result = store.transaction(
+            f.binding.personId,
+            signal(),
+            callback,
+            false,
+            false,
+            reauthorize,
+          );
+          if (authority === 'revoked') {
+            await expect(result).rejects.toMatchObject({
+              code: 'AUTHORIZATION_DENIED',
+            });
+            expect(writer.names).toHaveLength(1);
+            expect(callback).not.toHaveBeenCalled();
+          } else {
+            await expect(result).resolves.toBe('registered');
+            expect(writer.names).toHaveLength(2);
+            expect(callback).toHaveBeenCalledOnce();
+          }
+          expect(reauthorize).toHaveBeenCalledOnce();
+        } finally {
+          release.resolve();
+          await held;
+        }
+      },
+    );
+
+    it('keeps a lock error from inside admission work as the terminal error', async () => {
+      const f = await setup();
+      const writer = factory('vm-lock-after-work');
+      const store = new PostgresPersonVmAdmissionStore(writer.open);
+      const failure = Object.assign(new Error('fixture busy row'), {
+        code: '55P03',
+      });
+      const callback = vi.fn(async () => {
+        throw failure;
+      });
+      const reauthorize = vi.fn(async () => {});
+      await expect(
+        store.transaction(
+          f.binding.personId,
+          signal(),
+          callback,
+          false,
+          false,
+          reauthorize,
+        ),
+      ).rejects.toBe(failure);
+      expect(writer.names).toHaveLength(1);
+      expect(reauthorize).not.toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledOnce();
+    });
+
     it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
       const f = await setup();
       const check = async (active: AbortSignal) => active.throwIfAborted();
@@ -2890,6 +2977,36 @@ suite(
         h.service.assertAdmissionBinding(h.rc, h.binding, abort.signal),
       ).rejects.toBe(failure);
       expect(await counts(h.rc.actor.id)).toEqual([]);
+    });
+
+    it('reauthorizes a contended egress read before acquiring the VM row again', async () => {
+      const physical = factory('vm-egress-retry');
+      const f = await setup(() => {
+        const client = physical.open();
+        client.options.connection.lock_timeout = '75ms';
+        return client;
+      });
+      await f.service.assertAdmissionBinding(f.rc, f.binding, signal());
+      const original = f.options.authority.authorize;
+      let checks = 0;
+      f.options.authority.authorize = async (...args) => {
+        if (++checks === 2) throw new PersonVmError('AUTHORIZATION_DENIED');
+        return original(...args);
+      };
+      try {
+        const firstConnection = physical.names.length;
+        await db.begin(async (tx) => {
+          await tx`select 1 from person_virtual_machines
+            where person_id=${f.binding.personId} for update`;
+          await expect(
+            f.service.assertAdmissionBinding(f.rc, f.binding, signal()),
+          ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        });
+        expect(physical.names).toHaveLength(firstConnection + 1);
+        expect(checks).toBe(2);
+      } finally {
+        f.options.authority.authorize = original;
+      }
     });
 
     it('pre-freeze memory/8-slot wait stays queued; finish waits for actual cancel/join', async () => {

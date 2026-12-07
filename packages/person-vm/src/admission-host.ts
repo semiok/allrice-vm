@@ -1077,9 +1077,10 @@ export class PersonVmAdmissionHost
       using registration = gateway
         ? createLinkedAbortSignal([signal, gateway.owner.signal])
         : undefined;
+      const active = registration?.signal ?? signal;
       issued = await this.options.shared.transaction(
         binding.personId,
-        registration?.signal ?? signal,
+        active,
         async (tx) => {
           this.check(tx, binding);
           if (preparingRoster)
@@ -1115,6 +1116,7 @@ export class PersonVmAdmissionHost
         },
         false,
         preparingRoster,
+        gateway && (() => authorize(binding, active)),
       );
     } catch (error) {
       if (inserting && retainUnknown) retainUnknown(permitId, owner);
@@ -1264,6 +1266,7 @@ export class PersonVmAdmissionHost
             },
             false,
             preparingRoster,
+            gateway && (() => owned.authorize(permit.binding, operationSignal)),
           );
         }
         operationSignal.throwIfAborted();
