@@ -1,10 +1,19 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { setTimeout as wait } from 'node:timers/promises';
+import { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import ScheduleService from '@deepseek-ai/dsh-schedule';
+import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
@@ -18,7 +27,12 @@ import { assertScheduledDelivery } from '../person-vm/production-scheduled-model
 import { nativeRunExecutionIds } from '../person-vm/native-model-turn/prompt-ownership.js';
 import type { NativeScheduledMessage, NativeWebOwner } from './owner.js';
 import type { NativeWebModelAdapter } from './launch.js';
-import { runAccountScheduleMutation } from './account-employee-tool-guard.js';
+import {
+  installAccountEmployeeToolGuard,
+  loadAccountEmployeeToolModules,
+  runAccountScheduleMutation,
+} from './account-employee-tool-guard.js';
+import type { AccountScheduleWrite } from './account-host/wire.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
   deferredPromptFact,
@@ -47,63 +61,230 @@ afterEach(async () => {
     throw new AggregateError(failures, 'Fixture cleanup failed');
 });
 
+it('checks expiry after the stock DSH schedule FIFO, before storage put', async () => {
+  const ctx = new Context();
+  cleanup.push(async () => ctx.fiber.dispose());
+  const nativeSessionId = SessionId(randomUUID());
+  const lifetime = new AbortController();
+  const agent = {
+    id: nativeSessionId,
+    options: {},
+    session: { id: nativeSessionId, header: {} },
+    status: 'running',
+  } as unknown as Agent;
+  const scope = createScope(ctx, agent);
+  Object.defineProperty(agent, 'ctx', { value: scope.ctx });
+  cleanup.push(async () => scope.dispose());
+  const occupying = deferredPromptFact<void>();
+  const unblock = deferredPromptFact<void>();
+  const queued = deferredPromptFact<void>();
+  const tasks = new Map<string, object>();
+  let puts = 0;
+  ctx.provide('agents', {
+    get: (id: string) => (id === nativeSessionId ? agent : undefined),
+    withoutInitiator: (work: () => Promise<void>) => work(),
+  } as unknown as Context['agents']);
+  ctx.provide('sessions', {} as Context['sessions']);
+  ctx.provide('sessionController', {} as Context['sessionController']);
+  ctx.provide('sessionPersistence', {} as Context['sessionPersistence']);
+  ctx.provide('storageDomain', {
+    open: async () => ({
+      table: () => ({
+        entries: () => tasks.entries(),
+        async put(key: string, value: object) {
+          if (++puts === 1) {
+            occupying.resolve();
+            await unblock.promise;
+          }
+          tasks.set(key, value);
+        },
+      }),
+      async close() {},
+    }),
+  } as unknown as Context['storageDomain']);
+  await ctx.plugin(ScheduleService, {});
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  await ctx.plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {});
+  const native = ctx.tools.get('schedule_create')!;
+  const binding: DEntryEmployeeSessionBinding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+    vmId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId,
+    parentNativeSessionId: null,
+    cwd: '/work/fixture',
+    preset: {
+      agentPreset: 'fixture-preset',
+      employeeVersionId: randomUUID(),
+      employeeRevision: 1,
+    },
+  };
+  const messageId = randomUUID();
+  const callId = randomUUID() as ToolExecutionInput['callId'];
+  let discarded = 0;
+  installAccountEmployeeToolGuard(ctx, {
+    admitted: () => new Map([[native.name, native]]),
+    delegationDepthOf: () => 0,
+    current: new AsyncLocalStorage(),
+    lifetime: lifetime.signal,
+    readToolTurn: () => 'schedule',
+    readCurrent: async () => ({ binding, revoked: lifetime.signal }),
+    writes: {
+      async register() {
+        throw Error('Unexpected shell registration');
+      },
+      async registerSchedule(id, _attempt, schedule) {
+        expect(id).toBe(nativeSessionId);
+        expect(schedule).toEqual({
+          source: { kind: 'schedule', messageId, cursor: 3 },
+          callCursor: 9,
+        });
+        queued.resolve();
+        return performance.now() + 100;
+      },
+      async discard() {
+        discarded++;
+      },
+      async finish() {
+        throw Error('Expired native write reported completion');
+      },
+    },
+  });
+  await ctx.serial(scopeTarget(agent, agent), 'agent/created', {
+    agent,
+    source: 'startup',
+  });
+  const record = (event: unknown) =>
+    ctx.emit(
+      scopeTarget(agent.session, agent),
+      'session/event',
+      agent.session,
+      event as SessionEvent,
+    );
+  record({ type: 'turn/start', seq: 2, data: { turn: 1 } });
+  record({
+    type: 'user/message',
+    seq: 3,
+    data: { id: messageId, source: { kind: 'schedule' } },
+  });
+  record({ type: 'assistant/message', seq: 8, data: { turn: 1, step: 1 } });
+  record({
+    type: 'tool/call',
+    seq: 9,
+    data: { turn: 1, step: 1, name: 'schedule_create', callId },
+  });
+  const request = {
+    title: 'Earlier reminder',
+    prompt: 'Earlier reminder',
+    after_seconds: 86_400,
+  };
+  const previous = ctx.schedule.create(nativeSessionId, request);
+  try {
+    await occupying.promise;
+    const mutation = ctx.tools.execute({
+      name: 'schedule_create',
+      agent,
+      callId,
+      arguments: { ...request, title: 'Expired reminder' },
+      signal: lifetime.signal,
+    });
+    await Promise.race([
+      queued.promise,
+      mutation.then((value) => {
+        throw Error(
+          'Native registration did not start: ' + JSON.stringify(value),
+        );
+      }),
+    ]);
+    expect(puts).toBe(1);
+    await wait(110);
+    unblock.resolve();
+    await expect(mutation).resolves.toMatchObject({
+      value: { code: 'internal_error' },
+    });
+  } finally {
+    unblock.resolve();
+    await previous;
+  }
+  expect(discarded).toBe(1);
+  expect(puts).toBe(1);
+  expect(await ctx.schedule.catalog()).toEqual([
+    expect.objectContaining({ id: (await previous).id }),
+  ]);
+});
+
 it.skipIf(!cli)(
   'holds the schedule write receipt through native creation and retains an ambiguous operation',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'] },
   async () => {
-    const binding = {
-      organizationId: randomUUID(),
-      workspaceId: randomUUID(),
-      personId: randomUUID(),
-      vmId: randomUUID(),
-      nativeSessionId: randomUUID(),
+    const nativeSessionId = randomUUID();
+    const schedule = {
+      source: {
+        kind: 'human' as const,
+        messageId: randomUUID(),
+        requestId: randomUUID(),
+        scopeId: randomUUID(),
+        cursor: 3,
+      },
+      callCursor: 12,
     };
     const signal = new AbortController().signal;
-    const registrations = new Map<string, boolean>();
+    const registrations = new Map<string, 'open' | 'joined' | 'unstarted'>();
     const nativeStarted = deferredPromptFact<void>();
     const creation = deferredPromptFact<string>();
     const input = {
       name: 'schedule_create' as const,
-      binding,
-      callId: randomUUID(),
+      nativeSessionId,
+      schedule,
       signal,
       writes: {
-        async register(sessionId: string, id: string) {
-          expect(sessionId).toBe(binding.nativeSessionId);
-          if (registrations.has(id)) throw Error('duplicate native operation');
-          registrations.set(id, false);
+        async registerSchedule(
+          sessionId: string,
+          id: string,
+          source: AccountScheduleWrite,
+        ) {
+          expect(sessionId).toBe(nativeSessionId);
+          expect(source).toEqual(schedule);
+          expect(registrations.has(id)).toBe(false);
+          registrations.set(id, 'open');
+          return performance.now() + 700;
+        },
+        async discard(sessionId: string, id: string) {
+          expect(sessionId).toBe(nativeSessionId);
+          expect(registrations.get(id)).toBe('open');
+          registrations.set(id, 'unstarted');
         },
         async finish(sessionId: string, id: string) {
-          expect(sessionId).toBe(binding.nativeSessionId);
-          expect(registrations.get(id)).toBe(false);
-          registrations.set(id, true);
+          expect(sessionId).toBe(nativeSessionId);
+          expect(registrations.get(id)).toBe('open');
+          registrations.set(id, 'joined');
         },
       },
-      async assertStart(active: AbortSignal) {
+      assertOccurrence() {},
+      async execute(active: AbortSignal) {
         active.throwIfAborted();
-      },
-      async execute() {
         nativeStarted.resolve();
-        return {
-          isError: false as const,
-          content: [],
-          value: { id: await creation.promise },
-        };
+        return { id: await creation.promise };
       },
     };
     const pending = runAccountScheduleMutation(input);
     await nativeStarted.promise;
-    expect([...registrations.values()]).toEqual([false]);
+    expect([...registrations.values()]).toEqual(['open']);
     const scheduleId = 'schedule-' + randomUUID();
     creation.resolve(scheduleId);
-    await expect(pending).resolves.toMatchObject({ value: { id: scheduleId } });
-    expect([...registrations.values()]).toEqual([true]);
+    await expect(pending).resolves.toEqual({ id: scheduleId });
+    expect([...registrations.values()]).toEqual(['joined']);
 
     await expect(
       runAccountScheduleMutation({
         ...input,
-        callId: randomUUID(),
-        async assertStart() {
+        assertOccurrence() {
           throw Error('revoked before scheduler start');
         },
         async execute() {
@@ -111,19 +292,23 @@ it.skipIf(!cli)(
         },
       }),
     ).rejects.toThrow('revoked before scheduler start');
-    expect([...registrations.values()]).toEqual([true]);
+    expect([...registrations.values()]).toEqual(['joined']);
 
     const stopping = new AbortController();
     await expect(
       runAccountScheduleMutation({
         ...input,
-        callId: randomUUID(),
         signal: stopping.signal,
         writes: {
           ...input.writes,
-          async register(sessionId, id) {
-            await input.writes.register(sessionId, id);
+          async registerSchedule(sessionId, id, source) {
+            const deadline = await input.writes.registerSchedule(
+              sessionId,
+              id,
+              source,
+            );
             stopping.abort(Error('revoked at registration ACK'));
+            return deadline;
           },
         },
         async execute() {
@@ -131,47 +316,81 @@ it.skipIf(!cli)(
         },
       }),
     ).rejects.toThrow('revoked at registration ACK');
-    expect([...registrations.values()]).toEqual([true, true]);
+    expect([...registrations.values()]).toEqual(['joined', 'unstarted']);
 
     let starts = 0;
-    const ambiguous = {
-      ...input,
-      callId: randomUUID(),
-      async execute() {
-        starts++;
-        throw Error('native creation result lost');
-      },
-    };
-    await expect(runAccountScheduleMutation(ambiguous)).rejects.toThrow(
-      'native creation result lost',
-    );
-    await expect(runAccountScheduleMutation(ambiguous)).rejects.toThrow(
-      'duplicate native operation',
-    );
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        async execute(active) {
+          active.throwIfAborted();
+          starts++;
+          throw Error('native creation result lost');
+        },
+      }),
+    ).rejects.toThrow('native creation result lost');
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        writes: {
+          ...input.writes,
+          async registerSchedule(sessionId, id, source) {
+            await input.writes.registerSchedule(sessionId, id, source);
+            throw Error('registration ACK lost after commit');
+          },
+        },
+        async execute() {
+          throw Error('native creation started after ACK loss');
+        },
+      }),
+    ).rejects.toThrow('registration ACK lost after commit');
     expect(starts).toBe(1);
-    expect([...registrations.values()]).toEqual([true, true, false]);
+    expect([...registrations.values()]).toEqual([
+      'joined',
+      'unstarted',
+      'open',
+      'unstarted',
+    ]);
+
+    let queued = false;
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        writes: {
+          ...input.writes,
+          async registerSchedule(sessionId, id, source) {
+            await input.writes.registerSchedule(sessionId, id, source);
+            return performance.now() + 100;
+          },
+        },
+        async execute(active) {
+          queued = true;
+          await wait(110);
+          active.throwIfAborted();
+          throw Error('native put incorrectly allowed after expiry');
+        },
+      }),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+    expect(queued).toBe(true);
+    expect([...registrations.values()].at(-1)).toBe('unstarted');
 
     const committedId = 'schedule-' + randomUUID();
     await expect(
       runAccountScheduleMutation({
         ...input,
-        callId: randomUUID(),
         writes: {
           ...input.writes,
           async finish() {
             throw Error('completion ACK lost');
           },
         },
-        async execute() {
-          return {
-            isError: false as const,
-            content: [],
-            value: { id: committedId },
-          };
+        async execute(active) {
+          active.throwIfAborted();
+          return { id: committedId };
         },
       }),
-    ).resolves.toMatchObject({ value: { id: committedId } });
-    expect([...registrations.values()]).toEqual([true, true, false, false]);
+    ).resolves.toEqual({ id: committedId });
+    expect([...registrations.values()].at(-1)).toBe('open');
   },
 );
 

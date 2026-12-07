@@ -285,6 +285,7 @@ export function createAccountHostReverseService(
         const finishing =
           body.command === 'finish-a2-write' ||
           body.command === 'finish-ant-collab' ||
+          body.command === 'discard-tool-a2-write' ||
           body.command === 'discard-terminal-a2-write' ||
           body.command === 'finish-attachment' ||
           body.command === 'record-goal-mutation';

@@ -29,6 +29,7 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
+import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
@@ -54,6 +55,7 @@ import {
   type VocationalRegistration,
 } from './account-capabilities/registry.js';
 import type { ReadAccountToolLease } from './account-capabilities/team-lease.js';
+import type { AccountScheduleWrite } from './account-host/wire.js';
 import {
   accountDisclosurePolicy,
   projectedBrandRequests,
@@ -340,41 +342,25 @@ type AccountEmployeeWriteObservation = Readonly<{
     operationId: string,
     signal: AbortSignal,
   ): Promise<void>;
+  registerSchedule?(
+    nativeSessionId: string,
+    operationId: string,
+    schedule: AccountScheduleWrite,
+    signal: AbortSignal,
+  ): Promise<number>;
+  discard?(nativeSessionId: string, operationId: string): Promise<void>;
   finish(nativeSessionId: string, operationId: string): Promise<void>;
 }>;
 
-type ScheduleMutation =
-  'schedule_create' | 'schedule_update' | 'schedule_delete';
-type ScheduleWriteBinding = Pick<
-  DEntryEmployeeSessionBinding,
-  'organizationId' | 'workspaceId' | 'personId' | 'vmId' | 'nativeSessionId'
->;
+const scheduleMutations = [
+  'schedule_create',
+  'schedule_update',
+  'schedule_delete',
+] as const;
+type ScheduleMutation = (typeof scheduleMutations)[number];
 
 function isScheduleMutation(name: string): name is ScheduleMutation {
-  return (
-    name === 'schedule_create' ||
-    name === 'schedule_update' ||
-    name === 'schedule_delete'
-  );
-}
-
-function scheduleWriteId(binding: ScheduleWriteBinding, callId: string) {
-  const { organizationId, workspaceId, personId, vmId, nativeSessionId } =
-    binding;
-  const hash = createHash('sha256')
-    .update(
-      JSON.stringify([
-        'native-schedule',
-        organizationId,
-        workspaceId,
-        personId,
-        vmId,
-        nativeSessionId,
-        callId,
-      ]),
-    )
-    .digest('hex');
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+  return scheduleMutations.some((mutation) => mutation === name);
 }
 
 const nativeScheduleRejections = new Set([
@@ -389,11 +375,10 @@ const nativeScheduleRejections = new Set([
 ]);
 
 function committedScheduleId(
-  result: ToolExecutionResult,
+  value: unknown,
   name: ScheduleMutation,
   expected: string | undefined,
 ) {
-  const value = result.isError ? undefined : result.value;
   if (
     value &&
     typeof value === 'object' &&
@@ -405,42 +390,71 @@ function committedScheduleId(
     return value.id;
 }
 
-/** A2 owns the write across the native scheduler's FIFO and durable put.
- * A lost reply or an unclassified native result leaves the operation open. */
+/** The stock scheduler calls the supplied signal at its persistence boundary,
+ * after any FIFO and storage waits. This per-call signal reaches it from
+ * inside the registered tool body, after the registry fuses cancellation. */
 export async function runAccountScheduleMutation(input: {
   name: ScheduleMutation;
-  binding: ScheduleWriteBinding;
-  callId: string;
+  nativeSessionId: string;
+  schedule: AccountScheduleWrite;
   expectedScheduleId?: string | undefined;
-  writes: AccountEmployeeWriteObservation;
+  writes: Required<
+    Pick<
+      AccountEmployeeWriteObservation,
+      'registerSchedule' | 'discard' | 'finish'
+    >
+  >;
   signal: AbortSignal;
-  assertStart(signal: AbortSignal): Promise<void>;
-  execute(): Promise<ToolExecutionResult>;
+  assertOccurrence(): void;
+  execute(signal: AbortSignal): Promise<unknown>;
 }) {
-  const { binding, writes, signal } = input;
-  const { nativeSessionId } = binding;
-  const operationId = scheduleWriteId(binding, input.callId);
-  // A frozen read can wait for outstanding writes to settle. Perform it
-  // before registering our write. Registration then checks the live A2
-  // scope and orders against freeze under the canonical locks.
-  await input.assertStart(signal);
+  const { nativeSessionId, schedule, writes, signal } = input;
+  const operationId = randomUUID();
+  const discard = () =>
+    writes.discard(nativeSessionId, operationId).catch(() => {
+      console.warn(
+        '[d-entry-a2] unstarted schedule receipt delivery unconfirmed',
+      );
+    });
+  input.assertOccurrence();
   signal.throwIfAborted();
-  await writes.register(nativeSessionId, operationId, signal);
+  let reachedWrite = false;
+  let value: unknown;
   try {
+    const deadline = await writes.registerSchedule(
+      nativeSessionId,
+      operationId,
+      schedule,
+      signal,
+    );
     signal.throwIfAborted();
+    const guarded = AbortSignal.any([signal]);
+    const assertStart = () => {
+      signal.throwIfAborted();
+      input.assertOccurrence();
+      if (!Number.isFinite(deadline) || performance.now() >= deadline)
+        throw Error(unavailable);
+    };
+    assertStart();
+    Object.defineProperty(guarded, 'throwIfAborted', {
+      value() {
+        assertStart();
+        reachedWrite = true;
+      },
+    });
+    value = await input.execute(guarded);
   } catch (error) {
-    await writes.finish(nativeSessionId, operationId);
+    if (!reachedWrite) await discard();
     throw error;
   }
-  const result = await input.execute();
-  const value = result.isError ? undefined : result.value;
-  if (committedScheduleId(result, input.name, input.expectedScheduleId)) {
-    // Preserve the canonical result for the native journal if the Host
-    // settlement ACK is lost. The write transport retries that receipt.
-    // An open registration remains in custody until it can be reconciled.
+  if (committedScheduleId(value, input.name, input.expectedScheduleId)) {
+    // The native result carries the schedule ID into the durable journal.
+    // A lost settlement ACK is retried without changing that tool result.
     await writes.finish(nativeSessionId, operationId).catch(() => {
       console.warn('[d-entry-a2] schedule write receipt delivery unconfirmed');
     });
+  } else if (!reachedWrite) {
+    await discard();
   } else if (
     value &&
     typeof value === 'object' &&
@@ -450,7 +464,170 @@ export async function runAccountScheduleMutation(input: {
   ) {
     await writes.finish(nativeSessionId, operationId);
   }
-  return result;
+  return value;
+}
+
+function installAccountScheduleToolAuthority(
+  ctx: Context,
+  admitted: () => ReadonlyMap<string, ToolDefinition>,
+  writes: Required<
+    Pick<
+      AccountEmployeeWriteObservation,
+      'registerSchedule' | 'discard' | 'finish'
+    >
+  >,
+  readToolTurn: ((sessionId: string) => AccountToolTurn) | undefined,
+) {
+  const definitions = new WeakMap<Agent, Map<string, ToolDefinition>>();
+  const turns = new WeakMap<
+    Agent['session'],
+    {
+      turn: number;
+      start: number;
+      source?: AccountScheduleWrite['source'];
+      mixed: boolean;
+      assistantStep?: number;
+      calls: Map<string, number | null>;
+    }
+  >();
+  ctx.on(
+    'session/event',
+    (session, event) => {
+      if (event.type === 'turn/start') {
+        turns.set(session, {
+          turn: event.data.turn,
+          start: event.seq,
+          mixed: false,
+          calls: new Map(),
+        });
+        return;
+      }
+      const turn = turns.get(session);
+      if (!turn) return;
+      if (event.type === 'turn/end') {
+        turns.delete(session);
+      } else if (event.type === 'user/message') {
+        const { id: messageId, source } = event.data;
+        const input = { messageId, cursor: event.seq };
+        let proof: AccountScheduleWrite['source'] | undefined;
+        if (
+          source.kind === 'user' &&
+          'rpcId' in source &&
+          typeof source.rpcId === 'string' &&
+          source.principal?.kind === 'allrice-d-entry' &&
+          'scopeId' in source.principal &&
+          typeof source.principal.scopeId === 'string'
+        ) {
+          proof = {
+            ...input,
+            kind: 'human',
+            requestId: source.rpcId,
+            scopeId: source.principal.scopeId,
+          };
+        } else if (String(source.kind) === 'schedule') {
+          proof = { ...input, kind: 'schedule' };
+        } else if (source.kind === 'goal') {
+          proof = {
+            ...input,
+            kind: 'goal',
+            goalId: source.goalId,
+            revision: source.revision,
+            round: source.round,
+            turn: turn.turn,
+            turnStart: turn.start,
+          };
+        } else if (
+          ['user', 'agent-message', 'subagent-settled'].includes(source.kind)
+        ) {
+          turn.mixed = true;
+        }
+        if (proof) {
+          if (!turn.source) turn.source = proof;
+          else if (turn.source.kind !== 'schedule' || proof.kind !== 'schedule')
+            turn.mixed = true;
+        }
+      } else if (
+        event.type === 'assistant/message' &&
+        event.data.turn === turn.turn
+      ) {
+        turn.assistantStep = event.data.interrupted
+          ? undefined
+          : event.data.step;
+        turn.calls.clear();
+      } else if (
+        event.type === 'tool/call' &&
+        event.data.turn === turn.turn &&
+        event.data.step === turn.assistantStep &&
+        isScheduleMutation(event.data.name)
+      ) {
+        const { callId } = event.data;
+        turn.calls.set(callId, turn.calls.has(callId) ? null : event.seq);
+      }
+    },
+    { global: true },
+  );
+  ctx.on(
+    'agent/created',
+    ({ agent }) => {
+      if (agent.session.header.parentSession !== undefined) return;
+      const scoped = new Map<string, ToolDefinition>();
+      definitions.set(agent, scoped);
+      for (const name of scheduleMutations) {
+        const native = admitted().get(name);
+        if (!native || ctx.tools.get(name, agent) !== native) continue;
+        const definition: ToolDefinition = {
+          ...native,
+          execute(args, exec) {
+            const turn = turns.get(agent.session);
+            const source = turn?.source;
+            const callCursor = turn?.calls.get(exec.callId);
+            if (
+              !turn ||
+              !source ||
+              callCursor == null ||
+              exec.agent !== agent ||
+              exec.parent !== undefined
+            )
+              throw Error(unavailable);
+            const wanted =
+              args &&
+              typeof args === 'object' &&
+              'id' in args &&
+              typeof args.id === 'string'
+                ? args.id
+                : undefined;
+            return runAccountScheduleMutation({
+              name,
+              nativeSessionId: agent.id,
+              schedule: { source, callCursor },
+              expectedScheduleId: wanted,
+              writes,
+              signal: exec.signal,
+              assertOccurrence() {
+                if (
+                  turns.get(agent.session) !== turn ||
+                  turn.mixed ||
+                  turn.calls.get(exec.callId) !== callCursor ||
+                  readToolTurn?.(agent.id) !== source.kind ||
+                  ctx.agents.get(agent.id) !== agent ||
+                  agent.status !== 'running' ||
+                  admitted().get(name) !== native ||
+                  ctx.tools.get(name, agent) !== definition
+                )
+                  throw Error(unavailable);
+              },
+              execute: (signal) => native.execute(args, { ...exec, signal }),
+            });
+          },
+        };
+        scoped.set(name, definition);
+        agent.ctx.tools.register(definition);
+      }
+      return undefined;
+    },
+    { global: true },
+  );
+  return (agent: Agent, name: string) => definitions.get(agent)?.get(name);
 }
 
 function outputTail(limit: number) {
@@ -577,13 +754,17 @@ export function createAccountShellExecutor(
               "' || exit $?\n" +
               spec.command;
         if (operationId) {
-          await writes!.register(nativeSessionId, operationId, signal);
+          let acknowledged = false;
           try {
+            await writes!.register(nativeSessionId, operationId, signal);
+            acknowledged = true;
             // A2 registration is the current write fence. Check withdrawal
             // after its acknowledgement, just before entering the executor.
             signal.throwIfAborted();
           } catch (error) {
-            await finish?.();
+            if (writes!.discard)
+              await writes!.discard(nativeSessionId, operationId);
+            else if (acknowledged) await finish?.();
             throw error;
           }
         }
@@ -1085,6 +1266,20 @@ export function installAccountEmployeeToolGuard(
     writes?: AccountEmployeeWriteObservation;
   } & AssemblyReads,
 ) {
+  const writes = options?.writes;
+  const scheduleDefinition =
+    options && writes?.registerSchedule && writes.discard
+      ? installAccountScheduleToolAuthority(
+          ctx,
+          options.admitted,
+          {
+            registerSchedule: writes.registerSchedule,
+            discard: writes.discard,
+            finish: writes.finish,
+          },
+          options.readToolTurn,
+        )
+      : undefined;
   // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
   // A generated Goal round has no human Team prompt receipt.
   function goalRound(agent: Agent) {
@@ -1115,7 +1310,9 @@ export function installAccountEmployeeToolGuard(
     const definition = ctx.tools.get(name, agent);
     if (!definition) return null;
     if (
-      options.admitted().get(name) === definition ||
+      (scheduleDefinition && isScheduleMutation(name)
+        ? scheduleDefinition(agent, name) === definition
+        : options.admitted().get(name) === definition) ||
       options.goalDefinition?.(agent, name) === definition ||
       (!goalRound(agent) &&
         options.delegationDepthOf(agent) === 0 &&
@@ -1784,42 +1981,16 @@ export function installAccountEmployeeToolGuard(
       let result: ToolExecutionResult;
       try {
         if (isScheduleMutation(exec.name)) {
-          const writes = options.writes;
+          if (!scheduleDefinition) await assertCurrent(active);
+          result = await dispatch();
+          // Native persistence already owns a committed create. Keep the
+          // canonical result when the next model leg loses its grant.
           if (
-            typeof writes?.register === 'function' &&
-            typeof writes.finish === 'function'
-          ) {
-            const args = exec.arguments;
-            const expectedScheduleId =
-              args &&
-              typeof args === 'object' &&
-              'id' in args &&
-              typeof args.id === 'string'
-                ? args.id
-                : undefined;
-            result = await runAccountScheduleMutation({
-              name: exec.name,
-              binding,
-              callId: exec.callId,
-              expectedScheduleId,
-              writes,
-              signal: active,
-              assertStart: assertCurrent,
-              execute: dispatch,
-            });
-            // This is the result of an authorized, committed native
-            // mutation. Confirmation still takes its own model grant.
-            if (
-              exec.name === 'schedule_create' &&
-              committedScheduleId(result, exec.name, expectedScheduleId)
-            )
-              return result;
-          } else {
-            // A sealed Guest without write receipts keeps its native
-            // handler and qualifies at the final local dispatch seam.
-            await assertCurrent(active);
-            result = await dispatch();
-          }
+            exec.name === 'schedule_create' &&
+            !result.isError &&
+            committedScheduleId(result.value, exec.name, undefined)
+          )
+            return result;
         } else
           result = options.brandMedia?.requiresGrant(exec.name, exec.arguments)
             ? await options.brandMedia.execute(
