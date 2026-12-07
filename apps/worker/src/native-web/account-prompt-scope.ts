@@ -109,6 +109,7 @@ export async function withAccountPromptScope<
     memory: boolean;
     vocational?: boolean;
     allowPreStepCompaction?: boolean;
+    prepareTurn?: boolean;
   }>,
   signal: AbortSignal,
   send: (
@@ -135,6 +136,9 @@ export async function withAccountPromptScope<
         scopeId: issue.scopeId,
         requestId,
         sessionId: issue.root.nativeSessionId,
+        ...(features.prepareTurn !== undefined && {
+          prepareTurn: features.prepareTurn,
+        }),
         ...(features.allowPreStepCompaction && {
           allowPreStepCompaction: true as const,
         }),

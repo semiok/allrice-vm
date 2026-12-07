@@ -68,7 +68,10 @@ import type {
 } from '@deepseek-ai/dsh-attachment';
 import { decodeProductionModelImage } from '../person-vm/production-model-images.js';
 import type { NativeWebLaunch } from './launch.js';
-import type { AccountTurnLocator } from './account-capabilities/turn-context-wire.js';
+import type {
+  AccountTurnCandidate,
+  AccountTurnLocator,
+} from './account-capabilities/turn-context-wire.js';
 import type { GuestSearchRequest } from '../person-vm/production-web-search.js';
 import {
   isNativeActivityProjection,
@@ -286,6 +289,15 @@ export async function openNativeWebOwner(input: {
   account?: true;
   /** Reattach to an already acknowledged account Host without dispatching a job. */
   retainedAccountJob?: true;
+  openManagedCarrier?(
+    adapterId: string,
+    carrier: string,
+    lifetime: AbortSignal,
+  ):
+    | ReturnType<
+        import('./account-capabilities/managed-carrier-wire.js').OpenManagedCarrier
+      >
+    | undefined;
   startupPending?(): boolean;
   recordStartupFailure?(
     failure: NativeWebSetupFailure,
@@ -294,7 +306,7 @@ export async function openNativeWebOwner(input: {
   prepareAccountTurn?(
     locator: AccountTurnLocator,
     signal: AbortSignal,
-  ): Promise<void> | undefined;
+  ): Promise<AccountTurnCandidate | undefined> | undefined;
   beforePrompt?(
     input: {
       binding: PersonVmBinding;
@@ -408,6 +420,9 @@ export async function openNativeWebOwner(input: {
   let installedModelAdapter: string | undefined;
   const writeCarrier = randomUUID();
   let writeCarrierReady = false;
+  let managedStreamCarrier:
+    | import('./account-capabilities/managed-carrier-wire.js').ManagedCarrierOffer
+    | undefined;
   const scheduleWrites = new Map<
     string,
     { pending: boolean; current: boolean; readers: number }
@@ -1507,25 +1522,47 @@ export async function openNativeWebOwner(input: {
     if (first.done || first.value.type !== 'baseline')
       throw new PersonVmError('PROVIDER_FAILED');
     if (input.account && installedModelAdapter) {
-      const joined = await setup(() =>
-        transport.readManagedModelProof(
-          JSON.stringify({
-            adapterId: installedModelAdapter,
-            action: 'open-write-carrier',
-            carrier: writeCarrier,
-          }),
-          signal,
-        ),
+      const offered = input.openManagedCarrier?.(
+        installedModelAdapter,
+        writeCarrier,
+        AbortSignal.any([signal, carrier.signal, jobExited.signal]),
       );
-      if (joined === 'false' || (joined === null && input.retainedAccountJob)) {
-        const error = new NativeAccountWriteCarrierRetired();
-        fenceUnconfirmedAccountWrite(error);
-        await joinUnconfirmedAccountWrite();
+      try {
+        const joined = await setup(() =>
+          transport.readManagedModelProof(
+            JSON.stringify({
+              adapterId: installedModelAdapter,
+              action: 'open-write-carrier',
+              carrier: writeCarrier,
+              ...(offered && { managed: offered.proof }),
+            }),
+            signal,
+          ),
+        );
+        if (offered) {
+          const ack: unknown = joined === null ? null : JSON.parse(joined);
+          if (!offered.confirm(ack))
+            throw new NativeAccountWriteCarrierRetired();
+          if (ack !== true) managedStreamCarrier = offered.proof;
+          writeCarrierReady = true;
+        } else {
+          if (
+            joined === 'false' ||
+            (joined === null && input.retainedAccountJob)
+          )
+            throw new NativeAccountWriteCarrierRetired();
+          if (joined !== null && joined !== 'true')
+            throw new PersonVmError('PROVIDER_FAILED');
+          writeCarrierReady = joined === 'true';
+        }
+      } catch (error) {
+        offered?.close();
+        if (offered || error instanceof NativeAccountWriteCarrierRetired) {
+          fenceUnconfirmedAccountWrite(error);
+          await joinUnconfirmedAccountWrite();
+        }
         throw error;
       }
-      if (joined !== null && joined !== 'true')
-        throw new PersonVmError('PROVIDER_FAILED');
-      writeCarrierReady = joined === 'true';
     }
     stage('final-authority');
     await setup(() => input.scope.assertCurrent());
@@ -1570,6 +1607,7 @@ export async function openNativeWebOwner(input: {
       /** Positive exact managed wait. Transport loss cannot signal job exit. */
       jobExited: jobExited.signal,
       modelAdapterId: installedModelAdapter,
+      ...(managedStreamCarrier && { managedStreamCarrier }),
       profileVerificationOwner,
       nativeInstanceId: job!.jobId,
       /** Connectivity only; never conveys current execution authorization. */
@@ -1627,11 +1665,14 @@ export async function openNativeWebOwner(input: {
         });
       },
       observeAccountPrompt(
-        wanted: Parameters<typeof observeNativePrompt>[1],
+        requested: Parameters<typeof observeNativePrompt>[1] & {
+          prepareTurn?: boolean;
+        },
         caller: AbortSignal,
         memory = false,
         vocational = false,
       ) {
+        const { prepareTurn, ...wanted } = requested;
         const key = accountPromptKey(wanted);
         if (
           !input.account ||
@@ -1664,7 +1705,9 @@ export async function openNativeWebOwner(input: {
           }),
         );
         const preparing =
-          wanted.parentSessionId === undefined && wanted.allowPreStepCompaction
+          wanted.parentSessionId === undefined &&
+          wanted.allowPreStepCompaction &&
+          prepareTurn !== false
             ? input.prepareAccountTurn?.(
                 {
                   sessionId: wanted.sessionId,
@@ -1677,6 +1720,7 @@ export async function openNativeWebOwner(input: {
         if (!preparing) return observation;
         return {
           ...observation,
+          preparation: preparing,
           // A4 awaits readiness before it can mark or send the inbox offer.
           ready: own(
             Promise.all([observation.ready, preparing]).then(() => {}),

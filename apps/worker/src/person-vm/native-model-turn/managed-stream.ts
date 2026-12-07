@@ -1,5 +1,6 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
 import {
@@ -13,9 +14,13 @@ import {
   type PersonVmAdmissionHost,
   type PersonVmBinding,
 } from '@allrice/person-vm';
+import {
+  managedCarrierOffer,
+  type ManagedCarrierOffer,
+  type OpenManagedCarrier,
+} from '../../native-web/account-capabilities/managed-carrier-wire.js';
 
 const managedSelectionHeader = 'x-allrice-managed-model-selection';
-export const managedStreamProofHeader = 'x-allrice-managed-stream-proof';
 const selectionLimit = 1536;
 const referenceHeader = 'x-allrice-model-call-reference';
 const recipientHeader = 'x-allrice-model-call-recipient';
@@ -66,7 +71,62 @@ const denied = () => new EgressError('DENIED');
 /** One registry belongs to one attached Worker. The sealed Guest receives
  * only a locator and proves its actual native invocation independently. */
 export function createManagedStream(lifetime: AbortSignal) {
-  const offer = randomBytes(32).toString('base64url');
+  const worker = randomUUID();
+  const schema = managedCarrierOffer(z);
+  type Carrier = {
+    proof: ManagedCarrierOffer;
+    retired: AbortSignal;
+    close(): void;
+  };
+  const pending = new Map<string, Carrier>();
+  const carriers = new Map<string, Carrier>();
+  const openCarrier: OpenManagedCarrier = (target, authority) => {
+    lifetime.throwIfAborted();
+    authority.throwIfAborted();
+    const vm = target.host.vmId;
+    pending.get(vm)?.close();
+    const proof = schema.parse({
+      ...target,
+      version: 2,
+      worker,
+      offer: randomBytes(32).toString('base64url'),
+    });
+    const stopped = new AbortController();
+    const retired = AbortSignal.any([lifetime, authority, stopped.signal]);
+    const owned = {
+      proof,
+      retired,
+      close() {
+        stopped.abort();
+      },
+    };
+    pending.set(vm, owned);
+    retired.addEventListener(
+      'abort',
+      () => {
+        if (pending.get(vm) === owned) pending.delete(vm);
+        if (carriers.get(vm) === owned) carriers.delete(vm);
+      },
+      { once: true },
+    );
+    return {
+      proof,
+      confirm(ack) {
+        if (
+          retired.aborted ||
+          pending.get(vm) !== owned ||
+          (ack !== true && !isDeepStrictEqual(ack, proof))
+        )
+          return false;
+        pending.delete(vm);
+        carriers.get(vm)?.close();
+        if (ack === true) owned.close();
+        else carriers.set(vm, owned);
+        return true;
+      },
+      close: owned.close,
+    };
+  };
   const handles = new Map<
     string,
     {
@@ -77,7 +137,7 @@ export function createManagedStream(lifetime: AbortSignal) {
     }
   >();
   return {
-    offer,
+    openCarrier,
     async resolve(
       request: IncomingMessage,
       binding: PersonVmBinding,
@@ -112,8 +172,13 @@ export function createManagedStream(lifetime: AbortSignal) {
       } catch {
         throw denied();
       }
+      const carrier = carriers.get(binding.vmId);
       if (
-        !sameManagedRecipient(selection.offer, offer) ||
+        !carrier ||
+        carrier.retired.aborted ||
+        !sameVmBinding(carrier.proof.host, binding) ||
+        selection.adapterId !== carrier.proof.adapterId ||
+        !sameManagedRecipient(selection.offer, carrier.proof.offer) ||
         !exactBytes(selection.recipient) ||
         selection.locator.sessionId !== selection.sessionId
       )
@@ -123,6 +188,7 @@ export function createManagedStream(lifetime: AbortSignal) {
         lifetime.throwIfAborted();
         signal.throwIfAborted();
         stream.lifetime.throwIfAborted();
+        carrier.retired.throwIfAborted();
         if (!sameVmBinding(stream.call.vm, binding)) throw denied();
         const handle = randomBytes(32).toString('base64url');
         const expires = performance.now() + 30_000;
@@ -131,11 +197,13 @@ export function createManagedStream(lifetime: AbortSignal) {
           signal.removeEventListener('abort', forget);
           stream.lifetime.removeEventListener('abort', forget);
           lifetime.removeEventListener('abort', forget);
+          carrier.retired.removeEventListener('abort', forget);
         };
         handles.set(handle, { request, signal, stream, expires });
         signal.addEventListener('abort', forget, { once: true });
         stream.lifetime.addEventListener('abort', forget, { once: true });
         lifetime.addEventListener('abort', forget, { once: true });
+        carrier.retired.addEventListener('abort', forget, { once: true });
         return {
           call: stream.call,
           consume(actual: IncomingMessage, service: AbortSignal) {
@@ -146,6 +214,7 @@ export function createManagedStream(lifetime: AbortSignal) {
             lifetime.throwIfAborted();
             service.throwIfAborted();
             owned.stream.lifetime.throwIfAborted();
+            carrier.retired.throwIfAborted();
             if (performance.now() >= owned.expires) throw denied();
             return { prepare: owned.stream.prepare, wake: owned.stream.wake };
           },

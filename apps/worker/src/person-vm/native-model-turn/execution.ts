@@ -112,7 +112,6 @@ import {
 import { createTurnSearchServices } from './search.js';
 import {
   createManagedStream,
-  managedStreamProofHeader,
   type ManagedStreamSelection,
   type PreparedManagedStream,
   type ResolveManagedStream,
@@ -409,7 +408,14 @@ export function createProductionNativeModelExecution(
         const routing = input.scoped;
         return {
           ...access,
-          ...(managedStream && { managedStream: true as const }),
+          ...(managedStream && {
+            managedStream: true as const,
+            openManagedStreamCarrier: (target, lifetime) => {
+              if (!sameVmBinding(binding, target.host))
+                throw new PersonVmError('AUTHORIZATION_DENIED');
+              return managedStream.openCarrier(target, lifetime);
+            },
+          }),
           ...(scoped ? { scoped } : {}),
           ...(routing?.accountModelSelection && {
             accountModelSelection: {
@@ -2798,9 +2804,6 @@ export function createProductionNativeModelExecution(
                     response.writeHead(200, {
                       'content-type': 'application/json',
                       'cache-control': 'no-store',
-                      ...(managedStream && {
-                        [managedStreamProofHeader]: managedStream.offer,
-                      }),
                     });
                     response.end(JSON.stringify({ reference }));
                   } catch (error) {

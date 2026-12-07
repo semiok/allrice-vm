@@ -409,4 +409,9 @@ export function observeNativePrompt(
   };
 }
 
-export type NativePromptObservation = ReturnType<typeof observeNativePrompt>;
+export type NativePromptObservation = ReturnType<typeof observeNativePrompt> & {
+  preparation?: Promise<
+    | import('./account-capabilities/turn-context-wire.js').AccountTurnCandidate
+    | undefined
+  >;
+};

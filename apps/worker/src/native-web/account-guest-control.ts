@@ -74,6 +74,10 @@ import {
   type NativeHumanOrigin,
 } from './account-capabilities/guest-control.js';
 import {
+  managedCarrierOffer,
+  type ManagedCarrierOffer,
+} from './account-capabilities/managed-carrier-wire.js';
+import {
   accountModelReadTimeoutMs,
   accountSelectedModelReceipt,
   type AccountSelectedModel as AccountModel,
@@ -97,8 +101,10 @@ import {
 } from './account-capabilities/team-lease.js';
 import { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import {
+  accountDiscardTurnPreparation,
   accountStageTurnPreparation,
   accountTurnPreparationCapability,
+  accountTurnPreparationV2,
   accountTurnPreparationWire,
 } from './account-capabilities/turn-context-wire.js';
 import { accountToolLeaseRootSchema } from './account-capabilities/team-lease-wire.js';
@@ -321,6 +327,8 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
+  const carrierOffer = managedCarrierOffer(z);
+  let managedCarrier: ManagedCarrierOffer | undefined;
   let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
   const delegationFence = createAccountDelegationToolFence();
   const turnReader =
@@ -343,6 +351,14 @@ export async function apply(ctx: Context, config: Configuration) {
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         assertNativeEmployeeAgent(ctx, agent, binding);
       },
+      assertCarrier(candidate) {
+        if (
+          'authority' in candidate &&
+          !isDeepStrictEqual(candidate.authority.carrier, managedCarrier)
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      },
+      watchBinding: (binding) => toolLeaseObserver.watch?.(binding),
       readPrep: (id, signal, model) =>
         turnReader.readPrep(id, signal, Boolean(config.brandMedia), model),
       readDispatch: turnReader.readDispatch,
@@ -784,14 +800,31 @@ export async function apply(ctx: Context, config: Configuration) {
     requestId: z.string().min(1).max(256),
     teamReturn: teamReturnProof.optional(),
   });
-  const { candidate: turnPreparationCandidate } = accountTurnPreparationWire(z);
+  const { candidate: turnPreparationCandidate, locator: turnLocator } =
+    accountTurnPreparationWire(z);
   const commands = {
     ...(turnContext && {
       [accountStageTurnPreparation](input: unknown, signal: AbortSignal) {
         const candidate = turnPreparationCandidate.parse(input);
+        if (managedCarrier && !('authority' in candidate))
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        if ('authority' in candidate) {
+          if (
+            !managedCarrier ||
+            !isDeepStrictEqual(candidate.authority.carrier, managedCarrier) ||
+            (candidate.authority.route === null) !==
+              (candidate.preparation.modelRoute === null)
+          )
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
         const { sessionId, scopeId } = candidate.locator;
         const agent = ctx.agents.get(sessionId as SessionId);
         return { scopeId, staged: turnContext.stage(agent, candidate, signal) };
+      },
+      [accountDiscardTurnPreparation](input: unknown, signal: AbortSignal) {
+        signal.throwIfAborted();
+        turnContext.drop(turnLocator.parse(input));
+        return null;
       },
     }),
     'prepare-delegated-tool-prompt': (input: unknown, signal: AbortSignal) => {
@@ -810,7 +843,11 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     prove: async () => ({
       host,
-      ...(turnContext && { turnPreparation: accountTurnPreparationCapability }),
+      ...(turnContext && {
+        turnPreparation: managedCarrier
+          ? accountTurnPreparationV2
+          : accountTurnPreparationCapability,
+      }),
       ...(config.modelSelection && { modelSyncLive: true }),
       ...(config.modelSelection &&
         config.openAiSolHigh && {
@@ -1578,9 +1615,21 @@ export async function apply(ctx: Context, config: Configuration) {
     subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
     ...(turnContext && {
+      acceptManagedCarrier(value: unknown) {
+        if (value === undefined) {
+          managedCarrier = undefined;
+          return;
+        }
+        const next = carrierOffer.parse(value);
+        if (!isDeepStrictEqual(next.host, host))
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        managedCarrier = next;
+        return next;
+      },
       withTurnPrep: turnContext.withPrep,
       withTurnDispatch: turnContext.withDispatch,
       readTurnPreparationReceipt: turnContext.receipt,
+      takeManagedTurnReceipt: turnContext.takeManagedReceipt,
     }),
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (

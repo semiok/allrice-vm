@@ -8,6 +8,7 @@ import {
   type AccountTurnBindingPending,
   type AccountTurnCandidate,
   type AccountTurnDispatch,
+  type AccountTurnLocator,
   type AccountTurnNativeReceipt,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
@@ -29,6 +30,12 @@ type Preparation = Turn & {
 type Dispatch = Turn & { configuring: boolean };
 type LegacyBinding = { binding: Binding; supportsTurnContext?: true };
 type NativeInput = Pick<UserMessage, 'id' | 'source'>;
+type Step = { turn: number; step: number };
+type InvokedModel = {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+};
 type ClaimedPreparation = {
   candidate: AccountTurnCandidate;
   messageId: string;
@@ -36,6 +43,7 @@ type ClaimedPreparation = {
   entered?: true;
   dispatched?: 'push' | 'pull';
   receipt?: AccountTurnNativeReceipt;
+  step?: Step;
 };
 type Claim = {
   session: Agent['session'];
@@ -64,6 +72,8 @@ export function createGuestTurnContext(input: {
   lifetime: AbortSignal;
   eligible(agent: Agent): boolean;
   assertBinding(agent: Agent, binding: Binding): void;
+  assertCarrier?(candidate: AccountTurnCandidate): void;
+  watchBinding?(binding: Binding): void;
   modelSelection?: boolean;
   readPrep(
     id: string,
@@ -131,6 +141,20 @@ export function createGuestTurnContext(input: {
     return input.modelSelection === true && wantsModel !== false;
   }
 
+  function canUsePreparation(
+    prepared: ClaimedPreparation,
+    wantsModel?: boolean,
+  ) {
+    if ('authority' in prepared.candidate) {
+      input.assertCarrier?.(prepared.candidate);
+      return (
+        !needsCurrentModel(wantsModel) ||
+        !!prepared.candidate.preparation.modelRoute
+      );
+    }
+    return !needsCurrentModel(wantsModel) && !prepared.dispatched;
+  }
+
   function assertTurn(turn: Turn) {
     turn.active.throwIfAborted();
     if (turn.session !== turn.agent.session)
@@ -150,6 +174,7 @@ export function createGuestTurnContext(input: {
   function assertPushed(turn: Turn, pushed?: ClaimedPreparation) {
     if (pushed && currentClaim(turn.agent)?.preparation !== pushed)
       throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    if (pushed) input.assertCarrier?.(pushed.candidate);
   }
 
   function begin(agent: Agent, caller: AbortSignal, owner?: AbortSignal): Turn {
@@ -203,6 +228,14 @@ export function createGuestTurnContext(input: {
         candidate,
       });
       return true;
+    },
+    drop(locator: AccountTurnLocator) {
+      const pending = staged.get(locator.sessionId)?.candidate;
+      if (
+        pending?.locator.scopeId === locator.scopeId &&
+        pending.locator.requestId === locator.requestId
+      )
+        staged.delete(locator.sessionId);
     },
     claim(agent: Agent, message: NativeInput, turn: number) {
       const prior = currentClaim(agent);
@@ -281,6 +314,45 @@ export function createGuestTurnContext(input: {
         return prep.receipt;
       }
     },
+    takeManagedReceipt(
+      agent: Agent,
+      caller: AbortSignal | undefined,
+      position: Step | undefined,
+      model: InvokedModel,
+    ) {
+      const prepared = currentClaim(agent)?.preparation;
+      if (
+        !prepared ||
+        !('authority' in prepared.candidate) ||
+        !input.eligible(agent)
+      )
+        return;
+      const { receipt, step } = prepared;
+      const selected = prepared.candidate.preparation.modelRoute;
+      input.assertCarrier?.(prepared.candidate);
+      if (
+        !receipt ||
+        !caller ||
+        !position ||
+        prepared.caller !== caller ||
+        caller.aborted ||
+        input.lifetime.aborted ||
+        !step ||
+        step.turn !== position.turn ||
+        step.step !== position.step ||
+        (selected &&
+          (selected.provider !== model.provider ||
+            selected.model !== model.model ||
+            selected.reasoningEffort !== model.reasoningEffort))
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      input.assertBinding(
+        agent,
+        prepared.candidate.preparation.sessionBinding.binding,
+      );
+      delete prepared.step;
+      return receipt;
+    },
     discard(agent: Agent, message: NativeInput) {
       const pending = stagedFor(agent);
       if (pending && matchesOccurrence(pending, message))
@@ -309,8 +381,7 @@ export function createGuestTurnContext(input: {
       const candidate = currentClaim(agent)?.preparation;
       const pushed =
         candidate &&
-        !needsCurrentModel(wantsModel) &&
-        !candidate.dispatched &&
+        canUsePreparation(candidate, wantsModel) &&
         (!candidate.caller || candidate.caller === turn.caller)
           ? candidate
           : undefined;
@@ -334,6 +405,8 @@ export function createGuestTurnContext(input: {
         legacyTurns.set(signal, { agent, session: turn.session });
       }
       input.assertBinding(agent, binding);
+      if (pushed && 'authority' in pushed.candidate)
+        input.watchBinding?.(binding);
       prep.set(context, {
         ...turn,
         binding,
@@ -377,6 +450,7 @@ export function createGuestTurnContext(input: {
       finish: (config: T, model?: ModelRoute) => R | Promise<R>,
       owner?: AbortSignal,
       wantsModel?: boolean,
+      position?: Step,
     ) {
       if (!input.eligible(agent)) return finish(await configure());
       const turn = { ...begin(agent, signal, owner), configuring: true };
@@ -393,8 +467,7 @@ export function createGuestTurnContext(input: {
       const pushed =
         prepared?.caller === signal &&
         prepared.entered &&
-        !prepared.dispatched &&
-        !needsCurrentModel(wantsModel) &&
+        canUsePreparation(prepared, wantsModel) &&
         input.eligible(agent)
           ? prepared
           : undefined;
@@ -416,6 +489,11 @@ export function createGuestTurnContext(input: {
       assertTurn(turn);
       assertPushed(turn, pushed);
       input.assertBinding(agent, binding);
+      if (pushed && 'authority' in pushed.candidate) {
+        if (!position || position.turn !== currentClaim(agent)?.turn)
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        pushed.step = position;
+      }
       return result;
     },
     finishesDispatchBinding(agent: Agent, caller: AbortSignal) {

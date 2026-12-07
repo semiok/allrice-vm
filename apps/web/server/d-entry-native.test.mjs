@@ -417,6 +417,8 @@ it.for([
         upstream.on('message', notice);
         peer.send(revocation);
         await seen.promise;
+        release.resolve();
+        await done;
       }
     } else {
       await firstReply;

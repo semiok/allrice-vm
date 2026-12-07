@@ -23,8 +23,10 @@ import {
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountModelSelectionEnabled,
+  readAccountModelForRoot,
   readAccountModelForGuest,
 } from '../account-model-selection.js';
+import type { ManagedCarrierOffer } from '../account-capabilities/managed-carrier-wire.js';
 import {
   accountTurnBindingPending,
   type AccountTurnCandidate,
@@ -54,30 +56,38 @@ export async function pushAccountTurnPreparation(input: {
   jobId: string;
   locator: AccountTurnLocator;
   caller: AbortSignal;
+  carrier?: ManagedCarrierOffer;
   stage(
     candidate: AccountTurnCandidate,
     active: AbortSignal,
     beforeSend: () => void,
   ): Promise<void>;
 }) {
-  const { entry, jobId, locator, caller } = input;
+  const { entry, jobId, locator, caller, carrier } = input;
   const { host, adapter } = entry;
+  const selectable = accountModelSelectionEnabled(adapter, locator.sessionId);
   if (
     !UuidSchema.safeParse(locator.scopeId).success ||
-    accountModelSelectionEnabled(adapter, locator.sessionId)
+    (selectable && !carrier)
   )
     return;
   let sent = false;
   let staging: Promise<void> | undefined;
   using lifetime = createLinkedAbortSignal([caller, entry.stop.signal]);
   const signal = lifetime.signal;
+  using optional = createLinkedAbortSignal([signal]);
+  const catalogRead = optionalProjection(
+    optional.signal,
+    performance.now() + optionalTurnProjectionMs,
+    async (checking) => prepareAccountGuestVocationalRead(adapter, checking),
+  );
+  let catalog: Awaited<typeof catalogRead> = projectionUnavailable;
+  void catalogRead.then(
+    (result) => (catalog = result),
+    () => {},
+  );
   try {
-    const catalog = await optionalProjection(
-      signal,
-      performance.now() + optionalTurnProjectionMs,
-      async (checking) => prepareAccountGuestVocationalRead(adapter, checking),
-    );
-    await withDEntryAccountReadPublication(
+    return await withDEntryAccountReadPublication(
       getDatabase(),
       signal,
       async (tx, publication) => {
@@ -150,9 +160,14 @@ export async function pushAccountTurnPreparation(input: {
         )
           return;
         const brandMediaGrant = await readGuestBrandMediaGrant(tx, binding);
+        const route = selectable
+          ? await readAccountModelForRoot(binding, adapter, tx, true)
+          : null;
+        if (selectable && !route) throw denied();
+        const readVocational = carrier ? catalog : await catalogRead;
         const vocational = brandMediaGrant?.aiRoot
           ? []
-          : catalog === projectionUnavailable
+          : readVocational === projectionUnavailable
             ? undefined
             : await readAccountGuestVocational(
                 {
@@ -160,7 +175,7 @@ export async function pushAccountTurnPreparation(input: {
                   adapter,
                   requestId: context.requestId,
                   signal: active,
-                  readVocational: catalog,
+                  readVocational,
                 },
                 tx,
               );
@@ -168,24 +183,39 @@ export async function pushAccountTurnPreparation(input: {
           tx,
           context,
         );
-        const candidate: AccountTurnCandidate = {
-          locator,
-          preparation: {
-            sessionBinding: {
-              binding: { ...binding, parentNativeSessionId: null },
-              peerEmployeeIds: [],
-              vocational,
-            },
-            modelRoute: null,
-            brandMediaGrant,
+        const preparation = {
+          sessionBinding: {
+            binding: { ...binding, parentNativeSessionId: null },
+            peerEmployeeIds: [],
+            vocational,
           },
+          brandMediaGrant,
         };
+        const candidate: AccountTurnCandidate = carrier
+          ? {
+              locator,
+              preparation: {
+                ...preparation,
+                modelRoute: route?.selected ?? null,
+              },
+              authority: {
+                carrier,
+                taskId: task.id,
+                loginSessionId: task.login_session_id,
+                route: route && {
+                  connectionId: route.connectionId,
+                  pickerRevision: route.pickerRevision,
+                },
+              },
+            }
+          : { locator, preparation: { ...preparation, modelRoute: null } };
         await (staging = input.stage(candidate, active, () => {
           if (performance.now() >= loginDeadline) throw denied();
           publication.publish(() => {
             sent = true;
           });
         }));
+        return candidate;
       },
     );
   } catch (error) {

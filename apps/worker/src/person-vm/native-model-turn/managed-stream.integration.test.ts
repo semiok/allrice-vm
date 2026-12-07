@@ -71,37 +71,36 @@ const selection = (offer: string): ManagedStreamSelection => ({
 const encode = (value: ManagedStreamSelection) =>
   Buffer.from(JSON.stringify(value)).toString('base64url');
 
-it('negotiates with the proven Worker and discards replies from an old carrier', async () => {
-  const url = new URL(
-    '../../../dsh/allrice-native-web-owner.mjs',
-    import.meta.url,
+function openCarrier(
+  registry: ReturnType<typeof createManagedStream>,
+  binding: ModelCallBinding['vm'],
+  signal: AbortSignal,
+) {
+  return registry.openCarrier(
+    {
+      adapterId: 'a'.repeat(64),
+      carrier: randomUUID(),
+      host: { ...binding, generation: randomUUID() },
+      jobId: randomUUID(),
+    },
+    signal,
   );
-  const { createManagedStreamNegotiation } = (await import(url.href)) as {
-    createManagedStreamNegotiation(): {
-      readonly offer: string | undefined;
-      open(carrier: string): void;
-      confirm(carrier: string, reference: string, proof: string | null): void;
-    };
-  };
-  const peer = createManagedStreamNegotiation();
-  const original = randomUUID();
-  const takeover = randomUUID();
-  const firstOffer = token();
-  const nextOffer = token();
-  peer.open(original);
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(original, token(), null); // A Worker running the old protocol.
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(original, token(), firstOffer);
-  expect(peer.offer).toBe(firstOffer);
-  peer.open(original);
-  expect(peer.offer).toBe(firstOffer);
-  peer.open(takeover);
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(original, token(), firstOffer);
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(takeover, token(), nextOffer);
-  expect(peer.offer).toBe(nextOffer);
+}
+
+it('accepts only an exact v2 acknowledgement or a positive legacy acknowledgement', () => {
+  const signal = new AbortController().signal;
+  const registry = createManagedStream(signal);
+  const vm = modelBinding().vm;
+  const first = openCarrier(registry, vm, signal);
+  const next = openCarrier(registry, vm, signal);
+  expect(first.confirm(first.proof)).toBe(false);
+  expect(next.confirm(false)).toBe(false);
+  expect(next.confirm(null)).toBe(false);
+  expect(next.confirm({ ...next.proof, worker: randomUUID() })).toBe(false);
+  expect(next.confirm(next.proof)).toBe(true);
+  expect(next.confirm(next.proof)).toBe(false);
+  const legacy = openCarrier(registry, vm, signal);
+  expect(legacy.confirm(true)).toBe(true);
 });
 
 it('consumes a handle only for the exact request, service signal and incarnation', async () => {
@@ -112,12 +111,14 @@ it('consumes a handle only for the exact request, service signal and incarnation
     const registry = createManagedStream(owner.signal);
     const other = createManagedStream(owner.signal);
     const call = modelBinding();
+    const carrier = openCarrier(registry, call.vm, owner.signal);
+    expect(carrier.confirm(carrier.proof)).toBe(true);
     const request = Object.assign(new IncomingMessage(new Socket()), {
       method: 'POST',
       url: '/v1/stream',
       headers: {
         'x-allrice-model-contract': '1',
-        [header]: encode(selection(registry.offer)),
+        [header]: encode(selection(carrier.proof.offer)),
       },
     });
     const authorize = async () => ({
@@ -159,8 +160,21 @@ it('consumes a handle only for the exact request, service signal and incarnation
       service.signal,
       authorize,
     );
-    owner.abort();
+    const replacement = openCarrier(registry, call.vm, owner.signal);
+    expect(replacement.confirm(replacement.proof)).toBe(true);
     expect(() => stopped.consume(request, service.signal)).toThrow();
+    await expect(
+      registry.resolve(request, call.vm, service.signal, authorize),
+    ).rejects.toThrow('DENIED');
+    request.headers[header] = encode(selection(replacement.proof.offer));
+    const replaced = await registry.resolve(
+      request,
+      call.vm,
+      service.signal,
+      authorize,
+    );
+    owner.abort();
+    expect(() => replaced.consume(request, service.signal)).toThrow();
   } finally {
     vi.useRealTimers();
   }
@@ -431,6 +445,8 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
         },
       });
       const registry = createManagedStream(ownerAbort.signal);
+      const carrier = openCarrier(registry, binding, ownerAbort.signal);
+      expect(carrier.confirm(carrier.proof)).toBe(true);
       const references = createNativeModelCallReferences(
         authority,
         lifetime.signal,
@@ -624,7 +640,7 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
         wait?: boolean;
         locator?: ManagedStreamSelection['locator'];
       }) {
-        const selected = selection(registry.offer);
+        const selected = selection(carrier.proof.offer);
         if (options?.locator) selected.locator = options.locator;
         attempts.set(selected.recipient, {
           recipient: selected.recipient,

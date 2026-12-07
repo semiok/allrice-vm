@@ -98,6 +98,8 @@ export type NativeWebModelAdapter = Readonly<{
   provider: string;
   model: string;
   modelInfo: LlmResolvedModelInfo;
+  managedStream?: true;
+  openManagedStreamCarrier?: import('./account-capabilities/managed-carrier-wire.js').OpenManagedCarrier;
   accountModelSelection?: Readonly<{
     connectionId: string;
     openAiSolHigh?: () => boolean;
@@ -509,6 +511,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     ? {
                         modelAdapter: {
                           ...modelAdapter,
+                          openManagedStreamCarrier: undefined,
                           id: auth.modelAdapterId,
                           cliPath: config.cliPath,
                           ...(config.nativeMemoryEnabled && {

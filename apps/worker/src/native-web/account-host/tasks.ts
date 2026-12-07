@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   accountModelSelectionEnabled,
-  resolveAccountModelRoute,
+  readAccountModelForRoot,
 } from '../account-model-selection.js';
 import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-meter.js';
 import {
@@ -15,15 +16,16 @@ import {
   createDEntryTaskQueue,
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
+  assertDEntryA2WriteOpen,
   assertBrandMediaAiTicket,
   brandMediaAiScope,
   readBrandMediaAiReceipt,
   dEntryBusinessRootDigest,
   dEntryTeamReturnRequestId,
   getDatabase,
-  lockDEntryAccountModelSelection,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
+  readDEntryLoginDispatchDeadline,
   type DEntryTaskClaim,
 } from '@allrice/database';
 import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
@@ -39,6 +41,7 @@ import {
   prepareAccountTeamReturn,
 } from '../account-team-return-authority.js';
 import type { NativeDelegationInboxLookup } from '../account-guest-control.js';
+import { accountDiscardTurnPreparation } from '../account-capabilities/turn-context-wire.js';
 import {
   createAccountTaskObserver,
   readAccountDispatchReceipt,
@@ -83,30 +86,9 @@ import {
 export async function modelForRoot(
   entry: Entry,
   binding: DEntryEmployeeSessionBinding,
-  tx?: EmployeeInboxTransaction,
+  tx: EmployeeInboxTransaction,
 ) {
-  const adapter = entry.adapter;
-  const option = adapter?.accountModelSelection;
-  if (
-    !adapter ||
-    !option ||
-    binding.parentNativeSessionId !== null ||
-    !accountModelSelectionEnabled(adapter, binding.nativeSessionId)
-  )
-    return null;
-  if (tx) await lockDEntryAccountModelSelection(tx, binding);
-  const route = await resolveAccountModelRoute(
-    binding,
-    option,
-    {
-      provider: adapter.provider,
-      model: adapter.model,
-      reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
-    },
-    false,
-    tx,
-  );
-  return route?.selected ?? null;
+  return readAccountModelForRoot(binding, entry.adapter, tx, true);
 }
 
 const projectedModel = z.object({
@@ -663,6 +645,11 @@ export function createAccountHostTaskRuntime(
               : undefined;
           stage = 'prompt-scope';
           const scopeId = attempt.attemptId;
+          const prepareTurn =
+            source === 'prompt' &&
+            !task.input.brandMediaAi &&
+            !report &&
+            prompt.request.content.every((part) => part.type === 'text');
           if (
             entry.modelSyncLive &&
             accountModelSelectionEnabled(entry.adapter, binding.nativeSessionId)
@@ -707,9 +694,14 @@ export function createAccountHostTaskRuntime(
               vocational: Boolean(entry.adapter?.vocationalTools?.length),
               allowPreStepCompaction:
                 source === 'prompt' && task.input.brandMediaAi === undefined,
+              prepareTurn,
             },
             signal,
             async (scope, observer, markInboxAccepted, beginInboxOffer) => {
+              const staged = await observer.preparation;
+              const managed = prepareTurn && owner.managedStreamCarrier;
+              if (managed && (!staged || !('authority' in staged)))
+                throw unavailable();
               const readPinnedInbox: Parameters<
                 typeof readAccountDispatchReceipt
               >[0] = async (root, wanted, active) =>
@@ -809,7 +801,49 @@ export function createAccountHostTaskRuntime(
                   await report.assertBeforeOffer(tx, active);
                 }
                 stage = 'model-route';
-                const selected = await modelForRoot(entry, binding, tx);
+                const route = await modelForRoot(entry, binding, tx);
+                const selected = route?.selected;
+                if (staged && 'authority' in staged) {
+                  const { authority: proof, locator, preparation } = staged;
+                  if (
+                    !isDeepStrictEqual(proof.carrier, managed) ||
+                    proof.taskId !== task.id ||
+                    proof.loginSessionId !== authority.context.sessionId ||
+                    locator.requestId !== task.requestId ||
+                    locator.scopeId !== scopeId ||
+                    locator.sessionId !== binding.nativeSessionId ||
+                    !isDeepStrictEqual(
+                      preparation.sessionBinding.binding,
+                      binding,
+                    ) ||
+                    !isDeepStrictEqual(
+                      preparation.modelRoute,
+                      selected ?? null,
+                    ) ||
+                    !isDeepStrictEqual(
+                      proof.route,
+                      route && {
+                        connectionId: route.connectionId,
+                        pickerRevision: route.pickerRevision,
+                      },
+                    )
+                  ) {
+                    await call(
+                      entry,
+                      accountDiscardTurnPreparation,
+                      locator,
+                      active,
+                      owner,
+                      assertAttached,
+                    );
+                    throw unavailable();
+                  }
+                  await assertDEntryA2WriteOpen(tx, binding, {
+                    pinRoot: true,
+                    publication: true,
+                    signal: active,
+                  });
+                }
                 active.throwIfAborted();
                 // The model policy and selection stay under this same writer
                 // fence. Text admission uses the authorized model again at
@@ -880,6 +914,13 @@ export function createAccountHostTaskRuntime(
                 }
                 stage = 'inbox-offer';
                 await assertAttached(active);
+                if (managed) {
+                  const deadline = await readDEntryLoginDispatchDeadline(
+                    tx,
+                    authority.context,
+                  );
+                  if (performance.now() >= deadline) throw denied();
+                }
                 const offering = beginInboxOffer(active);
                 offered = true;
                 const wire: { error?: Error } = {};

@@ -77,11 +77,15 @@ function fixture(modelSelection = false) {
     binding: value.sessionBinding.binding,
     supportsTurnContext: true as const,
   }));
+  const watchBinding = vi.fn();
+  const assertCarrier = vi.fn();
   const authority = createGuestTurnContext({
     lifetime: lifetime.signal,
     modelSelection,
     eligible: (subject) => subject === agent,
     assertBinding: vi.fn(),
+    assertCarrier,
+    watchBinding,
     readPrep,
     readDispatch,
     readLegacyBinding,
@@ -97,6 +101,8 @@ function fixture(modelSelection = false) {
     readPrep,
     readDispatch,
     readLegacyBinding,
+    assertCarrier,
+    watchBinding,
   };
 }
 
@@ -182,6 +188,82 @@ it('replaces the two reverse reads on an exact native turn and attaches its rece
   ).toBeUndefined();
   await dispatch(f);
   expect(f.readDispatch).toHaveBeenCalledOnce();
+});
+
+it('uses one adopted occurrence across two separately consumed selectable-model steps', async () => {
+  const f = fixture(true);
+  const { personId, organizationId, vmId } = f.value.sessionBinding.binding;
+  const staged = accountTurnPreparationWire(z).candidate.parse({
+    ...candidate(f),
+    preparation: f.value,
+    authority: {
+      taskId: randomUUID(),
+      loginSessionId: randomUUID(),
+      route: { connectionId: randomUUID(), pickerRevision: 7 },
+      carrier: {
+        version: 2,
+        host: {
+          personId,
+          organizationId,
+          vmId,
+          instanceId: randomUUID(),
+          generation: randomUUID(),
+          leaseEpoch: 1,
+        },
+        jobId: 'fixture',
+        worker: randomUUID(),
+        adapterId: 'a'.repeat(64),
+        carrier: randomUUID(),
+        offer: 'a'.repeat(43),
+      },
+    },
+  });
+  const message = await claim(f, staged);
+  const selected = f.value.modelRoute!;
+  const invocation = (step: number) =>
+    f.authority.withDispatch(
+      f.agent,
+      f.turn.signal,
+      async () => selected,
+      (_config, route) => route,
+      undefined,
+      true,
+      { turn: 1, step },
+    );
+  const take = (step: number, model = selected) =>
+    f.authority.takeManagedReceipt(
+      f.agent,
+      f.turn.signal,
+      { turn: 1, step },
+      model,
+    );
+
+  await expect(invocation(1)).resolves.toEqual(selected);
+  expect(() => take(1)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  f.authority.recordAdoption(f.agent, message, 14);
+  expect(() => take(2)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(() => take(1, { ...selected, reasoningEffort: 'low' })).toThrow();
+  const receipt = take(1);
+  expect(receipt).toMatchObject({
+    messageId: message.id,
+    turn: 1,
+    sequence: 14,
+  });
+  expect(() => take(1)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  await f.authority.withPrep(f.context, async (model) =>
+    expect(model).toEqual(selected),
+  );
+  await expect(invocation(2)).resolves.toEqual(selected);
+  expect(take(2)).toBe(receipt);
+  await invocation(3);
+  f.assertCarrier.mockImplementation(() => {
+    throw Error('retired carrier');
+  });
+  expect(() => take(3)).toThrow('retired carrier');
+  expect(f.watchBinding).toHaveBeenCalledWith(f.value.sessionBinding.binding);
+  expect(f.readPrep).not.toHaveBeenCalled();
+  expect(f.readDispatch).not.toHaveBeenCalled();
+  expect(f.readLegacyBinding).not.toHaveBeenCalled();
 });
 
 it('checks picker changes after native ACK and after configuration on a selectable root', async () => {

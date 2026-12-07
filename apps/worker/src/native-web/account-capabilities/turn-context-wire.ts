@@ -1,4 +1,5 @@
 import type { z as Zod } from 'zod';
+import { managedCarrierOffer } from './managed-carrier-wire.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import { accountSelectedModelReceipt } from './model-wire.js';
 import { dEntryEmployeeSessionSchemas } from './session-binding-wire.js';
@@ -10,7 +11,9 @@ export const accountTurnProtocolHeader = 'x-allrice-account-turn-protocol';
 export const accountTurnBindingPending = { status: 'binding_pending' } as const;
 export type AccountTurnBindingPending = typeof accountTurnBindingPending;
 export const accountTurnPreparationCapability = 'turn-prep-v1';
+export const accountTurnPreparationV2 = 'turn-prep-v2';
 export const accountStageTurnPreparation = 'stage-turn-prep';
+export const accountDiscardTurnPreparation = 'discard-turn-prep-v2';
 
 export function accountTurnContextCommands(z: typeof Zod) {
   const id = z.string().min(1).max(256);
@@ -69,16 +72,34 @@ export function accountTurnPreparationWire(z: typeof Zod) {
     scopeId: z.uuid(),
     requestId: id,
   });
+  const preparation = accountTurnContextReceipts(z).prep;
+  const fixed = z.strictObject({
+    locator,
+    preparation: preparation.extend({ modelRoute: z.null() }),
+  });
+  const selectable = z.strictObject({
+    locator,
+    preparation,
+    authority: z.strictObject({
+      carrier: managedCarrierOffer(z),
+      taskId: z.uuid(),
+      loginSessionId: z.uuid(),
+      route: z
+        .strictObject({
+          connectionId: z.uuid(),
+          pickerRevision: z.int().nonnegative().nullable(),
+        })
+        .nullable(),
+    }),
+  });
   return {
     proof: z.object({
-      turnPreparation: z.literal(accountTurnPreparationCapability).optional(),
+      turnPreparation: z
+        .enum([accountTurnPreparationCapability, accountTurnPreparationV2])
+        .optional(),
     }),
-    candidate: z.strictObject({
-      locator,
-      preparation: accountTurnContextReceipts(z).prep.extend({
-        modelRoute: z.null(),
-      }),
-    }),
+    candidate: z.union([fixed, selectable]),
+    locator,
     staged: z.strictObject({ scopeId: z.uuid(), staged: z.boolean() }),
   };
 }

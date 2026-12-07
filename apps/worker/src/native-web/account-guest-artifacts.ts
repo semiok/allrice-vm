@@ -64,6 +64,8 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/tool-disclosure.js',
     'account-capabilities/model-wire.js',
     'account-capabilities/turn-context-wire.js',
+    'account-capabilities/managed-carrier-wire.js',
+    'account-capabilities/schedule-wire.js',
     'account-capabilities/turn-context.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',

@@ -42,6 +42,7 @@ import {
 import {
   accountStageTurnPreparation,
   accountTurnPreparationCapability,
+  accountTurnPreparationV2,
   accountTurnPreparationWire,
 } from '../account-capabilities/turn-context-wire.js';
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
@@ -151,6 +152,12 @@ export function createAccountHostLifecycle(
     const owner: NativeWebOwner = await openNativeWebOwner({
       account: true,
       retainedAccountJob: true,
+      openManagedCarrier(adapterId, carrier, signal) {
+        return entry.adapter?.openManagedStreamCarrier?.(
+          { adapterId, carrier, jobId: job.jobId, host },
+          signal,
+        );
+      },
       prepareAccountTurn(locator, caller) {
         if (!canPushTurnPreparation) return;
         return pushAccountTurnPreparation({
@@ -158,6 +165,9 @@ export function createAccountHostLifecycle(
           jobId: job.jobId,
           locator,
           caller,
+          ...(owner.managedStreamCarrier && {
+            carrier: owner.managedStreamCarrier,
+          }),
           async stage(candidate, active, beforeSend) {
             const reply = await call(
               entry,
@@ -178,7 +188,8 @@ export function createAccountHostLifecycle(
               },
               beforeSend,
             );
-            if (turnPreparationStaged.parse(reply).scopeId !== locator.scopeId)
+            const staged = turnPreparationStaged.parse(reply);
+            if (staged.scopeId !== locator.scopeId || !staged.staged)
               throw unavailable();
           },
         });
@@ -253,9 +264,14 @@ export function createAccountHostLifecycle(
         .object({ goalEnabled: z.literal(true) })
         .safeParse(evidence).success;
       if (entry.goalExpected === true && !goalAvailable) throw unavailable();
+      const capability = turnPreparationProof.parse(evidence).turnPreparation;
+      if (owner.managedStreamCarrier && capability !== accountTurnPreparationV2)
+        throw unavailable();
       canPushTurnPreparation =
-        turnPreparationProof.parse(evidence).turnPreparation ===
-        accountTurnPreparationCapability;
+        capability ===
+        (owner.managedStreamCarrier
+          ? accountTurnPreparationV2
+          : accountTurnPreparationCapability);
       entry.goalAvailable = goalAvailable;
       entry.modelSyncLive = z
         .object({ modelSyncLive: z.literal(true) })
