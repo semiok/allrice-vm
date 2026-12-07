@@ -1005,9 +1005,9 @@ export function createStageAAccountWorkbenchOwner(input: {
               const current = await request.current(request.signal, {
                 observe: true,
               });
-              const snapshot = await directory(current, request.signal);
+              const snapshot = directory(current, request.signal);
               await request.publish(snapshot);
-              carrier.didPublishDirectory?.(snapshot);
+              carrier.didPublishDirectory?.(await snapshot);
             });
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,

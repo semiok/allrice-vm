@@ -70,6 +70,8 @@ import {
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
   DEntryAccountHostLeaseBusy,
+  DEntryAccountBrowserRevoked,
+  explainDEntryAccountBrowserDenial,
   observeAccountRead,
   publishDEntryAccountOutput,
   publishDEntryBrandMediaLoginReceipt,
@@ -477,7 +479,9 @@ export interface DEntryAccountDocument {
       claim: FrameClaim,
     ): Promise<void>;
     readonly publication?: true;
-    publish(directory: DEntryAccountDirectory): Promise<void>;
+    publish(
+      directory: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
+    ): Promise<void>;
   }): Promise<void>;
 }
 
@@ -653,6 +657,7 @@ export function createDEntryAccountWorkbenchHandlers(
     authenticate: typeof authenticateSession;
     assertOpen: (signal?: AbortSignal) => Promise<void>;
     publishAccount?: typeof publishDEntryAccountOutput;
+    explainBrowserDenial?: typeof explainDEntryAccountBrowserDenial;
   } = {
     owner: () => activeOwner,
     authenticate: authenticateSession,
@@ -662,6 +667,8 @@ export function createDEntryAccountWorkbenchHandlers(
 ) {
   const publishAccount =
     dependencies.publishAccount ?? publishDEntryAccountOutput;
+  const explainBrowserDenial =
+    dependencies.explainBrowserDenial ?? explainDEntryAccountBrowserDenial;
   const closing = new AbortController();
   const service = AbortSignal.any([closing.signal, lifetime]);
   const pending = new Set<Promise<unknown>>();
@@ -788,20 +795,17 @@ export function createDEntryAccountWorkbenchHandlers(
     if (!matchesLogin(document) || !document) throw denied();
     const lifetime = createLinkedAbortSignal([signal, document.revoked]);
     const active = lifetime.signal;
-    async function explainAuthorityDenial(check: AbortSignal): Promise<never> {
-      const latest = await read(check, () =>
-        context(token, org, document!.scope.workspaceId, check, {
-          observe: true,
-        }),
+    function explainAuthorityDenial(check: AbortSignal): Promise<never> {
+      return explainBrowserDenial(
+        {
+          organizationId: document!.scope.organizationId,
+          workspaceId: document!.scope.workspaceId,
+          personId: document!.personId,
+          loginSessionId: document!.loginSessionId,
+        },
+        token,
+        check,
       );
-      if (
-        latest.sessionId !== document!.loginSessionId ||
-        latest.actor.id !== document!.personId
-      )
-        throw new DataAccessError('authentication_required');
-      // The attempt was refused, and this fresh login check established
-      // neither a lost principal nor an expired login.
-      throw unavailable();
     }
     async function current(
       caller: AbortSignal,
@@ -814,7 +818,14 @@ export function createDEntryAccountWorkbenchHandlers(
       await dependencies.assertOpen(cancellableReads ? check : undefined);
       const current = await read(check, () =>
         context(token, org, document!.scope.workspaceId, check, options),
-      );
+      ).catch((error: unknown) => {
+        if (
+          error instanceof DataAccessError &&
+          error.code === 'authentication_required'
+        )
+          return explainAuthorityDenial(check);
+        throw error;
+      });
       if (
         current.sessionId !== document!.loginSessionId ||
         current.actor.id !== document!.personId
@@ -1889,8 +1900,9 @@ export function createDEntryAccountWorkbenchHandlers(
         failure = await explainStatusDenial().catch((cause: unknown) => cause);
       const statusDenied =
         statusBound &&
-        ((failure instanceof IdentityError &&
-          failure.code === 'tenant_context_invalid') ||
+        (failure instanceof DEntryAccountBrowserRevoked ||
+          (failure instanceof IdentityError &&
+            failure.code === 'tenant_context_invalid') ||
           (statusAdmitted &&
             failure instanceof DataAccessError &&
             !(failure instanceof DEntryA2WriteFrozenError) &&
@@ -2339,11 +2351,33 @@ export function createDEntryAccountWorkbenchHandlers(
         using delivery = createLinkedAbortSignal([active, caller]);
         await publishFrame(claim, delivery.signal, sources);
       }
-      async function publish(value: DEntryAccountDirectory) {
+      async function publish(
+        value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
+      ) {
+        const snapshot = await Promise.resolve(value).catch(
+          async (error: unknown) => {
+            const failure =
+              error instanceof PersonVmError &&
+              error.code === 'AUTHORIZATION_DENIED'
+                ? await admission!
+                    .explainAuthorityDenial(active)
+                    .catch((cause: unknown) => cause)
+                : error;
+            if (!active.aborted && ws.readyState === WebSocket.OPEN) {
+              closePeer(
+                ws,
+                dEntryHttpProblem(failure).status,
+                admitted.revoked,
+              );
+              stop.abort(failure);
+            }
+            throw failure;
+          },
+        );
         const login = publicationPeer
           ? initial
           : await current(active, { observe: true });
-        const directory = accountDirectorySchema.parse(value);
+        const directory = accountDirectorySchema.parse(snapshot);
         assertDirectory(directory, scope, login.actor.id, admitted.vmId);
         const frame =
           accountFramePrefix +
@@ -2375,7 +2409,7 @@ export function createDEntryAccountWorkbenchHandlers(
       admitted.revoked.addEventListener('abort', onRevoke, { once: true });
       if (admitted.revoked.aborted) onRevoke();
       try {
-        await publish(await admitted.directory(initial, active));
+        await publish(admitted.directory(initial, active));
         await admitted.mux({
           signal: active,
           current: currentOrClose,

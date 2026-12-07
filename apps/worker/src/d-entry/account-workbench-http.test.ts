@@ -155,6 +155,9 @@ async function fixture(t: {
       owner: () => owner,
       authenticate,
       assertOpen,
+      explainBrowserDenial: async () => {
+        throw new DataAccessError('authentication_required');
+      },
     },
   );
   const responseClosed = vi.fn();

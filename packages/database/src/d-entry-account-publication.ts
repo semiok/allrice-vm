@@ -225,7 +225,10 @@ function monotonicPortalDeadline(expiresAt?: number) {
 
 async function lockBrowser(
   tx: TransactionSql,
-  scope: DEntryAccountPublication,
+  scope: Pick<
+    DEntryAccountPublication,
+    'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
+  >,
   token: string,
 ) {
   const started = performance.now();
@@ -269,6 +272,41 @@ async function lockBrowser(
     publishBefore: started + remaining,
     confirmedExpiredAt: received + remaining,
   };
+}
+
+export class DEntryAccountBrowserRevoked extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
+/** Classify a refusal for an already-bound document or peer. This read
+ * never returns publication authority or permits the failed write. */
+export async function explainDEntryAccountBrowserDenial(
+  identity: Pick<
+    DEntryAccountPublication,
+    'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
+  >,
+  token: string,
+  signal: AbortSignal,
+  sql = getDatabase(),
+): Promise<never> {
+  const login = await withDEntryAccountReadPublication(
+    sql,
+    signal,
+    async (tx) =>
+      lockBrowser(tx, identity, token).catch((error: unknown) => {
+        if (
+          error instanceof DataAccessError &&
+          error.code === 'authorization_denied'
+        )
+          throw new DEntryAccountBrowserRevoked();
+        throw error;
+      }),
+  );
+  if (performance.now() >= login.confirmedExpiredAt)
+    throw new DataAccessError('authentication_required');
+  throw Error('D_ENTRY_ACCOUNT_BROWSER_DENIAL_UNCONFIRMED');
 }
 
 async function lockSources(

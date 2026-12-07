@@ -34,6 +34,7 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  listOrganizationPeople,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   publishDEntryBrandMediaBootstrap,
@@ -41,6 +42,7 @@ import {
   requireEmployeePanelsAccess,
   revokeSession,
   setEmployeeInstanceModuleEnabled,
+  setOrganizationAccountStatus,
   type DEntryAccountPublicationSource,
   type DEntryAccountPublication,
 } from '@allrice/database';
@@ -59,6 +61,7 @@ import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.j
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
+import { PersonVmError } from '@allrice/person-vm';
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
@@ -1074,15 +1077,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const promoted = 'directory-kind-change@fixture.invalid';
         vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', promoted);
         trial = queueTrial('http-body', boundLogin, false);
-        const changed = await change(
-          { title: 'Authorized portal edit' },
-          boundLogin,
-          extra,
-        );
+        const changed = await change({ archived: true }, boundLogin, extra);
         expect(changed.status).toBe(200);
-        expect((await changed.json()).session.title).toBe(
-          'Authorized portal edit',
-        );
+        expect((await changed.json()).session.archivedAt).toBeTruthy();
         for (const boundary of ['worker', 'web'] as const) {
           const active = (trial = queueTrial(
             'http-body',
@@ -1101,7 +1098,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           active.beforeWorkerPublication = validateWorkerKind;
           try {
             const updated = change(
-              { title: 'Role changed before ' + boundary },
+              { archived: boundary === 'web' },
               boundLogin,
               extra,
             );
@@ -1130,6 +1127,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await db`update allrice_users set email=${accountUser.email} where id=${personId}`;
           }
         }
+        trial = queueTrial('http-body', boundLogin, false);
+        expect(
+          (await change({ archived: false }, boundLogin, extra)).status,
+        ).toBe(200);
         expect(
           await authenticateSession(boundLogin.token, {
             organizationId,
@@ -1141,6 +1142,125 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', portalSecret);
         vi.stubEnv('ALLRICE_LOCAL_PORTAL', localPortal);
         vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmins);
+      }
+
+      const currentPersonVm = createProductionPersonVmAuthority();
+      try {
+        const adminId = randomUUID();
+        const adminEmail = adminId + '@fixture.invalid';
+        await db`insert into allrice_users(id,email,display_name,password_hash) values(${adminId},${adminEmail},'Fixture administrator','not-a-login')`;
+        await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role,active) values(${organizationId},${workspaceId},${adminId},'admin',true)`;
+        const admin = await createSession(adminId);
+        const adminContext = await authenticateSession(admin.token, {
+          organizationId,
+          workspaceId,
+        });
+        if (!adminContext) throw Error('missing fixture administrator');
+        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', adminEmail);
+        try {
+          const { people } = await listOrganizationPeople(
+            adminContext,
+            organizationId,
+          );
+          const member = people.find((person) => person.userId === personId);
+          if (!member) throw Error('missing fixture target member');
+          const login = await createSession(personId);
+          const context = await authenticateSession(login.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!context) throw Error('missing login before account disable');
+          owner = document(context);
+          const active = (trial = queueTrial('http-body', login, false));
+          let reads = 0;
+          const disable = vi.fn(
+            async (current: RequestContext, signal: AbortSignal) => {
+              await setOrganizationAccountStatus(
+                adminContext,
+                organizationId,
+                personId,
+                {
+                  active: false,
+                  expectedVersion: member.version,
+                },
+              );
+              await currentPersonVm.authority.authorize(
+                current,
+                'read',
+                signal,
+              );
+            },
+          );
+          active.beforeCurrent = async (current, signal) => {
+            if (++reads === 2) await disable(current, signal);
+          };
+          const response = await readAccountResponse(login);
+          expect(response.status).toBe(403);
+          expect(await response.text()).toBe('');
+          expect(disable).toHaveBeenCalledOnce();
+          expect(active.receipts).toEqual([]);
+        } finally {
+          vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmins);
+          await db`update allrice_users set status='active' where id=${personId}`;
+        }
+
+        for (const expected of [4401, 4403, 1011]) {
+          const login = await createSession(personId);
+          const context = await authenticateSession(login.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!context) throw Error('missing fixture mux login');
+          scope = { ...scope, accountId: randomUUID() };
+          owner = document(context);
+          const active = (trial = queueTrial('directory', login, false));
+          const loseAtDirectory = vi.fn(
+            async (current: RequestContext, signal: AbortSignal) => {
+              if (expected === 4401) await revokeSession(login.token);
+              if (expected === 4403)
+                await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+              await currentPersonVm.authority.authorize(
+                current,
+                'read',
+                signal,
+              );
+              throw new PersonVmError('AUTHORIZATION_DENIED');
+            },
+          );
+          active.readDirectory = loseAtDirectory;
+          const peer = new WsClient(
+            origin.replace('http:', 'ws:') +
+              '/api/v1/d-entry/account-mux?' +
+              new URLSearchParams(scope),
+            {
+              headers: { origin, cookie: 'allrice_session=' + login.token },
+            },
+          );
+          peers.add(peer);
+          peer.on('error', () => {});
+          const frames: string[] = [];
+          peer.on('message', (frame) => frames.push(frame.toString()));
+          try {
+            const [code] = await once(peer, 'close', {
+              signal: AbortSignal.timeout(8_000),
+            });
+            expect(code).toBe(expected);
+            expect(loseAtDirectory).toHaveBeenCalledOnce();
+            expect(frames).toEqual(
+              expected === 4403
+                ? ['allrice-account-v1 {"type":"revoked"}']
+                : [],
+            );
+            expect(active.receipts).toEqual([]);
+          } finally {
+            peers.delete(peer);
+            peer.terminate();
+            if (expected === 4403)
+              await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+          }
+        }
+      } finally {
+        await currentPersonVm.close();
       }
 
       const samples: AuthoritySample[] = [];
