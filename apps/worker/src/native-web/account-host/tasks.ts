@@ -781,7 +781,10 @@ export function createAccountHostTaskRuntime(
                       ...(entry.modelSyncLive && {
                         binding,
                         skipMatching: receipts.length === 0,
-                        ...(receipts.length && { receipts }),
+                        ...(receipts.length && {
+                          receipts,
+                          requestId: task.requestId,
+                        }),
                       }),
                     },
                     active,
