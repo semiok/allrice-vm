@@ -538,7 +538,7 @@ export function createAccountHostTaskRuntime(
             elapsedMs: Math.round(performance.now() - started),
             ...accountInboxFailureDiagnostic(error, active, wireError),
           });
-        async function settleModelSync() {
+        const settleModelSync = async () => {
           const registration = modelSyncRegistration;
           if (!registration) return true;
           if (modelSyncSent && !modelSyncJoined) return false;
@@ -566,7 +566,7 @@ export function createAccountHostTaskRuntime(
             }
             return false;
           })());
-        }
+        };
         const preparing = AbortSignal.any([
           signal,
           AbortSignal.timeout(nativePromptPreparationMs),
