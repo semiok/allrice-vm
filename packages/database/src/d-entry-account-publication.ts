@@ -392,7 +392,7 @@ async function lockSources(
     const pool = await readDEntryAccountModelPool(
       target,
       tx,
-      true,
+      'publication',
       source.modelRoutes.some(({ provider }) => provider === 'openai'),
     );
     for (const route of source.modelRoutes)

@@ -1696,8 +1696,8 @@ export function guestScheduleMutationSource(source, runId) {
       'deadline',
     ],
     [
-      'reachedWrite = true;',
-      'note("persist.guard", { remainingMs: deadline - performance.now() }); reachedWrite = true; attempted = "native-execute";',
+      'assertStart();\n                reachedWrite = true;',
+      'note("persist.check", { remainingMs: deadline - performance.now() }); assertStart();\n                reachedWrite = true;',
       'persist',
     ],
     [
@@ -1707,17 +1707,17 @@ export function guestScheduleMutationSource(source, runId) {
     ],
     [
       'await writes.finish(nativeSessionId, operationId).catch(() => {',
-      'note("receipt.join.start"); await writes.finish(nativeSessionId, operationId).catch(() => {',
+      'let confirmed = true; note("receipt.join.start"); await writes.finish(nativeSessionId, operationId).catch(() => {',
       'receipt',
     ],
     [
       "console.warn('[d-entry-a2] schedule write receipt delivery unconfirmed');",
-      'note("receipt.join.unconfirmed"); console.warn(\'[d-entry-a2] schedule write receipt delivery unconfirmed\');',
+      'confirmed = false; note("receipt.join.unconfirmed"); console.warn(\'[d-entry-a2] schedule write receipt delivery unconfirmed\');',
       'receipt-error',
     ],
     [
       '}\n    else if (!reachedWrite) {',
-      'note("receipt.join.end"); }\n    else if (!reachedWrite) {',
+      'if (confirmed) note("receipt.join.end"); }\n    else if (!reachedWrite) {',
       'receipt-end',
     ],
     [
@@ -1726,13 +1726,15 @@ export function guestScheduleMutationSource(source, runId) {
       'error',
     ],
   ]) {
-    if (name === 'error' || name === 'occurrence') {
+    if (name === 'error' || name === 'occurrence' || name === 'persist') {
       const normalized =
         name === 'error'
           ? /if \(!reachedWrite\)\s+await discard\(\);/u.exec(section)?.[0]
-          : /input\.assertOccurrence\(\);\s+signal\.throwIfAborted\(\);/u.exec(
-              section,
-            )?.[0];
+          : name === 'persist'
+            ? /assertStart\(\);\s+reachedWrite = true;/u.exec(section)?.[0]
+            : /input\.assertOccurrence\(\);\s+signal\.throwIfAborted\(\);/u.exec(
+                section,
+              )?.[0];
       if (!normalized)
         throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-schedule-' + name);
       section = replaceObservation(

@@ -672,7 +672,9 @@ export function publicationBreakdown(
   web: WebPublicationMark[],
 ) {
   const byFrame = index(
-    worker.filter((row) => row.stage === 'worker.follow_frame'),
+    worker.filter(
+      (row) => row.stage === 'worker.follow_frame' && row.phase === 'claimed',
+    ),
     (row) => row.frameKey,
   );
   const byClaim = index(
@@ -707,6 +709,11 @@ export function publicationBreakdown(
           const workerStages = byClaim(claimKey).filter(
             (row) => row.workerPid === workerPid,
           );
+          if (
+            one(workerStages, (row) => row.phase === 'claimed')?.frameKey !==
+            frame.frameKey
+          )
+            return [];
           const webStages = webClaim(claimKey);
           const workerAt = (phase: string) =>
             one(workerStages, (row) => row.phase === phase)?.atMonoMs;
@@ -825,7 +832,10 @@ export function guestTimingBreakdown(guest: GuestEvent[]) {
     const finalPhase = boundaries[row.phase];
     const ended = one(
       operations(row.operationKey),
-      (mark) => mark.phase === finalPhase,
+      (mark) =>
+        mark.phase === finalPhase ||
+        (row.phase === 'receipt.join.start' &&
+          mark.phase === 'receipt.join.unconfirmed'),
     );
     return [
       {

@@ -23,9 +23,8 @@ import {
   dEntryBusinessRootDigest,
   dEntryTeamReturnRequestId,
   getDatabase,
-  finishDEntryA2Write,
-  lockDEntryA2AttachmentOperation,
-  recordDEntryA2Write,
+  recordDEntryA2ModelSync,
+  settleDEntryA2ModelSync,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryLoginDispatchDeadline,
@@ -504,9 +503,11 @@ export function createAccountHostTaskRuntime(
         });
         let offered = false;
         let rejected = false;
-        let modelSyncRegistrationStarted = false;
+        let modelSyncSent = false;
         let modelSyncJoined = true;
-        let modelSyncSession: string | undefined;
+        let modelSyncRegistration:
+          Parameters<typeof settleDEntryA2ModelSync>[3] | undefined;
+        let modelSyncSettlement: Promise<boolean> | undefined;
         let stage = 'authority';
         const started = performance.now();
         const reportInboxFailure = (
@@ -521,6 +522,35 @@ export function createAccountHostTaskRuntime(
             elapsedMs: Math.round(performance.now() - started),
             ...accountInboxFailureDiagnostic(error, active, wireError),
           });
+        async function settleModelSync() {
+          const registration = modelSyncRegistration;
+          if (!registration) return true;
+          if (modelSyncSent && !modelSyncJoined) return false;
+          return (modelSyncSettlement ??= (async () => {
+            const outcome = modelSyncSent ? 'joined' : 'not-sent';
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                await getDatabase().begin((tx) =>
+                  settleDEntryA2ModelSync(
+                    tx,
+                    entry.host,
+                    job.jobId,
+                    registration,
+                    outcome,
+                  ),
+                );
+                return true;
+              } catch (error) {
+                reportInboxFailure(
+                  'sync-model-write-completion',
+                  error,
+                  signal,
+                );
+              }
+            }
+            return false;
+          })());
+        }
         const preparing = AbortSignal.any([
           signal,
           AbortSignal.timeout(nativePromptPreparationMs),
@@ -568,6 +598,9 @@ export function createAccountHostTaskRuntime(
                 .map(({ receiptId }) => receiptId),
             ),
           ];
+          const needsLiveModel = prompt.request.content.some(
+            ({ type }) => type === 'file' || type === 'image',
+          );
           const confirmAttachments = async (active: AbortSignal) => {
             // Native staged receipts are one-use and live-Session scoped. Loss
             // during queueing requires a fresh upload. No prompt was dispatched.
@@ -687,20 +720,21 @@ export function createAccountHostTaskRuntime(
               if (modelSync) {
                 await withInboxAuthority(async (active, tx) => {
                   await assertEmployeeInboxClaim(tx, entry.host, task, active);
-                  await lockDEntryA2AttachmentOperation(tx, modelSync.id);
-                  active.throwIfAborted();
-                  modelSyncRegistrationStarted = true;
-                  await recordDEntryA2Write(
+                  const sequence = await recordDEntryA2ModelSync(
                     tx,
                     entry.host,
                     job.jobId,
                     binding,
                     modelSync.id,
+                    active,
                   );
+                  // Keep proof of the insert before its commit can lose ACK.
+                  modelSyncRegistration = {
+                    sessionId: binding.nativeSessionId,
+                    operationId: modelSync.id,
+                    sequence,
+                  };
                 });
-                // Only a confirmed insert owns the row. A conflict or an
-                // ambiguous commit cannot settle a prior attempt's write.
-                modelSyncSession = binding.nativeSessionId;
               }
               const readPinnedInbox: Parameters<
                 typeof readAccountDispatchReceipt
@@ -825,7 +859,7 @@ export function createAccountHostTaskRuntime(
                 // and continue to receive a synchronized selection.
                 if (receipts.length && !(await confirmAttachments(active)))
                   throw denied();
-                if (selected && !modelSync && receipts.length)
+                if (selected && !modelSync && needsLiveModel)
                   throw unavailable();
                 if (selected && modelSync) {
                   stage = 'sync-model';
@@ -847,13 +881,16 @@ export function createAccountHostTaskRuntime(
                           selected,
                           binding,
                           operation: modelSync,
-                          skipMatching: receipts.length === 0,
+                          skipMatching: !needsLiveModel,
                           ...(receipts.length && { receipts }),
                         },
                         active,
                         owner,
                         assertAttached,
-                        beforeSend,
+                        () => {
+                          modelSyncSent = true;
+                          beforeSend();
+                        },
                       ),
                     async () => {
                       const exit = await job.cancelAndWait(
@@ -1024,7 +1061,9 @@ export function createAccountHostTaskRuntime(
                       await observer.readInsertedMessageId(checking);
                     await assertAttached(checking);
                     if (inserted === undefined)
-                      return noAcceptance(!modelSyncRegistrationStarted);
+                      return noAcceptance(
+                        !modelSyncSent && (await settleModelSync()),
+                      );
                   } catch (cause) {
                     reportInboxFailure('inbox-occurrence', cause, checking);
                   }
@@ -1089,11 +1128,12 @@ export function createAccountHostTaskRuntime(
           // ticket eligible for the next Host. A lost ACK took the branch above.
           const retryable =
             !offered &&
-            !modelSyncRegistrationStarted &&
+            !modelSyncSent &&
             (timedOut ||
               retryAccountPromptPreparation(error, signal) ||
               (task.input.teamReturnToLead === true &&
-                error instanceof DEntryA2WriteFrozenError));
+                error instanceof DEntryA2WriteFrozenError)) &&
+            (await settleModelSync());
           // The scope is still tracked independently if its join failed.
           // There is no inbox effect to hold this task's slot for.
           console.warn('[person-vm] native prompt preparation failed', {
@@ -1110,23 +1150,7 @@ export function createAccountHostTaskRuntime(
           });
           return noAcceptance(retryable);
         } finally {
-          const joinedSession = modelSyncSession;
-          if (joinedSession && modelSyncJoined) {
-            try {
-              await getDatabase().begin((tx) =>
-                finishDEntryA2Write(
-                  tx,
-                  entry.host,
-                  job.jobId,
-                  joinedSession,
-                  task.id,
-                  'possibly-committed',
-                ),
-              );
-            } catch (error) {
-              reportInboxFailure('sync-model-write-completion', error, signal);
-            }
-          }
+          await settleModelSync();
         }
       },
       observe: observeTask,

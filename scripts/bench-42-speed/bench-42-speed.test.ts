@@ -392,11 +392,11 @@ it('uses the exact browser stream to time terminals received in a follow snapsho
   ];
   const worker = claims.flatMap((claim) =>
     ['claimed', 'pg-handoff'].map((phase) => ({
-      ...claim,
+      claimKey: claim.claimKey,
       stage: 'worker.follow_frame',
       phase,
       atMonoMs: claim.atMonoMs - 2,
-      frameKey,
+      ...(phase === 'claimed' && { frameKey, streamKey: claim.streamKey }),
       workerPid: 1,
     })),
   );
@@ -436,6 +436,9 @@ it('uses the exact browser stream to time terminals received in a follow snapsho
     requestKey: undefined,
     webToNativeTerminalMs: undefined,
   });
+  expect(
+    publicationBreakdown([sample], guest, [...worker, worker[0]!], web),
+  ).toMatchObject([{ claimKey: otherClaim, requestKey: undefined }]);
 });
 
 it('observes Guest prompt assembly before the preStep waterfall on both legs', async () => {
@@ -542,6 +545,58 @@ describe('B0 anchors against the built workspace', () => {
     execFileSync(process.execPath, ['--input-type=module', '--check'], {
       input: source,
     });
+
+  it('checks the schedule deadline after the persistence probe observes the call', async () => {
+    const file = new URL(
+      'apps/worker/dist/native-web/account-employee-tool-guard.js',
+      checkout,
+    );
+    const source = guestScheduleMutationSource(
+      readFileSync(file, 'utf8'),
+      'a'.repeat(32),
+    );
+    const start = source.indexOf(
+      'export async function runAccountScheduleMutation(input)',
+    );
+    const end = source.indexOf(
+      '\nexport function createAccountScheduleMutationQueue',
+      start,
+    );
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    let now = 0;
+    const note = vi.fn((phase: string) => {
+      if (phase === 'persist.check' || phase === 'persist.guard') now = 11;
+    });
+    const persist = vi.fn();
+    const discard = vi.fn(async () => {});
+    const runMutation = runInNewContext(
+      '(' + source.slice(start + 'export '.length, end) + ')',
+      {
+        AbortSignal,
+        performance: { now: () => now },
+        randomUUID,
+        unavailable: 'deadline-expired',
+        bench42ScheduleNote: note,
+      },
+    ) as (input: unknown) => Promise<unknown>;
+    await expect(
+      runMutation({
+        name: 'schedule_create',
+        nativeSessionId: 'fixture',
+        writes: { registerSchedule: async () => 10, discard },
+        signal: new AbortController().signal,
+        assertOccurrence() {},
+        async execute(signal: AbortSignal) {
+          signal.throwIfAborted();
+          persist();
+        },
+      }),
+    ).rejects.toThrow('deadline-expired');
+    expect(note.mock.calls.map(([phase]) => phase)).toContain('persist.check');
+    expect(persist).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledOnce();
+  });
 
   it('loads every provider-wire anchor alongside the Worker trace hooks', async () => {
     const workspace = realpathSync(checkout);

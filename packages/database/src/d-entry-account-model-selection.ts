@@ -50,12 +50,18 @@ export type DEntryAccountModelChoice = z.infer<
   typeof DEntryAccountModelChoiceSchema
 >;
 
+export class DEntryAccountModelPolicyBusy extends Error {
+  constructor() {
+    super('D_ENTRY_ACCOUNT_MODEL_POLICY_BUSY');
+  }
+}
+
 /** Same platform connection as the 4.0 work model. Only ready, enabled pool
  * rows on this connection can be picked. Archive-only models stay excluded. */
 export async function readDEntryAccountModelPool(
   target: ModelThread,
   sql: Sql = getDatabase(),
-  lock = false,
+  lock: boolean | 'publication' = false,
   openAiSolHigh = false,
 ) {
   const [employee] = await sql<{ id: string }[]>`
@@ -71,7 +77,10 @@ export async function readDEntryAccountModelPool(
   if (lock) {
     const [gate] = await sql<{ locked: boolean }[]>`
       select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-model-policy:' + employee.id},0)) as locked`;
-    if (!gate?.locked) throw deny();
+    if (!gate?.locked) {
+      if (lock === 'publication') throw new DEntryAccountModelPolicyBusy();
+      throw deny();
+    }
   }
   // Default bookkeeping rows created after 0267 have explicit provenance.
   // Existing rows with uncertain provenance retain their restrictions.

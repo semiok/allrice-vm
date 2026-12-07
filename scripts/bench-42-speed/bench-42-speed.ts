@@ -315,6 +315,13 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   } finally {
     const id = measurement.attempt.requestId;
     if (id) sample.requestKey = keyOf(id);
+    leg.laneEvidence?.push({
+      stage: 'ui.complete',
+      atMonoMs: monoMs(),
+      clickReturned,
+      requestKey: sample.requestKey,
+      ...measurement.wireEvidence(),
+    });
   }
 }
 

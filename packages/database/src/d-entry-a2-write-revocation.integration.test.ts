@@ -7,12 +7,15 @@ import {
   finishDEntryA2Write,
   hasUnfinishedDEntryA2Writes,
   lockDEntryA2AttachmentOperation,
+  recordDEntryA2ModelSync,
   recordDEntryA2Write,
   requireDEntryA2RevocationDrain,
+  settleDEntryA2ModelSync,
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
+import { DEntryAccountModelPolicyBusy } from './d-entry-account-model-selection.ts';
 import {
   DEntryAccountPublicationStale,
   publishDEntryAccountOutput,
@@ -168,7 +171,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
   it('separates picker drift, expired login, and trusted publication denial', async () => {
     const { db, f, login, context, host, jobId, employeeSession } =
       await setup();
-    const { binding } = await employeeSession('Publication picker');
+    const { binding, employeeId } = await employeeSession('Publication picker');
     const cutover = createDEntryCutoverGateStore(db);
     const plan = {
       cutoverId: randomUUID(),
@@ -209,9 +212,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         stale
           ? {
               ...proof,
-              sources: [
-                { ...proof.sources[0]!, modelSelectionRevision: 1 },
-              ],
+              sources: [{ ...proof.sources[0]!, modelSelectionRevision: 1 }],
             }
           : proof,
         login.token,
@@ -224,6 +225,34 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await expect(publish(true)).rejects.toBeInstanceOf(
       DEntryAccountPublicationStale,
     );
+    await db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-model-policy:' + employeeId}, 0))`;
+      const busy = {
+        ...proof,
+        sources: [
+          {
+            ...proof.sources[0]!,
+            modelRoutes: [
+              {
+                connectionId: randomUUID(),
+                provider: 'openai-codex' as const,
+                model: 'test',
+                efforts: ['high'],
+              },
+            ],
+          },
+        ],
+      };
+      await expect(
+        publishDEntryAccountOutput(
+          busy,
+          login.token,
+          new AbortController().signal,
+          enqueue,
+          db,
+        ),
+      ).rejects.toBeInstanceOf(DEntryAccountModelPolicyBusy);
+    });
     await db`update allrice_sessions
       set created_at=clock_timestamp() - interval '2 seconds',
           expires_at=clock_timestamp() - interval '1 second'
@@ -234,6 +263,55 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await db`update allrice_memberships set active=false where organization_id=${f.org} and user_id=${f.user}`;
     await expect(publish(true)).rejects.toMatchObject(denied);
     expect(enqueue).toHaveBeenCalledOnce();
+  });
+
+  it('settles only the exact model-sync registration across a lost commit acknowledgement', async () => {
+    const { db, host, jobId, store, employeeSession } = await setup();
+    const { binding } = await employeeSession('Model sync write');
+    const operationId = randomUUID();
+    let sequence: string | undefined;
+    const lost = Error('lost model sync commit acknowledgement');
+    const reserve = () =>
+      store.withWriter(host, async ({ tx }) => {
+        return (sequence = await recordDEntryA2ModelSync(
+          tx,
+          host,
+          jobId,
+          binding,
+          operationId,
+        ));
+      });
+    const settle = (sequence: string, outcome: 'not-sent' | 'joined') =>
+      db.begin((tx) =>
+        settleDEntryA2ModelSync(
+          tx,
+          host,
+          jobId,
+          {
+            sessionId: binding.nativeSessionId,
+            operationId,
+            sequence,
+          },
+          outcome,
+        ),
+      );
+    await expect(
+      reserve().then(() => {
+        throw lost;
+      }),
+    ).rejects.toBe(lost);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    const first = sequence!;
+    await settle(first, 'not-sent');
+    const second = await reserve();
+    expect(second).not.toBe(first);
+    await settle(first, 'not-sent');
+    await settle(first, 'joined');
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await settle(second, 'joined');
+    await settle(second, 'joined');
+    await expect(reserve()).rejects.toMatchObject(denied);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
   });
 
   it('joins the original attachment registration after an ambiguous commit', async () => {

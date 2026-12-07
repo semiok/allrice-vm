@@ -282,6 +282,30 @@ export async function recordDEntryA2Write(
   operationId: string,
   source?: 'page-terminal',
 ): Promise<void> {
+  await registerDEntryA2Write(tx, host, jobId, binding, operationId, source);
+}
+
+export async function recordDEntryA2ModelSync(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  binding: DEntryEmployeeSessionBinding,
+  operationId: string,
+  signal?: AbortSignal,
+) {
+  await lockDEntryA2AttachmentOperation(tx, operationId);
+  signal?.throwIfAborted();
+  return registerDEntryA2Write(tx, host, jobId, binding, operationId);
+}
+
+async function registerDEntryA2Write(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  binding: DEntryEmployeeSessionBinding,
+  operationId: string,
+  source?: 'page-terminal',
+) {
   if (
     host.organizationId !== binding.organizationId ||
     host.personId !== binding.personId ||
@@ -302,15 +326,44 @@ export async function recordDEntryA2Write(
     binding,
     observedEmployeeId,
   );
-  const [accepted] = await tx`insert into allrice_d_entry_a2_write_operations
+  const [accepted] = await tx<
+    { registration_seq: string }[]
+  >`insert into allrice_d_entry_a2_write_operations
       (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id,page_terminal)
     select ${operationId},${binding.organizationId},${binding.workspaceId},${binding.personId},
       ${binding.employeeInstanceId},${employeeId},${host.vmId},${host.instanceId},${host.leaseEpoch},
       ${host.generation},${jobId},${binding.nativeSessionId},${source === 'page-terminal'}
     from allrice_d_entry_account_hosts where ${hostScope(tx, host, jobId)} and phase='running'
-    on conflict (operation_id) do nothing returning operation_id`;
+    on conflict (operation_id) do nothing returning registration_seq::text`;
   if (!accepted) return denied();
+  return accepted.registration_seq;
+}
+
+/** Settle only the original model-sync registration. The sequence is
+ * returned inside the insert transaction, before its commit can lose ACK. */
+export async function settleDEntryA2ModelSync(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  registration: { sessionId: string; operationId: string; sequence: string },
+  outcome: 'not-sent' | 'joined',
+): Promise<void> {
+  await tx`set local lock_timeout = '500ms'`;
+  await tx`set local statement_timeout = '1500ms'`;
+  await lockDEntryA2AttachmentOperation(tx, registration.operationId);
+  const row = tx`operation_id=${registration.operationId}
+    and registration_seq=${registration.sequence}::bigint
+    and native_session_id=${registration.sessionId} and not page_terminal
+    and ${hostScope(tx, host, jobId)}`;
+  if (outcome === 'not-sent') {
+    // Positive pre-send proof releases this task ID for the ordinary A4 retry.
+    await tx`delete from allrice_d_entry_a2_write_operations where ${row}`;
+  } else {
+    await tx`update allrice_d_entry_a2_write_operations
+      set finished_at=clock_timestamp(), completion_kind='guest-joined'
+      where ${row} and finished_at is null`;
+  }
 }
 
 /** Safe to repeat with the original receipt after business or Host revocation.
