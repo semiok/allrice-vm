@@ -86,6 +86,10 @@ import {
   warmAccountTeamReturnPreference,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
+import {
+  sameManagedRecipient,
+  type ManagedStreamSelection,
+} from '../native-model-turn/managed-stream.js';
 import type {
   AccountModelAdmissionStage,
   ProductionAccountModelOwner,
@@ -130,6 +134,7 @@ export function createProductionAccountModel(
       sessionId: string;
       adapterId: string;
       recipient: string;
+      managed?: ManagedStreamSelection['locator'];
       teamGrantEpoch?: string;
       teamHistorySubjects?: string[];
       teamHistoryReturns?: TeamHistoryReturn[];
@@ -297,6 +302,7 @@ export function createProductionAccountModel(
     }
     markStage?.('native_attempt');
     const attempt = await readAttempt(selector, active);
+    const adoption = attempt?.observation?.human;
     const teamRelay =
       attempt && 'teamRootRelay' in attempt && attempt.teamRootRelay === true;
     const teamChild =
@@ -319,6 +325,16 @@ export function createProductionAccountModel(
         (!subagentEpoch || parent !== root.binding.nativeSessionId)) ||
       (wanted.subagentGrantEpoch && teamChild) ||
       !attempt.recipient ||
+      (wanted.managed &&
+        (kind !== 'assistant' ||
+          !adoption ||
+          attempt.observation?.proofState !== 'adopted' ||
+          adoption.kind !== 'ordinary-human-message' ||
+          !isDeepStrictEqual(wanted.managed, {
+            ...adoption.occurrence,
+            sequence: adoption.sequence,
+          }) ||
+          !sameManagedRecipient(attempt.recipient, wanted.recipient))) ||
       Buffer.byteLength(attempt.recipient) !==
         Buffer.byteLength(wanted.recipient) ||
       !timingSafeEqual(
@@ -670,6 +686,41 @@ export function createProductionAccountModel(
     };
     const exactTaskId = task.id;
     const exactClaimId = task.claimId;
+    async function assertManagedAttempt(signal: AbortSignal) {
+      await assertAdmission(signal);
+      const current = await guest.readNativeAttemptFor(
+        context,
+        address,
+        signal,
+        kind,
+        async (active) => assertLocalHostLifetime(active),
+        true,
+      );
+      if (
+        !current?.recipient ||
+        !sameManagedRecipient(current.recipient, wanted.recipient) ||
+        current.kind !== attempt!.kind ||
+        current.id !== attempt!.id ||
+        current.turn !== attempt!.turn ||
+        current.cursor !== attempt!.cursor ||
+        current.rootSessionId !== attempt!.rootSessionId ||
+        current.sourceTurn !== attempt!.sourceTurn ||
+        current.delegated !== attempt!.delegated ||
+        !isDeepStrictEqual(current.prompts, attempt!.prompts) ||
+        !isDeepStrictEqual(
+          current.observation?.human,
+          attempt!.observation?.human,
+        ) ||
+        !isDeepStrictEqual(current.scheduled, attempt!.scheduled) ||
+        !isDeepStrictEqual(current.goal, attempt!.goal) ||
+        !isDeepStrictEqual(
+          current.inheritedPromptIndexes,
+          attempt!.inheritedPromptIndexes,
+        )
+      )
+        return denied();
+      signal.throwIfAborted();
+    }
     async function recheckAttempt(
       context: RequestContext,
       signal: AbortSignal,
@@ -703,7 +754,7 @@ export function createProductionAccountModel(
     ) {
       if (warm) await prepareTeamReturn(signal);
       if (!guest.withNativeModelFirstWrite || kind === 'session-title')
-        return write();
+        return wanted.managed ? denied() : write();
       let teamPreferenceRevision: number | undefined;
       let teamPreference: NativeTeamWritePreference | undefined;
       if (teamReturnTask) {
@@ -752,7 +803,7 @@ export function createProductionAccountModel(
         attempt!,
         signal,
         async (fenced) => {
-          if (!fenced) return write();
+          if (!fenced) return wanted.managed ? denied() : write();
           const scope = new AbortController();
           using activeLink = createLinkedAbortSignal([fenced, scope.signal]);
           const active = activeLink.signal;
@@ -1137,10 +1188,18 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx: BusinessTransaction,
     ) {
+      const pinned = wanted.managed ? firstWrite.getStore() : undefined;
+      if (wanted.managed && (!pinned || pinned.attempt !== attempt))
+        return denied();
+      pinned?.signal.throwIfAborted();
       const assertCurrent = await assertPluginGrants(signal, tx);
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);
-      return assertCurrent;
+      if (!pinned) return assertCurrent;
+      return () => {
+        pinned.signal.throwIfAborted();
+        assertCurrent?.();
+      };
     }
     async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
       using authorization = createLinkedAbortSignal([signal, guest.revoked]);
@@ -1305,6 +1364,19 @@ export function createProductionAccountModel(
       return bound;
     }
 
+    const readMemoryPrompt =
+      kind === 'assistant' &&
+      origin.kind === 'human' &&
+      !brandMediaAi &&
+      !messages &&
+      !rootRelay &&
+      prompted &&
+      attempt.observation?.proofState === 'adopted'
+        ? (signal: AbortSignal) => guest.accountMemoryPrompt?.(prompted, signal)
+        : undefined;
+    const memoryPrompt = wanted.managed
+      ? undefined
+      : await readMemoryPrompt?.(active);
     active.throwIfAborted();
     return {
       identity,
@@ -1351,6 +1423,7 @@ export function createProductionAccountModel(
       lockAdmission,
       lockVocationalAdmission,
       lockPluginModelDispatch:
+        wanted.managed ||
         brandMediaAi ||
         teamReturnTask ||
         wanted.teamGrantEpoch ||
@@ -1362,9 +1435,10 @@ export function createProductionAccountModel(
         ? withTeamReturnDelivery
         : undefined,
       withTeamFirstWrite:
-        wanted.teamGrantEpoch || messages || teamReturnTask
+        wanted.managed || wanted.teamGrantEpoch || messages || teamReturnTask
           ? withTeamFirstWrite
           : undefined,
+      assertManagedAttempt: wanted.managed ? assertManagedAttempt : undefined,
       readAttempt: recheckAttempt,
       withModelEvidence: ordinaryHuman ? withModelEvidence : undefined,
       ordinaryAttemptEvidence: ordinaryHuman
@@ -1373,16 +1447,8 @@ export function createProductionAccountModel(
             assertHostAndLogin: assertAttemptHostAndLogin,
           }
         : undefined,
-      memoryPrompt:
-        kind === 'assistant' &&
-        origin.kind === 'human' &&
-        !brandMediaAi &&
-        !messages &&
-        !rootRelay &&
-        prompted &&
-        attempt.observation?.proofState === 'adopted'
-          ? await guest.accountMemoryPrompt?.(prompted, active)
-          : undefined,
+      memoryPrompt,
+      readManagedMemoryPrompt: wanted.managed ? readMemoryPrompt : undefined,
       execution: {
         runId,
         executionId: scheduledRunId([runId, kind, attempt.id]),

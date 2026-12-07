@@ -2,6 +2,7 @@ import { ModelGatewayError } from './contract.ts';
 import type { ModelCallBinding, ModelGatewayAdmission } from './contract.ts';
 import {
   createLinkedAbortSignal,
+  PersonVmAdmissionHost,
   type LinkedAbortSignal,
   type PersonVmAdmissionPermit,
 } from '@allrice/person-vm';
@@ -66,12 +67,21 @@ async function ownGatewayPermit<T>(
   unfinished?: RetainUnfinished,
 ): Promise<T> {
   const { boundary } = admission;
-  const permit = await boundary.admit(
-    binding.context,
-    binding.vm,
-    { participant: 'gateway', operationId },
-    signal,
-  );
+  let permit: PersonVmAdmissionPermit;
+  try {
+    permit = await boundary.admit(
+      binding.context,
+      binding.vm,
+      { participant: 'gateway', operationId },
+      signal,
+    );
+  } catch (error) {
+    if (boundary instanceof PersonVmAdmissionHost) {
+      const uncertain = boundary.takeUnconfirmedGatewayRegistration(error);
+      if (uncertain) unfinished?.(uncertain);
+    }
+    throw error;
+  }
   let work: Promise<Outcome<T>> | undefined;
   let activation: Promise<Outcome<T>> | undefined;
   let workLifetime: LinkedAbortSignal | undefined;
@@ -151,7 +161,26 @@ async function ownGatewayPermit<T>(
           };
           // Defer invocation one microtask so activate always sees this exact
           // real Promise. No synthetic never-settling work or completion signal.
-          work = Promise.resolve().then(() => prepare(active, activate));
+          work = Promise.resolve().then(async () => {
+            if (boundary instanceof PersonVmAdmissionHost) {
+              try {
+                await boundary.prepareGatewayStream(permit, active);
+              } catch (error) {
+                // An explicit refusal joins preparation without an open
+                // provider. Uncertain evidence writes retain the permit.
+                if (
+                  error instanceof ModelGatewayError &&
+                  (error.code === 'AUTHORIZATION_DENIED' ||
+                    error.code === 'ADMISSION_CLOSED' ||
+                    error.code === 'DUPLICATE_CALL' ||
+                    error.code === 'BINDING_INVALID')
+                )
+                  return { ok: false, error };
+                throw error;
+              }
+            }
+            return prepare(active, activate);
+          });
           return work;
         },
         signal,

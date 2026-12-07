@@ -25,6 +25,7 @@ import { createHostSearchProvider } from './production-web-search.js';
 import { searchCodexHostedWeb } from '../codex-search-broker.js';
 import { selectAccountSearchProvider } from './production-account-search-provider.js';
 import type { ProductionPersonVmHostSources } from './production-host.js';
+import type { ResolveManagedStream } from './native-model-turn/managed-stream.js';
 import type { ProductionAccountControlService } from './production-account-model.js';
 import { createProductionScheduledWakeSource } from './production-scheduled-wake.js';
 import { withAccountModelDispatchTransaction } from './production-dentry-business.js';
@@ -203,6 +204,7 @@ export interface ProductionNativeModelExecution {
   ): Promise<{
     resolveSendRoute: ResolveProductionDEntrySendRoute;
     references?: readonly ManagedHostService[];
+    resolveManaged?: ResolveManagedStream;
     readModelImage?: ReadProductionModelImage;
     readMemoryIndex?: NonNullable<
       Awaited<
@@ -526,6 +528,14 @@ export function createProductionPersonVmSources(
               await routing.assertCurrent(call, signal);
               owned.redeem?.(call, signal);
               return call;
+            },
+            resolveManaged: owned.resolveManaged,
+            async redeemManaged(call, signal) {
+              await routing.assertCurrent(call, signal);
+              signal.throwIfAborted();
+              if (!owned.redeem)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              owned.redeem(call, signal);
             },
           },
         };

@@ -75,6 +75,7 @@ import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/typ
 import type { ProductionNativeModelExecution } from '../production-sources.js';
 import {
   prepareVocationalAdmission,
+  vocationalToolUnavailable,
   vocationalTools,
 } from '../production-vocational-tools.js';
 import {
@@ -109,6 +110,13 @@ import {
   type ModelReferenceStage,
 } from './reference-request.js';
 import { createTurnSearchServices } from './search.js';
+import {
+  createManagedStream,
+  managedStreamProofHeader,
+  type ManagedStreamSelection,
+  type PreparedManagedStream,
+  type ResolveManagedStream,
+} from './managed-stream.js';
 import type {
   AccountChildWitness,
   NativeModelAccountAttribution,
@@ -276,6 +284,9 @@ export function createProductionNativeModelExecution(
         stopped.signal,
         input.routeRevoked,
       ]).signal;
+      const managedStream = authorizeAccount
+        ? createManagedStream(live)
+        : undefined;
       const selected = new Map<string, SelectedPrompt>();
       const promptDispatches = new Map<string, Promise<void>>();
       const calls = new Map<string, NativeTurnCall>();
@@ -398,6 +409,7 @@ export function createProductionNativeModelExecution(
         const routing = input.scoped;
         return {
           ...access,
+          ...(managedStream && { managedStream: true as const }),
           ...(scoped ? { scoped } : {}),
           ...(routing?.accountModelSelection && {
             accountModelSelection: {
@@ -1894,17 +1906,23 @@ export function createProductionNativeModelExecution(
         ['compaction', '/v1/reference/compaction'],
         ['session-title', '/v1/reference/session-title'],
       ] as const;
-      const references = paths.map<ManagedHostService>(([kind, path]) => ({
-        id: 'model-reference',
-        path,
-        method: 'POST',
-        admissionOwner: 'service',
-        async resolve(request, binding, signal) {
+      const invocation = {
+        async resolve(
+          request: Parameters<ResolveManagedStream>[0],
+          binding: PersonVmBinding,
+          signal: AbortSignal,
+          kind: NativeModelAttemptKind,
+          managed?: ManagedStreamSelection,
+        ): Promise<ResolvedModelReference | PreparedManagedStream> {
           let stage: ModelReferenceStage = 'selection';
           const resolve = async (
             active: AbortSignal,
-          ): Promise<ResolvedModelReference> => {
-            const wanted = await readSelection(request, active);
+          ): Promise<ResolvedModelReference | PreparedManagedStream> => {
+            const wanted: Awaited<ReturnType<typeof readSelection>> & {
+              managed?: ManagedStreamSelection['locator'];
+            } = managed
+              ? { ...managed, managed: managed.locator }
+              : await readSelection(request, active);
             if (
               (wanted.teamGrantEpoch &&
                 (!authorizeAccount || kind === 'session-title')) ||
@@ -1937,6 +1955,7 @@ export function createProductionNativeModelExecution(
                 stage = checkpoint;
               },
             );
+            if (managed && !accountAdmission) return reject();
             stage = 'attribution';
             const childWitness =
               authorizeAccount || kind === 'session-title'
@@ -2418,7 +2437,7 @@ export function createProductionNativeModelExecution(
                 route,
                 issuanceStop.signal,
               ],
-              { timeoutMs: 30_000 },
+              managed ? undefined : { timeoutMs: 30_000 },
             );
             const effective = issuance.signal;
             const readAuthority =
@@ -2444,6 +2463,7 @@ export function createProductionNativeModelExecution(
               throw error;
             }
             let issued = false;
+            let releaseManagedMemory: (() => void) | undefined;
             const abort = () => {
               if (!issued) {
                 issuanceStop.abort(signal.reason);
@@ -2464,6 +2484,7 @@ export function createProductionNativeModelExecution(
               issuanceStop.abort(new PersonVmError('AUTHORIZATION_DENIED'));
               issuance.dispose();
               releaseModelRead?.();
+              releaseManagedMemory?.();
             };
             const entry: NonNullable<ReturnType<typeof calls.get>> = {
               scope,
@@ -2486,6 +2507,261 @@ export function createProductionNativeModelExecution(
               // Denial at egress removes the pending context before it can issue a ticket.
               signal.addEventListener('abort', abort, { once: true });
               effective.throwIfAborted();
+              let dispatchStage: ModelReferenceStage = 'gateway_admission';
+              const prepare = async (admitted: AbortSignal) => {
+                let accountPrompt = accountAdmission?.memoryPrompt;
+                if (managed) {
+                  try {
+                    accountPrompt =
+                      await accountAdmission?.readManagedMemoryPrompt?.(
+                        admitted,
+                      );
+                  } catch (error) {
+                    if (admitted.aborted && error === admitted.reason)
+                      throw new ModelGatewayError('ADMISSION_CLOSED', {
+                        cause: error,
+                      });
+                    throw error;
+                  }
+                }
+                if (managed && accountPrompt) {
+                  const { revoked } = accountPrompt;
+                  const retire = () => issuanceStop.abort(revoked.reason);
+                  revoked.addEventListener('abort', retire, { once: true });
+                  releaseManagedMemory = () =>
+                    revoked.removeEventListener('abort', retire);
+                  if (revoked.aborted) retire();
+                  admitted.throwIfAborted();
+                }
+                dispatchStage = 'execution_evidence';
+                const inherited = new Set(inheritedPromptIndexes);
+                const firstObservedIndex = recoveredOriginalRequestId ? 1 : 0;
+                const direct = coalesced.filter(
+                  (_, index) => !inherited.has(index + firstObservedIndex),
+                );
+                if (entry.business)
+                  entry.business.assertInherited(
+                    accountChild?.inheritedRequestIds ??
+                      prompts
+                        .filter((_member, index) => inherited.has(index))
+                        .map(({ requestId }) => requestId),
+                  );
+                else
+                  await assertDelegatedOrigins(
+                    scope,
+                    coalesced.filter((_, index) =>
+                      inherited.has(index + firstObservedIndex),
+                    ),
+                    call,
+                    admitted,
+                  );
+                dispatchStage = 'vocational_admission';
+                const vocationalAdmission =
+                  vocational && accountAdmission
+                    ? await prepareVocationalAdmission(
+                        { ...accountAdmission, memoryPrompt: accountPrompt },
+                        observation,
+                        admitted,
+                      ).catch((error: unknown) => {
+                        if (
+                          managed &&
+                          error instanceof Error &&
+                          error.message === vocationalToolUnavailable
+                        )
+                          throw new ModelGatewayError('AUTHORIZATION_DENIED', {
+                            cause: error,
+                          });
+                        throw error;
+                      })
+                    : undefined;
+                dispatchStage = 'execution_evidence';
+                const evidence = await persistExecution(
+                  call,
+                  scope,
+                  accountAdmission?.goal
+                    ? [accountAdmission.goal.messageId]
+                    : scope.scheduled || call.native.scheduledOnly
+                      ? scheduled!.map(({ messageId }) => messageId)
+                      : accountChild
+                        ? [...accountChild.inheritedRequestIds].sort()
+                        : prompts.map((member) => member.requestId).sort(),
+                  direct.map((member) => member.requestId).sort(),
+                  delegated,
+                  {
+                    build: host.nativeExecutionBuild ?? null,
+                    observation,
+                    prompts,
+                    moduleConfigRevisionRef:
+                      (!accountAdmission || accountPrompt) &&
+                      matchesMemoryTools(observation)
+                        ? memory?.moduleConfigRevisionRef
+                        : undefined,
+                    recoveredOriginalRequestId,
+                    accountSchedule: accountAdmission?.scheduleTurn,
+                    toolDelegation: accountAdmission?.toolDelegation,
+                    accountGoal: accountAdmission?.goal,
+                    managedTools: vocationalAdmission?.declarations,
+                    ...((accountChild ||
+                      (accountAdmission &&
+                        delegated &&
+                        accountAdmission.session.parentNativeSessionId !==
+                          null)) && {
+                      accountDelegated: true,
+                    }),
+                  },
+                  admitted,
+                  entry.business,
+                );
+                entry.persisted = true;
+                const business = entry.business;
+                const ordinaryAccount =
+                  accountAdmission?.loginSessionId &&
+                  !accountAdmission.goal &&
+                  !accountAdmission.rootRelay &&
+                  !accountAdmission.teamRootRelay &&
+                  !accountAdmission.toolDelegation &&
+                  !accountAdmission.brandMediaAi &&
+                  business &&
+                  !business.recovering &&
+                  call.native.parentSessionId === null &&
+                  call.native.sessionId === call.native.rootSessionId &&
+                  !delegated &&
+                  !scheduled &&
+                  !recoveredOriginalRequestId &&
+                  kind === 'assistant'
+                    ? await readAccountExecutionProjection(
+                        call,
+                        business,
+                        admitted,
+                        accountAdmission?.withModelEvidence,
+                      )
+                    : undefined;
+                if (ordinaryAccount)
+                  entry.executionProjection = ordinaryAccount.projection;
+                else
+                  await assertPersistedExecution(
+                    call,
+                    admitted,
+                    scope.scheduled,
+                    entry.business,
+                    accountAdmission?.scheduleTurn,
+                    accountAdmission?.goal,
+                  );
+                if (recoveredOriginalRequestId && !evidence?.request.human)
+                  return reject();
+                const human = evidence?.request.human?.occurrence;
+                const author =
+                  human &&
+                  (accountPrompt ? [scope] : coalesced).find(
+                    (member) =>
+                      member.sessionId === human.sessionId &&
+                      member.scopeId === human.scopeId &&
+                      member.requestId === human.requestId,
+                  );
+                if (evidence?.origin.moduleConfigRevisionRef && author) {
+                  entry.memoryEvidence = evidence;
+                  entry.memoryAuthor = author;
+                }
+                if (vocationalAdmission && !author) return reject();
+                if (
+                  vocationalAdmission &&
+                  observation?.vocationalFiles &&
+                  evidence?.request.human
+                ) {
+                  const reader = (
+                    [
+                      ['all', ['workspace.project', 'python.execute']],
+                      ['document', ['workspace.document.read']],
+                      ['csv', ['cloud.process.execute']],
+                    ] as const
+                  )
+                    .map(([fileScope, tools]) => ({
+                      fileScope,
+                      pins: tools.flatMap(
+                        (tool) => vocationalAdmission.pins.get(tool) ?? [],
+                      ),
+                    }))
+                    .find(({ pins }) => pins.length > 0);
+                  if (reader)
+                    entry.vocationalFileRequest = {
+                      request: evidence.request,
+                      ...reader,
+                    };
+                }
+                if (kind === 'assistant')
+                  for (const member of direct)
+                    sourceExecutions.set(member, call.execution);
+                if (
+                  profileOwner &&
+                  !delegated &&
+                  !scope.scheduled &&
+                  coalesced.length
+                )
+                  trackTurn(
+                    scope,
+                    profileOwner,
+                    address,
+                    sourceTurn,
+                    coalesced,
+                  );
+                dispatchStage = 'reserve_call';
+                if (managed) {
+                  if (!accountAdmission?.assertManagedAttempt) return reject();
+                  await accountAdmission.assertManagedAttempt(admitted);
+                }
+                if (
+                  ordinaryAccount &&
+                  performance.now() >= ordinaryAccount.loginDeadline
+                )
+                  return reject();
+                await host.reserveNativeModelCall(call);
+                admitted.throwIfAborted();
+                if (evidence && author) {
+                  // Model references and tool facts use separate
+                  // transports. A later request cannot evict an older
+                  // receipt before the prompt carrier has drained.
+                  if (
+                    accountPrompt &&
+                    (entry.memoryAuthor === author || vocationalAdmission)
+                  ) {
+                    toolRequests.set(author, new Map());
+                    accountPrompt.register(
+                      evidence.request.nativeAttemptId,
+                      (fact, signal, args) =>
+                        publishMemoryCall(author, fact, signal, args),
+                    );
+                  }
+                  toolRequests
+                    .get(author)
+                    ?.set(evidence.request.nativeAttemptId, {
+                      ...evidence,
+                      business: entry.business,
+                      vocationalAdmission,
+                    });
+                }
+              };
+              if (managed) {
+                return {
+                  call,
+                  lifetime: effective,
+                  prepare,
+                  wake: accountAdmission?.loginSessionId
+                    ? (active, resume) => {
+                        const context = {
+                          ...call.context,
+                          requestId: randomUUID(),
+                        };
+                        return host.current.withCurrentSelection(
+                          context,
+                          scope.identity,
+                          active,
+                          () => resume(context),
+                        );
+                      }
+                    : undefined,
+                  close: revoke,
+                };
+              }
               input.bindReference(call, signal);
               return {
                 context: call.context,
@@ -2497,7 +2773,6 @@ export function createProductionNativeModelExecution(
                   );
                 },
                 async dispatch(response, current) {
-                  let dispatchStage: ModelReferenceStage = 'gateway_admission';
                   try {
                     current.throwIfAborted();
                     using authorizationLink = createLinkedAbortSignal([
@@ -2509,216 +2784,7 @@ export function createProductionNativeModelExecution(
                       call,
                       authorization,
                       async (admitted) => {
-                        dispatchStage = 'execution_evidence';
-                        const inherited = new Set(inheritedPromptIndexes);
-                        const firstObservedIndex = recoveredOriginalRequestId
-                          ? 1
-                          : 0;
-                        const direct = coalesced.filter(
-                          (_, index) =>
-                            !inherited.has(index + firstObservedIndex),
-                        );
-                        if (entry.business)
-                          entry.business.assertInherited(
-                            accountChild?.inheritedRequestIds ??
-                              prompts
-                                .filter((_member, index) =>
-                                  inherited.has(index),
-                                )
-                                .map(({ requestId }) => requestId),
-                          );
-                        else
-                          await assertDelegatedOrigins(
-                            scope,
-                            coalesced.filter((_, index) =>
-                              inherited.has(index + firstObservedIndex),
-                            ),
-                            call,
-                            admitted,
-                          );
-                        dispatchStage = 'vocational_admission';
-                        const vocationalAdmission =
-                          vocational && accountAdmission
-                            ? await prepareVocationalAdmission(
-                                accountAdmission,
-                                observation,
-                                admitted,
-                              )
-                            : undefined;
-                        dispatchStage = 'execution_evidence';
-                        const evidence = await persistExecution(
-                          call,
-                          scope,
-                          accountAdmission?.goal
-                            ? [accountAdmission.goal.messageId]
-                            : scope.scheduled || call.native.scheduledOnly
-                              ? scheduled!.map(({ messageId }) => messageId)
-                              : accountChild
-                                ? [...accountChild.inheritedRequestIds].sort()
-                                : prompts
-                                    .map((member) => member.requestId)
-                                    .sort(),
-                          direct.map((member) => member.requestId).sort(),
-                          delegated,
-                          {
-                            build: host.nativeExecutionBuild ?? null,
-                            observation,
-                            prompts,
-                            moduleConfigRevisionRef:
-                              (!accountAdmission ||
-                                accountAdmission.memoryPrompt) &&
-                              matchesMemoryTools(observation)
-                                ? memory?.moduleConfigRevisionRef
-                                : undefined,
-                            recoveredOriginalRequestId,
-                            accountSchedule: accountAdmission?.scheduleTurn,
-                            toolDelegation: accountAdmission?.toolDelegation,
-                            accountGoal: accountAdmission?.goal,
-                            managedTools: vocationalAdmission?.declarations,
-                            ...((accountChild ||
-                              (accountAdmission &&
-                                delegated &&
-                                accountAdmission.session
-                                  .parentNativeSessionId !== null)) && {
-                              accountDelegated: true,
-                            }),
-                          },
-                          admitted,
-                          entry.business,
-                        );
-                        entry.persisted = true;
-                        const business = entry.business;
-                        const ordinaryAccount =
-                          accountAdmission?.loginSessionId &&
-                          !accountAdmission.goal &&
-                          !accountAdmission.rootRelay &&
-                          !accountAdmission.teamRootRelay &&
-                          !accountAdmission.toolDelegation &&
-                          !accountAdmission.brandMediaAi &&
-                          business &&
-                          !business.recovering &&
-                          call.native.parentSessionId === null &&
-                          call.native.sessionId === call.native.rootSessionId &&
-                          !delegated &&
-                          !scheduled &&
-                          !recoveredOriginalRequestId &&
-                          kind === 'assistant'
-                            ? await readAccountExecutionProjection(
-                                call,
-                                business,
-                                admitted,
-                                accountAdmission?.withModelEvidence,
-                              )
-                            : undefined;
-                        if (ordinaryAccount)
-                          entry.executionProjection =
-                            ordinaryAccount.projection;
-                        else
-                          await assertPersistedExecution(
-                            call,
-                            admitted,
-                            scope.scheduled,
-                            entry.business,
-                            accountAdmission?.scheduleTurn,
-                            accountAdmission?.goal,
-                          );
-                        if (
-                          recoveredOriginalRequestId &&
-                          !evidence?.request.human
-                        )
-                          return reject();
-                        const human = evidence?.request.human?.occurrence;
-                        const accountPrompt = accountAdmission?.memoryPrompt;
-                        const author =
-                          human &&
-                          (accountPrompt ? [scope] : coalesced).find(
-                            (member) =>
-                              member.sessionId === human.sessionId &&
-                              member.scopeId === human.scopeId &&
-                              member.requestId === human.requestId,
-                          );
-                        if (
-                          evidence?.origin.moduleConfigRevisionRef &&
-                          author
-                        ) {
-                          entry.memoryEvidence = evidence;
-                          entry.memoryAuthor = author;
-                        }
-                        if (vocationalAdmission && !author) return reject();
-                        if (
-                          vocationalAdmission &&
-                          observation?.vocationalFiles &&
-                          evidence?.request.human
-                        ) {
-                          const reader = (
-                            [
-                              ['all', ['workspace.project', 'python.execute']],
-                              ['document', ['workspace.document.read']],
-                              ['csv', ['cloud.process.execute']],
-                            ] as const
-                          )
-                            .map(([fileScope, tools]) => ({
-                              fileScope,
-                              pins: tools.flatMap(
-                                (tool) =>
-                                  vocationalAdmission.pins.get(tool) ?? [],
-                              ),
-                            }))
-                            .find(({ pins }) => pins.length > 0);
-                          if (reader)
-                            entry.vocationalFileRequest = {
-                              request: evidence.request,
-                              ...reader,
-                            };
-                        }
-                        if (kind === 'assistant')
-                          for (const member of direct)
-                            sourceExecutions.set(member, call.execution);
-                        if (
-                          profileOwner &&
-                          !delegated &&
-                          !scope.scheduled &&
-                          coalesced.length
-                        )
-                          trackTurn(
-                            scope,
-                            profileOwner,
-                            address,
-                            sourceTurn,
-                            coalesced,
-                          );
-                        dispatchStage = 'reserve_call';
-                        if (
-                          ordinaryAccount &&
-                          performance.now() >= ordinaryAccount.loginDeadline
-                        )
-                          return reject();
-                        await host.reserveNativeModelCall(call);
-                        admitted.throwIfAborted();
-                        if (evidence && author) {
-                          // Model references and tool facts use separate
-                          // transports. A later request cannot evict an older
-                          // receipt before the prompt carrier has drained.
-                          if (
-                            accountPrompt &&
-                            (entry.memoryAuthor === author ||
-                              vocationalAdmission)
-                          ) {
-                            toolRequests.set(author, new Map());
-                            accountPrompt.register(
-                              evidence.request.nativeAttemptId,
-                              (fact, signal, args) =>
-                                publishMemoryCall(author, fact, signal, args),
-                            );
-                          }
-                          toolRequests
-                            .get(author)
-                            ?.set(evidence.request.nativeAttemptId, {
-                              ...evidence,
-                              business: entry.business,
-                              vocationalAdmission,
-                            });
-                        }
+                        await prepare(admitted);
                         dispatchStage = 'issue_reference';
                         return input.issueCall(
                           call,
@@ -2732,6 +2798,9 @@ export function createProductionNativeModelExecution(
                     response.writeHead(200, {
                       'content-type': 'application/json',
                       'cache-control': 'no-store',
+                      ...(managedStream && {
+                        [managedStreamProofHeader]: managedStream.offer,
+                      }),
                     });
                     response.end(JSON.stringify({ reference }));
                   } catch (error) {
@@ -2757,7 +2826,43 @@ export function createProductionNativeModelExecution(
             throw error;
           }
         },
+      };
+
+      const references = paths.map<ManagedHostService>(([kind, path]) => ({
+        id: 'model-reference',
+        path,
+        method: 'POST',
+        admissionOwner: 'service',
+        async resolve(request, binding, signal) {
+          const reference = await invocation.resolve(
+            request,
+            binding,
+            signal,
+            kind,
+          );
+          if (!('dispatch' in reference)) return reject();
+          return reference;
+        },
       }));
+      const resolveManaged: ResolveManagedStream | undefined = managedStream
+        ? (request, binding, signal) =>
+            managedStream.resolve(
+              request,
+              binding,
+              signal,
+              async (selection) => {
+                const stream = await invocation.resolve(
+                  request,
+                  binding,
+                  signal,
+                  'assistant',
+                  selection,
+                );
+                if (!('prepare' in stream)) return reject();
+                return stream;
+              },
+            )
+        : undefined;
       const delivery = createTurnDelivery({ calls, host, run, assertCall });
       let closing: Promise<void> | undefined;
       const owner: Installed = {
@@ -2814,6 +2919,7 @@ export function createProductionNativeModelExecution(
         confirmStopped: input.confirmTransportStopped,
         ...delivery,
         readModelImage: createTurnImageReader(run, readAuthorizedCall),
+        resolveManaged,
         references: [
           ...references,
           ...createTurnSearchServices(input, host, {
@@ -2858,6 +2964,7 @@ export function createProductionNativeModelExecution(
             entry.scope.revoked,
             entry.route,
             signal,
+            ...(entry.account?.assertManagedAttempt ? [entry.revokedAt] : []),
             ...(entry.deliveryStop ? [entry.deliveryStop.signal] : []),
           ]);
           if (delivery.signal.aborted) {

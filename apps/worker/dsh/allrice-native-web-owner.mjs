@@ -2457,6 +2457,32 @@ function mountWorkspacePermissions(ctx) {
   for (const session of sessions.list()) pin(session);
 }
 
+// A reference success proves that the current carrier reached a Worker that
+// offers this protocol. A late reference cannot confirm a replacement carrier.
+export function createManagedStreamNegotiation() {
+  let carrier;
+  let offer;
+  return {
+    get offer() {
+      return offer;
+    },
+    open(next) {
+      if (carrier !== next) offer = undefined;
+      carrier = next;
+    },
+    confirm(opened, reference, proof) {
+      if (
+        !opened ||
+        opened !== carrier ||
+        typeof reference !== 'string' ||
+        !/^[A-Za-z0-9_-]{43}$/.test(reference)
+      )
+        return;
+      offer = proof && /^[A-Za-z0-9_-]{43}$/.test(proof) ? proof : undefined;
+    },
+  };
+}
+
 export function apply(ctx, config) {
   return applyNativeWebOwner(ctx, config);
 }
@@ -2684,6 +2710,7 @@ export function applyNativeWebOwner(
           const modelCalls = new Map();
           const scheduleWrites = new Map();
           let writeCarrier;
+          const streamNegotiation = createManagedStreamNegotiation();
           // This listener runs in the same native owner as the call slot.
           // A Worker-side stream notification cannot attest a live attempt.
           const assistantOpenings = new WeakMap();
@@ -2891,6 +2918,7 @@ export function applyNativeWebOwner(
                     ))
                 )
                   return globalThis.Response.json(false);
+                streamNegotiation.open(value.carrier);
                 writeCarrier = value.carrier;
                 return globalThis.Response.json(true);
               }
@@ -3332,7 +3360,12 @@ export function applyNativeWebOwner(
                 : new globalThis.Response(null, { status: 404 });
             },
           });
-          async function resolveCallReference(selection, active, purpose) {
+          async function resolveCallReference(
+            selection,
+            active,
+            purpose,
+            invocation,
+          ) {
             const key = JSON.stringify([
               selection.sessionId,
               purpose ?? 'assistant',
@@ -3358,6 +3391,43 @@ export function applyNativeWebOwner(
             active.addEventListener('abort', release, { once: true });
             try {
               active.throwIfAborted();
+              const carrier = writeCarrier;
+              const { offer } = streamNegotiation;
+              if (
+                modelAdapter.managedStream &&
+                carrier &&
+                offer &&
+                invocation &&
+                !purpose &&
+                !selection.teamGrantEpoch &&
+                !selection.teamHistorySubjects &&
+                !selection.teamHistoryReturns &&
+                !selection.subagentGrantEpoch &&
+                !selection.brandMediaGrant
+              ) {
+                const agent = scope.agents.get(selection.sessionId);
+                // PR 2 can only stage this preparation after its authenticated
+                // prove. Require adoption on this exact DSH invocation signal.
+                const locator =
+                  agent &&
+                  account?.readTurnPreparationReceipt?.(agent, invocation);
+                if (locator) {
+                  const request = Buffer.from(
+                    JSON.stringify({
+                      ...selection,
+                      adapterId: id,
+                      recipient: owned.recipient,
+                      offer,
+                      locator,
+                    }),
+                  );
+                  if (request.byteLength <= 1536)
+                    return {
+                      managedSelection: request.toString('base64url'),
+                      release,
+                    };
+                }
+              }
               const endpoint = new URL(
                 purpose ? '/v1/reference/' + purpose : '/v1/reference',
                 origin,
@@ -3384,11 +3454,15 @@ export function applyNativeWebOwner(
                     : 'Native managed model call was denied',
                 );
               }
-              return {
-                reference: (await response.json()).reference,
-                recipient: owned.recipient,
-                release,
-              };
+              const { reference } = await response.json();
+              active.throwIfAborted();
+              if (modelAdapter.managedStream)
+                streamNegotiation.confirm(
+                  carrier,
+                  reference,
+                  response.headers.get('x-allrice-managed-stream-proof'),
+                );
+              return { reference, recipient: owned.recipient, release };
             } catch (error) {
               await release();
               throw error;
@@ -3435,6 +3509,10 @@ export function applyNativeWebOwner(
                   ...(retained && { historicalModels: retained }),
                   lifetime: signal,
                   resolveCallReference,
+                  ...(modelAdapter.managedStream &&
+                  account?.readTurnPreparationReceipt
+                    ? { managedStream: true }
+                    : {}),
                   prepareBrandMediaModelRequest:
                     account?.prepareBrandMediaModelRequest &&
                     ((request) =>
