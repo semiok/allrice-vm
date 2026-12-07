@@ -1314,6 +1314,7 @@ export async function apply(ctx: Context, config: Configuration) {
       if (
         receipts !== undefined &&
         (!binding ||
+          typeof requestId !== 'string' ||
           !requestId ||
           requestId.length > 256 ||
           !Array.isArray(receipts) ||
@@ -1329,28 +1330,32 @@ export async function apply(ctx: Context, config: Configuration) {
       // DSH owns receipt retention and serializes its native model write.
       // Bind the exact unoffered A4 occurrence while the controller awaits its
       // model checks. The Host retains admission authority until this joins.
-      using held =
+      const held =
         receipts && requestId
           ? ctx.fileUploads.bindPrompt(agent, receipts, requestId)
           : undefined;
-      const result = await ctx.sessionController.selectModel({
-        sessionId: id,
-        provider: selected.provider,
-        model: selected.model,
-        reasoningEffort: selected.reasoningEffort,
-      });
-      if (!isDeepStrictEqual(result.selected, selected))
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      if (
-        agent !== ctx.agents.get(id) ||
-        live !== ctx.sessions.get(id) ||
-        !(await ctx.sessions.flush(live)) ||
-        live !== ctx.sessions.get(id) ||
-        agent !== ctx.agents.get(id)
-      )
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      signal.throwIfAborted();
-      return null;
+      try {
+        const result = await ctx.sessionController.selectModel({
+          sessionId: id,
+          provider: selected.provider,
+          model: selected.model,
+          reasoningEffort: selected.reasoningEffort,
+        });
+        if (!isDeepStrictEqual(result.selected, selected))
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        if (
+          agent !== ctx.agents.get(id) ||
+          live !== ctx.sessions.get(id) ||
+          !(await ctx.sessions.flush(live)) ||
+          live !== ctx.sessions.get(id) ||
+          agent !== ctx.agents.get(id)
+        )
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        signal.throwIfAborted();
+        return null;
+      } finally {
+        held?.[Symbol.dispose]();
+      }
     },
   };
   type Command = keyof typeof commands;
