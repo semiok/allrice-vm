@@ -67,6 +67,7 @@ const selection = (offer: string): ManagedStreamSelection => ({
   adapterId: 'a'.repeat(64),
   provider: 'openai',
   model: 'fixture-model',
+  modelChoice: null,
 });
 const encode = (value: ManagedStreamSelection) =>
   Buffer.from(JSON.stringify(value)).toString('base64url');

@@ -3416,7 +3416,7 @@ export function applyNativeWebOwner(
                 )?.active;
                 // Every native opening consumes its own dispatch. The adopted
                 // human receipt stays fixed through later steps of that turn.
-                const locator =
+                const managed =
                   agent &&
                   account?.takeManagedTurnReceipt?.(
                     agent,
@@ -3428,7 +3428,8 @@ export function applyNativeWebOwner(
                       reasoningEffort,
                     },
                   );
-                if (locator) {
+                if (managed) {
+                  const { locator, modelChoice } = managed;
                   if (!carrier || !offer)
                     throw Error('Native managed stream carrier is unavailable');
                   const request = Buffer.from(
@@ -3438,6 +3439,7 @@ export function applyNativeWebOwner(
                       recipient: owned.recipient,
                       offer,
                       locator,
+                      modelChoice,
                     }),
                   );
                   if (request.byteLength > 1536)

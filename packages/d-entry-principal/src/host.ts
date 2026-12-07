@@ -463,6 +463,8 @@ class Scope implements Projection {
         kind: 'allrice-d-entry',
         scopeId: issue.scopeId,
         identity: Object.freeze({ ...issue.identity }),
+        ...('managedTurn' in issue &&
+          issue.managedTurn === 2 && { managedTurn: 2 }),
       });
       this.peer = parent.ctx.connection.createPeer({
         principal,

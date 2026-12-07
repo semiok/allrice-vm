@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
+import { accountPickerReceipt } from '../../native-web/account-capabilities/model-wire.js';
 import { z } from 'zod';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
 import {
@@ -37,6 +38,9 @@ const selectionSchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   provider: z.enum(['openai-codex', 'openai', 'deepseek']),
   model: z.string().min(1).max(128),
+  modelChoice: accountPickerReceipt(z)
+    .extend({ reasoningEffort: z.string().min(1).max(32) })
+    .nullable(),
   adapterId: z.string().regex(/^[a-f0-9]{64}$/),
   recipient: z.string().length(43),
   subagentGrantEpoch: z.uuid().optional(),

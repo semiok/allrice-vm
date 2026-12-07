@@ -104,10 +104,13 @@ async function currentWriteTarget(
       signal,
     );
     if (employee?.workspaceId !== binding.workspaceId) return denied();
+    return employee;
   };
   // Revocation takes its row locks before ordering on the advisory keys.
   // Acquire the employee locks before taking shared scope locks as well.
-  if (options?.publication) await assertEmployee();
+  const pinnedEmployee = options?.publication
+    ? await assertEmployee()
+    : undefined;
   const employeeId = await readEmployeeAssignment(
     tx,
     binding,
@@ -175,9 +178,7 @@ async function currentWriteTarget(
     origin.binding.preset.employeeRevision !== binding.preset.employeeRevision
   )
     return denied();
-  if (!options?.publication) await assertEmployee();
-
-  return employeeId;
+  return { employeeId, employee: pinnedEmployee ?? (await assertEmployee()) };
 }
 
 export async function assertDEntryA2WriteOpen(
@@ -186,6 +187,24 @@ export async function assertDEntryA2WriteOpen(
   options?: A2WriteTargetOptions,
 ): Promise<void> {
   await currentWriteTarget(tx, binding, undefined, options);
+}
+
+/** The effective assignment and the root's immutable preset can have
+ * different revisions. Return the employee protected by this A2 grant. */
+export async function readDEntryA2WritePublicationEmployee(
+  tx: TransactionSql,
+  binding: DEntryEmployeeSessionBinding,
+  signal: AbortSignal,
+) {
+  const { employee } = await currentWriteTarget(tx, binding, undefined, {
+    pinRoot: true,
+    publication: true,
+    signal,
+  });
+  return {
+    employeeRevision: employee.employeeRevision,
+    employeeVersionId: employee.employeeVersionId,
+  };
 }
 
 function physicalScope(
@@ -278,7 +297,11 @@ export async function recordDEntryA2Write(
       select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as locked`;
     if (!scope?.locked) return denied();
   }
-  const employeeId = await currentWriteTarget(tx, binding, observedEmployeeId);
+  const { employeeId } = await currentWriteTarget(
+    tx,
+    binding,
+    observedEmployeeId,
+  );
   const [accepted] = await tx`insert into allrice_d_entry_a2_write_operations
       (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id,page_terminal)

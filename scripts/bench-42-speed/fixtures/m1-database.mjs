@@ -36,6 +36,22 @@ try {
     });
     if (!account.created || account.user.email !== email)
       throw Error('BENCH_M1_PRINCIPAL');
+    const operatorEmail = 'qa-bench-maintenance-' + runId + '@example.invalid';
+    const operator = await ensureBootstrapPortalPrincipal({
+      organizationSlug: 'allrice-platform',
+      organizationName: 'Isolated maintenance',
+      workspaceSlug: 'control-plane',
+      workspaceName: 'Control plane',
+      email: operatorEmail,
+      displayName: 'Benchmark maintenance',
+      role: 'member',
+    });
+    if (
+      !operator.created ||
+      operator.user.email !== operatorEmail ||
+      operator.user.id === account.user.id
+    )
+      throw Error('BENCH_M1_MAINTENANCE_PRINCIPAL');
     const choice = {
       personId: account.user.id,
       organizationId: account.organizationId,
@@ -63,8 +79,14 @@ try {
         configuration=configuration || '{"workModel":"gpt-6.2-sol","reasoningEffort":"high"}'::jsonb where singleton`;
     });
     const login = await createSession(account.user.id);
+    const maintenance = await createSession(operator.user.id);
     process.stdout.write(
-      JSON.stringify({ ...choice, workspaceId: account.workspaceId, login }),
+      JSON.stringify({
+        ...choice,
+        workspaceId: account.workspaceId,
+        login,
+        maintenance,
+      }),
     );
   } else if (action === 'release-identities' || action === 'owned-identities') {
     const rows = await db`select v.vm_id id, u.email, u.username
@@ -79,6 +101,11 @@ try {
       throw Error('BENCH_M1_FOREIGN_VM');
     if (action === 'release-identities' && process.env.ALLRICE_BENCH_LOGIN)
       await revokeSession(process.env.ALLRICE_BENCH_LOGIN);
+    if (
+      action === 'release-identities' &&
+      process.env.ALLRICE_BENCH_MAINTENANCE
+    )
+      await revokeSession(process.env.ALLRICE_BENCH_MAINTENANCE);
     process.stdout.write(JSON.stringify(rows.map(({ id }) => id)));
   } else if (action === 'owned-job') {
     const rows =

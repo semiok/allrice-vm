@@ -805,6 +805,114 @@ export async function openLane(
         return session;
       },
       target,
+      async retireSchedules(
+        requests: readonly { session: string; receipt: ScheduleReceipt }[],
+        deadline: AbortSignal,
+      ) {
+        const scope = wire.account(session);
+        const accountId = scope?.get('accountId');
+        const organizationId = scope?.get('organizationId');
+        const workspaceId = scope?.get('workspaceId');
+        const personId = target.personId;
+        check(
+          engine === 'allrice' &&
+            accountId &&
+            organizationId &&
+            workspaceId &&
+            personId &&
+            requests.every(
+              ({ session, receipt }) =>
+                idPattern.test(session) && idPattern.test(receipt.id),
+            ),
+          'schedule-cleanup-scope-unconfirmed',
+        );
+        for (const { session, receipt } of requests) {
+          const result = await withBrowserDeadline(cancel, deadline, () =>
+            page.evaluate(
+              async ({
+                origin,
+                accountId,
+                organizationId,
+                workspaceId,
+                personId,
+                sessionId,
+                id,
+              }) => {
+                if (location.origin !== origin)
+                  throw Error('BENCH_SCHEDULE_ORIGIN');
+                async function invoke(
+                  method: 'schedule/list' | 'schedule/delete',
+                  request: object,
+                ) {
+                  const rpcId = crypto.randomUUID();
+                  const response = await fetch('/api/v1/d-entry/account/rpc', {
+                    method: 'POST',
+                    redirect: 'error',
+                    cache: 'no-store',
+                    credentials: 'same-origin',
+                    signal: AbortSignal.timeout(10_000),
+                    headers: {
+                      'content-type': 'application/json',
+                      'x-allrice-organization-id': organizationId,
+                      'x-allrice-workspace-id': workspaceId,
+                      'x-allrice-expected-viewer-id': personId,
+                    },
+                    body: JSON.stringify({
+                      accountId,
+                      endpoint: method,
+                      envelope: JSON.stringify({
+                        type: 'client-request',
+                        method,
+                        rpcId,
+                        payload: { args: { request } },
+                      }),
+                    }),
+                  });
+                  if (!response.ok) {
+                    await response.arrayBuffer();
+                    throw Error('BENCH_SCHEDULE_CLEANUP_HTTP');
+                  }
+                  const frame = await response.json();
+                  if (
+                    frame?.type !== 'server-response' ||
+                    frame.rpcId !== rpcId ||
+                    frame.result?.ok !== true
+                  )
+                    throw Error('BENCH_SCHEDULE_CLEANUP_RECEIPT');
+                  return frame.result.value;
+                }
+                const before = await invoke('schedule/list', { sessionId });
+                if (
+                  !Array.isArray(before) ||
+                  before.filter(
+                    (task) => task?.id === id && task.sessionId === sessionId,
+                  ).length !== 1
+                )
+                  return false;
+                const removed = await invoke('schedule/delete', {
+                  sessionId,
+                  id,
+                });
+                if (removed?.deleted !== true) return false;
+                const after = await invoke('schedule/list', { sessionId });
+                return (
+                  Array.isArray(after) && after.every((task) => task?.id !== id)
+                );
+              },
+              {
+                origin,
+                accountId,
+                organizationId,
+                workspaceId,
+                personId,
+                sessionId: session,
+                id: receipt.id,
+              },
+            ),
+          );
+          check(result, 'schedule-cleanup-readback-unconfirmed');
+        }
+      },
       async readSchedules(
         requests: readonly { session: string; receipt?: ScheduleReceipt }[],
         timeoutMs: number,

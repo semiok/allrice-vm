@@ -91,70 +91,6 @@ export async function modelForRoot(
   return readAccountModelForRoot(binding, entry.adapter, tx, true);
 }
 
-const projectedModel = z.object({
-  provider: z.string(),
-  model: z.string(),
-  reasoningEffort: z.string(),
-});
-const modelSelection = z.object({
-  lastUsed: projectedModel,
-  next: projectedModel,
-});
-
-export async function readPromptModelSelection(
-  scope: Pick<DEntryPrincipalControlScope, 'invoke'>,
-  scopeId: string,
-  sessionId: string,
-  signal: AbortSignal,
-) {
-  const method = TYPERT_REMOTE.methods['session/projections'];
-  const projection = await scope
-    .invoke(
-      {
-        endpoint: 'session/projections',
-        scopeId,
-        args: method
-          .input({ strict: true })
-          .create()
-          .parse({ request: { sessionId } }),
-      },
-      signal,
-    )
-    .catch((error: unknown) => {
-      signal.throwIfAborted();
-      if (
-        error instanceof RemoteError &&
-        error.code === 'session/projections-unavailable'
-      )
-        return null;
-      throw error;
-    });
-  if (
-    projection?.endpoint !== 'session/projections' ||
-    projection.value?.kind !== 'sequenced'
-  )
-    return null;
-  const observed = modelSelection.safeParse(
-    projection.value.values.modelSelection,
-  );
-  return observed.success ? observed.data : null;
-}
-
-export function promptModelMatches(
-  observed: Awaited<ReturnType<typeof readPromptModelSelection>>,
-  selected: z.infer<typeof projectedModel>,
-) {
-  return (
-    observed !== null &&
-    [observed.lastUsed, observed.next].every(
-      (choice) =>
-        choice.provider === selected.provider &&
-        choice.model === selected.model &&
-        choice.reasoningEffort === selected.reasoningEffort,
-    )
-  );
-}
-
 /** An open transaction fences revocation, but the login can expire while
  * the Guest prepares the delegation. Read the same login again at the offer. */
 export async function prepareDelegatedInboxPrompt(
@@ -672,6 +608,8 @@ export function createAccountHostTaskRuntime(
             {
               scopeId,
               access: 'execute',
+              ...(prepareTurn &&
+                owner.managedStreamCarrier && { managedTurn: 2 }),
               identity: {
                 organizationId: binding.organizationId,
                 workspaceId: binding.workspaceId,
@@ -749,35 +687,6 @@ export function createAccountHostTaskRuntime(
                     }
                   : prompt,
               } as const;
-              // Compare a read-only observation with the route pinned at
-              // offer time. A changed route still takes the sync path.
-              const observedModel =
-                authority.sessionStarted === true &&
-                source === 'prompt' &&
-                task.input.brandMediaAi === undefined &&
-                accountModelSelectionEnabled(
-                  entry.adapter,
-                  binding.nativeSessionId,
-                ) &&
-                prompt.request.content.every((part) => part.type === 'text')
-                  ? await readPromptModelSelection(
-                      scope,
-                      scopeId,
-                      binding.nativeSessionId,
-                      preparing,
-                    ).catch((error: unknown) => {
-                      signal.throwIfAborted();
-                      // A slow optional projection still has the original
-                      // model synchronization path under current authority.
-                      if (
-                        error === preparing.reason &&
-                        error instanceof DOMException &&
-                        error.name === 'TimeoutError'
-                      )
-                        return null;
-                      throw error;
-                    })
-                  : null;
               stage = 'inbox-authority';
               let joinedScope = false;
               let nativeAcknowledged = false;
@@ -800,6 +709,12 @@ export function createAccountHostTaskRuntime(
                   stage = 'team-return-authority';
                   await report.assertBeforeOffer(tx, active);
                 }
+                if (staged && 'authority' in staged)
+                  await assertDEntryA2WriteOpen(tx, binding, {
+                    pinRoot: true,
+                    publication: true,
+                    signal: active,
+                  });
                 stage = 'model-route';
                 const route = await modelForRoot(entry, binding, tx);
                 const selected = route?.selected;
@@ -809,6 +724,8 @@ export function createAccountHostTaskRuntime(
                     !isDeepStrictEqual(proof.carrier, managed) ||
                     proof.taskId !== task.id ||
                     proof.loginSessionId !== authority.context.sessionId ||
+                    proof.employeeRevision !== authority.employeeRevision ||
+                    proof.employeeVersionId !== authority.employeeVersionId ||
                     locator.requestId !== task.requestId ||
                     locator.scopeId !== scopeId ||
                     locator.sessionId !== binding.nativeSessionId ||
@@ -838,18 +755,15 @@ export function createAccountHostTaskRuntime(
                     );
                     throw unavailable();
                   }
-                  await assertDEntryA2WriteOpen(tx, binding, {
-                    pinRoot: true,
-                    publication: true,
-                    signal: active,
-                  });
                 }
                 active.throwIfAborted();
                 // The model policy and selection stay under this same writer
                 // fence. Text admission uses the authorized model again at
                 // A5. Attachments can inspect the live model during admission
                 // and continue to receive a synchronized selection.
-                if (selected && !promptModelMatches(observedModel, selected)) {
+                if (receipts.length && !(await confirmAttachments(active)))
+                  throw denied();
+                if (selected) {
                   stage = 'sync-model';
                   await readCurrentWorkspaceWriteContext(
                     authority.context,
@@ -863,7 +777,10 @@ export function createAccountHostTaskRuntime(
                     {
                       id: binding.nativeSessionId,
                       selected,
-                      ...(entry.modelSyncLive && { binding }),
+                      ...(entry.modelSyncLive && {
+                        binding,
+                        skipMatching: receipts.length === 0,
+                      }),
                     },
                     active,
                     owner,
@@ -871,7 +788,11 @@ export function createAccountHostTaskRuntime(
                   );
                 }
                 stage = 'inbox-authority';
-                if (receipts.length && !(await confirmAttachments(active)))
+                if (
+                  selected &&
+                  receipts.length &&
+                  !(await confirmAttachments(active))
+                )
                   throw denied();
                 await readCurrentWorkspaceWriteContext(
                   authority.context,

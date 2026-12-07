@@ -21,6 +21,7 @@ export {
   finishDEntryA2Write,
   lockDEntryA2AttachmentOperation,
   hasUnfinishedDEntryA2Writes,
+  readDEntryA2WritePublicationEmployee,
   recordDEntryA2Write,
   requireDEntryA2RevocationDrain,
   withDEntryA2RevocationDrain,

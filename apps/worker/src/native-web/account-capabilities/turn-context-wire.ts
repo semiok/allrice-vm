@@ -1,7 +1,10 @@
 import type { z as Zod } from 'zod';
 import { managedCarrierOffer } from './managed-carrier-wire.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
-import { accountSelectedModelReceipt } from './model-wire.js';
+import {
+  accountPickerReceipt,
+  accountSelectedModelReceipt,
+} from './model-wire.js';
 import { dEntryEmployeeSessionSchemas } from './session-binding-wire.js';
 
 export const accountTurnProtocolUnconfirmed = Symbol(
@@ -26,7 +29,11 @@ export function accountTurnContextCommands(z: typeof Zod) {
     z.strictObject({
       command: z.literal('read-turn-dispatch'),
       generation: z.uuid(),
-      args: z.strictObject({ id, model: z.boolean() }),
+      args: z.strictObject({
+        id,
+        model: z.boolean(),
+        picker: z.literal(true).optional(),
+      }),
     }),
   ] as const;
 }
@@ -40,6 +47,7 @@ export function accountTurnContextReceipts(z: typeof Zod) {
   const dispatch = z.strictObject({
     sessionBinding,
     modelRoute: accountSelectedModelReceipt(z).nullable(),
+    picker: accountPickerReceipt(z).optional(),
   });
   const prep = dispatch.extend({
     sessionBinding: sessionBinding.extend({
@@ -84,12 +92,9 @@ export function accountTurnPreparationWire(z: typeof Zod) {
       carrier: managedCarrierOffer(z),
       taskId: z.uuid(),
       loginSessionId: z.uuid(),
-      route: z
-        .strictObject({
-          connectionId: z.uuid(),
-          pickerRevision: z.int().nonnegative().nullable(),
-        })
-        .nullable(),
+      employeeRevision: z.int().nonnegative(),
+      employeeVersionId: z.uuid(),
+      route: accountPickerReceipt(z).nullable(),
     }),
   });
   return {

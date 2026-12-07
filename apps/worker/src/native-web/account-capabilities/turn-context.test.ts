@@ -121,13 +121,18 @@ function candidate(f: Fixture) {
   } satisfies AccountTurnCandidate;
 }
 
-function nativeInput({ locator }: AccountTurnCandidate): NativeInput {
+function nativeInput(candidate: AccountTurnCandidate): NativeInput {
+  const { locator } = candidate;
   return {
     id: randomUUID(),
     source: {
       kind: 'user',
       rpcId: locator.requestId,
-      principal: { kind: 'allrice-d-entry', scopeId: locator.scopeId },
+      principal: {
+        kind: 'allrice-d-entry',
+        scopeId: locator.scopeId,
+        ...('authority' in candidate && { managedTurn: 2 }),
+      },
     },
   } as NativeInput;
 }
@@ -205,6 +210,8 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
     authority: {
       taskId: randomUUID(),
       loginSessionId: randomUUID(),
+      employeeRevision: 2,
+      employeeVersionId: randomUUID(),
       route: { connectionId: randomUUID(), pickerRevision: 7 },
       carrier: {
         version: 2,
@@ -259,7 +266,7 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
   expect(() => take(2)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
   expect(() => take(1, { ...selected, reasoningEffort: 'low' })).toThrow();
   const receipt = take(1);
-  expect(receipt).toMatchObject({
+  expect(receipt?.locator).toMatchObject({
     messageId: message.id,
     turn: 1,
     sequence: 14,
@@ -269,8 +276,18 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
     expect(model).toEqual(selected),
   );
   f.authority.enter(f.agent, 1, f.turn.signal, [time]);
+  const picker = { connectionId: randomUUID(), pickerRevision: 8 };
+  f.readDispatch.mockResolvedValue({
+    ...f.dispatchValue,
+    modelRoute: selected,
+    picker,
+  });
   await expect(invocation(2)).resolves.toEqual(selected);
-  expect(take(2)).toBe(receipt);
+  expect(take(2)).toEqual({
+    locator: receipt?.locator,
+    modelChoice: { ...picker, reasoningEffort: selected.reasoningEffort },
+  });
+  await expect(invocation(2)).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
   await invocation(3);
   f.assertCarrier.mockImplementation(() => {
     throw Error('retired carrier');
@@ -278,14 +295,49 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
   expect(() => take(3)).toThrow('retired carrier');
   expect(f.watchBinding).toHaveBeenCalledWith(f.value.sessionBinding.binding);
   expect(f.readPrep).not.toHaveBeenCalled();
-  expect(f.readDispatch).not.toHaveBeenCalled();
+  expect(f.readDispatch).toHaveBeenCalledWith(
+    f.agent.session.id,
+    expect.any(AbortSignal),
+    true,
+    true,
+  );
   expect(f.readLegacyBinding).not.toHaveBeenCalled();
 
   f.assertCarrier.mockImplementation(() => {});
   f.authority.enter(f.agent, 1, f.turn.signal, [nativeInput(candidate(f))]);
   await invocation(4);
-  expect(f.readDispatch).toHaveBeenCalledOnce();
+  expect(f.readDispatch).toHaveBeenLastCalledWith(
+    f.agent.session.id,
+    expect.any(AbortSignal),
+    true,
+  );
   expect(take(4)).toBeUndefined();
+});
+
+it('rejects a durable v2 input whose candidate has been discarded', async () => {
+  const f = fixture(true);
+  const message = nativeInput(candidate(f));
+  const managed = {
+    ...message,
+    source: {
+      ...message.source,
+      principal: { kind: 'allrice-d-entry', managedTurn: 2 },
+    },
+  } as NativeInput;
+  f.authority.claim(f.agent, managed, 1);
+  await expect(f.authority.withPrep(f.context, async () => {})).rejects.toThrow(
+    'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+  );
+  expect(() =>
+    f.authority.takeManagedReceipt(
+      f.agent,
+      f.turn.signal,
+      { turn: 1, step: 1 },
+      f.value.modelRoute!,
+    ),
+  ).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(f.readPrep).not.toHaveBeenCalled();
+  expect(f.readLegacyBinding).not.toHaveBeenCalled();
 });
 
 it('checks picker changes after native ACK and after configuration on a selectable root', async () => {

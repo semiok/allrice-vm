@@ -2222,7 +2222,9 @@ export function createDEntryAccountWorkbenchHandlers(
             if (pin) {
               const remainingMs = Math.floor(pin.deadline - performance.now());
               if (!Number.isSafeInteger(remainingMs) || remainingMs <= 0)
-                throw denied();
+                throw new DEntryNativeUnavailable(
+                  'account-publication-pin-expired',
+                );
               const receipt = JSON.stringify({ id: pin.id, remainingMs });
               sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');
             } else sent = send(wrapped);

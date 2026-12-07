@@ -854,6 +854,10 @@ export function managedLegEvidence(
     wire.filter((row) => row.stage === 'provider.first_body_write'),
     (row) => row.nativeCallKey,
   );
+  const nativeCalls = index(
+    worker.filter((row) => row.stage === 'worker.native_call_bound'),
+    (row) => row.nativeCallKey,
+  );
   return guest
     .filter((row) => row.stage === 'guest.managed_adoption')
     .map((row) => {
@@ -869,13 +873,124 @@ export function managedLegEvidence(
           issued.nativeCallKey !== undefined,
       );
       const written = bound.flatMap((call) => writes(call.nativeCallKey));
+      const nativeCallKey =
+        bound.length === 1 ? bound[0]?.nativeCallKey : undefined;
+      const nativeBound = nativeCalls(nativeCallKey).filter(
+        (call) =>
+          call.requestKey === row.requestKey &&
+          call.sessionKey === row.sessionKey &&
+          call.referenceAttemptKey !== undefined &&
+          call.referenceAttemptKey === bound[0]?.referenceAttemptKey &&
+          call.workerPid === bound[0]?.workerPid,
+      );
       return {
         ...row,
         staged: ack.length,
         managed: bound.length,
+        nativeBound: nativeBound.length,
+        nativeCallKey,
         firstWrites: written.length,
       };
     });
+}
+
+export function verifyManagedLegs(
+  planned: readonly string[],
+  stepsPerTurn: 1 | 2,
+  samples: Sample[],
+  legs: ReturnType<typeof managedLegEvidence>,
+  guest: GuestEvent[],
+  worker: WorkerEvent[],
+  wire: WireEvent[],
+) {
+  const allrice = index(
+    samples.filter((row) => row.engine === 'allrice'),
+    (row) => row.trace,
+  );
+  const adopted = index(legs, (row) => row.requestKey);
+  const writes = wire.filter(
+    (event) =>
+      event.engine === 'allrice' && event.stage === 'provider.first_body_write',
+  );
+  const byTrace = index(writes, (event) => event.trace);
+  const guestFetch = index(
+    guest.filter((event) => event.stage === 'guest.stream_fetch'),
+    (event) => event.referenceKey,
+  );
+  const workerFetch = index(
+    worker.filter((event) => event.stage === 'worker.stream_fetch'),
+    (event) => event.referenceKey,
+  );
+  const legacy = index(
+    guest.filter((event) => event.stage === 'guest.reference_send'),
+    (event) => event.requestKey,
+  );
+  const claimedCalls = new Set<string>();
+  const claimedReferences = new Set<string>();
+  const failures: string[] = [];
+  let verified = 0;
+  for (const trace of planned) {
+    const [sample, duplicate] = allrice(trace);
+    const rows = adopted(sample?.requestKey).filter(
+      (leg) => leg.sessionKey === sample?.sessionKey,
+    );
+    const bodies = byTrace(trace);
+    if (
+      !sample?.requestKey ||
+      !sample.sessionKey ||
+      duplicate ||
+      rows.length !== stepsPerTurn ||
+      bodies.length !== stepsPerTurn ||
+      bodies.some((event) => !event.wire) ||
+      new Set(bodies.map((event) => event.wire)).size !== stepsPerTurn ||
+      legacy(sample.requestKey).some(
+        (row) => row.sessionKey === sample.sessionKey,
+      ) ||
+      new Set(
+        rows.map((leg) =>
+          JSON.stringify([leg.scopeKey, leg.turn, leg.sequence]),
+        ),
+      ).size !== 1
+    ) {
+      failures.push(trace);
+      continue;
+    }
+    const byStep = index(rows, (leg) => leg.step);
+    for (let step = 1; step <= stepsPerTurn; step++) {
+      const [leg, repeated] = byStep(step);
+      if (
+        !leg?.nativeCallKey ||
+        repeated ||
+        leg.staged !== 1 ||
+        leg.managed !== 1 ||
+        leg.nativeBound !== 1 ||
+        leg.firstWrites !== 1 ||
+        claimedCalls.has(leg.nativeCallKey) ||
+        claimedReferences.has(leg.referenceKey) ||
+        bodies.filter((event) => event.nativeCallKey === leg.nativeCallKey)
+          .length !== 1 ||
+        guestFetch(leg.referenceKey).length !== 1 ||
+        workerFetch(leg.referenceKey).filter(
+          (event) => event.sessionKey === sample.sessionKey,
+        ).length !== 1
+      ) {
+        failures.push(trace);
+        continue;
+      }
+      claimedCalls.add(leg.nativeCallKey);
+      claimedReferences.add(leg.referenceKey);
+      verified++;
+    }
+  }
+  const expected = planned.length * stepsPerTurn;
+  const orphaned = legs.length !== verified || writes.length !== verified;
+  return {
+    expected,
+    verified,
+    orphaned,
+    failures: [...new Set(failures)],
+    ok: verified === expected && !orphaned,
+  };
 }
 
 type LockWait = {

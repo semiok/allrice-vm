@@ -100,7 +100,7 @@ export function createAccountGuestTurnReader(
   const receipts = accountTurnContextReceipts(z);
   async function read<T>(
     command: 'read-turn-prep' | 'read-turn-dispatch',
-    args: { id: string; model: boolean; brandMedia?: boolean },
+    args: { id: string; model: boolean; brandMedia?: boolean; picker?: true },
     caller: AbortSignal,
     decode: (response: Response) => Promise<T>,
   ) {
@@ -184,11 +184,16 @@ export function createAccountGuestTurnReader(
         },
       );
     },
-    readDispatch(id: string, caller: AbortSignal, select = true) {
+    readDispatch(
+      id: string,
+      caller: AbortSignal,
+      select = true,
+      picker?: true,
+    ) {
       const model = config.modelSelection === true && select;
       return read(
         'read-turn-dispatch',
-        { id, model },
+        { id, model, ...(picker && { picker }) },
         caller,
         async (response) => {
           if (!response.ok) throwAccountTurnReadFailure(response);

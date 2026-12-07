@@ -2075,6 +2075,20 @@ export function createProductionNativeModelExecution(
               if (canChoose && !preference) return reject();
               const route = preference?.selected ?? fallback;
               if (!sameModelRoute(wanted, route)) return reject();
+              if (
+                managed &&
+                !isDeepStrictEqual(
+                  managed.modelChoice,
+                  preference
+                    ? {
+                        connectionId: preference.connectionId,
+                        pickerRevision: preference.pickerRevision,
+                        reasoningEffort: preference.selected.reasoningEffort,
+                      }
+                    : null,
+                )
+              )
+                return reject();
               matched = {
                 scope: {
                   context,

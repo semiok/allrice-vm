@@ -57,6 +57,7 @@ import {
   guestEvents,
   guestFrameBounds,
   managedLegEvidence,
+  verifyManagedLegs,
   pgLockEvents,
   postgresAttribution,
   publicationBreakdown,
@@ -120,7 +121,9 @@ it('joins a managed handle issuance and an actual first write to the v2 stage', 
   const scopeKey = '3'.repeat(24);
   const referenceKey = '4'.repeat(24);
   const nativeCallKey = '5'.repeat(24);
+  const referenceAttemptKey = '7'.repeat(24);
   const identity = { requestKey, sessionKey };
+  const sample = { ...run('allrice', 1, 10), ...identity };
   const guest = [
     {
       stage: 'guest.managed_adoption' as const,
@@ -133,36 +136,63 @@ it('joins a managed handle issuance and an actual first write to the v2 stage', 
       sequence: 2,
       atGuestMonoMs: 10,
     },
+    { stage: 'guest.stream_fetch' as const, referenceKey, atGuestMonoMs: 11 },
   ];
-  const worker = { workerPid: 1, atMonoMs: 10, ...identity };
+  const worker = {
+    workerPid: 1,
+    atMonoMs: 10,
+    referenceAttemptKey,
+    ...identity,
+  };
+  const events = [
+    {
+      ...worker,
+      stage: 'worker.turn_preparation',
+      claimKey: scopeKey,
+      kind: 'v2',
+      ok: true,
+    },
+    {
+      ...worker,
+      stage: 'worker.native_call_bound',
+      referenceKey,
+      nativeCallKey,
+    },
+    {
+      ...worker,
+      stage: 'worker.reference_issued',
+      modelProtocol: 'managed' as const,
+      referenceKey,
+      nativeCallKey,
+    },
+    { ...worker, stage: 'worker.stream_fetch', referenceKey },
+  ];
+  const writes = [
+    {
+      engine: 'allrice' as const,
+      stage: 'provider.first_body_write',
+      nativeCallKey,
+      trace: sample.trace,
+      wire: 'write',
+      atMonoMs: 12,
+    },
+  ];
+  const legs = managedLegEvidence(guest, events, writes);
+  expect(legs).toMatchObject([
+    { staged: 1, managed: 1, nativeBound: 1, firstWrites: 1 },
+  ]);
   expect(
-    managedLegEvidence(
-      guest,
-      [
-        {
-          ...worker,
-          stage: 'worker.turn_preparation',
-          claimKey: scopeKey,
-          kind: 'v2',
-          ok: true,
-        },
-        {
-          ...worker,
-          stage: 'worker.native_call_bound',
-          referenceKey,
-          nativeCallKey,
-        },
-        {
-          ...worker,
-          stage: 'worker.reference_issued',
-          modelProtocol: 'managed',
-          referenceKey,
-          nativeCallKey,
-        },
-      ],
-      [{ stage: 'provider.first_body_write', nativeCallKey, atMonoMs: 12 }],
-    ),
-  ).toMatchObject([{ staged: 1, managed: 1, firstWrites: 1 }]);
+    verifyManagedLegs([sample.trace], 1, [sample], legs, guest, events, writes),
+  ).toMatchObject({ expected: 1, verified: 1, ok: true });
+  expect(
+    verifyManagedLegs([sample.trace], 2, [sample], legs, guest, events, writes),
+  ).toMatchObject({ expected: 2, verified: 0, ok: false });
+  expect(
+    verifyManagedLegs([sample.trace], 1, [sample], legs, guest, events, [
+      ...writes,
+      { ...writes[0]!, trace: 'orphan' },
+    ]),
+  ).toMatchObject({ orphaned: true, ok: false });
 });
 
 it('uses the exact browser stream to time terminals received in a follow snapshot', () => {

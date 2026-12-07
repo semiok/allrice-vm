@@ -217,7 +217,7 @@ async function lockBrowser(
   const { organizationId, workspaceId, personId, loginSessionId } = scope;
   // Lock in the content-principal writer order. Each CTE depends on its
   // predecessor, including the stable tenant/workspace/user parents.
-  const [login] = await tx<{ remaining: number }[]>`
+  const [authorized] = await tx<{ remaining: number | null }[]>`
     with organization as materialized (
       select id from allrice_organizations where id=${organizationId} and archived_at is null for share
     ), workspace as materialized (
@@ -227,18 +227,20 @@ async function lockBrowser(
       select u.id from workspace cross join allrice_users u
       where u.id=${personId} and u.status='active' for share of u
     ), login as materialized (
-      select s.expires_at from person u join allrice_sessions s on s.user_id=u.id
-      where s.id=${loginSessionId} and s.token_hash=${hashOpaqueToken(token)}
-        and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
+      select authenticated.expires_at from person u left join lateral (
+        select s.expires_at from allrice_sessions s
+        where s.user_id=u.id and s.id=${loginSessionId} and s.token_hash=${hashOpaqueToken(token)}
+          and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
+      ) authenticated on true
     ), member as materialized (
-      select m.id from login cross join allrice_memberships m
+      select login.expires_at from login cross join allrice_memberships m
       where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
         and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=${workspaceId})
       order by m.id limit 1 for share of m
     )
-    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining
-    from login cross join member`;
-  if (!login || !Number.isFinite(login.remaining)) return deny();
+    select (1000 * extract(epoch from (member.expires_at - clock_timestamp())))::float8 as remaining
+    from member`;
+  if (!authorized) return deny();
   if (scope.accountKind) {
     const admin = await isPlatformAdmin(
       { actor: { type: 'user', id: personId } },
@@ -246,7 +248,12 @@ async function lockBrowser(
     );
     if (admin !== (scope.accountKind === 'platform_admin')) return deny();
   }
-  return started + login.remaining;
+  const { remaining } = authorized;
+  // Keep checking the locked sources and release before reporting an expired
+  // login so a concurrent authority denial still takes precedence.
+  return remaining !== null && Number.isFinite(remaining)
+    ? started + remaining
+    : -Infinity;
 }
 
 async function lockSources(
@@ -439,7 +446,9 @@ export async function publishDEntryAccountOutput(
 
   function write(login: number) {
     signal.throwIfAborted();
-    if (performance.now() >= Math.min(login, portal)) return deny();
+    const now = performance.now();
+    if (now >= portal) return deny();
+    if (now >= login) throw new DataAccessError('authentication_required');
     enqueue();
   }
 

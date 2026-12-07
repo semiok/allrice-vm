@@ -103,6 +103,16 @@ export class AccountModelReadTimeout extends Error {
 }
 
 export function readAccountModelForGuest(
+  ...args: Parameters<typeof readAccountModelChoiceForGuest>
+) {
+  return (
+    readAccountModelChoiceForGuest(...args)?.then(
+      (route) => route?.selected ?? null,
+    ) ?? null
+  );
+}
+
+export function readAccountModelChoiceForGuest(
   binding: DEntryEmployeeSessionBinding,
   adapter: NativeWebModelAdapter | undefined,
   signal: AbortSignal,
@@ -130,7 +140,7 @@ export function readAccountModelForGuest(
                   tx,
                 );
                 selected = true;
-                return route?.selected ?? null;
+                return route;
               } catch (error) {
                 rejected = { error };
                 throw error;

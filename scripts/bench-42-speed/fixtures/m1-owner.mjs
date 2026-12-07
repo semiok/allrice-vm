@@ -730,9 +730,67 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         cwd: checkout,
         timeout: 120_000,
         signal,
-        env: { ...env, ALLRICE_BENCH_LOGIN: account?.login.token },
+        env: {
+          ...env,
+          ALLRICE_BENCH_LOGIN: account?.login.token,
+          ALLRICE_BENCH_MAINTENANCE: account?.maintenance.token,
+        },
       },
     );
+  }
+  async function drainOwnedWorker(active) {
+    const prefix = '[MET-195] worker startup ';
+    const startup = (await readFile(join(input.root, 'worker.log'), 'utf8'))
+      .split('\n')
+      .filter((line) => line.startsWith(prefix))
+      .map((line) => JSON.parse(line.slice(prefix.length)));
+    const ready = startup.find(
+      (row) => row.phase === 'health_ready' && row.pid === worker.pid,
+    );
+    check(
+      ready && /^[0-9a-f-]{36}$/u.test(ready.bootId),
+      'm1-worker-boot-unconfirmed',
+    );
+    const request = (args = []) => {
+      const call = exec(
+        'python3',
+        [
+          join(checkout, 'scripts/m1/person-vm-drain'),
+          '--pid',
+          String(worker.pid),
+          '--boot-id',
+          ready.bootId,
+          '--timeout',
+          '90',
+          ...args,
+        ],
+        { cwd: checkout, env, signal: active, timeout: 95_000 },
+      );
+      call.child.stdin?.end(account.maintenance.token + '\n');
+      return call;
+    };
+    const { stdout } = await request();
+    const receipt = JSON.parse(stdout);
+    check(
+      receipt.bootId === ready.bootId &&
+        Number.isSafeInteger(receipt.stopped) &&
+        receipt.stopped >= 0 &&
+        Date.parse(receipt.expiresAt) > Date.now(),
+      'm1-worker-drain-unconfirmed',
+    );
+    await writeFile(
+      join(input.evidence, 'm1-drain-receipt.json'),
+      JSON.stringify({ runId: input.runId, pid: worker.pid, ...receipt }) +
+        '\n',
+      { mode: 0o600, flag: 'wx' },
+    );
+    await request(['--claim-expiry', receipt.expiresAt]);
+    const exited = await worker.wait(active);
+    check(
+      exited.code === 0 && !exited.signal,
+      'm1-worker-drained-exit-unconfirmed',
+    );
+    return { exited, drain: receipt };
   }
   async function ready(url, child, signal, confirm) {
     const stop = globalThis.AbortSignal.any([
@@ -939,6 +997,8 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         ALLRICE_RELEASE_SHA: input.sha,
         ALLRICE_LOCAL_PORTAL: 'unified',
         ALLRICE_PORTAL_AUTH_ENABLED: '1',
+        ALLRICE_PLATFORM_ADMIN_EMAILS:
+          'qa-bench-maintenance-' + input.runId + '@example.invalid',
         ALLRICE_PORTAL_SECURE_COOKIE: '0',
         ALLRICE_PORTAL_SESSION_SECRET: randomBytes(32).toString('hex'),
         ALLRICE_STORAGE_SIGNING_SECRET: randomBytes(32).toString('hex'),
@@ -1469,13 +1529,27 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
                 traceSeal = failureCode(error);
               } finally {
                 const requestedMonoMs = monoMs();
-                const exited = await worker.close(75_000);
+                let drain;
+                let exited;
+                if (workerReady) {
+                  ({ exited, drain } = await drainOwnedWorker(signal));
+                } else {
+                  // A partial boot may still own resources. Request the
+                  // production graceful check and retain recovery on refusal.
+                  worker.signal('SIGTERM');
+                  exited = await worker.wait(signal);
+                  check(
+                    exited.code === 0 && !exited.signal,
+                    'm1-worker-startup-exit-unconfirmed',
+                  );
+                }
                 workerStop = {
                   pid: worker.pid,
                   requestedMonoMs,
                   traceSeal,
                   exitCode: exited.code,
                   exitSignal: exited.signal,
+                  drain,
                 };
               }
             }
@@ -1516,7 +1590,12 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
       } catch (error) {
         await writeFile(
           join(input.evidence, 'allrice-recovery.json'),
-          JSON.stringify({ checkout, socketRoot, captureRecovery }) + '\n',
+          JSON.stringify({
+            checkout,
+            socketRoot,
+            captureRecovery,
+            workerPid: worker?.pid,
+          }) + '\n',
           { mode: 0o600, flag: 'wx' },
         );
         throw error;

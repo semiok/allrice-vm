@@ -80,6 +80,7 @@ import {
 import {
   accountModelReadTimeoutMs,
   accountSelectedModelReceipt,
+  promptModelMatches,
   type AccountSelectedModel as AccountModel,
 } from './account-capabilities/model-wire.js';
 import {
@@ -1258,6 +1259,7 @@ export async function apply(ctx: Context, config: Configuration) {
         id: string;
         binding?: DEntryEmployeeSessionBinding;
         selected: AccountModel;
+        skipMatching?: true | false;
       },
       signal: AbortSignal,
     ) => {
@@ -1289,6 +1291,16 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!agent || ctx.sessions.get(id) !== agent.session)
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
       if (args.binding) assertNativeEmployeeAgent(ctx, agent, args.binding);
+      if (
+        args.binding &&
+        args.skipMatching === true &&
+        promptModelMatches(
+          ctx.sessionProjections.snapshot(agent.session, ['modelSelection'])
+            .values.modelSelection,
+          selected,
+        )
+      )
+        return null;
       const result = await ctx.sessionController.selectModel({
         sessionId: id,
         provider: selected.provider,

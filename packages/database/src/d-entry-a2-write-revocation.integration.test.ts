@@ -12,6 +12,7 @@ import {
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
+import { publishDEntryAccountOutput } from './d-entry-account-publication.ts';
 import {
   claimDEntryEmployeeSessionRoot,
   pinDEntryEmployeeSession,
@@ -157,8 +158,45 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         },
       };
     }
-    return { db, f, host, jobId, store, employeeSession };
+    return { db, f, host, jobId, store, employeeSession, login, context };
   }
+
+  it('separates an expired browser login from a trusted publication denial', async () => {
+    const { db, f, login, context, host, jobId } = await setup();
+    const proof = {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+      personId: f.user,
+      loginSessionId: context.sessionId,
+      owner: {
+        accountId: randomUUID(),
+        vmId: host.vmId,
+        instanceId: host.instanceId,
+        generation: host.generation,
+        leaseEpoch: host.leaseEpoch,
+        jobId,
+      },
+      sources: [],
+    };
+    const enqueue = vi.fn();
+    const publish = () =>
+      publishDEntryAccountOutput(
+        proof,
+        login.token,
+        new AbortController().signal,
+        enqueue,
+        db,
+      );
+    await expect(publish()).resolves.toBeUndefined();
+    expect(enqueue).toHaveBeenCalledOnce();
+    await db`update allrice_sessions set expires_at=clock_timestamp() - interval '1 second' where id=${context.sessionId}`;
+    await expect(publish()).rejects.toMatchObject({
+      code: 'authentication_required',
+    });
+    await db`update allrice_memberships set active=false where organization_id=${f.org} and user_id=${f.user}`;
+    await expect(publish()).rejects.toMatchObject(denied);
+    expect(enqueue).toHaveBeenCalledOnce();
+  });
 
   it('joins the original attachment registration after an ambiguous commit', async () => {
     const { db, host, jobId, store, employeeSession } = await setup();

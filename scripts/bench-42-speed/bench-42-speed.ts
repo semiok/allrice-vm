@@ -82,6 +82,7 @@ import {
   guestEvents,
   guestTimingBreakdown,
   managedLegEvidence,
+  verifyManagedLegs,
   publicationBreakdown,
   webPublicationEvents,
   pgLockEvents,
@@ -1260,6 +1261,31 @@ async function run(options: Options, signal: AbortSignal) {
               check(!closeUnconfirmed, 'schedule-read-quiescence-unconfirmed');
             }
           }
+          const cleanupLane = stage === 'restarted' && replay.get('allrice');
+          if (cleanupLane) {
+            const owned = scheduled.flatMap(({ sample, session }) => {
+              const { receipt, receiptBound, restarted } =
+                sample.schedule ?? {};
+              return sample.engine === 'allrice' &&
+                receiptBound &&
+                receipt &&
+                restarted?.count === 1
+                ? [{ session, receipt }]
+                : [];
+            });
+            await cleanupLane.retireSchedules(
+              owned,
+              AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
+            );
+            await append(
+              'schedule-cleanup.jsonl',
+              owned.map(({ session, receipt }) => ({
+                sessionKey: keyOf(session),
+                taskId: receipt.id,
+                confirmedAbsent: true,
+              })),
+            );
+          }
         } finally {
           const closed = await Promise.allSettled(
             [...replay.values()].map((lane) => lane.close()),
@@ -1373,7 +1399,8 @@ async function run(options: Options, signal: AbortSignal) {
       await append('trace-guest.jsonl', guestTrace);
       await append('trace-pg-locks.jsonl', lockTrace);
     });
-    await dispose('postgres', async () => database?.close());
+    if (!cleanup.includes('allrice-owner'))
+      await dispose('postgres', async () => database?.close());
     if (!cleanup.length)
       await dispose('scratch', () =>
         rm(root, { force: true, recursive: true }),
@@ -1404,10 +1431,26 @@ async function run(options: Options, signal: AbortSignal) {
     );
   }
   await append('guest-timings.jsonl', guestTimingBreakdown(guestTrace));
-  await append(
-    'managed-legs.jsonl',
-    managedLegEvidence(guestTrace, workerTrace, wireTrace),
-  );
+  const managedLegs = managedLegEvidence(guestTrace, workerTrace, wireTrace);
+  await append('managed-legs.jsonl', managedLegs);
+  const managedAcceptance =
+    options.engine !== 'native-dsh' &&
+    (options.scenario === 'chat-normal' ||
+      options.scenario === 'schedule-create')
+      ? verifyManagedLegs(
+          [...batches(options)].flatMap(({ slots }) =>
+            slots.map(({ trace }) => trace),
+          ),
+          options.scenario === 'schedule-create' ? 2 : 1,
+          samples,
+          managedLegs,
+          guestTrace,
+          workerTrace,
+          wireTrace,
+        )
+      : undefined;
+  if (managedAcceptance && !managedAcceptance.ok)
+    setupFailure ??= 'managed-leg-evidence-unconfirmed';
   try {
     const web = webPublicationEvents(
       await optionalFile(join(options.out, 'trace-web.jsonl')),
@@ -1499,6 +1542,7 @@ async function run(options: Options, signal: AbortSignal) {
         },
       }),
       guestTraceFailure,
+      managedAcceptance,
       unboundFailures: traces.unboundFailures.length,
       unboundLocks: traces.unmappedLocks.length,
       probeGaps,
