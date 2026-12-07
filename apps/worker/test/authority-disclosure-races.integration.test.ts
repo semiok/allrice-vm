@@ -57,11 +57,6 @@ import {
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
-import { resolvePortal } from '../../web/lib/portal/config.ts';
-import {
-  createPortalSession,
-  portalSessionCookieName,
-} from '../../web/lib/portal/session.ts';
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
@@ -851,6 +846,23 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       vi.stubEnv('ALLRICE_LOCAL_PORTAL', 'snow');
       try {
+        const [
+          { resolvePortal },
+          { createPortalSession, portalSessionCookieName },
+        ] = await Promise.all([
+          vi.importActual<{
+            resolvePortal(host: string): object | null;
+          }>('../../web/lib/portal/config.ts'),
+          vi.importActual<{
+            createPortalSession(input: {
+              portal: object;
+              subject: string;
+              organizationId: string;
+              workspaceId: string;
+            }): { value: string; expiresAt: Date };
+            portalSessionCookieName: string;
+          }>('../../web/lib/portal/session.ts'),
+        ]);
         const portal = resolvePortal(new URL(origin).host);
         if (!portal) throw Error('missing fixture tenant portal');
         const issue = Date.now() - 7 * 24 * 60 * 60 * 1000 + 4_000;
