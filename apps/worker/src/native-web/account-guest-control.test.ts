@@ -231,7 +231,7 @@ it.each([false, true])(
       const sessions = ctx.sessions;
       const { agent } = await ctx.agents.create({
         sessionId: SessionId(randomUUID()),
-        cwd: '/tmp',
+        meta: { cwd: '/tmp' },
         agentOptions: { provider: 'fixture', model: 'fixture' },
       });
       const { session } = agent;
