@@ -891,10 +891,17 @@ export function segmentedTraces(
           event.nativeCallKey === call.nativeCallKey,
       );
       const modelProtocol = issued?.modelProtocol;
+      const referenceKey = issued?.referenceKey;
+      const managedIdentity =
+        modelProtocol === 'managed' &&
+        referenceKey !== undefined &&
+        call.referenceKey === referenceKey;
+      const streamResolve = managedIdentity
+        ? one(events, (event) => event.stage === 'worker.stream_resolving')
+        : undefined;
       const streamResolveMonoMs =
-        modelProtocol === 'managed'
-          ? one(events, (event) => event.stage === 'worker.stream_resolving')
-              ?.atMonoMs
+        streamResolve?.referenceKey === referenceKey
+          ? streamResolve?.atMonoMs
           : undefined;
       const referenceRequestKey = selected?.referenceRequestKey;
       const guestRequest =
@@ -911,7 +918,11 @@ export function segmentedTraces(
         (event) => event.stage === 'guest.reference_recv',
       )?.atGuestMonoMs;
       const entered = enter?.atMonoMs;
-      const selectedAt = selected?.atMonoMs;
+      const selectedAt =
+        modelProtocol === 'managed' &&
+        (!managedIdentity || selected?.referenceKey !== referenceKey)
+          ? undefined
+          : selected?.atMonoMs;
       const issuedAt = issued?.atMonoMs;
       const clockBounds =
         entered !== undefined &&
@@ -943,7 +954,8 @@ export function segmentedTraces(
         referenceRequestKey,
         referenceAttemptKey: call.referenceAttemptKey,
         nativeCallKey: call.nativeCallKey,
-        referenceKey: issued?.referenceKey,
+        workerPid: call.workerPid,
+        referenceKey,
         guestSendMonoMs: guestSend,
         guestRecvMonoMs: guestRecv,
         hostEnterMonoMs: entered,
@@ -1052,6 +1064,7 @@ export function segmentedTraces(
           byCall(bind.nativeCallKey),
           (event) =>
             event.stage === 'worker.reference_issued' &&
+            event.workerPid === bind.workerPid &&
             event.requestKey === requestKey,
         );
       const linked =
@@ -1110,7 +1123,9 @@ export function segmentedTraces(
         const call =
           linked && issued && callWires.length === 1 && callWires[0]?.id === id
             ? byCall(issued.nativeCallKey).filter(
-                (event) => event.referenceKey === issued.referenceKey,
+                (event) =>
+                  event.workerPid === issued.workerPid &&
+                  event.referenceKey === issued.referenceKey,
               )
             : [];
         const provider = linked ? receipt : undefined;
@@ -1243,6 +1258,7 @@ export function segmentedTraces(
           referenceAttempts,
           (attempt) =>
             attempt.nativeCallKey === bind?.nativeCallKey &&
+            attempt.workerPid === issued?.workerPid &&
             attempt.referenceKey === issued?.referenceKey,
         );
         const resolutionObserved =

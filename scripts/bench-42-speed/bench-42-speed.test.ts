@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import {
@@ -62,6 +64,7 @@ import {
   firstWriteSource,
   guestReferenceSource,
   guestSource,
+  guestTracePath,
   guestTurnControlSource,
   logicalReadScopes,
   workerTraceHooks,
@@ -141,6 +144,11 @@ describe('B0 anchors against the built workspace', () => {
         expect(loaded.source).toContain('.streamAdmission(request, signal,');
         expect(loaded.source).toContain('.issueManaged(request);');
       }
+      if (path.endsWith('/native-model-turn/execution.js')) {
+        expect(loaded.source).toContain(
+          '.withinReference(request, () => run(signal, resolve))',
+        );
+      }
     });
 
     it('stages the actual Guest adapters with reference and turn-read marks', () => {
@@ -178,6 +186,225 @@ describe('B0 anchors against the built workspace', () => {
       checkModule(guestReferenceSource(owner, runId));
       checkModule(guestTurnControlSource(control, runId));
     });
+
+    it('joins one loopback managed POST with the staged Guest and Worker probes', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'b42-managed-probe-'));
+      const runId = randomUUID().replaceAll('-', '');
+      const guestPath = guestTracePath(runId);
+      try {
+        const output = execFileSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            String.raw`
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { registerHooks } from 'node:module';
+import { fileURLToPath } from 'node:url';
+const [checkout, root, runId, probe] = process.argv.slice(1);
+const { installWorkerTrace, guestSource } = await import(new URL('scripts/bench-42-speed/trace-probe.mjs', checkout));
+installWorkerTrace({ checkout: fileURLToPath(checkout), root, runId, probe });
+const trace = globalThis[Symbol.for('allrice.bench-42.trace')];
+const guestAdapter = new URL('packages/model-gateway/dist/dsh-provider.js', checkout);
+registerHooks({
+  load(url, context, next) {
+    const result = next(url, context);
+    return url === guestAdapter.href
+      ? { ...result, source: guestSource(Buffer.from(result.source).toString('utf8'), runId) }
+      : result;
+  },
+});
+const { GatewayLlmAdapter } = await import(guestAdapter);
+const { createManagedStream, createModelStreamService } = await import(
+  new URL('apps/worker/dist/person-vm/native-model-turn/managed-stream.js', checkout)
+);
+const signal = new AbortController().signal;
+const registry = createManagedStream(signal);
+const call = {
+  vm: { vmId: 'vm', personId: 'user', organizationId: 'org', instanceId: 'instance', leaseEpoch: 1 },
+  context: { actor: { type: 'user', id: 'user' }, organizationId: 'org', memberships: [], requestId: 'request' },
+  execution: {},
+  native: { callId: 'call', sessionId: 'session' },
+};
+const requestKey = trace.hashIdentity(call.context.requestId);
+const wire = {
+  engine: 'allrice', trace: '0'.repeat(32), wire: 'a'.repeat(32),
+  nativeCallKey: trace.hashIdentity(call.native.callId),
+};
+const now = () => Number(process.hrtime.bigint()) / 1e6;
+const receipt = {};
+const service = createModelStreamService({
+  model: {
+    handle(request, response, binding) {
+      return trace.stream(request, binding, response, async () => {
+        trace.wire({ ...wire, stage: 'provider.fetch_started', atMonoMs: now() });
+        assert.ok(JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString()).messages);
+        trace.wire({ ...wire, stage: 'provider.first_body_write', atMonoMs: now() });
+        const frame = { type: 'text-delta', text: 'fixture' };
+        receipt.firstResponseBodyMonoMs = receipt.firstDeltaMonoMs = now();
+        response.writeHead(200, { connection: 'close' });
+        trace.workerFrame(frame);
+        response.write(JSON.stringify(frame) + '\n');
+        receipt.eofMonoMs = now();
+        trace.event('worker.terminal_join');
+        response.end(JSON.stringify({ type: 'finish', reason: { kind: 'stop' } }) + '\n');
+      });
+    },
+  },
+  admission: { withGatewayPreparation: (_context, _permit, dispatch) => dispatch() },
+  resolveLegacy: () => assert.fail('managed POST entered the reference fallback'),
+  resolveManaged: (request, vm, active) => registry.resolve(request, vm, active, (selection) =>
+    trace.withinReference(request, async () => {
+      trace.select(selection.sessionId, selection.recipient);
+      trace.bind(call.native.callId, call.context.requestId);
+      return { call, lifetime: signal, prepare: async () => {}, close() {} };
+    })),
+  redeemManaged: async () => {},
+  checkRoute: () => true,
+});
+const posts = [];
+const server = createServer(async (request, response) => {
+  try {
+    posts.push(request.method + ' ' + request.url);
+    assert.equal(request.headers.authorization, 'Bearer fixture');
+    const resolved = await service.resolve(request, call.vm, signal);
+    try {
+      await resolved.dispatch(response, signal);
+    } finally {
+      await resolved.close();
+    }
+  } catch (error) {
+    console.error(error);
+    response.destroy(error);
+  }
+});
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const endpoint = 'http://127.0.0.1:' + server.address().port + '/v1/stream';
+const adapter = new GatewayLlmAdapter(endpoint, 'fixture', {
+  provider: 'openai', model: 'fixture', managedStream: true,
+  async resolveCallReference(selection) {
+    const managedSelection = Buffer.from(JSON.stringify({
+      ...selection, adapterId: 'b'.repeat(64), offer: registry.offer,
+      recipient: randomBytes(32).toString('base64url'),
+      locator: { sessionId: selection.sessionId, scopeId: randomUUID(), requestId: 'request', messageId: 'message', turn: 1, sequence: 1 },
+    })).toString('base64url');
+    return { managedSelection, release() {} };
+  },
+});
+const origin = now();
+trace.wire({ stage: 'guest.inbox.accepted', requestId: requestKey, atMonoMs: now() });
+try {
+  const chunks = await Array.fromAsync(adapter.stream({
+    provider: 'openai', model: 'fixture', sessionId: 'session', messages: [],
+    signal: AbortSignal.timeout(4000),
+  }));
+  assert.deepEqual(chunks.map(({ type }) => type), ['text-delta', 'finish']);
+} finally {
+  await new Promise((resolve) => server.close(resolve));
+}
+console.log(JSON.stringify({ origin, end: now(), posts, requestKey, receipt }));
+process.exit(0);
+`,
+            checkout.href,
+            root,
+            runId,
+            probe,
+          ],
+          { encoding: 'utf8', timeout: 10_000 },
+        );
+        const { origin, end, posts, requestKey, receipt } = JSON.parse(
+          output,
+        ) as {
+          origin: number;
+          end: number;
+          posts: string[];
+          requestKey: string;
+          receipt: Partial<Sample['provider'][number]>;
+        };
+        expect(posts).toEqual(['POST /v1/stream']);
+        const worker = await readTraceEvents(
+          readFileSync(join(root, 'worker-trace.jsonl'), 'utf8').split('\n'),
+        );
+        expect(worker.invalid).toBe(false);
+        const guest = guestEvents(readFileSync(guestPath, 'utf8'));
+        expect(guest.map(({ stage }) => stage)).toEqual([
+          'guest.stream_fetch',
+          'guest.frame',
+          'guest.frame',
+        ]);
+        const wire: WireEvent[] = readFileSync(
+          join(root, 'allrice-worker-wire.jsonl'),
+          'utf8',
+        )
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line));
+        const sample = run('allrice', 0, end - origin);
+        sample.requestKey = requestKey;
+        sample.browser!.nativeTerminalElapsedMs = end - origin;
+        Object.assign(sample.provider[0]!, receipt);
+        const clocks = new Map([
+          [
+            'allrice:' + sample.trace,
+            { hostEpochMs: 1000, hostMonoMs: origin, uncertaintyMs: 1 },
+          ],
+        ]);
+        const report = segmentedTraces(
+          [sample],
+          wire,
+          worker.events,
+          guest,
+          [],
+          clocks,
+        );
+        expect(report.coverage.allrice.complete).toBe(1);
+        expect(report.rows[0]?.referenceAttempts).toMatchObject([
+          {
+            modelProtocol: 'managed',
+            streamResolveMonoMs: expect.any(Number),
+            selectionMonoMs: expect.any(Number),
+            clockBounds: undefined,
+          },
+        ]);
+
+        for (const [stage, replacement] of [
+          ['worker.stream_resolving', { referenceKey: 'other-post' }],
+          ['worker.reference_selected', { referenceKey: 'other-post' }],
+          ['worker.terminal_join', { workerPid: -1 }],
+        ] as const) {
+          const mismatched = worker.events.map((mark) =>
+            mark.stage === stage ? { ...mark, ...replacement } : mark,
+          );
+          const incomplete = segmentedTraces(
+            [sample],
+            wire,
+            mismatched,
+            guest,
+            [],
+            clocks,
+          );
+          expect(incomplete.coverage.allrice.complete).toBe(0);
+        }
+        for (const stage of ['guest.stream_fetch', 'guest.frame']) {
+          const incomplete = segmentedTraces(
+            [sample],
+            wire,
+            worker.events,
+            guest.filter((mark) => mark.stage !== stage),
+            [],
+            clocks,
+          );
+          expect(incomplete.coverage.allrice.complete).toBe(0);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+        rmSync(guestPath, { force: true });
+      }
+    }, 15_000);
   });
 
   it('emits Guest fetch and frame keys for managed and legacy streams', async () => {
@@ -2812,58 +3039,6 @@ it('correlates failure and transfer by exact proofs when traces overlap in time'
       ackToFetchMs: 31,
       eofToTerminalJoinMs: 10,
     });
-  }
-  const managedWorker = input.map((mark) => {
-    if (mark.stage === 'host.reference_enter')
-      return {
-        ...mark,
-        stage: 'worker.stream_resolving',
-        nativeCallKey: undefined,
-      };
-    if (mark.stage === 'worker.reference_issued')
-      return { ...mark, modelProtocol: 'managed' as const };
-    return mark;
-  });
-  const managedGuest = guest
-    .filter((mark) => 'referenceKey' in mark)
-    .map((mark) =>
-      mark.stage === 'guest.stream_fetch'
-        ? { ...mark, atGuestMonoMs: 87 }
-        : mark,
-    );
-  const managed = segmentedTraces(
-    [sample],
-    wire,
-    managedWorker,
-    managedGuest,
-    [],
-    clock,
-  );
-  expect(managed.rows[0]?.timelines[0]).toMatchObject({ complete: true });
-  expect(managed.rows[0]?.referenceAttempts).toMatchObject([
-    {
-      modelProtocol: 'managed',
-      streamResolveMonoMs: 9.2,
-      selectionMonoMs: 9.5,
-      issuedMonoMs: 22,
-      clockBounds: undefined,
-    },
-  ]);
-  for (const missing of [
-    'worker.stream_resolving',
-    'worker.reference_selected',
-    'guest.stream_fetch',
-    'guest.frame',
-  ]) {
-    const incomplete = segmentedTraces(
-      [sample],
-      wire,
-      managedWorker.filter((mark) => mark.stage !== missing),
-      managedGuest.filter((mark) => mark.stage !== missing),
-      [],
-      clock,
-    );
-    expect(incomplete.coverage.allrice.complete).toBe(0);
   }
   expect(result.unboundFailures).toMatchObject([
     { checkpoint: 'memory-context', code: 'TIMEOUT' },
