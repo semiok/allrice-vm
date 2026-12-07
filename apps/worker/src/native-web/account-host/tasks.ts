@@ -42,6 +42,10 @@ import {
   prepareAccountTeamReturn,
 } from '../account-team-return-authority.js';
 import type { NativeDelegationInboxLookup } from '../account-guest-control.js';
+import {
+  accountModelSyncPreparation,
+  promptModelMatches,
+} from '../account-capabilities/model-wire.js';
 import { accountDiscardTurnPreparation } from '../account-capabilities/turn-context-wire.js';
 import {
   createAccountTaskObserver,
@@ -111,6 +115,18 @@ type AccountModelSyncOperation = {
   scopeId: string;
   requestId: string;
 };
+
+const projectedPromptModel = z
+  .object({
+    provider: z.string(),
+    model: z.string(),
+    reasoningEffort: z.string().optional(),
+  })
+  .nullable();
+const projectedPromptSelection = z.object({
+  lastUsed: projectedPromptModel,
+  next: projectedPromptModel,
+});
 
 /** Local transport completion cannot join a potentially issued Guest write. */
 export async function joinAccountModelSync(
@@ -655,21 +671,36 @@ export function createAccountHostTaskRuntime(
             !task.input.brandMediaAi &&
             !report &&
             prompt.request.content.every((part) => part.type === 'text');
+          let modelSync:
+            | {
+                operation: AccountModelSyncOperation;
+                guestMonoMs: number;
+                receivedAt: number;
+              }
+            | undefined;
           if (
-            entry.modelSyncV2 &&
+            entry.modelSyncFence &&
             accountModelSelectionEnabled(entry.adapter, binding.nativeSessionId)
           ) {
             stage = 'prepare-model-sync';
-            z.null().parse(
-              await call(
-                entry,
-                'prepare-model-sync',
-                { binding },
-                preparing,
-                owner,
-                assertAttached,
-              ),
+            const operation = {
+              id: task.id,
+              scopeId,
+              requestId: task.requestId,
+            };
+            const raw = await call(
+              entry,
+              'prepare-model-sync-v3',
+              { binding, operation },
+              preparing,
+              owner,
+              assertAttached,
             );
+            const receivedAt = performance.now();
+            const prepared = accountModelSyncPreparation(z).parse(raw);
+            if (!isDeepStrictEqual(prepared.operation, operation))
+              throw unavailable();
+            modelSync = { ...prepared, receivedAt };
             stage = 'prompt-scope';
           }
           return await withAccountPromptScope(
@@ -709,15 +740,8 @@ export function createAccountHostTaskRuntime(
               const managed = prepareTurn && owner.managedStreamCarrier;
               if (managed && (!staged || !('authority' in staged)))
                 throw unavailable();
-              const modelSync =
-                entry.modelSyncV2 &&
-                accountModelSelectionEnabled(
-                  entry.adapter,
-                  binding.nativeSessionId,
-                )
-                  ? { id: task.id, scopeId, requestId: task.requestId }
-                  : undefined;
               if (modelSync) {
+                const { operation } = modelSync;
                 await withInboxAuthority(async (active, tx) => {
                   await assertEmployeeInboxClaim(tx, entry.host, task, active);
                   const sequence = await recordDEntryA2ModelSync(
@@ -725,13 +749,13 @@ export function createAccountHostTaskRuntime(
                     entry.host,
                     job.jobId,
                     binding,
-                    modelSync.id,
+                    operation.id,
                     active,
                   );
                   // Keep proof of the insert before its commit can lose ACK.
                   modelSyncRegistration = {
                     sessionId: binding.nativeSessionId,
-                    operationId: modelSync.id,
+                    operationId: operation.id,
                     sequence,
                   };
                 });
@@ -790,6 +814,8 @@ export function createAccountHostTaskRuntime(
                 nativeAcknowledged = true;
                 markInboxAccepted();
               };
+              const writerDeadline =
+                performance.now() + nativePromptPreparationMs;
               const offer = withInboxAuthority(async (active, tx) => {
                 await assertEmployeeInboxClaim(tx, entry.host, task, active);
                 if (task.input.brandMediaAi)
@@ -859,8 +885,32 @@ export function createAccountHostTaskRuntime(
                 // and continue to receive a synchronized selection.
                 if (receipts.length && !(await confirmAttachments(active)))
                   throw denied();
-                if (selected && !modelSync && needsLiveModel)
-                  throw unavailable();
+                if (selected && !modelSync) {
+                  const projection = await scope.invoke(
+                    {
+                      endpoint: 'session/projections',
+                      scopeId,
+                      args: TYPERT_REMOTE.methods['session/projections']
+                        .input({ strict: true })
+                        .create()
+                        .parse({
+                          request: { sessionId: binding.nativeSessionId },
+                        }),
+                    },
+                    active,
+                  );
+                  const model = projectedPromptSelection.safeParse(
+                    projection?.endpoint === 'session/projections' &&
+                      projection.value?.kind === 'sequenced'
+                      ? projection.value.values.modelSelection
+                      : undefined,
+                  );
+                  if (
+                    !model.success ||
+                    !promptModelMatches(model.data, selected)
+                  )
+                    throw unavailable();
+                }
                 if (selected && modelSync) {
                   stage = 'sync-model';
                   await readCurrentWorkspaceWriteContext(
@@ -869,18 +919,32 @@ export function createAccountHostTaskRuntime(
                     tx,
                   );
                   active.throwIfAborted();
+                  const loginDeadline = authority.context.sessionId
+                    ? await readDEntryLoginDispatchDeadline(
+                        tx,
+                        authority.context,
+                      )
+                    : writerDeadline;
+                  const hostDeadline = Math.min(loginDeadline, writerDeadline);
+                  if (performance.now() >= hostDeadline) throw unavailable();
+                  const { operation, guestMonoMs, receivedAt } = modelSync;
+                  // The Guest sends its anchor before this Worker receives it.
+                  // Subtracting from receipt time can only shorten the grant.
+                  const deadline =
+                    guestMonoMs + Math.floor(hostDeadline - receivedAt);
                   modelSyncJoined = false;
                   const result = await joinAccountModelSync(
-                    modelSync,
+                    operation,
                     (beforeSend) =>
                       call(
                         entry,
-                        'sync-model-v2',
+                        'sync-model-v3',
                         {
                           id: binding.nativeSessionId,
                           selected,
                           binding,
-                          operation: modelSync,
+                          operation,
+                          deadline,
                           skipMatching: !needsLiveModel,
                           ...(receipts.length && { receipts }),
                         },
@@ -916,6 +980,10 @@ export function createAccountHostTaskRuntime(
                   }
                   if (!result.ok) throw result.error;
                 }
+                // A native turn can start as soon as its inbox offer lands.
+                // Retire the joined sync before that turn can register a tool write.
+                if (modelSync && !(await settleModelSync()))
+                  throw unavailable();
                 stage = 'inbox-authority';
                 if (
                   selected &&

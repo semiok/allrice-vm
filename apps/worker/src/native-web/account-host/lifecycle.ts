@@ -1,6 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { accountModelAdapterForGuest } from '../account-model-selection.js';
+import { accountModelSyncCapability } from '../account-capabilities/model-wire.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   sameDEntryAccountHost,
@@ -273,8 +274,8 @@ export function createAccountHostLifecycle(
           ? accountTurnPreparationV2
           : accountTurnPreparationCapability);
       entry.goalAvailable = goalAvailable;
-      entry.modelSyncV2 = z
-        .object({ modelSync: z.literal('a2-join-v2') })
+      entry.modelSyncFence = z
+        .object({ modelSync: z.literal(accountModelSyncCapability) })
         .safeParse(evidence).success;
       entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
     } catch (error) {

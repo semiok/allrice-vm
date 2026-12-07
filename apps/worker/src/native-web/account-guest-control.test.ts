@@ -23,12 +23,18 @@ import {
   createAssistantMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm';
-import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
+import {
+  SessionLogOffset,
+  SessionSeq,
+  SessionStore,
+} from '@deepseek-ai/dsh-session';
+import '@deepseek-ai/dsh-api-session-controller';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
+  installAccountModelWriteFence,
   nativeDelegationIssuer,
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -192,6 +198,46 @@ const accountReverse = {
   reverseOrigin: 'http://127.0.0.1',
   egressCapability: 'fixture',
 };
+
+it('refuses the real native model append when a queued selection outlives the login', async () => {
+  const ctx = new Context();
+  const sessions = new SessionStore(ctx);
+  const session = sessions.create(undefined, { meta: { cwd: '/tmp' } });
+  const selection = {
+    provider: 'openai-codex',
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'high',
+  } as const;
+  const guarded = installAccountModelWriteFence(ctx);
+  const expired = Error('login expired');
+  let loginCurrent = true;
+  let unqueue!: () => void;
+  const queue = new Promise<void>((resolve) => {
+    unqueue = resolve;
+  });
+  const assertLogin = () => {
+    if (!loginCurrent) throw expired;
+  };
+  const append = async () => {
+    await queue;
+    session.append('model/selection', selection);
+  };
+  const selectionEvents = () =>
+    session.snapshotEvents().filter(({ type }) => type === 'model/selection');
+  try {
+    const response = guarded(session, selection, assertLogin, append);
+    const observed = expect(response).rejects.toBe(expired);
+    loginCurrent = false;
+    unqueue();
+    await observed;
+    expect(selectionEvents()).toHaveLength(0);
+    loginCurrent = true;
+    await guarded(session, selection, assertLogin, append);
+    expect(selectionEvents()).toHaveLength(1);
+  } finally {
+    await ctx.scope.dispose();
+  }
+});
 
 it('mounts the production Guest and resolves both turn hooks over HTTP', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-account-turn-'));

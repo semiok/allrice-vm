@@ -1,6 +1,22 @@
 import type { z as Zod } from 'zod';
 
 export const accountModelReadTimeoutMs = 3_000;
+export const accountModelSyncCapability = 'native-append-v3';
+
+export function accountModelSyncOperation(z: typeof Zod) {
+  return z.strictObject({
+    id: z.uuid(),
+    scopeId: z.uuid(),
+    requestId: z.string().min(1).max(256),
+  });
+}
+
+export function accountModelSyncPreparation(z: typeof Zod) {
+  return z.strictObject({
+    operation: accountModelSyncOperation(z),
+    guestMonoMs: z.number().finite().nonnegative(),
+  });
+}
 
 export function accountSelectedModelReceipt(z: typeof Zod) {
   return z.strictObject({
