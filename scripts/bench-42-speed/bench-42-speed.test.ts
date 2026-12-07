@@ -593,7 +593,21 @@ describe('B0 anchors against the built workspace', () => {
         },
       }),
     ).rejects.toThrow('deadline-expired');
-    expect(note.mock.calls.map(([phase]) => phase)).toContain('persist.check');
+    const phases = note.mock.calls.map(([phase]) => phase);
+    expect(phases).toContain('persist.check');
+    const raw = phases
+      .map(
+        (phase) =>
+          JSON.stringify({
+            stage: 'guest.schedule_write',
+            phase,
+            sessionKey: 'a'.repeat(24),
+            operationKey: 'b'.repeat(24),
+            atGuestMonoMs: 0,
+          }) + '\n',
+      )
+      .join('');
+    expect(guestEvents(raw)).toHaveLength(phases.length);
     expect(persist).not.toHaveBeenCalled();
     expect(discard).toHaveBeenCalledOnce();
   });

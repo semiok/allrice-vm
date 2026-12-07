@@ -374,6 +374,7 @@ const guestSchedulePhases = [
   'register.start',
   'register.end',
   'guard.deadline',
+  'persist.check',
   'persist.guard',
   'native-execute.start',
   'native-execute.end',
@@ -388,6 +389,7 @@ type GuestScheduleMark = {
   phase: (typeof guestSchedulePhases)[number];
   sessionKey: string;
   operationKey: string;
+  remainingMs?: number;
   atGuestMonoMs: number;
 };
 
@@ -537,7 +539,8 @@ export function guestEvents(output: string): GuestEvent[] {
         check(
           isTraceKey(row.sessionKey) &&
             isTraceKey(row.operationKey) &&
-            guestSchedulePhases.includes(row.phase),
+            guestSchedulePhases.includes(row.phase) &&
+            (row.remainingMs === undefined || Number.isFinite(row.remainingMs)),
           'guest-trace-invalid',
         );
         return row;
