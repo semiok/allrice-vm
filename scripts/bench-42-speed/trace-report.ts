@@ -10,6 +10,7 @@ export type WireEvent = {
   trace?: string;
   requestId?: string;
   nativeCallKey?: string;
+  workerPid?: number;
   wireAttemptId?: number;
   tlsReadyMonoMs?: number;
   clientReused?: boolean;
@@ -952,6 +953,7 @@ export function managedLegEvidence(
         staged: ack.length,
         managed: bound.length,
         nativeBound: nativeBound.length,
+        workerPid: bound[0]?.workerPid,
         nativeCallKey,
         nativeAttemptKey,
         handleKey,
@@ -963,6 +965,10 @@ export function managedLegEvidence(
             ({ phase }) =>
               phase === 'reserve' || phase === 'redeem' || phase === 'consume',
           ),
+        joinedBeforeWrite:
+          written.length === 1 &&
+          written[0]?.workerPid === bound[0]?.workerPid &&
+          marks.every((mark) => mark.atMonoMs < written[0]!.atMonoMs),
         referenceAttemptKey,
         recipientKey:
           selected.length === 1 ? selected[0]?.referenceRequestKey : undefined,
@@ -1015,7 +1021,7 @@ export function verifyManagedLegs(
     const rows = adopted(sample?.requestKey).filter(
       (leg) => leg.sessionKey === sample?.sessionKey,
     );
-    const bodies = byTrace(trace);
+    const bodies = byTrace(trace).sort((a, b) => a.atMonoMs - b.atMonoMs);
     if (
       !sample?.requestKey ||
       !sample.sessionKey ||
@@ -1023,6 +1029,9 @@ export function verifyManagedLegs(
       rows.length !== stepsPerTurn ||
       bodies.length !== stepsPerTurn ||
       bodies.some((event) => !event.wire) ||
+      bodies.some(
+        (event, i) => i > 0 && event.atMonoMs <= bodies[i - 1]!.atMonoMs,
+      ) ||
       new Set(bodies.map((event) => event.wire)).size !== stepsPerTurn ||
       legacy(sample.requestKey).some(
         (row) => row.sessionKey === sample.sessionKey,
@@ -1051,7 +1060,10 @@ export function verifyManagedLegs(
         leg.nativeBound !== 1 ||
         !leg.arrival ||
         !leg.joined ||
+        !leg.joinedBeforeWrite ||
         leg.firstWrites !== 1 ||
+        bodies[step - 1]?.nativeCallKey !== leg.nativeCallKey ||
+        bodies[step - 1]?.workerPid !== leg.workerPid ||
         claimedCalls.has(leg.nativeCallKey) ||
         claimedReferences.has(leg.referenceKey) ||
         claimedAttempts.has(leg.referenceAttemptKey) ||

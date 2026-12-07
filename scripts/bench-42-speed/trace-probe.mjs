@@ -2592,7 +2592,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           atMonoMs: event.atMonoMs,
           workerPid: process.pid,
         },
-        event,
+        { ...event, workerPid: process.pid },
       );
     },
     referenceEnter(request) {

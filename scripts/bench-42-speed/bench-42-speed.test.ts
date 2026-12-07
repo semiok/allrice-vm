@@ -248,6 +248,7 @@ it('nails each planned step to one native occurrence, recipient, and first write
         engine: 'allrice' as const,
         stage: 'provider.first_body_write',
         nativeCallKey,
+        workerPid: worker.workerPid,
         trace: sample.trace,
         wire: String(index),
         atMonoMs: 14 + index,
@@ -274,6 +275,31 @@ it('nails each planned step to one native occurrence, recipient, and first write
       provider,
     );
   expect(verify()).toMatchObject({ expected: 2, verified: 2, ok: true });
+  expect(
+    verify(guest, events, [
+      { ...first.write, nativeCallKey: second.write.nativeCallKey },
+      { ...second.write, nativeCallKey: first.write.nativeCallKey },
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((event) =>
+        event.stage === 'worker.managed_checkpoint' &&
+        'phase' in event &&
+        event.phase === 'reserve'
+          ? { ...event, atMonoMs: second.write.atMonoMs + 1 }
+          : event,
+      ),
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, events, [
+      first.write,
+      { ...second.write, workerPid: second.write.workerPid + 1 },
+    ]).ok,
+  ).toBe(false);
   expect(verify(first.guest, [stage, ...first.events], [first.write]).ok).toBe(
     false,
   );
