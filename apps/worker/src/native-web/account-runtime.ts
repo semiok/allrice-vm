@@ -13,7 +13,6 @@ import {
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   createDEntryAccountHostStore,
-  DataAccessError,
   getDatabase,
   isDEntryFirstEmployee,
   readCurrentPersonVmWakeRoster,
@@ -52,6 +51,7 @@ import type { accountGuestHistory } from './account-guest-runtime.js';
 import type { AccountHostInput } from './account-host/state.js';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import {
+  AccountWorkbenchCarrierLoginDenied,
   createAccountAuthorityCache,
   type AccountRouteScope,
   withAccountWorkbenchCarrierRead,
@@ -170,7 +170,7 @@ class RetainedAccountJobUnavailable extends PersonVmError {
 function workbenchLoginWindow(started: number, remainingMs?: number) {
   const received = performance.now();
   if (remainingMs === undefined || remainingMs <= 0)
-    throw new DataAccessError('authentication_required');
+    throw new AccountWorkbenchCarrierLoginDenied();
   if (!Number.isFinite(remainingMs)) return unavailable();
   return { stopAt: started + remainingMs, expiredBy: received + remainingMs };
 }
@@ -180,7 +180,7 @@ function assertWorkbenchLoginDeadline({
   expiredBy,
 }: ReturnType<typeof workbenchLoginWindow>) {
   const now = performance.now();
-  if (now >= expiredBy) throw new DataAccessError('authentication_required');
+  if (now >= expiredBy) throw new AccountWorkbenchCarrierLoginDenied();
   if (now >= stopAt) throw new AccountAuthorityLeaseBusy();
 }
 

@@ -101,6 +101,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
+import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-authority-cache.js';
 import { accountWorkbenchClientDisconnected } from '../native-web/startup-diagnostic.js';
 import {
   awaitAccountAuthorityRead,
@@ -342,6 +343,12 @@ function publicationPortalDeadline(request: IncomingMessage) {
 
 const unavailable = () => new DEntryNativeUnavailable();
 const denied = () => new DataAccessError('authorization_denied');
+function needsBrowserDenialProof(error: unknown) {
+  return (
+    error instanceof AccountWorkbenchCarrierLoginDenied ||
+    (error instanceof PersonVmError && error.code === 'AUTHORIZATION_DENIED')
+  );
+}
 export function accountNeedsPreparation(error: unknown) {
   return (
     error instanceof DEntryNativeUnavailable ||
@@ -834,11 +841,7 @@ export function createDEntryAccountWorkbenchHandlers(
       try {
         await document!.assertCurrent(current, check, cancellableReads);
       } catch (error) {
-        if (
-          error instanceof PersonVmError &&
-          error.code === 'AUTHORIZATION_DENIED'
-        )
-          await explainAuthorityDenial(check);
+        if (needsBrowserDenialProof(error)) await explainAuthorityDenial(check);
         throw error;
       }
       check.throwIfAborted();
@@ -1892,11 +1895,7 @@ export function createDEntryAccountWorkbenchHandlers(
         // from an unauthorized document. No admitted write is replayed.
         failure = await loss.renew().catch((reason: unknown) => reason);
       }
-      if (
-        explainStatusDenial &&
-        failure instanceof PersonVmError &&
-        failure.code === 'AUTHORIZATION_DENIED'
-      )
+      if (explainStatusDenial && needsBrowserDenialProof(failure))
         failure = await explainStatusDenial().catch((cause: unknown) => cause);
       const statusDenied =
         statusBound &&
@@ -2356,13 +2355,11 @@ export function createDEntryAccountWorkbenchHandlers(
       ) {
         const snapshot = await Promise.resolve(value).catch(
           async (error: unknown) => {
-            const failure =
-              error instanceof PersonVmError &&
-              error.code === 'AUTHORIZATION_DENIED'
-                ? await admission!
-                    .explainAuthorityDenial(active)
-                    .catch((cause: unknown) => cause)
-                : error;
+            const failure = needsBrowserDenialProof(error)
+              ? await admission!
+                  .explainAuthorityDenial(active)
+                  .catch((cause: unknown) => cause)
+              : error;
             if (!active.aborted && ws.readyState === WebSocket.OPEN) {
               closePeer(
                 ws,

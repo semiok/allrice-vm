@@ -387,21 +387,27 @@ export async function assertDEntryAccountBrowserRelease(
     signal,
     async (sql) => {
       await assertDEntryCutoverAdmission(sql, 'account');
-      const principal = await readContentPrincipal(context, sql);
-      if (!principal) {
-        const [login] = await sql`select 1 from allrice_sessions s
-        join allrice_users u on u.id=s.user_id and u.status='active'
-        where s.id=${context.sessionId} and s.user_id=${actor}
-          and s.revoked_at is null and s.expires_at>clock_timestamp()`;
-        if (!login) throw new DataAccessError('authentication_required');
-      }
       if (
-        !principal?.writable ||
         !hasDEntryPersonRelease(await readDEntryReleasePolicy(sql), {
           organizationId: context.organizationId,
           personId: actor,
         })
       )
+        throw new DataAccessError('authorization_denied');
+      const principal = await readContentPrincipal(context, sql);
+      if (!principal) {
+        const subject = await readContentPrincipal(
+          {
+            actor: context.actor,
+            organizationId: context.organizationId,
+            workspaceId: context.workspaceId,
+          },
+          sql,
+        );
+        if (subject?.writable)
+          throw new DataAccessError('authentication_required');
+      }
+      if (!principal?.writable)
         throw new DataAccessError('authorization_denied');
     },
     'ACCOUNT_BROWSER_PRESENCE_CONNECTION_CLOSED',

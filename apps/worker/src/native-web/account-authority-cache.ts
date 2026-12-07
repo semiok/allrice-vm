@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  DataAccessError,
   sameDEntryAccountHost,
   type DEntryAccountHostKey,
   type DEntryAccountWorkbenchRoot,
@@ -29,6 +30,14 @@ export type AccountRoutePreparation = Readonly<{
   loginDeadline: number;
   employeeId: string | null;
 }>;
+
+/** This query proves loss of the original login alone. A bound browser
+ * separately determines whether the subject was also withdrawn. */
+export class AccountWorkbenchCarrierLoginDenied extends DataAccessError {
+  constructor() {
+    super('authentication_required');
+  }
+}
 
 type Prepared = Readonly<{
   scope: AccountRouteScope;

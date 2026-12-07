@@ -14,6 +14,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import {
+  accountBrowserPresencePing,
   accountPortalDeadlineHeader,
   brandMediaRelease,
   DEntryAccountWorkbenchRootSchema,
@@ -24,8 +25,10 @@ import {
 } from '@allrice/contracts';
 import {
   accountPublicationKindHeader,
+  accountPublicationPeerHeader,
   addEmployeeInstanceModule,
   assertDEntryAccountHostReader,
+  assertDEntryAccountBrowserRelease,
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
@@ -62,6 +65,7 @@ import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
 import { PersonVmError } from '@allrice/person-vm';
+import { AccountWorkbenchCarrierLoginDenied } from '../src/native-web/account-authority-cache.js';
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
@@ -151,6 +155,13 @@ type Trial = {
     signal: AbortSignal,
   ) => Promise<DEntryAccountDirectory>;
   beforeCurrent?: (login: RequestContext, signal: AbortSignal) => Promise<void>;
+  refresh?: {
+    ready: Promise<void>;
+    read(
+      login: RequestContext,
+      signal: AbortSignal,
+    ): Promise<DEntryAccountDirectory>;
+  };
 };
 
 function queueTrial(
@@ -364,6 +375,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           loginSessionId: login.sessionId!,
           vmId: host.vmId,
           revoked: stop.signal,
+          browserPresence: {
+            assertEligible: assertDEntryAccountBrowserRelease,
+            track: async (_active, _checking, proof) => {
+              await proof;
+            },
+          },
           assertCurrent: async (caller, signal) => {
             signal.throwIfAborted();
             await trial?.beforeCurrent?.(caller, signal);
@@ -423,6 +440,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
           },
           async mux(socket) {
+            const refresh = trial?.refresh;
+            if (refresh) {
+              await refresh.ready;
+              await socket.publish(refresh.read(login, socket.signal));
+            }
             for await (const input of socket.incoming) {
               if (input.type !== 'open') continue;
               const running = trial!;
@@ -493,7 +515,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       worker.on('upgrade', (request, socket, head) => {
         void handlers!.upgrade(request, socket, head);
       });
-      vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', await listen(worker));
+      const workerOrigin = await listen(worker);
+      vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', workerOrigin);
       web = new AllRiceHttpServer();
       const origin = await listen(web);
       let page: Page | undefined;
@@ -1156,14 +1179,29 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           workspaceId,
         });
         if (!adminContext) throw Error('missing fixture administrator');
-        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', adminEmail);
+        async function disableAccount() {
+          vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', adminEmail);
+          try {
+            const { people } = await listOrganizationPeople(
+              adminContext!,
+              organizationId,
+            );
+            const member = people.find((person) => person.userId === personId);
+            if (!member) throw Error('missing fixture target member');
+            await setOrganizationAccountStatus(
+              adminContext!,
+              organizationId,
+              personId,
+              {
+                active: false,
+                expectedVersion: member.version,
+              },
+            );
+          } finally {
+            vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmins);
+          }
+        }
         try {
-          const { people } = await listOrganizationPeople(
-            adminContext,
-            organizationId,
-          );
-          const member = people.find((person) => person.userId === personId);
-          if (!member) throw Error('missing fixture target member');
           const login = await createSession(personId);
           const context = await authenticateSession(login.token, {
             organizationId,
@@ -1175,15 +1213,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let reads = 0;
           const disable = vi.fn(
             async (current: RequestContext, signal: AbortSignal) => {
-              await setOrganizationAccountStatus(
-                adminContext,
-                organizationId,
-                personId,
-                {
-                  active: false,
-                  expectedVersion: member.version,
-                },
-              );
+              await disableAccount();
               await currentPersonVm.authority.authorize(
                 current,
                 'read',
@@ -1200,7 +1230,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(disable).toHaveBeenCalledOnce();
           expect(active.receipts).toEqual([]);
         } finally {
-          vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmins);
           await db`update allrice_users set status='active' where id=${personId}`;
         }
 
@@ -1224,6 +1253,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'read',
                 signal,
               );
+              if (expected !== 1011)
+                throw Error('principal read should have been refused');
               throw new PersonVmError('AUTHORIZATION_DENIED');
             },
           );
@@ -1257,6 +1288,109 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             peer.terminate();
             if (expected === 4403)
               await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+          }
+        }
+
+        for (const phase of ['http', 'first', 'refresh', 'presence'] as const) {
+          for (const disabled of [false, true]) {
+            const login = await createSession(personId);
+            const context = await authenticateSession(login.token, {
+              organizationId,
+              workspaceId,
+            });
+            if (!context) throw Error('missing login for browser revalidation');
+            scope = { ...scope, accountId: randomUUID() };
+            owner = document(context);
+            const active = (trial = queueTrial(
+              phase === 'http' ? 'http-body' : 'directory',
+              login,
+              false,
+            ));
+            const lose = async () => {
+              if (disabled) await disableAccount();
+              else await revokeSession(login.token);
+            };
+            const failedCarrier = vi.fn(
+              async (current: RequestContext, signal: AbortSignal) => {
+                await currentPersonVm.authority.authorize(
+                  current,
+                  'read',
+                  signal,
+                );
+                await lose();
+                throw new AccountWorkbenchCarrierLoginDenied();
+              },
+            );
+            const refresh = deferred<void>();
+            try {
+              if (phase === 'http') {
+                let reads = 0;
+                active.beforeCurrent = async (current, signal) => {
+                  if (++reads === 2) await failedCarrier(current, signal);
+                };
+                const reply = await readAccountResponse(login);
+                expect(reply.status).toBe(disabled ? 403 : 401);
+                expect(failedCarrier).toHaveBeenCalledOnce();
+                expect(active.receipts).toEqual([]);
+                continue;
+              }
+              if (phase === 'first') active.readDirectory = failedCarrier;
+              if (phase === 'refresh')
+                active.refresh = {
+                  ready: refresh.promise,
+                  read: failedCarrier,
+                };
+              const presence = phase === 'presence';
+              const endpoint = presence
+                ? '/internal/d-entry/account/mux?'
+                : '/api/v1/d-entry/account-mux?';
+              const peer = new WsClient(
+                (presence ? workerOrigin : origin).replace('http:', 'ws:') +
+                  endpoint +
+                  new URLSearchParams(scope),
+                {
+                  headers: presence
+                    ? {
+                        authorization: 'Bearer ' + login.token,
+                        [accountPublicationPeerHeader]: randomUUID(),
+                      }
+                    : { origin, cookie: 'allrice_session=' + login.token },
+                },
+              );
+              peers.add(peer);
+              peer.on('error', () => {});
+              try {
+                const closed = once(peer, 'close', {
+                  signal: AbortSignal.timeout(8_000),
+                });
+                if (phase !== 'first') {
+                  await once(peer, 'message', {
+                    signal: AbortSignal.timeout(8_000),
+                  });
+                  if (presence) {
+                    await lose();
+                    peer.ping(accountBrowserPresencePing);
+                  } else refresh.resolve();
+                }
+                expect((await closed)[0]).toBe(disabled ? 4403 : 4401);
+                if (!presence) expect(failedCarrier).toHaveBeenCalledOnce();
+                expect(
+                  active.receipts.filter(
+                    ({ kind }) => kind === 'worker-handoff',
+                  ),
+                ).toHaveLength(Number(phase !== 'first'));
+                expect(
+                  active.receipts.filter(({ kind }) => kind === 'handoff'),
+                ).toHaveLength(Number(phase === 'refresh'));
+              } finally {
+                refresh.resolve();
+                peers.delete(peer);
+                peer.terminate();
+              }
+            } finally {
+              if (disabled)
+                await db`update allrice_users set status='active' where id=${personId}`;
+            }
           }
         }
       } finally {
