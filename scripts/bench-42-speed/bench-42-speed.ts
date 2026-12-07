@@ -290,6 +290,8 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
       failure,
       requestKey: attempt.requestId && keyOf(attempt.requestId),
       promptSent: !!attempt.promptSent,
+      requestFailure: attempt.requestFailure,
+      ...measurement.wireEvidence(),
     });
     const failedAtMonoMs =
       (attempt.error === failure ? attempt.errorAtMonoMs : undefined) ??

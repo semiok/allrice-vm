@@ -1377,7 +1377,7 @@ export function guestReferenceSource(source, runId) {
   let body = replaceObservation(
     source.slice(start, end),
     'const response = await globalThis.fetch(endpoint, {',
-    'const response = await bench42ReferenceFetch(owned.recipient, delegations.bench42Turn(selection.sessionId), endpoint, {',
+    'const response = await bench42ReferenceFetch(owned.recipient, delegations.bench42Turn(selection.sessionId), { purpose: purpose ?? "assistant", offer: !!offer, invocation: !!invocation, teamGrant: !!selection.teamGrantEpoch, teamHistory: !!selection.teamHistorySubjects, teamReturns: !!selection.teamHistoryReturns, subagentGrant: !!selection.subagentGrantEpoch, brandMediaGrant: !!selection.brandMediaGrant }, endpoint, {',
     'guest-reference-fetch',
   );
   body = replaceObservation(
@@ -1409,12 +1409,12 @@ function bench42ManagedAdoption(bytes, locator, step) {
   }) + '\\n', { mode: 0o600 }, () => {});
   return selection;
 }
-async function bench42ReferenceFetch(recipient, turn, endpoint, options) {
+async function bench42ReferenceFetch(recipient, turn, route, endpoint, options) {
   const referenceRequestKey = bench42ReferenceKey(recipient);
   const note = (stage) => {
     const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
     bench42ReferenceAppend('${path}',
-      JSON.stringify({ stage, atGuestMonoMs, referenceRequestKey, ...turn }) + '\\n',
+      JSON.stringify({ stage, atGuestMonoMs, referenceRequestKey, ...turn, route }) + '\\n',
       { mode: 0o600 }, () => {});
   };
   note('guest.reference_send');
@@ -1522,6 +1522,21 @@ export function guestTurnStateSource(source, runId) {
       label === 'dispatch' ? mark + anchor : anchor + mark,
       'guest-turn-state-' + label,
     );
+  const invocation =
+    /if \(!prepared\s*\|\|\s*!\('authority' in prepared\.candidate\)\s*\|\|\s*!input\.eligible\(agent\)\)\s*return;/u.exec(
+      source,
+    )?.[0];
+  if (!invocation)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-turn-state-invocation');
+  source = replaceObservation(
+    source,
+    invocation,
+    invocation.replace(
+      'return;',
+      '{ bench42TurnState("invocation-unavailable", agent.session.id, prepared?.candidate, { turn: position?.turn, step: position?.step }); return; }',
+    ),
+    'guest-turn-state-invocation',
+  );
   return (
     `import { appendFile as benchTurnStateAppend } from 'node:fs';
 import { createHash as benchTurnStateHash } from 'node:crypto';

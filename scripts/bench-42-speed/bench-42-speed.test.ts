@@ -56,6 +56,7 @@ import {
 import {
   guestEvents,
   guestFrameBounds,
+  managedLegEvidence,
   pgLockEvents,
   postgresAttribution,
   readTraceEvents,
@@ -90,6 +91,57 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+it('joins a managed handle issuance and an actual first write to the v2 stage', () => {
+  const requestKey = '1'.repeat(24);
+  const sessionKey = '2'.repeat(24);
+  const scopeKey = '3'.repeat(24);
+  const referenceKey = '4'.repeat(24);
+  const nativeCallKey = '5'.repeat(24);
+  const identity = { requestKey, sessionKey };
+  const guest = [
+    {
+      stage: 'guest.managed_adoption' as const,
+      ...identity,
+      referenceKey,
+      scopeKey,
+      turnKey: '6'.repeat(24),
+      step: 1,
+      turn: 1,
+      sequence: 2,
+      atGuestMonoMs: 10,
+    },
+  ];
+  const worker = { workerPid: 1, atMonoMs: 10, ...identity };
+  expect(
+    managedLegEvidence(
+      guest,
+      [
+        {
+          ...worker,
+          stage: 'worker.turn_preparation',
+          claimKey: scopeKey,
+          kind: 'v2',
+          ok: true,
+        },
+        {
+          ...worker,
+          stage: 'worker.native_call_bound',
+          referenceKey,
+          nativeCallKey,
+        },
+        {
+          ...worker,
+          stage: 'worker.reference_issued',
+          modelProtocol: 'managed',
+          referenceKey,
+          nativeCallKey,
+        },
+      ],
+      [{ stage: 'provider.first_body_write', nativeCallKey, atMonoMs: 12 }],
+    ),
+  ).toMatchObject([{ staged: 1, managed: 1, firstWrites: 1 }]);
+});
 
 it('observes Guest prompt assembly before the preStep waterfall on both legs', async () => {
   const marks: unknown[] = [];

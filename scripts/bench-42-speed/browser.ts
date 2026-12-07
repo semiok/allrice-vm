@@ -333,6 +333,7 @@ type Attempt = {
   turn?: number;
   error?: string;
   errorAtMonoMs?: number;
+  requestFailure?: string;
   assistant: boolean;
   schedule?: {
     delaySeconds: number;
@@ -632,8 +633,12 @@ function watchWire(
     );
   });
   page.on('requestfailed', (request) => {
-    if (active && active.request === request)
+    if (active && active.request === request) {
+      const code = request.failure()?.errorText;
+      if (code && /^net::ERR_[A-Z_]+$/u.test(code))
+        active.requestFailure = code;
       recordAttemptError(active, 'native-prompt-disconnected');
+    }
   });
   return {
     ready: (session: string) => (followed.get(session) ?? 0) > 0,
@@ -1243,6 +1248,7 @@ export async function openLane(
           session: bound,
           marks,
           snapshot,
+          wireEvidence: () => wire.evidence(bound),
           async click(timeoutMs: number) {
             if (!observe) return send.click({ timeout: timeoutMs });
             const before = inspect();

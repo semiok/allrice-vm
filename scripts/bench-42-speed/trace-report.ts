@@ -437,7 +437,7 @@ type GuestFollowFrame = {
 
 type GuestTurnState = {
   stage: 'guest.turn_state';
-  phase: 'claim' | 'enter' | 'dispatch';
+  phase: 'claim' | 'enter' | 'dispatch' | 'invocation-unavailable';
   atGuestMonoMs: number;
   sessionKey: string;
   requestKey?: string;
@@ -588,7 +588,9 @@ export function guestEvents(output: string): GuestEvent[] {
       if (row.stage === 'guest.turn_state') {
         check(
           isTraceKey(row.sessionKey) &&
-            ['claim', 'enter', 'dispatch'].includes(row.phase) &&
+            ['claim', 'enter', 'dispatch', 'invocation-unavailable'].includes(
+              row.phase,
+            ) &&
             ((row.requestKey === undefined && row.scopeKey === undefined) ||
               (isTraceKey(row.requestKey) && isTraceKey(row.scopeKey))),
           'guest-trace-invalid',
@@ -800,13 +802,16 @@ export function managedLegEvidence(
   wire: WireEvent[],
 ) {
   const staged = index(
-    worker.filter((row) => row.stage === 'worker.turn_preparation' && row.ok),
+    worker.filter(
+      (row) =>
+        row.stage === 'worker.turn_preparation' && row.ok && row.kind === 'v2',
+    ),
     (row) => row.claimKey,
   );
   const calls = index(
     worker.filter(
       (row) =>
-        row.stage === 'worker.native_call_bound' &&
+        row.stage === 'worker.reference_issued' &&
         row.modelProtocol === 'managed',
     ),
     (row) => row.referenceKey,
@@ -823,7 +828,12 @@ export function managedLegEvidence(
           ack.requestKey === row.requestKey &&
           ack.sessionKey === row.sessionKey,
       );
-      const bound = calls(row.referenceKey);
+      const bound = calls(row.referenceKey).filter(
+        (issued) =>
+          issued.requestKey === row.requestKey &&
+          issued.sessionKey === row.sessionKey &&
+          issued.nativeCallKey !== undefined,
+      );
       const written = bound.flatMap((call) => writes(call.nativeCallKey));
       return {
         ...row,
