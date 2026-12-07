@@ -322,6 +322,7 @@ describe('B0 anchors against the built workspace', () => {
     'apps/worker/dist/native-web/production-account-carrier.js',
     'apps/worker/dist/native-web/owner.js',
     'apps/worker/dist/native-web/account-runtime.js',
+    'apps/worker/dist/person-vm/host-lifecycle/account-upgrade-read.js',
     'apps/worker/dist/native-web/account-host/native.js',
     'apps/worker/dist/d-entry/account-workbench-http.js',
     'apps/worker/dist/d-entry/account-workbench-owner.js',

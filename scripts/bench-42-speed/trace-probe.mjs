@@ -685,6 +685,11 @@ function egressSource(source) {
   const live = 'if (!state.active) {';
   const route = 'const service = services.find(';
   const resolved = 'if (service) {';
+  const admission = 'const admission = (async () => {';
+  const admissionEnd = /\}\)\(\);\s+if \(resolved\?\.deadline\) \{/u.exec(
+    handler,
+  )?.[0];
+  if (!admissionEnd) throw Error('BENCH_TRACE_ANCHOR_CHANGED egress-admission');
   const fail =
     'await withLinkedAbortSignal([disconnect.signal, state.controller.signal],';
   handler = replaceObservation(
@@ -727,6 +732,20 @@ function egressSource(source) {
     resolved,
     resolved + '\nobservedStage = undefined;',
     'egress-service-resolve',
+  );
+  handler = replaceObservation(
+    handler,
+    admission,
+    'const admission = ' +
+      use +
+      '.withServiceAdmission(req, service.id, async () => {',
+    'egress-admission-start',
+  );
+  handler = replaceObservation(
+    handler,
+    admissionEnd,
+    admissionEnd.replace('})();', '});'),
+    'egress-admission-end',
   );
   return source.slice(0, start) + handler + source.slice(end);
 }
@@ -916,6 +935,8 @@ function guestControlHostSource(source) {
       'const benchControl = ' +
         use +
         '.logicalScope("guest-control", body.command, "request");\n' +
+        use +
+        '.rememberServiceAdmission(request, benchControl);\n' +
         'return ' +
         use +
         '.logicalRun(benchControl, async () => {\n' +
@@ -2279,6 +2300,15 @@ function sourceStack(checkout) {
     .slice(0, 8);
 }
 
+function shortReadCallerStack(checkout) {
+  return sourceStack(checkout).filter(
+    (frame) =>
+      !frame.includes('/postgres-short-read.') &&
+      !frame.includes('/linked-abort-signal.') &&
+      !/^packages\/database\/(?:src|dist)\/core\/client\./u.test(frame),
+  );
+}
+
 function stackLocations(stack, checkout) {
   if (typeof stack !== 'string') return [];
   return stack.split('\n').flatMap((line) => {
@@ -2460,6 +2490,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   });
   record('worker.trace_started', { probe });
   const followClaims = new WeakMap();
+  const serviceAdmissions = new WeakMap();
   globalThis[symbol] = {
     ...logical,
     firstWriteCause: failures.firstWriteCause,
@@ -2479,6 +2510,30 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         claimKey: key(claim),
         ...(signal && followClaims.get(signal)),
       });
+    },
+    rememberServiceAdmission(request, scope) {
+      serviceAdmissions.set(request, logical.captureReadOwner(scope));
+    },
+    withServiceAdmission(request, service, callback) {
+      const caller = serviceAdmissions.get(request);
+      if (caller)
+        return logical.readUnderOwner(caller, 'egress-admission', callback);
+      const reference = requests.get(request);
+      if (reference)
+        return clock.run(reference, () =>
+          logical.withReadCaller(
+            'egress-service',
+            'authorizeService',
+            'egress-admission',
+            callback,
+          ),
+        );
+      const scope = logical.logicalScope(
+        'egress-service',
+        identifier(service),
+        'egress-admission',
+      );
+      return logical.logicalRun(scope, callback);
     },
     guestAccountFile: (file) =>
       file.path.endsWith('/account-guest-control.js')
@@ -2972,8 +3027,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       // put the same call site at every sample.
       if (probe === 'heavy' && offset === 0)
         sampleOffset = Math.floor(Math.random() * shortReadSampleEvery);
-      const sampled = probe === 'heavy' && offset === sampleOffset;
       const parent = clock.getStore();
+      const captureCaller =
+        probe === 'heavy' &&
+        (offset === sampleOffset ||
+          (!logical.logicalCurrent() && !knownReadOrigin(parent)));
       const observation = {
         ...(parent?.observation?.a4WriteId === undefined
           ? {}
@@ -2984,14 +3042,8 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         {
           ...parent,
           observation,
-          shortReadCaller: sampled
-            ? sourceStack(localRoot).filter(
-                (frame) =>
-                  !frame.includes('/postgres-short-read.') &&
-                  !/^packages\/database\/(?:src|dist)\/core\/client\./u.test(
-                    frame,
-                  ),
-              )
+          shortReadCaller: captureCaller
+            ? shortReadCallerStack(localRoot)
             : undefined,
         },
         callback,
@@ -3018,14 +3070,8 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       const stack =
         probe === 'heavy' &&
         attribution.logicalOrigin === 'unknown' &&
-        !context?.shortReadCaller
-          ? sourceStack(localRoot).filter(
-              (frame) =>
-                !frame.includes('/postgres-short-read.') &&
-                !/^packages\/database\/(?:src|dist)\/core\/client\./u.test(
-                  frame,
-                ),
-            )
+        !context?.shortReadCaller?.length
+          ? shortReadCallerStack(localRoot)
           : undefined;
       return {
         depth,
@@ -3049,7 +3095,9 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           depth: lease.depth,
           queued,
           outcome,
-          callerStack: lease.context?.shortReadCaller ?? lease.stack,
+          callerStack: lease.context?.shortReadCaller?.length
+            ? lease.context.shortReadCaller
+            : lease.stack,
           ...lease.attribution,
         },
         lease.context,
@@ -3183,6 +3231,8 @@ export function workerTraceHooks(checkout, probe) {
   const scheduledModel = worker + 'person-vm/production-scheduled-model.js';
   const nativeOwner = worker + 'native-web/owner.js';
   const accountRuntime = worker + 'native-web/account-runtime.js';
+  const accountReaders =
+    worker + 'person-vm/host-lifecycle/account-upgrade-read.js';
   const subscription =
     worker + 'person-vm/model-authorization/codex-subscription.js';
   const authority = worker + 'd-entry/follow-authority.js';
@@ -3238,6 +3288,7 @@ export function workerTraceHooks(checkout, probe) {
           scheduledModel,
           nativeOwner,
           accountRuntime,
+          accountReaders,
           subscription,
           native,
           authority,
@@ -3299,9 +3350,30 @@ export function workerTraceHooks(checkout, probe) {
       else if (url === scheduledModel) source = scheduledRetrySource(source);
       else if (url === nativeOwner)
         source = nativeOwnerReadSource(nativeOwnerRetrySource(source));
-      else if (url === accountRuntime)
-        source = accountWatchSource(hostLeaseRetrySource(source, 'row'));
-      else if (url === subscription) {
+      else if (url === accountRuntime) {
+        source = readCaller(
+          accountWatchSource(hostLeaseRetrySource(source, 'row')),
+          'assertPhysical(binding, signal, { freezeOwner })',
+          'native-owner',
+          'assertPhysical',
+          'physical-scope',
+        );
+      } else if (url === accountReaders) {
+        source = readCaller(
+          source,
+          'vm.read(personId, signal)',
+          'account-reader',
+          'readVm',
+          'ordinary',
+        );
+        source = readCaller(
+          source,
+          'account.read(personId)',
+          'account-reader',
+          'readHost',
+          'ordinary',
+        );
+      } else if (url === subscription) {
         const selection =
           /withDatabaseShortRead\(signal, \(tx\) => readSubscription\(tx, connectionId\), database \?\? getDatabase\(\)\)/u.exec(
             source,
