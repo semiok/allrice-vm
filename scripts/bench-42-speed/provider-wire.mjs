@@ -255,10 +255,13 @@ const adapter = pathToFileURL(config.adapterModule).href;
 const scopeCall =
   "globalThis[Symbol.for('allrice.bench-42.user-message-provenance')]";
 
-function replaceAnchor(source, anchor, replacement) {
-  if (source.split(anchor).length !== 2)
-    throw Error('BENCH_OBSERVATION_ANCHOR_CHANGED');
-  return source.replace(anchor, replacement);
+function replaceAnchor(source, anchor, replacement, label) {
+  const matches = source.split(anchor).length - 1;
+  if (matches !== 1)
+    throw Error(
+      `BENCH_OBSERVATION_ANCHOR_CHANGED ${label} (${matches} matches)`,
+    );
+  return source.replace(anchor, () => replacement);
 }
 
 // The test witnesses native sources before the SDK discards them. Scope both
@@ -275,8 +278,9 @@ registerHooks({
         source,
         stream,
         scopeCall + '(options.messages, () => ' + stream,
+        'adapter-stream',
       );
-      source = replaceAnchor(source, end, '})' + end.slice(1));
+      source = replaceAnchor(source, end, '})' + end.slice(1), 'adapter-end');
       const step = 'await watchdog.next(iterator)';
       source = replaceAnchor(
         source,
@@ -284,23 +288,28 @@ registerHooks({
         'await ' +
           scopeCall +
           '(options.messages, () => watchdog.next(iterator))',
+        'adapter-next',
       );
       return { ...result, source };
     }
     if (url !== expected && url !== guestLaunch) return result;
     const source = Buffer.from(result.source).toString('utf8');
-    const anchor =
-      url === expected
-        ? 'markInboxAccepted();'
-        : "{ id: 'session-log-deepseek', disabled: true },";
-    // Keep ACK after the fulfilled native invoke and before PG projection.
-    const witness =
-      url === expected
-        ? "globalThis[Symbol.for('allrice.bench-42.inbox-ack')](task.requestId);\n"
-        : "{ id: 'session-title-llm', disabled: true },\n";
+    if (url === expected) {
+      // The direct ACK is at the end of the successful native offer.
+      // Receipt reconciliation can also call acknowledge().
+      const anchor = "acknowledge();\n                        }, 'exact-job');";
+      const witness =
+        "globalThis[Symbol.for('allrice.bench-42.inbox-ack')](task.requestId);\n";
+      return {
+        ...result,
+        source: replaceAnchor(source, anchor, witness + anchor, 'inbox-ack'),
+      };
+    }
+    const anchor = "{ id: 'session-log-deepseek', disabled: true },";
+    const witness = "{ id: 'session-title-llm', disabled: true },\n";
     return {
       ...result,
-      source: replaceAnchor(source, anchor, witness + anchor),
+      source: replaceAnchor(source, anchor, witness + anchor, 'guest-launch'),
     };
   },
 });

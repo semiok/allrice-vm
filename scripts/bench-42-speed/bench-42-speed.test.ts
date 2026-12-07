@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,6 +39,7 @@ import {
 } from './bench-42-provider-fixture.ts';
 import { connectionWindow, dispatchClaim } from './postgres.ts';
 import { joinRestart, restartJournal } from './owner.ts';
+import { runtimeIdentity } from './runtime-identity.ts';
 import {
   accountPreparationWaitMs,
   heartbeatOverdue,
@@ -119,6 +126,102 @@ describe('B0 anchors against the built workspace', () => {
     execFileSync(process.execPath, ['--input-type=module', '--check'], {
       input: source,
     });
+
+  it('loads every provider-wire anchor alongside the Worker trace hooks', async () => {
+    const workspace = realpathSync(checkout);
+    const { adapterModule } = await runtimeIdentity(
+      workspace,
+      'apps/worker',
+      'anchor-test',
+    );
+    const ackModule = join(
+      workspace,
+      'apps/worker/dist/native-web/account-host/tasks.js',
+    );
+    const launchModule = join(
+      workspace,
+      'apps/worker/dist/native-web/launch.js',
+    );
+    const root = mkdtempSync(join(tmpdir(), 'b42-provider-wire-'));
+    try {
+      const config = join(root, 'wire.json');
+      writeFileSync(
+        config,
+        JSON.stringify({
+          engine: 'allrice',
+          origin: 'https://127.0.0.1:1',
+          serviceOrigins: [],
+          token: 'a'.repeat(64),
+          log: join(root, 'wire.jsonl'),
+          adapterModule,
+          ackModule,
+        }),
+      );
+      const output = execFileSync(
+        process.execPath,
+        [
+          '--import',
+          new URL('./provider-wire.mjs', import.meta.url).href,
+          '--input-type=module',
+          '-e',
+          String.raw`
+import { registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
+const [checkout, ...paths] = process.argv.slice(1);
+const { workerTraceHooks } = await import(pathToFileURL(checkout + '/scripts/bench-42-speed/trace-probe.mjs'));
+registerHooks(workerTraceHooks(checkout, 'heavy'));
+const files = paths.map((path) => pathToFileURL(path).href);
+const sources = new Map();
+registerHooks({
+  load(url, context, next) {
+    const result = next(url, context);
+    if (!files.includes(url)) return result;
+    sources.set(url, Buffer.from(result.source).toString('utf8'));
+    // Inspect the real preload output without initializing the services.
+    return { ...result, source: '' };
+  },
+});
+for (const file of files) await import(file);
+process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
+`,
+          workspace,
+          adapterModule,
+          ackModule,
+          launchModule,
+        ],
+        {
+          encoding: 'utf8',
+          timeout: 10_000,
+          env: { ...process.env, ALLRICE_BENCH_WIRE: config },
+        },
+      );
+      const modules = JSON.parse(output) as [string, string, string];
+      const [adapter, inbox, launch] = modules;
+      const scope =
+        "globalThis[Symbol.for('allrice.bench-42.user-message-provenance')]";
+      expect(adapter).toContain(
+        scope + '(options.messages, () => snapshot.models.streamSimple(',
+      );
+      expect(adapter).toContain(
+        'await ' + scope + '(options.messages, () => watchdog.next(iterator))',
+      );
+      const ack = inbox.split(
+        "globalThis[Symbol.for('allrice.bench-42.inbox-ack')](task.requestId);",
+      );
+      expect(ack).toHaveLength(2);
+      const afterAck = ack[1]?.trimStart().split('\n', 2);
+      expect(afterAck?.map((line) => line.trim())).toEqual([
+        'acknowledge();',
+        "}, 'exact-job');",
+      ]);
+      expect(inbox).toContain('.a4InboxOffer("invoke"');
+      expect(launch).toContain("{ id: 'session-title-llm', disabled: true },");
+      expect(launch).toContain('.guestAccountFile)');
+      for (const source of modules) checkModule(source);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   describe.each(['light', 'heavy'])('%s', (probe) => {
     it.each([...common, ...heavyOnly])('%s', (path) => {
