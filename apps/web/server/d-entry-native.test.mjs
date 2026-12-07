@@ -432,11 +432,13 @@ it.for([
       await done;
     }
     const closed = once(browser, 'close');
-    const workerClosed = once(upstream, 'close');
+    const workerCloseCode = new Promise((resolve) =>
+      upstream.once('close', resolve),
+    );
     if (workerError)
       upstream.emit('error', Error('fixture Worker transport loss'));
     else peer.close(closeCode);
-    expect((await workerClosed)[0]).toBe(workerError ? 1006 : closeCode);
+    expect(await workerCloseCode).toBe(workerError ? 1006 : closeCode);
     release.resolve();
     expect((await closed)[0]).toBe(announce ? 4403 : closeCode);
     expect(frames).toEqual([
