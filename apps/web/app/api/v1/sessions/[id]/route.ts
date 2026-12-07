@@ -23,6 +23,8 @@ import {
   requestDEntryWorker,
 } from '../../../../../lib/d-entry/native-worker';
 import { dEntryErrorResponse } from '../../../../../lib/d-entry/responses';
+import { bindBrowserReply } from '../../../../../lib/d-entry/account-workbench-http';
+import { brandMediaPortalDeadline } from '../../../../../lib/d-entry/brand-media-portal';
 
 export const runtime = 'nodejs';
 
@@ -91,19 +93,40 @@ export async function PATCH(
         context,
         'history',
       );
-      const account = request.headers.get('x-allrice-account-id');
+      const rawAccount = request.headers.get('x-allrice-account-id');
+      const account = rawAccount === null ? null : UuidSchema.parse(rawAccount);
+      const portalExpiresAt = account
+        ? brandMediaPortalDeadline(request, context, selection.workspaceId)
+        : undefined;
       const response =
         account === null
           ? await requestDEntryWorker(current, 'session-change', { change })
           : await requestAccountWorkbench(current, 'session-change', {
-              accountId: UuidSchema.parse(account),
+              accountId: account,
               selection,
               change,
+              ...(portalExpiresAt !== undefined && { portalExpiresAt }),
             });
       const result = DEntrySessionChangeResultSchema.parse(
         await response.json(),
       );
       request.signal.throwIfAborted();
+      if (account && result.state !== 'employee_archived') {
+        const receipt = bindBrowserReply(request, response, current, {
+          accountId: account,
+          workspaceId: selection.workspaceId,
+        });
+        if (
+          !receipt?.sources.some(
+            (source) =>
+              source.threadId === selection.threadId &&
+              source.employeeInstanceId === selection.employeeInstanceId &&
+              (source.threadArchivedAt ?? null) ===
+                (result.state === 'changed' ? result.session.archivedAt : null),
+          )
+        )
+          throw new DataAccessError('authorization_denied');
+      }
       const options = { headers: { 'cache-control': 'private, no-store' } };
       if (result.state === 'active')
         return Response.json(

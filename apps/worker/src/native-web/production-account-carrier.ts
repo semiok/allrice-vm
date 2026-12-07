@@ -27,6 +27,7 @@ import type {
 } from '@allrice/d-entry-principal/types';
 import {
   accountDirectoryPublicationSources,
+  accountPublicationPinMaxMs,
   createDEntryAccountReadBudget,
   DataAccessError,
   type DEntryAccountPublicationSource,
@@ -2545,6 +2546,7 @@ export function createProductionAccountCarrier(
                   assertObserved?: () => void,
                   publish?: (write: () => void) => Promise<void>,
                   sources = source,
+                  hold?: (signal: AbortSignal) => Promise<number>,
                 ) => {
                   if (value.type !== 'item') {
                     if (terminalStarted) return Promise.resolve();
@@ -2557,6 +2559,7 @@ export function createProductionAccountCarrier(
                       browserCancel.signal,
                       publish,
                       socket.publication ? sources : undefined,
+                      hold,
                     )
                     .catch((error: unknown) => {
                       if (!browserCancel.signal.aborted) throw error;
@@ -2811,9 +2814,6 @@ export function createProductionAccountCarrier(
                   if (!streamEndpoints.has(endpoint)) throw denied();
                   const context = await socket.current(child);
                   const follow = endpoint === 'session/follow';
-                  // The current Guest confirmation is an observation. A
-                  // browser delivery needs a native pin held through its send.
-                  if (follow && socket.publication) throw denied();
                   const checked = follow
                     ? await invocation(
                         context,
@@ -2824,6 +2824,17 @@ export function createProductionAccountCarrier(
                         teamThreadId,
                       )
                     : undefined;
+                  const pinnedFollow = follow && socket.publication;
+                  if (
+                    pinnedFollow &&
+                    (!checked ||
+                      teamThreadId ||
+                      checked.resource.teamSource ||
+                      checked.resource.nativeSessionId !==
+                        checked.resource.rootNativeSessionId ||
+                      checked.resource.parentNativeSessionId)
+                  )
+                    throw denied();
                   if (!follow) noArgs.parse(payload);
                   const args = jsonObject.parse(
                     DEntryPageRpcRequestSchema.shape.payload.parse(payload)
@@ -2908,6 +2919,7 @@ export function createProductionAccountCarrier(
                     async (scope, scopeId, active) => {
                       if (follow && !scope.opened.followWithdrawals)
                         throw denied();
+                      const followId = follow ? randomUUID() : undefined;
                       const stream =
                         endpoint === '$events'
                           ? scope.stream(
@@ -2923,8 +2935,10 @@ export function createProductionAccountCarrier(
                                 kind: 'page',
                                 scopeId,
                                 endpoint,
-                                args,
-                                ...(follow && { followId: randomUUID() }),
+                                args: pinnedFollow
+                                  ? { ...args, allriceFollowPublication: true }
+                                  : args,
+                                ...(followId && { followId }),
                               },
                               active,
                             );
@@ -3182,6 +3196,9 @@ export function createProductionAccountCarrier(
                             ? { roots: [...publishedRoots.values()] }
                             : undefined;
                           let value: JsonValue | undefined;
+                          let hold:
+                            | ((signal: AbortSignal) => Promise<number>)
+                            | undefined;
                           const confirm =
                             'confirmDelivery' in stream
                               ? stream.confirmDelivery
@@ -3224,6 +3241,50 @@ export function createProductionAccountCarrier(
                                   : undefined,
                               );
                             }, delivery);
+                          } else if (pinnedFollow) {
+                            const pinned = z
+                              .strictObject({
+                                allriceFollowFrame: UuidSchema,
+                                value: z.json(),
+                              })
+                              .parse(item.value);
+                            value = pinned.value;
+                            hold = async (signal) => {
+                              using holding = createLinkedAbortSignal([
+                                signal,
+                                delivery,
+                              ]);
+                              holding.signal.throwIfAborted();
+                              const started = performance.now();
+                              const receipt = await scope.invokePage(
+                                {
+                                  kind: 'page',
+                                  scopeId,
+                                  endpoint: 'allrice/follow-publication',
+                                  args: {
+                                    followId: followId!,
+                                    frameId: pinned.allriceFollowFrame,
+                                  },
+                                },
+                                holding.signal,
+                              );
+                              holding.signal.throwIfAborted();
+                              if (
+                                receipt.endpoint !==
+                                  'allrice/follow-publication' ||
+                                receipt.attachments.length
+                              )
+                                throw denied();
+                              const { validForMs } = z
+                                .strictObject({
+                                  validForMs: z
+                                    .int()
+                                    .positive()
+                                    .max(accountPublicationPinMaxMs),
+                                })
+                                .parse(receipt.value);
+                              return started + validForMs;
+                            };
                           } else {
                             const projected = await projectNativeStreamItem(
                               current,
@@ -3319,6 +3380,7 @@ export function createProductionAccountCarrier(
                                 undefined,
                                 undefined,
                                 sources,
+                                hold,
                               );
                             }
                             if (

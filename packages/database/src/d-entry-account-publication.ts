@@ -1,11 +1,19 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomUUID } from 'node:crypto';
 import {
+  BrandMediaWorkspaceBootstrapInputSchema,
+  BrandMediaWorkspaceBootstrapResultSchema,
+  DEntryAccountWorkbenchRootSchema,
   hasDEntryPersonRelease,
   type DEntryAccountDirectory,
   UuidSchema,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
+import {
+  assertDEntryBrandMediaCutoverAdmission,
+  publishDEntryBrandMediaBootstrap,
+} from './brand-media/server-wiring.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
@@ -26,6 +34,8 @@ export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountPublicationPeerHeader =
   'x-allrice-account-publication-peer';
 export const accountPublicationKindHeader = 'x-allrice-account-kind';
+export const accountPublicationClaimPrefix = 'allrice-account-claim-v1 ';
+export const accountPublicationPinMaxMs = 1_000;
 
 const modelRouteSchema = z.object({
   connectionId: UuidSchema,
@@ -39,6 +49,7 @@ const sourceSchema = z.object({
   employeeVersionId: UuidSchema.optional(),
   employeeRevision: z.int().nonnegative().optional(),
   threadId: UuidSchema.optional(),
+  threadArchivedAt: z.iso.datetime().nullable().optional(),
   nativeSessionId: z.string().min(1).optional(),
   nativeWorkspaceId: z.string().min(1).optional(),
   modelSelectionRevision: z.int().nonnegative().nullable().optional(),
@@ -63,6 +74,14 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     })
     .optional(),
   sources: z.array(sourceSchema),
+  brandMedia: z
+    .strictObject({
+      root: DEntryAccountWorkbenchRootSchema,
+      calendar: BrandMediaWorkspaceBootstrapInputSchema.shape.calendar,
+      authenticatedAt: z.iso.datetime(),
+      digest: z.string().regex(/^[a-f0-9]{64}$/u),
+    })
+    .optional(),
 });
 
 export type DEntryAccountPublication = Readonly<
@@ -103,6 +122,10 @@ export function accountDirectoryPublicationSources(
         return { employeeInstanceId, threadId: session.id };
       }),
   ];
+}
+
+export function dEntryAccountPublicationDigest(body: string) {
+  return createHash('sha256').update(body).digest('hex');
 }
 
 function deny(): never {
@@ -202,21 +225,24 @@ async function lockSources(
   const threadIds = [
     ...new Set(threads.map((source) => source.threadId!)),
   ].sort();
-  const rows = await tx<{ id: string; employee_instance_id: string }[]>`
-    select id,employee_instance_id from allrice_chat_sessions
+  const rows = await tx<
+    { id: string; employee_instance_id: string; archived_at: Date | null }[]
+  >`
+    select id,employee_instance_id,archived_at from allrice_chat_sessions
     where id=any(${threadIds}::uuid[]) and organization_id=${organizationId}
-      and workspace_id=${workspaceId} and owner_id=${personId} and archived_at is null
+      and workspace_id=${workspaceId} and owner_id=${personId}
       and visibility='private' and execution_generation='4.0'
     order by id for share`;
-  const bindings = new Map(
-    rows.map((row) => [row.id, row.employee_instance_id]),
-  );
-  if (
-    threads.some(
-      (source) => bindings.get(source.threadId!) !== source.employeeInstanceId,
+  const bindings = new Map(rows.map((row) => [row.id, row]));
+  for (const source of threads) {
+    const binding = bindings.get(source.threadId!);
+    if (
+      binding?.employee_instance_id !== source.employeeInstanceId ||
+      (binding.archived_at?.toISOString() ?? null) !==
+        (source.threadArchivedAt ?? null)
     )
-  )
-    return deny();
+      return deny();
+  }
   const roots = threads.filter(
     (source) => source.nativeSessionId !== undefined,
   );
@@ -297,40 +323,89 @@ export async function publishDEntryAccountOutput(
 ) {
   const scope = DEntryAccountPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
+  const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
+  async function authorize(tx: TransactionSql, active: AbortSignal) {
+    if (owner)
+      await assertDEntryAccountHostReader(
+        tx,
+        {
+          organizationId,
+          personId,
+          vmId: owner.vmId,
+          instanceId: owner.instanceId,
+          generation: owner.generation,
+          leaseEpoch: owner.leaseEpoch,
+        },
+        owner.jobId,
+        active,
+      );
+    else await assertDEntryCutoverAdmission(tx, 'account', active);
+    const login = await lockBrowser(tx, scope, token);
+    if (
+      !hasDEntryPersonRelease(
+        await readDEntryReleasePolicy(tx, true, active),
+        scope,
+      )
+    )
+      return deny();
+    await lockSources(tx, scope);
+    return login;
+  }
+
+  function write(login: number) {
+    signal.throwIfAborted();
+    if (performance.now() >= Math.min(login, portal)) return deny();
+    enqueue();
+  }
+
+  if (brandMedia) {
+    const { root, calendar, authenticatedAt, digest } = brandMedia;
+    if (
+      !owner ||
+      root.vmId !== owner.vmId ||
+      root.organizationId !== organizationId ||
+      root.workspaceId !== workspaceId ||
+      root.personId !== personId
+    )
+      return deny();
+    let login = -Infinity;
+    await publishDEntryBrandMediaBootstrap(
+      {
+        organizationId,
+        workspaceId,
+        sessionId: scope.loginSessionId,
+        requestId: randomUUID(),
+        authenticatedAt,
+        actor: { type: 'user', id: personId },
+        memberships: [],
+      },
+      root,
+      calendar,
+      signal,
+      async (tx) => {
+        await assertDEntryBrandMediaCutoverAdmission(tx);
+        login = await authorize(tx, signal);
+      },
+      (view, assertFresh) => {
+        const body = JSON.stringify(
+          BrandMediaWorkspaceBootstrapResultSchema.parse(view),
+        );
+        if (dEntryAccountPublicationDigest(body) !== digest) return deny();
+        assertFresh();
+        write(login);
+        return undefined;
+      },
+      sql,
+    );
+    return;
+  }
+
   await withDEntryAccountReadPublication(
     sql,
     signal,
     async (tx, publication) => {
-      const { organizationId, personId, owner } = scope;
-      if (owner)
-        await assertDEntryAccountHostReader(
-          tx,
-          {
-            organizationId,
-            personId,
-            vmId: owner.vmId,
-            instanceId: owner.instanceId,
-            generation: owner.generation,
-            leaseEpoch: owner.leaseEpoch,
-          },
-          owner.jobId,
-          publication.signal,
-        );
-      else
-        await assertDEntryCutoverAdmission(tx, 'account', publication.signal);
-      const login = await lockBrowser(tx, scope, token);
-      if (
-        !hasDEntryPersonRelease(
-          await readDEntryReleasePolicy(tx, true, publication.signal),
-          scope,
-        )
-      )
-        return deny();
-      await lockSources(tx, scope);
-      publication.publish(() => {
-        if (performance.now() >= Math.min(login, portal)) return deny();
-        enqueue();
-      });
+      const login = await authorize(tx, publication.signal);
+      publication.publish(() => write(login));
     },
   );
 }

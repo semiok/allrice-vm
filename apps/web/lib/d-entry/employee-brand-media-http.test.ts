@@ -7,8 +7,11 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  accountPublicationHeader,
   BrandMediaError,
   DataAccessError,
+  dEntryAccountPublicationDigest,
+  withDEntryAccountHttpPublication,
   EmployeeModuleError,
   IdentityError,
 } from '@allrice/database';
@@ -228,12 +231,10 @@ it('withholds a snapshot when one of its fixed sources loses access during the r
   expect(ports.read).toHaveBeenCalledTimes(1);
 });
 
-it('opens BrandMedia using one bound Worker request without a separate employee or plugin lookup', async () => {
-  const input = {
-    accountId: randomUUID(),
-    navigation: { connectionId: randomUUID(), sequence: 1 },
-    calendar: { month: '2026-11', timezone: 'UTC' },
-  };
+function bootstrapReceipt(
+  input: { accountId: string; calendar: { month: string; timezone: string } },
+  portalExpiresAt?: number,
+) {
   const body = {
     identity,
     bindingRevision,
@@ -252,8 +253,56 @@ it('opens BrandMedia using one bound Worker request without a separate employee 
       nativeSessionId: 'native-session',
     },
   };
+  const { root } = body;
+  const proof = {
+    organizationId: identity.organizationId,
+    personId: identity.personId,
+    workspaceId: selection.workspaceId,
+    loginSessionId: context.sessionId,
+    ...(portalExpiresAt === undefined ? {} : { portalExpiresAt }),
+    owner: {
+      accountId: input.accountId,
+      vmId: root.vmId,
+      instanceId: randomUUID(),
+      generation: randomUUID(),
+      leaseEpoch: 1,
+      jobId: randomUUID(),
+    },
+    sources: [
+      {
+        employeeInstanceId: selection.employeeInstanceId,
+        threadId: selection.threadId,
+      },
+    ],
+    brandMedia: {
+      root,
+      calendar: input.calendar,
+      authenticatedAt: context.authenticatedAt,
+      digest: dEntryAccountPublicationDigest(JSON.stringify(body)),
+    },
+  };
+  return {
+    body,
+    proof,
+    response: Response.json(body, {
+      headers: {
+        [accountPublicationHeader]: Buffer.from(JSON.stringify(proof)).toString(
+          'base64url',
+        ),
+      },
+    }),
+  };
+}
+
+it('opens BrandMedia using a Worker receipt bound to its final publication scope', async () => {
+  const input = {
+    accountId: randomUUID(),
+    navigation: { connectionId: randomUUID(), sequence: 1 },
+    calendar: { month: '2026-11', timezone: 'UTC' },
+  };
+  const { body, proof, response: upstream } = bootstrapReceipt(input);
   const relay = vi.spyOn(globalThis, 'fetch');
-  relay.mockResolvedValueOnce(Response.json(body));
+  relay.mockResolvedValueOnce(upstream);
   const command = request('', input, {
     cookie: 'allrice_session=fixture-login',
     'x-allrice-expected-session-id': context.sessionId!,
@@ -267,9 +316,13 @@ it('opens BrandMedia using one bound Worker request without a separate employee 
       body: JSON.stringify(input),
     });
   try {
-    const response = await POST(open(), route);
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual(body);
+    await withDEntryAccountHttpPublication(async (scope) => {
+      const response = await POST(open(), route);
+      expect(response.status).toBe(200);
+      expect(response.headers.has(accountPublicationHeader)).toBe(false);
+      expect(scope()).toMatchObject(proof);
+      expect(await response.json()).toEqual(body);
+    });
     expect(ports.context).toHaveBeenCalledOnce();
     expect(ports.panelAccess).not.toHaveBeenCalled();
     expect(ports.list).not.toHaveBeenCalled();
@@ -303,6 +356,8 @@ it('opens BrandMedia using one bound Worker request without a separate employee 
     expect(renew.status).toBe(409);
     expect(renew.headers.get('x-allrice-account-renew')).toBe('1');
     expect(await renew.json()).toEqual({ state: 'renew' });
+    relay.mockResolvedValueOnce(Response.json(body));
+    expect((await POST(open(), route)).status).toBe(403);
   } finally {
     relay.mockRestore();
   }
@@ -312,9 +367,7 @@ it('forwards only the verified tenant portal deadline in a BrandMedia bootstrap'
   vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '1');
   vi.stubEnv('ALLRICE_LOCAL_PORTAL', 'snow');
   vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', 'isolated-fixture-'.repeat(3));
-  const relay = vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValue(Response.json({ ready: true }));
+  const relay = vi.spyOn(globalThis, 'fetch');
   try {
     const portal = resolvePortal('localhost')!;
     const { value: token, expiresAt } = createPortalSession({
@@ -344,7 +397,11 @@ it('forwards only the verified tenant portal deadline in a BrandMedia bootstrap'
         },
         body: JSON.stringify(body),
       });
-    expect((await POST(open(input, token), route)).status).toBe(200);
+    relay.mockResolvedValueOnce(bootstrapReceipt(input, deadline).response);
+    await withDEntryAccountHttpPublication(async (scope) => {
+      expect((await POST(open(input, token), route)).status).toBe(200);
+      expect(scope()?.portalExpiresAt).toBe(deadline);
+    });
     expect(JSON.parse(String(relay.mock.calls[0]?.[1]?.body))).toEqual({
       ...input,
       selection,

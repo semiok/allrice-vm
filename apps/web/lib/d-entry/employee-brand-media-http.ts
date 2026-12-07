@@ -46,6 +46,7 @@ import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
 import { getRequestContext, sessionCookieName } from '../identity/session';
 import { brandMediaPortalDeadline } from './brand-media-portal';
+import { bindBrowserReply } from './account-workbench-http';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
   DEntryWorkerProblem,
@@ -373,8 +374,29 @@ async function bootstrapEmployeeBrandMedia(
       { ...fields, selection, portalExpiresAt },
     );
     signal.throwIfAborted();
-    // The Worker owns the focus commit and the final disclosure fence. Relay
-    // its frame without buffering a second authorized payload in Web.
+    if (upstream.ok) {
+      const receipt = bindBrowserReply(
+        request,
+        upstream,
+        { context },
+        {
+          workspaceId: selection.workspaceId,
+          accountId: fields.accountId,
+        },
+      );
+      const view = receipt?.brandMedia;
+      if (
+        !view ||
+        view.root.employeeInstanceId !== selection.employeeInstanceId ||
+        (selection.threadId !== undefined &&
+          view.root.threadId !== selection.threadId) ||
+        view.calendar.month !== fields.calendar.month ||
+        view.calendar.timezone !== fields.calendar.timezone
+      ) {
+        await upstream.body?.cancel();
+        throw new DataAccessError('authorization_denied');
+      }
+    }
     return new Response(upstream.body, {
       status: upstream.status,
       headers: {

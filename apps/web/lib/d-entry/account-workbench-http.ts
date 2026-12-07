@@ -77,7 +77,7 @@ type BrowserRequest = Awaited<ReturnType<typeof currentAccountRequest>>;
 
 function bindBrowserScope(
   request: Request,
-  input: BrowserRequest,
+  input: Pick<BrowserRequest, 'context'>,
   scope: DEntryAccountPublication,
 ) {
   const deadline = brandMediaPortalDeadline(
@@ -115,10 +115,10 @@ function bindUnownedBrowserScope(
   });
 }
 
-function bindBrowserReply(
+export function bindBrowserReply(
   request: Request,
   upstream: Response,
-  input: BrowserRequest,
+  input: Pick<BrowserRequest, 'context'>,
   selection: {
     workspaceId?: string | null | undefined;
     accountId?: string | undefined;
@@ -146,6 +146,7 @@ function bindBrowserReply(
       ? [...receipt.sources, ...accountDirectoryPublicationSources(directory)]
       : receipt.sources,
   });
+  return receipt;
 }
 
 function assertDirectoryIdentity(

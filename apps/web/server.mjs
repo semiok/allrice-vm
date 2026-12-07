@@ -41,14 +41,22 @@ import { observePreviewHttp } from './server/preview-diagnostics.mjs';
 
 function accountHttpPath(request) {
   try {
-    const path = decodeURIComponent(
-      new URL(request.url, 'http://localhost').pathname,
-    )
+    const url = new URL(request.url, 'http://localhost');
+    const path = decodeURIComponent(url.pathname)
       .replace(/\/{2,}/g, '/')
       .replace(/\/$/, '');
     return (
       path === '/chatflow/4.0/account' ||
-      path.startsWith('/api/v1/d-entry/account/')
+      path.startsWith('/api/v1/d-entry/account/') ||
+      (request.method === 'PATCH' &&
+        /^\/api\/v1\/sessions\/[^/]+$/u.test(path) &&
+        url.searchParams.get('entry') === '4.0' &&
+        request.headers['x-allrice-account-id'] !== undefined) ||
+      (request.method === 'POST' &&
+        /^\/api\/v1\/d-entry\/panels\/[^/]+\/brand-media\/workspace$/u.test(
+          path,
+        ) &&
+        url.searchParams.get('operation') === 'bootstrap')
     );
   } catch {
     return false;

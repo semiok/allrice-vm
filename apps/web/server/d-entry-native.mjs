@@ -20,7 +20,9 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import {
+  accountPublicationClaimPrefix,
   accountPublicationKindHeader,
+  accountPublicationPinMaxMs,
   accountPublicationPeerHeader,
   DEntryAccountPublicationSchema,
   publishDEntryAccountOutput,
@@ -417,6 +419,9 @@ export function createDEntryNativeGateway({
               );
               if (account) ping(peer);
             }
+            // Clock the cross-hop pin from this Web process's outgoing claim.
+            // The Guest can only start its hold after Worker gets that claim.
+            const followClaims = new Map();
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {
                 // A typed account close retires the remaining downlink. Any
@@ -446,6 +451,33 @@ export function createDEntryNativeGateway({
                   continue;
                 }
                 const delivered = JSON.parse(message.toString());
+                if (delivered.type === 'follow-publication-offer') {
+                  const id = UuidSchema.parse(delivered.id);
+                  if (
+                    delivered.peer !== publicationPeer ||
+                    followClaims.size >= 32 ||
+                    followClaims.has(id)
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_CLAIM');
+                  followClaims.set(id, globalThis.performance.now());
+                  worker.ping(accountPublicationClaimPrefix + id);
+                  continue;
+                }
+                let deadline = Infinity;
+                if (delivered.pin !== undefined) {
+                  const id = UuidSchema.parse(delivered.pin.id);
+                  const started = followClaims.get(id);
+                  followClaims.delete(id);
+                  const { remainingMs } = delivered.pin;
+                  if (
+                    started === undefined ||
+                    !Number.isSafeInteger(remainingMs) ||
+                    remainingMs <= 0 ||
+                    remainingMs > accountPublicationPinMaxMs
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_PIN');
+                  deadline = started + remainingMs;
+                }
                 const proof = DEntryAccountPublicationSchema.parse(
                   delivered.proof,
                 );
@@ -467,7 +499,8 @@ export function createDEntryNativeGateway({
                   abort.signal.throwIfAborted();
                   if (
                     peer.readyState !== WebSocket.OPEN ||
-                    accountCloseCode !== 1000
+                    accountCloseCode !== 1000 ||
+                    globalThis.performance.now() >= deadline
                   )
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
                   sent = send(delivered.frame);

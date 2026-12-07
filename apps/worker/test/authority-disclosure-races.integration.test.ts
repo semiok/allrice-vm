@@ -11,12 +11,17 @@ import { createRequire } from 'node:module';
 import type { Duplex } from 'node:stream';
 import { WebSocket as WsClient } from 'ws';
 import {
+  brandMediaRelease,
+  DEntryAccountWorkbenchRootSchema,
   dEntryEmployeeAgentPresetId,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  addEmployeeInstanceModule,
+  assertDEntryAccountHostReader,
+  assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
   createChatSession,
@@ -26,8 +31,10 @@ import {
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
+  publishDEntryBrandMediaBootstrap,
   requireEmployeePanelsAccess,
   revokeSession,
+  setEmployeeInstanceModuleEnabled,
   type DEntryAccountPublicationSource,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
@@ -113,6 +120,7 @@ type Trial = {
   sink: AuthoritySink;
   login: Awaited<ReturnType<typeof createSession>>;
   attempt: number;
+  holdAt?: number;
   receipts: Receipt[];
   observed: string[];
   atGate?: ReturnType<typeof deferred<void>>;
@@ -155,6 +163,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         { AllRiceHttpServer, handleDEntryBrowserHttp },
         { createDEntryNativeGateway },
         { controlAccountWorkbench, probeAccountWorkbench },
+        { PATCH: patchSession },
+        { commandEmployeeBrandMedia },
         { authoritySinks, verifyAuthorityAcceptance },
       ] = await Promise.all([
         vi.importActual<{
@@ -179,6 +189,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ): Promise<Response>;
           probeAccountWorkbench(request: Request): Promise<Response>;
         }>('../../web/lib/d-entry/account-workbench-http.ts'),
+        vi.importActual<{
+          PATCH(
+            request: Request,
+            route: { params: Promise<{ id: string }> },
+          ): Promise<Response>;
+        }>('../../web/app/api/v1/sessions/[id]/route.ts'),
+        vi.importActual<{
+          commandEmployeeBrandMedia(
+            request: Request,
+            route: {
+              params: Promise<{ panelEmployeeInstanceId: string }>;
+            },
+          ): Promise<Response>;
+        }>('../../web/lib/d-entry/employee-brand-media-http.ts'),
         // Benchmark tooling is loaded with its own TS runtime settings.
         vi.importActual<{
           authoritySinks: readonly AuthoritySink[];
@@ -278,6 +302,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           preset,
         });
       });
+      const { cwd: _cwd, ...rootForView } = root;
+      const brandRoot = DEntryAccountWorkbenchRootSchema.parse(rootForView);
       const source: DEntryAccountPublicationSource = {
         employeeInstanceId: root.employeeInstanceId,
         threadId: root.threadId,
@@ -326,12 +352,53 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async bundle() {
             return Buffer.alloc(0);
           },
+          async brandMediaBootstrap(context, { calendar }, signal, deliver) {
+            await publishDEntryBrandMediaBootstrap(
+              context,
+              brandRoot,
+              calendar,
+              signal,
+              async (tx) => {
+                await assertDEntryBrandMediaCutoverAdmission(tx);
+                await assertDEntryAccountHostReader(tx, host, jobId, signal);
+              },
+              (view, assertFresh) => {
+                deliver(view, assertFresh);
+                return undefined;
+              },
+              db,
+            );
+          },
+          async changeSession(_context, input) {
+            if (!('archived' in input.change))
+              return {
+                state: 'active',
+                activity: [{ kind: 'turn', items: [{ id: 'isolated-turn' }] }],
+              };
+            const [state] = await db<{ archived_at: Date | null }[]>`
+              update allrice_chat_sessions
+              set archived_at = case when ${input.change.archived} then clock_timestamp() else null end
+              where id=${thread.id} returning archived_at`;
+            return {
+              state: 'changed',
+              session: {
+                ...thread,
+                archivedAt: state?.archived_at?.toISOString() ?? null,
+              },
+            };
+          },
           async mux(socket) {
             for await (const input of socket.incoming) {
               if (input.type !== 'open') continue;
               const running = trial!;
               running.receipts.push({ kind: 'native-start' });
               const streamId = input.streamId;
+              // Exercise the actual Worker/Web claim protocol. The isolated
+              // Guest archive holder itself is exercised in host.test.ts.
+              const hold = async (signal: AbortSignal) => {
+                signal.throwIfAborted();
+                return performance.now() + 750;
+              };
               await socket.send(
                 JSON.stringify({
                   type: 'item',
@@ -342,6 +409,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 undefined,
                 undefined,
                 [source],
+                hold,
               );
               if (running.sink !== 'native-terminal')
                 await socket.send(
@@ -354,6 +422,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   undefined,
                   undefined,
                   [source],
+                  hold,
                 );
               await socket.send(
                 JSON.stringify({
@@ -432,7 +501,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           active.sink === 'http-body' || active.sink === 'directory' ? 0 : 1;
         const ordinal = attempt - offset;
         if (
-          ordinal === (active.sink === 'directory' ? 0 : 1) &&
+          ordinal ===
+            (active.holdAt ?? (active.sink === 'directory' ? 0 : 1)) &&
           active.atGate
         ) {
           active.atGate.resolve();
@@ -510,12 +580,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   workUnitAsyncStorage.run(
                     createRequestStoreForAPI(request, url),
                     () =>
-                      request.method === 'GET'
-                        ? probeAccountWorkbench(input)
-                        : controlAccountWorkbench(
-                            input,
-                            url.pathname.split('/').at(-1)!,
-                          ),
+                      request.method === 'PATCH'
+                        ? patchSession(input, {
+                            params: Promise.resolve({ id: thread.id }),
+                          })
+                        : request.method === 'GET'
+                          ? probeAccountWorkbench(input)
+                          : url.pathname.endsWith('/brand-media/workspace')
+                            ? commandEmployeeBrandMedia(input, {
+                                params: Promise.resolve({
+                                  panelEmployeeInstanceId: employee.id,
+                                }),
+                              })
+                            : controlAccountWorkbench(
+                                input,
+                                url.pathname.split('/').at(-1)!,
+                              ),
                   ),
               );
               response.statusCode = result.status;
@@ -569,6 +649,52 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       expect(prepared.status).toBe(200);
       expect(await prepared.json()).toEqual({ state: 'preparing' });
+      owner = document(context);
+      const change = (change: object) => {
+        const target = new URL('/api/v1/sessions/' + thread.id, origin);
+        target.search = new URLSearchParams({
+          entry: '4.0',
+          workspaceId,
+          employeeInstanceId: employee.id,
+        }).toString();
+        return fetch(target, {
+          method: 'PATCH',
+          headers: {
+            cookie: 'allrice_session=' + login.token,
+            origin,
+            'content-type': 'application/json',
+            'x-allrice-account-id': scope.accountId,
+            'x-allrice-expected-session-id': context.sessionId!,
+            'x-allrice-organization-id': organizationId,
+            'x-allrice-workspace-id': workspaceId,
+          },
+          body: JSON.stringify(change),
+        });
+      };
+      for (const archived of [true, false]) {
+        const response = await change({ archived });
+        expect(response.status).toBe(200);
+        const { session } = await response.json();
+        expect(Boolean(session.archivedAt)).toBe(archived);
+      }
+      const heldResponse = (trial = queueTrial('http-body', login, true));
+      heldResponse.holdAt = 0;
+      const activity = change({ title: 'Waiting activity' });
+      await Promise.race([
+        heldResponse.atGate!.promise,
+        activity.then(({ status }) => {
+          throw Error('session handoff ended early: ' + status);
+        }),
+      ]);
+      await revokeSession(login.token);
+      heldResponse.resume!.resolve();
+      const withdrawn = await activity;
+      expect(withdrawn.status).toBe(403);
+      expect(await withdrawn.text()).toBe('');
+      expect(
+        heldResponse.receipts.filter(({ kind }) => kind === 'handoff'),
+      ).toEqual([]);
+
       const samples: AuthoritySample[] = [];
       for (const sink of authoritySinks)
         for (const revoked of [false, true]) {
@@ -806,6 +932,115 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             receipts: active.receipts,
           });
         }
+      // Open the public BrandMedia route against the real Worker and the
+      // same isolated PostgreSQL module: revoke the binding before Web E.
+      await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+      const brandLogin = await createSession(personId);
+      const brandContext = await authenticateSession(brandLogin.token, {
+        organizationId,
+        workspaceId,
+      });
+      if (!brandContext?.sessionId) throw Error('missing BrandMedia login');
+      const module = await addEmployeeInstanceModule(
+        brandContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          release: brandMediaRelease,
+        },
+        db,
+      );
+      scope = { ...scope, accountId: randomUUID() };
+      owner = document(brandContext);
+      trial = queueTrial('directory', brandLogin, false);
+      const browserCookie = 'allrice_session=' + brandLogin.token;
+      const navigationSocket = new WsClient(
+        origin.replace('http:', 'ws:') +
+          '/api/v1/d-entry/account-mux?' +
+          new URLSearchParams({ ...scope, brandMedia: '1' }),
+        { headers: { origin, cookie: browserCookie } },
+      );
+      peers.add(navigationSocket);
+      const [directoryMessage] = await once(navigationSocket, 'message', {
+        signal: AbortSignal.timeout(5_000),
+      });
+      const directoryFrame = JSON.parse(
+        directoryMessage.toString().slice('allrice-account-v1 '.length),
+      );
+      expect(directoryFrame.type).toBe('directory');
+      expect(typeof directoryFrame.brandMediaConnectionId).toBe('string');
+      const brandBootstrap = (sequence: number) =>
+        fetch(
+          origin +
+            '/api/v1/d-entry/panels/' +
+            employee.id +
+            '/brand-media/workspace?operation=bootstrap&workspaceId=' +
+            workspaceId +
+            '&threadId=' +
+            thread.id,
+          {
+            method: 'POST',
+            headers: {
+              origin,
+              cookie: browserCookie,
+              'content-type': 'application/json',
+              'x-allrice-expected-viewer-id': personId,
+              'x-allrice-expected-session-id': brandContext.sessionId!,
+              'x-allrice-organization-id': organizationId,
+              'x-allrice-workspace-id': workspaceId,
+            },
+            body: JSON.stringify({
+              accountId: scope.accountId,
+              calendar: { month: '2026-11', timezone: 'UTC' },
+              navigation: {
+                connectionId: directoryFrame.brandMediaConnectionId,
+                sequence,
+              },
+            }),
+          },
+        );
+      trial = queueTrial('http-body', brandLogin, false);
+      const allowedBrand = await brandBootstrap(1);
+      expect(allowedBrand.status).toBe(200);
+      expect(await allowedBrand.json()).toMatchObject({
+        root: brandRoot,
+        bindingRevision: module.binding.revision,
+      });
+      const heldBrand = (trial = queueTrial('http-body', brandLogin, true));
+      heldBrand.holdAt = 0;
+      const oldBrand = brandBootstrap(2);
+      await Promise.race([
+        heldBrand.atGate!.promise,
+        oldBrand.then(({ status }) => {
+          throw Error('BrandMedia handoff ended early: ' + status);
+        }),
+      ]);
+      await setEmployeeInstanceModuleEnabled(
+        brandContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          release: brandMediaRelease,
+          expectedRevision: module.binding.revision,
+          enabled: false,
+        },
+        {
+          identity: { ...identity, threadId: thread.id },
+          signal: AbortSignal.timeout(4_000),
+        },
+        db,
+      );
+      heldBrand.resume!.resolve();
+      const withdrawnBrand = await oldBrand;
+      expect(withdrawnBrand.status).toBe(403);
+      expect(await withdrawnBrand.text()).toBe('');
+      expect(
+        heldBrand.receipts.filter(({ kind }) => kind === 'handoff'),
+      ).toEqual([]);
+      navigationSocket.close();
+
       const result = verifyAuthorityAcceptance(samples);
       expect(result).toHaveLength(10);
       console.info(
