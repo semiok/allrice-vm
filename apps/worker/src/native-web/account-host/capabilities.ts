@@ -1,12 +1,15 @@
 import { TeamTaskPluginConflict } from '@allrice/database/team-task-plugin';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import type { ServerResponse } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
 import {
   DEntryDelegationOriginSchema,
   DEntryEmployeeSessionBindingSchema,
+  DEntryGoalModelReceiptSchema,
+  DEntryGoalRoundReceiptSchema,
   sameDEntryEmployeeSessionTarget,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
@@ -27,7 +30,10 @@ import {
   lockBrandMediaAiSettlement,
   pinDEntryEmployeeSession,
   readAccountBrandMediaTool,
+  readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
+  readDEntryLoginDispatchDeadline,
+  readLockedDEntryGoalModelAdmission,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
   waitForDEntryAccountRead,
@@ -41,6 +47,7 @@ import {
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
+import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import {
   accountTurnBindingPending,
   accountTurnProtocolHeader,
@@ -73,6 +80,11 @@ import {
   streamAccountToolGrants,
   touchAccountToolGrants,
 } from './team-lease.js';
+import {
+  accountScheduleStartHeader,
+  accountScheduleStartMs,
+  type AccountScheduleWrite,
+} from './wire.js';
 
 function sendAccountGuestWriteFrozen(response: ServerResponse) {
   response
@@ -184,20 +196,205 @@ export function createAccountHostCapabilityHandler(
   }
   const terminalRegistrationMs = 120_000;
   const terminalClockSkewMs = 30_000;
+  const toolWriteAdmissions = new WeakMap<
+    Entry,
+    NonNullable<Entry['terminalAdmission']>
+  >();
+  function toolAdmissions(entry: Entry) {
+    let current = toolWriteAdmissions.get(entry);
+    if (!current) {
+      current = { pending: new Map(), discarded: new Map() };
+      toolWriteAdmissions.set(entry, current);
+    }
+    expireDiscarded(current);
+    return current;
+  }
   function terminalAdmissions(entry: Entry) {
     const terminals = (entry.terminalAdmission ??= {
       pending: new Map(),
       discarded: new Map(),
     });
-    const now = Date.now();
-    for (const [operationId, until] of terminals.discarded)
-      if (until <= now) terminals.discarded.delete(operationId);
+    expireDiscarded(terminals);
     return terminals;
   }
-  function assertTerminalRegistrationFresh(issuedAt: number) {
+  function expireDiscarded(
+    admissions: NonNullable<Entry['terminalAdmission']>,
+  ) {
+    const now = Date.now();
+    for (const [operationId, until] of admissions.discarded)
+      if (until <= now) admissions.discarded.delete(operationId);
+  }
+  function assertWriteRegistrationFresh(issuedAt: number) {
     const age = Date.now() - issuedAt;
     if (age >= terminalRegistrationMs || age < -terminalClockSkewMs)
       throw denied();
+  }
+
+  function scheduleCallId(
+    binding: DEntryEmployeeSessionBinding,
+    cursor: number,
+  ) {
+    const hex = createHash('sha256')
+      .update(
+        JSON.stringify([
+          'schedule-tool-call',
+          binding.organizationId,
+          binding.workspaceId,
+          binding.personId,
+          binding.vmId,
+          binding.nativeSessionId,
+          cursor,
+        ]),
+      )
+      .digest('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  }
+
+  async function scheduleLogin(
+    tx: BusinessTransaction,
+    entry: Entry,
+    jobId: string,
+    binding: DEntryEmployeeSessionBinding,
+    { source, callCursor }: AccountScheduleWrite,
+  ): Promise<string | null> {
+    if (binding.parentNativeSessionId !== null || source.cursor >= callCursor)
+      throw denied();
+    if (source.kind === 'goal') {
+      const [candidate] = await tx<{ round: unknown; attempts: unknown }[]>`
+        select q.input->'goal'->'rounds'->(-1) as round,
+          q.input->'goal'->'modelAttempts' as attempts
+        from allrice_d_entry_task_queue q
+        where q.person_id=${binding.personId} and q.organization_id=${binding.organizationId}
+          and q.vm_id=${binding.vmId} and q.workspace_id=${binding.workspaceId}
+          and q.thread_id=${binding.threadId} and q.native_session_id=${binding.nativeSessionId}
+          and q.source='goal' and q.state='running' and q.claim_generation=${entry.host.generation}
+        limit 1`;
+      const round = DEntryGoalRoundReceiptSchema.safeParse(candidate?.round);
+      if (
+        !round.success ||
+        round.data.messageId !== source.messageId ||
+        round.data.cursor !== source.cursor ||
+        round.data.goalId !== source.goalId ||
+        round.data.revision !== source.revision ||
+        round.data.round !== source.round ||
+        round.data.nativeTurn !== source.turn ||
+        round.data.nativeTurnStartSequence !== source.turnStart ||
+        !Array.isArray(candidate?.attempts)
+      )
+        throw denied();
+      const attempt = candidate.attempts.findLast((value: unknown) => {
+        const parsed = DEntryGoalModelReceiptSchema.pick({
+          nativeAttemptId: true,
+          nativeAttemptCursor: true,
+          nativeInstanceId: true,
+          round: true,
+        }).safeParse(value);
+        return (
+          parsed.success &&
+          parsed.data.round === source.round &&
+          parsed.data.nativeAttemptCursor < callCursor &&
+          parsed.data.nativeInstanceId === jobId
+        );
+      });
+      if (!attempt) throw denied();
+      const proof = DEntryGoalModelReceiptSchema.parse({
+        ...round.data,
+        ...attempt,
+      });
+      const task = await readLockedDEntryGoalModelAdmission(
+        tx,
+        entry.host,
+        binding,
+        proof,
+        true,
+      );
+      if (!task?.loginSessionId) throw denied();
+      return task.loginSessionId;
+    }
+    const task = await readLockedDEntryTaskModelAdmission(
+      tx,
+      entry.host,
+      binding,
+      source.kind === 'human' ? 'prompt' : 'schedule',
+      source.messageId,
+      source.cursor,
+    );
+    if (!task) throw denied();
+    if (source.kind === 'schedule') {
+      if (task.login_session_id !== null) throw denied();
+      return null;
+    }
+    if (
+      !task.login_session_id ||
+      task.request_id !== source.requestId ||
+      task.native_attempt_id !== source.scopeId
+    )
+      throw denied();
+    return task.login_session_id;
+  }
+
+  async function publishScheduleWrite(
+    request: AccountHostReverseCall,
+    binding: DEntryEmployeeSessionBinding,
+    schedule: AccountScheduleWrite,
+    isDiscarded: () => boolean,
+    response: ServerResponse,
+    active: AbortSignal,
+  ) {
+    const { entry, personId, organizationId, job, context } = request;
+    const started = performance.now();
+    await getDatabase().begin(async (tx) => {
+      await tx`select set_config('lock_timeout', '250ms', true),
+        set_config('statement_timeout', '1000ms', true),
+        set_config('transaction_timeout', '2500ms', true),
+        set_config('idle_in_transaction_session_timeout', '2500ms', true)`;
+      await assertDEntryAccountHostReader(tx, entry.host, job.jobId, active);
+      await assertDEntryA2WriteOpen(tx, binding, {
+        pinRoot: true,
+        publication: true,
+        signal: active,
+      });
+      const login = await scheduleLogin(
+        tx,
+        entry,
+        job.jobId,
+        binding,
+        schedule,
+      );
+      let deadline = started + 2_000;
+      if (login !== null) {
+        const principal = {
+          ...context,
+          sessionId: login,
+          workspaceId: binding.workspaceId,
+        };
+        if (!(await readContentPrincipal(principal, tx, true))?.writable)
+          throw denied();
+        deadline = Math.min(
+          deadline,
+          await readDEntryLoginDispatchDeadline(tx, principal),
+        );
+      }
+      active.throwIfAborted();
+      if (
+        isDiscarded() ||
+        entries.get(personId) !== entry ||
+        entry.job !== job ||
+        entry.host.organizationId !== organizationId
+      )
+        throw denied();
+      const milliseconds = Math.min(
+        accountScheduleStartMs,
+        Math.floor(deadline - performance.now()),
+      );
+      if (milliseconds <= 0) throw denied();
+      // The Guest anchors this duration before sending the request. The
+      // locks stay held for the advertised window even if the reply is lost.
+      response
+        .writeHead(204, { [accountScheduleStartHeader]: String(milliseconds) })
+        .end();
+      await delay(milliseconds, undefined, { ref: false });
+    });
   }
 
   // A restarted Worker loses upload grants. The trusted Guest's finish
@@ -715,6 +912,37 @@ export function createAccountHostCapabilityHandler(
       response.writeHead(204).end();
       return;
     }
+    if (body.command === 'discard-tool-a2-write') {
+      const { operationId } = body.args;
+      const tools = toolAdmissions(entry);
+      const pending = tools.pending.get(operationId);
+      if (
+        !pending &&
+        !tools.discarded.has(operationId) &&
+        tools.discarded.size >= 1024
+      )
+        throw denied();
+      // Remember a discard that arrives before the original request reaches
+      // dispatch. The SQL lock also orders against an ambiguous COMMIT.
+      tools.discarded.set(
+        operationId,
+        Date.now() + terminalRegistrationMs + terminalClockSkewMs,
+      );
+      if (pending) await Promise.allSettled([pending]);
+      await getDatabase().begin((tx) =>
+        finishDEntryA2Write(
+          tx,
+          entry.host,
+          job.jobId,
+          id,
+          operationId,
+          'possibly-committed',
+        ),
+      );
+      active.throwIfAborted();
+      response.writeHead(204).end();
+      return;
+    }
     if (
       body.command === 'finish-a2-write' ||
       body.command === 'finish-ant-collab' ||
@@ -914,7 +1142,7 @@ export function createAccountHostCapabilityHandler(
     }
     if (body.command === 'begin-terminal-a2-write') {
       const { operationId, issuedAt } = body.args;
-      assertTerminalRegistrationFresh(issuedAt);
+      assertWriteRegistrationFresh(issuedAt);
       const terminals = terminalAdmissions(entry);
       if (
         uploads.has(operationId) ||
@@ -949,17 +1177,87 @@ export function createAccountHostCapabilityHandler(
       }
       return;
     }
+    if (body.command === 'begin-tool-a2-write') {
+      const { operationId, issuedAt, schedule } = body.args;
+      assertWriteRegistrationFresh(issuedAt);
+      const tools = toolAdmissions(entry);
+      const isDiscarded = () => tools.discarded.has(operationId);
+      if (
+        uploads.has(operationId) ||
+        isDiscarded() ||
+        tools.pending.has(operationId) ||
+        tools.pending.size >= 32 ||
+        tools.discarded.size >= 1024
+      )
+        throw denied();
+      const begin = input.store.withWriter(entry.host, async ({ tx }) => {
+        active.throwIfAborted();
+        await lockDEntryA2AttachmentOperation(tx, operationId);
+        assertWriteRegistrationFresh(issuedAt);
+        active.throwIfAborted();
+        if (isDiscarded()) throw denied();
+        if (schedule) {
+          // The stable native event fence blocks replay. The independently
+          // minted attempt is the only row an unstarted report can settle.
+          await lockDEntryA2AttachmentOperation(
+            tx,
+            JSON.stringify([value.vmId, value.nativeSessionId, 'schedule']),
+          );
+          const [pendingWrite] = await tx`
+            select 1 from allrice_d_entry_a2_write_operations
+            where organization_id=${value.organizationId} and person_id=${value.personId}
+              and vm_id=${value.vmId} and native_session_id=${id}
+              and finished_at is null and not page_terminal
+            limit 1`;
+          if (isDiscarded() || pendingWrite) throw denied();
+          const call = scheduleCallId(value, schedule.callCursor);
+          await recordDEntryA2Write(tx, entry.host, job.jobId, value, call);
+          await finishDEntryA2Write(tx, entry.host, job.jobId, id, call);
+        }
+        await recordDEntryA2Write(
+          tx,
+          entry.host,
+          job.jobId,
+          value,
+          operationId,
+        );
+        active.throwIfAborted();
+      });
+      tools.pending.set(operationId, begin);
+      try {
+        await begin;
+        if (schedule) {
+          await publishScheduleWrite(
+            request,
+            value,
+            schedule,
+            isDiscarded,
+            response,
+            active,
+          );
+        } else {
+          await verify(active);
+          if (isDiscarded()) throw denied();
+          response.writeHead(204).end();
+        }
+      } finally {
+        tools.pending.delete(operationId);
+      }
+      return;
+    }
     if (body.command === 'begin-a2-write') {
       if (uploads.has(body.args.operationId)) throw denied();
-      await input.store.withWriter(entry.host, ({ tx }) =>
-        recordDEntryA2Write(
+      await input.store.withWriter(entry.host, async ({ tx }) => {
+        active.throwIfAborted();
+        await recordDEntryA2Write(
           tx,
           entry.host,
           job.jobId,
           value,
           body.args.operationId,
-        ),
-      );
+        );
+        active.throwIfAborted();
+      });
       await verify(active);
       response.writeHead(204).end();
       return;

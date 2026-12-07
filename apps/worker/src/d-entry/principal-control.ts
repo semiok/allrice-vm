@@ -57,6 +57,27 @@ type FollowTiming = Pick<
   'validForMs' | 'processedForMs'
 >;
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
+
+function completeModelSelection(value: unknown) {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('lastUsed' in value) ||
+    !('next' in value)
+  )
+    return false;
+  return [value.lastUsed, value.next].every(
+    (choice) =>
+      choice !== null &&
+      typeof choice === 'object' &&
+      'provider' in choice &&
+      typeof choice.provider === 'string' &&
+      'model' in choice &&
+      typeof choice.model === 'string' &&
+      'reasoningEffort' in choice &&
+      typeof choice.reasoningEffort === 'string',
+  );
+}
 type TerminalIdentity = { key: string; agentId: string; id: string };
 type TerminalHold = {
   identity: TerminalIdentity;
@@ -416,6 +437,65 @@ export function createDEntryPrincipalControl(
   const shutdown = new AbortController();
   let stopped = false,
     closing: Promise<void> | undefined;
+  let modelObservation: Promise<void> | undefined;
+  let modelRevisions: Map<string, number> | undefined;
+  const scopedCall = TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'];
+  const scopedResult = scopedCall.result.create();
+
+  // The owner installs its authenticated Remote before it mounts session
+  // methods. Let that mounting finish, then consume the native ordered
+  // control feed on the existing mux without issuing a principal scope.
+  root.inject(['remote'], (ctx) => {
+    const observing = new AbortController();
+    const signal = AbortSignal.any([
+      input.carrier,
+      shutdown.signal,
+      observing.signal,
+    ]);
+    const start = setImmediate(() => {
+      if (signal.aborted) return;
+      const revisions = new Map<string, number>();
+      const observation = (async () => {
+        const stream = Native.methods['session/control'].invoke(
+          ctx.remote,
+          {},
+          signal,
+        );
+        try {
+          for await (const frame of stream) {
+            signal.throwIfAborted();
+            if (frame.type === 'baseline') {
+              revisions.clear();
+              for (const [id, baseline] of Object.entries(
+                frame.value.projections,
+              )) {
+                if (completeModelSelection(baseline.values.modelSelection))
+                  revisions.set(id, baseline.asOfSeq);
+              }
+              modelRevisions = revisions;
+            } else if (
+              modelRevisions === revisions &&
+              frame.key === 'modelSelection' &&
+              frame.seq >= (revisions.get(frame.sessionId) ?? 0)
+            ) {
+              if (completeModelSelection(frame.value))
+                revisions.set(frame.sessionId, frame.seq);
+              else revisions.delete(frame.sessionId);
+            }
+          }
+        } finally {
+          stream.dispose();
+          if (modelRevisions === revisions) modelRevisions = undefined;
+        }
+      })();
+      // Older or unavailable control peers keep the existing scoped read.
+      modelObservation = observation.catch(() => {});
+    });
+    ctx.effect(() => () => {
+      clearImmediate(start);
+      observing.abort();
+    });
+  });
   function openCleanupWire<T>(open: (signal: AbortSignal) => T) {
     // rc.2 combines the caller signal for each invocation. The cleanup
     // carrier must remain live for its own close acknowledgement.
@@ -777,6 +857,14 @@ export function createDEntryPrincipalControl(
               },
             );
             timing.ready();
+            function ownInvocation<T>(task: Promise<T>) {
+              operations.add(task);
+              void task.then(
+                () => operations.delete(task),
+                () => operations.delete(task),
+              );
+              return task;
+            }
             function invoke(
               call: DEntryScopedUnaryCall | DEntryPageNativeCall,
               active: AbortSignal,
@@ -785,6 +873,49 @@ export function createDEntryPrincipalControl(
               active.throwIfAborted();
               if (call.scopeId !== issue.scopeId)
                 throw Error('PRINCIPAL_SCOPE_MISMATCH');
+              if (
+                !('kind' in call) &&
+                call.endpoint === 'session/projections' &&
+                issue.access === 'execute' &&
+                issue.root.nativeSessionId === call.args.request.sessionId &&
+                modelRevisions?.has(issue.root.nativeSessionId)
+              ) {
+                const revisions = modelRevisions;
+                const id = issue.root.nativeSessionId;
+                // The feed is a hint. The scoped native read supplies the
+                // actual current, complete revision for this exact root.
+                return ownInvocation(
+                  (async () => {
+                    using reading = createLinkedAbortSignal([active, business]);
+                    const result = await scopedCall.invoke(
+                      root.remote,
+                      { call },
+                      reading.signal,
+                    );
+                    reading.signal.throwIfAborted();
+                    if (!result.ok) throw result.error;
+                    const projection = scopedResult.parse(result.value);
+                    if (
+                      'kind' in projection ||
+                      projection.endpoint !== call.endpoint
+                    )
+                      throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+                    const revision = revisions.get(id);
+                    return modelRevisions === revisions &&
+                      revision !== undefined &&
+                      projection.value?.kind === 'sequenced' &&
+                      projection.value.asOfSeq >= revision &&
+                      completeModelSelection(
+                        projection.value.values.modelSelection,
+                      )
+                      ? projection
+                      : {
+                          endpoint: 'session/projections' as const,
+                          value: null,
+                        };
+                  })(),
+                );
+              }
               const terminalIdentity =
                 'kind' in call ? nativeTerminalIdentity(call) : undefined;
               const terminalKey = terminalIdentity?.key;
@@ -832,9 +963,11 @@ export function createDEntryPrincipalControl(
                   let terminalSettlement: TerminalCreateSettlement =
                     'unconfirmed';
                   try {
-                    const result = await TYPERT_REMOTE.methods[
-                      'allricePrincipal/invokeScoped'
-                    ].invoke(root.remote, { call }, invocationSignal);
+                    const result = await scopedCall.invoke(
+                      root.remote,
+                      { call },
+                      invocationSignal,
+                    );
                     if (!result.ok) {
                       const code = String(result.error?.code);
                       if (terminalCreateUnallocated(result.error))
@@ -855,11 +988,7 @@ export function createDEntryPrincipalControl(
                       }
                       throw result.error;
                     }
-                    const value = TYPERT_REMOTE.methods[
-                      'allricePrincipal/invokeScoped'
-                    ].result
-                      .create()
-                      .parse(result.value);
+                    const value = scopedResult.parse(result.value);
                     if (value.endpoint !== call.endpoint)
                       throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
                     terminalSettlement = 'possibly-allocated';
@@ -904,12 +1033,7 @@ export function createDEntryPrincipalControl(
                     terminalOperations.delete(terminalKey);
                 });
               }
-              operations.add(task);
-              void task.then(
-                () => operations.delete(task),
-                () => operations.delete(task),
-              );
-              return task;
+              return ownInvocation(task);
             }
             function stream(
               call: DEntryScopedStreamCall | DEntryPageNativeCall,
@@ -1205,6 +1329,7 @@ export function createDEntryPrincipalControl(
     fence(reason?: unknown) {
       stopped = true;
       shutdown.abort(reason);
+      modelRevisions = undefined;
       for (const activity of activities) activity.fence(reason);
     },
     close() {
@@ -1213,6 +1338,7 @@ export function createDEntryPrincipalControl(
         const results = await Promise.allSettled(
           [...activities].map((activity) => activity.close()),
         );
+        await modelObservation;
         const failures = results.flatMap((result) =>
           result.status === 'rejected' ? [result.reason] : [],
         );

@@ -21,6 +21,33 @@ const reverseWriteArgs = z.strictObject({
   id: nativeId,
   operationId: z.uuid(),
 });
+const scheduleInput = z.strictObject({
+  messageId: nativeId,
+  cursor: z.int().nonnegative(),
+});
+const scheduleWriteSource = z.discriminatedUnion('kind', [
+  scheduleInput.extend({
+    kind: z.literal('human'),
+    requestId: nativeId,
+    scopeId: z.uuid(),
+  }),
+  scheduleInput.extend({ kind: z.literal('schedule') }),
+  scheduleInput.extend({
+    kind: z.literal('goal'),
+    goalId: nativeId,
+    revision: z.int().positive(),
+    round: z.int().positive(),
+    turn: z.int().positive(),
+    turnStart: z.int().nonnegative(),
+  }),
+]);
+const scheduleWrite = z.strictObject({
+  source: scheduleWriteSource,
+  callCursor: z.int().positive(),
+});
+export type AccountScheduleWrite = z.infer<typeof scheduleWrite>;
+export const accountScheduleStartMs = 700;
+export const accountScheduleStartHeader = 'x-allrice-schedule-start-ms';
 export const AccountGuestReadSessionRequestSchema = z.strictObject({
   command: z.literal('read-session'),
   generation: z.uuid(),
@@ -151,6 +178,19 @@ export const reverseRequest = z.discriminatedUnion('command', [
   }),
   z.strictObject({
     command: z.literal('begin-a2-write'),
+    generation: z.uuid(),
+    args: reverseWriteArgs,
+  }),
+  z.strictObject({
+    command: z.literal('begin-tool-a2-write'),
+    generation: z.uuid(),
+    args: reverseWriteArgs.extend({
+      issuedAt: z.int().positive(),
+      schedule: scheduleWrite.optional(),
+    }),
+  }),
+  z.strictObject({
+    command: z.literal('discard-tool-a2-write'),
     generation: z.uuid(),
     args: reverseWriteArgs,
   }),

@@ -1,10 +1,19 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { setTimeout as wait } from 'node:timers/promises';
+import { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import ScheduleService from '@deepseek-ai/dsh-schedule';
+import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
@@ -15,8 +24,15 @@ import {
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { assertScheduledDelivery } from '../person-vm/production-scheduled-model.js';
+import { nativeRunExecutionIds } from '../person-vm/native-model-turn/prompt-ownership.js';
 import type { NativeScheduledMessage, NativeWebOwner } from './owner.js';
 import type { NativeWebModelAdapter } from './launch.js';
+import {
+  installAccountEmployeeToolGuard,
+  loadAccountEmployeeToolModules,
+  runAccountScheduleMutation,
+} from './account-employee-tool-guard.js';
+import type { AccountScheduleWrite } from './account-host/wire.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
   deferredPromptFact,
@@ -45,6 +61,379 @@ afterEach(async () => {
     throw new AggregateError(failures, 'Fixture cleanup failed');
 });
 
+it.skipIf(!cli).each(['schedule', 'goal'] as const)(
+  'publishes the managed tools and rechecks the %s source after the native FIFO',
+  { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'] },
+  async (kind) => {
+    const ctx = new Context();
+    cleanup.push(async () => ctx.fiber.dispose());
+    const nativeSessionId = SessionId(randomUUID());
+    const lifetime = new AbortController();
+    const agent = {
+      id: nativeSessionId,
+      options: {},
+      session: { id: nativeSessionId, header: {} },
+      status: 'running',
+    } as unknown as Agent;
+    const scope = createScope(ctx, agent);
+    Object.defineProperty(agent, 'ctx', { value: scope.ctx });
+    cleanup.push(async () => scope.dispose());
+    const occupying = deferredPromptFact<void>();
+    const unblock = deferredPromptFact<void>();
+    const queued = deferredPromptFact<void>();
+    const tasks = new Map<string, object>();
+    let puts = 0;
+    ctx.provide('agents', {
+      get: (id: string) => (id === nativeSessionId ? agent : undefined),
+      withoutInitiator: (work: () => Promise<void>) => work(),
+    } as unknown as Context['agents']);
+    ctx.provide('sessions', {} as Context['sessions']);
+    ctx.provide('sessionController', {} as Context['sessionController']);
+    ctx.provide('sessionPersistence', {} as Context['sessionPersistence']);
+    const liveGoal = {
+      id: randomUUID(),
+      revision: 1,
+      roundsStarted: 2,
+      activation: 'armed',
+    };
+    ctx.provide('goals', {
+      get: () => liveGoal,
+    } as unknown as Context['goals']);
+    ctx.provide('storageDomain', {
+      open: async () => ({
+        table: () => ({
+          entries: () => tasks.entries(),
+          async put(key: string, value: object) {
+            if (++puts === 1) {
+              occupying.resolve();
+              await unblock.promise;
+            }
+            tasks.set(key, value);
+          },
+        }),
+        async close() {},
+      }),
+    } as unknown as Context['storageDomain']);
+    await ctx.plugin(ScheduleService, {});
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+    await ctx.plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {});
+    const mutations = ['schedule_create', 'schedule_update', 'schedule_delete'];
+    const admitted = new Map(
+      mutations.map((name) => [name, ctx.tools.get(name)!]),
+    );
+    const binding: DEntryEmployeeSessionBinding = {
+      organizationId: randomUUID(),
+      personId: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+      vmId: randomUUID(),
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId,
+      parentNativeSessionId: null,
+      cwd: '/work/fixture',
+      preset: {
+        agentPreset: 'fixture-preset',
+        employeeVersionId: randomUUID(),
+        employeeRevision: 1,
+      },
+    };
+    const messageId = randomUUID();
+    const callId = randomUUID() as ToolExecutionInput['callId'];
+    const inputSource =
+      kind === 'goal'
+        ? {
+            kind,
+            goalId: liveGoal.id,
+            revision: liveGoal.revision,
+            round: liveGoal.roundsStarted,
+          }
+        : { kind };
+    const proof = {
+      ...inputSource,
+      ...(kind === 'goal' && { turn: 1, turnStart: 2 }),
+      messageId,
+      cursor: 3,
+    };
+    let discarded = 0;
+    installAccountEmployeeToolGuard(ctx, {
+      admitted: () => admitted,
+      delegationDepthOf: () => 0,
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+      readToolTurn: () => kind,
+      readCurrent: async () => ({ binding, revoked: lifetime.signal }),
+      writes: {
+        async register() {
+          throw Error('Unexpected shell registration');
+        },
+        async registerSchedule(id, _attempt, schedule) {
+          expect(id).toBe(nativeSessionId);
+          expect(schedule).toEqual({
+            source: proof,
+            callCursor: 9,
+          });
+          queued.resolve();
+          return performance.now() + (kind === 'goal' ? 700 : 100);
+        },
+        async discard() {
+          discarded++;
+        },
+        async finish() {
+          throw Error('Expired native write reported completion');
+        },
+      },
+    });
+    await ctx.serial(scopeTarget(agent, agent), 'agent/created', {
+      agent,
+      source: 'startup',
+    });
+    const { tools } = await ctx.systemPrompt.assemble({
+      scope: agent,
+      agent,
+      signal: lifetime.signal,
+    });
+    expect(tools.map(({ name }) => name)).toEqual(
+      expect.arrayContaining(mutations),
+    );
+    const record = (event: unknown) =>
+      ctx.emit(
+        scopeTarget(agent.session, agent),
+        'session/event',
+        agent.session,
+        event as SessionEvent,
+      );
+    record({ type: 'turn/start', seq: 2, data: { turn: 1 } });
+    record({
+      type: 'user/message',
+      seq: 3,
+      data: { id: messageId, source: inputSource },
+    });
+    record({ type: 'assistant/message', seq: 8, data: { turn: 1, step: 1 } });
+    record({
+      type: 'tool/call',
+      seq: 9,
+      data: { turn: 1, step: 1, name: 'schedule_create', callId },
+    });
+    const request = {
+      title: 'Earlier reminder',
+      prompt: 'Earlier reminder',
+      after_seconds: 86_400,
+    };
+    const previous = ctx.schedule.create(nativeSessionId, request);
+    try {
+      await occupying.promise;
+      const mutation = ctx.tools.execute({
+        name: 'schedule_create',
+        agent,
+        callId,
+        arguments: { ...request, title: 'Expired reminder' },
+        signal: lifetime.signal,
+      });
+      await Promise.race([
+        queued.promise,
+        mutation.then((value) => {
+          throw Error(
+            'Native registration did not start: ' + JSON.stringify(value),
+          );
+        }),
+      ]);
+      expect(puts).toBe(1);
+      if (kind === 'goal') liveGoal.revision++;
+      else await wait(110);
+      unblock.resolve();
+      await expect(mutation).resolves.toMatchObject({
+        value: { code: 'internal_error' },
+      });
+    } finally {
+      unblock.resolve();
+      await previous;
+    }
+    expect(discarded).toBe(1);
+    expect(puts).toBe(1);
+    expect(await ctx.schedule.catalog()).toEqual([
+      expect.objectContaining({ id: (await previous).id }),
+    ]);
+  },
+);
+
+it.skipIf(!cli)(
+  'holds the schedule write receipt through native creation and retains an ambiguous operation',
+  { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'] },
+  async () => {
+    const nativeSessionId = randomUUID();
+    const schedule = {
+      source: {
+        kind: 'human' as const,
+        messageId: randomUUID(),
+        requestId: randomUUID(),
+        scopeId: randomUUID(),
+        cursor: 3,
+      },
+      callCursor: 12,
+    };
+    const signal = new AbortController().signal;
+    const registrations = new Map<string, 'open' | 'joined' | 'unstarted'>();
+    const nativeStarted = deferredPromptFact<void>();
+    const creation = deferredPromptFact<string>();
+    const input = {
+      name: 'schedule_create' as const,
+      nativeSessionId,
+      schedule,
+      signal,
+      writes: {
+        async registerSchedule(
+          sessionId: string,
+          id: string,
+          source: AccountScheduleWrite,
+        ) {
+          expect(sessionId).toBe(nativeSessionId);
+          expect(source).toEqual(schedule);
+          expect(registrations.has(id)).toBe(false);
+          registrations.set(id, 'open');
+          return performance.now() + 700;
+        },
+        async discard(sessionId: string, id: string) {
+          expect(sessionId).toBe(nativeSessionId);
+          expect(registrations.get(id)).toBe('open');
+          registrations.set(id, 'unstarted');
+        },
+        async finish(sessionId: string, id: string) {
+          expect(sessionId).toBe(nativeSessionId);
+          expect(registrations.get(id)).toBe('open');
+          registrations.set(id, 'joined');
+        },
+      },
+      assertOccurrence() {},
+      async execute(active: AbortSignal) {
+        active.throwIfAborted();
+        nativeStarted.resolve();
+        return { id: await creation.promise };
+      },
+    };
+    const pending = runAccountScheduleMutation(input);
+    await nativeStarted.promise;
+    expect([...registrations.values()]).toEqual(['open']);
+    const scheduleId = 'schedule-' + randomUUID();
+    creation.resolve(scheduleId);
+    await expect(pending).resolves.toEqual({ id: scheduleId });
+    expect([...registrations.values()]).toEqual(['joined']);
+
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        assertOccurrence() {
+          throw Error('revoked before scheduler start');
+        },
+        async execute() {
+          throw Error('scheduler started without authority');
+        },
+      }),
+    ).rejects.toThrow('revoked before scheduler start');
+    expect([...registrations.values()]).toEqual(['joined']);
+
+    const stopping = new AbortController();
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        signal: stopping.signal,
+        writes: {
+          ...input.writes,
+          async registerSchedule(sessionId, id, source) {
+            const deadline = await input.writes.registerSchedule(
+              sessionId,
+              id,
+              source,
+            );
+            stopping.abort(Error('revoked at registration ACK'));
+            return deadline;
+          },
+        },
+        async execute() {
+          throw Error('scheduler started after cancellation');
+        },
+      }),
+    ).rejects.toThrow('revoked at registration ACK');
+    expect([...registrations.values()]).toEqual(['joined', 'unstarted']);
+
+    let starts = 0;
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        async execute(active) {
+          active.throwIfAborted();
+          starts++;
+          throw Error('native creation result lost');
+        },
+      }),
+    ).rejects.toThrow('native creation result lost');
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        writes: {
+          ...input.writes,
+          async registerSchedule(sessionId, id, source) {
+            await input.writes.registerSchedule(sessionId, id, source);
+            throw Error('registration ACK lost after commit');
+          },
+        },
+        async execute() {
+          throw Error('native creation started after ACK loss');
+        },
+      }),
+    ).rejects.toThrow('registration ACK lost after commit');
+    expect(starts).toBe(1);
+    expect([...registrations.values()]).toEqual([
+      'joined',
+      'unstarted',
+      'open',
+      'unstarted',
+    ]);
+
+    let queued = false;
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        writes: {
+          ...input.writes,
+          async registerSchedule(sessionId, id, source) {
+            await input.writes.registerSchedule(sessionId, id, source);
+            return performance.now() + 100;
+          },
+        },
+        async execute(active) {
+          queued = true;
+          await wait(110);
+          active.throwIfAborted();
+          throw Error('native put incorrectly allowed after expiry');
+        },
+      }),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+    expect(queued).toBe(true);
+    expect([...registrations.values()].at(-1)).toBe('unstarted');
+
+    const committedId = 'schedule-' + randomUUID();
+    await expect(
+      runAccountScheduleMutation({
+        ...input,
+        writes: {
+          ...input.writes,
+          async finish() {
+            throw Error('completion ACK lost');
+          },
+        },
+        async execute(active) {
+          active.throwIfAborted();
+          return { id: committedId };
+        },
+      }),
+    ).resolves.toEqual({ id: committedId });
+    expect([...registrations.values()].at(-1)).toBe('open');
+  },
+);
+
 it.skipIf(!cli).each([
   { fixtureMemory: false, realDelivery: false, coldDelivery: false },
   { fixtureMemory: true, realDelivery: false, coldDelivery: false },
@@ -52,14 +441,26 @@ it.skipIf(!cli).each([
   { fixtureMemory: false, realDelivery: true, coldDelivery: true },
   {
     fixtureMemory: false,
+    realDelivery: false,
+    coldDelivery: false,
+    revokeConfirmation: true,
+  },
+  {
+    fixtureMemory: false,
     realDelivery: true,
     coldDelivery: false,
     denyScheduledModel: true,
   },
 ])(
-  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel)',
+  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel, revokeConfirmation=$revokeConfirmation)',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'], timeout: 30000 },
-  async ({ fixtureMemory, realDelivery, coldDelivery, denyScheduledModel }) => {
+  async ({
+    fixtureMemory,
+    realDelivery,
+    coldDelivery,
+    denyScheduledModel,
+    revokeConfirmation,
+  }) => {
     type RequestKind = 'title' | 'ordinary' | 'reminder';
     const references = new Map<string, RequestKind>();
     const wires = {
@@ -75,6 +476,18 @@ it.skipIf(!cli).each([
     let streamRequests = 0;
     let scheduledArmed = false;
     let refusedScheduledReference = false;
+    let refusedConfirmation = false;
+    let firstRecipient: string | undefined;
+    let firstRequestDigest: string | undefined;
+    let firstBodyDigest: string | undefined;
+    let confirmationId: string | undefined;
+    let confirmationPayload: unknown;
+    const runExecutions = new Map<string, string>();
+    const confirmation = deferredPromptFact<{
+      id: string;
+      digest: string;
+      occurrence: NonNullable<NativeToolObservation['human']>['occurrence'];
+    }>();
     const delivered = deferredPromptFact<{
       messages: readonly NativeScheduledMessage[];
       turn: number;
@@ -129,15 +542,59 @@ it.skipIf(!cli).each([
             request.url === '/v1/reference' &&
             (ordinaryStreams === 0 || (fixtureMemory && ordinaryStreams === 1))
           ) {
-            const { sessionId } = JSON.parse(
+            const { sessionId, recipient } = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             );
+            if (ordinaryStreams === 0) firstRecipient = recipient;
             try {
               await readAttempt(sessionId, ordinaryStreams === 1);
             } catch (error) {
               if (ordinaryStreams === 0) selected.reject(error);
               else steered.reject(error);
               throw error;
+            }
+          }
+          if (
+            request.url === '/v1/reference' &&
+            ordinaryStreams === 1 &&
+            !fixtureMemory &&
+            !scheduledArmed
+          ) {
+            const first = await selected.promise;
+            const attempt = await owner.readNativeAttemptFor(
+              context,
+              {
+                kind: 'session',
+                sessionId: SessionId(first.observation.occurrence.sessionId),
+              },
+              signal,
+            );
+            const { recipient } = JSON.parse(
+              Buffer.concat(chunks).toString('utf8'),
+            );
+            if (!attempt?.observation?.human || !attempt.observation.request)
+              throw Error('No native confirmation occurrence');
+            expect(attempt.observation.human.occurrence).toEqual(
+              first.observation.occurrence,
+            );
+            expect(recipient).toBe(attempt.recipient);
+            expect(recipient).not.toBe(firstRecipient);
+            expect(attempt.id).not.toBe(first.id);
+            expect(attempt.observation.request.digest).toBe(firstRequestDigest);
+            const schedules = await hostCatalog();
+            expect(schedules).toHaveLength(1);
+            confirmationId = schedules[0]!.id;
+            confirmation.resolve({
+              id: attempt.id,
+              digest: attempt.observation.request.digest,
+              occurrence: attempt.observation.human.occurrence,
+            });
+            if (revokeConfirmation) {
+              // The native schedule is already durable. The new call cannot
+              // borrow the previous leg's fixture grant.
+              refusedConfirmation = true;
+              response.writeHead(403).end();
+              return;
             }
           }
           if (scheduledArmed && request.url === '/v1/reference') {
@@ -198,9 +655,16 @@ it.skipIf(!cli).each([
         if (request.url !== '/v1/stream' || kind === undefined)
           throw Error('Missing managed model reference');
         references.delete(reference);
-        const payload = wireArguments.parse(
-          JSON.parse(Buffer.concat(chunks).toString('utf8')),
-        );
+        const body = Buffer.concat(chunks);
+        const payload = wireArguments.parse(JSON.parse(body.toString('utf8')));
+        if (kind === 'ordinary' && ordinaryStreams === 0)
+          firstBodyDigest = createHash('sha256').update(body).digest('hex');
+        if (kind === 'ordinary' && ordinaryStreams === 1 && !fixtureMemory) {
+          expect(createHash('sha256').update(body).digest('hex')).not.toBe(
+            firstBodyDigest,
+          );
+          confirmationPayload = payload;
+        }
         if (kind === 'title') {
           expect(payload).toMatchObject({
             purpose: 'session-title',
@@ -417,6 +881,7 @@ it.skipIf(!cli).each([
         cursor: attempt.cursor,
         observation: attempt.observation.human,
       });
+      firstRequestDigest = attempt.observation.request?.digest;
     }
     const created = await owner.createRootFor(context, {}, signal);
     if (!created.ok) throw Error('Native root unavailable');
@@ -625,8 +1090,21 @@ it.skipIf(!cli).each([
       });
     }
     expect(await checkWire(observation.settled)).toBe('ended');
-    await checkWire(wires.title.promise);
-    expect(ordinaryStreams).toBeGreaterThanOrEqual(2);
+    if (revokeConfirmation) {
+      expect(refusedConfirmation).toBe(true);
+      expect(ordinaryStreams).toBe(1);
+      expect(
+        await owner.waitNativeTurnEnd(
+          context,
+          { kind: 'session', sessionId: SessionId(sessionId) },
+          nativeAttempt.observation.occurrence.turn,
+          signal,
+        ),
+      ).toMatchObject({ reason: 'error' });
+    } else {
+      await checkWire(wires.title.promise);
+      expect(ordinaryStreams).toBeGreaterThanOrEqual(2);
+    }
     if (fixtureMemory) {
       expect(await readFile(memoryMarker(), 'utf8')).toBe(
         'committed-private-fixture-call',
@@ -659,10 +1137,35 @@ it.skipIf(!cli).each([
     ).toBe(handlerCallId);
     await execution.close();
 
-    const [task] = await hostCatalog();
+    const nativeSchedules = await hostCatalog();
+    expect(nativeSchedules).toHaveLength(1);
+    const [task] = nativeSchedules;
     if (!task) throw Error('The native tool did not persist a reminder');
     expect(task).toMatchObject({ sessionId, title, prompt, status: 'active' });
     expect(await catalog()).toEqual([task]);
+    if (!fixtureMemory) {
+      const follow = await checkWire(confirmation.promise);
+      expect(follow.digest).toBe(firstRequestDigest);
+      expect(confirmationId).toBe(task.id);
+      if (revokeConfirmation) expect(confirmationPayload).toBeUndefined();
+      else expect(JSON.stringify(confirmationPayload)).toContain(task.id);
+      const source = {
+        sessionId,
+        sourceTurn: follow.occurrence.turn,
+        delegated: false,
+        kind: 'assistant' as const,
+      };
+      const first = nativeRunExecutionIds(runExecutions, executionId, {
+        ...source,
+        id: nativeAttempt.id,
+      });
+      const second = nativeRunExecutionIds(runExecutions, executionId, {
+        ...source,
+        id: follow.id,
+      });
+      expect(second.runId).toBe(first.runId);
+      expect(second.executionId).not.toBe(first.executionId);
+    }
     const unopened = randomUUID();
     const retained = join(
       roots[0]!,
@@ -689,6 +1192,32 @@ it.skipIf(!cli).each([
     if (!expected)
       throw Error('The native Session list did not include the reminder');
     expect(expected).toMatchObject({ id: task.id, title, prompt });
+    const reconnectId = randomUUID();
+    const reconnected = owner.acquirePrincipal(
+      {
+        scopeId: reconnectId,
+        identity: { ...identity, threadId: null },
+        access: 'page',
+      },
+      signal,
+      context,
+    );
+    try {
+      const reconnect = await reconnected.run(signal);
+      expect(
+        await reconnect.invokePage(
+          {
+            kind: 'page',
+            endpoint: 'schedule/catalog',
+            scopeId: reconnectId,
+            args: {},
+          },
+          signal,
+        ),
+      ).toMatchObject({ value: [{ id: task.id, sessionId }] });
+    } finally {
+      await reconnected.close();
+    }
     const selector = { sessionId, id: task.id };
     let scheduleNotifications = 0;
     await owner.watchScheduleChanges({ ...identity, threadId: null }, () => {
@@ -735,6 +1264,12 @@ it.skipIf(!cli).each([
       const { messages, turn } = await checkWire(delivered.promise);
       expect(messages).toHaveLength(1);
       expect(messages[0]?.scheduleIds).toEqual([task.id]);
+      if (coldDelivery)
+        expect(
+          await (
+            await readScheduleOwner()
+          ).readScheduleCatalog(assertCurrent, signal),
+        ).toMatchObject([{ id: task.id, sessionId }]);
       expect(refusedScheduledReference).toBe(denyScheduledModel === true);
       if (denyScheduledModel) {
         const terminal = await checkWire(

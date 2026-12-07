@@ -102,6 +102,7 @@ import {
   accountHistoryRecord,
   type TeamHistoryReturnProof,
 } from './account-capabilities/team-history.js';
+import type { AccountScheduleWrite } from './account-host/wire.js';
 
 export {
   createAccountGuestBrandMedia,
@@ -129,7 +130,8 @@ export {
 };
 
 type WriteCommand =
-  | 'begin-a2-write'
+  | 'begin-tool-a2-write'
+  | 'discard-tool-a2-write'
   | 'finish-a2-write'
   | 'begin-terminal-a2-write'
   | 'discard-terminal-a2-write'
@@ -226,6 +228,7 @@ export async function apply(ctx: Context, config: Configuration) {
     const active =
       command === 'finish-a2-write' ||
       command === 'finish-attachment' ||
+      command === 'discard-tool-a2-write' ||
       command === 'discard-terminal-a2-write' ||
       command === 'record-goal-mutation'
         ? signal
@@ -287,6 +290,31 @@ export async function apply(ctx: Context, config: Configuration) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
     }
+  }
+
+  async function registerToolWrite(
+    id: string,
+    operationId: string,
+    signal: AbortSignal,
+    schedule?: AccountScheduleWrite,
+  ) {
+    const startedAt = performance.now();
+    const response = await reverse(
+      'begin-tool-a2-write',
+      { id, operationId, issuedAt: Date.now(), ...(schedule && { schedule }) },
+      AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
+    );
+    if (response.status !== 204) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+    }
+    if (!schedule) return startedAt;
+    const duration = Number(
+      response.headers.get('x-allrice-schedule-start-ms'),
+    );
+    if (!Number.isInteger(duration) || duration <= 0 || duration > 1_000)
+      throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+    return startedAt + duration;
   }
 
   const nativeRequire = createRequire(config.cliPath);
@@ -663,8 +691,18 @@ export async function apply(ctx: Context, config: Configuration) {
       webSearchEnabled: config.webSearchEnabled,
       linux: goal ? { run: goal.runLinux } : guest.linux,
       writes: {
-        register(id, operationId, signal) {
-          return observeWrite('begin-a2-write', id, operationId, signal);
+        async register(id, operationId, signal) {
+          await registerToolWrite(id, operationId, signal);
+        },
+        registerSchedule(id, operationId, schedule, signal) {
+          return registerToolWrite(id, operationId, signal, schedule);
+        },
+        discard(id, operationId) {
+          return submitAccountWriteReceipt(
+            (signal) =>
+              observeWrite('discard-tool-a2-write', id, operationId, signal),
+            closing.signal,
+          );
         },
         finish(id, operationId) {
           return submitAccountWriteReceipt(

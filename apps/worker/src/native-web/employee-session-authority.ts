@@ -75,6 +75,10 @@ export function createEmployeeSessionAuthority(
   inboxGuest?: InboxGuest,
 ) {
   const gate = createDEntryEmployeeSessionGate(native);
+  // A live, exactly observed preset is immutable on this attached Guest.
+  // This cache saves registration only. Placement, login and writer proofs
+  // are read on every dispatch, including continuations of the same turn.
+  const preparedPresets = new Map<string, DEntryEmployeePresetSnapshot>();
 
   function withAuthority<T>(
     context: RequestContext,
@@ -400,10 +404,22 @@ export function createEmployeeSessionAuthority(
         }),
       );
       let sessionStarted = false;
+      let livePreset: string | null | undefined;
       // The existing native read tells the caller whether a previously used
       // model could exist. A blank root keeps the normal synchronization path.
       const preparationGate = createDEntryEmployeeSessionGate({
-        ensurePreset: native.ensurePreset.bind(native),
+        async ensurePreset(snapshot, active = preparing) {
+          active.throwIfAborted();
+          const prepared = preparedPresets.get(snapshot.agentPreset);
+          if (
+            !inboxGuest ||
+            !prepared ||
+            prepared.employeeRevision !== snapshot.employeeRevision ||
+            prepared.employeeVersionId !== snapshot.employeeVersionId ||
+            prepared.instructions !== snapshot.instructions
+          )
+            await native.ensurePreset(snapshot, active);
+        },
         create: native.create.bind(native),
         selectBlankPreset: native.selectBlankPreset.bind(native),
         async inspect(id, workspaceId, active, assertCurrent, liveModel) {
@@ -414,18 +430,27 @@ export function createEmployeeSessionAuthority(
             ? await native.inspect(id, workspaceId, active, check, liveModel)
             : await native.inspect(id, workspaceId, active);
           sessionStarted = observed.started;
+          livePreset = observed.liveAgentPreset;
           return observed;
         },
       });
-      await prepare(
-        context,
-        host,
-        target,
-        binding,
-        preset,
-        preparing,
-        preparationGate,
-      );
+      try {
+        await prepare(
+          context,
+          host,
+          target,
+          binding,
+          preset,
+          preparing,
+          preparationGate,
+        );
+      } catch (error) {
+        preparedPresets.delete(preset.agentPreset);
+        throw error;
+      }
+      if (inboxGuest && sessionStarted && livePreset === preset.agentPreset)
+        preparedPresets.set(preset.agentPreset, { ...preset });
+      else preparedPresets.delete(preset.agentPreset);
       return {
         ...snapshot,
         binding,
