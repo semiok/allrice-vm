@@ -827,13 +827,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         boundLogin,
         false,
       ));
-      revokedBeforeWorker.beforeWorkerPublication = async () => {
+      const revokeAtWorker = vi.fn(async () => {
         await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
-      };
+      });
+      revokedBeforeWorker.beforeWorkerPublication = revokeAtWorker;
       try {
         const response = await readStatus(boundLogin);
         expect(response.status).toBe(403);
         expect(await response.text()).toBe('');
+        expect(revokeAtWorker).toHaveBeenCalledOnce();
         expect(revokedBeforeWorker.receipts).toEqual([]);
       } finally {
         await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
@@ -851,7 +853,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       try {
         const portal = resolvePortal(new URL(origin).host);
         if (!portal) throw Error('missing fixture tenant portal');
-        const issue = Date.now() - 7 * 24 * 60 * 60 * 1000 + 3_000;
+        const issue = Date.now() - 7 * 24 * 60 * 60 * 1000 + 4_000;
         const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(issue);
         const signed = createPortalSession({
           portal,
@@ -865,25 +867,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           boundLogin,
           false,
         ));
-        expireBeforeWorker.beforeWorkerPublication = async (proof) => {
-          expect(proof).toMatchObject({
-            loginSessionId: boundContext.sessionId,
-            accountKind: 'employee',
-            portalExpiresAt: signed.expiresAt.getTime(),
-          });
-          await new Promise<void>((resolve) =>
-            setTimeout(
-              resolve,
-              Math.max(0, signed.expiresAt.getTime() - Date.now() + 5),
-            ),
-          );
-        };
+        const expireAtWorker = vi.fn(
+          async (proof: DEntryAccountPublication) => {
+            expect(proof).toMatchObject({
+              loginSessionId: boundContext.sessionId,
+              accountKind: 'employee',
+              portalExpiresAt: signed.expiresAt.getTime(),
+            });
+            const remaining = signed.expiresAt.getTime() - Date.now();
+            expect(remaining).toBeGreaterThan(0);
+            await new Promise<void>((resolve) =>
+              setTimeout(resolve, remaining + 5),
+            );
+          },
+        );
+        expireBeforeWorker.beforeWorkerPublication = expireAtWorker;
         const response = await readStatus(boundLogin, {
           cookie: `allrice_session=${boundLogin.token}; ${portalSessionCookieName}=${signed.value}`,
           [accountPublicationKindHeader]: 'platform_admin',
           [accountPortalDeadlineHeader]: '9999999999999',
         });
         expect(response.status).toBe(401);
+        expect(expireAtWorker).toHaveBeenCalledOnce();
         expect(expireBeforeWorker.receipts).toEqual([]);
         expect(
           await authenticateSession(boundLogin.token, {
