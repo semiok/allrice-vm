@@ -70,7 +70,19 @@ async function currentAccountRequest(request: Request) {
   const token = (await cookies()).get(sessionCookieName)?.value;
   if (!token || context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
-  return { context, token, signal: request.signal };
+  return {
+    context,
+    token,
+    signal: request.signal,
+    publication: {
+      portalExpiresAt: brandMediaPortalDeadline(
+        request,
+        context,
+        context.workspaceId,
+      ),
+      accountKind: portalAccountKind(request.headers.get('host')),
+    },
+  };
 }
 
 type BrowserRequest = Awaited<ReturnType<typeof currentAccountRequest>>;
@@ -416,16 +428,6 @@ export async function controlAccountWorkbench(
           input,
           operation,
           fields,
-          {
-            statusPublication: {
-              portalExpiresAt: brandMediaPortalDeadline(
-                request,
-                input.context,
-                fields.workspaceId,
-              ),
-              accountKind: portalAccountKind(request.headers.get('host')),
-            },
-          },
         );
         if (accountRenewal(upstream)) return renewedDocument(upstream);
         const directory = await readDEntryWorkerJson(

@@ -16,7 +16,7 @@ import {
 export function brandMediaPortalDeadline(
   request: Request,
   context: RequestContext,
-  workspaceId: string,
+  workspaceId: string | null | undefined,
 ) {
   const host = request.headers.get('host');
   if (!portalAuthEnabled() || isUnifiedPortalHost(host)) return undefined;

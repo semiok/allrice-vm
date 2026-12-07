@@ -37,6 +37,7 @@ import {
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   publishDEntryBrandMediaBootstrap,
+  readDEntryAccountDirectory,
   requireEmployeePanelsAccess,
   revokeSession,
   setEmployeeInstanceModuleEnabled,
@@ -141,6 +142,10 @@ type Trial = {
   atGate?: ReturnType<typeof deferred<void>>;
   resume?: ReturnType<typeof deferred<void>>;
   beforeWorkerPublication?: (proof: DEntryAccountPublication) => Promise<void>;
+  readDirectory?: (
+    login: RequestContext,
+    signal: AbortSignal,
+  ) => Promise<DEntryAccountDirectory>;
 };
 
 function queueTrial(
@@ -358,8 +363,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             signal.throwIfAborted();
             captureDEntryAccountPublicationOwner({ host, jobId }, source);
           },
-          async directory() {
-            return directory;
+          async directory(initial, signal) {
+            return trial?.readDirectory
+              ? trial.readDirectory(initial, signal)
+              : directory;
           },
           async select() {
             return { directory, threadId: root.threadId };
@@ -725,11 +732,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         heldResponse.receipts.filter(({ kind }) => kind === 'handoff'),
       ).toEqual([]);
 
-      function readStatus(
+      function readAccountResponse(
         login: Trial['login'],
         extra: Record<string, string> = {},
+        operation: 'status' | 'rpc' = 'status',
       ) {
-        return fetch(origin + '/api/v1/d-entry/account/status', {
+        return fetch(origin + '/api/v1/d-entry/account/' + operation, {
           method: 'POST',
           headers: {
             origin,
@@ -739,7 +747,46 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             'x-allrice-workspace-id': workspaceId,
             ...extra,
           },
-          body: JSON.stringify({ accountId: scope.accountId, workspaceId }),
+          body: JSON.stringify({
+            accountId: scope.accountId,
+            ...(operation === 'status'
+              ? { workspaceId }
+              : {
+                  endpoint: 'session/page',
+                  envelope: JSON.stringify({
+                    type: 'client-request',
+                    rpcId: 'portal-directory-fixture',
+                    method: 'session/page',
+                    payload: { args: {} },
+                  }),
+                }),
+          }),
+        });
+      }
+      function whileReleaseReaderBlocked(
+        resume: () => void,
+        check: (pid: number) => Promise<void>,
+      ) {
+        return db.begin(async (hold) => {
+          await hold`select key from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey} for update`;
+          const [blockedBy] = await hold<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          if (!blockedBy) throw Error('publication blocker missing');
+          resume();
+          const reader = await vi.waitFor(
+            async () => {
+              const readers = await db<
+                { pid: number }[]
+              >`select pid from pg_stat_activity
+              where usename=current_user and ${blockedBy.pid}=any(pg_blocking_pids(pid))
+              and query like '%allrice_settings%'`;
+              expect(readers).toHaveLength(1);
+              return readers[0]!;
+            },
+            { timeout: 400, interval: 10 },
+          );
+          await check(reader.pid);
         });
       }
       for (const status of [503, 401, 403]) {
@@ -753,7 +800,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         owner = document(context);
         const active = (trial = queueTrial('http-body', login, true));
         active.holdAt = 0;
-        const directoryStatus = readStatus(login);
+        const directoryStatus = readAccountResponse(login);
         await Promise.race([
           active.atGate!.promise,
           directoryStatus.then((reply) => {
@@ -765,31 +812,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         if (status === 503) {
           // The Worker has published its directory. End only the Web PG
           // reader stopped at this fixture schema's release row.
-          await db.begin(async (hold) => {
-            await hold`select key from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey} for update`;
-            const [blockedBy] = await hold<
-              { pid: number }[]
-            >`select pg_backend_pid() as pid`;
-            if (!blockedBy)
-              throw Error('directory publication blocker missing');
-            active.resume!.resolve();
-            const reader = await vi.waitFor(
-              async () => {
-                const readers = await db<
-                  { pid: number }[]
-                >`select pid from pg_stat_activity
-                where usename=current_user and ${blockedBy.pid}=any(pg_blocking_pids(pid))
-                and query like '%allrice_settings%'`;
-                expect(readers).toHaveLength(1);
-                return readers[0]!;
-              },
-              { timeout: 400, interval: 10 },
-            );
-            const [closed] = await db<
-              { stopped: boolean }[]
-            >`select pg_terminate_backend(${reader.pid}) as stopped`;
-            expect(closed?.stopped).toBe(true);
-          });
+          await whileReleaseReaderBlocked(
+            active.resume!.resolve,
+            async (pid) => {
+              const [closed] = await db<
+                { stopped: boolean }[]
+              >`select pg_terminate_backend(${pid}) as stopped`;
+              expect(closed?.stopped).toBe(true);
+            },
+          );
         } else {
           if (status === 401) await revokeSession(login.token);
           if (status === 403)
@@ -827,7 +858,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       revokedBeforeWorker.beforeWorkerPublication = revokeAtWorker;
       try {
-        const response = await readStatus(boundLogin);
+        const response = await readAccountResponse(boundLogin);
         expect(response.status).toBe(403);
         expect(await response.text()).toBe('');
         expect(revokeAtWorker).toHaveBeenCalledOnce();
@@ -835,6 +866,63 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       } finally {
         await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
       }
+      const revokedBeforeDirectoryCheck = (trial = queueTrial(
+        'http-body',
+        boundLogin,
+        false,
+      ));
+      const revokeOnDirectoryRead = vi.fn(async () => {
+        await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+        return directory;
+      });
+      revokedBeforeDirectoryCheck.readDirectory = revokeOnDirectoryRead;
+      try {
+        const response = await readAccountResponse(boundLogin);
+        expect(response.status).toBe(403);
+        expect(await response.text()).toBe('');
+        expect(revokeOnDirectoryRead).toHaveBeenCalledOnce();
+        expect(revokedBeforeDirectoryCheck.receipts).toEqual([]);
+      } finally {
+        await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+      }
+      const expiredDirectoryLogin = await createSession(personId);
+      const expiredDirectoryContext = await authenticateSession(
+        expiredDirectoryLogin.token,
+        {
+          organizationId,
+          workspaceId,
+        },
+      );
+      if (!expiredDirectoryContext) throw Error('missing directory read login');
+      owner = document(expiredDirectoryContext);
+      const expiredOnRead = (trial = queueTrial(
+        'http-body',
+        expiredDirectoryLogin,
+        false,
+      ));
+      const signOutBeforeDirectoryRead = vi.fn(
+        async (login: RequestContext, signal: AbortSignal) => {
+          await revokeSession(expiredDirectoryLogin.token);
+          const view = await readDEntryAccountDirectory(
+            login,
+            {
+              workspaceId,
+              employeeInstanceId: root.employeeInstanceId,
+              threadId: root.threadId,
+            },
+            host.vmId,
+            signal,
+            { allowArchivedAnchor: true },
+          );
+          return { revision: directory.revision, ...view };
+        },
+      );
+      expiredOnRead.readDirectory = signOutBeforeDirectoryRead;
+      const expiredDirectory = await readAccountResponse(expiredDirectoryLogin);
+      expect(expiredDirectory.status).toBe(401);
+      expect(expiredOnRead.receipts).toEqual([]);
+      expect(signOutBeforeDirectoryRead).toHaveBeenCalledOnce();
+      owner = document(boundContext);
 
       const portalEnabled = process.env.ALLRICE_PORTAL_AUTH_ENABLED;
       const portalSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
@@ -865,43 +953,75 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ]);
         const portal = resolvePortal(new URL(origin).host);
         if (!portal) throw Error('missing fixture tenant portal');
-        const issue = Date.now() - 7 * 24 * 60 * 60 * 1000 + 4_000;
-        const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(issue);
         const signed = createPortalSession({
           portal,
           subject: personId,
           organizationId,
           workspaceId,
         });
-        clock.mockRestore();
-        const expireBeforeWorker = (trial = queueTrial(
-          'http-body',
-          boundLogin,
-          false,
-        ));
-        const expireAtWorker = vi.fn(
-          async (proof: DEntryAccountPublication) => {
-            expect(proof).toMatchObject({
-              loginSessionId: boundContext.sessionId,
-              accountKind: 'employee',
-              portalExpiresAt: signed.expiresAt.getTime(),
-            });
-            const remaining = signed.expiresAt.getTime() - Date.now();
-            expect(remaining).toBeGreaterThan(0);
-            await new Promise<void>((resolve) =>
-              setTimeout(resolve, remaining + 5),
-            );
-          },
-        );
-        expireBeforeWorker.beforeWorkerPublication = expireAtWorker;
-        const response = await readStatus(boundLogin, {
+        const extra = {
           cookie: `allrice_session=${boundLogin.token}; ${portalSessionCookieName}=${signed.value}`,
           [accountPublicationKindHeader]: 'platform_admin',
           [accountPortalDeadlineHeader]: '9999999999999',
-        });
-        expect(response.status).toBe(401);
-        expect(expireAtWorker).toHaveBeenCalledOnce();
-        expect(expireBeforeWorker.receipts).toEqual([]);
+        };
+        trial = queueTrial('http-body', boundLogin, false);
+        const valid = await readAccountResponse(boundLogin, extra, 'rpc');
+        expect(valid.status).toBe(200);
+        expect(await valid.text()).toBe(privateBody);
+        for (const [operation, boundary] of [
+          ['status', 'worker'],
+          ['rpc', 'worker'],
+          ['rpc', 'web'],
+        ] as const) {
+          const active = (trial = queueTrial('http-body', boundLogin, true));
+          active.holdAt = 0;
+          const verifyWorker = vi.fn(
+            async (proof: DEntryAccountPublication) => {
+              expect(proof).toMatchObject({
+                loginSessionId: boundContext.sessionId,
+                accountKind: 'employee',
+                portalExpiresAt: signed.expiresAt.getTime(),
+              });
+              if (boundary === 'worker') {
+                active.atGate!.resolve();
+                await active.resume!.promise;
+              }
+            },
+          );
+          active.beforeWorkerPublication = verifyWorker;
+          const response = readAccountResponse(boundLogin, extra, operation);
+          await Promise.race([
+            active.atGate!.promise,
+            response.then((reply) => {
+              throw Error(
+                'portal did not reach the publication gate: ' + reply.status,
+              );
+            }),
+          ]);
+          let restoreClock: (() => void) | undefined;
+          try {
+            await whileReleaseReaderBlocked(
+              active.resume!.resolve,
+              async () => {
+                const clock = vi
+                  .spyOn(Date, 'now')
+                  .mockReturnValue(signed.expiresAt.getTime());
+                restoreClock = () => clock.mockRestore();
+              },
+            );
+            const failed = await response;
+            expect(failed.status).toBe(401);
+            expect(verifyWorker).toHaveBeenCalledOnce();
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+            ).toHaveLength(Number(boundary === 'web'));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'handoff'),
+            ).toHaveLength(0);
+          } finally {
+            restoreClock?.();
+          }
+        }
         expect(
           await authenticateSession(boundLogin.token, {
             organizationId,

@@ -66,6 +66,7 @@ import {
   EmployeeModuleError,
   assertDEntryCutoverOpen,
   DataAccessError,
+  IdentityError,
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
   DEntryAccountHostLeaseBusy,
@@ -866,8 +867,8 @@ export function createDEntryAccountWorkbenchHandlers(
       operation === 'brand-media-bootstrap';
     let loss: { revoked: AbortSignal; renew: () => Promise<never> } | undefined;
     let portalExpiresAt: number | undefined;
-    let statusAccountKind: DEntryAccountPublication['accountKind'];
     let statusBound = false;
+    let statusAdmitted = false;
     let assertRenewalIntent: (() => void) | undefined;
     function assertPortal() {
       assertPortalDeadline(portalExpiresAt);
@@ -908,13 +909,14 @@ export function createDEntryAccountWorkbenchHandlers(
       signal.throwIfAborted();
       if (stopping) throw unavailable();
       const token = dEntryBearer(request);
-      if (operation === 'status') {
-        portalExpiresAt = publicationPortalDeadline(request);
-        statusAccountKind =
-          DEntryAccountPublicationSchema.shape.accountKind.parse(
-            request.headers[accountPublicationKindHeader],
-          );
-      }
+      portalExpiresAt = publicationPortalDeadline(request);
+      const accountKind =
+        DEntryAccountPublicationSchema.shape.accountKind.parse(
+          request.headers[accountPublicationKindHeader],
+        );
+      const publicationWorkspace = UuidSchema.optional().parse(
+        request.headers['x-allrice-workspace-id'],
+      );
       const capture = publicationCapture.getStore()!;
       async function publishBody(
         login: RequestContext,
@@ -924,6 +926,8 @@ export function createDEntryAccountWorkbenchHandlers(
         sources: DEntryAccountPublicationSource[] | undefined = undefined,
         bodySources?: DEntryAccountPublicationSource[],
       ) {
+        if (publicationWorkspace && login.workspaceId !== publicationWorkspace)
+          throw denied();
         if (!capture.owner && !requestedPublication) {
           write();
           return;
@@ -936,7 +940,7 @@ export function createDEntryAccountWorkbenchHandlers(
           portalExpiresAt,
           sources ?? (capture.sources.length ? capture.sources : selected),
           capture.owner,
-          statusAccountKind,
+          accountKind,
         );
         const wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
         await publishAccount(
@@ -989,8 +993,11 @@ export function createDEntryAccountWorkbenchHandlers(
           ? inputs.select.parse(await readBody(request, 4096, signal))
           : undefined;
       const requestedNavigation = brandMedia ?? selectionRequest;
-      if (operation !== 'status')
-        portalExpiresAt = requestedNavigation?.portalExpiresAt;
+      if (requestedNavigation?.portalExpiresAt !== undefined)
+        portalExpiresAt = Math.min(
+          portalExpiresAt ?? Infinity,
+          requestedNavigation.portalExpiresAt,
+        );
       assertPortal();
       const navigation = requestedNavigation?.navigation;
       const intent = (() => {
@@ -1094,6 +1101,11 @@ export function createDEntryAccountWorkbenchHandlers(
           budget.signal,
         );
         const { document, active, current } = admission;
+        if (
+          publicationWorkspace &&
+          document.scope.workspaceId !== publicationWorkspace
+        )
+          throw denied();
         if (!document.uploadAttachment) throw denied();
         const login = await current(active, { recordActivity: true });
         active.addEventListener('abort', cancelBody, { once: true });
@@ -1336,7 +1348,10 @@ export function createDEntryAccountWorkbenchHandlers(
           ? inputs.status.parse(body).workspaceId
           : (selectionRequest?.selection.workspaceId ??
             brandMedia?.selection.workspaceId ??
-            rpc?.workspaceId);
+            rpc?.workspaceId ??
+            publicationWorkspace);
+      if (publicationWorkspace && requestedWorkspace !== publicationWorkspace)
+        throw denied();
       using admission = await enter(
         owner,
         token,
@@ -1371,6 +1386,7 @@ export function createDEntryAccountWorkbenchHandlers(
         requestedWorkspace !== document.scope.workspaceId
       )
         throw denied();
+      statusAdmitted = statusBound;
       const directory = (value: unknown) => {
         const result = accountDirectorySchema.parse(value);
         assertDirectory(result, document.scope, login.actor.id, document.vmId);
@@ -1637,7 +1653,11 @@ export function createDEntryAccountWorkbenchHandlers(
         if (!response.writableEnded && !response.destroyed) throw unavailable();
       } else if (operation === 'session-change') {
         const input = inputs['session-change'].parse(body);
-        portalExpiresAt = input.portalExpiresAt;
+        if (input.portalExpiresAt !== undefined)
+          portalExpiresAt = Math.min(
+            portalExpiresAt ?? Infinity,
+            input.portalExpiresAt,
+          );
         assertPortal();
         if (input.selection.workspaceId !== document.scope.workspaceId)
           throw denied();
@@ -1834,10 +1854,13 @@ export function createDEntryAccountWorkbenchHandlers(
       }
       const statusDenied =
         statusBound &&
-        failure instanceof DataAccessError &&
-        !(failure instanceof DEntryA2WriteFrozenError) &&
-        (failure.code === 'authorization_denied' ||
-          failure.code === 'not_found');
+        ((failure instanceof IdentityError &&
+          failure.code === 'tenant_context_invalid') ||
+          (statusAdmitted &&
+            failure instanceof DataAccessError &&
+            !(failure instanceof DEntryA2WriteFrozenError) &&
+            (failure.code === 'authorization_denied' ||
+              failure.code === 'not_found')));
       if (!statusDenied) {
         try {
           assertPortal();

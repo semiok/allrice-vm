@@ -24,6 +24,33 @@ type WorkerRequest = {
   signal: AbortSignal;
 };
 
+type AccountWorkerRequest = Pick<
+  WorkerRequest,
+  'token' | 'context' | 'signal'
+> & {
+  publication?: Pick<
+    DEntryAccountPublication,
+    'accountKind' | 'portalExpiresAt'
+  >;
+};
+
+function accountPublicationHeaders(input: AccountWorkerRequest) {
+  const publication = input.publication;
+  if (!publication) return {};
+  return {
+    [accountPublicationHeader]: '1',
+    ...(input.context.workspaceId && {
+      'x-allrice-workspace-id': input.context.workspaceId,
+    }),
+    ...(publication.accountKind && {
+      [accountPublicationKindHeader]: publication.accountKind,
+    }),
+    ...(publication.portalExpiresAt !== undefined && {
+      [accountPortalDeadlineHeader]: String(publication.portalExpiresAt),
+    }),
+  };
+}
+
 export class DEntryWorkerProblem extends Error {
   constructor(
     readonly status: number,
@@ -121,7 +148,7 @@ function workerBase() {
 /** Account controls share the configured Worker and the original login
  * credential. The Worker checks the account admission on every request. */
 export function requestAccountWorkbench(
-  input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
+  input: AccountWorkerRequest,
   operation:
     | 'bootstrap'
     | 'first-entry'
@@ -136,13 +163,7 @@ export function requestAccountWorkbench(
     | 'retire'
     | 'session-change',
   fields: Record<string, unknown>,
-  options?: {
-    allowAuthorityRejection?: true;
-    statusPublication?: Pick<
-      DEntryAccountPublication,
-      'accountKind' | 'portalExpiresAt'
-    >;
-  },
+  options?: { allowAuthorityRejection: true },
 ) {
   const preparation =
     operation === 'prepare' ||
@@ -152,20 +173,12 @@ export function requestAccountWorkbench(
     '/internal/d-entry/account/' + operation,
     workerBase(),
   );
-  const publication =
-    operation === 'status' ? options?.statusPublication : undefined;
   const init = {
     method: 'POST',
     headers: {
       authorization: 'Bearer ' + input.token,
       'content-type': 'application/json',
-      ...(publication && { [accountPublicationHeader]: '1' }),
-      ...(publication?.accountKind && {
-        [accountPublicationKindHeader]: publication.accountKind,
-      }),
-      ...(publication?.portalExpiresAt !== undefined && {
-        [accountPortalDeadlineHeader]: String(publication.portalExpiresAt),
-      }),
+      ...accountPublicationHeaders(input),
     },
     body: JSON.stringify({
       ...fields,
@@ -236,7 +249,7 @@ export function requestAccountWorkbench(
 }
 
 export function requestAccountAttachment(
-  input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
+  input: AccountWorkerRequest,
   fields: { accountId: string; sessionId: string; name?: string | undefined },
   body: ReadableStream<Uint8Array>,
 ) {
@@ -252,6 +265,7 @@ export function requestAccountAttachment(
     headers: {
       authorization: 'Bearer ' + input.token,
       'content-type': accountAttachmentBinary,
+      ...accountPublicationHeaders(input),
     },
     body,
     duplex: 'half',

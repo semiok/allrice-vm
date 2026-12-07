@@ -438,6 +438,8 @@ export async function publishDEntryAccountOutput(
 ) {
   const scope = DEntryAccountPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
+  const portalExpired = () =>
+    scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
   let confirmedLoginExpiry = Infinity;
   let confirmedDenial: DataAccessError | undefined;
@@ -500,6 +502,7 @@ export async function publishDEntryAccountOutput(
     if (now >= Math.min(portal.publishBefore, publishBefore))
       throw Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN');
     if (issue) throw issue;
+    if (portalExpired()) throw new DataAccessError('authentication_required');
     enqueue();
   }
 
@@ -563,8 +566,9 @@ export async function publishDEntryAccountOutput(
     if (confirmedDenial) throw confirmedDenial;
     if (isDenial(error)) throw error;
     if (
+      portalExpired() ||
       performance.now() >=
-      Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
+        Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
     )
       throw new DataAccessError('authentication_required');
     throw error;

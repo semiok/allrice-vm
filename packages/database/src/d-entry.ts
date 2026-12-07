@@ -237,11 +237,22 @@ export async function readDEntryEmployeeDirectory(
     'isolation level repeatable read read only',
     async (sql) => {
       const policy = await readDEntryReleasePolicy(sql);
-      if (
-        !hasDEntryPersonRelease(policy, identity) ||
-        (!employee && !(await readContentPrincipal(scope, sql)))
-      )
+      if (!hasDEntryPersonRelease(policy, identity))
         throw new DataAccessError('authorization_denied');
+      if (!employee && !(await readContentPrincipal(scope, sql))) {
+        // Classify the failed read inside the same snapshot. This check
+        // supplies a close reason only and cannot authorize any content.
+        const { actor, organizationId, workspaceId, sessionId } = scope;
+        if (
+          sessionId &&
+          (await readContentPrincipal(
+            { actor, organizationId, workspaceId },
+            sql,
+          ))
+        )
+          throw new DataAccessError('authentication_required');
+        throw new DataAccessError('authorization_denied');
+      }
       const instances = options.documentOnly
         ? [await getEmployeeInstance(scope, identity.employeeInstanceId, sql)]
         : await listEmployeeInstances(scope, identity.workspaceId, sql);

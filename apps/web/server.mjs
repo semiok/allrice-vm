@@ -91,6 +91,8 @@ export function handleDEntryBrowserHttp(
   if (!path) return handle();
   const statusRead =
     request.method === 'POST' && path === '/api/v1/d-entry/account/status';
+  const accountRpc =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/rpc';
   return withDEntryAccountHttpPublication((current) => {
     const stop = new globalThis.AbortController();
     response.once('close', () => stop.abort());
@@ -122,7 +124,7 @@ export function handleDEntryBrowserHttp(
           response.statusCode !== 204)
       );
     }
-    function fail(error, boundStatus = false) {
+    function fail(error, bound = false) {
       if (response.destroyed || response.writableEnded) return;
       stop.abort();
       if (response.headersSent) {
@@ -132,17 +134,20 @@ export function handleDEntryBrowserHttp(
       for (const header of response.getHeaderNames())
         response.removeHeader(header);
       let status = 403;
-      if (boundStatus) {
-        const denied =
+      if (bound && (statusRead || accountRpc)) {
+        if (
           error instanceof DataAccessError &&
-          !(error instanceof DEntryA2WriteFrozenError) &&
-          (error.code === 'authorization_denied' || error.code === 'not_found');
-        if (!denied)
-          status =
+          error.code === 'authentication_required'
+        )
+          status = 401;
+        else if (statusRead) {
+          const denied =
             error instanceof DataAccessError &&
-            error.code === 'authentication_required'
-              ? 401
-              : 503;
+            !(error instanceof DEntryA2WriteFrozenError) &&
+            (error.code === 'authorization_denied' ||
+              error.code === 'not_found');
+          if (!denied) status = 503;
+        }
       }
       writeNative(() => {
         response.statusMessage = undefined;
@@ -172,7 +177,7 @@ export function handleDEntryBrowserHttp(
           if (notifyDrain && ready && !response.destroyed)
             response.emit('drain');
         })
-        .catch((error) => fail(error, statusRead && Boolean(scope && token)));
+        .catch((error) => fail(error, Boolean(scope && token)));
     }
     response.writeHead = (code, reason, headers) => {
       if (issuing) return nativeHead(code, reason, headers);
