@@ -1243,6 +1243,152 @@ async function bench42TurnRead(command, id, turn, read) {
   );
 }
 
+export function guestScheduleMutationSource(source, runId) {
+  const path = guestTracePath(runId);
+  const head = 'async function runAccountScheduleMutation(input) {';
+  const tail = 'function installAccountScheduleToolAuthority(';
+  const start = source.indexOf(head);
+  const end = source.indexOf(tail, start);
+  if (start < 0 || end < start)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-schedule-mutation');
+  let section = source.slice(start, end);
+  let entry = source.slice(end);
+  entry = replaceObservation(
+    entry,
+    'const callCursor = turn?.calls.get(exec.callId);',
+    `const callCursor = turn?.calls.get(exec.callId);
+    if (name === 'schedule_create')
+      bench42ScheduleNote('tool.entry', agent.id, String(exec.callId), {
+        hasTurn: !!turn, hasSource: !!source, hasCursor: callCursor != null,
+        sameAgent: exec.agent === agent, hasParent: exec.parent !== undefined,
+      });`,
+    'guest-schedule-tool-entry',
+  );
+  const occurrenceGuard =
+    /if \(turns\.get\(agent\.session\) !== turn[\s\S]*?ctx\.tools\.get\(name, agent\) !== definition\)\s+throw Error\(unavailable\);/u.exec(
+      entry,
+    )?.[0];
+  if (!occurrenceGuard)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-schedule-tool-occurrence');
+  entry = replaceObservation(
+    entry,
+    occurrenceGuard,
+    `const rejection =
+      turns.get(agent.session) !== turn ? 'turn-replaced' :
+      turn.mixed ? 'mixed-input' :
+      turn.calls.get(exec.callId) !== callCursor ? 'call-cursor' :
+      readToolTurn?.(agent.id) !== source.kind ? 'turn-kind' :
+      ctx.agents.get(agent.id) !== agent ? 'agent-replaced' :
+      agent.status !== 'running' ? 'agent-not-running' :
+      admitted().get(name) !== native ? 'tool-not-admitted' :
+      ctx.tools.get(name, agent) !== definition ? 'tool-replaced' : null;
+    if (rejection) {
+      if (name === 'schedule_create')
+        bench42ScheduleNote('occurrence.rejected', agent.id, String(exec.callId), { rejection });
+      throw Error(unavailable);
+    }`,
+    'guest-schedule-tool-occurrence',
+  );
+  for (const [anchor, replacement, name] of [
+    [
+      'const operationId = randomUUID();',
+      `const operationId = randomUUID();
+      const note = (phase, fields = {}) => {
+        if (input.name !== 'schedule_create') return;
+        bench42ScheduleNote(phase, nativeSessionId, operationId, fields);
+      };
+      let attempted = 'occurrence';
+      note('occurrence.start');`,
+      'operation',
+    ],
+    [
+      'input.assertOccurrence();\n    signal.throwIfAborted();',
+      `try {
+        input.assertOccurrence();
+        signal.throwIfAborted();
+      } catch (error) {
+        note('occurrence.error', { aborted: signal.aborted });
+        throw error;
+      }`,
+      'occurrence',
+    ],
+    [
+      'const deadline = await writes.registerSchedule(',
+      'attempted = "register"; note("register.start"); const deadline = await writes.registerSchedule(',
+      'register',
+    ],
+    [
+      'const guarded = AbortSignal.any([signal]);',
+      'note("register.end", { remainingMs: deadline - performance.now() }); const guarded = AbortSignal.any([signal]);',
+      'registered',
+    ],
+    [
+      'const assertStart = () => {',
+      'const assertStart = () => { attempted = "guard-occurrence";',
+      'guard',
+    ],
+    [
+      'throw Error(unavailable);',
+      '  { attempted = "guard-deadline"; note("guard.deadline", { remainingMs: deadline - performance.now() }); throw Error(unavailable); }',
+      'deadline',
+    ],
+    [
+      'reachedWrite = true;',
+      'note("persist.guard", { remainingMs: deadline - performance.now() }); reachedWrite = true; attempted = "native-execute";',
+      'persist',
+    ],
+    [
+      'value = await input.execute(guarded);',
+      'attempted = "native-execute"; note("native-execute.start"); value = await input.execute(guarded); note("native-execute.end", { reachedWrite, committed: !!committedScheduleId(value, input.name, input.expectedScheduleId), nativeRejection: value && typeof value === "object" && nativeScheduleRejections.has(value.code) ? value.code : undefined });',
+      'execute',
+    ],
+    [
+      'if (!reachedWrite)\n            await discard();',
+      'note("error", { attempted, reachedWrite, aborted: signal.aborted, errorName: error instanceof Error ? error.name : undefined }); if (!reachedWrite)\n            await discard();',
+      'error',
+    ],
+  ]) {
+    if (name === 'error' || name === 'occurrence') {
+      const normalized =
+        name === 'error'
+          ? /if \(!reachedWrite\)\s+await discard\(\);/u.exec(section)?.[0]
+          : /input\.assertOccurrence\(\);\s+signal\.throwIfAborted\(\);/u.exec(
+              section,
+            )?.[0];
+      if (!normalized)
+        throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-schedule-' + name);
+      section = replaceObservation(
+        section,
+        normalized,
+        replacement,
+        'guest-schedule-' + name,
+      );
+    } else
+      section = replaceObservation(
+        section,
+        anchor,
+        replacement,
+        'guest-schedule-' + name,
+      );
+  }
+  return (
+    `import { appendFile as bench42ScheduleAppend } from 'node:fs';
+import { createHash as bench42ScheduleHash } from 'node:crypto';
+const bench42ScheduleKey = (value) => bench42ScheduleHash('sha256').update(value).digest('hex').slice(0, 24);
+function bench42ScheduleNote(phase, session, operation, fields) {
+  bench42ScheduleAppend('${path}', JSON.stringify({
+    stage: 'guest.schedule_write', phase,
+    sessionKey: bench42ScheduleKey(session), operationKey: bench42ScheduleKey(operation),
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6, ...fields,
+  }) + '\\n', { mode: 0o600 }, () => {});
+}
+` +
+    source.slice(0, start) +
+    section +
+    entry
+  );
+}
+
 function postgresSource(source, connection) {
   if (connection) {
     const execute = 'build(q)\n      return write(toBuffer(q))';
@@ -1971,7 +2117,12 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     guestAccountFile: (file) =>
       file.path.endsWith('/account-guest-control.js')
         ? { ...file, contents: guestTurnControlSource(file.contents, runId) }
-        : file,
+        : file.path.endsWith('/account-employee-tool-guard.js')
+          ? {
+              ...file,
+              contents: guestScheduleMutationSource(file.contents, runId),
+            }
+          : file,
     guestSource: (file) =>
       file.path.endsWith('/model-gateway/dsh-provider.js')
         ? { ...file, contents: guestSource(file.contents, runId) }

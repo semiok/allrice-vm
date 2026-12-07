@@ -263,7 +263,7 @@ it.for([true, false])(
       browser.on('message', received);
       const closed = once(browser, 'close');
       peer.send(frame);
-      expect((await closed)[0]).toBe(4403);
+      expect((await closed)[0]).toBe(1011);
       expect(received).not.toHaveBeenCalled();
     }
   },
@@ -273,8 +273,10 @@ it.for([
   { closeCode: 4403, backpressured: false },
   { closeCode: 4403, backpressured: false, brandMedia: true },
   { closeCode: 1012, backpressured: false },
+  { closeCode: 1011, backpressured: true },
   { closeCode: 4403, backpressured: true },
   { closeCode: 4403, backpressured: true, announce: true },
+  { closeCode: 1012, backpressured: true, announce: true },
   { closeCode: 4401, backpressured: true },
 ])(
   'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia)',
@@ -392,10 +394,11 @@ it.for([
         spy.mockRestore();
       });
     }
+    const noticeExpected = announce || (!backpressured && closeCode === 4403);
     const done = new Promise((resolve) => {
       browser.on('message', (body) => {
         frames.push(body.toString());
-        if (frames.length === (closeCode === 4403 ? 2 : 1)) resolve();
+        if (frames.length === (noticeExpected ? 2 : 1)) resolve();
       });
     });
     const firstReply = backpressured ? undefined : once(browser, 'message');
@@ -414,8 +417,6 @@ it.for([
         upstream.on('message', notice);
         peer.send(revocation);
         await seen.promise;
-        release.resolve();
-        await done;
       }
     } else {
       await firstReply;
@@ -428,12 +429,10 @@ it.for([
     peer.close(closeCode);
     expect((await workerClosed)[0]).toBe(closeCode);
     release.resolve();
-    expect((await closed)[0]).toBe(closeCode);
+    expect((await closed)[0]).toBe(announce ? 4403 : closeCode);
     expect(frames).toEqual([
       'native reply frame',
-      ...(closeCode === 4403 && (!backpressured || announce)
-        ? ['allrice-account-v1 {"type":"revoked"}']
-        : []),
+      ...(noticeExpected ? ['allrice-account-v1 {"type":"revoked"}'] : []),
     ]);
   },
 );

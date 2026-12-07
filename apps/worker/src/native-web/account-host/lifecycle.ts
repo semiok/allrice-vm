@@ -257,6 +257,9 @@ export function createAccountHostLifecycle(
         turnPreparationProof.parse(evidence).turnPreparation ===
         accountTurnPreparationCapability;
       entry.goalAvailable = goalAvailable;
+      entry.modelSyncLive = z
+        .object({ modelSyncLive: z.literal(true) })
+        .safeParse(evidence).success;
       entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);

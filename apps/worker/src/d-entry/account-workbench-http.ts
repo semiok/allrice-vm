@@ -1881,19 +1881,21 @@ export function createDEntryAccountWorkbenchHandlers(
 
   function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
     if (peer.readyState !== WebSocket.OPEN) return;
-    if (status === 401) peer.close(4401);
-    else if (
-      status !== 404 &&
-      revoked?.aborted &&
-      accountCarrierLost(revoked.reason)
-    ) {
+    const revokedStatus = revoked?.aborted
+      ? dEntryHttpProblem(revoked.reason).status
+      : undefined;
+    if (status === 404 || revokedStatus === 404) {
+      peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
+      peer.close(4403);
+    } else if (status === 401 || revokedStatus === 401) peer.close(4401);
+    else if (revoked?.aborted && accountCarrierLost(revoked.reason)) {
       // The exact document is fenced. Recheck the login and obtain a new
       // document on a live Host without presenting a permission rejection.
       peer.close(1012);
-    } else if (status === 404 || revoked?.aborted) {
+    } else if (revoked?.aborted || status < 500) {
       peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
       peer.close(4403);
-    } else peer.terminate();
+    } else peer.close(1011);
   }
 
   async function upgrade(
@@ -2224,8 +2226,11 @@ export function createDEntryAccountWorkbenchHandlers(
           // A rejected or uncertain send terminates this delivery. Do not
           // silently drop a terminal or retry a frame with a new proof.
           if (!delivery.aborted && ws.readyState === WebSocket.OPEN) {
-            const status = dEntryHttpProblem(error).status;
-            ws.close(status === 401 ? 4401 : status < 500 ? 4403 : 1011);
+            const status =
+              error instanceof DEntryA2WriteFrozenError
+                ? 503
+                : dEntryHttpProblem(error).status;
+            closePeer(ws, status, admitted.revoked);
             stop.abort(error);
           }
           throw error;

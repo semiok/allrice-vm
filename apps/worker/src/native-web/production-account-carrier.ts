@@ -3201,6 +3201,15 @@ export function createProductionAccountCarrier(
                           const sealed = socket.publication
                             ? { roots: [...publishedRoots.values()] }
                             : undefined;
+                          // The focused root has its own admission. Include it
+                          // in the workspace projection and proof while the
+                          // directory receipt for this peer catches up.
+                          if (
+                            sealed &&
+                            endpoint === 'workspace/follow' &&
+                            !publishedRoots.has(selection.nativeSessionId)
+                          )
+                            sealed.roots.push(selection);
                           let value: JsonValue | undefined;
                           const confirm =
                             'confirmDelivery' in stream

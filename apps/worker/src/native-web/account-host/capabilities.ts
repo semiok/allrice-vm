@@ -81,10 +81,12 @@ import {
   touchAccountToolGrants,
 } from './team-lease.js';
 import {
+  accountScheduleRegistrationHeader,
+  accountScheduleRegistrationMs,
   accountScheduleStartHeader,
   accountScheduleStartMs,
-  type AccountScheduleWrite,
-} from './wire.js';
+} from '../account-capabilities/schedule-wire.js';
+import type { AccountScheduleWrite } from './wire.js';
 
 function sendAccountGuestWriteFrozen(response: ServerResponse) {
   response
@@ -337,6 +339,7 @@ export function createAccountHostCapabilityHandler(
     request: AccountHostReverseCall,
     binding: DEntryEmployeeSessionBinding,
     schedule: AccountScheduleWrite,
+    registrationStarted: number,
     isDiscarded: () => boolean,
     response: ServerResponse,
     active: AbortSignal,
@@ -383,15 +386,22 @@ export function createAccountHostCapabilityHandler(
         entry.host.organizationId !== organizationId
       )
         throw denied();
+      const publishing = performance.now();
       const milliseconds = Math.min(
         accountScheduleStartMs,
-        Math.floor(deadline - performance.now()),
+        Math.floor(deadline - publishing),
       );
-      if (milliseconds <= 0) throw denied();
-      // The Guest anchors this duration before sending the request. The
-      // locks stay held for the advertised window even if the reply is lost.
+      const registration = Math.floor(publishing - registrationStarted);
+      if (milliseconds <= 0 || registration >= accountScheduleRegistrationMs)
+        throw denied();
+      // Both durations are measured after the same authenticated request
+      // arrived. The Guest anchors them to its send, counting network time
+      // against the deadline while excluding the time spent registering.
       response
-        .writeHead(204, { [accountScheduleStartHeader]: String(milliseconds) })
+        .writeHead(204, {
+          [accountScheduleStartHeader]: String(milliseconds),
+          [accountScheduleRegistrationHeader]: String(registration),
+        })
         .end();
       await delay(milliseconds, undefined, { ref: false });
     });
@@ -1178,6 +1188,7 @@ export function createAccountHostCapabilityHandler(
       return;
     }
     if (body.command === 'begin-tool-a2-write') {
+      const registrationStarted = performance.now();
       const { operationId, issuedAt, schedule } = body.args;
       assertWriteRegistrationFresh(issuedAt);
       const tools = toolAdmissions(entry);
@@ -1231,6 +1242,7 @@ export function createAccountHostCapabilityHandler(
             request,
             value,
             schedule,
+            registrationStarted,
             isDiscarded,
             response,
             active,

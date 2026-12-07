@@ -88,6 +88,10 @@ import {
 } from './account-capabilities/native-proof.js';
 import { createAccountVocationalTools } from './account-capabilities/registry.js';
 import {
+  accountScheduleRegistrationMs,
+  readAccountScheduleStartDeadline,
+} from './account-capabilities/schedule-wire.js';
+import {
   createAccountDelegationToolFence,
   createAccountToolLeases,
 } from './account-capabilities/team-lease.js';
@@ -302,19 +306,17 @@ export async function apply(ctx: Context, config: Configuration) {
     const response = await reverse(
       'begin-tool-a2-write',
       { id, operationId, issuedAt: Date.now(), ...(schedule && { schedule }) },
-      AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
+      AbortSignal.any([
+        signal,
+        AbortSignal.timeout(accountScheduleRegistrationMs),
+      ]),
     );
     if (response.status !== 204) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
     }
     if (!schedule) return startedAt;
-    const duration = Number(
-      response.headers.get('x-allrice-schedule-start-ms'),
-    );
-    if (!Number.isInteger(duration) || duration <= 0 || duration > 1_000)
-      throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
-    return startedAt + duration;
+    return readAccountScheduleStartDeadline(response.headers, startedAt);
   }
 
   const nativeRequire = createRequire(config.cliPath);
@@ -809,6 +811,7 @@ export async function apply(ctx: Context, config: Configuration) {
     prove: async () => ({
       host,
       ...(turnContext && { turnPreparation: accountTurnPreparationCapability }),
+      ...(config.modelSelection && { modelSyncLive: true }),
       ...(config.modelSelection &&
         config.openAiSolHigh && {
           openAiSolHigh: config.openAiSolHigh,
@@ -1200,8 +1203,25 @@ export async function apply(ctx: Context, config: Configuration) {
       args: NativeInboxLookup & { id: string },
       signal: AbortSignal,
     ) => readAccountNativeInbox(ctx, args, signal),
+    'prepare-model-sync': async (
+      { binding }: { binding: DEntryEmployeeSessionBinding },
+      signal: AbortSignal,
+    ) => {
+      signal.throwIfAborted();
+      const current = await ctx.sessionController.resolveAgent(
+        binding.nativeSessionId as SessionId,
+      );
+      signal.throwIfAborted();
+      if ('error' in current) throw current.error;
+      assertNativeEmployeeAgent(ctx, current.agent, binding);
+      return null;
+    },
     'sync-model': async (
-      args: { id: string; selected: AccountModel },
+      args: {
+        id: string;
+        binding?: DEntryEmployeeSessionBinding;
+        selected: AccountModel;
+      },
       signal: AbortSignal,
     ) => {
       const { selected } = args;
@@ -1226,19 +1246,29 @@ export async function apply(ctx: Context, config: Configuration) {
       const id = args.id as SessionId;
       // The authenticated Worker supplies the authorized selection. A reverse
       // model read here would need the VM row the Worker already has fenced.
-      await ctx.sessionController.selectModel({
+      // Start from a live ordinary Agent so selectModel cannot resume it while
+      // the Host holds the writer fence.
+      const agent = ctx.agents.get(id);
+      if (!agent || ctx.sessions.get(id) !== agent.session)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      if (args.binding) assertNativeEmployeeAgent(ctx, agent, args.binding);
+      const result = await ctx.sessionController.selectModel({
         sessionId: id,
         provider: selected.provider,
         model: selected.model,
         reasoningEffort: selected.reasoningEffort,
       });
-      const live = ctx.sessions.get(id);
+      const live = agent.session;
       if (
-        !live ||
+        !isDeepStrictEqual(result.selected, selected) ||
+        agent !== ctx.agents.get(id) ||
+        live !== ctx.sessions.get(id) ||
         !(await ctx.sessions.flush(live)) ||
-        live !== ctx.sessions.get(id)
+        live !== ctx.sessions.get(id) ||
+        agent !== ctx.agents.get(id)
       )
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      signal.throwIfAborted();
       return null;
     },
   };

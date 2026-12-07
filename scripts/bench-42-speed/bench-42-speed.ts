@@ -114,6 +114,7 @@ type Leg = {
   measurement?: Awaited<ReturnType<Lane['prepare']>>;
   guestAckMonoMs?: number;
   failedAtMonoMs?: number;
+  laneEvidence?: Record<string, unknown>[];
 };
 type ScheduledSession = { sample: Sample; session: string };
 type ObservedFailure = Pick<
@@ -207,6 +208,8 @@ async function prepareUi(
     provider: [],
   };
   const leg: Leg = { sample, lane };
+  const laneEvidence: Leg['laneEvidence'] =
+    width >= 4 ? (leg.laneEvidence = []) : undefined;
   const preparation: PreparationEvidence = {};
   try {
     stop.throwIfAborted();
@@ -217,6 +220,9 @@ async function prepareUi(
       seen.has(lane.session),
       preparation,
       delaySeconds,
+      laneEvidence &&
+        ((stage, fields) =>
+          laneEvidence.push({ stage, atMonoMs: monoMs(), ...fields })),
     );
     check(!seen.has(leg.measurement.session), 'concurrency-root-reused');
     seen.add(leg.measurement.session);
@@ -249,9 +255,11 @@ function measuredWithin(browser: Sample['browser'], options: Options) {
 async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   const { sample, measurement } = leg;
   check(measurement, 'batch-preparation-incomplete');
+  let clickReturned = false;
   try {
     stop.throwIfAborted();
     await measurement.click(options.timeoutMs);
+    clickReturned = true;
     const timer = AbortSignal.any([
       stop,
       AbortSignal.timeout(options.timeoutMs),
@@ -271,6 +279,14 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   } catch (error) {
     const failure = failureCode(error);
     const attempt = measurement.attempt;
+    leg.laneEvidence?.push({
+      stage: 'ui.error',
+      atMonoMs: monoMs(),
+      clickReturned,
+      failure,
+      requestKey: attempt.requestId && keyOf(attempt.requestId),
+      promptSent: !!attempt.promptSent,
+    });
     const failedAtMonoMs =
       (attempt.error === failure ? attempt.errorAtMonoMs : undefined) ??
       monoMs();
@@ -641,9 +657,9 @@ async function run(options: Options, signal: AbortSignal) {
       return;
     guestTraceCollected = true;
     try {
-      guestTrace = guestEvents(
-        await owner.collectGuestTrace(AbortSignal.timeout(45_000)),
-      );
+      const raw = await owner.collectGuestTrace(AbortSignal.timeout(45_000));
+      await save('trace-guest.raw.jsonl', raw);
+      guestTrace = guestEvents(raw);
     } catch (error) {
       guestTraceFailure = failureCode(error);
     }
@@ -964,6 +980,18 @@ async function run(options: Options, signal: AbortSignal) {
         await append(
           'runs.jsonl',
           legs.map(({ sample }) => sample),
+        );
+        await append(
+          'lane-evidence.jsonl',
+          legs.flatMap(({ sample, laneEvidence }) =>
+            (laneEvidence ?? []).map((event) => ({
+              engine: sample.engine,
+              index: sample.index,
+              phase: sample.phase,
+              sessionKey: sample.sessionKey,
+              ...event,
+            })),
+          ),
         );
         const first = !firstObservedFailure && firstLegFailure(legs);
         if (first) await saveFirst(failureAt(first.sample, 'creation'));

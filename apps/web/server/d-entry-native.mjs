@@ -26,6 +26,8 @@ import {
   accountPublicationKindHeader,
   accountPublicationPinMaxMs,
   accountPublicationPeerHeader,
+  DataAccessError,
+  DEntryA2WriteFrozenError,
   DEntryAccountPublicationSchema,
   publishDEntryAccountOutput,
 } from '@allrice/database';
@@ -390,8 +392,14 @@ export function createDEntryNativeGateway({
           });
           workerClosed = new Promise((resolve) =>
             worker.once('close', (code) => {
-              if (account && [1012, 4401, 4403].includes(code))
+              if (
+                account &&
+                accountCloseCode !== 4403 &&
+                [1011, 1012, 4401, 4403].includes(code)
+              )
                 accountCloseCode = code;
+              else if (account && code === 1006 && accountCloseCode === 1000)
+                accountCloseCode = 1011;
               resolve();
             }),
           );
@@ -632,7 +640,19 @@ export function createDEntryNativeGateway({
                 })
                 .catch(async (error) => {
                   if (!account || abort.signal.aborted) throw error;
-                  peer.close(4403);
+                  const denied =
+                    error instanceof DataAccessError &&
+                    !(error instanceof DEntryA2WriteFrozenError) &&
+                    (error.code === 'authorization_denied' ||
+                      error.code === 'not_found');
+                  const expired =
+                    error instanceof DataAccessError &&
+                    error.code === 'authentication_required';
+                  if (accountCloseCode === 4403 || denied) peer.close(4403);
+                  else if (accountCloseCode === 4401 || expired)
+                    peer.close(4401);
+                  else if (accountCloseCode === 1012) peer.close(1012);
+                  else peer.close(1011);
                   await browserClosed;
                 })
                 .finally(stop),

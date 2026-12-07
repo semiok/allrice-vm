@@ -347,6 +347,28 @@ type GuestTurnMark = GuestTurnIdentity & {
   atGuestMonoMs: number;
 };
 
+const guestSchedulePhases = [
+  'tool.entry',
+  'occurrence.start',
+  'occurrence.error',
+  'occurrence.rejected',
+  'register.start',
+  'register.end',
+  'guard.deadline',
+  'persist.guard',
+  'native-execute.start',
+  'native-execute.end',
+  'error',
+] as const;
+
+type GuestScheduleMark = {
+  stage: 'guest.schedule_write';
+  phase: (typeof guestSchedulePhases)[number];
+  sessionKey: string;
+  operationKey: string;
+  atGuestMonoMs: number;
+};
+
 type GuestEvent =
   | {
       stage: 'guest.stream_fetch' | 'guest.frame';
@@ -359,7 +381,8 @@ type GuestEvent =
       referenceRequestKey: string;
       atGuestMonoMs: number;
     } & GuestTurnIdentity)
-  | GuestTurnMark;
+  | GuestTurnMark
+  | GuestScheduleMark;
 
 const isTraceKey = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{24}$/u.test(value);
@@ -425,6 +448,15 @@ export function guestEvents(output: string): GuestEvent[] {
           atGuestMonoMs: row.atGuestMonoMs,
           ...readGuestTurnIdentity(row),
         };
+      }
+      if (row.stage === 'guest.schedule_write') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.operationKey) &&
+            guestSchedulePhases.includes(row.phase),
+          'guest-trace-invalid',
+        );
+        return row;
       }
       check(
         'referenceKey' in row &&

@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { addAbortListener } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -224,9 +224,40 @@ type ScheduleBrowserMark =
     }
   | { kind: 'settled'; index: number; read: BrowserScheduleRead };
 
+export type LaneObservation = (
+  stage: string,
+  fields?: Record<string, unknown>,
+) => void;
+
+function clickFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : '';
+  return {
+    failure: failureCode(error),
+    actionability: [
+      ['disabled', 'element is not enabled'],
+      ['detached', 'element was detached'],
+      ['hidden', 'element is not visible'],
+      ['intercepted', 'intercepts pointer events'],
+      ['moving', 'element is not stable'],
+      ['outside-viewport', 'element is outside of the viewport'],
+      ['closed', 'Target page, context or browser has been closed'],
+      ['no-element', 'waiting for locator'],
+    ].flatMap(([code, fragment]) =>
+      message.includes(fragment!) ? [code] : [],
+    ),
+  };
+}
+
 declare global {
   interface Window {
     __bench42Paint: DomState;
+    __bench42TrialButton?: Element;
+    __bench42Action?: {
+      atEpochMs: number;
+      sameNode: boolean;
+      inRoot: boolean;
+    };
+    __bench42ActionListener?: AbortController;
     __bench42ScheduleRead(
       batchId: string,
       mark: ScheduleBrowserMark,
@@ -329,12 +360,19 @@ function watchWire(
   };
   let active: Attempt | undefined;
   const followed = new Map<string, number>();
+  const wireClosures: {
+    session: string;
+    closeCode?: number;
+    atMonoMs: number;
+  }[] = [];
   type Subscription = { root: string; started?: number; confirmed: boolean };
   const sockets = new Map<
     string,
     {
       streams: Map<string, Subscription>;
+      roots: Set<string>;
       epochOffsetMs?: number;
+      closeCode?: number;
       url: URL;
     }
   >();
@@ -354,7 +392,7 @@ function watchWire(
   cdp.on('Network.webSocketCreated', ({ requestId, url: address }) => {
     const url = new URL(address);
     if (url.host === new URL(origin).host && url.pathname === paths.mux)
-      sockets.set(requestId, { streams: new Map(), url });
+      sockets.set(requestId, { streams: new Map(), roots: new Set(), url });
   });
   cdp.on(
     'Network.webSocketWillSendHandshakeRequest',
@@ -365,8 +403,9 @@ function watchWire(
     },
   );
   cdp.on('Network.webSocketFrameSent', ({ requestId, response }) => {
-    const streams = sockets.get(requestId)?.streams;
-    if (!streams) return;
+    const socket = sockets.get(requestId);
+    if (!socket) return;
+    const { streams } = socket;
     const frame = decode(response);
     if (!frame?.streamId) return;
     if (frame.type === 'cancel' || frame.type === 'end')
@@ -376,17 +415,24 @@ function watchWire(
       frame.type === 'open' &&
       frame.endpoint === 'session/follow' &&
       address?.kind === 'session'
-    )
+    ) {
       streams.set(frame.streamId, {
         root: address.sessionId,
         confirmed: false,
       });
+      socket.roots.add(address.sessionId);
+    }
   });
   cdp.on(
     'Network.webSocketFrameReceived',
     ({ requestId, response, timestamp }) => {
       const socket = sockets.get(requestId);
       if (!socket) return;
+      if (response.opcode === 8) {
+        const payload = Buffer.from(response.payloadData, 'base64');
+        if (payload.length >= 2) socket.closeCode = payload.readUInt16BE();
+        return;
+      }
       const { streams, epochOffsetMs } = socket;
       const frame = decode(response);
       if (!frame?.streamId) return;
@@ -475,6 +521,15 @@ function watchWire(
   cdp.on('Network.webSocketClosed', ({ requestId }) => {
     const socket = sockets.get(requestId);
     if (!socket) return;
+    for (const session of socket.roots) {
+      wireClosures.push({
+        session,
+        closeCode: socket.closeCode,
+        atMonoMs: monoMs(),
+      });
+    }
+    if (wireClosures.length > 32)
+      wireClosures.splice(0, wireClosures.length - 32);
     for (const key of socket.streams.keys()) drop(socket.streams, key);
     sockets.delete(requestId);
   });
@@ -579,6 +634,14 @@ function watchWire(
   });
   return {
     ready: (session: string) => (followed.get(session) ?? 0) > 0,
+    evidence(session: string) {
+      return {
+        followed: this.ready(session),
+        closed: wireClosures
+          .filter((entry) => entry.session === session)
+          .map(({ closeCode, atMonoMs }) => ({ closeCode, atMonoMs })),
+      };
+    },
     account(session: string) {
       return [...sockets.values()].find(({ streams }) =>
         [...streams.values()].some(
@@ -961,6 +1024,7 @@ export async function openLane(
         createRoot: boolean,
         evidence: PreparationEvidence,
         delaySeconds?: number,
+        observe?: LaneObservation,
       ) {
         await withBrowserDeadline(
           cancel,
@@ -988,6 +1052,10 @@ export async function openLane(
           name: '发送消息',
           exact: true,
         });
+        const sessionKey = createHash('sha256')
+          .update(bound)
+          .digest('hex')
+          .slice(0, 24);
         const prepared = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
         await withBrowserDeadline(cancel, prepared, async () => {
           await editor.click();
@@ -1001,22 +1069,112 @@ export async function openLane(
             }
             evidence.sendEnabled = await send.isEnabled();
             if (evidence.draftMatches && evidence.sendEnabled) {
-              await send.click({ trial: true });
+              observe?.('trial.start', {
+                sessionKey,
+                ...evidence,
+                ...wire.evidence(bound),
+              });
+              try {
+                await send.click({ trial: true });
+              } catch (error) {
+                observe?.('trial.error', {
+                  sessionKey,
+                  ...clickFailure(error),
+                  ...wire.evidence(bound),
+                });
+                throw error;
+              }
               evidence.draftMatches = (await editor.textContent()) === prompt;
+              observe?.('trial.return', {
+                sessionKey,
+                ...evidence,
+                ...wire.evidence(bound),
+              });
               if (evidence.draftMatches) break;
             }
             await delay(75, undefined, { signal: prepared });
           }
           await send.evaluate(
-            (button, config) => window.__bench42Paint.arm(button, config),
+            (button, config) => {
+              if (config.observe) {
+                window.__bench42TrialButton = button;
+                window.__bench42Action = undefined;
+                window.__bench42ActionListener?.abort();
+                const listener = new AbortController();
+                window.__bench42ActionListener = listener;
+                document.addEventListener(
+                  'click',
+                  (event) => {
+                    const target =
+                      event.target instanceof Element
+                        ? event.target.closest('button')
+                        : null;
+                    if (!event.isTrusted || !target) return;
+                    window.__bench42Action = {
+                      atEpochMs: performance.timeOrigin + performance.now(),
+                      sameNode: target === button,
+                      inRoot:
+                        target
+                          .closest('[data-conversation-session]')
+                          ?.getAttribute('data-conversation-session') ===
+                        config.session,
+                    };
+                  },
+                  { capture: true, signal: listener.signal },
+                );
+              }
+              window.__bench42Paint.arm(button, config);
+            },
             {
               session: bound,
               expected,
+              observe: observe !== undefined,
               ...(delaySeconds !== undefined && { schedule: schedule.title }),
             },
           );
         });
         const attempt = wire.begin(bound, prompt, expected, delaySeconds);
+        const inspect = () =>
+          root
+            .evaluateAll(
+              (roots, { editable, prompt }) => {
+                const root = roots[0];
+                const editor = root?.querySelector(editable);
+                const composer = root?.querySelector('[data-composer-input]');
+                const button = [
+                  ...(root?.querySelectorAll('button') ?? []),
+                ].find(
+                  (node) =>
+                    node === window.__bench42TrialButton ||
+                    node.getAttribute('aria-label') === '发送消息' ||
+                    node.textContent?.trim() === '发送消息',
+                );
+                return {
+                  rootCount: roots.length,
+                  editorPresent: !!editor,
+                  composerPresent: !!composer,
+                  workspaceTrigger:
+                    composer?.getAttribute('aria-haspopup') === 'menu',
+                  composerDisabled:
+                    composer?.getAttribute('aria-disabled') === 'true',
+                  composerPhase: composer?.getAttribute('data-phase'),
+                  composerOpening:
+                    composer?.getAttribute('data-placeholder') ===
+                    '正在打开会话…',
+                  draftMatches: editor?.textContent === prompt,
+                  buttonPresent: !!button,
+                  trialButtonConnected:
+                    window.__bench42TrialButton?.isConnected,
+                  replaced: !!button && button !== window.__bench42TrialButton,
+                  disabled:
+                    button?.disabled ||
+                    button?.getAttribute('aria-disabled') === 'true',
+                  trustedClick: window.__bench42Action,
+                };
+              },
+              { editable, prompt },
+            )
+            .catch(() => ({ pageStateUnavailable: true }));
         let lastPaint: Paint | undefined;
         let paintTurn: number | undefined;
         const snapshot = (): BrowserMarks | undefined => {
@@ -1081,11 +1239,36 @@ export async function openLane(
           session: bound,
           marks,
           snapshot,
-          click: (timeoutMs: number) => send.click({ timeout: timeoutMs }),
+          async click(timeoutMs: number) {
+            if (!observe) return send.click({ timeout: timeoutMs });
+            const before = inspect();
+            observe('click.begin', { sessionKey, ...wire.evidence(bound) });
+            try {
+              await send.click({ timeout: timeoutMs });
+            } catch (error) {
+              observe('click.error', {
+                sessionKey,
+                ...clickFailure(error),
+                before: await before,
+                after: await inspect(),
+                ...wire.evidence(bound),
+              });
+              throw error;
+            }
+            observe('click.return', {
+              sessionKey,
+              before: await before,
+              after: await inspect(),
+              ...wire.evidence(bound),
+            });
+          },
           async end() {
             wire.end();
             await withBrowserDeadline(cancel, AbortSignal.timeout(2_000), () =>
-              page.evaluate(() => window.__bench42Paint.stop()),
+              page.evaluate(() => {
+                window.__bench42ActionListener?.abort();
+                window.__bench42Paint.stop();
+              }),
             ).catch(() => {});
             await closing;
           },

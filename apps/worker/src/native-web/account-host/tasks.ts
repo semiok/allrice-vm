@@ -607,37 +607,39 @@ export function createAccountHostTaskRuntime(
                 ? { request: task.input.request }
                 : task.input,
             );
-          const files = prompt.request.content.filter(
-            (part) => part.type === 'file',
-          );
-          if (files.length) {
-            stage = 'attachment-receipts';
-            const receipts = [
-              ...new Set(files.map(({ receiptId }) => receiptId)),
-            ];
+          const receipts = [
+            ...new Set(
+              prompt.request.content
+                .filter((part) => part.type === 'file')
+                .map(({ receiptId }) => receiptId),
+            ),
+          ];
+          const confirmAttachments = async (active: AbortSignal) => {
             // Native staged receipts are one-use and live-Session scoped. Loss
             // during queueing requires a fresh upload. No prompt was dispatched.
-            let staged = true;
-            let retryable = false;
-            try {
-              // Bound each control request without limiting the native prompt
-              // to one batch of attachments.
-              for (let offset = 0; offset < receipts.length; offset += 32) {
-                staged = z.boolean().parse(
+            for (let offset = 0; offset < receipts.length; offset += 32) {
+              const staged = z
+                .boolean()
+                .parse(
                   await call(
                     entry,
                     'has-attachment-receipts',
-                    {
-                      binding,
-                      receipts: receipts.slice(offset, offset + 32),
-                    },
-                    preparing,
+                    { binding, receipts: receipts.slice(offset, offset + 32) },
+                    active,
                     owner,
                     assertAttached,
                   ),
                 );
-                if (!staged) break;
-              }
+              if (!staged) return false;
+            }
+            return true;
+          };
+          if (receipts.length) {
+            stage = 'attachment-receipts';
+            let staged = true;
+            let retryable = false;
+            try {
+              staged = await confirmAttachments(preparing);
             } catch {
               // The read cannot have offered anything to the native inbox.
               // Preserve the ticket for the existing A4 delayed retry.
@@ -661,6 +663,23 @@ export function createAccountHostTaskRuntime(
               : undefined;
           stage = 'prompt-scope';
           const scopeId = attempt.attemptId;
+          if (
+            entry.modelSyncLive &&
+            accountModelSelectionEnabled(entry.adapter, binding.nativeSessionId)
+          ) {
+            stage = 'prepare-model-sync';
+            z.null().parse(
+              await call(
+                entry,
+                'prepare-model-sync',
+                { binding },
+                preparing,
+                owner,
+                assertAttached,
+              ),
+            );
+            stage = 'prompt-scope';
+          }
           return await withAccountPromptScope(
             owner,
             {
@@ -807,13 +826,19 @@ export function createAccountHostTaskRuntime(
                   await call(
                     entry,
                     'sync-model',
-                    { id: binding.nativeSessionId, selected },
+                    {
+                      id: binding.nativeSessionId,
+                      selected,
+                      ...(entry.modelSyncLive && { binding }),
+                    },
                     active,
                     owner,
                     assertAttached,
                   );
                 }
                 stage = 'inbox-authority';
+                if (receipts.length && !(await confirmAttachments(active)))
+                  throw denied();
                 await readCurrentWorkspaceWriteContext(
                   authority.context,
                   binding.workspaceId,

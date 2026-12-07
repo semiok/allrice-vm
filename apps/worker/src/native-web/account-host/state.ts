@@ -55,6 +55,7 @@ export type Entry = {
   goals?: ReturnType<typeof createAccountGoalRuntime>;
   goalAvailable?: boolean;
   goalExpected?: boolean;
+  modelSyncLive?: boolean;
   retiring?: Promise<void>;
   terminalAdmission?: {
     pending: Map<string, Promise<void>>;
