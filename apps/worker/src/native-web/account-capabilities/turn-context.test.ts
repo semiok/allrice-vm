@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { MessageId } from '@deepseek-ai/dsh-llm/brand';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createGuestTurnContext } from './turn-context.js';
@@ -223,10 +224,15 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
       },
     },
   });
-  const time = {
-    id: randomUUID(),
-    source: { kind: 'time-context', form: 'snapshot' },
-  } as NativeInput;
+  const time: NativeInput = {
+    id: MessageId(randomUUID()),
+    // The shipped time-context plugin extends DSH's source registry at runtime.
+    source: {
+      kind: 'time-context',
+      form: 'snapshot',
+      sections: [{ name: 'time-context', text: 'Current time' }],
+    } as unknown as NativeInput['source'],
+  };
   const message = await claim(f, staged, 1, [time]);
   const selected = f.value.modelRoute!;
   const invocation = (step: number) =>
