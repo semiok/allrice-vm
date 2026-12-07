@@ -256,6 +256,7 @@ export function createGuestTurnContext(input: {
       const rejected =
         !matching &&
         source.kind === 'user' &&
+        'rpcId' in source &&
         source.principal?.kind === 'allrice-d-entry' &&
         'managedTurn' in source.principal &&
         source.principal.managedTurn === 2;
