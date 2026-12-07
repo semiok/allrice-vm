@@ -536,6 +536,7 @@ export {
 } from './employee-file-mention.ts';
 
 export * from './d-entry-account-host.ts';
+export * from './d-entry-account-publication.ts';
 export * from './d-entry-account-cutover.ts';
 export { observeAccountRead } from './d-entry-account-observation.ts';
 export * from './d-entry-account-workbench.ts';

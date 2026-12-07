@@ -1,4 +1,4 @@
-import { AsyncResource } from 'node:async_hooks';
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -38,6 +38,7 @@ import {
   accountStatusSchema,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
+  type DEntryAccountHostKey,
   type RequestContext,
   type BrandMediaAiTicket,
   type BrandMediaWorkspaceBootstrapInput,
@@ -45,6 +46,11 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import {
+  accountDirectoryPublicationSources,
+  accountPublicationHeader,
+  accountPublicationKindHeader,
+  accountPublicationPeerHeader,
+  DEntryAccountPublicationSchema,
   authenticateSession,
   BrandContentError,
   ArtifactReviewError,
@@ -57,7 +63,10 @@ import {
   DEntryAccountHostFenceError,
   DEntryAccountHostLeaseBusy,
   observeAccountRead,
+  publishDEntryAccountOutput,
   publishDEntryBrandMediaLoginReceipt,
+  type DEntryAccountPublication,
+  type DEntryAccountPublicationSource,
   ReferenceRuntimeError,
 } from '@allrice/database';
 import {
@@ -98,6 +107,80 @@ import {
 } from '../native-web/attachment-diagnostics.js';
 
 const prefix = '/internal/d-entry/account/';
+type PublicationOwner = Readonly<{ host: DEntryAccountHostKey; jobId: string }>;
+type CapturedPublication = {
+  owner?: PublicationOwner;
+  selection?: DEntryAccountPublicationSource;
+  sources: DEntryAccountPublicationSource[];
+  mutable?: true;
+};
+const publicationCapture = new AsyncLocalStorage<CapturedPublication>();
+
+/** Comes from the carrier that the document verified, never a lookup of
+ * whichever generation happens to own the VM when the reply is sent. */
+export function captureDEntryAccountPublicationOwner(
+  owner: PublicationOwner,
+  selection: DEntryAccountPublicationSource,
+) {
+  const capture = publicationCapture.getStore();
+  if (!capture) return;
+  capture.owner = owner;
+  capture.selection = selection;
+}
+
+export function captureDEntryAccountPublicationSource(
+  source: () => DEntryAccountPublicationSource,
+) {
+  publicationCapture.getStore()?.sources.push(source());
+}
+
+export function requireDEntryAccountMutablePublication() {
+  const capture = publicationCapture.getStore();
+  if (capture) capture.mutable = true;
+}
+
+function browserPublication(
+  context: RequestContext,
+  accountId: string | undefined,
+  portalExpiresAt: number | undefined,
+  sources: DEntryAccountPublicationSource[],
+  owner?: PublicationOwner,
+  accountKind?: DEntryAccountPublication['accountKind'],
+): DEntryAccountPublication {
+  if (
+    context.actor.type !== 'user' ||
+    !context.sessionId ||
+    !context.workspaceId ||
+    (accountId &&
+      (!owner ||
+        owner.host.personId !== context.actor.id ||
+        owner.host.organizationId !== context.organizationId))
+  )
+    throw denied();
+  const host = owner?.host;
+  return DEntryAccountPublicationSchema.parse({
+    organizationId: context.organizationId,
+    personId: context.actor.id,
+    workspaceId: context.workspaceId,
+    loginSessionId: context.sessionId,
+    ...(accountKind && { accountKind }),
+    ...(portalExpiresAt !== undefined && { portalExpiresAt }),
+    ...(accountId &&
+      host &&
+      owner && {
+        owner: {
+          accountId,
+          vmId: host.vmId,
+          instanceId: host.instanceId,
+          generation: host.generation,
+          leaseEpoch: host.leaseEpoch,
+          jobId: owner.jobId,
+        },
+      }),
+    sources,
+  });
+}
+
 const sessionListResult =
   SESSION_REMOTE.methods['session/list'].result.create();
 
@@ -356,7 +439,9 @@ export interface DEntryAccountDocument {
       assertObserved?: () => void,
       caller?: AbortSignal,
       publish?: (write: () => void) => Promise<void>,
+      sources?: DEntryAccountPublicationSource[],
     ): Promise<void>;
+    readonly publication?: true;
     publish(directory: DEntryAccountDirectory): Promise<void>;
   }): Promise<void>;
 }
@@ -431,6 +516,10 @@ function json(
 ) {
   const body = JSON.stringify(value);
   assertLive?.();
+  writeJson(response, body, status);
+}
+
+function writeJson(response: ServerResponse, body: string, status: number) {
   response.writeHead(status, {
     'content-type': 'application/json',
     'cache-control': 'private, no-store',
@@ -524,13 +613,20 @@ async function* attachmentBody(request: IncomingMessage, signal: AbortSignal) {
 
 export function createDEntryAccountWorkbenchHandlers(
   lifetime: AbortSignal,
-  dependencies = {
+  dependencies: {
+    owner: () => DEntryAccountWorkbenchOwner | undefined;
+    authenticate: typeof authenticateSession;
+    assertOpen: (signal?: AbortSignal) => Promise<void>;
+    publishAccount?: typeof publishDEntryAccountOutput;
+  } = {
     owner: () => activeOwner,
     authenticate: authenticateSession,
     assertOpen: (signal?: AbortSignal) =>
       assertDEntryCutoverOpen('account', signal),
   },
 ) {
+  const publishAccount =
+    dependencies.publishAccount ?? publishDEntryAccountOutput;
   const closing = new AbortController();
   const service = AbortSignal.any([closing.signal, lifetime]);
   const pending = new Set<Promise<unknown>>();
@@ -756,6 +852,74 @@ export function createDEntryAccountWorkbenchHandlers(
       signal.throwIfAborted();
       if (stopping) throw unavailable();
       const token = dEntryBearer(request);
+      const capture = publicationCapture.getStore()!;
+      // Existing private Worker consumers still receive their native shapes.
+      // Only a production carrier or a Web request for a browser receipt
+      // activates this cross-process publication contract.
+      const requestedPublication =
+        request.headers[accountPublicationHeader] === '1' ||
+        dependencies.authenticate === authenticateSession;
+      async function publishBody(
+        login: RequestContext,
+        accountId: string | undefined,
+        delivery: AbortSignal,
+        write: () => void,
+        sources: DEntryAccountPublicationSource[] | undefined = undefined,
+        bodySources?: DEntryAccountPublicationSource[],
+      ) {
+        if (!capture.owner && !requestedPublication) {
+          write();
+          return;
+        }
+        if (capture.mutable) throw denied();
+        const selected = capture.selection ? [capture.selection] : [];
+        const proof = browserPublication(
+          login,
+          accountId,
+          portalExpiresAt,
+          sources ?? (capture.sources.length ? capture.sources : selected),
+          capture.owner,
+        );
+        const wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
+        await publishAccount(
+          bodySources
+            ? { ...proof, sources: [...proof.sources, ...bodySources] }
+            : proof,
+          token,
+          delivery,
+          () => {
+            if (response.destroyed || response.writableEnded)
+              throw accountWorkbenchClientDisconnected;
+            response.setHeader(accountPublicationHeader, wire);
+            write();
+          },
+        );
+      }
+      async function publishJson(
+        login: RequestContext,
+        accountId: string | undefined,
+        delivery: AbortSignal,
+        value: unknown,
+        options: {
+          status?: number;
+          sources?: DEntryAccountPublicationSource[];
+          bodySources?: DEntryAccountPublicationSource[];
+          assertLive?: () => void;
+        } = {},
+      ) {
+        const body = JSON.stringify(value);
+        await publishBody(
+          login,
+          accountId,
+          delivery,
+          () => {
+            options.assertLive?.();
+            writeJson(response, body, options.status ?? 200);
+          },
+          options.sources,
+          options.bodySources,
+        );
+      }
       const brandMedia =
         operation === 'brand-media-bootstrap'
           ? inputs[operation].parse(
@@ -869,7 +1033,7 @@ export function createDEntryAccountWorkbenchHandlers(
           );
           await current(active);
           logAccountAttachment(attachmentRequestId, 'worker-http', 200);
-          json(response, receipt);
+          await publishJson(login, accountId, active, receipt);
         } finally {
           active.removeEventListener('abort', cancelBody);
         }
@@ -942,7 +1106,9 @@ export function createDEntryAccountWorkbenchHandlers(
           value.selection.workspaceId !== fields.workspaceId
         )
           throw denied();
-        json(response, value);
+        await publishJson(login, undefined, signal, value, {
+          sources: value.state === 'created' ? [value.selection] : [],
+        });
         return true;
       }
       if (operation === 'prepare') {
@@ -964,7 +1130,9 @@ export function createDEntryAccountWorkbenchHandlers(
           fields.selection.workspaceId,
           signal,
         );
-        json(response, value);
+        await publishJson(login, undefined, signal, value, {
+          sources: [fields.selection],
+        });
         return true;
       }
       if (operation === 'bootstrap') {
@@ -982,7 +1150,10 @@ export function createDEntryAccountWorkbenchHandlers(
             await owner.prepare(login, fields, signal),
           );
           if (value.state !== 'ready') {
-            json(response, value, 202);
+            await publishJson(login, undefined, signal, value, {
+              status: 202,
+              sources: [selection],
+            });
             return true;
           }
         }
@@ -1019,7 +1190,10 @@ export function createDEntryAccountWorkbenchHandlers(
             current.actor.id,
             value.vmId,
           );
-          json(response, value);
+          await publishJson(current, value.accountId, signal, value, {
+            sources: [],
+            bodySources: accountDirectoryPublicationSources(value.directory),
+          });
           return true;
         } catch (error) {
           if (!owner.prepare || !accountNeedsPreparation(error)) throw error;
@@ -1035,8 +1209,22 @@ export function createDEntryAccountWorkbenchHandlers(
               throw error;
             // The previous generation lost the document while a replacement
             // became ready. Let the next navigation acquire the current one.
-            json(response, { state: 'preparing' }, 202);
-          } else json(response, next, 202);
+            await publishJson(
+              login,
+              undefined,
+              signal,
+              { state: 'preparing' },
+              {
+                status: 202,
+                sources: [selection],
+              },
+            );
+          } else {
+            await publishJson(login, undefined, signal, next, {
+              status: 202,
+              sources: [selection],
+            });
+          }
           return true;
         }
       }
@@ -1150,10 +1338,14 @@ export function createDEntryAccountWorkbenchHandlers(
         const result = directory(await document.directory(login, active));
         await current(active);
         active.throwIfAborted();
-        json(response, result);
+        await publishJson(login, accountId, active, result, {
+          sources: [],
+          bodySources: accountDirectoryPublicationSources(result),
+        });
       } else if (operation === 'delegation') {
         const input = inputs.delegation.parse(body);
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
+        if (requestedPublication && capture.owner) throw denied();
         if ('id' in input) {
           if (!document.delegationStatus) throw unavailable();
           const status = DEntryDelegationStatusSchema.parse(
@@ -1291,15 +1483,20 @@ export function createDEntryAccountWorkbenchHandlers(
             await awaitAccountAuthorityRead(focus.signal, () =>
               authorize(focus.signal),
             );
-            json(
-              response,
+            await publishJson(
+              login,
+              accountId,
+              focus.signal,
               { threadId: result.threadId, directory: selected },
-              200,
-              () => {
-                if (response.destroyed)
-                  throw accountWorkbenchClientDisconnected;
-                focus.assert();
-                commitSelection();
+              {
+                sources: [],
+                bodySources: accountDirectoryPublicationSources(selected),
+                assertLive: () => {
+                  if (response.destroyed)
+                    throw accountWorkbenchClientDisconnected;
+                  focus.assert();
+                  commitSelection();
+                },
               },
             );
           },
@@ -1353,7 +1550,51 @@ export function createDEntryAccountWorkbenchHandlers(
               .end(body, guard ? release : undefined);
             writing = Boolean(guard);
           };
-          if (guard && 'publish' in guard) await guard.publish(write, active);
+          if (guard && capture.owner) {
+            // These responses rely on a mutable Team or preview proof local
+            // to the producer. Their existing guard cannot cover a Web send.
+            throw denied();
+          }
+          if (capture.owner) {
+            if (rpc.endpoint === 'session/list' && reply.ok) {
+              if (contentType !== 'application/json') throw unavailable();
+              const frame = serverResponseSchema.parse(
+                JSON.parse(bytes.toString('utf8')),
+              );
+              if (frame.result.ok) {
+                const list = sessionListResult.parse(frame.result.value);
+                const roots = await document.directory(checked, active);
+                const allowed = new Set(
+                  roots.roots.map((root) => root.nativeSessionId),
+                );
+                const body = Buffer.from(
+                  JSON.stringify({
+                    ...frame,
+                    result: {
+                      ok: true,
+                      value: {
+                        items: list.items.filter(
+                          (item) =>
+                            allowed.has(item.sessionId) &&
+                            item.origin !== 'subagent',
+                        ),
+                      },
+                    },
+                  }),
+                );
+                await publishBody(
+                  checked,
+                  accountId,
+                  active,
+                  () => write(body),
+                  roots.roots,
+                );
+                return true;
+              }
+            }
+            await publishBody(checked, accountId, active, () => write());
+          } else if (guard && 'publish' in guard)
+            await guard.publish(write, active);
           else {
             const verify = guard && (() => guard.verify(active));
             const catalog = rpc.endpoint === 'session/list' && reply.ok;
@@ -1394,12 +1635,14 @@ export function createDEntryAccountWorkbenchHandlers(
         const bytes = await document.bundle(input, active);
         await current(active);
         active.throwIfAborted();
-        response
-          .writeHead(200, {
-            'content-type': 'application/javascript',
-            'cache-control': 'private, no-store',
-          })
-          .end(Buffer.from(bytes));
+        await publishBody(login, accountId, active, () =>
+          response
+            .writeHead(200, {
+              'content-type': 'application/javascript',
+              'cache-control': 'private, no-store',
+            })
+            .end(Buffer.from(bytes)),
+        );
       }
     } catch (error) {
       let failure: unknown = error;
@@ -1521,6 +1764,15 @@ export function createDEntryAccountWorkbenchHandlers(
           brandMedia: z.literal('1').optional(),
         })
         .parse(Object.fromEntries(query));
+      const publicationPeer = UuidSchema.optional().parse(
+        request.headers[accountPublicationPeerHeader],
+      );
+      if (dependencies.authenticate === authenticateSession && !publicationPeer)
+        throw denied();
+      const accountKind =
+        DEntryAccountPublicationSchema.shape.accountKind.parse(
+          request.headers[accountPublicationKindHeader],
+        );
       const brandMediaConnectionId = scope.brandMedia && randomUUID();
       const portalExpiresAt = z
         .string()
@@ -1554,7 +1806,13 @@ export function createDEntryAccountWorkbenchHandlers(
         peers.has(scope.accountId)
       )
         throw denied();
-      const initial = await current(active, { observe: true });
+      const captured: CapturedPublication = { sources: [] };
+      const initial = await publicationCapture.run(captured, () =>
+        awaitAccountAuthorityRead(active, () =>
+          admission!.current(active, { observe: true }),
+        ),
+      );
+      if (publicationPeer && !captured.owner) throw unavailable();
       // The check above has yielded. Re-test at the synchronous upgrade edge.
       if (peers.has(scope.accountId)) throw denied();
       const admitted = document;
@@ -1685,18 +1943,64 @@ export function createDEntryAccountWorkbenchHandlers(
           ws.send(value, (error) => (error ? reject(error) : resolve())),
         );
       }
+      async function publishFrame(
+        frame: string,
+        delivery: AbortSignal,
+        sources: DEntryAccountPublicationSource[],
+      ) {
+        const proof = browserPublication(
+          initial,
+          scope.accountId,
+          portalExpiresAt,
+          sources,
+          captured.owner,
+          accountKind,
+        );
+        const wrapped = JSON.stringify({ peer: publicationPeer, proof, frame });
+        let sent: Promise<void> | undefined;
+        try {
+          await publishAccount(proof, token, delivery, () => {
+            if (
+              dependencies.owner() !== owner ||
+              peers.get(scope.accountId) !== ws ||
+              ws.readyState !== WebSocket.OPEN
+            )
+              throw unavailable();
+            sent = send(wrapped);
+            void sent.catch(() => {});
+          });
+          await sent;
+        } catch (error) {
+          // A rejected or uncertain send terminates this delivery. Do not
+          // silently drop a terminal or retry a frame with a new proof.
+          if (!delivery.aborted && ws.readyState === WebSocket.OPEN) {
+            const status = dEntryHttpProblem(error).status;
+            ws.close(status === 401 ? 4401 : status < 500 ? 4403 : 1011);
+            stop.abort(error);
+          }
+          throw error;
+        }
+      }
       async function publish(value: DEntryAccountDirectory) {
-        const login = await current(active, { observe: true });
+        const login = publicationPeer
+          ? initial
+          : await current(active, { observe: true });
         const directory = accountDirectorySchema.parse(value);
         assertDirectory(directory, scope, login.actor.id, admitted.vmId);
-        await send(
+        const frame =
           accountFramePrefix +
-            JSON.stringify({
-              type: 'directory',
-              directory,
-              ...(brandMediaConnectionId && { brandMediaConnectionId }),
-            }),
-        );
+          JSON.stringify({
+            type: 'directory',
+            directory,
+            ...(brandMediaConnectionId && { brandMediaConnectionId }),
+          });
+        if (publicationPeer)
+          await publishFrame(
+            frame,
+            active,
+            accountDirectoryPublicationSources(directory),
+          );
+        else await send(frame);
       }
       const incoming = (async function* () {
         for await (const [data, binary] of stream) {
@@ -1718,11 +2022,17 @@ export function createDEntryAccountWorkbenchHandlers(
           current: currentOrClose,
           incoming,
           publish,
-          async send(frame, assertObserved, caller, publish) {
+          ...(publicationPeer && { publication: true as const }),
+          async send(frame, assertObserved, caller, publish, sources) {
             using deliveryLink = caller
               ? createLinkedAbortSignal([active, caller])
               : undefined;
             const delivery = deliveryLink?.signal ?? active;
+            if (publicationPeer) {
+              if (!sources || publish || assertObserved) throw denied();
+              await publishFrame(frame, delivery, sources);
+              return;
+            }
             if (!assertObserved)
               await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
@@ -1781,7 +2091,12 @@ export function createDEntryAccountWorkbenchHandlers(
       request: IncomingMessage,
       response: ServerResponse,
       stopping = false,
-    ) => track(handle(request, response, stopping)),
+    ) =>
+      track(
+        publicationCapture.run({ sources: [] }, () =>
+          handle(request, response, stopping),
+        ),
+      ),
     matches,
     upgrade: (
       request: IncomingMessage,

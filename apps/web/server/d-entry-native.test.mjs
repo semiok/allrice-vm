@@ -1,11 +1,13 @@
 /* global Response */
 import { Buffer } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
   accountPortalDeadlineHeader,
 } from '@allrice/contracts';
+import { accountPublicationPeerHeader } from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
@@ -38,6 +40,10 @@ async function fixture(connect) {
     port: server.address().port,
     probe,
     connect,
+    publishAccount: async (_proof, _token, signal, write) => {
+      signal.throwIfAborted();
+      write();
+    },
   });
   const next = vi.fn((_request, socket) => socket.destroy());
   server.on('upgrade', next);
@@ -248,7 +254,30 @@ it.for([
     const joined = once(worker, 'connection');
     const muxQuery = new URLSearchParams(query);
     if (brandMedia) muxQuery.set('brandMedia', '1');
-    worker.once('connection', (ws) => ws.send('initial authority frame'));
+    const wrap = (request, frame) =>
+      JSON.stringify({
+        peer: request.headers[accountPublicationPeerHeader],
+        proof: {
+          personId: f.worker.identity.personId,
+          organizationId: query.get('organizationId'),
+          workspaceId: query.get('workspaceId'),
+          loginSessionId: randomUUID(),
+          ...(signedDeadline && { portalExpiresAt: Number(signedDeadline) }),
+          owner: {
+            accountId: query.get('accountId'),
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+            jobId: 'fixture-account-job',
+          },
+          sources: [],
+        },
+        frame,
+      });
+    worker.once('connection', (ws, request) =>
+      ws.send(wrap(request, 'initial authority frame')),
+    );
     const browser = new WebSocket(
       f.origin.replace('http:', 'ws:') +
         '/api/v1/d-entry/account-mux?' +
@@ -312,10 +341,10 @@ it.for([
       });
     });
     const firstReply = backpressured ? undefined : once(browser, 'message');
-    peer.send('native reply frame');
+    peer.send(wrap(request, 'native reply frame'));
     if (backpressured) {
       await held.promise;
-      peer.send('queued private frame');
+      peer.send(wrap(request, 'queued private frame'));
       if (announce) {
         const seen = deferred();
         const revocation = 'allrice-account-v1 {"type":"revoked"}';

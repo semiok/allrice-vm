@@ -1,0 +1,358 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  hasDEntryPersonRelease,
+  type DEntryAccountDirectory,
+  UuidSchema,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { z } from 'zod';
+import { getDatabase } from './core/client.ts';
+import { DataAccessError } from './data.ts';
+import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
+import {
+  assertDEntryAccountHostReader,
+  withDEntryAccountReadPublication,
+} from './d-entry-account-host.ts';
+import {
+  lockDEntryAccountModelSelection,
+  readDEntryAccountModelPool,
+  readDEntryAccountModelSelection,
+} from './d-entry-account-model-selection.ts';
+import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { hashOpaqueToken } from './identity.ts';
+import { isPlatformAdmin } from './platform-authority.ts';
+
+export const accountPublicationHeader = 'x-allrice-account-publication';
+export const accountPublicationPeerHeader =
+  'x-allrice-account-publication-peer';
+export const accountPublicationKindHeader = 'x-allrice-account-kind';
+
+const modelRouteSchema = z.object({
+  connectionId: UuidSchema,
+  provider: z.enum(['openai-codex', 'openai']),
+  model: z.string().min(1),
+  efforts: z.array(z.string()).min(1),
+});
+
+const sourceSchema = z.object({
+  employeeInstanceId: UuidSchema,
+  employeeVersionId: UuidSchema.optional(),
+  employeeRevision: z.int().nonnegative().optional(),
+  threadId: UuidSchema.optional(),
+  nativeSessionId: z.string().min(1).optional(),
+  nativeWorkspaceId: z.string().min(1).optional(),
+  modelSelectionRevision: z.int().nonnegative().nullable().optional(),
+  modelRoutes: z.array(modelRouteSchema).optional(),
+});
+
+export const DEntryAccountPublicationSchema = z.strictObject({
+  organizationId: UuidSchema,
+  personId: UuidSchema,
+  workspaceId: UuidSchema,
+  loginSessionId: UuidSchema,
+  accountKind: z.enum(['employee', 'platform_admin']).optional(),
+  portalExpiresAt: z.int().positive().optional(),
+  owner: z
+    .strictObject({
+      accountId: UuidSchema,
+      vmId: UuidSchema,
+      instanceId: UuidSchema,
+      leaseEpoch: z.int().nonnegative(),
+      generation: UuidSchema,
+      jobId: z.string().min(1),
+    })
+    .optional(),
+  sources: z.array(sourceSchema),
+});
+
+export type DEntryAccountPublication = Readonly<
+  z.infer<typeof DEntryAccountPublicationSchema>
+>;
+export type DEntryAccountPublicationSource = Readonly<
+  z.infer<typeof sourceSchema>
+>;
+
+export function accountDirectoryPublicationSources(
+  directory: Pick<DEntryAccountDirectory, 'roots' | 'workspace'>,
+): DEntryAccountPublicationSource[] {
+  const roots = new Map(directory.roots.map((root) => [root.threadId, root]));
+  const assignments = new Map(
+    directory.workspace.employees.map((employee) => [
+      employee.id,
+      employee.instanceId,
+    ]),
+  );
+  return [
+    ...directory.workspace.employees.map((employee) => ({
+      employeeInstanceId: employee.instanceId,
+      employeeVersionId: employee.currentVersion.id,
+    })),
+    ...directory.roots.map((root) => ({
+      employeeInstanceId: root.employeeInstanceId,
+      threadId: root.threadId,
+      nativeSessionId: root.nativeSessionId,
+      nativeWorkspaceId: root.nativeWorkspaceId,
+    })),
+    ...directory.workspace.sessions
+      .filter(({ id }) => !roots.has(id))
+      .map((session) => {
+        const employeeInstanceId =
+          session.employeeInstanceId ??
+          assignments.get(session.employeeAssignmentId);
+        if (!employeeInstanceId) return deny();
+        return { employeeInstanceId, threadId: session.id };
+      }),
+  ];
+}
+
+function deny(): never {
+  throw new DataAccessError('authorization_denied');
+}
+
+function monotonicPortalDeadline(expiresAt?: number) {
+  return expiresAt === undefined
+    ? Infinity
+    : performance.now() + (expiresAt - Date.now());
+}
+
+async function lockBrowser(
+  tx: TransactionSql,
+  scope: DEntryAccountPublication,
+  token: string,
+) {
+  const started = performance.now();
+  const { organizationId, workspaceId, personId, loginSessionId } = scope;
+  // Lock in the content-principal writer order. Each CTE depends on its
+  // predecessor, including the stable tenant/workspace/user parents.
+  const [login] = await tx<{ remaining: number }[]>`
+    with organization as materialized (
+      select id from allrice_organizations where id=${organizationId} and archived_at is null for share
+    ), workspace as materialized (
+      select w.id from organization o join allrice_workspaces w on w.organization_id=o.id
+      where w.id=${workspaceId} and w.archived_at is null for share of w
+    ), person as materialized (
+      select u.id from workspace cross join allrice_users u
+      where u.id=${personId} and u.status='active' for share of u
+    ), login as materialized (
+      select s.expires_at from person u join allrice_sessions s on s.user_id=u.id
+      where s.id=${loginSessionId} and s.token_hash=${hashOpaqueToken(token)}
+        and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
+    ), member as materialized (
+      select m.id from login cross join allrice_memberships m
+      where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
+        and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=${workspaceId})
+      order by m.id limit 1 for share of m
+    )
+    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining
+    from login cross join member`;
+  if (!login || !Number.isFinite(login.remaining)) return deny();
+  if (scope.accountKind) {
+    const admin = await isPlatformAdmin(
+      { actor: { type: 'user', id: personId } },
+      tx,
+    );
+    if (admin !== (scope.accountKind === 'platform_admin')) return deny();
+  }
+  return started + login.remaining;
+}
+
+async function lockSources(
+  tx: TransactionSql,
+  scope: DEntryAccountPublication,
+) {
+  const { organizationId, workspaceId, personId, sources, owner } = scope;
+  if (!sources.length) return;
+  const ids = [
+    ...new Set(sources.map((source) => source.employeeInstanceId)),
+  ].sort();
+  const employees = await tx<
+    { id: string; revision: number; version_id: string }[]
+  >`select i.id,i.revision,a.employee_version_id as version_id
+    from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id and a.user_id=i.owner_id and a.active
+    join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
+      and e.workspace_id=a.workspace_id and e.status='active'
+    where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
+      and i.workspace_id=${workspaceId} and i.owner_id=${personId} and i.archived_at is null
+    order by i.id for share of i,a,e`;
+  const current = new Map(employees.map((employee) => [employee.id, employee]));
+  for (const source of sources) {
+    const employee = current.get(source.employeeInstanceId);
+    if (
+      !employee ||
+      (source.employeeVersionId !== undefined &&
+        source.employeeVersionId !== employee.version_id) ||
+      (source.employeeRevision !== undefined &&
+        source.employeeRevision !== employee.revision)
+    )
+      return deny();
+  }
+  // An absent deployment is allowed for a tenant employee. Its first write
+  // upserts the employee above. Existing deployments have their own lock.
+  const deployments = await tx<{ active: boolean }[]>`
+    select d.active from allrice_platform_employee_tenant_assignments d
+    join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
+      and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
+    join allrice_employee_instances i on i.assignment_id=a.id
+    where i.id=any(${ids}::uuid[]) order by d.id for share of d`;
+  if (deployments.some(({ active }) => !active)) return deny();
+  const threads = sources.filter((source) => source.threadId !== undefined);
+  if (!threads.length) return;
+  const threadIds = [
+    ...new Set(threads.map((source) => source.threadId!)),
+  ].sort();
+  const rows = await tx<{ id: string; employee_instance_id: string }[]>`
+    select id,employee_instance_id from allrice_chat_sessions
+    where id=any(${threadIds}::uuid[]) and organization_id=${organizationId}
+      and workspace_id=${workspaceId} and owner_id=${personId} and archived_at is null
+      and visibility='private' and execution_generation='4.0'
+    order by id for share`;
+  const bindings = new Map(
+    rows.map((row) => [row.id, row.employee_instance_id]),
+  );
+  if (
+    threads.some(
+      (source) => bindings.get(source.threadId!) !== source.employeeInstanceId,
+    )
+  )
+    return deny();
+  const roots = threads.filter(
+    (source) => source.nativeSessionId !== undefined,
+  );
+  if (!roots.length) return;
+  if (!owner) return deny();
+  const native = await tx<
+    {
+      thread_id: string;
+      employee_instance_id: string;
+      native_session_id: string;
+      native_workspace_id: string;
+    }[]
+  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id
+    from allrice_d_entry_employee_sessions
+    where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${owner.vmId}
+      and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
+      and parent_native_session_id is null order by thread_id for share`;
+  const byThread = new Map(native.map((row) => [row.thread_id, row]));
+  if (
+    roots.some((root) => {
+      const row = byThread.get(root.threadId!);
+      return (
+        row?.native_session_id !== root.nativeSessionId ||
+        row?.employee_instance_id !== root.employeeInstanceId ||
+        (root.nativeWorkspaceId !== undefined &&
+          row?.native_workspace_id !== root.nativeWorkspaceId)
+      );
+    })
+  )
+    return deny();
+  for (const source of roots) {
+    const target = {
+      organizationId,
+      workspaceId,
+      personId,
+      employeeInstanceId: source.employeeInstanceId,
+      threadId: source.threadId!,
+    };
+    if (source.modelSelectionRevision !== undefined) {
+      // Serialize absence with the picker writer's first insert.
+      await lockDEntryAccountModelSelection(tx, source);
+      const selection = await readDEntryAccountModelSelection(target, tx, true);
+      if ((selection?.revision ?? null) !== source.modelSelectionRevision)
+        return deny();
+    }
+    if (!source.modelRoutes?.length) continue;
+    // The actual model policies can change without editing the picker.
+    const pool = await readDEntryAccountModelPool(
+      target,
+      tx,
+      true,
+      source.modelRoutes.some(({ provider }) => provider === 'openai'),
+    );
+    for (const route of source.modelRoutes)
+      if (
+        !pool.some(
+          (current) =>
+            current.connectionId === route.connectionId &&
+            current.provider === route.provider &&
+            current.model === route.model &&
+            route.efforts.every((effort) =>
+              current.efforts.some((value) => value === effort),
+            ),
+        )
+      )
+        return deny();
+  }
+}
+
+/** The callback enqueues bytes synchronously. Waiting for a socket or a
+ * downstream caller belongs outside this transaction. */
+export async function publishDEntryAccountOutput(
+  input: DEntryAccountPublication,
+  token: string,
+  signal: AbortSignal,
+  enqueue: () => void,
+  sql = getDatabase(),
+) {
+  const scope = DEntryAccountPublicationSchema.parse(input);
+  const portal = monotonicPortalDeadline(scope.portalExpiresAt);
+  await withDEntryAccountReadPublication(
+    sql,
+    signal,
+    async (tx, publication) => {
+      const { organizationId, personId, owner } = scope;
+      if (owner)
+        await assertDEntryAccountHostReader(
+          tx,
+          {
+            organizationId,
+            personId,
+            vmId: owner.vmId,
+            instanceId: owner.instanceId,
+            generation: owner.generation,
+            leaseEpoch: owner.leaseEpoch,
+          },
+          owner.jobId,
+          publication.signal,
+        );
+      else
+        await assertDEntryCutoverAdmission(tx, 'account', publication.signal);
+      const login = await lockBrowser(tx, scope, token);
+      if (
+        !hasDEntryPersonRelease(
+          await readDEntryReleasePolicy(tx, true, publication.signal),
+          scope,
+        )
+      )
+        return deny();
+      await lockSources(tx, scope);
+      publication.publish(() => {
+        if (performance.now() >= Math.min(login, portal)) return deny();
+        enqueue();
+      });
+    },
+  );
+}
+
+type HttpPublication = { scope?: DEntryAccountPublication };
+const webScopeKey = Symbol.for('allrice.account-http-publication');
+const processScope = globalThis as typeof globalThis & {
+  [webScopeKey]?: AsyncLocalStorage<HttpPublication>;
+};
+// Next's route bundle and the custom HTTP server share the same Node request.
+const webScope = (processScope[webScopeKey] ??=
+  new AsyncLocalStorage<HttpPublication>());
+export function withDEntryAccountHttpPublication<T>(
+  run: (current: () => DEntryAccountPublication | undefined) => T,
+): T {
+  const custody: HttpPublication = {};
+  return webScope.run(custody, () => run(() => custody.scope));
+}
+
+export function bindDEntryAccountHttpPublication(
+  scope: DEntryAccountPublication,
+) {
+  const custody = webScope.getStore();
+  if (custody) custody.scope = DEntryAccountPublicationSchema.parse(scope);
+}

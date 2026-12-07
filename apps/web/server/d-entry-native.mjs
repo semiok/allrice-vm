@@ -1,6 +1,6 @@
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
@@ -19,6 +19,12 @@ import {
   DEntryNativeOwnerRequestSchema,
   UuidSchema,
 } from '@allrice/contracts';
+import {
+  accountPublicationKindHeader,
+  accountPublicationPeerHeader,
+  DEntryAccountPublicationSchema,
+  publishDEntryAccountOutput,
+} from '@allrice/database';
 import { createPendingWork } from './pending-work.mjs';
 
 const accountRevocation = Buffer.from(
@@ -32,6 +38,7 @@ const isAccountRevocation = (message, binary) =>
 export function createDEntryNativeGateway({
   port,
   probe = fetch,
+  publishAccount = publishDEntryAccountOutput,
   connect = (url, options) => new WebSocket(url, options),
 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -112,6 +119,7 @@ export function createDEntryNativeGateway({
               }
             : undefined;
           const brandMedia = account && selectors.brandMedia === '1';
+          const publicationPeer = account ? randomUUID() : undefined;
           if (
             account &&
             (Object.keys(selectors).length !== (brandMedia ? 4 : 3) ||
@@ -231,10 +239,21 @@ export function createDEntryNativeGateway({
           if (brandMedia) target.searchParams.set('brandMedia', '1');
           const portalDeadline =
             account && response.headers.get(accountPortalDeadlineHeader);
+          const accountKind = account
+            ? DEntryAccountPublicationSchema.shape.accountKind.parse(
+                response.headers.get(accountPublicationKindHeader) ?? undefined,
+              )
+            : undefined;
           abort.signal.throwIfAborted();
           worker = connect(target, {
             headers: {
               authorization: `Bearer ${token}`,
+              ...(publicationPeer && {
+                [accountPublicationPeerHeader]: publicationPeer,
+              }),
+              ...(accountKind && {
+                [accountPublicationKindHeader]: accountKind,
+              }),
               ...(portalDeadline && {
                 [accountPortalDeadlineHeader]: portalDeadline,
               }),
@@ -412,11 +431,49 @@ export function createDEntryNativeGateway({
                   continue;
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');
                 abort.signal.throwIfAborted();
-                await new Promise((resolve, reject) =>
-                  to.send(message, { binary: false }, (error) =>
-                    error ? reject(error) : resolve(),
-                  ),
+                const send = (value) =>
+                  new Promise((resolve, reject) =>
+                    to.send(value, { binary: false }, (error) =>
+                      error ? reject(error) : resolve(),
+                    ),
+                  );
+                if (
+                  to !== peer ||
+                  !account ||
+                  isAccountRevocation(message, binary)
+                ) {
+                  await send(message);
+                  continue;
+                }
+                const delivered = JSON.parse(message.toString());
+                const proof = DEntryAccountPublicationSchema.parse(
+                  delivered.proof,
                 );
+                if (
+                  delivered.peer !== publicationPeer ||
+                  typeof delivered.frame !== 'string' ||
+                  proof.owner?.accountId !== accountSelectors.accountId ||
+                  proof.organizationId !== accountSelectors.organizationId ||
+                  proof.workspaceId !== accountSelectors.workspaceId ||
+                  proof.accountKind !== accountKind ||
+                  (portalDeadline || undefined) !==
+                    (proof.portalExpiresAt === undefined
+                      ? undefined
+                      : String(proof.portalExpiresAt))
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                let sent;
+                await publishAccount(proof, token, abort.signal, () => {
+                  abort.signal.throwIfAborted();
+                  if (
+                    peer.readyState !== WebSocket.OPEN ||
+                    accountCloseCode !== 1000
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                  sent = send(delivered.frame);
+                  void sent.catch(() => {});
+                });
+                await sent;
               }
             };
             const [, downlink] = await Promise.allSettled([
@@ -434,6 +491,11 @@ export function createDEntryNativeGateway({
                 .then(async () => {
                   if (!account || abort.signal.aborted) return;
                   peer.close(accountCloseCode);
+                  await browserClosed;
+                })
+                .catch(async (error) => {
+                  if (!account || abort.signal.aborted) throw error;
+                  peer.close(4403);
                   await browserClosed;
                 })
                 .finally(stop),

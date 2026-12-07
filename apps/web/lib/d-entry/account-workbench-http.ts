@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryDelegationStatusRequestSchema,
@@ -15,11 +16,21 @@ import {
   accountPreparationResult,
   type RequestContext,
 } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
+import {
+  accountDirectoryPublicationSources,
+  accountPublicationHeader,
+  accountPublicationKindHeader,
+  bindDEntryAccountHttpPublication,
+  type DEntryAccountPublication,
+  type DEntryAccountPublicationSource,
+  DataAccessError,
+  DEntryAccountPublicationSchema,
+} from '@allrice/database';
 import { cookies } from 'next/headers';
 import { z } from 'zod';
 import { requireRequestContext, sessionCookieName } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
+import { portalAccountKind } from '../portal/config';
 import { brandMediaPortalDeadline } from './brand-media-portal';
 import {
   accountWorkbenchAppearanceMarkup,
@@ -60,6 +71,81 @@ async function currentAccountRequest(request: Request) {
   if (!token || context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   return { context, token, signal: request.signal };
+}
+
+type BrowserRequest = Awaited<ReturnType<typeof currentAccountRequest>>;
+
+function bindBrowserScope(
+  request: Request,
+  input: BrowserRequest,
+  scope: DEntryAccountPublication,
+) {
+  const deadline = brandMediaPortalDeadline(
+    request,
+    input.context,
+    scope.workspaceId,
+  );
+  const kind = portalAccountKind(request.headers.get('host'));
+  const expires = Math.min(
+    deadline ?? Infinity,
+    scope.portalExpiresAt ?? Infinity,
+  );
+  bindDEntryAccountHttpPublication({
+    ...scope,
+    ...(kind && { accountKind: kind }),
+    ...(Number.isFinite(expires) && { portalExpiresAt: expires }),
+  });
+}
+
+function bindUnownedBrowserScope(
+  request: Request,
+  input: BrowserRequest,
+  workspaceId: string,
+  sources: DEntryAccountPublicationSource[] = [],
+) {
+  const { context } = input;
+  if (context.actor.type !== 'user' || !context.sessionId)
+    throw new DataAccessError('authentication_required');
+  bindBrowserScope(request, input, {
+    organizationId: context.organizationId,
+    personId: context.actor.id,
+    workspaceId,
+    loginSessionId: context.sessionId,
+    sources,
+  });
+}
+
+function bindBrowserReply(
+  request: Request,
+  upstream: Response,
+  input: BrowserRequest,
+  selection: {
+    workspaceId?: string | null | undefined;
+    accountId?: string | undefined;
+  },
+  directory?: AccountDirectory,
+) {
+  const { context } = input;
+  const encoded = upstream.headers.get(accountPublicationHeader);
+  if (!encoded) return;
+  const receipt = DEntryAccountPublicationSchema.parse(
+    JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')),
+  );
+  if (
+    receipt.loginSessionId !== context.sessionId ||
+    receipt.personId !== context.actor.id ||
+    receipt.organizationId !== context.organizationId ||
+    ((selection.workspaceId ?? context.workspaceId) &&
+      receipt.workspaceId !== (selection.workspaceId ?? context.workspaceId)) ||
+    (selection.accountId && receipt.owner?.accountId !== selection.accountId)
+  )
+    throw new DataAccessError('authorization_denied');
+  bindBrowserScope(request, input, {
+    ...receipt,
+    sources: directory
+      ? [...receipt.sources, ...accountDirectoryPublicationSources(directory)]
+      : receipt.sources,
+  });
 }
 
 function assertDirectoryIdentity(
@@ -117,7 +203,8 @@ export async function probeAccountWorkbench(request: Request) {
     const query = accountSocketQuerySchema.parse(
       exactProfileQuery(request.url),
     );
-    const { context } = await currentAccountRequest(request);
+    const input = await currentAccountRequest(request);
+    const { context } = input;
     if (
       context.organizationId !== query.organizationId ||
       (context.workspaceId && context.workspaceId !== query.workspaceId)
@@ -128,13 +215,17 @@ export async function probeAccountWorkbench(request: Request) {
       context,
       query.workspaceId,
     );
+    const kind = portalAccountKind(request.headers.get('host'));
+    bindUnownedBrowserScope(request, input, query.workspaceId);
     return reply(
       new Response(null, {
         status: 204,
-        headers:
-          portalExpiresAt === undefined
-            ? {}
-            : { [accountPortalDeadlineHeader]: String(portalExpiresAt) },
+        headers: {
+          ...(portalExpiresAt !== undefined && {
+            [accountPortalDeadlineHeader]: String(portalExpiresAt),
+          }),
+          ...(kind && { [accountPublicationKindHeader]: kind }),
+        },
       }),
     );
   } catch (error) {
@@ -185,8 +276,13 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== fields.workspaceId
         )
           throw new DataAccessError('authorization_denied');
+        const upstream = await requestAccountWorkbench(
+          input,
+          operation,
+          fields,
+        );
         const result = await readDEntryWorkerJson(
-          await requestAccountWorkbench(input, operation, fields),
+          upstream,
           accountFirstEntryResult.parse,
         );
         if (
@@ -194,6 +290,15 @@ export async function controlAccountWorkbench(
           result.selection.workspaceId !== fields.workspaceId
         )
           throw new DataAccessError('authorization_denied');
+        if (upstream.headers.has(accountPublicationHeader))
+          bindBrowserReply(request, upstream, input, fields);
+        else
+          bindUnownedBrowserScope(
+            request,
+            input,
+            fields.workspaceId,
+            result.state === 'created' ? [result.selection] : [],
+          );
         return reply(Response.json(result));
       }
       case 'prepare': {
@@ -208,10 +313,20 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== fields.selection.workspaceId
         )
           throw new DataAccessError('authorization_denied');
+        const upstream = await requestAccountWorkbench(
+          input,
+          operation,
+          fields,
+        );
         const result = await readDEntryWorkerJson(
-          await requestAccountWorkbench(input, operation, fields),
+          upstream,
           accountPreparationResult.parse,
         );
+        // The existing startup observer reconstructs the small JSON response.
+        // Rebind its immutable source to the browser before releasing it.
+        bindUnownedBrowserScope(request, input, fields.selection.workspaceId, [
+          fields.selection,
+        ]);
         return reply(Response.json(result));
       }
       case 'attachment': {
@@ -229,6 +344,7 @@ export async function controlAccountWorkbench(
           request.body,
         );
         const requestId = upload.headers.get(accountAttachmentRequestIdHeader);
+        bindBrowserReply(request, upload, input, query);
         return reply(
           new Response(upload.body, {
             status: upload.status,
@@ -273,10 +389,11 @@ export async function controlAccountWorkbench(
             upstream,
             DEntryDelegationStatusSchema.parse,
           );
+          bindBrowserReply(request, upstream, input, fields);
           return reply(Response.json(view));
         }
         // The Worker validates its team board and owns the authorized write.
-        // Keep the original response stream and avoid a second buffered copy.
+        bindBrowserReply(request, upstream, input, fields);
         return reply(
           new Response(upstream.body, {
             status: upstream.status,
@@ -305,6 +422,7 @@ export async function controlAccountWorkbench(
           accountDirectorySchema.parse,
         );
         assertDirectoryIdentity(input, directory, fields.workspaceId);
+        bindBrowserReply(request, upstream, input, fields, directory);
         return reply(Response.json(directory));
       }
       case 'select': {
@@ -324,13 +442,6 @@ export async function controlAccountWorkbench(
           portalExpiresAt,
         });
         if (accountRenewal(upstream)) return renewedDocument(upstream);
-        if (fields.navigation)
-          return reply(
-            new Response(upstream.body, {
-              status: upstream.status,
-              headers: { 'content-type': 'application/json' },
-            }),
-          );
         const receipt = await readDEntryWorkerJson(
           upstream,
           accountSelectReceiptSchema.parse,
@@ -345,6 +456,16 @@ export async function controlAccountWorkbench(
           fields.selection.threadId !== receipt.threadId
         )
           throw new DataAccessError('authorization_denied');
+        bindBrowserReply(
+          request,
+          upstream,
+          input,
+          {
+            accountId: fields.accountId,
+            workspaceId: fields.selection.workspaceId,
+          },
+          receipt.directory,
+        );
         return reply(Response.json(receipt));
       }
       case 'rpc':
@@ -358,6 +479,7 @@ export async function controlAccountWorkbench(
           operation,
           fields,
         );
+        bindBrowserReply(request, upstream, input, fields);
         return reply(
           new Response(upstream.body, {
             status: upstream.status,
@@ -470,14 +592,20 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
         return;
       }
-      return readDEntryWorkerJson(upstream, accountBootstrapSchema.parse);
+      return {
+        value: await readDEntryWorkerJson(
+          upstream,
+          accountBootstrapSchema.parse,
+        ),
+        upstream,
+      };
     }
     // Each attempt rechecks authority and uses the existing business thread.
     // Bound retries through the brief gap before a ready Host can open it.
-    let bootstrap: Awaited<ReturnType<typeof openDocument>>;
+    let opened: Awaited<ReturnType<typeof openDocument>>;
     for (let retryDelay = 1_000; ; retryDelay = 3_000) {
       try {
-        bootstrap = await openDocument();
+        opened = await openDocument();
         signal.throwIfAborted();
         break;
       } catch (error) {
@@ -491,7 +619,8 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         }
       }
     }
-    if (!bootstrap) return waiting();
+    if (!opened) return waiting();
+    const { value: bootstrap, upstream } = opened;
     assertInitialScope(input, selection, bootstrap);
     stage = 'sealed-assets';
     const appearanceProbe = AbortSignal.timeout(1_000);
@@ -562,6 +691,16 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       input.context.actor.id,
     );
     const entry = accountWorkbenchEntryScript(assets.root + required.at(-1));
+    bindBrowserReply(
+      request,
+      upstream,
+      input,
+      {
+        workspaceId: selection.workspaceId,
+        accountId: bootstrap.accountId,
+      },
+      bootstrap.directory,
+    );
     const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlay}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
     return reply(
       new Response(html, {
