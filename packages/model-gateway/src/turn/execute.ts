@@ -1,4 +1,4 @@
-import type { Sql } from 'postgres';
+import postgres, { type Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
@@ -65,6 +65,7 @@ const nativeDiagnosticCodes = new Set([
 ]);
 
 const localDiagnosticCodes = new Set([
+  'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
   'D_ENTRY_ACCOUNT_HOST_FENCE',
   'D_ENTRY_AUTHORITY_CLOSED',
   'D_ENTRY_AUTHORITY_DISCONNECTED',
@@ -75,8 +76,37 @@ const localDiagnosticCodes = new Set([
   'MEMORY_CONTEXT_BUDGET_EXHAUSTED',
   'MEMORY_CONTEXT_UNAVAILABLE',
   'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
+  'VM_ADMISSION_COMMIT_NOT_CONFIRMED',
+  'VM_ADMISSION_TIMEOUTS_UNAVAILABLE',
   'model_gateway_client_disconnected',
   'model_gateway_binding_revoked',
+]);
+
+const connectionDiagnosticCodes = new Set([
+  'CONNECTION_CLOSED',
+  'CONNECTION_DESTROYED',
+  'CONNECTION_ENDED',
+  'CONNECT_TIMEOUT',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+
+const postgresDiagnosticCodes = new Set([
+  '25P03',
+  '25P04',
+  '40001',
+  '40P01',
+  '53300',
+  '55P03',
+  '57014',
+  '57P01',
+  '57P02',
+  '57P03',
+  'XX000',
 ]);
 
 const diagnosticErrorNames = new Set([
@@ -110,32 +140,44 @@ function deniedByIdentityOrData(error: unknown): boolean {
 }
 
 function diagnosticCode(error: unknown): string {
-  if (error instanceof ModelGatewayError || error instanceof PersonVmError)
-    return error.code;
-  if (deniedByIdentityOrData(error)) return 'AUTHORIZATION_DENIED';
-  if (
-    error instanceof LlmError &&
-    nativeDiagnosticCodes.has(error.failure.code)
-  )
-    return error.failure.code;
-  if (error instanceof DOMException) {
-    if (error.name === 'AbortError') return 'ABORTED';
-    if (error.name === 'TimeoutError') return 'TIMEOUT';
-  }
-  if (error instanceof Error) {
+  const seen = new Set<Error>();
+  let fallback = 'UNKNOWN';
+  while (error instanceof Error && !seen.has(error)) {
+    seen.add(error);
+    if (error instanceof ModelGatewayError || error instanceof PersonVmError)
+      return error.code;
+    if (deniedByIdentityOrData(error)) return 'AUTHORIZATION_DENIED';
+    if (
+      error instanceof LlmError &&
+      nativeDiagnosticCodes.has(error.failure.code)
+    )
+      return error.failure.code;
+    if (error instanceof DOMException && error.name === 'TimeoutError')
+      return 'TIMEOUT';
     const { message, name } = error;
     if (name === 'ZodError') return 'SCHEMA_INVALID';
     if (localDiagnosticCodes.has(message)) return message;
     const code = 'code' in error ? error.code : undefined;
-    if (
-      typeof code === 'string' &&
-      /^[0-9][0-9A-Z]{4}$/.test(code) &&
-      name === 'PostgresError'
-    )
-      return code;
-    if (error instanceof TypeError) return 'TYPE_ERROR';
+    if (typeof code === 'string') {
+      if (
+        connectionDiagnosticCodes.has(code) ||
+        localDiagnosticCodes.has(code) ||
+        (error instanceof postgres.PostgresError &&
+          /^[0-9A-Z]{5}$/.test(code)) ||
+        (name === 'PostgresError' && postgresDiagnosticCodes.has(code)) ||
+        (message === 'DATABASE_SHORT_READ_POOL_BUSY' && code === '53300')
+      )
+        return code;
+    }
+    if (fallback === 'UNKNOWN') {
+      if (name === 'AbortError') fallback = 'ABORTED';
+      else if (error instanceof TypeError) fallback = 'TYPE_ERROR';
+    }
+    // A driver or cancellation wrapper can carry an exact cause. Only the
+    // same fixed diagnostic vocabulary applies to that cause.
+    error = error.cause;
   }
-  return 'UNKNOWN';
+  return fallback;
 }
 
 export function createModelTurnHandler(

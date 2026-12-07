@@ -336,6 +336,7 @@ it.each([
   'follow expires',
   'follow renews',
   'goal follow renews',
+  'follow renews after headers',
   'follow rollback unknown',
 ] as const)(
   'holds account login and follow proof through the actual first write (%s)',
@@ -348,6 +349,7 @@ it.each([
     let loginChecks = 0;
     let modelGrants = 0;
     const renew = state.endsWith('renews');
+    const renewAfterHeaders = state === 'follow renews after headers';
     const rollbackUnknown = state === 'follow rollback unknown';
     const shouldSend =
       state === 'current' || state === 'schedule current' || renew;
@@ -397,7 +399,10 @@ it.each([
         }),
         async assertDeliveryObserved(_binding, signal) {
           signal.throwIfAborted();
-          if (!followCurrent && (renew || rollbackUnknown)) {
+          if (
+            !followCurrent &&
+            (renew || renewAfterHeaders || rollbackUnknown)
+          ) {
             followCurrent = true;
           }
         },
@@ -417,8 +422,9 @@ it.each([
               if (loginChecks === 2 && state === 'login expires')
                 throw new ModelGatewayError('AUTHORIZATION_DENIED');
               if (
-                loginChecks === 2 &&
-                (renew || rollbackUnknown || state === 'follow expires')
+                (loginChecks === 1 && (renew || rollbackUnknown)) ||
+                (loginChecks === 2 &&
+                  (renewAfterHeaders || state === 'follow expires'))
               )
                 followCurrent = false;
             });
@@ -442,8 +448,9 @@ it.each([
     cleanup.push(f.close);
     await f.collect();
 
-    expect(loginChecks).toBeGreaterThanOrEqual(2);
-    if (renew || rollbackUnknown) expect(modelGrants).toBe(renew ? 2 : 1);
+    expect(loginChecks).toBeGreaterThanOrEqual(rollbackUnknown ? 1 : 2);
+    if (renew || renewAfterHeaders || rollbackUnknown)
+      expect(modelGrants).toBe(renew ? 2 : 1);
     expect(withGoalDispatch).toHaveBeenCalledTimes(goal ? 2 : 0);
     expect(withScheduledDispatch).toHaveBeenCalledTimes(scheduled ? 1 : 0);
     if (scheduled) expect(scheduleChecks).toBeGreaterThanOrEqual(2);
@@ -597,9 +604,11 @@ it.each([
           if (expires === 'before-write') elapsed = true;
           try {
             await write(undefined, () => {
-              if (++loginChecks !== 2) return;
-              if (expires === 'reconnect' || handshaking) followCurrent = false;
-              if (expires === 'socket-write') elapsed = true;
+              loginChecks++;
+              if (loginChecks === 1 && (expires === 'reconnect' || handshaking))
+                followCurrent = false;
+              if (loginChecks === 2 && expires === 'socket-write')
+                elapsed = true;
             });
           } finally {
             // Expire before re-admission without racing the peer's FIN event
@@ -2562,6 +2571,116 @@ it.each([
           nativeCallId: binding.native.callId,
         },
       );
+    } finally {
+      logged.mockRestore();
+    }
+  },
+);
+
+it.each([
+  ['short-read capacity', '53300', 'Error'],
+  ['driver connect timeout', 'CONNECT_TIMEOUT', 'Error'],
+  [
+    'unconfirmed admission commit',
+    'VM_ADMISSION_COMMIT_NOT_CONFIRMED',
+    'Error',
+  ],
+  ['wrapped SQLSTATE', 'XX000', 'AggregateError'],
+  ['wrapped deadline', 'TIMEOUT', 'Error'],
+  ['private SQLSTATE lookalike', 'UNKNOWN', 'Error'],
+  ['cyclic unknown cause', 'UNKNOWN', 'Error'],
+] as const)(
+  'preserves the safe diagnostic for %s at gateway admission',
+  async (scenario, code, errorName) => {
+    const secret = 'must-not-log-fixture-token';
+    const privateError = Error(secret);
+    let failure: Error;
+    switch (scenario) {
+      case 'short-read capacity':
+        failure = Object.assign(Error('DATABASE_SHORT_READ_POOL_BUSY'), {
+          code: '53300',
+          cause: privateError,
+        });
+        break;
+      case 'driver connect timeout':
+        failure = Object.assign(privateError, { code: 'CONNECT_TIMEOUT' });
+        break;
+      case 'unconfirmed admission commit':
+        failure = Error(code, { cause: privateError });
+        break;
+      case 'wrapped SQLSTATE': {
+        const original = Object.assign(privateError, {
+          name: 'PostgresError',
+          code: 'XX000',
+        });
+        failure = new AggregateError(
+          [original, Error(secret)],
+          'VM_ADMISSION_ROLLBACK_FAILED',
+          { cause: original },
+        );
+        break;
+      }
+      case 'wrapped deadline':
+        failure = Error(secret, {
+          cause: new DOMException(secret, 'TimeoutError'),
+        });
+        break;
+      case 'private SQLSTATE lookalike':
+        failure = Error(secret, {
+          cause: Object.assign(privateError, {
+            name: 'PostgresError',
+            code: 'XXABC',
+          }),
+        });
+        break;
+      case 'cyclic unknown cause':
+        failure = Object.assign(privateError, {
+          code: secret,
+          cause: privateError,
+        });
+        break;
+    }
+    const admission = new FixtureAdmission();
+    vi.spyOn(admission, 'admit').mockRejectedValueOnce(failure);
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const binding = modelBinding();
+      const stream = vi.fn(async function* () {
+        yield nativeFailure('Unexpected provider dispatch');
+      });
+      const f = await gatewayFixture({
+        nextBinding: () => binding,
+        provider: { classify: () => null, stream },
+        admission,
+      });
+      cleanup.push(f.close);
+      const response = await fetch(f.url + '/v1/stream', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-allrice-model-contract': String(MODEL_GATEWAY_CONTRACT_VERSION),
+        },
+        body: JSON.stringify({ messages: f.input().messages }),
+      });
+      expect(response.status).toBe(503);
+      const body = await response.text();
+      expect(JSON.parse(body)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'error', failure: { code: 'PROVIDER_FAILED' } },
+      });
+      expect(body).not.toContain(secret);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(
+        '[model-gateway] request checkpoint failed',
+        {
+          stage: 'gateway-admission',
+          code,
+          errorName,
+          nativeCallId: binding.native.callId,
+        },
+      );
+      expect(stream).not.toHaveBeenCalled();
+      expect(f.store.calls.size).toBe(0);
+      expect(admission.records.size).toBe(0);
     } finally {
       logged.mockRestore();
     }
