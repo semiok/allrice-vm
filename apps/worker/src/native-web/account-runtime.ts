@@ -10,11 +10,14 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   createDEntryAccountHostStore,
+  DataAccessError,
   getDatabase,
   isDEntryFirstEmployee,
   readCurrentPersonVmWakeRoster,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
@@ -47,6 +50,11 @@ import { createEmployeeSessionAuthority } from './employee-session-authority.js'
 import type { accountGuestHistory } from './account-guest-runtime.js';
 import type { AccountHostInput } from './account-host/state.js';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
+import {
+  createAccountAuthorityCache,
+  type AccountRouteScope,
+  withAccountWorkbenchCarrierRead,
+} from './account-authority-cache.js';
 
 export class AccountWorkbenchHostLost extends PersonVmError {
   constructor() {
@@ -158,6 +166,24 @@ class RetainedAccountJobUnavailable extends PersonVmError {
   }
 }
 
+function assertWorkbenchLoginDeadline(deadline: number) {
+  if (!Number.isFinite(deadline) || performance.now() >= deadline)
+    throw new DataAccessError('authorization_denied');
+}
+
+async function readWorkbenchLoginDeadline(
+  tx: BusinessTransaction,
+  { loginId, host }: AccountRouteScope,
+) {
+  const started = performance.now();
+  const [login] = await tx<{ remaining_ms: number }[]>`
+    select floor(extract(epoch from (expires_at - clock_timestamp())) * 1000)::float8 remaining_ms
+    from allrice_sessions where id=${loginId} and user_id=${host.personId} and revoked_at is null`;
+  const deadline = started + (login?.remaining_ms ?? 0);
+  assertWorkbenchLoginDeadline(deadline);
+  return deadline;
+}
+
 function unavailable(): never {
   throw new PersonVmError('RUNTIME_NOT_READY');
 }
@@ -244,6 +270,7 @@ export function createStageAAccountRuntime(input: {
 
   const closing = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const routes = createAccountAuthorityCache(lifetime);
   const emptyPhysical = new Map<string, PersonVmBinding>();
   const firstStops = new Map<string, { task?: Promise<void> }>();
   const firstCleanupPending = new Map<string, PersonVmBinding>();
@@ -706,6 +733,122 @@ export function createStageAAccountRuntime(input: {
     });
   }
 
+  function readRoutePreparation(
+    { root, loginId, host, jobId }: AccountRouteScope,
+    signal: AbortSignal,
+  ) {
+    return withDatabaseShortRead(
+      signal,
+      async (tx, active) => {
+        const started = performance.now();
+        const [login] = await tx<
+          { remaining_ms: number; employee_id: string | null }[]
+        >`
+        select floor(extract(epoch from (s.expires_at - clock_timestamp())) * 1000)::float8 remaining_ms,
+          (select a.employee_id from allrice_employee_instances i
+            join allrice_employee_assignments a on a.id=i.assignment_id
+            where i.id=${root.employeeInstanceId} and i.organization_id=${root.organizationId}
+              and i.workspace_id=${root.workspaceId} and i.owner_id=s.user_id) employee_id
+        from allrice_sessions s
+        where s.id=${loginId} and s.user_id=${host.personId} and s.revoked_at is null`;
+        const loginDeadline = started + (login?.remaining_ms ?? 0);
+        assertWorkbenchLoginDeadline(loginDeadline);
+        const vm = await input.vmStore.read(host.personId, active, tx);
+        if (
+          !vm?.instanceId ||
+          !sameDEntryAccountVm(host, { ...vm, instanceId: vm.instanceId }) ||
+          vm.phase !== 'running' ||
+          !vm.nativeCreated ||
+          !vm.diskRetained ||
+          vm.leaseOwner !== null ||
+          !vm.egressReceipt
+        )
+          return null;
+        const row = await store.read(host.personId, tx);
+        if (
+          !row ||
+          !sameDEntryAccountHost(host, row.key) ||
+          row.phase !== 'running' ||
+          row.jobId !== jobId
+        )
+          return null;
+        return { loginDeadline, employeeId: login?.employee_id ?? null };
+      },
+      getDatabase(),
+    );
+  }
+
+  /** Called after the real Person VM access. Share the prepared route only
+   * within the argument check and the lookup of its existing local carrier. */
+  async function checkWorkbenchRoute(
+    address: AccountRouteScope,
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    check: (
+      current: StageAAccountGuestControl,
+      active: AbortSignal,
+    ) => Promise<void>,
+    observe?: true,
+  ) {
+    const { root, host, jobId } = address;
+    if (
+      !sameDEntryAccountVm(binding, host) ||
+      root.vmId !== binding.vmId ||
+      root.personId !== binding.personId ||
+      root.organizationId !== binding.organizationId
+    )
+      throw new AccountWorkbenchHostLost();
+    const verifyCarrier = (
+      port: StageAAccountGuestControl,
+      active: AbortSignal,
+    ) =>
+      withAccountWorkbenchCarrierRead(
+        address,
+        async (checking, read) => {
+          const sql = getDatabase();
+          const prove = async (tx: BusinessTransaction, live: AbortSignal) => {
+            if (requireCutover)
+              await assertDEntryCutoverAdmission(tx, 'account', live);
+            const deadline = await readWorkbenchLoginDeadline(tx, address);
+            await read(tx, live);
+            return deadline;
+          };
+          const deadline = PostgresPersonVmStore.usesDedicatedReads()
+            ? await PostgresPersonVmStore.readDedicatedSql(
+                sql.options,
+                checking,
+                (tx) => prove(tx, checking),
+              )
+            : await withDatabaseShortRead(checking, prove, sql);
+          assertWorkbenchLoginDeadline(deadline);
+          checking.throwIfAborted();
+        },
+        () => check(port, active),
+      );
+    if (!PostgresPersonVmStore.usesDedicatedReads()) {
+      const routed = await routes.withRoute(
+        address,
+        signal,
+        readRoutePreparation,
+        async (active) => {
+          const port = await exactControl(host, jobId, active, {
+            shortRead: true,
+          });
+          if (!port || port.revoked?.aborted) return false;
+          await verifyCarrier(port, active);
+          return true;
+        },
+      );
+      if (routed) return;
+    }
+    // A busy lease or an unstable Host still uses the existing live probes
+    // and exact loss classification, including the idle-freeze retry path.
+    await verifyCarrier(
+      await runningControl(binding, signal, address, observe),
+      signal,
+    );
+  }
+
   async function readRunningControl(
     binding: PersonVmBinding,
     signal: AbortSignal,
@@ -902,10 +1045,15 @@ export function createStageAAccountRuntime(input: {
     supervisor,
     store,
     runningControl,
+    checkWorkbenchRoute,
     watchAccount,
     async close() {
       closing.abort();
-      await Promise.allSettled([...watches.values(), ...starting]);
+      await Promise.allSettled([
+        routes.close(),
+        ...watches.values(),
+        ...starting,
+      ]);
     },
     /** Build the A6 address from a Worker-authenticated business selection.
      * The account control supplies its Workspace. A1 checks the same writer

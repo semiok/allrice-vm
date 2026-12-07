@@ -101,6 +101,7 @@ export function routeDEntryAccountWorkbenchRpc(
 
 const denied = () => new DataAccessError('authorization_denied');
 const reconnectGraceMs = 60_000;
+type WorkbenchRuntime = ReturnType<typeof createStageAAccountPersonVm>;
 
 function accountHostNeedsPreparation(error: unknown) {
   return (
@@ -115,7 +116,8 @@ function accountHostNeedsPreparation(error: unknown) {
 /** Real business-side producer of the A6 documents. The injected carrier must
  * come from the joined authenticated Guest and A4/A5, never the old page mux. */
 export function createStageAAccountWorkbenchOwner(input: {
-  runtime: ReturnType<typeof createStageAAccountPersonVm>;
+  runtime: Omit<WorkbenchRuntime, 'checkWorkbenchRoute'> &
+    Partial<Pick<WorkbenchRuntime, 'checkWorkbenchRoute'>>;
   openCarrier: OpenAccountNativeCarrier;
   startVm?: (
     context: RequestContext,
@@ -623,16 +625,41 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (retried || error.code === 'LEASE_LOST') throw error;
           }
         }
-        const current = await currentControl();
-        if (
-          !sameDEntryAccountHost(current.host, control.host) ||
-          current.jobId !== control.jobId
-        ) {
-          const replaced = new DEntryNativeUnavailable();
-          documentStop.abort(replaced);
-          throw replaced;
+        const checkCarrier = async (
+          current: typeof control,
+          checking: AbortSignal,
+        ) => {
+          if (
+            !sameDEntryAccountHost(current.host, control.host) ||
+            current.jobId !== control.jobId
+          ) {
+            const replaced = new DEntryNativeUnavailable();
+            documentStop.abort(replaced);
+            throw replaced;
+          }
+          await carrier.assertCurrent(next, checking);
+          checking.throwIfAborted();
+        };
+        try {
+          if (runtime.checkWorkbenchRoute)
+            await runtime.checkWorkbenchRoute(
+              {
+                root: activeRoot,
+                loginId: next.sessionId,
+                host: control.host,
+                jobId: control.jobId,
+              },
+              binding,
+              active,
+              checkCarrier,
+              observe,
+            );
+          else await checkCarrier(await currentControl(), active);
+        } catch (error) {
+          if (error instanceof AccountWorkbenchHostLost)
+            documentStop.abort(error);
+          throw error;
         }
-        await carrier.assertCurrent(next, active);
         active.throwIfAborted();
       }
 

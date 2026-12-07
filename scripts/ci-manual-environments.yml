@@ -154,6 +154,7 @@ files:
   db:
     - apps/worker/src/d-entry/account-stream-authority.integration.test.ts
     - apps/worker/src/native-web/a5-vocational-backends.integration.test.ts
+    - apps/worker/src/native-web/account-authority-cache.integration.test.ts
     - apps/worker/src/native-web/account-host-supervisor.integration.test.ts
     - apps/worker/src/native-web/employee-session-authority.integration.test.ts
     - apps/worker/src/native-web/employee-task-queue.integration.test.ts
