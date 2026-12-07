@@ -343,6 +343,99 @@ type AccountEmployeeWriteObservation = Readonly<{
   finish(nativeSessionId: string, operationId: string): Promise<void>;
 }>;
 
+type ScheduleMutation =
+  'schedule_create' | 'schedule_update' | 'schedule_delete';
+type ScheduleWriteBinding = Pick<
+  DEntryEmployeeSessionBinding,
+  'organizationId' | 'workspaceId' | 'personId' | 'vmId' | 'nativeSessionId'
+>;
+
+function isScheduleMutation(name: string): name is ScheduleMutation {
+  return (
+    name === 'schedule_create' ||
+    name === 'schedule_update' ||
+    name === 'schedule_delete'
+  );
+}
+
+function scheduleWriteId(binding: ScheduleWriteBinding, callId: string) {
+  const { organizationId, workspaceId, personId, vmId, nativeSessionId } =
+    binding;
+  const hash = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'native-schedule',
+        organizationId,
+        workspaceId,
+        personId,
+        vmId,
+        nativeSessionId,
+        callId,
+      ]),
+    )
+    .digest('hex');
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
+const nativeScheduleRejections = new Set([
+  'invalid_prompt',
+  'invalid_selector',
+  'invalid_rule',
+  'invalid_time_zone',
+  'not_future',
+  'time_out_of_range',
+  'frequency_too_high',
+  'subagent_session',
+]);
+
+/** A2 owns the write across the native scheduler's FIFO and durable put.
+ * A lost reply or an unclassified native result leaves the operation open. */
+export async function runAccountScheduleMutation(input: {
+  name: ScheduleMutation;
+  binding: ScheduleWriteBinding;
+  callId: string;
+  expectedScheduleId?: string | undefined;
+  writes: AccountEmployeeWriteObservation;
+  signal: AbortSignal;
+  assertStart(signal: AbortSignal): Promise<void>;
+  execute(): Promise<ToolExecutionResult>;
+}) {
+  const { binding, writes, signal } = input;
+  const { nativeSessionId } = binding;
+  const operationId = scheduleWriteId(binding, input.callId);
+  signal.throwIfAborted();
+  await writes.register(nativeSessionId, operationId, signal);
+  try {
+    await input.assertStart(signal);
+    signal.throwIfAborted();
+  } catch (error) {
+    await writes.finish(nativeSessionId, operationId);
+    throw error;
+  }
+  const result = await input.execute();
+  const value = result.isError ? undefined : result.value;
+  if (value && typeof value === 'object') {
+    if (
+      'id' in value &&
+      typeof value.id === 'string' &&
+      value.id.length &&
+      (input.name === 'schedule_create' ||
+        value.id === input.expectedScheduleId)
+    ) {
+      // The durable native tool result associates this exact operation with
+      // its ScheduleId. Keep the A2 registration until that result exists.
+      await writes.finish(nativeSessionId, operationId);
+    } else if (
+      'code' in value &&
+      typeof value.code === 'string' &&
+      nativeScheduleRejections.has(value.code)
+    ) {
+      await writes.finish(nativeSessionId, operationId);
+    }
+  }
+  return result;
+}
+
 function outputTail(limit: number) {
   let end = 0;
   let tail = Buffer.alloc(0);
@@ -466,8 +559,18 @@ export function createAccountShellExecutor(
               spec.workdir.replaceAll("'", "'\\''") +
               "' || exit $?\n" +
               spec.command;
-        if (operationId)
+        if (operationId) {
           await writes!.register(nativeSessionId, operationId, signal);
+          try {
+            // A2 registration is the current write fence. Check withdrawal
+            // after its acknowledgement, just before entering the executor.
+            signal.throwIfAborted();
+          } catch (error) {
+            await finish?.();
+            throw error;
+          }
+        }
+        signal.throwIfAborted();
         execution = await linux.run(
           nativeSessionId,
           {
@@ -962,6 +1065,7 @@ export function installAccountEmployeeToolGuard(
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
+    writes?: AccountEmployeeWriteObservation;
   } & AssemblyReads,
 ) {
   // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
@@ -1564,7 +1668,7 @@ export function installAccountEmployeeToolGuard(
       const dispatchTeamTool = async (admitted: AbortSignal) => {
         exec.signal = admitted;
         if (!readTeamHistory || exec.name !== DEntryDelegationToolName)
-          return next();
+          return dispatch();
         const journal = await readTeamHistory(
           access.agent.id,
           access.agent.session,
@@ -1572,10 +1676,10 @@ export function installAccountEmployeeToolGuard(
         );
         const source = journal.message(assistant?.id);
         if (source === false) throw Error(unavailable);
-        if (!source) return next();
+        if (!source) return dispatch();
         return accountTeamToolHistory.run(
           { agent: access.agent, callId: exec.callId, source },
-          next,
+          dispatch,
         );
       };
       const vocational =
@@ -1633,6 +1737,15 @@ export function installAccountEmployeeToolGuard(
         if (!isDeepStrictEqual(fresh.binding, binding))
           throw Error(unavailable);
         await assertCapability(readSignal);
+        readSignal.throwIfAborted();
+        fresh.revoked.throwIfAborted();
+        if (approved(exec.agent, exec.name)?.definition !== access.definition)
+          throw Error(unavailable);
+      };
+      const dispatch = () => {
+        exec.signal.throwIfAborted();
+        active.throwIfAborted();
+        return next();
       };
       if (vocational || epoch) await assertCurrent(read);
       else if (access.ant && usesToolLease(access.agent))
@@ -1653,30 +1766,63 @@ export function installAccountEmployeeToolGuard(
       exec.signal = active;
       let result: ToolExecutionResult;
       try {
-        result = options.brandMedia?.requiresGrant(exec.name, exec.arguments)
-          ? await options.brandMedia.execute(
-              access.agent,
-              previous,
-              active,
-              next,
-            )
-          : access.ant
-            ? await options.antCollab!.executeTool(
+        if (isScheduleMutation(exec.name)) {
+          const writes = options.writes;
+          if (
+            typeof writes?.register === 'function' &&
+            typeof writes.finish === 'function'
+          ) {
+            const args = exec.arguments;
+            result = await runAccountScheduleMutation({
+              name: exec.name,
+              binding,
+              callId: exec.callId,
+              expectedScheduleId:
+                args &&
+                typeof args === 'object' &&
+                'id' in args &&
+                typeof args.id === 'string'
+                  ? args.id
+                  : undefined,
+              writes,
+              signal: active,
+              assertStart: assertCurrent,
+              execute: dispatch,
+            });
+          } else {
+            // A sealed Guest without write receipts keeps its native
+            // handler and qualifies at the final local dispatch seam.
+            await assertCurrent(active);
+            result = await dispatch();
+          }
+        } else
+          result = options.brandMedia?.requiresGrant(exec.name, exec.arguments)
+            ? await options.brandMedia.execute(
                 access.agent,
-                exec.name,
+                previous,
                 active,
-                dispatchTeamTool,
+                dispatch,
               )
-            : subagent
-              ? await options.subagents!.authority.execute(
+            : access.ant
+              ? await options.antCollab!.executeTool(
                   access.agent,
-                  subagent.epoch,
                   exec.name,
-                  next,
+                  active,
+                  dispatchTeamTool,
                 )
-              : shell
-                ? await options.current.run({ binding, signal: active }, next)
-                : await next();
+              : subagent
+                ? await options.subagents!.authority.execute(
+                    access.agent,
+                    subagent.epoch,
+                    exec.name,
+                    dispatch,
+                  )
+                : shell
+                  ? await options.current.run(
+                      { binding, signal: active },
+                      dispatch,
+                    )
+                  : await dispatch();
         if (
           subagent &&
           readTeamHistory &&
@@ -2342,6 +2488,7 @@ export async function installAccountEmployeeTools(
     readCurrent: input.readCurrent,
     current,
     lifetime: input.lifetime,
+    writes: input.writes,
   });
   await ctx.plugin(
     createAccountShellExecutor(

@@ -45,7 +45,9 @@ export function nativeRunExecutionIds(
     ? (executions.get(runKey) ?? randomUUID())
     : originalRunId;
   if (delegated) executions.set(runKey, runId);
-  const executionKey = JSON.stringify([runId, kind, id]);
+  // The Run can span both schedule legs. An attempt result belongs to
+  // its exact native occurrence, including its Session and turn.
+  const executionKey = JSON.stringify([runId, sessionId, sourceTurn, kind, id]);
   const executionId = executions.get(executionKey) ?? randomUUID();
   executions.set(executionKey, executionId);
   return { runId, executionId };

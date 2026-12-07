@@ -951,15 +951,17 @@ export function createAccountHostCapabilityHandler(
     }
     if (body.command === 'begin-a2-write') {
       if (uploads.has(body.args.operationId)) throw denied();
-      await input.store.withWriter(entry.host, ({ tx }) =>
-        recordDEntryA2Write(
+      await input.store.withWriter(entry.host, async ({ tx }) => {
+        active.throwIfAborted();
+        await recordDEntryA2Write(
           tx,
           entry.host,
           job.jobId,
           value,
           body.args.operationId,
-        ),
-      );
+        );
+        active.throwIfAborted();
+      });
       await verify(active);
       response.writeHead(204).end();
       return;
