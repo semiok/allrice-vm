@@ -106,7 +106,9 @@ async function fixture(t: {
   const setConnected = vi.fn<(connected: boolean) => void>();
   const observeBrowserPresence = vi.fn<(connection: AbortSignal) => void>();
   const assertBrowserEligible = vi.fn(async () => {});
-  const retire = vi.fn(async () => revoke.abort());
+  const retire = vi.fn(async () =>
+    revoke.abort(new DataAccessError('authorization_denied')),
+  );
   const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
     async () => {},
   );
@@ -1160,7 +1162,7 @@ it('publishes one directory on the account socket, rejects the second physical p
   await expect(once(second, 'open')).rejects.toThrow('404');
   expect(f.setConnected.mock.calls).toEqual([[true]]);
   const closed = once(first, 'close');
-  f.revoke.abort();
+  f.revoke.abort(new DataAccessError('authorization_denied'));
   const [code] = await closed;
   expect(code).toBe(4403);
   await vi.waitFor(() =>
@@ -1202,7 +1204,8 @@ it.each(['disconnect', 'logout', 'revoke'] as const)(
 
     const closed = once(peer, 'close');
     if (end === 'disconnect') peer.close();
-    else if (end === 'revoke') f.revoke.abort();
+    else if (end === 'revoke')
+      f.revoke.abort(new DataAccessError('authorization_denied'));
     else {
       f.assertBrowserEligible.mockRejectedValueOnce(
         new DataAccessError('authentication_required'),

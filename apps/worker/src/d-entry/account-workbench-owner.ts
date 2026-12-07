@@ -558,7 +558,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         detachTimer = undefined;
         documents.delete(accountId);
         pendingRetirement = Promise.allSettled([...writes]).then(async () => {
-          documentStop.abort();
+          documentStop.abort(denied());
           await dispose();
         });
         return pendingRetirement;
