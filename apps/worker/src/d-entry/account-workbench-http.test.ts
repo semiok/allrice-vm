@@ -12,6 +12,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
+  IdentityError,
   type authenticateSession,
 } from '@allrice/database';
 import * as database from '@allrice/database';
@@ -1025,6 +1026,32 @@ it.for(['select', 'rpc'] as const)(
     expect(f.explainBrowserDenial).toHaveBeenCalledTimes(2);
   },
 );
+
+it('reports an exact bound workspace withdrawal and hides a mismatched selector', async (t) => {
+  const f = await fixture(t);
+  f.authenticate.mockImplementation(async (_token, tenant) => {
+    if (tenant?.workspaceId === f.scope.workspaceId)
+      throw new IdentityError('tenant_context_invalid');
+    return f.original;
+  });
+  const fields = {
+    endpoint: 'session/list',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'session/list',
+      rpcId: 'bound-workspace',
+      payload: {},
+    }),
+  };
+  expect(
+    (await f.post('rpc', { ...fields, workspaceId: f.scope.workspaceId }))
+      .status,
+  ).toBe(410);
+  expect(
+    (await f.post('rpc', { ...fields, workspaceId: randomUUID() })).status,
+  ).toBe(404);
+  expect(f.rpc).not.toHaveBeenCalled();
+});
 
 it.for([
   {

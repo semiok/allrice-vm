@@ -15,6 +15,7 @@ import WorkspaceRegistry from '@deepseek-ai/dsh-workspace';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import {
   accountBrowserPresencePing,
+  accountAttachmentRequestIdHeader,
   accountPortalDeadlineHeader,
   brandMediaRelease,
   DEntryAccountWorkbenchRootSchema,
@@ -271,6 +272,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           defaultGeneration: '3.x',
           selections: [{ organizationId, personId }],
         })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const setBrowserRelease = (active: boolean) =>
+        db`update allrice_settings set value=${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: active ? [{ organizationId, personId }] : [],
+        })} where scope_type='system' and key=${dEntryReleasePolicyKey}`;
       const login = await createSession(personId);
       const context = await authenticateSession(login.token, {
         organizationId,
@@ -391,8 +398,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ? trial.readDirectory(initial, signal)
               : directory;
           },
-          async select() {
-            return { directory, threadId: root.threadId };
+          async select(_login, _input, _signal, publish) {
+            const result = { directory, threadId: root.threadId };
+            await publish?.(result, () => {});
+            return result;
+          },
+          async uploadAttachment(login, input, body, signal) {
+            trial!.receipts.push({ kind: 'native-start' });
+            for await (const chunk of body(signal))
+              expect(chunk.byteLength).toBeGreaterThan(0);
+            return { sessionId: input.sessionId, requestId: login.requestId };
           },
           async rpc() {
             trial!.receipts.push({ kind: 'native-start' });
@@ -483,6 +498,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const installed = {
         lookup: () => owner,
         prepare: async () => ({ state: 'preparing' as const }),
+        firstEntry: async () => ({ state: 'preparing' as const }),
         async bootstrap(): Promise<never> {
           throw Error('unexpected fixture bootstrap');
         },
@@ -882,6 +898,127 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       if (!boundContext) throw Error('missing directory publication login');
       scope = { ...scope, accountId: randomUUID() };
       owner = document(boundContext);
+      const requestHeaders = {
+        origin,
+        cookie: 'allrice_session=' + boundLogin.token,
+        'content-type': 'application/json',
+        'x-allrice-organization-id': organizationId,
+        'x-allrice-workspace-id': workspaceId,
+        'x-allrice-expected-session-id': boundLogin.id,
+      };
+      const selection = {
+        workspaceId,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+      };
+      for (const operation of ['prepare', 'first-entry'] as const) {
+        const active = (trial = queueTrial('http-body', boundLogin, true));
+        active.holdBeforeClaim = true;
+        const opening = fetch(origin + '/api/v1/d-entry/account/' + operation, {
+          method: 'POST',
+          headers: requestHeaders,
+          body: JSON.stringify(
+            operation === 'prepare'
+              ? { selection }
+              : { workspaceId, phase: 'prepare' },
+          ),
+        });
+        try {
+          await Promise.race([
+            active.atGate!.promise,
+            opening.then((reply) => {
+              throw Error(
+                'startup completed before the Web gate: ' + reply.status,
+              );
+            }),
+          ]);
+          await setBrowserRelease(false);
+          active.resume!.resolve();
+          const reply = await opening;
+          expect(reply.status).toBe(403);
+          expect(await reply.text()).toBe('');
+          expect(active.receipts).toEqual([{ kind: 'worker-handoff' }]);
+        } finally {
+          active.resume!.resolve();
+          await setBrowserRelease(true);
+        }
+      }
+      for (const operation of ['select', 'attachment'] as const) {
+        for (const boundary of ['worker', 'web'] as const) {
+          const active = (trial = queueTrial(
+            'http-body',
+            boundLogin,
+            boundary === 'web',
+          ));
+          active.holdAt = 0;
+          const verify = vi.fn(async (proof: DEntryAccountPublication) => {
+            expect(proof.owner?.accountId).toBe(scope.accountId);
+            if (boundary === 'worker') await setBrowserRelease(false);
+          });
+          active.beforeWorkerPublication = verify;
+          const upload = operation === 'attachment';
+          const path = upload
+            ? 'attachment?' +
+              new URLSearchParams({
+                accountId: scope.accountId,
+                sessionId: randomUUID(),
+              })
+            : 'select';
+          const pending = fetch(origin + '/api/v1/d-entry/account/' + path, {
+            method: 'POST',
+            headers: upload
+              ? {
+                  ...requestHeaders,
+                  'content-type': 'application/octet-stream',
+                }
+              : requestHeaders,
+            body: upload
+              ? Uint8Array.of(1)
+              : JSON.stringify({ accountId: scope.accountId, selection }),
+          });
+          try {
+            if (boundary === 'web') {
+              await Promise.race([
+                active.atGate!.promise,
+                pending.then((reply) => {
+                  throw Error(
+                    operation +
+                      ' completed before the Web gate: ' +
+                      reply.status,
+                  );
+                }),
+              ]);
+              await setBrowserRelease(false);
+              active.resume!.resolve();
+            }
+            const reply = await pending;
+            expect(reply.status).toBe(410);
+            const body = await reply.text();
+            if (boundary === 'web') expect(body).toBe('');
+            if (upload) {
+              const requestId = reply.headers.get(
+                accountAttachmentRequestIdHeader,
+              );
+              expect(requestId).toMatch(/^[0-9a-f-]{36}$/u);
+              if (boundary === 'worker')
+                expect(JSON.parse(body).error.requestId).toBe(requestId);
+            }
+            expect(verify).toHaveBeenCalledOnce();
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'native-start'),
+            ).toHaveLength(Number(upload));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+            ).toHaveLength(Number(boundary === 'web'));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'handoff'),
+            ).toEqual([]);
+          } finally {
+            active.resume?.resolve();
+            await setBrowserRelease(true);
+          }
+        }
+      }
       const revokedBeforeWorker = (trial = queueTrial(
         'http-body',
         boundLogin,
@@ -1138,7 +1275,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               active.resume!.resolve();
             }
             const reply = await updated;
-            expect(reply.status).toBe(boundary === 'worker' ? 404 : 403);
+            expect(reply.status).toBe(410);
             expect(validateWorkerKind).toHaveBeenCalledOnce();
             expect(
               active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
@@ -1968,9 +2105,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           message: '当前员工的品牌自媒体授权已撤回。',
         },
       });
+      const workerError = (trial = queueTrial('http-body', brandLogin, false));
+      const withdrawRelease = vi.fn(async (proof: DEntryAccountPublication) => {
+        expect(proof.owner?.accountId).toBe(scope.accountId);
+        expect(proof.navigation?.sequence).toBe(6);
+        expect(proof.brandMedia).toBeUndefined();
+        await setBrowserRelease(false);
+      });
+      workerError.beforeWorkerPublication = withdrawRelease;
+      try {
+        const withdrawn = await brandBootstrap(6);
+        expect(withdrawn.status).toBe(410);
+        expect(await withdrawn.text()).not.toContain(
+          '当前员工的品牌自媒体授权已撤回',
+        );
+        expect(withdrawRelease).toHaveBeenCalledOnce();
+        expect(workerError.receipts).toEqual([]);
+      } finally {
+        await setBrowserRelease(true);
+      }
       const heldError = (trial = queueTrial('http-body', brandLogin, true));
       heldError.holdAt = 0;
-      const privateError = brandBootstrap(6);
+      const privateError = brandBootstrap(7);
       await Promise.race([
         heldError.atGate!.promise,
         privateError.then(({ status }) => {
@@ -1982,6 +2138,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const withdrawnError = await privateError;
       expect(withdrawnError.status).toBe(401);
       expect(await withdrawnError.text()).toBe('');
+      expect(heldError.receipts).toEqual([{ kind: 'worker-handoff' }]);
       navigationSocket.close();
 
       const result = verifyAuthorityAcceptance(samples);

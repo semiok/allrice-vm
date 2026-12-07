@@ -48,7 +48,7 @@ import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
 import { getRequestContext, sessionCookieName } from '../identity/session';
-import { brandMediaPortalDeadline } from './brand-media-portal';
+import { browserAccountPublication } from './brand-media-portal';
 import { bindBrowserReply } from './account-workbench-http';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
@@ -363,7 +363,7 @@ async function bootstrapEmployeeBrandMedia(
       (context.workspaceId && context.workspaceId !== selection.workspaceId)
     )
       throw new DataAccessError('authorization_denied');
-    const portalExpiresAt = brandMediaPortalDeadline(
+    const publication = browserAccountPublication(
       request,
       context,
       selection.workspaceId,
@@ -372,9 +372,18 @@ async function bootstrapEmployeeBrandMedia(
       await observeAccountRead(signal, () => request.json()),
     );
     const upstream = await requestAccountWorkbench(
-      { context, token, signal },
+      {
+        context,
+        token,
+        signal,
+        ...(hasDEntryAccountHttpPublication() && { publication }),
+      },
       'brand-media-bootstrap',
-      { ...fields, selection, portalExpiresAt },
+      {
+        ...fields,
+        selection,
+        portalExpiresAt: publication.portalExpiresAt,
+      },
     );
     signal.throwIfAborted();
     const renewal = accountRenewal(upstream);
@@ -389,7 +398,7 @@ async function bootstrapEmployeeBrandMedia(
         { context },
         {
           workspaceId: selection.workspaceId,
-          ...(upstream.ok && !problem && { accountId: fields.accountId }),
+          ...(upstream.ok && { accountId: fields.accountId }),
         },
       );
       const view = receipt?.brandMedia;

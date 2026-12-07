@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { createAccountWorkbenchBrowser } from './account-workbench-browser';
-import type { BrandMediaWorkspaceBootstrapResult } from '@allrice/contracts';
+import {
+  accountAttachmentUploadPath,
+  type BrandMediaWorkspaceBootstrapResult,
+} from '@allrice/contracts';
 import {
   accountFramePrefix,
   type AccountBootstrap,
@@ -1161,6 +1164,60 @@ it.each([
     if (reason === undefined) {
       f.publishMux(f.mux(), crypto.randomUUID());
       expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
+    }
+  },
+);
+
+it.each([
+  [401, 'sign-in'],
+  [410, 'denied'],
+] as const)(
+  'consumes bound upload authority failure %s without submitting again',
+  async (status, reason) => {
+    const f = fixture();
+    const original = globalThis.fetch;
+    const upload = vi.fn(async () => new Response(null, { status }));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/account/attachment?')
+        ? upload()
+        : original(input, init),
+    );
+    const body = new Blob(['fixture']);
+    await expect(
+      f.workbench.uploadAttachment!(
+        accountAttachmentUploadPath + '?sessionId=' + f.first.nativeSessionId,
+        { method: 'POST', body },
+      ),
+    ).rejects.toBe(reason);
+    expect(f.workbench.signal.reason).toBe(reason);
+    expect(upload).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  [401, 'sign-in'],
+  [410, 'denied'],
+  [403, undefined],
+  [409, undefined],
+] as const)(
+  'uses the bound account lifetime for a session PATCH receipt %s',
+  async (status, reason) => {
+    const f = fixture();
+    const management = f.workbench.sidebar.management!;
+    expect(management.headers['x-allrice-expected-session-id']).toBe(
+      f.workbench.loginSessionId,
+    );
+    const reply = new Response(null, { status });
+    if (reason) {
+      await expect(
+        Promise.resolve().then(() =>
+          management.acceptSessionChangeReply!(reply),
+        ),
+      ).rejects.toBe(reason);
+      expect(f.workbench.signal.reason).toBe(reason);
+    } else {
+      expect(management.acceptSessionChangeReply!(reply)).toBe(reply);
+      expect(f.workbench.signal.aborted).toBe(false);
     }
   },
 );

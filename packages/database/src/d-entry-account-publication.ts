@@ -280,21 +280,61 @@ export class DEntryAccountBrowserRevoked extends DataAccessError {
   }
 }
 
+async function lockBrowserRelease(
+  tx: TransactionSql,
+  scope: Pick<
+    DEntryAccountPublication,
+    'organizationId' | 'personId' | 'accountKind'
+  >,
+  signal: AbortSignal,
+) {
+  if (scope.accountKind) {
+    const admin = await isPlatformAdmin(
+      { actor: { type: 'user', id: scope.personId } },
+      tx,
+    );
+    if (admin !== (scope.accountKind === 'platform_admin'))
+      throw new DEntryAccountBrowserRevoked();
+  }
+  if (
+    !hasDEntryPersonRelease(
+      await readDEntryReleasePolicy(tx, true, signal),
+      scope,
+    )
+  )
+    throw new DEntryAccountBrowserRevoked();
+}
+
 /** Classify a refusal for an already-bound document or peer. This read
  * never returns publication authority or permits the failed write. */
 export async function explainDEntryAccountBrowserDenial(
   identity: Pick<
     DEntryAccountPublication,
-    'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
+    | 'organizationId'
+    | 'workspaceId'
+    | 'personId'
+    | 'loginSessionId'
+    | 'accountKind'
+    | 'portalExpiresAt'
   >,
   token: string,
   signal: AbortSignal,
   sql = getDatabase(),
 ): Promise<never> {
-  const login = await withDEntryAccountReadPublication(sql, signal, (tx) =>
-    lockBrowser(tx, identity, token),
+  const login = await withDEntryAccountReadPublication(
+    sql,
+    signal,
+    async (tx, publication) => {
+      const login = await lockBrowser(tx, identity, token);
+      await lockBrowserRelease(tx, identity, publication.signal);
+      return login;
+    },
   );
-  if (performance.now() >= login.confirmedExpiredAt)
+  if (
+    performance.now() >= login.confirmedExpiredAt ||
+    (identity.portalExpiresAt !== undefined &&
+      Date.now() >= identity.portalExpiresAt)
+  )
     throw new DataAccessError('authentication_required');
   throw Error('D_ENTRY_ACCOUNT_BROWSER_DENIAL_UNCONFIRMED');
 }
@@ -496,20 +536,7 @@ export async function publishDEntryAccountOutput(
         confirmedLoginExpiry,
         login.confirmedExpiredAt,
       );
-      if (scope.accountKind) {
-        const admin = await isPlatformAdmin(
-          { actor: { type: 'user', id: personId } },
-          tx,
-        );
-        if (admin !== (scope.accountKind === 'platform_admin')) return deny();
-      }
-      if (
-        !hasDEntryPersonRelease(
-          await readDEntryReleasePolicy(tx, true, active),
-          scope,
-        )
-      )
-        return deny();
+      await lockBrowserRelease(tx, scope, active);
       const issue = await lockSources(tx, scope);
       return { publishBefore: login.publishBefore, issue };
     } catch (error) {

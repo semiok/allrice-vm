@@ -1,6 +1,7 @@
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
 import { portalEntries } from './server/portal-hosts.mjs';
 import {
+  accountAttachmentRequestIdHeader,
   cloudArchitectureTranslationProblem,
   configuredCloudCommandRuntimeLimits,
   runtimeFeatureEnabled,
@@ -19,6 +20,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
+  explainDEntryAccountBrowserDenial,
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
   installDevProducerLifecycle,
@@ -92,6 +94,12 @@ export function handleDEntryBrowserHttp(
   if (!path) return handle();
   const statusRead =
     request.method === 'POST' && path === '/api/v1/d-entry/account/status';
+  const openingAccount = [
+    '/chatflow/4.0/account',
+    '/api/v1/d-entry/account/prepare',
+    '/api/v1/d-entry/account/first-entry',
+    '/api/v1/d-entry/account/bootstrap',
+  ].includes(path);
   return withDEntryAccountHttpPublication((current) => {
     const stop = new globalThis.AbortController();
     response.once('close', () => stop.abort());
@@ -123,19 +131,31 @@ export function handleDEntryBrowserHttp(
           response.statusCode !== 204)
       );
     }
-    function fail(error, bound = false) {
+    function fail(error, scope) {
       if (response.destroyed || response.writableEnded) return;
       stop.abort();
       if (response.headersSent) {
         response.destroy();
         return;
       }
+      const attachmentRequestId =
+        path === '/api/v1/d-entry/account/attachment'
+          ? response.getHeader(accountAttachmentRequestIdHeader)
+          : undefined;
       for (const header of response.getHeaderNames())
         response.removeHeader(header);
+      if (attachmentRequestId !== undefined)
+        response.setHeader(
+          accountAttachmentRequestIdHeader,
+          attachmentRequestId,
+        );
       let status = 403;
-      if (bound) {
+      if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked)
-          status = statusRead ? 403 : 410;
+          status =
+            !statusRead && !openingAccount && (scope.owner || scope.navigation)
+              ? 410
+              : 403;
         else if (
           error instanceof DataAccessError &&
           error.code === 'authentication_required'
@@ -156,6 +176,25 @@ export function handleDEntryBrowserHttp(
         nativeEnd();
       });
     }
+    async function claimNavigation(scope) {
+      try {
+        return await claimDEntryBrowserNavigation(scope, token, stop.signal);
+      } catch (error) {
+        await explainDEntryAccountBrowserDenial(
+          scope,
+          token,
+          stop.signal,
+        ).catch((cause) => {
+          if (
+            cause instanceof DEntryAccountBrowserRevoked ||
+            (cause instanceof DataAccessError &&
+              cause.code === 'authentication_required')
+          )
+            throw cause;
+        });
+        throw error;
+      }
+    }
     function queue(write, notifyDrain) {
       const scope = current();
       pending = pending
@@ -164,7 +203,7 @@ export function handleDEntryBrowserHttp(
           if (response.writableNeedDrain)
             await once(response, 'drain', { signal: stop.signal });
           const assertNavigation = scope.navigation
-            ? await claimDEntryBrowserNavigation(scope, token, stop.signal)
+            ? await claimNavigation(scope)
             : undefined;
           let ready = false;
           await publish(scope, token, stop.signal, () => {
@@ -178,7 +217,7 @@ export function handleDEntryBrowserHttp(
           if (notifyDrain && ready && !response.destroyed)
             response.emit('drain');
         })
-        .catch((error) => fail(error, Boolean(scope && token)));
+        .catch((error) => fail(error, scope));
     }
     response.writeHead = (code, reason, headers) => {
       if (issuing) return nativeHead(code, reason, headers);

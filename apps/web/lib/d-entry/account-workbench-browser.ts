@@ -983,8 +983,13 @@ export function createAccountWorkbenchBrowser(
       },
       management: {
         scopeId: accountId,
-        headers: { ...headers, 'x-allrice-account-id': accountId },
+        headers: {
+          ...headers,
+          'x-allrice-account-id': accountId,
+          'x-allrice-expected-session-id': loginSessionId,
+        },
         lifetime: signal,
+        acceptSessionChangeReply: (reply) => acceptAccountReply(reply, signal),
         onSessionChanged: () => void refreshDirectory(),
         onEmployeeChanged: () => void refreshDirectory(),
       },
@@ -1486,6 +1491,9 @@ export function createAccountWorkbenchBrowser(
         return Promise.resolve(new Response(null, { status: 403 }));
       const params = new URLSearchParams(query);
       params.append('accountId', accountId);
+      const active = init.signal
+        ? AbortSignal.any([signal, init.signal])
+        : signal;
       return fetch(controls + 'attachment?' + params.toString(), {
         method: 'POST',
         credentials: 'same-origin',
@@ -1493,8 +1501,8 @@ export function createAccountWorkbenchBrowser(
         redirect: 'error',
         headers: { ...headers, 'content-type': accountAttachmentBinary },
         body: init.body,
-        signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
-      });
+        signal: active,
+      }).then((reply) => acceptAccountReply(reply, active));
     },
     bootstrap(active) {
       active.throwIfAborted();

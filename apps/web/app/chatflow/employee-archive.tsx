@@ -162,6 +162,7 @@ export function EmployeeArchiveDialog({
   entry,
   lifetime,
   onAuthenticationRequired,
+  acceptSessionChangeReply,
 }: {
   archive: Archive;
   headers: Record<string, string>;
@@ -175,6 +176,7 @@ export function EmployeeArchiveDialog({
   entry?: '4.0';
   lifetime?: AbortSignal;
   onAuthenticationRequired?: () => void;
+  acceptSessionChangeReply?: ((reply: Response) => Response) | undefined;
 }) {
   const listRoot = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
@@ -193,6 +195,7 @@ export function EmployeeArchiveDialog({
     entry,
     lifetime,
     onAuthenticationRequired,
+    acceptSessionChangeReply,
   });
   const Sidebar = entry ? EmployeeSidebarView : EmployeeSidebar;
   const [tab, setTab] = useState<'employees' | 'conversations'>('employees');

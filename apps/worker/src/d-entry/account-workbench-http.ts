@@ -827,6 +827,11 @@ export function createDEntryAccountWorkbenchHandlers(
         context(token, org, document!.scope.workspaceId, check, options),
       ).catch((error: unknown) => {
         if (
+          error instanceof IdentityError &&
+          error.code === 'tenant_context_invalid'
+        )
+          throw new DEntryAccountBrowserRevoked();
+        if (
           error instanceof DataAccessError &&
           error.code === 'authentication_required'
         )
@@ -965,6 +970,7 @@ export function createDEntryAccountWorkbenchHandlers(
         write: () => void,
         sources: DEntryAccountPublicationSource[] | undefined = undefined,
         bodySources?: DEntryAccountPublicationSource[],
+        navigationProof?: DEntryAccountPublication['navigation'],
       ) {
         if (publicationWorkspace && login.workspaceId !== publicationWorkspace)
           throw denied();
@@ -974,14 +980,17 @@ export function createDEntryAccountWorkbenchHandlers(
         }
         if (capture.mutable) throw denied();
         const selected = capture.selection ? [capture.selection] : [];
-        const proof = browserPublication(
-          login,
-          accountId,
-          portalExpiresAt,
-          sources ?? (capture.sources.length ? capture.sources : selected),
-          capture.owner,
-          accountKind,
-        );
+        const proof = {
+          ...browserPublication(
+            login,
+            accountId,
+            portalExpiresAt,
+            sources ?? (capture.sources.length ? capture.sources : selected),
+            capture.owner,
+            accountKind,
+          ),
+          ...(navigationProof && { navigation: navigationProof }),
+        };
         const wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
         await publishAccount(
           bodySources
@@ -1146,6 +1155,7 @@ export function createDEntryAccountWorkbenchHandlers(
           document.scope.workspaceId !== publicationWorkspace
         )
           throw denied();
+        explainDocumentDenial = () => admission.explainAuthorityDenial(signal);
         if (!document.uploadAttachment) throw denied();
         const login = await current(active, { recordActivity: true });
         active.addEventListener('abort', cancelBody, { once: true });
@@ -1565,6 +1575,7 @@ export function createDEntryAccountWorkbenchHandlers(
                     },
                   ],
                   capture.owner,
+                  accountKind,
                 );
                 const proof: DEntryAccountPublication = {
                   ...scope,
@@ -1618,35 +1629,38 @@ export function createDEntryAccountWorkbenchHandlers(
           )
             error = new BrandMediaError(error.code);
           const problem = brandMediaFailure(error, login.requestId, true);
-          const protectedReply = requestedPublication || capture.owner;
-          let wire: string | undefined;
-          if (protectedReply) {
+          if (requestedPublication || capture.owner) {
             if (!intent?.proof) throw denied();
-            const proof: DEntryAccountPublication = {
-              ...browserPublication(login, undefined, portalExpiresAt, []),
-              navigation: intent.proof,
-            };
-            wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
-          }
-          await publishDEntryBrandMediaLoginReceipt(
-            login,
-            navigation.signal,
-            (assertLogin) => {
-              json(response, problem.value, wire ? 200 : problem.status, () => {
-                if (response.destroyed)
-                  throw accountWorkbenchClientDisconnected;
+            await publishBody(
+              login,
+              accountId,
+              navigation.signal,
+              () => {
                 assertEligible();
-                assertLogin();
-                if (wire) {
-                  response.setHeader(accountPublicationHeader, wire);
-                  response.setHeader(
-                    accountPublicationStatusHeader,
-                    problem.status,
-                  );
-                }
-              });
-            },
-          );
+                response.setHeader(
+                  accountPublicationStatusHeader,
+                  problem.status,
+                );
+                json(response, problem.value);
+              },
+              [],
+              undefined,
+              intent.proof,
+            );
+          } else {
+            await publishDEntryBrandMediaLoginReceipt(
+              login,
+              navigation.signal,
+              (assertLogin) => {
+                json(response, problem.value, problem.status, () => {
+                  if (response.destroyed)
+                    throw accountWorkbenchClientDisconnected;
+                  assertEligible();
+                  assertLogin();
+                });
+              },
+            );
+          }
         }
       } else if (selectionRequest) {
         const { accountId, selection, operationId } = selectionRequest;
@@ -1966,31 +1980,37 @@ export function createDEntryAccountWorkbenchHandlers(
           failure = reason;
         }
       }
-      if (!attachmentRequestId) {
-        if (
-          (teamRead || statusBound) &&
-          failure instanceof DEntryA2WriteFrozenError
-        )
-          failure = unavailable();
-        sendDEntryHttpProblem(
-          response,
-          failure,
-          undefined,
-          statusDenied || documentRevoked
-            ? { documentDenied: statusDenied ? 403 : 410 }
-            : undefined,
-        );
-      } else {
+      if (!response.headersSent) {
+        response.removeHeader(accountPublicationHeader);
+        response.removeHeader(accountPublicationStatusHeader);
+        response.removeHeader(accountInjectedRelayHeader);
+      }
+      if (
+        (teamRead || statusBound) &&
+        failure instanceof DEntryA2WriteFrozenError
+      )
+        failure = unavailable();
+      const documentDenied = statusDenied
+        ? 403
+        : documentRevoked
+          ? 410
+          : undefined;
+      if (attachmentRequestId) {
         if (!request.complete && !response.headersSent)
           response.setHeader('connection', 'close');
         logAccountAttachment(
           attachmentRequestId,
           'worker-http',
-          dEntryHttpProblem(error).status,
-          attachmentErrorType(error),
+          documentDenied ?? dEntryHttpProblem(failure).status,
+          attachmentErrorType(failure),
         );
-        sendDEntryHttpProblem(response, error, attachmentRequestId);
       }
+      sendDEntryHttpProblem(
+        response,
+        failure,
+        attachmentRequestId,
+        documentDenied === undefined ? undefined : { documentDenied },
+      );
     } finally {
       response.off('close', close);
       signal.removeEventListener('abort', cancelBody);

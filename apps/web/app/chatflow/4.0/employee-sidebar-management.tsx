@@ -50,6 +50,7 @@ export interface EmployeeSidebarManagement {
   headers: Record<string, string>;
   lifetime?: AbortSignal;
   onAuthenticationRequired?: () => void;
+  acceptSessionChangeReply?: ((reply: Response) => Response) | undefined;
   archiveActiveSession?: (
     id: string,
     stopActivity: boolean,
@@ -81,6 +82,7 @@ export function OpenEmployeeArchive({
       entry="4.0"
       lifetime={management.lifetime}
       onAuthenticationRequired={management.onAuthenticationRequired}
+      acceptSessionChangeReply={management.acceptSessionChangeReply}
       activeId={null}
       onSessionUpdated={management.onSessionChanged}
       onSessionActivities={noop}
@@ -124,6 +126,7 @@ export function useEmployeeSidebarManagement(
     entry: '4.0',
     lifetime: management?.lifetime,
     onAuthenticationRequired: management?.onAuthenticationRequired,
+    acceptSessionChangeReply: management?.acceptSessionChangeReply,
     archiveActiveSession: management?.archiveActiveSession,
     onUpdated: management?.onSessionChanged ?? noop,
     onActivities: noop,
