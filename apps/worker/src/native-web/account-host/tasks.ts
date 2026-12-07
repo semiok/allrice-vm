@@ -29,7 +29,6 @@ import {
   type DEntryTaskClaim,
 } from '@allrice/database';
 import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
-import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { z } from 'zod';
