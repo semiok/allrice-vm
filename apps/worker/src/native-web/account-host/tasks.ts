@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
   accountModelSelectionEnabled,
@@ -42,10 +43,7 @@ import {
   prepareAccountTeamReturn,
 } from '../account-team-return-authority.js';
 import type { NativeDelegationInboxLookup } from '../account-guest-control.js';
-import {
-  accountModelSyncPreparation,
-  promptModelMatches,
-} from '../account-capabilities/model-wire.js';
+import { accountModelSyncPreparation } from '../account-capabilities/model-wire.js';
 import { accountDiscardTurnPreparation } from '../account-capabilities/turn-context-wire.js';
 import {
   createAccountTaskObserver,
@@ -116,17 +114,25 @@ type AccountModelSyncOperation = {
   requestId: string;
 };
 
-const projectedPromptModel = z
-  .object({
-    provider: z.string(),
-    model: z.string(),
-    reasoningEffort: z.string().optional(),
-  })
-  .nullable();
-const projectedPromptSelection = z.object({
-  lastUsed: projectedPromptModel,
-  next: projectedPromptModel,
-});
+/** Try once inside the inbox fence. The owning task can reconcile the
+ * same receipt outside that fence until its Host stops. */
+export async function completeAccountModelSync(
+  settle: () => Promise<void>,
+  report: (error: unknown) => void,
+  until?: AbortSignal,
+) {
+  for (let pauseMs = 100; ; pauseMs = Math.min(2 * pauseMs, 1_000)) {
+    try {
+      await settle();
+      return true;
+    } catch (error) {
+      if (pauseMs === 100) report(error);
+    }
+    if (!until || until.aborted) return false;
+    await delay(pauseMs, undefined, { signal: until }).catch(() => {});
+    if (until.aborted) return false;
+  }
+}
 
 /** Local transport completion cannot join a potentially issued Guest write. */
 export async function joinAccountModelSync(
@@ -523,7 +529,7 @@ export function createAccountHostTaskRuntime(
         let modelSyncJoined = true;
         let modelSyncRegistration:
           Parameters<typeof settleDEntryA2ModelSync>[3] | undefined;
-        let modelSyncSettlement: Promise<boolean> | undefined;
+        let modelSyncSettled = false;
         let stage = 'authority';
         const started = performance.now();
         const reportInboxFailure = (
@@ -538,34 +544,27 @@ export function createAccountHostTaskRuntime(
             elapsedMs: Math.round(performance.now() - started),
             ...accountInboxFailureDiagnostic(error, active, wireError),
           });
-        const settleModelSync = async () => {
+        const settleModelSync = async (insideWriter = false) => {
           const registration = modelSyncRegistration;
-          if (!registration) return true;
+          if (!registration || modelSyncSettled) return true;
           if (modelSyncSent && !modelSyncJoined) return false;
-          return (modelSyncSettlement ??= (async () => {
-            const outcome = modelSyncSent ? 'joined' : 'not-sent';
-            for (let attempt = 0; attempt < 2; attempt++) {
-              try {
-                await getDatabase().begin((tx) =>
-                  settleDEntryA2ModelSync(
-                    tx,
-                    entry.host,
-                    job.jobId,
-                    registration,
-                    outcome,
-                  ),
-                );
-                return true;
-              } catch (error) {
-                reportInboxFailure(
-                  'sync-model-write-completion',
-                  error,
-                  signal,
-                );
-              }
-            }
-            return false;
-          })());
+          const outcome = modelSyncSent ? 'joined' : 'not-sent';
+          modelSyncSettled = await completeAccountModelSync(
+            () =>
+              getDatabase().begin((tx) =>
+                settleDEntryA2ModelSync(
+                  tx,
+                  entry.host,
+                  job.jobId,
+                  registration,
+                  outcome,
+                ),
+              ),
+            (error) =>
+              reportInboxFailure('sync-model-write-completion', error, signal),
+            insideWriter ? undefined : entry.stop.signal,
+          );
+          return modelSyncSettled;
         };
         const preparing = AbortSignal.any([
           signal,
@@ -671,6 +670,10 @@ export function createAccountHostTaskRuntime(
             !task.input.brandMediaAi &&
             !report &&
             prompt.request.content.every((part) => part.type === 'text');
+          const needsPicker = accountModelSelectionEnabled(
+            entry.adapter,
+            binding.nativeSessionId,
+          );
           let modelSync:
             | {
                 operation: AccountModelSyncOperation;
@@ -678,10 +681,7 @@ export function createAccountHostTaskRuntime(
                 receivedAt: number;
               }
             | undefined;
-          if (
-            entry.modelSyncFence &&
-            accountModelSelectionEnabled(entry.adapter, binding.nativeSessionId)
-          ) {
+          if (entry.modelSyncFence && needsPicker) {
             stage = 'prepare-model-sync';
             const operation = {
               id: task.id,
@@ -840,6 +840,7 @@ export function createAccountHostTaskRuntime(
                 stage = 'model-route';
                 const route = await modelForRoot(entry, binding, tx);
                 const selected = route?.selected;
+                if (needsPicker && (!selected || !modelSync)) throw denied();
                 if (staged && 'authority' in staged) {
                   const { authority: proof, locator, preparation } = staged;
                   if (
@@ -885,32 +886,6 @@ export function createAccountHostTaskRuntime(
                 // and continue to receive a synchronized selection.
                 if (receipts.length && !(await confirmAttachments(active)))
                   throw denied();
-                if (selected && !modelSync) {
-                  const projection = await scope.invoke(
-                    {
-                      endpoint: 'session/projections',
-                      scopeId,
-                      args: TYPERT_REMOTE.methods['session/projections']
-                        .input({ strict: true })
-                        .create()
-                        .parse({
-                          request: { sessionId: binding.nativeSessionId },
-                        }),
-                    },
-                    active,
-                  );
-                  const model = projectedPromptSelection.safeParse(
-                    projection?.endpoint === 'session/projections' &&
-                      projection.value?.kind === 'sequenced'
-                      ? projection.value.values.modelSelection
-                      : undefined,
-                  );
-                  if (
-                    !model.success ||
-                    !promptModelMatches(model.data, selected)
-                  )
-                    throw unavailable();
-                }
                 if (selected && modelSync) {
                   stage = 'sync-model';
                   await readCurrentWorkspaceWriteContext(
@@ -982,7 +957,7 @@ export function createAccountHostTaskRuntime(
                 }
                 // A native turn can start as soon as its inbox offer lands.
                 // Retire the joined sync before that turn can register a tool write.
-                if (modelSync && !(await settleModelSync()))
+                if (modelSync && !(await settleModelSync(true)))
                   throw unavailable();
                 stage = 'inbox-authority';
                 if (

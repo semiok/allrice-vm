@@ -15,7 +15,10 @@ import {
 } from './d-entry-a2-write-revocation.ts';
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
-import { DEntryAccountModelPolicyBusy } from './d-entry-account-model-selection.ts';
+import {
+  DEntryAccountModelPolicyBusy,
+  readDEntryAccountModelPool,
+} from './d-entry-account-model-selection.ts';
 import {
   DEntryAccountPublicationStale,
   publishDEntryAccountOutput,
@@ -225,34 +228,45 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await expect(publish(true)).rejects.toBeInstanceOf(
       DEntryAccountPublicationStale,
     );
-    await db.begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-model-policy:' + employeeId}, 0))`;
-      const busy = {
-        ...proof,
-        sources: [
-          {
-            ...proof.sources[0]!,
-            modelRoutes: [
-              {
-                connectionId: randomUUID(),
-                provider: 'openai-codex' as const,
-                model: 'test',
-                efforts: ['high'],
-              },
-            ],
-          },
-        ],
-      };
-      await expect(
-        publishDEntryAccountOutput(
-          busy,
-          login.token,
-          new AbortController().signal,
-          enqueue,
-          db,
-        ),
-      ).rejects.toBeInstanceOf(DEntryAccountModelPolicyBusy);
-    });
+    const whilePolicyBusy = <T>(
+      verify: (publication: Promise<void>) => Promise<T>,
+    ) =>
+      db.begin(async (tx) => {
+        await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-model-policy:' + employeeId}, 0))`;
+        const busy = {
+          ...proof,
+          sources: [
+            {
+              ...proof.sources[0]!,
+              modelRoutes: [
+                {
+                  connectionId: randomUUID(),
+                  provider: 'openai-codex' as const,
+                  model: 'test',
+                  efforts: ['high'],
+                },
+              ],
+            },
+          ],
+        };
+        await expect(
+          db.begin((reader) =>
+            readDEntryAccountModelPool(binding, reader, true),
+          ),
+        ).rejects.toBeInstanceOf(DEntryAccountModelPolicyBusy);
+        return verify(
+          publishDEntryAccountOutput(
+            busy,
+            login.token,
+            new AbortController().signal,
+            enqueue,
+            db,
+          ),
+        );
+      });
+    await whilePolicyBusy((publication) =>
+      expect(publication).rejects.toBeInstanceOf(DEntryAccountModelPolicyBusy),
+    );
     await db`update allrice_sessions
       set created_at=clock_timestamp() - interval '2 seconds',
           expires_at=clock_timestamp() - interval '1 second'
@@ -260,8 +274,16 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await expect(publish(true)).rejects.toMatchObject({
       code: 'authentication_required',
     });
+    await whilePolicyBusy((publication) =>
+      expect(publication).rejects.toMatchObject({
+        code: 'authentication_required',
+      }),
+    );
     await db`update allrice_memberships set active=false where organization_id=${f.org} and user_id=${f.user}`;
     await expect(publish(true)).rejects.toMatchObject(denied);
+    await whilePolicyBusy((publication) =>
+      expect(publication).rejects.toMatchObject(denied),
+    );
     expect(enqueue).toHaveBeenCalledOnce();
   });
 

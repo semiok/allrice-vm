@@ -61,7 +61,7 @@ export class DEntryAccountModelPolicyBusy extends Error {
 export async function readDEntryAccountModelPool(
   target: ModelThread,
   sql: Sql = getDatabase(),
-  lock: boolean | 'publication' = false,
+  lock = false,
   openAiSolHigh = false,
 ) {
   const [employee] = await sql<{ id: string }[]>`
@@ -77,10 +77,7 @@ export async function readDEntryAccountModelPool(
   if (lock) {
     const [gate] = await sql<{ locked: boolean }[]>`
       select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-model-policy:' + employee.id},0)) as locked`;
-    if (!gate?.locked) {
-      if (lock === 'publication') throw new DEntryAccountModelPolicyBusy();
-      throw deny();
-    }
+    if (!gate?.locked) throw new DEntryAccountModelPolicyBusy();
   }
   // Default bookkeeping rows created after 0267 have explicit provenance.
   // Existing rows with uncertain provenance retain their restrictions.

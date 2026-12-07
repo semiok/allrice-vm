@@ -1,9 +1,12 @@
+import { DEntryAccountModelPolicyBusy } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { expect, it, vi } from 'vitest';
 import { promptModelMatches } from '../account-capabilities/model-wire.js';
+import { retryAccountPromptPreparation } from '../employee-task-queue.js';
 import {
   accountInboxFailureDiagnostic,
+  completeAccountModelSync,
   joinAccountModelSync,
 } from './tasks.js';
 
@@ -95,6 +98,27 @@ it('retains the model write fence when a queued Guest command cannot join', asyn
     ),
   ).resolves.toEqual({ ok: false, joined: true, error: timeout });
   expect(stopped).not.toHaveBeenCalled();
+});
+
+it('continues exact model-sync cleanup after a database outage leaves the inbox fence', async () => {
+  const offline = Error('test database offline');
+  const settle = vi
+    .fn()
+    .mockRejectedValueOnce(offline)
+    .mockRejectedValueOnce(offline)
+    .mockResolvedValue(undefined);
+  const report = vi.fn();
+  await expect(completeAccountModelSync(settle, report)).resolves.toBe(false);
+  expect(settle).toHaveBeenCalledOnce();
+  const host = new AbortController();
+  await expect(
+    completeAccountModelSync(settle, report, host.signal),
+  ).resolves.toBe(true);
+  expect(settle).toHaveBeenCalledTimes(3);
+  expect(report).toHaveBeenCalledTimes(2);
+  expect(
+    retryAccountPromptPreparation(new DEntryAccountModelPolicyBusy()),
+  ).toBe(true);
 });
 
 it('retains nested native offer and cancellation codes without logging reply data', () => {

@@ -22,6 +22,7 @@ import {
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
 import {
+  DEntryAccountModelPolicyBusy,
   lockDEntryAccountModelSelection,
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
@@ -371,7 +372,8 @@ async function lockSources(
     })
   )
     return deny();
-  let stalePicker = false;
+  let issue:
+    DEntryAccountModelPolicyBusy | DEntryAccountPublicationStale | undefined;
   for (const source of roots) {
     const target = {
       organizationId,
@@ -385,16 +387,21 @@ async function lockSources(
       await lockDEntryAccountModelSelection(tx, source);
       const selection = await readDEntryAccountModelSelection(target, tx, true);
       if ((selection?.revision ?? null) !== source.modelSelectionRevision)
-        stalePicker = true;
+        issue ??= new DEntryAccountPublicationStale();
     }
     if (!source.modelRoutes?.length) continue;
     // The actual model policies can change without editing the picker.
     const pool = await readDEntryAccountModelPool(
       target,
       tx,
-      'publication',
+      true,
       source.modelRoutes.some(({ provider }) => provider === 'openai'),
-    );
+    ).catch((error: unknown) => {
+      if (!(error instanceof DEntryAccountModelPolicyBusy)) throw error;
+      issue = error;
+      return undefined;
+    });
+    if (!pool) continue;
     for (const route of source.modelRoutes)
       if (
         !pool.some(
@@ -409,7 +416,7 @@ async function lockSources(
       )
         return deny();
   }
-  return stalePicker;
+  return issue;
 }
 
 /** The callback enqueues bytes synchronously. Waiting for a socket or a
@@ -448,19 +455,16 @@ export async function publishDEntryAccountOutput(
       )
     )
       return deny();
-    const stalePicker = await lockSources(tx, scope);
-    return { login, stalePicker };
+    const issue = await lockSources(tx, scope);
+    return { login, issue };
   }
 
-  function write({
-    login,
-    stalePicker,
-  }: Awaited<ReturnType<typeof authorize>>) {
+  function write({ login, issue }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
     const now = performance.now();
     if (now >= portal) return deny();
     if (now >= login) throw new DataAccessError('authentication_required');
-    if (stalePicker) throw new DEntryAccountPublicationStale();
+    if (issue) throw issue;
     enqueue();
   }
 
@@ -476,7 +480,7 @@ export async function publishDEntryAccountOutput(
       return deny();
     let authority: Awaited<ReturnType<typeof authorize>> = {
       login: -Infinity,
-      stalePicker: false,
+      issue: undefined,
     };
     await publishDEntryBrandMediaBootstrap(
       {
