@@ -61,8 +61,9 @@ afterEach(async () => {
     throw new AggregateError(failures, 'Fixture cleanup failed');
 });
 
-it.each(['schedule', 'goal'] as const)(
+it.skipIf(!cli).each(['schedule', 'goal'] as const)(
   'publishes the managed tools and rechecks the %s source after the native FIFO',
+  { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'] },
   async (kind) => {
     const ctx = new Context();
     cleanup.push(async () => ctx.fiber.dispose());
