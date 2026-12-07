@@ -24,7 +24,7 @@ import {
 } from '../../../../../lib/d-entry/native-worker';
 import { dEntryErrorResponse } from '../../../../../lib/d-entry/responses';
 import { bindBrowserReply } from '../../../../../lib/d-entry/account-workbench-http';
-import { brandMediaPortalDeadline } from '../../../../../lib/d-entry/brand-media-portal';
+import { browserAccountPublication } from '../../../../../lib/d-entry/brand-media-portal';
 
 export const runtime = 'nodejs';
 
@@ -95,18 +95,22 @@ export async function PATCH(
       );
       const rawAccount = request.headers.get('x-allrice-account-id');
       const account = rawAccount === null ? null : UuidSchema.parse(rawAccount);
-      const portalExpiresAt = account
-        ? brandMediaPortalDeadline(request, context, selection.workspaceId)
+      const publication = account
+        ? browserAccountPublication(request, context, selection.workspaceId)
         : undefined;
       const response =
         account === null
           ? await requestDEntryWorker(current, 'session-change', { change })
-          : await requestAccountWorkbench(current, 'session-change', {
-              accountId: account,
-              selection,
-              change,
-              ...(portalExpiresAt !== undefined && { portalExpiresAt }),
-            });
+          : await requestAccountWorkbench(
+              { ...current, ...(publication && { publication }) },
+              'session-change',
+              {
+                accountId: account,
+                selection,
+                change,
+                portalExpiresAt: publication?.portalExpiresAt,
+              },
+            );
       const result = DEntrySessionChangeResultSchema.parse(
         await response.json(),
       );

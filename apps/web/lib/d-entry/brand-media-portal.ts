@@ -3,6 +3,7 @@ import type { RequestContext } from '@allrice/contracts';
 import { NextRequest } from 'next/server';
 import {
   isUnifiedPortalHost,
+  portalAccountKind,
   portalAuthEnabled,
   resolvePortal,
 } from '../portal/config';
@@ -33,4 +34,15 @@ export function brandMediaPortalDeadline(
   )
     throw new DataAccessError('authorization_denied');
   return signed.expiresAt * 1000;
+}
+
+export function browserAccountPublication(
+  request: Request,
+  context: RequestContext,
+  workspaceId = context.workspaceId,
+) {
+  return {
+    portalExpiresAt: brandMediaPortalDeadline(request, context, workspaceId),
+    accountKind: portalAccountKind(request.headers.get('host')),
+  };
 }

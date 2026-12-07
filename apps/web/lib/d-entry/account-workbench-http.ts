@@ -31,7 +31,10 @@ import { z } from 'zod';
 import { requireRequestContext, sessionCookieName } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { portalAccountKind } from '../portal/config';
-import { brandMediaPortalDeadline } from './brand-media-portal';
+import {
+  brandMediaPortalDeadline,
+  browserAccountPublication,
+} from './brand-media-portal';
 import {
   accountWorkbenchAppearanceMarkup,
   readAccountWorkbenchAppearance,
@@ -74,14 +77,7 @@ async function currentAccountRequest(request: Request) {
     context,
     token,
     signal: request.signal,
-    publication: {
-      portalExpiresAt: brandMediaPortalDeadline(
-        request,
-        context,
-        context.workspaceId,
-      ),
-      accountKind: portalAccountKind(request.headers.get('host')),
-    },
+    publication: browserAccountPublication(request, context),
   };
 }
 

@@ -58,6 +58,7 @@ import {
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
@@ -146,6 +147,7 @@ type Trial = {
     login: RequestContext,
     signal: AbortSignal,
   ) => Promise<DEntryAccountDirectory>;
+  beforeCurrent?: (login: RequestContext, signal: AbortSignal) => Promise<void>;
 };
 
 function queueTrial(
@@ -359,8 +361,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           loginSessionId: login.sessionId!,
           vmId: host.vmId,
           revoked: stop.signal,
-          assertCurrent: async (_caller, signal) => {
+          assertCurrent: async (caller, signal) => {
             signal.throwIfAborted();
+            await trial?.beforeCurrent?.(caller, signal);
             captureDEntryAccountPublicationOwner({ host, jobId }, source);
           },
           async directory(initial, signal) {
@@ -672,7 +675,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(prepared.status).toBe(200);
       expect(await prepared.json()).toEqual({ state: 'preparing' });
       owner = document(context);
-      const change = (change: object) => {
+      const change = (
+        change: object,
+        currentLogin = login,
+        extra: Record<string, string> = {},
+      ) => {
         const target = new URL('/api/v1/sessions/' + thread.id, origin);
         target.search = new URLSearchParams({
           entry: '4.0',
@@ -682,13 +689,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         return fetch(target, {
           method: 'PATCH',
           headers: {
-            cookie: 'allrice_session=' + login.token,
+            cookie: 'allrice_session=' + currentLogin.token,
             origin,
             'content-type': 'application/json',
             'x-allrice-account-id': scope.accountId,
-            'x-allrice-expected-session-id': context.sessionId!,
+            'x-allrice-expected-session-id': currentLogin.id,
             'x-allrice-organization-id': organizationId,
             'x-allrice-workspace-id': workspaceId,
+            ...extra,
           },
           body: JSON.stringify(change),
         });
@@ -922,11 +930,48 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(expiredDirectory.status).toBe(401);
       expect(expiredOnRead.receipts).toEqual([]);
       expect(signOutBeforeDirectoryRead).toHaveBeenCalledOnce();
+      const personVm = createProductionPersonVmAuthority();
+      try {
+        for (const expected of [401, 403]) {
+          const login = await createSession(personId);
+          const context = await authenticateSession(login.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!context) throw Error('missing PersonVM revalidation login');
+          owner = document(context);
+          const active = (trial = queueTrial('http-body', login, false));
+          const loseAuthority = vi.fn(
+            async (current: RequestContext, signal: AbortSignal) => {
+              if (expected === 401) await revokeSession(login.token);
+              else
+                await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+              await personVm.authority.authorize(current, 'read', signal);
+            },
+          );
+          let reads = 0;
+          active.beforeCurrent = async (current, signal) => {
+            if (++reads === 2) await loseAuthority(current, signal);
+          };
+          try {
+            const response = await readAccountResponse(login);
+            expect(response.status).toBe(expected);
+            expect(loseAuthority).toHaveBeenCalledOnce();
+            expect(active.receipts).toEqual([]);
+          } finally {
+            if (expected === 403)
+              await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+          }
+        }
+      } finally {
+        await personVm.close();
+      }
       owner = document(boundContext);
 
       const portalEnabled = process.env.ALLRICE_PORTAL_AUTH_ENABLED;
       const portalSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
       const localPortal = process.env.ALLRICE_LOCAL_PORTAL;
+      const platformAdmins = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
       vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '1');
       vi.stubEnv(
         'ALLRICE_PORTAL_SESSION_SECRET',
@@ -1022,6 +1067,69 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             restoreClock?.();
           }
         }
+        const [accountUser] = await db<
+          { email: string }[]
+        >`select email from allrice_users where id=${personId}`;
+        if (!accountUser) throw Error('missing portal fixture user');
+        const promoted = 'directory-kind-change@fixture.invalid';
+        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', promoted);
+        trial = queueTrial('http-body', boundLogin, false);
+        const changed = await change(
+          { title: 'Authorized portal edit' },
+          boundLogin,
+          extra,
+        );
+        expect(changed.status).toBe(200);
+        expect((await changed.json()).session.title).toBe(
+          'Authorized portal edit',
+        );
+        for (const boundary of ['worker', 'web'] as const) {
+          const active = (trial = queueTrial(
+            'http-body',
+            boundLogin,
+            boundary === 'web',
+          ));
+          active.holdAt = 0;
+          const promote = () =>
+            db`update allrice_users set email=${promoted} where id=${personId}`;
+          const validateWorkerKind = vi.fn(
+            async (proof: DEntryAccountPublication) => {
+              expect(proof.accountKind).toBe('employee');
+              if (boundary === 'worker') await promote();
+            },
+          );
+          active.beforeWorkerPublication = validateWorkerKind;
+          try {
+            const updated = change(
+              { title: 'Role changed before ' + boundary },
+              boundLogin,
+              extra,
+            );
+            if (boundary === 'web') {
+              await Promise.race([
+                active.atGate!.promise,
+                updated.then((reply) => {
+                  throw Error(
+                    'role change did not reach Web gate: ' + reply.status,
+                  );
+                }),
+              ]);
+              await promote();
+              active.resume!.resolve();
+            }
+            const reply = await updated;
+            expect(reply.status).toBe(boundary === 'worker' ? 404 : 403);
+            expect(validateWorkerKind).toHaveBeenCalledOnce();
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+            ).toHaveLength(Number(boundary === 'web'));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'handoff'),
+            ).toHaveLength(0);
+          } finally {
+            await db`update allrice_users set email=${accountUser.email} where id=${personId}`;
+          }
+        }
         expect(
           await authenticateSession(boundLogin.token, {
             organizationId,
@@ -1032,6 +1140,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', portalEnabled);
         vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', portalSecret);
         vi.stubEnv('ALLRICE_LOCAL_PORTAL', localPortal);
+        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmins);
       }
 
       const samples: AuthoritySample[] = [];

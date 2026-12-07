@@ -788,6 +788,21 @@ export function createDEntryAccountWorkbenchHandlers(
     if (!matchesLogin(document) || !document) throw denied();
     const lifetime = createLinkedAbortSignal([signal, document.revoked]);
     const active = lifetime.signal;
+    async function explainAuthorityDenial(check: AbortSignal): Promise<never> {
+      const latest = await read(check, () =>
+        context(token, org, document!.scope.workspaceId, check, {
+          observe: true,
+        }),
+      );
+      if (
+        latest.sessionId !== document!.loginSessionId ||
+        latest.actor.id !== document!.personId
+      )
+        throw new DataAccessError('authentication_required');
+      // The attempt was refused, and this fresh login check established
+      // neither a lost principal nor an expired login.
+      throw unavailable();
+    }
     async function current(
       caller: AbortSignal,
       options?: { observe: true } | { recordActivity: true },
@@ -805,7 +820,16 @@ export function createDEntryAccountWorkbenchHandlers(
         current.actor.id !== document!.personId
       )
         throw denied();
-      await document!.assertCurrent(current, check, cancellableReads);
+      try {
+        await document!.assertCurrent(current, check, cancellableReads);
+      } catch (error) {
+        if (
+          error instanceof PersonVmError &&
+          error.code === 'AUTHORIZATION_DENIED'
+        )
+          await explainAuthorityDenial(check);
+        throw error;
+      }
       check.throwIfAborted();
       return await current;
     }
@@ -813,6 +837,7 @@ export function createDEntryAccountWorkbenchHandlers(
       document,
       active,
       current,
+      explainAuthorityDenial,
       renew: () => renew(document),
       [Symbol.dispose]: lifetime.dispose,
     };
@@ -869,6 +894,7 @@ export function createDEntryAccountWorkbenchHandlers(
     let portalExpiresAt: number | undefined;
     let statusBound = false;
     let statusAdmitted = false;
+    let explainStatusDenial: (() => Promise<never>) | undefined;
     let assertRenewalIntent: (() => void) | undefined;
     function assertPortal() {
       assertPortalDeadline(portalExpiresAt);
@@ -1373,10 +1399,13 @@ export function createDEntryAccountWorkbenchHandlers(
             }
           : undefined,
       );
-      const { document, current, active, renew } = admission;
+      const { document, current, active, renew, explainAuthorityDenial } =
+        admission;
       statusBound =
         operation === 'status' &&
         requestedWorkspace === document.scope.workspaceId;
+      if (statusBound)
+        explainStatusDenial = () => explainAuthorityDenial(signal);
       if (renewable) loss = { revoked: document.revoked, renew };
       const authorize = (checking: AbortSignal) =>
         current(checking, observedNavigation ? { observe: true } : undefined);
@@ -1852,6 +1881,12 @@ export function createDEntryAccountWorkbenchHandlers(
         // from an unauthorized document. No admitted write is replayed.
         failure = await loss.renew().catch((reason: unknown) => reason);
       }
+      if (
+        explainStatusDenial &&
+        failure instanceof PersonVmError &&
+        failure.code === 'AUTHORIZATION_DENIED'
+      )
+        failure = await explainStatusDenial().catch((cause: unknown) => cause);
       const statusDenied =
         statusBound &&
         ((failure instanceof IdentityError &&

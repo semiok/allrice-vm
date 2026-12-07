@@ -392,10 +392,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         waitForPromptFact(new Promise<void>(() => {}), active),
       );
       await expect(usingRoute).rejects.toMatchObject({
-        code: 'authorization_denied',
+        code: 'LEASE_CONFLICT',
+      });
+      await vi.waitFor(async () => {
+        const [login] = await db`select expires_at<=clock_timestamp() as expired
+          from allrice_sessions where id=${scope.loginId}`;
+        expect(login?.expired).toBe(true);
       });
       await expect(routing.route(scope)).rejects.toMatchObject({
-        code: 'authorization_denied',
+        code: 'authentication_required',
       });
       expect(observed.changes).toEqual([]);
     });
@@ -443,7 +448,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const result = expect(
         routing.route(scope, verifying, true),
       ).rejects.toMatchObject({
-        code: 'authorization_denied',
+        code: 'authentication_required',
       });
       try {
         await snapshot.promise;
