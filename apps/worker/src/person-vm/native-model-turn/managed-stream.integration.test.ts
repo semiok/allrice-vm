@@ -120,20 +120,27 @@ it('consumes a handle only for the exact request, service signal and incarnation
     const call = modelBinding();
     const carrier = openCarrier(registry, call.vm, owner.signal);
     expect(carrier.confirm(carrier.proof)).toBe(true);
+    const subagentGrantEpoch = randomUUID();
     const request = Object.assign(new IncomingMessage(new Socket()), {
       method: 'POST',
       url: '/v1/stream',
       headers: {
         'x-allrice-model-contract': '1',
-        [header]: encode(selection(carrier.proof.offer)),
+        [header]: encode({
+          ...selection(carrier.proof.offer),
+          subagentGrantEpoch,
+        }),
       },
     });
-    const authorize = async () => ({
-      call,
-      lifetime: owner.signal,
-      prepare: async () => {},
-      close: () => {},
-    });
+    const authorize = async (selected: ManagedStreamSelection) => {
+      expect(selected.subagentGrantEpoch).toBe(subagentGrantEpoch);
+      return {
+        call,
+        lifetime: owner.signal,
+        prepare: async () => {},
+        close: () => {},
+      };
+    };
     await expect(
       other.resolve(request, call.vm, service.signal, authorize),
     ).rejects.toThrow('DENIED');

@@ -327,6 +327,8 @@ export function createProductionAccountModel(
       !attempt.recipient ||
       (wanted.managed &&
         (kind !== 'assistant' ||
+          parent !== null ||
+          rootRelay ||
           !adoption ||
           attempt.observation?.proofState !== 'adopted' ||
           adoption.kind !== 'ordinary-human-message' ||

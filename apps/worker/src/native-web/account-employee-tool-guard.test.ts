@@ -34,6 +34,7 @@ import ToolRuntime, {
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
+import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
@@ -57,8 +58,8 @@ import {
 
 it('opens the next A2 schedule window after joining the previous native write', async () => {
   const enqueue = createAccountScheduleMutationQueue();
-  const persisting = Promise.withResolvers<void>();
-  const persisted = Promise.withResolvers<void>();
+  const persisting = deferred();
+  const persisted = deferred();
   const writes = {
     registerSchedule: vi.fn(async () => performance.now() + 5_000),
     discard: vi.fn(async () => {}),
