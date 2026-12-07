@@ -1507,7 +1507,7 @@ export function guestTurnStateSource(source, runId) {
     ],
     [
       'const [message] = inputs;',
-      'bench42TurnState("enter", agent.session.id, prep?.candidate, { turn, callerMatches: prep?.caller === caller, inputCount: inputs.length, messageMatches: !!(message && prep && message.id === prep.messageId), claimTurn: claim?.turn });',
+      'bench42TurnState("enter", agent.session.id, prep?.candidate, { turn, callerMatches: prep?.caller === caller, inputCount: inputs.length, sourceKinds: messages.map(({ source }) => source.kind).filter((kind) => /^[a-z-]{1,32}$/u.test(kind)), messageMatches: !!(message && prep && message.id === prep.messageId), claimTurn: claim?.turn });',
       'enter',
     ],
     [

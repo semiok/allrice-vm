@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
+import { isNativeTurnAdvisory } from './tool-disclosure.js';
 import {
   accountTurnBindingPending,
   accountTurnProtocolUnconfirmed,
@@ -239,6 +240,7 @@ export function createGuestTurnContext(input: {
         staged.delete(locator.sessionId);
     },
     claim(agent: Agent, message: NativeInput, turn: number) {
+      if (isNativeTurnAdvisory(message)) return;
       const prior = currentClaim(agent);
       const stagedCandidate = staged.get(agent.session.id)?.candidate;
       const pending = stagedFor(agent);
@@ -272,14 +274,21 @@ export function createGuestTurnContext(input: {
       const claim = currentClaim(agent);
       const prep = claim?.preparation;
       const inputs = messages.filter(
-        (message) => message.source.kind !== 'runtime-context',
+        (message) => !isNativeTurnAdvisory(message),
       );
       const [message] = inputs;
+      if (claim?.turn !== turn || !prep || caller.aborted) return;
       if (
-        claim?.turn === turn &&
-        prep &&
+        'authority' in prep.candidate &&
+        (inputs.length > 1 || (prep.receipt && inputs.length > 0))
+      ) {
+        // A new input joined the step. Check the mixed turn through its own
+        // native proof instead of extending the earlier human occurrence.
+        claim.preparation = undefined;
+        return;
+      }
+      if (
         ('authority' in prep.candidate || prep.caller === caller) &&
-        !caller.aborted &&
         inputs.length === 1 &&
         message &&
         message.id === prep.messageId &&

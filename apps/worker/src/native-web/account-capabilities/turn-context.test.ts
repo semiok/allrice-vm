@@ -131,14 +131,19 @@ function nativeInput({ locator }: AccountTurnCandidate): NativeInput {
   } as NativeInput;
 }
 
-async function claim(f: Fixture, pushed: AccountTurnCandidate, turn = 1) {
+async function claim(
+  f: Fixture,
+  pushed: AccountTurnCandidate,
+  turn = 1,
+  advisories: readonly NativeInput[] = [],
+) {
   const message = nativeInput(pushed);
   f.authority.stage(f.agent, pushed, f.lifetime.signal);
   f.authority.claim(f.agent, message, turn);
   await f.authority.withPrep(f.context, async (model) =>
     expect(model).toBe(pushed.preparation.modelRoute),
   );
-  f.authority.enter(f.agent, turn, f.turn.signal, [message]);
+  f.authority.enter(f.agent, turn, f.turn.signal, [message, ...advisories]);
   return message;
 }
 
@@ -218,7 +223,11 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
       },
     },
   });
-  const message = await claim(f, staged);
+  const time = {
+    id: randomUUID(),
+    source: { kind: 'time-context', form: 'snapshot' },
+  } as NativeInput;
+  const message = await claim(f, staged, 1, [time]);
   const selected = f.value.modelRoute!;
   const invocation = (step: number) =>
     f.authority.withDispatch(
@@ -253,6 +262,7 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
   await f.authority.withPrep(f.context, async (model) =>
     expect(model).toEqual(selected),
   );
+  f.authority.enter(f.agent, 1, f.turn.signal, [time]);
   await expect(invocation(2)).resolves.toEqual(selected);
   expect(take(2)).toBe(receipt);
   await invocation(3);
@@ -264,6 +274,12 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
   expect(f.readPrep).not.toHaveBeenCalled();
   expect(f.readDispatch).not.toHaveBeenCalled();
   expect(f.readLegacyBinding).not.toHaveBeenCalled();
+
+  f.assertCarrier.mockImplementation(() => {});
+  f.authority.enter(f.agent, 1, f.turn.signal, [nativeInput(candidate(f))]);
+  await invocation(4);
+  expect(f.readDispatch).toHaveBeenCalledOnce();
+  expect(take(4)).toBeUndefined();
 });
 
 it('checks picker changes after native ACK and after configuration on a selectable root', async () => {
