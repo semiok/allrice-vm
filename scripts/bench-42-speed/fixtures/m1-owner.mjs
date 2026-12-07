@@ -26,13 +26,17 @@ import { syntheticCodexCredentials } from '../native-dsh.ts';
 import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
-import { shutdownTraceFile } from '../trace-probe.mjs';
+import { guestTracePath, shutdownTraceFile } from '../trace-probe.mjs';
 import { fixtureTraceSealed } from '../trace-writer.mjs';
 import { resolveServiceBuildSource } from '../../dev-release/prepare-identity-root.mjs';
 
 const watchdogHeartbeat = 'worker-heartbeat.sock';
 const watchdogDeadlineMs = 2000;
 const monoMs = () => Number(process.hrtime.bigint()) / 1_000_000;
+
+export function accountPreparationWaitMs(elapsedMs) {
+  return Math.max(0, Math.min(60_000, 90_000 - elapsedMs));
+}
 
 export function shutdownProbeSummary(raw, runId, workerPid, requestedMonoMs) {
   if (!raw) return { state: 'missing' };
@@ -1144,6 +1148,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         runId: input.runId,
         personId: account.personId,
         async open(page, signal) {
+          const startedAt = performance.now();
           signal.throwIfAborted();
           await page.context().addCookies([
             {
@@ -1199,6 +1204,24 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             entry?.ok() && new URL(page.url()).origin === origin,
             'm1-workbench-entry-unavailable',
           );
+          // Give account preparation its own bounded window before the
+          // editor wait. Page priming can still be copying the sealed image
+          // when the first navigation has committed.
+          const timeout = accountPreparationWaitMs(
+            performance.now() - startedAt,
+          );
+          if (!timeout) return;
+          try {
+            await page.waitForURL(
+              (url) =>
+                url.origin === origin &&
+                url.pathname === '/chatflow/4.0/account',
+              { waitUntil: 'commit', timeout },
+            );
+          } catch (error) {
+            signal.throwIfAborted();
+            if (failureCode(error) !== 'timeout') throw error;
+          }
         },
       };
     },
@@ -1215,16 +1238,10 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         'm1-guest-trace-not-ready',
       );
       return (
-        // Even the maximum matrix fits here (up to four short marks per call).
+        // Frames, reference fetches and turn reads share the Guest journal.
         (
           await guest.run(
-            [
-              'exec',
-              guest.name,
-              '--',
-              'cat',
-              '/tmp/allrice-b42-' + input.runId + '.jsonl',
-            ],
+            ['exec', guest.name, '--', 'cat', guestTracePath(input.runId)],
             64 * 1024 * 1024,
           )
         ).stdout

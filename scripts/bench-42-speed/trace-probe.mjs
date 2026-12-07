@@ -58,6 +58,15 @@ export function firstWriteSource(source) {
     /catch \(error\) \{\s+(?:\/\/[^\n]*\n\s*)*if \(authorized \|\|\s*wire\.wroteBody \|\|/u.exec(
       source,
     )?.[0];
+  const writable =
+    /if \(options\.canDispatchModel\?\.\(\) === false\)\s+throw proofPending;/u.exec(
+      source,
+    )?.[0];
+  const retryDecision = /if \(!retry\)\s+throw error;/u.exec(source)?.[0];
+  const reconnect =
+    /wire\.dispose\(\);\s+wireLifetime\.dispose\(\);\s+reconnectOwned = wire\.owned;/u.exec(
+      source,
+    )?.[0];
   const fail =
     /catch \(error\) \{\s+stopWire.abort\(error\);\s+releaseBody\(\);/u.exec(
       source,
@@ -68,6 +77,9 @@ export function firstWriteSource(source) {
     !socketProof ||
     !proofFailure ||
     !retry ||
+    !writable ||
+    !retryDecision ||
+    !reconnect ||
     !fail
   )
     throw Error('BENCH_TRACE_ANCHOR_CHANGED first-write');
@@ -89,6 +101,13 @@ export function firstWriteSource(source) {
       authorize + '\nbenchFirstWrite = ' + use + '.firstWriteStart(benchWire);',
       'start',
     ],
+    [
+      writable,
+      'if (' +
+        use +
+        '.observeWriteProof(benchFirstWrite, () => options.canDispatchModel?.()) === false) throw proofPending;',
+      'writable',
+    ],
     [allow, use + '.firstWriteRelease(benchFirstWrite);\n' + allow, 'release'],
     [
       socketProof,
@@ -99,7 +118,9 @@ export function firstWriteSource(source) {
       proofFailure,
       proofFailure.replace(
         '{',
-        '{\n' + use + '.firstWriteGuard(benchFirstWrite, error, true);',
+        '{\n' +
+          use +
+          '.firstWriteGuard(benchFirstWrite, error, true, wireProofPending && wire.rejectedBeforeFlush);',
       ),
       'socket-failure',
     ],
@@ -116,12 +137,39 @@ export function firstWriteSource(source) {
       ),
       index === 0 ? 'retry' : 'failed',
     ]),
+    [
+      retryDecision,
+      retryDecision +
+        '\n' +
+        use +
+        '.firstWriteRetry(benchFirstWrite, error, error === proofPending ? "delivery-proof-pending" : typeof retry === "object" ? "authority-retry-budget" : "transient-authority");',
+      'retry-decision',
+    ],
+    [
+      reconnect,
+      use +
+        '.firstWriteRetry(benchFirstWrite, error, "socket-proof-pending");\n' +
+        reconnect,
+      'retry-socket',
+    ],
   ]) {
     source = replaceObservation(
       source,
       anchor,
       replacement,
       'first-write-' + label,
+    );
+  }
+  if (source.includes('const joinsPendingProof =')) {
+    const join = 'if (error === proofPending && joinsPendingProof) {';
+    source = replaceObservation(
+      source,
+      join,
+      join +
+        '\n' +
+        use +
+        '.firstWriteRetry(benchFirstWrite, error, "join-pending-delivery-proof");',
+      'first-write-join-pending-proof',
     );
   }
   return source;
@@ -255,6 +303,21 @@ export function a4DispatcherSource(source) {
       anchor + '\n' + use + '.a4Task(' + task + '?.requestId);',
       'a4-dispatcher-binding',
     );
+  const observe = 'async function observe(task, active) {';
+  const settle =
+    'await (commit ? commit(apply, "observation", task.requestId) : apply());';
+  source = replaceObservation(
+    source,
+    observe,
+    observe + '\nreturn ' + use + '.withinTask(task.requestId, async () => {',
+    'a4-observe-scope',
+  );
+  source = replaceObservation(
+    source,
+    settle,
+    settle + '\n}, "observation");',
+    'a4-observe-scope-end',
+  );
   return source;
 }
 
@@ -408,6 +471,17 @@ export function vmShutdownSource(source) {
 }
 
 function executionSource(source) {
+  source = observeLeaseRetry(
+    source,
+    /if \(!\(await lockAccountSchedule\(tx, call\.vm, call\.native\.sessionId, id\)\)\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+    '"schedule-lock-unavailable"',
+  );
+  source = observeLeaseRetry(
+    source,
+    /if \(scheduleWriteCurrent\?\.\(\) === false\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+    '"schedule-write-guard-invalid"',
+    { count: 2 },
+  );
   const entry = 'async resolve(request, binding, signal) {';
   const resolveEnd = 'return await run(signal, resolve);';
   const failure = 'logModelReferenceFailure(stage, error, signal);';
@@ -644,8 +718,344 @@ function egressSource(source) {
   return source.slice(0, start) + handler + source.slice(end);
 }
 
-export function guestSource(source, runId) {
+function accountMuxSource(source) {
+  const start = 'const joined = (async () => {';
+  const close =
+    /\}\)\(\)(\s+\.catch\(async \(error\) => \{\s+if \(!child\.aborted)/u.exec(
+      source,
+    );
+  if (!close) throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-close');
+  const open = 'const native = await openNativeDocument(input);';
+  source = replaceObservation(
+    source,
+    open,
+    'const native = await ' +
+      use +
+      '.logicalDocument(input.context.requestId, () => openNativeDocument(input));',
+    'account-document-open',
+  );
+  source = replaceObservation(
+    source,
+    start,
+    'const benchMux = ' +
+      use +
+      '.captureReadOwner(' +
+      use +
+      '.logicalMux(streamEndpoints.has(endpoint) || isAccountTerminalEndpoint(endpoint) || endpoint === "job/list" ? endpoint : undefined));\nconst joined = ' +
+      use +
+      '.readUnderOwner(benchMux, "stream", async () => {',
+    'account-mux-open',
+  );
+  source = replaceObservation(
+    source,
+    close[0],
+    '})' + close[1],
+    'account-mux-close',
+  );
+  source = replaceObservation(
+    source,
+    '.then(run)',
+    '.then(() => ' + use + '.readUnderOwner(benchMux, "refresh", run))',
+    'account-mux-refresh',
+  );
+
+  // Scope each item after iteration yields. Wrap the whole item so its
+  // delivery and title projection retain the same endpoint across awaits.
+  const item =
+    /for await \(const item of stream\) \{\s+if \(item\.scopeId !== scopeId \|\|\s+!isRemoteJsonValue\(item\.value\)\)\s+throw denied\(\);\s+const current = authority/u.exec(
+      source,
+    )?.[0];
+  const itemEnd =
+    /\}(\s+\}\s+finally \{\s+scheduleObservers\.delete\(notifySchedule\);)/u.exec(
+      source,
+    );
+  const first = item === undefined ? -1 : source.indexOf(item);
+  const last = itemEnd?.index ?? -1;
+  if (!item || !itemEnd || first < 0 || last < first)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item');
+  const itemBody = source.slice(first, last);
+  const continues = itemBody.split('continue;');
+  if (continues.length !== 3)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item-continue');
+  return replaceObservation(
+    source,
+    itemBody + itemEnd[0],
+    continues
+      .join('return;')
+      .replace(
+        'for await (const item of stream) {',
+        'for await (const item of stream) {\nawait ' +
+          use +
+          '.readUnderOwner(benchMux, "item", async () => {',
+      ) +
+      '\n});\n}' +
+      itemEnd[1],
+    'account-mux-item',
+  );
+}
+
+function accountDocumentSource(source) {
+  const bound = 'const check = AsyncResource.bind(admission.current);';
+  return replaceObservation(
+    source,
+    bound,
+    'const benchCurrent = AsyncResource.bind((owner, ...args) => ' +
+      use +
+      '.readUnderOwner(owner, undefined, () => admission.current(...args)));\n' +
+      'const check = (...args) => benchCurrent(' +
+      use +
+      '.captureReadOwner(), ...args);',
+    'account-document-bound-current',
+  );
+}
+
+function documentOwnerSource(source) {
+  const entry = 'async function assertCurrent(next, signal, observe) {';
+  const start = source.indexOf(entry);
+  const tail = /\n\s*\}(\s+let revision = 0;\s+let selectionOrder = 0;)/u.exec(
+    source.slice(start),
+  );
+  if (start < 0 || !tail)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-document-proof-end');
+  source = replaceObservation(
+    source,
+    tail[0],
+    '\n});\n}' + tail[1],
+    'account-document-proof-end',
+  );
+  return replaceObservation(
+    source,
+    entry,
+    entry +
+      '\nreturn ' +
+      use +
+      '.logicalDocument(next.requestId, async () => {',
+    'account-document-proof-start',
+  );
+}
+
+function nativeDocumentSource(source) {
+  const current = 'assertCarrier(entry, owner, checking, { shortRead: true })';
+  return replaceObservation(
+    source,
+    current,
+    use + '.logicalDocument(context.requestId, () => ' + current + ')',
+    'account-document-current',
+  );
+}
+
+function followAuthoritySource(source) {
+  const renew =
+    /await verify\(signal\);\s+await observation\.observeThroughCommit\(signal\);/u.exec(
+      source,
+    )?.[0];
+  const ready =
+    /return \(!pending &&\s+!changePending &&\s+validUntil !== Infinity &&\s+performance\.now\(\) < validUntil\);/u.exec(
+      source,
+    )?.[0];
+  if (!renew || !ready)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED follow-authority');
+  const schedule = 'function scheduleCheck() {';
+  source = replaceObservation(
+    source,
+    schedule,
+    'const benchAuthority = ' +
+      use +
+      '.captureReadOwner();\nlet benchVerified = false;\n' +
+      schedule,
+    'follow-authority-scope',
+  );
+  source = replaceObservation(
+    source,
+    renew,
+    'const benchCheck = ' +
+      use +
+      '.readOperation(benchAuthority, benchVerified ? "renewal" : "initial");\nbenchVerified = true;\n' +
+      'await ' +
+      use +
+      '.readUnderOwner(benchCheck, undefined, () => verify(signal));\n' +
+      'await ' +
+      use +
+      '.readUnderOwner(benchCheck, undefined, () => observation.observeThroughCommit(signal));',
+    'follow-authority-renewal',
+  );
+  return replaceObservation(
+    source,
+    ready,
+    'return ' +
+      use +
+      '.writeProofResult(' +
+      ready.slice(7, -1) +
+      ', () => changePending ? "proof-changed" : pending ? "proof-renewing" : validUntil === Infinity ? "proof-unestablished" : "proof-expired");',
+    'follow-authority-writable',
+  );
+}
+
+function guestControlHostSource(source) {
+  const begin = 'const job = entry.job;';
+  const end = /grantBudget\?\.dispose\(\);\s+\}(\s+\},\s+\};)/u.exec(source);
+  const dispatch = 'return dispatchCapability({';
+  const dispatchEnd = '}, response, active);';
+  if (!end) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-control-end');
+  for (const [anchor, replacement, label] of [
+    [
+      begin,
+      'const benchControl = ' +
+        use +
+        '.logicalScope("guest-control", body.command, "request");\n' +
+        'return ' +
+        use +
+        '.logicalRun(benchControl, async () => {\n' +
+        begin,
+      'start',
+    ],
+    [
+      'let admissionProof;',
+      'benchControl.logicalRequestKey = ' +
+        use +
+        '.hashIdentity(context.requestId);\nlet admissionProof;',
+      'request',
+    ],
+    [
+      'assertCurrent: turnRead ? assertAdmission : verify,',
+      'assertCurrent: (...args) => ' +
+        use +
+        '.logicalPhase(benchControl, "admission", () => (turnRead ? assertAdmission : verify)(...args)),',
+      'admission',
+    ],
+    [
+      dispatch,
+      'return ' +
+        use +
+        '.logicalPhase(benchControl, "dispatch", () => dispatchCapability({',
+      'dispatch',
+    ],
+    [dispatchEnd, '}, response, active));', 'dispatch-end'],
+    [end[0], end[0].slice(0, -end[1].length) + '\n});' + end[1], 'end'],
+  ])
+    source = replaceObservation(
+      source,
+      anchor,
+      replacement,
+      'guest-control-' + label,
+    );
+  return source;
+}
+
+function idleReadSource(source) {
+  for (const [call, kind] of [
+    ['withLinkedAbortSignal([lifetime], inspect, { timeoutMs })', 'inspection'],
+    ['store.listJoinedIdleStopCandidates(active)', 'recovery-inventory'],
+  ])
+    source = replaceObservation(
+      source,
+      call,
+      use +
+        '.logicalRun(' +
+        use +
+        '.logicalScope("idle-background", undefined, "' +
+        kind +
+        '"), () => ' +
+        call +
+        ')',
+      'idle-' + kind,
+    );
+  return source;
+}
+
+function observeLeaseRetry(
+  source,
+  site,
+  reason,
+  { cause = 'undefined', count = 1 } = {},
+) {
+  if ([...source.matchAll(site)].length !== count)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED lease-retry ' + reason);
+  return source.replace(site, (branch) =>
+    branch.replace(
+      /throw (new AccountAuthorityLeaseBusy\([^;\n]*\));/u,
+      (_, error) =>
+        'throw ' +
+        use +
+        '.firstWriteCause(' +
+        error +
+        ', ' +
+        reason +
+        ', ' +
+        cause +
+        ');',
+    ),
+  );
+}
+
+export function accountModelRetrySource(source) {
+  for (const [site, reason, options] of [
+    [
+      /registerModelDispatchRetryBudget\(subagentGrantRetry\);\s+subagentGrantRetry\.assertCurrent\(\);\s+throw new AccountAuthorityLeaseBusy\(subagentGrantRetry\);/gu,
+      '"subagent-plugin-read-busy"',
+      { cause: 'error' },
+    ],
+    [
+      /if \(error instanceof DEntryA2WriteFrozenError \|\|\s+error instanceof NativePromptReprepare\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+      'error instanceof NativePromptReprepare ? "native-prompt-reprepare" : "a2-write-frozen"',
+      { cause: 'error' },
+    ],
+    [
+      /if \(error instanceof DEntryA2WriteFrozenError\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+      '"a2-write-frozen"',
+      { cause: 'error' },
+    ],
+    [
+      /if \(raw === null\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+      '"team-preference-not-ready"',
+      { count: 2 },
+    ],
+  ])
+    source = observeLeaseRetry(source, site, reason, options);
+  return source;
+}
+
+function scheduledRetrySource(source) {
+  const moved =
+    /if \(!isDeepStrictEqual\(heads, deliveryHeads\(current, messages\)\)\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu;
+  const stale =
+    /if \(!prepared\.history\.size \|\|\s+!isDeepStrictEqual\(prepared\.heads, deliveryHeads\(current, messages\)\)\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu;
+  source = observeLeaseRetry(source, moved, '"schedule-delivery-head-changed"');
+  return observeLeaseRetry(source, stale, '"schedule-preparation-stale"');
+}
+
+function nativeOwnerRetrySource(source) {
+  return observeLeaseRetry(
+    source,
+    /if \(accepted === '"busy"'\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+    '"guest-team-preference-lock-busy"',
+  );
+}
+
+function hostLeaseRetrySource(source, vm) {
+  const lease =
+    vm === 'row'
+      ? /Date\.parse\(row\.leaseExpiresAt\) > Date\.now\(\)\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu
+      : /Date\.parse\(vm\.leaseExpiresAt\) > Date\.now\(\)\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu;
+  source = observeLeaseRetry(source, lease, '"physical-lease-busy"');
+  const stopping = 'throw busy ?? new AccountAuthorityLeaseBusy();';
+  return replaceObservation(
+    source,
+    stopping,
+    'throw busy ?? ' +
+      use +
+      '.firstWriteCause(new AccountAuthorityLeaseBusy(), "idle-stop-in-progress");',
+    'lease-retry-idle-stop',
+  );
+}
+
+export function guestTracePath(runId) {
   if (!/^[a-f0-9]{32}$/u.test(runId)) throw Error('BENCH_GUEST_RUN_ID');
+  return '/tmp/allrice-b42-' + runId + '.jsonl';
+}
+
+export function guestSource(source, runId) {
+  const path = guestTracePath(runId);
   const request = 'const response = await fetch(this.endpoint, {';
   const frame = 'yield chunk;';
   const result = replaceObservation(
@@ -676,7 +1086,7 @@ function bench42Guest(reference) {
     seen.add(stage + kind);
     const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
     try {
-      bench42Append('/tmp/allrice-b42-${runId}.jsonl',
+      bench42Append('${path}',
         JSON.stringify({ stage, kind, referenceKey, atGuestMonoMs }) + '\\n', { mode: 0o600 });
     } catch { /* The host report requires the observed stages. */ }
   };
@@ -686,7 +1096,32 @@ function bench42Guest(reference) {
 }
 
 export function guestReferenceSource(source, runId) {
-  if (!/^[a-f0-9]{32}$/u.test(runId)) throw Error('BENCH_GUEST_RUN_ID');
+  const path = guestTracePath(runId);
+  source = replaceObservation(
+    source,
+    '    toolTurn,\n    automationInput(id) {',
+    `    toolTurn,
+    bench42Turn(id) {
+      const agent = liveAgent(id);
+      const state = agent && turns.get(original(agent.session));
+      if (state?.firstInput !== 'prompt' || state.brandMediaBlocked ||
+          state.directClaims.size !== 1) return;
+      const [prompt] = state.directClaims.values();
+      return {
+        requestKey: bench42ReferenceKey(prompt.requestId),
+        turnKey: bench42ReferenceKey(JSON.stringify([id, prompt.scopeId, prompt.turn, prompt.messageId])),
+        sessionKey: bench42ReferenceKey(id),
+      };
+    },
+    automationInput(id) {`,
+    'guest-turn-claim',
+  );
+  source = replaceObservation(
+    source,
+    '              delegations.toolTurn,',
+    '              delegations.toolTurn,\n              delegations.bench42Turn,',
+    'guest-turn-claim-bridge',
+  );
   const entry =
     'async function resolveCallReference(selection, active, purpose) {';
   const start = source.indexOf(entry);
@@ -700,19 +1135,21 @@ export function guestReferenceSource(source, runId) {
   const body = replaceObservation(
     source.slice(start, end),
     'const response = await globalThis.fetch(endpoint, {',
-    'const response = await bench42ReferenceFetch(owned.recipient, endpoint, {',
+    'const response = await bench42ReferenceFetch(owned.recipient, delegations.bench42Turn(selection.sessionId), endpoint, {',
     'guest-reference-fetch',
   );
   return (
     `import { appendFile as bench42ReferenceAppend } from 'node:fs';
 import { createHash as bench42ReferenceHash } from 'node:crypto';
-async function bench42ReferenceFetch(recipient, endpoint, options) {
-  const referenceRequestKey = bench42ReferenceHash('sha256')
-    .update(recipient).digest('hex').slice(0, 24);
+function bench42ReferenceKey(value) {
+  return bench42ReferenceHash('sha256').update(value).digest('hex').slice(0, 24);
+}
+async function bench42ReferenceFetch(recipient, turn, endpoint, options) {
+  const referenceRequestKey = bench42ReferenceKey(recipient);
   const note = (stage) => {
     const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
-    bench42ReferenceAppend('/tmp/allrice-b42-${runId}.jsonl',
-      JSON.stringify({ stage, atGuestMonoMs, referenceRequestKey }) + '\\n',
+    bench42ReferenceAppend('${path}',
+      JSON.stringify({ stage, atGuestMonoMs, referenceRequestKey, ...turn }) + '\\n',
       { mode: 0o600 }, () => {});
   };
   note('guest.reference_send');
@@ -724,6 +1161,68 @@ async function bench42ReferenceFetch(recipient, endpoint, options) {
     source.slice(0, start) +
     body +
     source.slice(end)
+  );
+}
+
+export function guestTurnControlSource(source, runId) {
+  const path = guestTracePath(runId);
+  for (const [anchor, replacement, label] of [
+    ['let readToolTurn;', 'let readToolTurn, benchReadTurn;', 'scope'],
+    [
+      'setAntProof(read, busy, _children, _drain, brandMediaOrigin, toolTurn) {',
+      'setAntProof(read, busy, _children, _drain, brandMediaOrigin, toolTurn, benchTurn) {',
+      'binding',
+    ],
+    [
+      'readToolTurn = toolTurn;',
+      'readToolTurn = toolTurn; benchReadTurn = benchTurn;',
+      'set',
+    ],
+    [
+      'readToolTurn = undefined;',
+      'readToolTurn = undefined; benchReadTurn = undefined;',
+      'clear',
+    ],
+    [
+      'readPrep: (id, signal, model) => turnReader.readPrep(id, signal, Boolean(config.brandMedia), model),',
+      'readPrep: (id, signal, model) => bench42TurnRead("read-turn-prep", id, benchReadTurn?.(id), () => turnReader.readPrep(id, signal, Boolean(config.brandMedia), model)),',
+      'prep',
+    ],
+    [
+      'readDispatch: turnReader.readDispatch,',
+      'readDispatch: (id, signal, model) => bench42TurnRead("read-turn-dispatch", id, benchReadTurn?.(id), () => turnReader.readDispatch(id, signal, model)),',
+      'dispatch',
+    ],
+  ])
+    source = replaceObservation(
+      source,
+      anchor,
+      replacement,
+      'guest-turn-' + label,
+    );
+  return (
+    `import { appendFile as bench42TurnAppend } from 'node:fs';
+import { createHash as bench42TurnHash, randomBytes as bench42TurnRandom } from 'node:crypto';
+async function bench42TurnRead(command, id, turn, read) {
+  const readKey = bench42TurnRandom(12).toString('hex');
+  const sessionKey = bench42TurnHash('sha256').update(id).digest('hex').slice(0, 24);
+  const note = (phase) => {
+    const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
+    bench42TurnAppend('${path}',
+      JSON.stringify({ stage: 'guest.turn_read', command, phase, readKey, sessionKey, ...turn, atGuestMonoMs }) + '\\n',
+      { mode: 0o600 }, () => {});
+  };
+  note('start');
+  try {
+    const result = await read();
+    note('end');
+    return result;
+  } catch (error) {
+    note('error');
+    throw error;
+  }
+}
+` + source
   );
 }
 
@@ -897,7 +1396,7 @@ function postgresSource(source, connection) {
   return source;
 }
 
-export function shortReadSource(source) {
+export function shortReadSource(source, probe = 'heavy') {
   const read =
     /withShortReadDeadline\(\[signal, stopped.signal\], \(active\) => run\(active, (?:read, config, request|operation, config)\)\)/u.exec(
       source,
@@ -905,18 +1404,22 @@ export function shortReadSource(source) {
   if (!read) throw Error('BENCH_TRACE_ANCHOR_CHANGED short-read-read-scope');
   const transaction =
     /connection\.sql\.begin\(mode, (async )?\(tx\) => \{/u.exec(source);
-  if (!transaction)
+  if (probe === 'heavy' && !transaction)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED short-read-transaction-scope');
   for (const [anchor, replacement, label] of [
     [read, use + '.withinShortRead(() => ' + read + ')', 'read-scope'],
-    [
-      transaction[0],
-      use +
-        '.shortReadBegin(connection.sql, mode, ' +
-        (transaction[1] ?? '') +
-        '(tx) => {',
-      'transaction-scope',
-    ],
+    ...(probe === 'heavy'
+      ? [
+          [
+            transaction[0],
+            use +
+              '.shortReadBegin(connection.sql, mode, ' +
+              (transaction[1] ?? '') +
+              '(tx) => {',
+            'transaction-scope',
+          ],
+        ]
+      : []),
   ])
     source = replaceObservation(
       source,
@@ -924,17 +1427,20 @@ export function shortReadSource(source) {
       replacement,
       'short-read-' + label,
     );
-  const dedicated =
-    /return postgres\(\{[\s\S]+?serializers: \{ \.\.\.options.serializers \},\s*\}\);/u.exec(
+  if (probe === 'heavy') {
+    const dedicated =
+      /return postgres\(\{[\s\S]+?serializers: \{ \.\.\.options.serializers \},\s*\}\);/u.exec(
+        source,
+      )?.[0];
+    if (!dedicated)
+      throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-dedicated');
+    source = replaceObservation(
       source,
-    )?.[0];
-  if (!dedicated) throw Error('BENCH_TRACE_ANCHOR_CHANGED postgres-dedicated');
-  source = replaceObservation(
-    source,
-    dedicated,
-    'return ' + use + '.pgDedicated(' + dedicated.slice(7, -1) + ');',
-    'postgres-dedicated',
-  );
+      dedicated,
+      'return ' + use + '.pgDedicated(' + dedicated.slice(7, -1) + ');',
+      'postgres-dedicated',
+    );
+  }
   const acquire = 'async function acquire(signal) {';
   const immediate = /if \(slot\)\s+return slot;/u.exec(source)?.[0];
   const full =
@@ -984,12 +1490,23 @@ export function shortReadSource(source) {
       use + ".pgShortAcquire(queuedAt, true, 'ok');\n" + assign,
       'assigned',
     ],
-    [
-      retire,
-      'if (!slot.ending) ' + use + '.pgShortRetire(slot, graceful);\n' + retire,
-      'retire',
-    ],
-    [opened, use + '.pgShortConnection(sql.options);\n' + opened, 'connection'],
+    ...(probe === 'heavy'
+      ? [
+          [
+            retire,
+            'if (!slot.ending) ' +
+              use +
+              '.pgShortRetire(slot, graceful);\n' +
+              retire,
+            'retire',
+          ],
+          [
+            opened,
+            use + '.pgShortConnection(sql.options);\n' + opened,
+            'connection',
+          ],
+        ]
+      : []),
   ])
     source = replaceObservation(
       source,
@@ -1055,7 +1572,17 @@ function supervisorSource(source) {
   );
   if (end < source.indexOf(entry))
     throw Error('BENCH_TRACE_ANCHOR_CHANGED supervisor-acquire-end');
-  return source.slice(0, end) + '});\n' + source.slice(end);
+  source = source.slice(0, end) + '});\n' + source.slice(end);
+  return replaceObservation(
+    source,
+    'return await stopIdle(row, checking);',
+    'return await ' +
+      use +
+      '.logicalRun(' +
+      use +
+      '.logicalScope("idle-background", undefined, "account-idle-fence"), () => stopIdle(row, checking));',
+    'supervisor-idle-fence',
+  );
 }
 
 function notificationsSource(source) {
@@ -1100,6 +1627,125 @@ const gatewayStages = new Set([
   'credential-authorization',
   'pre-connect-observation',
 ]);
+
+const firstWriteCodes = new Map([
+  ['D_ENTRY_FOLLOW_AUTHORITY_PENDING', 'D_ENTRY_FOLLOW_AUTHORITY_PENDING'],
+  ['D_ENTRY_FOLLOW_AUTHORITY_EXPIRED', 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'],
+  ['DATABASE_SHORT_READ_POOL_BUSY', 'DATABASE_SHORT_READ_POOL_BUSY'],
+  ['Connection terminated unexpectedly', 'CONNECTION_TERMINATED'],
+  ['timeout expired', 'TIMEOUT'],
+  ['Query read timeout', 'QUERY_READ_TIMEOUT'],
+]);
+
+function firstWriteFailure(error) {
+  const code = (value) =>
+    identifier(value?.code) ??
+    firstWriteCodes.get(value?.message) ??
+    (value?.name === 'TimeoutError' ? 'TIMEOUT' : undefined);
+  try {
+    return {
+      code: code(error),
+      errorType: identifier(error?.name),
+      causeCode: code(error?.cause),
+    };
+  } catch {
+    // Opaque errors do not change the transport's original outcome.
+    return {};
+  }
+}
+
+export function firstWriteFailures() {
+  const conversions = new WeakMap();
+  return {
+    firstWriteCause(error, innerReason, cause) {
+      conversions.set(error, { innerReason, ...firstWriteFailure(cause) });
+      return error;
+    },
+    describe(error) {
+      const failure = firstWriteFailure(error);
+      const inner = conversions.get(error);
+      return inner
+        ? {
+            ...failure,
+            innerReason: inner.innerReason,
+            causeCode: inner.code ?? inner.causeCode ?? failure.causeCode,
+          }
+        : failure;
+    },
+  };
+}
+
+function knownReadOrigin(context) {
+  if (context?.keys?.referenceAttemptKey)
+    return { logicalOrigin: 'model-reference' };
+  if (context?.keys?.referenceKey) return { logicalOrigin: 'model-stream' };
+  if (
+    context?.keys?.requestKey ||
+    context?.observation?.a4WriteId !== undefined
+  )
+    return { logicalOrigin: 'a4-task' };
+}
+
+export function logicalReadScopes(clock = new AsyncLocalStorage()) {
+  const store = new AsyncLocalStorage();
+  let nextScopeId = 0;
+  let nextOperationId = 0;
+  const scope = (logicalOrigin, endpoint, logicalKind) => ({
+    logicalOrigin,
+    endpoint,
+    logicalKind,
+    logicalScopeId: ++nextScopeId,
+  });
+  const operation = (current, logicalKind) =>
+    current && {
+      ...current,
+      logicalKind,
+      logicalOperationId: ++nextOperationId,
+    };
+  return {
+    logicalScope: scope,
+    logicalCurrent: () => store.getStore(),
+    logicalRun: (current, callback) => store.run(current, callback),
+    logicalPhase: (current, logicalKind, callback) =>
+      store.run(operation(current, logicalKind), callback),
+    logicalMux: (endpoint) =>
+      scope(
+        endpoint === '$events' || endpoint === 'session/follow'
+          ? endpoint
+          : 'account-mux',
+        endpoint,
+        'stream',
+      ),
+    logicalDocument: (requestId, callback) =>
+      store.run(
+        {
+          ...(store.getStore() ??
+            scope('current-document', undefined, 'proof')),
+          logicalRequestKey: key(requestId),
+        },
+        callback,
+      ),
+    captureReadOwner(current) {
+      const context = clock.getStore();
+      return {
+        context,
+        scope: current ?? store.getStore() ?? knownReadOrigin(context),
+      };
+    },
+    readOperation: (owner, logicalKind) => ({
+      context: owner.context,
+      scope: operation(owner.scope, logicalKind),
+    }),
+    readUnderOwner({ context, scope }, logicalKind, callback) {
+      return clock.run(context, () =>
+        store.run(
+          logicalKind === undefined ? scope : operation(scope, logicalKind),
+          callback,
+        ),
+      );
+    },
+  };
+}
 
 function sourceStack(checkout) {
   return getCallSites(18)
@@ -1166,6 +1812,8 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     throw Error('BENCH_TRACE_CONFIGURATION');
   const writer = createTraceWriter({ root, runId, wire: true });
   const clock = new AsyncLocalStorage();
+  const logical = logicalReadScopes(clock);
+  const failures = firstWriteFailures();
   const requests = new WeakMap();
   const queries = new WeakMap();
   const queryOrigins = new WeakMap();
@@ -1299,7 +1947,14 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
   });
   record('worker.trace_started', { probe });
   globalThis[symbol] = {
+    ...logical,
+    firstWriteCause: failures.firstWriteCause,
+    hashIdentity: key,
     guestReferenceSource: (source) => guestReferenceSource(source, runId),
+    guestAccountFile: (file) =>
+      file.path.endsWith('/account-guest-control.js')
+        ? { ...file, contents: guestTurnControlSource(file.contents, runId) }
+        : file,
     guestSource: (file) =>
       file.path.endsWith('/model-gateway/dsh-provider.js')
         ? { ...file, contents: guestSource(file.contents, runId) }
@@ -1438,15 +2093,22 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           authorization.context,
         );
     },
-    firstWriteGuard(authorization, error, failed = false) {
+    firstWriteGuard(
+      authorization,
+      error,
+      failed = false,
+      socketProofPending = false,
+    ) {
       if (authorization)
         record(
           'gateway.first_write_authorization',
           {
             ...authorization.event,
             phase: failed ? 'guard-error' : 'guard',
-            code: identifier(error?.code),
-            errorType: identifier(error?.name),
+            ...failures.describe(error),
+            proofInvalidation: socketProofPending
+              ? 'socket-delivery-proof-pending'
+              : undefined,
           },
           authorization.context,
         );
@@ -1459,11 +2121,35 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         {
           ...authorization.event,
           phase: failed ? 'error' : 'end',
-          code: identifier(error?.code),
-          errorType: identifier(error?.name),
+          ...failures.describe(error),
+          proofInvalidation: authorization.proofInvalidation,
         },
         authorization.context,
       );
+    },
+    firstWriteRetry(authorization, error, retryReason) {
+      if (authorization)
+        record(
+          'gateway.first_write_authorization',
+          {
+            ...authorization.event,
+            phase: 'retry',
+            retryReason,
+            ...failures.describe(error),
+          },
+          authorization.context,
+        );
+    },
+    observeWriteProof(authorization, callback) {
+      return clock.run(
+        { ...clock.getStore(), writeProof: authorization },
+        callback,
+      );
+    },
+    writeProofResult(ready, reason) {
+      const authorization = clock.getStore()?.writeProof;
+      if (!ready && authorization) authorization.proofInvalidation = reason();
+      return ready;
     },
     workerFrame(chunk) {
       const kind = chunk.type;
@@ -1479,17 +2165,21 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       frames.add(kind);
       record('worker.first_frame', { kind });
     },
-    withinTask(requestId, callback) {
+    withinTask(requestId, callback, logicalKind = 'send') {
       const parent = clock.getStore();
-      return clock.run(
-        {
-          observation:
-            parent?.observation?.a4WriteId === undefined
-              ? undefined
-              : { a4WriteId: parent.observation.a4WriteId },
-          keys: { requestKey: key(requestId) },
-        },
-        callback,
+      return logical.logicalRun(
+        logical.logicalScope('a4-task', undefined, logicalKind),
+        () =>
+          clock.run(
+            {
+              observation:
+                parent?.observation?.a4WriteId === undefined
+                  ? undefined
+                  : { a4WriteId: parent.observation.a4WriteId },
+              keys: { requestKey: key(requestId) },
+            },
+            callback,
+          ),
       );
     },
     a4Enqueued(instanceId, kind = 'scan', requestId) {
@@ -1527,6 +2217,13 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       if (!requestKey || context?.observation?.a4WriteId === undefined) return;
       context.keys = { requestKey };
       record('a4.write_task');
+    },
+    a4InboxOffer(phase, attemptId, sessionId) {
+      record('a4.inbox_offer', {
+        phase,
+        claimKey: key(attemptId)?.slice(0, 16),
+        sessionKey: key(sessionId),
+      });
     },
     withinShutdownAttempt(attemptId, initiator, callback) {
       return clock.run(
@@ -1708,9 +2405,9 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       const offset = (shortReadId - 1) % shortReadSampleEvery;
       // Draw one position per block so a repeated invocation pattern does not
       // put the same call site at every sample.
-      if (offset === 0)
+      if (probe === 'heavy' && offset === 0)
         sampleOffset = Math.floor(Math.random() * shortReadSampleEvery);
-      const sampled = offset === sampleOffset;
+      const sampled = probe === 'heavy' && offset === sampleOffset;
       const parent = clock.getStore();
       const observation = {
         ...(parent?.observation?.a4WriteId === undefined
@@ -1749,7 +2446,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       );
     },
     pgShortQueue(depth) {
-      return { depth, start: now(), context: clock.getStore() ?? null };
+      const context = clock.getStore() ?? null;
+      const scope = logical.logicalCurrent();
+      const attribution = scope ??
+        knownReadOrigin(context) ?? { logicalOrigin: 'unknown' };
+      return { depth, start: now(), context, attribution: { ...attribution } };
     },
     pgShortAcquire(lease, queued, outcome) {
       record(
@@ -1760,6 +2461,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           queued,
           outcome,
           callerStack: lease.context?.shortReadCaller,
+          ...lease.attribution,
         },
         lease.context,
       );
@@ -1874,6 +2576,17 @@ export function workerTraceHooks(checkout, probe) {
   const tasks = worker + 'native-web/account-host/tasks.js';
   const a4Runtime = worker + 'native-web/account-task-runtime.js';
   const a4Dispatch = worker + 'native-web/employee-task-queue.js';
+  const accountMux = worker + 'native-web/production-account-carrier.js';
+  const accountDocument = worker + 'd-entry/account-workbench-http.js';
+  const documentOwner = worker + 'd-entry/account-workbench-owner.js';
+  const nativeDocument = worker + 'native-web/account-host/document.js';
+  const accountModel =
+    worker + 'person-vm/model-authorization/account-model.js';
+  const scheduledModel = worker + 'person-vm/production-scheduled-model.js';
+  const nativeOwner = worker + 'native-web/owner.js';
+  const accountRuntime = worker + 'native-web/account-runtime.js';
+  const authority = worker + 'd-entry/follow-authority.js';
+  const guestControl = worker + 'native-web/account-host/reverse-envelope.js';
   const supervisor = worker + 'native-web/account-host-supervisor.js';
   const native = worker + 'native-web/account-host/native.js';
   const shortReads = pathToFileURL(
@@ -1898,9 +2611,7 @@ export function workerTraceHooks(checkout, probe) {
       const result = next(url, context);
       const pg =
         probe === 'heavy' &&
-        (url === shortReads ||
-          url === native ||
-          url === notifications ||
+        (url === notifications ||
           (url.startsWith(modules) &&
             /\/node_modules\/postgres\/src\/(index|connection)\.js$/u.test(
               url,
@@ -1917,6 +2628,18 @@ export function workerTraceHooks(checkout, probe) {
           tasks,
           a4Runtime,
           a4Dispatch,
+          accountMux,
+          accountDocument,
+          documentOwner,
+          nativeDocument,
+          accountModel,
+          scheduledModel,
+          nativeOwner,
+          accountRuntime,
+          native,
+          authority,
+          guestControl,
+          shortReads,
           personVm,
           transport,
           ownedTransport,
@@ -1929,25 +2652,41 @@ export function workerTraceHooks(checkout, probe) {
       if (url === execution) source = executionSource(source);
       else if (url === workerEntry) source = shutdownEntrySource(source);
       else if (url === host)
-        source = hostShutdownSource(streamAdmissionSource(source));
+        source = idleReadSource(
+          hostShutdownSource(streamAdmissionSource(source)),
+        );
       else if (url === personVm) source = vmShutdownSource(source);
       else if (url === transport) source = firstWriteSource(source);
       else if (url === ownedTransport) source = ownedSocketSource(source);
       else if (url === a4Runtime) source = a4WriterSource(source);
       else if (url === a4Dispatch) source = a4DispatcherSource(source);
+      else if (url === accountMux) source = accountMuxSource(source);
+      else if (url === accountDocument) source = accountDocumentSource(source);
+      else if (url === documentOwner) source = documentOwnerSource(source);
+      else if (url === nativeDocument) source = nativeDocumentSource(source);
+      else if (url === accountModel) source = accountModelRetrySource(source);
+      else if (url === scheduledModel) source = scheduledRetrySource(source);
+      else if (url === nativeOwner) source = nativeOwnerRetrySource(source);
+      else if (url === accountRuntime)
+        source = hostLeaseRetrySource(source, 'row');
+      else if (url === authority) source = followAuthoritySource(source);
+      else if (url === guestControl) source = guestControlHostSource(source);
       else if (url === supervisor) source = supervisorSource(source);
-      else if (url === shortReads) source = shortReadSource(source);
+      else if (url === shortReads) source = shortReadSource(source, probe);
       else if (url === notifications) source = notificationsSource(source);
       else if (url === native) {
-        const proof = '(active) => assertExact(entry, active, true)';
-        source = replaceObservation(
-          source,
-          proof,
-          '(active) => ' +
-            use +
-            '.pgAccountProof(() => assertExact(entry, active, true))',
-          'account-host-default-proof',
-        );
+        source = hostLeaseRetrySource(source, 'vm');
+        if (probe === 'heavy') {
+          const proof = '(active) => assertExact(entry, active, true)';
+          source = replaceObservation(
+            source,
+            proof,
+            '(active) => ' +
+              use +
+              '.pgAccountProof(() => assertExact(entry, active, true))',
+            'account-host-default-proof',
+          );
+        }
       } else if (url === egress) source = egressSource(source);
       else if (url === gateway) source = gatewaySource(source);
       else if (url === gatewayWire) {
@@ -1974,6 +2713,21 @@ export function workerTraceHooks(checkout, probe) {
         if (close < 0 || close < source.indexOf(send))
           throw Error('BENCH_TRACE_ANCHOR_CHANGED task-scope-end');
         source = source.slice(0, close) + '});\n' + source.slice(close);
+        for (const [marker, phase] of [
+          ["stage = 'inbox-offer';", 'start'],
+          ['offered = true;', 'invoke'],
+        ])
+          source = replaceObservation(
+            source,
+            marker,
+            marker +
+              '\n' +
+              use +
+              '.a4InboxOffer("' +
+              phase +
+              '", attempt.attemptId, binding.nativeSessionId);',
+            'a4-inbox-offer-' + phase,
+          );
       } else if (url === launch) {
         const anchor = '...modelFiles,';
         const ownerFile =
@@ -1991,6 +2745,13 @@ export function workerTraceHooks(checkout, probe) {
             use +
             '.guestReferenceSource(ownerSource) : ownerSource, mode: 0o600 },',
           'guest-reference-staging',
+        );
+        const account = 'await readStageAAccountGuestFiles(accountModules)';
+        source = replaceObservation(
+          source,
+          account,
+          '(' + account + ').map(' + use + '.guestAccountFile)',
+          'guest-turn-staging',
         );
       } else source = postgresSource(source, url.endsWith('/connection.js'));
       return { ...result, source };

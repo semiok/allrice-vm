@@ -9,6 +9,29 @@ export type Case = 'chat-short' | 'chat-normal' | 'schedule-create';
 export type Heat = 'warm' | 'cold';
 export type Probe = 'heavy' | 'light';
 
+export type LogicalOrigin =
+  | '$events'
+  | 'session/follow'
+  | 'account-mux'
+  | 'current-document'
+  | 'guest-control'
+  | 'idle-background'
+  | 'a4-task'
+  | 'model-reference'
+  | 'model-stream'
+  | 'unknown';
+
+export type ShortReadOrigin = {
+  logicalOrigin: LogicalOrigin;
+  endpoint?: string;
+  logicalKind?: string;
+  logicalScopeId?: number;
+  logicalOperationId?: number;
+  logicalRequestKey?: string;
+};
+
+export type GuestTurnRead = 'read-turn-prep' | 'read-turn-dispatch';
+
 export const schedule = {
   tool: 'schedule_create',
   title: '复核样本清单',
