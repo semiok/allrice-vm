@@ -1,7 +1,7 @@
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { on, once } from 'node:events';
+import { addAbortListener, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -20,6 +20,8 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import {
+  accountNavigationClaimPrefix,
+  accountNavigationReceiptPrefix,
   accountPublicationClaimPrefix,
   accountPublicationKindHeader,
   accountPublicationPinMaxMs,
@@ -34,6 +36,87 @@ const accountRevocation = Buffer.from(
 );
 const isAccountRevocation = (message, binary) =>
   !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
+
+const navigationRelays = new Map();
+
+export function claimDEntryBrowserNavigation(scope, token, signal) {
+  const claim = navigationRelays.get(scope.navigation.peer);
+  if (!claim) throw Error('D_ENTRY_NAVIGATION_RETIRED');
+  return claim(scope, token, signal);
+}
+
+function registerNavigationRelay(id, token, selectors, worker, ready, signal) {
+  const pending = new Map();
+  const receive = (payload) => {
+    const data = payload.toString();
+    if (!data.startsWith(accountNavigationReceiptPrefix)) return;
+    const [id, ttl, extra] = data
+      .slice(accountNavigationReceiptPrefix.length)
+      .split(' ');
+    const duration = Number(ttl);
+    if (
+      extra === undefined &&
+      Number.isSafeInteger(duration) &&
+      duration > 0 &&
+      duration <= accountPublicationPinMaxMs
+    )
+      pending.get(id)?.(duration);
+  };
+  worker.on('pong', receive);
+  signal.addEventListener(
+    'abort',
+    () => {
+      navigationRelays.delete(id);
+      worker.off('pong', receive);
+    },
+    { once: true },
+  );
+  navigationRelays.set(id, async (scope, login, caller) => {
+    const navigation = scope.navigation;
+    if (
+      login !== token ||
+      navigation.accountId !== selectors.accountId ||
+      scope.workspaceId !== selectors.workspaceId ||
+      scope.organizationId !== selectors.organizationId ||
+      pending.size >= 32 ||
+      !ready()
+    )
+      throw Error('D_ENTRY_NAVIGATION_SCOPE');
+    const checking = globalThis.AbortSignal.any([
+      caller,
+      signal,
+      globalThis.AbortSignal.timeout(accountPublicationPinMaxMs),
+    ]);
+    checking.throwIfAborted();
+    const claimId = randomUUID();
+    let stop;
+    const duration = new Promise((resolve, reject) => {
+      pending.set(claimId, resolve);
+      stop = addAbortListener(checking, () => reject(checking.reason));
+    });
+    const started = globalThis.performance.now();
+    try {
+      worker.ping(
+        accountNavigationClaimPrefix +
+          claimId +
+          ' ' +
+          navigation.connectionId +
+          ' ' +
+          navigation.sequence,
+      );
+      const deadline = started + (await duration);
+      checking.throwIfAborted();
+      return () => {
+        checking.throwIfAborted();
+        if (!ready() || globalThis.performance.now() >= deadline)
+          throw Error('D_ENTRY_NAVIGATION_RETIRED');
+      };
+    } finally {
+      stop[Symbol.dispose]();
+      pending.delete(claimId);
+    }
+  });
+}
 
 /** Web transports only to its fixed Worker. The Worker decodes and authorizes
  * EVERY logical Mux open; this is never a browser-to-guest opaque WS tunnel. */
@@ -365,6 +448,18 @@ export function createDEntryNativeGateway({
             });
             peer.once('close', stop);
             peer.on('error', stop);
+            if (brandMedia && !abort.signal.aborted)
+              registerNavigationRelay(
+                publicationPeer,
+                token,
+                accountSelectors,
+                worker,
+                () =>
+                  accountCloseCode === 1000 &&
+                  peer.readyState === WebSocket.OPEN &&
+                  worker.readyState === WebSocket.OPEN,
+                abort.signal,
+              );
             if ((page || account) && !abort.signal.aborted) {
               // Each WebSocket hop has its own pong deadline. Control frames
               // never reach the native RPC stream or prove owner closure.

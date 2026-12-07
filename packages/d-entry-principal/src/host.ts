@@ -5,7 +5,7 @@ import {
   installPrincipalSkillProvider,
 } from './skill-provider.js';
 import { pageDownlink, pageUplink, pumpPageInput } from './page-uplink.js';
-import type { Context } from '@deepseek-ai/cordis';
+import { getPropertyDescriptor, type Context } from '@deepseek-ai/cordis';
 import {
   Remote,
   TypertRemoteService,
@@ -253,8 +253,11 @@ function followDenied() {
 function installFollowPublicationPins(ctx: Context) {
   const registry = ctx.get('workspaceRegistry') as
     FollowWorkspaceRegistry | undefined;
-  const archive = registry?.archiveSession;
-  if (!registry || !archive) return undefined;
+  if (!registry) return;
+  const archive = getPropertyDescriptor(registry, 'archiveSession')
+    ?.value as FollowWorkspaceRegistry['archiveSession'];
+  if (!archive) return;
+  const original = Object.getOwnPropertyDescriptor(registry, 'archiveSession');
   const roots = new Map<
     SessionId,
     { deadline: number; writers: number; timer?: ReturnType<typeof setTimeout> }
@@ -281,7 +284,17 @@ function installFollowPublicationPins(ctx: Context) {
     };
   // All callers of the public registry method, including stopActivity,
   // serialize before DSH starts its original durable archive operation.
-  registry.archiveSession = guarded;
+  Object.defineProperty(registry, 'archiveSession', {
+    configurable: true,
+    writable: true,
+    value: guarded,
+  });
+  // Cordis creates a fresh callable proxy on every method read. The own
+  // descriptor identifies the installed writer without invoking that proxy.
+  const installed = (service: FollowWorkspaceRegistry | undefined) =>
+    service &&
+    Object.getOwnPropertyDescriptor(service, 'archiveSession')?.value ===
+      guarded;
   ctx.effect(() => async () => {
     closed = true;
     const last = Math.max(
@@ -290,14 +303,19 @@ function installFollowPublicationPins(ctx: Context) {
     );
     while (performance.now() < last)
       await delay(Math.ceil(last - performance.now()));
-    if (registry.archiveSession === guarded) registry.archiveSession = archive;
+    if (installed(registry)) {
+      if (original) Object.defineProperty(registry, 'archiveSession', original);
+      else Reflect.deleteProperty(registry, 'archiveSession');
+    }
     for (const entry of roots.values()) clearTimeout(entry.timer);
     roots.clear();
   });
   return (id: SessionId) => {
     if (
       closed ||
-      registry.archiveSession !== guarded ||
+      !installed(
+        ctx.get('workspaceRegistry') as FollowWorkspaceRegistry | undefined,
+      ) ||
       registry.archivedSessionIds.includes(id)
     )
       throw followDenied();
@@ -312,12 +330,13 @@ function installFollowPublicationPins(ctx: Context) {
       else entry.timer = setTimeout(retire, Math.ceil(left)).unref();
     };
     entry.timer = setTimeout(retire, followPublicationMs).unref();
-    return followPublicationMs;
+    return entry.deadline;
   };
 }
 
 type FollowOffer = {
   id: string;
+  value: JsonValue;
   claimed: Promise<void>;
   resolve(): void;
 };
@@ -827,10 +846,10 @@ class Scope implements Projection {
     active.throwIfAborted();
     if (publication.offer !== offer || this.archivedFollow(follow.chain))
       throw followDenied();
-    const validForMs = this.host.holdFollowPublication(publication.root);
+    const deadline = this.host.holdFollowPublication(publication.root);
     publication.offer = undefined;
     offer.resolve();
-    return validForMs;
+    return { deadline, value: offer.value };
   }
   watchFollow(
     args: unknown,
@@ -889,8 +908,8 @@ class Scope implements Projection {
             const claimed = new Promise<void>((done) => {
               resolve = done;
             });
-            publication.offer = { id, claimed, resolve };
-            return { value: { allriceFollowFrame: id, value }, claimed };
+            publication.offer = { id, value, claimed, resolve };
+            return { value: { allriceFollowFrame: id }, claimed };
           },
           assertNotArchived: () => {
             if (this.archivedFollow(chain)) this.withdrawFollow(stop, followId);
@@ -1484,15 +1503,18 @@ class PrincipalService extends TypertRemoteService {
       const { followId, frameId } = z
         .strictObject({ followId: UuidSchema, frameId: UuidSchema })
         .parse(raw.args);
-      const validForMs = await scope.claimFollowPublication(
+      const { deadline, value } = await scope.claimFollowPublication(
         followId,
         frameId,
         signal,
       );
+      signal.throwIfAborted();
+      const validForMs = Math.floor(deadline - performance.now());
+      if (validForMs <= 0) throw followDenied();
       return {
         kind: 'page',
         endpoint: raw.endpoint,
-        value: { validForMs },
+        value: { validForMs, value },
         attachments: [],
       };
     }

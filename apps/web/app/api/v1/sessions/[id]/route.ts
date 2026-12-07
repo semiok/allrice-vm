@@ -111,7 +111,7 @@ export async function PATCH(
         await response.json(),
       );
       request.signal.throwIfAborted();
-      if (account && result.state !== 'employee_archived') {
+      if (account) {
         const receipt = bindBrowserReply(request, response, current, {
           accountId: account,
           workspaceId: selection.workspaceId,
@@ -121,8 +121,11 @@ export async function PATCH(
             (source) =>
               source.threadId === selection.threadId &&
               source.employeeInstanceId === selection.employeeInstanceId &&
-              (source.threadArchivedAt ?? null) ===
-                (result.state === 'changed' ? result.session.archivedAt : null),
+              Boolean(source.employeeArchived) ===
+                (result.state === 'employee_archived') &&
+              (result.state !== 'changed' ||
+                (source.threadArchivedAt ?? null) ===
+                  result.session.archivedAt),
           )
         )
           throw new DataAccessError('authorization_denied');

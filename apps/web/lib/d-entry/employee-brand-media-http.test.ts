@@ -232,7 +232,11 @@ it('withholds a snapshot when one of its fixed sources loses access during the r
 });
 
 function bootstrapReceipt(
-  input: { accountId: string; calendar: { month: string; timezone: string } },
+  input: {
+    accountId: string;
+    navigation: { connectionId: string; sequence: number };
+    calendar: { month: string; timezone: string };
+  },
   portalExpiresAt?: number,
 ) {
   const body = {
@@ -274,6 +278,11 @@ function bootstrapReceipt(
         threadId: selection.threadId,
       },
     ],
+    navigation: {
+      ...input.navigation,
+      accountId: input.accountId,
+      peer: randomUUID(),
+    },
     brandMedia: {
       root,
       calendar: input.calendar,
@@ -349,7 +358,21 @@ it('opens BrandMedia using a Worker receipt bound to its final publication scope
     relay.mockResolvedValueOnce(
       Response.json(
         { state: 'renew' },
-        { status: 409, headers: { 'x-allrice-account-renew': '1' } },
+        {
+          status: 409,
+          headers: {
+            'x-allrice-account-renew': '1',
+            [accountPublicationHeader]: Buffer.from(
+              JSON.stringify({
+                organizationId: proof.organizationId,
+                personId: proof.personId,
+                workspaceId: proof.workspaceId,
+                loginSessionId: proof.loginSessionId,
+                sources: [],
+              }),
+            ).toString('base64url'),
+          },
+        },
       ),
     );
     const renew = await POST(open(), route);

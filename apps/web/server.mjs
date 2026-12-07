@@ -36,7 +36,10 @@ import {
 import { createDevRequestHandler } from './server/dev-maintenance.mjs';
 import { createWebRuntimeClose } from './server/close-runtime.mjs';
 import { createNativeSubagentFollowGateway } from './server/native-subagent-follow.mjs';
-import { createDEntryNativeGateway } from './server/d-entry-native.mjs';
+import {
+  claimDEntryBrowserNavigation,
+  createDEntryNativeGateway,
+} from './server/d-entry-native.mjs';
 import { observePreviewHttp } from './server/preview-diagnostics.mjs';
 
 function accountHttpPath(request) {
@@ -134,11 +137,15 @@ export function handleDEntryBrowserHttp(
           if (!scope || !token) throw Error('D_ENTRY_PUBLICATION_SCOPE');
           if (response.writableNeedDrain)
             await once(response, 'drain', { signal: stop.signal });
+          const assertNavigation = scope.navigation
+            ? await claimDEntryBrowserNavigation(scope, token, stop.signal)
+            : undefined;
           let ready = false;
           await publish(scope, token, stop.signal, () => {
             stop.signal.throwIfAborted();
             if (response.destroyed || response.writableEnded)
               throw Error('D_ENTRY_PUBLICATION_CLOSED');
+            assertNavigation?.();
             ready = writeNative(write);
             handedOff = true;
           });

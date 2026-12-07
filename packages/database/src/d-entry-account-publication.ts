@@ -34,8 +34,12 @@ export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountPublicationPeerHeader =
   'x-allrice-account-publication-peer';
 export const accountPublicationKindHeader = 'x-allrice-account-kind';
+export const accountPublicationStatusHeader =
+  'x-allrice-account-publication-status';
 export const accountPublicationClaimPrefix = 'allrice-account-claim-v1 ';
 export const accountPublicationPinMaxMs = 1_000;
+export const accountNavigationClaimPrefix = 'allrice-navigation-claim-v1 ';
+export const accountNavigationReceiptPrefix = 'allrice-navigation-receipt-v1 ';
 
 const modelRouteSchema = z.object({
   connectionId: UuidSchema,
@@ -48,10 +52,13 @@ const sourceSchema = z.object({
   employeeInstanceId: UuidSchema,
   employeeVersionId: UuidSchema.optional(),
   employeeRevision: z.int().nonnegative().optional(),
+  employeeArchived: z.literal(true).optional(),
+  employeeRowVersions: z.tuple([z.string(), z.string()]).optional(),
   threadId: UuidSchema.optional(),
   threadArchivedAt: z.iso.datetime().nullable().optional(),
   nativeSessionId: z.string().min(1).optional(),
   nativeWorkspaceId: z.string().min(1).optional(),
+  nativeRowVersion: z.string().optional(),
   modelSelectionRevision: z.int().nonnegative().nullable().optional(),
   modelRoutes: z.array(modelRouteSchema).optional(),
 });
@@ -74,6 +81,9 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     })
     .optional(),
   sources: z.array(sourceSchema),
+  navigation: BrandMediaWorkspaceBootstrapInputSchema.shape.navigation
+    .extend({ accountId: UuidSchema, peer: UuidSchema })
+    .optional(),
   brandMedia: z
     .strictObject({
       root: DEntryAccountWorkbenchRootSchema,
@@ -130,6 +140,65 @@ export function dEntryAccountPublicationDigest(body: string) {
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
+}
+
+/** Record the session-change source before the owner can read native data.
+ * Row versions distinguish a source that was changed and then set back to
+ * the same values while the owner was running. The owner still authorizes
+ * its operation independently. */
+export async function readDEntrySessionPublicationSource(
+  scope: Pick<
+    DEntryAccountPublication,
+    'organizationId' | 'personId' | 'workspaceId'
+  >,
+  selection: { employeeInstanceId: string; threadId: string },
+  vmId: string,
+): Promise<DEntryAccountPublicationSource | undefined> {
+  const sql = getDatabase();
+  const [row] = await sql<
+    {
+      revision: number;
+      version_id: string;
+      employee_archived: boolean;
+      thread_archived: Date | null;
+      employee_row: string;
+      assignment_row: string;
+      native_session_id: string | null;
+      native_workspace_id: string | null;
+      native_row: string | null;
+    }[]
+  >`
+    select i.revision,a.employee_version_id as version_id,
+      i.archived_at is not null as employee_archived, s.archived_at as thread_archived,
+      i.xmin::text as employee_row,a.xmin::text as assignment_row,
+      n.native_session_id,n.native_workspace_id,n.xmin::text as native_row
+    from allrice_chat_sessions s
+    join allrice_employee_instances i on i.id=s.employee_instance_id and i.owner_id=s.owner_id
+      and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id
+    join allrice_employee_assignments a on a.id=i.assignment_id and a.user_id=i.owner_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+    left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.employee_instance_id=i.id
+      and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id and n.person_id=s.owner_id
+      and n.vm_id=${vmId} and n.parent_native_session_id is null
+    where s.id=${selection.threadId} and i.id=${selection.employeeInstanceId}
+      and s.organization_id=${scope.organizationId} and s.workspace_id=${scope.workspaceId}
+      and s.owner_id=${scope.personId} and s.visibility='private' and s.execution_generation='4.0'`;
+  if (!row) return;
+  return {
+    ...selection,
+    employeeRevision: row.revision,
+    employeeVersionId: row.version_id,
+    ...(row.employee_archived && { employeeArchived: true as const }),
+    employeeRowVersions: [row.employee_row, row.assignment_row],
+    threadArchivedAt: row.thread_archived?.toISOString() ?? null,
+    ...(row.native_session_id &&
+      row.native_workspace_id &&
+      row.native_row && {
+        nativeSessionId: row.native_session_id,
+        nativeWorkspaceId: row.native_workspace_id,
+        nativeRowVersion: row.native_row,
+      }),
+  };
 }
 
 function monotonicPortalDeadline(expiresAt?: number) {
@@ -189,21 +258,33 @@ async function lockSources(
     ...new Set(sources.map((source) => source.employeeInstanceId)),
   ].sort();
   const employees = await tx<
-    { id: string; revision: number; version_id: string }[]
-  >`select i.id,i.revision,a.employee_version_id as version_id
+    {
+      id: string;
+      revision: number;
+      version_id: string;
+      archived: boolean;
+      employee_row: string;
+      assignment_row: string;
+    }[]
+  >`select i.id,i.revision,a.employee_version_id as version_id,
+      i.archived_at is not null as archived,i.xmin::text as employee_row,a.xmin::text as assignment_row
     from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
       and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id and a.user_id=i.owner_id and a.active
     join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
       and e.workspace_id=a.workspace_id and e.status='active'
     where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
-      and i.workspace_id=${workspaceId} and i.owner_id=${personId} and i.archived_at is null
+      and i.workspace_id=${workspaceId} and i.owner_id=${personId}
     order by i.id for share of i,a,e`;
   const current = new Map(employees.map((employee) => [employee.id, employee]));
   for (const source of sources) {
     const employee = current.get(source.employeeInstanceId);
     if (
       !employee ||
+      employee.archived !== Boolean(source.employeeArchived) ||
+      (source.employeeRowVersions !== undefined &&
+        (source.employeeRowVersions[0] !== employee.employee_row ||
+          source.employeeRowVersions[1] !== employee.assignment_row)) ||
       (source.employeeVersionId !== undefined &&
         source.employeeVersionId !== employee.version_id) ||
       (source.employeeRevision !== undefined &&
@@ -254,8 +335,9 @@ async function lockSources(
       employee_instance_id: string;
       native_session_id: string;
       native_workspace_id: string;
+      native_row: string;
     }[]
-  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id
+  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,xmin::text as native_row
     from allrice_d_entry_employee_sessions
     where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${owner.vmId}
       and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
@@ -267,6 +349,8 @@ async function lockSources(
       return (
         row?.native_session_id !== root.nativeSessionId ||
         row?.employee_instance_id !== root.employeeInstanceId ||
+        (root.nativeRowVersion !== undefined &&
+          row?.native_row !== root.nativeRowVersion) ||
         (root.nativeWorkspaceId !== undefined &&
           row?.native_workspace_id !== root.nativeWorkspaceId)
       );

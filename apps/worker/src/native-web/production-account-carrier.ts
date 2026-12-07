@@ -2546,7 +2546,6 @@ export function createProductionAccountCarrier(
                   assertObserved?: () => void,
                   publish?: (write: () => void) => Promise<void>,
                   sources = source,
-                  hold?: (signal: AbortSignal) => Promise<number>,
                 ) => {
                   if (value.type !== 'item') {
                     if (terminalStarted) return Promise.resolve();
@@ -2559,7 +2558,6 @@ export function createProductionAccountCarrier(
                       browserCancel.signal,
                       publish,
                       socket.publication ? sources : undefined,
-                      hold,
                     )
                     .catch((error: unknown) => {
                       if (!browserCancel.signal.aborted) throw error;
@@ -2728,7 +2726,15 @@ export function createProductionAccountCarrier(
                       target.parentNativeSessionId !== null
                     )
                       throw denied();
-                    source = [rootSource(target.target)];
+                    source = [
+                      {
+                        ...rootSource(target.target),
+                        employeeVersionId:
+                          target.proof.identity.employeeVersionId,
+                        employeeRevision:
+                          target.proof.identity.employeeRevision,
+                      },
+                    ];
                     const authority =
                       !socket.publication &&
                       (await openAccountStreamAuthority(
@@ -3196,9 +3202,6 @@ export function createProductionAccountCarrier(
                             ? { roots: [...publishedRoots.values()] }
                             : undefined;
                           let value: JsonValue | undefined;
-                          let hold:
-                            | ((signal: AbortSignal) => Promise<number>)
-                            | undefined;
                           const confirm =
                             'confirmDelivery' in stream
                               ? stream.confirmDelivery
@@ -3242,49 +3245,65 @@ export function createProductionAccountCarrier(
                               );
                             }, delivery);
                           } else if (pinnedFollow) {
+                            if (!socket.sendPinned) throw denied();
                             const pinned = z
                               .strictObject({
                                 allriceFollowFrame: UuidSchema,
-                                value: z.json(),
                               })
                               .parse(item.value);
-                            value = pinned.value;
-                            hold = async (signal) => {
-                              using holding = createLinkedAbortSignal([
-                                signal,
-                                delivery,
-                              ]);
-                              holding.signal.throwIfAborted();
-                              const started = performance.now();
-                              const receipt = await scope.invokePage(
-                                {
-                                  kind: 'page',
-                                  scopeId,
-                                  endpoint: 'allrice/follow-publication',
-                                  args: {
-                                    followId: followId!,
-                                    frameId: pinned.allriceFollowFrame,
-                                  },
+                            await socket
+                              .sendPinned(
+                                source,
+                                browserCancel.signal,
+                                async (signal) => {
+                                  using holding = createLinkedAbortSignal([
+                                    signal,
+                                    delivery,
+                                  ]);
+                                  holding.signal.throwIfAborted();
+                                  const started = performance.now();
+                                  const receipt = await scope.invokePage(
+                                    {
+                                      kind: 'page',
+                                      scopeId,
+                                      endpoint: 'allrice/follow-publication',
+                                      args: {
+                                        followId: followId!,
+                                        frameId: pinned.allriceFollowFrame,
+                                      },
+                                    },
+                                    holding.signal,
+                                  );
+                                  holding.signal.throwIfAborted();
+                                  if (
+                                    receipt.endpoint !==
+                                      'allrice/follow-publication' ||
+                                    receipt.attachments.length
+                                  )
+                                    throw denied();
+                                  const issued = z
+                                    .strictObject({
+                                      validForMs: z
+                                        .int()
+                                        .positive()
+                                        .max(accountPublicationPinMaxMs),
+                                      value: z.json(),
+                                    })
+                                    .parse(receipt.value);
+                                  value = issued.value;
+                                  return {
+                                    deadline: started + issued.validForMs,
+                                    frame: JSON.stringify({
+                                      type: 'item',
+                                      streamId,
+                                      value,
+                                    }),
+                                  };
                                 },
-                                holding.signal,
-                              );
-                              holding.signal.throwIfAborted();
-                              if (
-                                receipt.endpoint !==
-                                  'allrice/follow-publication' ||
-                                receipt.attachments.length
                               )
-                                throw denied();
-                              const { validForMs } = z
-                                .strictObject({
-                                  validForMs: z
-                                    .int()
-                                    .positive()
-                                    .max(accountPublicationPinMaxMs),
-                                })
-                                .parse(receipt.value);
-                              return started + validForMs;
-                            };
+                              .catch((error: unknown) => {
+                                if (!browserCancel.signal.aborted) throw error;
+                              });
                           } else {
                             const projected = await projectNativeStreamItem(
                               current,
@@ -3370,7 +3389,7 @@ export function createProductionAccountCarrier(
                                 }
                               }
                             }
-                            if (!authority) {
+                            if (!authority && !pinnedFollow) {
                               const sources =
                                 sealed && !follow && sealed.roots.length
                                   ? sealed.roots.map(rootSource)
@@ -3380,7 +3399,6 @@ export function createProductionAccountCarrier(
                                 undefined,
                                 undefined,
                                 sources,
-                                hold,
                               );
                             }
                             if (

@@ -54,14 +54,35 @@ it('holds an ordinary native follow frame across a queued archive writer', async
   const fixture = await setup(issue(), false);
   const root = SessionId('root');
   fixture.catalog.items = [summary(root)];
-  const archivedSessionIds: SessionId[] = [];
-  const archive = vi.fn(async (id: SessionId) => {
-    archivedSessionIds.push(id);
+  const worker = createRequire(
+    new URL('../../../apps/worker/package.json', import.meta.url),
+  );
+  const { WorkspaceRegistry } = await import(
+    pathToFileURL(worker.resolve('@deepseek-ai/dsh-workspace')).href
+  );
+  let state = {
+    initialized: true,
+    workspaceIds: [],
+    archivedSessionIds: [] as SessionId[],
+    pinnedSessionIds: [],
+  };
+  const store = vi.fn(async (next: typeof state) => {
+    state = next;
   });
-  fixture.host.provide('workspaceRegistry', {
-    archivedSessionIds,
-    archiveSession: archive,
+  fixture.host.provide('storageDomain', {
+    open: async () => ({
+      table: () => new Map(),
+      global: { get: () => state, set: store },
+      close: async () => {},
+    }),
   });
+  fixture.host.provide('sessionPersistence', {
+    list: async () => [{ header: { id: root, cwd: '/tmp', createdAt: 1 } }],
+  });
+  await fixture.host.plugin(WorkspaceRegistry);
+  expect(fixture.host.workspaceRegistry.archiveSession).not.toBe(
+    fixture.host.workspaceRegistry.archiveSession,
+  );
   fixture.host.provide('allriceAccountWorkspaceScope', {
     permits: async () => true,
   });
@@ -104,9 +125,6 @@ it('holds an ordinary native follow frame across a queued archive writer', async
   );
   const frames = handle[Symbol.asyncIterator]();
   const first = await frames.next();
-  expect(first).toMatchObject({
-    value: { type: 'page-item', value: { value: { type: 'snapshot' } } },
-  });
   if (first.done || first.value.type !== 'page-item')
     throw Error('missing exact native follow item');
   const proposal = first.value.value;
@@ -117,6 +135,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     typeof proposal.allriceFollowFrame !== 'string'
   )
     throw Error('missing Guest publication offer');
+  expect(Object.keys(proposal)).toEqual(['allriceFollowFrame']);
 
   const claim = (frameId: string) =>
     TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
@@ -134,20 +153,23 @@ it('holds an ordinary native follow frame across a queued archive writer', async
   const receipt = await claim(proposal.allriceFollowFrame);
   expect(receipt).toMatchObject({
     ok: true,
-    value: { kind: 'page', value: { validForMs: 750 } },
+    value: {
+      kind: 'page',
+      value: { validForMs: expect.any(Number), value: { type: 'snapshot' } },
+    },
   });
   const writer = fixture.host.workspaceRegistry.archiveSession(root, {
     stopActivity: true,
   });
   await nextTurn();
-  expect(archive).not.toHaveBeenCalled();
+  expect(store).not.toHaveBeenCalled();
   expect(await claim(proposal.allriceFollowFrame)).toMatchObject({ ok: false });
   // Disposing the native follower cannot release a frame already in Web.
   await close(handle, frames);
-  expect(archive).not.toHaveBeenCalled();
+  expect(store).not.toHaveBeenCalled();
   await writer;
-  expect(archive).toHaveBeenCalledExactlyOnceWith(root, { stopActivity: true });
-  expect(archivedSessionIds).toEqual([root]);
+  expect(store).toHaveBeenCalledOnce();
+  expect(fixture.host.workspaceRegistry.archivedSessionIds).toEqual([root]);
   await close(control, controlFrames);
 });
 

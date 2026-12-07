@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   BrandMediaAiRunSchema,
   BrandMediaAiTicketSchema,
@@ -47,10 +48,13 @@ import {
 } from '@allrice/contracts';
 import {
   accountDirectoryPublicationSources,
+  accountNavigationClaimPrefix,
+  accountNavigationReceiptPrefix,
   accountPublicationClaimPrefix,
   accountPublicationHeader,
   accountPublicationKindHeader,
   accountPublicationPeerHeader,
+  accountPublicationStatusHeader,
   dEntryAccountPublicationDigest,
   DEntryAccountPublicationSchema,
   authenticateSession,
@@ -67,6 +71,7 @@ import {
   observeAccountRead,
   publishDEntryAccountOutput,
   publishDEntryBrandMediaLoginReceipt,
+  readDEntrySessionPublicationSource,
   type DEntryAccountPublication,
   type DEntryAccountPublicationSource,
   waitForDEntryAccountRead,
@@ -118,6 +123,11 @@ type CapturedPublication = {
   mutable?: true;
 };
 const publicationCapture = new AsyncLocalStorage<CapturedPublication>();
+type FrameClaim = (signal: AbortSignal) => Promise<{
+  deadline: number;
+  frame: string;
+}>;
+const navigationPublicationMs = 750;
 
 /** Comes from the carrier that the document verified, never a lookup of
  * whichever generation happens to own the VM when the reply is sent. */
@@ -445,7 +455,11 @@ export interface DEntryAccountDocument {
       caller?: AbortSignal,
       publish?: (write: () => void) => Promise<void>,
       sources?: DEntryAccountPublicationSource[],
-      hold?: (signal: AbortSignal) => Promise<number>,
+    ): Promise<void>;
+    sendPinned?(
+      sources: DEntryAccountPublicationSource[],
+      caller: AbortSignal,
+      claim: FrameClaim,
     ): Promise<void>;
     readonly publication?: true;
     publish(directory: DEntryAccountDirectory): Promise<void>;
@@ -652,9 +666,24 @@ export function createDEntryAccountWorkbenchHandlers(
       document: DEntryAccountDocument;
       loginDigest: string;
       portalExpiresAt: number | undefined;
+      publicationPeer: string | undefined;
+      publicationDeadline: number;
       sequence: number;
+      requestedSequence: number;
     }
   >();
+
+  async function waitForNavigationPublication(
+    grant: { publicationDeadline: number },
+    signal?: AbortSignal,
+  ) {
+    for (;;) {
+      signal?.throwIfAborted();
+      const remaining = grant.publicationDeadline - performance.now();
+      if (remaining <= 0) return;
+      await delay(Math.ceil(remaining), undefined, { signal });
+    }
+  }
 
   function track<T>(task: Promise<T>) {
     pending.add(task);
@@ -849,6 +878,11 @@ export function createDEntryAccountWorkbenchHandlers(
         ? createLinkedAbortSignal([signal], { timeoutMs: 4000 })
         : undefined;
     const bootstrapSignal = bootstrapSignalLink?.signal ?? signal;
+    // Existing private Worker consumers still receive their native shapes.
+    // Production and explicit Web requests carry a browser receipt.
+    const requestedPublication =
+      request.headers[accountPublicationHeader] === '1' ||
+      dependencies.authenticate === authenticateSession;
     const cancelBody = () => {
       if (!request.complete) request.destroy();
     };
@@ -859,12 +893,6 @@ export function createDEntryAccountWorkbenchHandlers(
       if (stopping) throw unavailable();
       const token = dEntryBearer(request);
       const capture = publicationCapture.getStore()!;
-      // Existing private Worker consumers still receive their native shapes.
-      // Only a production carrier or a Web request for a browser receipt
-      // activates this cross-process publication contract.
-      const requestedPublication =
-        request.headers[accountPublicationHeader] === '1' ||
-        dependencies.authenticate === authenticateSession;
       async function publishBody(
         login: RequestContext,
         accountId: string | undefined,
@@ -957,10 +985,10 @@ export function createDEntryAccountWorkbenchHandlers(
         )
           return;
         assertPortalDeadline(grant.portalExpiresAt);
-        if (navigation.sequence <= grant.sequence) throw denied();
+        if (navigation.sequence <= grant.requestedSequence) throw denied();
         // A complete intent from the same authenticated socket takes priority
         // while it waits for the fresh database and target permissions.
-        grant.sequence = navigation.sequence;
+        grant.requestedSequence = navigation.sequence;
         const assertCurrentIntent = () => {
           assertPortalDeadline(grant.portalExpiresAt);
           const latest = peers.get(accountId);
@@ -978,6 +1006,22 @@ export function createDEntryAccountWorkbenchHandlers(
         };
         return {
           signal: grant.signal,
+          ...(grant.publicationPeer && {
+            proof: { ...navigation, accountId, peer: grant.publicationPeer },
+          }),
+          async activate() {
+            if (performance.now() < grant.publicationDeadline)
+              await waitForNavigationPublication(grant, bootstrapSignal);
+            bootstrapSignal.throwIfAborted();
+            if (
+              peer.readyState !== WebSocket.OPEN ||
+              peers.get(accountId) !== peer ||
+              grant.signal.aborted ||
+              grant.requestedSequence !== navigation.sequence
+            )
+              throw denied();
+            grant.sequence = navigation.sequence;
+          },
           assert() {
             assertCurrentIntent();
             if (
@@ -989,6 +1033,7 @@ export function createDEntryAccountWorkbenchHandlers(
         };
       })();
       if (navigation && !intent) throw denied();
+      await intent?.activate();
       const observedNavigation = Boolean(brandMedia || navigation);
       if (
         !brandMedia &&
@@ -1412,6 +1457,7 @@ export function createDEntryAccountWorkbenchHandlers(
                 throw denied();
               const body = JSON.stringify(view);
               if (requestedPublication || capture.owner) {
+                if (!intent?.proof) throw denied();
                 const scope = browserPublication(
                   login,
                   accountId,
@@ -1430,6 +1476,7 @@ export function createDEntryAccountWorkbenchHandlers(
                 );
                 const proof: DEntryAccountPublication = {
                   ...scope,
+                  navigation: intent.proof,
                   brandMedia: {
                     root,
                     calendar,
@@ -1477,15 +1524,32 @@ export function createDEntryAccountWorkbenchHandlers(
           )
             error = new BrandMediaError(error.code);
           const problem = brandMediaFailure(error, login.requestId, true);
+          const protectedReply = requestedPublication || capture.owner;
+          let wire: string | undefined;
+          if (protectedReply) {
+            if (!intent?.proof) throw denied();
+            const proof: DEntryAccountPublication = {
+              ...browserPublication(login, undefined, portalExpiresAt, []),
+              navigation: intent.proof,
+            };
+            wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
+          }
           await publishDEntryBrandMediaLoginReceipt(
             login,
             navigation.signal,
             (assertLogin) => {
-              json(response, problem.value, problem.status, () => {
+              json(response, problem.value, wire ? 200 : problem.status, () => {
                 if (response.destroyed)
                   throw accountWorkbenchClientDisconnected;
                 assertEligible();
                 assertLogin();
+                if (wire) {
+                  response.setHeader(accountPublicationHeader, wire);
+                  response.setHeader(
+                    accountPublicationStatusHeader,
+                    problem.status,
+                  );
+                }
               });
             },
           );
@@ -1546,25 +1610,51 @@ export function createDEntryAccountWorkbenchHandlers(
         if (input.selection.workspaceId !== document.scope.workspaceId)
           throw denied();
         if (!document.changeSession) throw unavailable();
+        const documentOwner = capture.owner;
+        const snapshot = () =>
+          documentOwner &&
+          awaitAccountAuthorityRead(active, () =>
+            readDEntrySessionPublicationSource(
+              {
+                organizationId: login.organizationId,
+                workspaceId: input.selection.workspaceId,
+                personId: document.personId,
+              },
+              {
+                employeeInstanceId: input.selection.employeeInstanceId,
+                threadId: input.selection.threadId,
+              },
+              documentOwner.host.vmId,
+            ),
+          );
+        const original = await snapshot();
         const result = DEntrySessionChangeResultSchema.parse(
           await document.changeSession(login, input, active),
         );
         await awaitAccountAuthorityRead(active, () => current(active));
         active.throwIfAborted();
         if (!response.destroyed) {
-          if (result.state === 'employee_archived') json(response, result);
-          else
+          const archived = result.state === 'employee_archived';
+          const source = archived ? await snapshot() : original;
+          if (!documentOwner && !requestedPublication) json(response, result);
+          else {
+            if (
+              !source ||
+              Boolean(source.employeeArchived) !== archived ||
+              (!archived && !source.nativeSessionId)
+            )
+              throw denied();
             await publishJson(login, accountId, active, result, {
               sources: [
                 {
-                  employeeInstanceId: input.selection.employeeInstanceId,
-                  threadId: input.selection.threadId,
+                  ...source,
                   ...(result.state === 'changed' && {
                     threadArchivedAt: result.session.archivedAt,
                   }),
                 },
               ],
             });
+          }
         }
       } else if (rpc) {
         // The Team control records its own phases while it owns the request.
@@ -1721,18 +1811,35 @@ export function createDEntryAccountWorkbenchHandlers(
         !response.headersSent
       ) {
         try {
+          const renewal = failure;
+          const brandMediaReceipt =
+            operation === 'brand-media-bootstrap' &&
+            (requestedPublication || publicationCapture.getStore()?.owner)
+              ? Buffer.from(
+                  JSON.stringify(
+                    browserPublication(
+                      renewal.login,
+                      undefined,
+                      portalExpiresAt,
+                      [],
+                    ),
+                  ),
+                ).toString('base64url')
+              : undefined;
           const publish = (assertLogin?: () => void): undefined => {
             json(response, { state: 'renew' }, 409, () => {
               if (response.destroyed) throw accountWorkbenchClientDisconnected;
               assertPortal();
               assertRenewalIntent?.();
               assertLogin?.();
+              if (brandMediaReceipt)
+                response.setHeader(accountPublicationHeader, brandMediaReceipt);
               response.setHeader('x-allrice-account-renew', '1');
             });
           };
           if (operation === 'brand-media-bootstrap' || assertRenewalIntent)
             await publishDEntryBrandMediaLoginReceipt(
-              failure.login,
+              renewal.login,
               bootstrapSignal,
               publish,
             );
@@ -1895,7 +2002,10 @@ export function createDEntryAccountWorkbenchHandlers(
                 document: admitted,
                 loginDigest: createHash('sha256').update(token).digest('hex'),
                 portalExpiresAt,
+                publicationPeer,
+                publicationDeadline: 0,
                 sequence: 0,
+                requestedSequence: 0,
               });
             peers.set(scope.accountId, opened);
             if (brandMediaConnectionId) peerEpochs.set(admitted, ++peerEpoch);
@@ -1999,6 +2109,32 @@ export function createDEntryAccountWorkbenchHandlers(
       const pendingClaims = new Map<string, () => void>();
       const onClaim = (payload: Buffer) => {
         const claim = payload.toString();
+        if (claim.startsWith(accountNavigationClaimPrefix)) {
+          const grant = navigationPeers.get(ws);
+          const [id, connectionId, sequence, extra] = claim
+            .slice(accountNavigationClaimPrefix.length)
+            .split(' ');
+          if (
+            !grant ||
+            grant.signal.aborted ||
+            peers.get(scope.accountId) !== ws ||
+            ws.readyState !== WebSocket.OPEN ||
+            grant.connectionId !== connectionId ||
+            !grant.sequence ||
+            grant.sequence !== grant.requestedSequence ||
+            String(grant.sequence) !== sequence ||
+            extra !== undefined ||
+            !UuidSchema.safeParse(id).success ||
+            (portalExpiresAt !== undefined && portalExpiresAt <= Date.now())
+          )
+            return;
+          grant.publicationDeadline =
+            performance.now() + navigationPublicationMs;
+          ws.pong(
+            accountNavigationReceiptPrefix + id + ' ' + navigationPublicationMs,
+          );
+          return;
+        }
         if (!claim.startsWith(accountPublicationClaimPrefix)) return;
         const id = claim.slice(accountPublicationClaimPrefix.length);
         const accept = pendingClaims.get(id);
@@ -2006,10 +2142,7 @@ export function createDEntryAccountWorkbenchHandlers(
         pendingClaims.delete(id);
         accept();
       };
-      async function claimFrame(
-        delivery: AbortSignal,
-        hold: (signal: AbortSignal) => Promise<number>,
-      ) {
+      async function claimFrame(delivery: AbortSignal, claim: FrameClaim) {
         if (pendingClaims.size >= 32) throw unavailable();
         const id = randomUUID();
         const ready = new Promise<void>((resolve) => {
@@ -2034,18 +2167,17 @@ export function createDEntryAccountWorkbenchHandlers(
             ]),
             checking,
           );
-          const deadline = await hold(checking);
+          const held = await claim(checking);
           checking.throwIfAborted();
-          return { id, deadline };
+          return { id, ...held };
         } finally {
           pendingClaims.delete(id);
         }
       }
       async function publishFrame(
-        frame: string,
+        frame: string | FrameClaim,
         delivery: AbortSignal,
         sources: DEntryAccountPublicationSource[],
-        hold?: (signal: AbortSignal) => Promise<number>,
       ) {
         const proof = browserPublication(
           initial,
@@ -2055,10 +2187,17 @@ export function createDEntryAccountWorkbenchHandlers(
           captured.owner,
           accountKind,
         );
-        const wrapped = JSON.stringify({ peer: publicationPeer, proof, frame });
         let sent: Promise<void> | undefined;
         try {
-          const pin = hold ? await claimFrame(delivery, hold) : undefined;
+          const pin =
+            typeof frame === 'string'
+              ? undefined
+              : await claimFrame(delivery, frame);
+          const wrapped = JSON.stringify({
+            peer: publicationPeer,
+            proof,
+            frame: pin?.frame ?? frame,
+          });
           await publishAccount(proof, token, delivery, () => {
             if (
               dependencies.owner() !== owner ||
@@ -2086,6 +2225,14 @@ export function createDEntryAccountWorkbenchHandlers(
           }
           throw error;
         }
+      }
+      async function sendPinned(
+        sources: DEntryAccountPublicationSource[],
+        caller: AbortSignal,
+        claim: FrameClaim,
+      ) {
+        using delivery = createLinkedAbortSignal([active, caller]);
+        await publishFrame(claim, delivery.signal, sources);
       }
       async function publish(value: DEntryAccountDirectory) {
         const login = publicationPeer
@@ -2129,15 +2276,18 @@ export function createDEntryAccountWorkbenchHandlers(
           current: currentOrClose,
           incoming,
           publish,
-          ...(publicationPeer && { publication: true as const }),
-          async send(frame, assertObserved, caller, publish, sources, hold) {
+          ...(publicationPeer && {
+            publication: true as const,
+            sendPinned,
+          }),
+          async send(frame, assertObserved, caller, publish, sources) {
             using deliveryLink = caller
               ? createLinkedAbortSignal([active, caller])
               : undefined;
             const delivery = deliveryLink?.signal ?? active;
             if (publicationPeer) {
               if (!sources || publish || assertObserved) throw denied();
-              await publishFrame(frame, delivery, sources, hold);
+              await publishFrame(frame, delivery, sources);
               return;
             }
             if (!assertObserved)
@@ -2187,6 +2337,8 @@ export function createDEntryAccountWorkbenchHandlers(
       admission?.[Symbol.dispose]();
       if (document && peer && peers.get(document.scope.accountId) === peer) {
         if (peer.readyState === WebSocket.OPEN) peer.close();
+        const grant = navigationPeers.get(peer);
+        if (grant) await waitForNavigationPublication(grant);
         peers.delete(document.scope.accountId);
         if (navigationPeers.delete(peer)) peerEpochs.set(document, ++peerEpoch);
         document.setConnected?.(false);

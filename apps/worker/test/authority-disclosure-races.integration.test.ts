@@ -10,6 +10,9 @@ import {
 import { createRequire } from 'node:module';
 import type { Duplex } from 'node:stream';
 import { WebSocket as WsClient } from 'ws';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import WorkspaceRegistry from '@deepseek-ai/dsh-workspace';
+import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import {
   brandMediaRelease,
   DEntryAccountWorkbenchRootSchema,
@@ -43,6 +46,14 @@ import * as database from '../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
+import {
+  hostFixture,
+  issue,
+  summary,
+} from '../../../packages/d-entry-principal/test/host-fixture.js';
+import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
+import * as releasedProfile from '../src/d-entry/released-profile.js';
+import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
@@ -121,6 +132,7 @@ type Trial = {
   login: Awaited<ReturnType<typeof createSession>>;
   attempt: number;
   holdAt?: number;
+  holdBeforeClaim?: true;
   receipts: Receipt[];
   observed: string[];
   atGate?: ReturnType<typeof deferred<void>>;
@@ -158,6 +170,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     let owner: DEntryAccountDocument | undefined;
     let trial: Trial | undefined;
     let browser: Browser | undefined;
+    let guest: Awaited<ReturnType<typeof hostFixture>> | undefined;
+    let principal: ReturnType<typeof createDEntryPrincipalControl> | undefined;
+    let carrier:
+      | Awaited<ReturnType<ReturnType<typeof createProductionAccountCarrier>>>
+      | undefined;
     try {
       const [
         { AllRiceHttpServer, handleDEntryBrowserHttp },
@@ -396,35 +413,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const streamId = input.streamId;
               // Exercise the actual Worker/Web claim protocol. The isolated
               // Guest archive holder itself is exercised in host.test.ts.
-              const hold = async (signal: AbortSignal) => {
-                signal.throwIfAborted();
-                return performance.now() + 750;
-              };
-              await socket.send(
-                JSON.stringify({
-                  type: 'item',
-                  streamId,
-                  value: ['fixture-delta', 0],
-                }),
-                undefined,
-                undefined,
-                undefined,
-                [source],
-                hold,
-              );
-              if (running.sink !== 'native-terminal')
-                await socket.send(
-                  JSON.stringify({
-                    type: 'item',
-                    streamId,
-                    value: ['fixture-delta', 1],
-                  }),
-                  undefined,
-                  undefined,
-                  undefined,
-                  [source],
-                  hold,
-                );
+              const sendDelta = (ordinal: number) =>
+                socket.sendPinned!([source], socket.signal, async (signal) => {
+                  signal.throwIfAborted();
+                  return {
+                    deadline: performance.now() + 750,
+                    frame: JSON.stringify({
+                      type: 'item',
+                      streamId,
+                      value: ['fixture-delta', ordinal],
+                    }),
+                  };
+                });
+              await sendDelta(0);
+              if (running.sink !== 'native-terminal') await sendDelta(1);
               await socket.send(
                 JSON.stringify({
                   type: 'end',
@@ -493,7 +495,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         signal,
         write,
       ) => {
-        if (!proof.owner)
+        if (!proof.owner && !proof.navigation)
           return publishDEntryAccountOutput(proof, token, signal, write, db);
         const active = trial!;
         const attempt = active.attempt++;
@@ -504,7 +506,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         if (
           ordinal ===
             (active.holdAt ?? (active.sink === 'directory' ? 0 : 1)) &&
-          active.atGate
+          active.atGate &&
+          !active.holdBeforeClaim
         ) {
           active.atGate.resolve();
           await active.resume!.promise;
@@ -546,6 +549,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             return;
           }
+          const browserTrial = trial;
           const browserWrite = response.write.bind(response);
           response.write = ((
             ...parameters: Parameters<ServerResponse['write']>
@@ -609,6 +613,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               // Force two writes across Next's actual Node bridge. The first
               // chunk exceeds the socket high water mark.
               const bytes = Buffer.from(await result.arrayBuffer());
+              if (browserTrial?.holdBeforeClaim) {
+                browserTrial.atGate!.resolve();
+                await browserTrial.resume!.promise;
+              }
               await pipeToNodeResponse(
                 new ReadableStream<Uint8Array>({
                   start(controller) {
@@ -678,6 +686,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const { session } = await response.json();
         expect(Boolean(session.archivedAt)).toBe(archived);
       }
+      const heldSource = (trial = queueTrial('http-body', login, true));
+      heldSource.holdAt = 0;
+      const previousActivity = change({ title: 'Source changed' });
+      await Promise.race([
+        heldSource.atGate!.promise,
+        previousActivity.then(({ status }) => {
+          throw Error('session source handoff ended early: ' + status);
+        }),
+      ]);
+      await db`update allrice_employee_instances set revision=revision+1 where id=${employee.id}`;
+      heldSource.resume!.resolve();
+      const oldActivity = await previousActivity;
+      expect(oldActivity.status).toBe(403);
+      expect(await oldActivity.text()).toBe('');
+      await db`update allrice_employee_instances set revision=${identity.employeeRevision} where id=${employee.id}`;
       const heldResponse = (trial = queueTrial('http-body', login, true));
       heldResponse.holdAt = 0;
       const activity = change({ title: 'Waiting activity' });
@@ -933,6 +956,202 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             receipts: active.receipts,
           });
         }
+      if (page) {
+        const followLogin = await createSession(personId);
+        const followContext = await authenticateSession(followLogin.token, {
+          organizationId,
+          workspaceId,
+        });
+        if (!followContext) throw Error('missing native follow login');
+        scope = { ...scope, accountId: randomUUID() };
+        const nativeSessionId = SessionId(root.nativeSessionId);
+        guest = await hostFixture(issue(), false);
+        let workspaceState = {
+          initialized: true,
+          workspaceIds: [],
+          archivedSessionIds: [] as SessionId[],
+          pinnedSessionIds: [],
+        };
+        guest.host.provide('storageDomain', {
+          open: async () => ({
+            table: () => new Map(),
+            global: {
+              get: () => workspaceState,
+              set: async (next: typeof workspaceState) => {
+                workspaceState = next;
+              },
+            },
+            close: async () => {},
+          }),
+        });
+        guest.host.provide('sessionPersistence', {
+          list: async () => [
+            { header: { id: nativeSessionId, cwd: '/tmp', createdAt: 1 } },
+          ],
+        });
+        await guest.host.plugin(WorkspaceRegistry);
+        guest.host.provide('allriceAccountWorkspaceScope', {
+          permits: async () => true,
+        });
+        guest.catalog.items = [summary(nativeSessionId)];
+        guest.catalog.finishFollow = nativeSessionId;
+        await guest.host.plugin(PrincipalHost, {
+          ...guest.config,
+          profile: [
+            {
+              workspaceId,
+              employeeInstanceId: identity.employeeInstanceId,
+              employeeRevision: identity.employeeRevision,
+              employeeVersionId: identity.employeeVersionId,
+            },
+          ],
+          binding: {
+            organizationId,
+            personId,
+            vmId: host.vmId,
+            instanceId: host.instanceId,
+            leaseEpoch: host.leaseEpoch,
+          },
+        });
+        const graph = guest.host.allricePrincipal.observeProfileGraph({
+          graph: () => ({ rev: 'native-follow-fixture' }),
+          onGraphChanged: () => () => {},
+        });
+        guest.host.effect(() => graph.close);
+        await graph.ready;
+        const ownedPrincipal = (principal = createDEntryPrincipalControl(
+          guest.node,
+          {
+            carrier: stop.signal,
+            cleanupTimeoutMs: 4_000,
+          },
+        ));
+        type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
+        const native = {
+          host,
+          jobId,
+          revoked: stop.signal,
+          assertCurrent: async () => {
+            stop.signal.throwIfAborted();
+          },
+          owner: { acquirePrincipal: ownedPrincipal.acquire },
+        } as unknown as Awaited<ReturnType<OpenNative>>;
+        const readSeal = vi
+          .spyOn(releasedProfile, 'readWorkerEmployeeWebSeal')
+          .mockResolvedValue({ directory: 'isolated-native-follow' } as Awaited<
+            ReturnType<typeof releasedProfile.readWorkerEmployeeWebSeal>
+          >);
+        const holdSeal = vi
+          .spyOn(releasedProfile, 'holdReleasedProfile')
+          .mockResolvedValue({ injections: [] } as unknown as Awaited<
+            ReturnType<typeof releasedProfile.holdReleasedProfile>
+          >);
+        try {
+          carrier = await createProductionAccountCarrier(async () => native)({
+            host,
+            jobId,
+            workspaceId,
+            context: followContext,
+            signal: stop.signal,
+            initial: brandRoot,
+          });
+        } finally {
+          readSeal.mockRestore();
+          holdSeal.mockRestore();
+        }
+        owner = { ...document(followContext), mux: carrier.mux };
+        await page
+          .context()
+          .addCookies([
+            { name: 'allrice_session', value: followLogin.token, url: origin },
+          ]);
+        const openFollow = () =>
+          page!.evaluate(
+            ({ socketUrl, nativeSessionId }) =>
+              new Promise<{ frames: unknown[]; code: number }>(
+                (resolve, reject) => {
+                  const client = new globalThis.WebSocket(socketUrl);
+                  const frames: unknown[] = [];
+                  const limit = globalThis.setTimeout(() => {
+                    client.close();
+                    reject(Error('native follow did not finish'));
+                  }, 6_000);
+                  client.onmessage = ({ data }) => {
+                    if (String(data).startsWith('allrice-account-v1 ')) {
+                      if (
+                        JSON.parse(
+                          String(data).slice('allrice-account-v1 '.length),
+                        ).type === 'directory'
+                      )
+                        client.send(
+                          JSON.stringify({
+                            type: 'open',
+                            streamId: 'ordinary-follow',
+                            endpoint: 'session/follow',
+                            payload: {
+                              args: {
+                                request: {
+                                  address: {
+                                    kind: 'session',
+                                    sessionId: nativeSessionId,
+                                  },
+                                },
+                              },
+                            },
+                          }),
+                        );
+                      return;
+                    }
+                    const frame = JSON.parse(String(data));
+                    frames.push(frame);
+                    if (frame.type === 'end' || frame.type === 'error')
+                      client.close();
+                  };
+                  client.onclose = ({ code }) => {
+                    globalThis.clearTimeout(limit);
+                    resolve({ frames, code });
+                  };
+                },
+              ),
+            {
+              socketUrl:
+                origin.replace('http:', 'ws:') +
+                '/api/v1/d-entry/account-mux?' +
+                new URLSearchParams(scope),
+              nativeSessionId,
+            },
+          );
+        trial = queueTrial('ws-mux', followLogin, false);
+        expect((await openFollow()).frames).toMatchObject([
+          {
+            type: 'item',
+            streamId: 'ordinary-follow',
+            value: { type: 'snapshot', header: { id: nativeSessionId } },
+          },
+          { type: 'end', streamId: 'ordinary-follow' },
+        ]);
+        // Use a fresh authenticated document for a second browser connection.
+        scope = { ...scope, accountId: randomUUID() };
+        owner = { ...document(followContext), mux: carrier.mux };
+        const heldNative = (trial = queueTrial('ws-mux', followLogin, true));
+        heldNative.holdAt = 0;
+        const withdrawing = openFollow();
+        await Promise.race([
+          heldNative.atGate!.promise,
+          withdrawing.then(({ frames }) => {
+            throw Error(
+              'native follow handoff ended early: ' + JSON.stringify(frames),
+            );
+          }),
+        ]);
+        await guest.host.workspaceRegistry.archiveSession(nativeSessionId, {
+          stopActivity: true,
+        });
+        expect(workspaceState.archivedSessionIds).toEqual([nativeSessionId]);
+        heldNative.resume!.resolve();
+        expect((await withdrawing).frames).toEqual([]);
+        expect(guest.catalog.follows).toHaveLength(2);
+      }
       // Open the public BrandMedia route against the real Worker and the
       // same isolated PostgreSQL module: revoke the binding before Web E.
       await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
@@ -1008,9 +1227,29 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         root: brandRoot,
         bindingRevision: module.binding.revision,
       });
+      const superseded = (trial = queueTrial('http-body', brandLogin, true));
+      superseded.holdBeforeClaim = true;
+      const previousBrand = brandBootstrap(2);
+      try {
+        await Promise.race([
+          superseded.atGate!.promise,
+          previousBrand.then(({ status }) => {
+            throw Error('navigation handoff ended early: ' + status);
+          }),
+        ]);
+        trial = queueTrial('http-body', brandLogin, false);
+        const latestBrand = await brandBootstrap(3);
+        expect(latestBrand.status).toBe(200);
+        await latestBrand.arrayBuffer();
+      } finally {
+        superseded.resume!.resolve();
+      }
+      const staleBrand = await previousBrand;
+      expect(staleBrand.status).toBe(403);
+      expect(await staleBrand.text()).toBe('');
       const heldBrand = (trial = queueTrial('http-body', brandLogin, true));
       heldBrand.holdAt = 0;
-      const oldBrand = brandBootstrap(2);
+      const oldBrand = brandBootstrap(4);
       await Promise.race([
         heldBrand.atGate!.promise,
         oldBrand.then(({ status }) => {
@@ -1040,6 +1279,29 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(
         heldBrand.receipts.filter(({ kind }) => kind === 'handoff'),
       ).toEqual([]);
+      trial = queueTrial('http-body', brandLogin, false);
+      const moduleError = await brandBootstrap(5);
+      expect(moduleError.status).toBe(403);
+      expect(await moduleError.json()).toMatchObject({
+        error: {
+          code: 'AUTHORIZATION_DENIED',
+          message: '当前员工的品牌自媒体授权已撤回。',
+        },
+      });
+      const heldError = (trial = queueTrial('http-body', brandLogin, true));
+      heldError.holdAt = 0;
+      const privateError = brandBootstrap(6);
+      await Promise.race([
+        heldError.atGate!.promise,
+        privateError.then(({ status }) => {
+          throw Error('BrandMedia error handoff ended early: ' + status);
+        }),
+      ]);
+      await revokeSession(brandLogin.token);
+      heldError.resume!.resolve();
+      const withdrawnError = await privateError;
+      expect(withdrawnError.status).toBe(403);
+      expect(await withdrawnError.text()).toBe('');
       navigationSocket.close();
 
       const result = verifyAuthorityAcceptance(samples);
@@ -1059,6 +1321,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await browser?.close();
       await web?.dEntryNativeGateway?.close();
       await handlers?.close();
+      await carrier?.close();
+      await principal?.close();
+      await guest?.close();
       if (web) await closeServer(web);
       if (worker) await closeServer(worker);
       databaseMock.mockRestore();

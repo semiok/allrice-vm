@@ -16,6 +16,7 @@ import {
   WorkbenchFileUploadSchema,
 } from '@allrice/contracts';
 import {
+  accountPublicationStatusHeader,
   BrandContentError,
   addEmployeeInstanceModule,
   cancelBrandMediaAiRun,
@@ -374,39 +375,57 @@ async function bootstrapEmployeeBrandMedia(
       { ...fields, selection, portalExpiresAt },
     );
     signal.throwIfAborted();
-    if (upstream.ok) {
+    const renewal = accountRenewal(upstream);
+    const problem = z
+      .enum(['403', '409'])
+      .nullable()
+      .parse(upstream.headers.get(accountPublicationStatusHeader));
+    if (upstream.ok || renewal) {
       const receipt = bindBrowserReply(
         request,
         upstream,
         { context },
         {
           workspaceId: selection.workspaceId,
-          accountId: fields.accountId,
+          ...(upstream.ok && !problem && { accountId: fields.accountId }),
         },
       );
       const view = receipt?.brandMedia;
+      const navigation = receipt?.navigation;
       if (
-        !view ||
-        view.root.employeeInstanceId !== selection.employeeInstanceId ||
-        (selection.threadId !== undefined &&
-          view.root.threadId !== selection.threadId) ||
-        view.calendar.month !== fields.calendar.month ||
-        view.calendar.timezone !== fields.calendar.timezone
+        !receipt ||
+        (renewal
+          ? Boolean(view || navigation || problem)
+          : navigation?.accountId !== fields.accountId ||
+            navigation.connectionId !== fields.navigation.connectionId ||
+            navigation.sequence !== fields.navigation.sequence ||
+            (problem
+              ? Boolean(view)
+              : !view ||
+                view.root.employeeInstanceId !== selection.employeeInstanceId ||
+                (selection.threadId !== undefined &&
+                  view.root.threadId !== selection.threadId) ||
+                view.calendar.month !== fields.calendar.month ||
+                view.calendar.timezone !== fields.calendar.timezone))
       ) {
         await upstream.body?.cancel();
         throw new DataAccessError('authorization_denied');
       }
     }
     return new Response(upstream.body, {
-      status: upstream.status,
+      status: problem ? Number(problem) : upstream.status,
       headers: {
         ...workbenchFileHeaders,
         'content-type': 'application/json',
-        ...(accountRenewal(upstream) && { 'x-allrice-account-renew': '1' }),
+        ...(renewal && { 'x-allrice-account-renew': '1' }),
       },
     });
   } catch (error) {
-    if (error instanceof DEntryWorkerProblem) return workerProblem(error);
+    if (error instanceof DEntryWorkerProblem) {
+      if (error.status === 403 || error.status === 409)
+        return errorResponse(new DataAccessError('authorization_denied'));
+      return workerProblem(error);
+    }
     const failure =
       error instanceof DOMException && error.name === 'TimeoutError'
         ? new DEntryDependencyUnavailable('native-route', { cause: error })
