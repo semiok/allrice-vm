@@ -399,7 +399,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               : directory;
           },
           async select(_login, _input, _signal, publish) {
-            const result = { directory, threadId: root.threadId };
+            const result = {
+              directory: { ...directory, roots: [brandRoot] },
+              threadId: root.threadId,
+            };
             await publish?.(result, () => {});
             return result;
           },
@@ -992,7 +995,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               active.resume!.resolve();
             }
             const reply = await pending;
-            expect(reply.status).toBe(410);
+            expect(
+              verify,
+              operation + ' at ' + boundary,
+            ).toHaveBeenCalledOnce();
+            expect(reply.status, operation + ' at ' + boundary).toBe(410);
             const body = await reply.text();
             if (boundary === 'web') expect(body).toBe('');
             if (upload) {
@@ -1003,7 +1010,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (boundary === 'worker')
                 expect(JSON.parse(body).error.requestId).toBe(requestId);
             }
-            expect(verify).toHaveBeenCalledOnce();
             expect(
               active.receipts.filter(({ kind }) => kind === 'native-start'),
             ).toHaveLength(Number(upload));
