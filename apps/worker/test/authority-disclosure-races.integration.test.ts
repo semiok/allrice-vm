@@ -448,6 +448,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               (view, assertFresh) => {
                 deliver(view, assertFresh);
+                trial!.receipts.push({ kind: 'worker-handoff' });
                 return undefined;
               },
               db,
