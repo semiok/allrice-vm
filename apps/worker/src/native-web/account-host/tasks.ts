@@ -115,23 +115,26 @@ type AccountModelSyncOperation = {
   requestId: string;
 };
 
-/** Try once inside the inbox fence. The owning task can reconcile the
- * same receipt outside that fence until its Host stops. */
+/** Bound retry inside the inbox fence. The same task can reconcile the
+ * receipt outside that fence until its Host stops. */
 export async function completeAccountModelSync(
   settle: () => Promise<void>,
   report: (error: unknown) => void,
   until?: AbortSignal,
+  attempts = Infinity,
 ) {
-  for (let pauseMs = 100; ; pauseMs = Math.min(2 * pauseMs, 1_000)) {
+  let pauseMs = 100;
+  for (let attempt = 1; ; attempt++) {
     try {
       await settle();
       return true;
     } catch (error) {
-      if (pauseMs === 100) report(error);
+      if (attempt === 1) report(error);
     }
-    if (!until || until.aborted) return false;
+    if (!until || until.aborted || attempt === attempts) return false;
     await delay(pauseMs, undefined, { signal: until }).catch(() => {});
     if (until.aborted) return false;
+    pauseMs = Math.min(2 * pauseMs, 1_000);
   }
 }
 
@@ -552,7 +555,7 @@ export function createAccountHostTaskRuntime(
             elapsedMs: Math.round(performance.now() - started),
             ...accountInboxFailureDiagnostic(error, active, wireError),
           });
-        const settleModelSync = async (insideWriter = false) => {
+        const settleModelSync = async (writer?: AbortSignal) => {
           const registration = modelSyncRegistration;
           if (!registration || modelSyncSettled) return true;
           if (modelSyncSent && !modelSyncJoined) return false;
@@ -570,7 +573,8 @@ export function createAccountHostTaskRuntime(
               ),
             (error) =>
               reportInboxFailure('sync-model-write-completion', error, signal),
-            insideWriter ? undefined : entry.stop.signal,
+            writer ?? entry.stop.signal,
+            writer ? 2 : undefined,
           );
           return modelSyncSettled;
         };
@@ -967,7 +971,7 @@ export function createAccountHostTaskRuntime(
                 }
                 // A native turn can start as soon as its inbox offer lands.
                 // Retire the joined sync before that turn can register a tool write.
-                if (modelSync && !(await settleModelSync(true)))
+                if (modelSync && !(await settleModelSync(active)))
                   throw unavailable();
                 stage = 'inbox-authority';
                 if (

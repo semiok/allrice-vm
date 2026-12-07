@@ -148,6 +148,21 @@ it('continues exact model-sync cleanup after a database outage leaves the inbox 
   ).toBe(true);
 });
 
+it('absorbs one lost settlement ACK while the inbox writer is still open', async () => {
+  const lost = Error('test commit ACK lost');
+  const state = vi
+    .fn()
+    .mockRejectedValueOnce(lost)
+    .mockResolvedValue(undefined);
+  const report = vi.fn();
+  const writer = new AbortController();
+  await expect(
+    completeAccountModelSync(state, report, writer.signal, 2),
+  ).resolves.toBe(true);
+  expect(state).toHaveBeenCalledTimes(2);
+  expect(report).toHaveBeenCalledWith(lost);
+});
+
 it('retains nested native offer and cancellation codes without logging reply data', () => {
   const disconnect = Object.assign(Error('private transport URL'), {
     code: 'ECONNRESET',

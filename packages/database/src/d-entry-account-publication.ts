@@ -448,15 +448,29 @@ export async function publishDEntryAccountOutput(
       );
     else await assertDEntryCutoverAdmission(tx, 'account', active);
     const login = await lockBrowser(tx, scope, token);
-    if (
-      !hasDEntryPersonRelease(
-        await readDEntryReleasePolicy(tx, true, active),
-        scope,
+    try {
+      if (
+        !hasDEntryPersonRelease(
+          await readDEntryReleasePolicy(tx, true, active),
+          scope,
+        )
       )
-    )
-      return deny();
-    const issue = await lockSources(tx, scope);
-    return { login, issue };
+        return deny();
+      const issue = await lockSources(tx, scope);
+      return { login, issue };
+    } catch (error) {
+      // The transaction may need to roll back after a lock error. Keep the
+      // authentication result already obtained by this publication attempt.
+      if (
+        error instanceof DataAccessError &&
+        (error.code === 'authorization_denied' || error.code === 'not_found')
+      )
+        throw error;
+      const now = performance.now();
+      if (now >= portal) return deny();
+      if (now >= login) throw new DataAccessError('authentication_required');
+      throw error;
+    }
   }
 
   function write({ login, issue }: Awaited<ReturnType<typeof authorize>>) {
