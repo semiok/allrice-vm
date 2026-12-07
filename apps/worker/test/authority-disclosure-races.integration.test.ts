@@ -932,7 +932,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         threadId: thread.id,
       };
       trial = queueTrial('http-body', boundLogin, false);
-      const allowedSelect = await fetch(
+      const unprovedSelect = await fetch(
         origin + '/api/v1/d-entry/account/select',
         {
           method: 'POST',
@@ -940,8 +940,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           body: JSON.stringify({ accountId: scope.accountId, selection }),
         },
       );
-      expect(allowedSelect.status).toBe(200);
-      expect(await allowedSelect.json()).toMatchObject({ threadId: thread.id });
+      expect(unprovedSelect.status).toBe(404);
+      expect(trial.receipts).toEqual([]);
       const originalDocument = owner;
       try {
         owner = undefined;
@@ -1041,6 +1041,29 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await setBrowserRelease(true);
         }
       }
+      const selectionPeer = await openNavigation(boundLogin);
+      let sequence = 0;
+      function selectBody() {
+        return JSON.stringify({
+          accountId: scope.accountId,
+          selection,
+          navigation: {
+            connectionId: selectionPeer.connectionId,
+            sequence: ++sequence,
+          },
+        });
+      }
+      trial = queueTrial('http-body', boundLogin, false);
+      const allowedSelect = await fetch(
+        origin + '/api/v1/d-entry/account/select',
+        {
+          method: 'POST',
+          headers: requestHeaders,
+          body: selectBody(),
+        },
+      );
+      expect(allowedSelect.status).toBe(200);
+      expect(await allowedSelect.json()).toMatchObject({ threadId: thread.id });
       for (const operation of ['select', 'attachment'] as const) {
         for (const boundary of ['worker', 'web'] as const) {
           const active = (trial = queueTrial(
@@ -1070,9 +1093,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   'content-type': 'application/octet-stream',
                 }
               : requestHeaders,
-            body: upload
-              ? Uint8Array.of(1)
-              : JSON.stringify({ accountId: scope.accountId, selection }),
+            body: upload ? Uint8Array.of(1) : selectBody(),
           });
           try {
             if (boundary === 'web') {
@@ -1121,6 +1142,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
         }
       }
+      selectionPeer.socket.close();
       const revokedBeforeWorker = (trial = queueTrial(
         'http-body',
         boundLogin,

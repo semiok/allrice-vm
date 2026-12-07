@@ -1390,6 +1390,25 @@ it('only renews recently lost documents for the original authenticated login', a
   expect((await f.post('status', { workspaceId: randomUUID() })).status).toBe(
     404,
   );
+  f.authenticate.mockImplementation(async (_token, tenant) => {
+    if (tenant?.workspaceId === f.scope.workspaceId)
+      throw new IdentityError('tenant_context_invalid');
+    return f.original;
+  });
+  const revokedStatus = await f.post('status', request);
+  expect(revokedStatus.status).toBe(403);
+  expect(revokedStatus.headers.has('x-allrice-account-renew')).toBe(false);
+  const revokedSelection = await f.post('select', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+    },
+  });
+  expect(revokedSelection.status).toBe(410);
+  expect(revokedSelection.headers.has('x-allrice-account-renew')).toBe(false);
+  expect(
+    (await f.post('status', { ...request, accountId: randomUUID() })).status,
+  ).toBe(404);
   f.freeze();
   expect((await f.post('status', request)).status).toBe(404);
 });

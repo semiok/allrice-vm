@@ -492,6 +492,10 @@ export async function controlAccountWorkbench(
             accountId: fields.accountId,
             workspaceId: fields.selection.workspaceId,
           });
+        if (!fields.navigation) {
+          await upstream.body?.cancel().catch(() => {});
+          throw new DataAccessError('authorization_denied');
+        }
         const receipt = await readDEntryWorkerJson(
           upstream,
           accountSelectReceiptSchema.parse,
@@ -506,17 +510,20 @@ export async function controlAccountWorkbench(
           fields.selection.threadId !== receipt.threadId
         )
           throw new DataAccessError('authorization_denied');
-        bindBrowserReply(
-          request,
-          upstream,
-          input,
-          {
-            accountId: fields.accountId,
-            workspaceId: fields.selection.workspaceId,
-            navigation: fields.navigation,
-          },
-          receipt.directory,
-        );
+        if (
+          !bindBrowserReply(
+            request,
+            upstream,
+            input,
+            {
+              accountId: fields.accountId,
+              workspaceId: fields.selection.workspaceId,
+              navigation: fields.navigation,
+            },
+            receipt.directory,
+          )
+        )
+          throw new DataAccessError('authorization_denied');
         return reply(Response.json(receipt));
       }
       case 'rpc':

@@ -378,6 +378,8 @@ class AccountDocumentRenewal extends Error {
   }
 }
 
+class RetiredAccountBrowserRevoked extends DEntryAccountBrowserRevoked {}
+
 type DocumentAddress = Pick<
   DEntryAccountDocument,
   'scope' | 'personId' | 'loginSessionId'
@@ -889,9 +891,34 @@ export function createDEntryAccountWorkbenchHandlers(
         signal,
         { observe: true },
       );
-    const login = cancellableReads
-      ? await observeAccountRead(signal, identify)
-      : await identify();
+    const login = await (
+      cancellableReads ? observeAccountRead(signal, identify) : identify()
+    ).catch((error: unknown) => {
+      if (
+        error instanceof IdentityError &&
+        error.code === 'tenant_context_invalid'
+      )
+        throw new RetiredAccountBrowserRevoked();
+      if (
+        !(error instanceof DataAccessError) ||
+        error.code !== 'authentication_required'
+      )
+        throw error;
+      return explainBrowserDenial(
+        {
+          organizationId: facts.scope.organizationId,
+          workspaceId: facts.scope.workspaceId,
+          personId: facts.personId,
+          loginSessionId: facts.loginSessionId,
+        },
+        token,
+        signal,
+      ).catch((cause: unknown) => {
+        if (cause instanceof DEntryAccountBrowserRevoked)
+          throw new RetiredAccountBrowserRevoked();
+        throw cause;
+      });
+    });
     if (
       login.sessionId !== facts.loginSessionId ||
       login.actor.id !== facts.personId
@@ -1744,11 +1771,7 @@ export function createDEntryAccountWorkbenchHandlers(
         if (input.selection.workspaceId !== document.scope.workspaceId)
           throw denied();
         const focus = bindNavigation();
-        if (
-          navigation &&
-          !intent?.proof &&
-          (requestedPublication || capture.owner)
-        )
+        if ((requestedPublication || capture.owner) && !intent?.proof)
           throw denied();
         await document.select(
           login,
@@ -2014,7 +2037,9 @@ export function createDEntryAccountWorkbenchHandlers(
         )
           failure = cause;
       }
-      let documentBound = explainDocumentDenial !== undefined;
+      let documentBound =
+        explainDocumentDenial !== undefined ||
+        failure instanceof RetiredAccountBrowserRevoked;
       if (
         failure instanceof AccountDocumentRenewal &&
         publishRenewal &&
