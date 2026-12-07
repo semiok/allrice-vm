@@ -647,15 +647,9 @@ describe('account browser directory', () => {
       revision: 1,
       roots: [root],
     } as DEntryAccountDirectory);
-    const send = vi.fn(
-      async (
-        _frame: string,
-        _check?: unknown,
-        _caller?: unknown,
-        _publication?: unknown,
-        _sources?: unknown,
-      ) => {},
-    );
+    const send = vi
+      .fn<Parameters<typeof carrier.mux>[0]['send']>()
+      .mockResolvedValue(undefined);
     const mux = carrier
       .mux({
         signal: stop.signal,

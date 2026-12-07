@@ -69,6 +69,10 @@ import type {
 import { decodeProductionModelImage } from '../person-vm/production-model-images.js';
 import type { NativeWebLaunch } from './launch.js';
 import type {
+  ManagedCarrierOffer,
+  OpenManagedCarrier,
+} from './account-capabilities/managed-carrier-wire.js';
+import type {
   AccountTurnCandidate,
   AccountTurnLocator,
 } from './account-capabilities/turn-context-wire.js';
@@ -293,11 +297,7 @@ export async function openNativeWebOwner(input: {
     adapterId: string,
     carrier: string,
     lifetime: AbortSignal,
-  ):
-    | ReturnType<
-        import('./account-capabilities/managed-carrier-wire.js').OpenManagedCarrier
-      >
-    | undefined;
+  ): ReturnType<OpenManagedCarrier> | undefined;
   startupPending?(): boolean;
   recordStartupFailure?(
     failure: NativeWebSetupFailure,
@@ -420,9 +420,7 @@ export async function openNativeWebOwner(input: {
   let installedModelAdapter: string | undefined;
   const writeCarrier = randomUUID();
   let writeCarrierReady = false;
-  let managedStreamCarrier:
-    | import('./account-capabilities/managed-carrier-wire.js').ManagedCarrierOffer
-    | undefined;
+  let managedStreamCarrier: ManagedCarrierOffer | undefined;
   const scheduleWrites = new Map<
     string,
     { pending: boolean; current: boolean; readers: number }

@@ -32,6 +32,7 @@ import {
   type PersonVmNativeWebGuestAddress,
 } from '@allrice/person-vm';
 import type { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
+import type { OpenManagedCarrier } from './account-capabilities/managed-carrier-wire.js';
 import {
   nativeEmployeePresetPatches,
   nativeWebBundlePatches,
@@ -99,7 +100,7 @@ export type NativeWebModelAdapter = Readonly<{
   model: string;
   modelInfo: LlmResolvedModelInfo;
   managedStream?: true;
-  openManagedStreamCarrier?: import('./account-capabilities/managed-carrier-wire.js').OpenManagedCarrier;
+  openManagedStreamCarrier?: OpenManagedCarrier;
   accountModelSelection?: Readonly<{
     connectionId: string;
     openAiSolHigh?: () => boolean;

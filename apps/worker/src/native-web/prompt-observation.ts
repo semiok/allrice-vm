@@ -8,6 +8,7 @@ import {
   PersonVmError,
 } from '@allrice/person-vm';
 import { z } from 'zod';
+import type { AccountTurnCandidate } from './account-capabilities/turn-context-wire.js';
 import type { nativeWebTransport } from './transport.js';
 
 const nativeMessageId = z.string().min(1).max(256);
@@ -410,8 +411,5 @@ export function observeNativePrompt(
 }
 
 export type NativePromptObservation = ReturnType<typeof observeNativePrompt> & {
-  preparation?: Promise<
-    | import('./account-capabilities/turn-context-wire.js').AccountTurnCandidate
-    | undefined
-  >;
+  preparation?: Promise<AccountTurnCandidate | undefined>;
 };
