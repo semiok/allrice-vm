@@ -1,11 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
-  DataAccessError,
   sameDEntryAccountHost,
   type DEntryAccountHostKey,
   type DEntryAccountWorkbenchRoot,
 } from '@allrice/contracts';
 import {
+  DataAccessError,
   matchesDEntryA2AuthorityHint,
   subscribeDEntryAccountRouteChanges,
   type DEntryAuthorityChange,
