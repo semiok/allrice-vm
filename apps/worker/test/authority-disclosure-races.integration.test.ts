@@ -263,7 +263,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         leaseEpoch: 1,
       };
       const jobId = randomUUID();
-      const root = {
+      const brandRoot = DEntryAccountWorkbenchRootSchema.parse({
         organizationId,
         personId,
         vmId: host.vmId,
@@ -272,6 +272,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         threadId: thread.id,
         nativeWorkspaceId: randomUUID(),
         nativeSessionId: randomUUID(),
+      });
+      const root = {
+        ...brandRoot,
         cwd: `/work/employees/${employee.id}`,
       };
       const preset = {
@@ -302,8 +305,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           preset,
         });
       });
-      const { cwd: _cwd, ...rootForView } = root;
-      const brandRoot = DEntryAccountWorkbenchRootSchema.parse(rootForView);
       const source: DEntryAccountPublicationSource = {
         employeeInstanceId: root.employeeInstanceId,
         threadId: root.threadId,
