@@ -344,6 +344,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     historyScopes,
     frames,
     transport: profileTransport.transport,
+    uploadAttachment: profileTransport.uploadAttachment,
     socket: () => initialSocket ?? mux(),
     mux,
     publishMux,
@@ -1184,7 +1185,7 @@ it.each([
     );
     const body = new Blob(['fixture']);
     await expect(
-      f.workbench.uploadAttachment!(
+      f.uploadAttachment!(
         accountAttachmentUploadPath + '?sessionId=' + f.first.nativeSessionId,
         { method: 'POST', body },
       ),
