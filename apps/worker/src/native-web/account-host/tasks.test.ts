@@ -1,8 +1,13 @@
 import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
+import { PersonVmError } from '@allrice/person-vm';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { expect, it, vi } from 'vitest';
-import { promptModelMatches, readPromptModelSelection } from './tasks.js';
+import {
+  accountInboxFailureDiagnostic,
+  promptModelMatches,
+  readPromptModelSelection,
+} from './tasks.js';
 
 const selected = {
   provider: 'openai-codex',
@@ -112,4 +117,27 @@ it('falls back to model synchronization when rc.2 has no projection yet', async 
       signal,
     ),
   ).resolves.toBeNull();
+});
+
+it('retains nested native offer and cancellation codes without logging reply data', () => {
+  const disconnect = Object.assign(Error('private transport URL'), {
+    code: 'ECONNRESET',
+  });
+  const loss = new PersonVmError('PROVIDER_FAILED', {
+    cause: new TypeError('private input', { cause: disconnect }),
+  });
+  const error = Error('PRINCIPAL_JOIN_UNKNOWN', { cause: loss });
+  const canceled = new AbortController();
+  canceled.abort(new RemoteError('gateway/internal', 'private reply', {}));
+  const output = accountInboxFailureDiagnostic(error, canceled.signal);
+  expect(output.failureChain).toEqual([
+    { errorType: 'Error', errorCode: 'PRINCIPAL_JOIN_UNKNOWN' },
+    { errorType: 'PersonVmError', errorCode: 'PROVIDER_FAILED' },
+    { errorType: 'TypeError', errorCode: undefined },
+    { errorType: 'SystemError', errorCode: 'ECONNRESET' },
+  ]);
+  expect(output.cancellationChain).toEqual([
+    { errorType: 'RemoteError', errorCode: 'gateway/internal' },
+  ]);
+  expect(JSON.stringify(output)).not.toContain('private');
 });

@@ -1,4 +1,7 @@
 import type { RequestContext } from '@allrice/contracts';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
+import { ClientRequest, type IncomingMessage } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryPrincipalControlScope,
@@ -11,8 +14,51 @@ import {
   type NativePromptObservation,
 } from './prompt-observation.js';
 
+const offerWire = new AsyncLocalStorage<{ error?: Error }>();
+const httpRequests = channel('http.client.request.created');
+let activeOffers = 0;
+
+function observeOfferRequest(event: unknown) {
+  const wire = offerWire.getStore();
+  if (!wire || !event || typeof event !== 'object' || !('request' in event))
+    return;
+  const { request } = event;
+  if (
+    !(request instanceof ClientRequest) ||
+    request.path !== '/api/allricePrincipal/invokeScoped'
+  )
+    return;
+  const record = (error: Error) => {
+    wire.error ??= error;
+  };
+  let response: IncomingMessage | undefined;
+  request.prependOnceListener('error', record);
+  request.prependOnceListener('response', (incoming: IncomingMessage) => {
+    response = incoming;
+    incoming.prependOnceListener('error', record);
+  });
+  request.prependOnceListener('close', () => {
+    if (response?.errored) record(response.errored);
+  });
+}
+
+/** The shared transport folds socket errors before Typert returns. Capture
+ * the one scoped HTTP operation without changing its reply or lifetime. */
+export async function withAccountPromptOfferWire<T>(
+  wire: { error?: Error },
+  offer: () => Promise<T>,
+): Promise<T> {
+  if (activeOffers++ === 0) httpRequests.subscribe(observeOfferRequest);
+  try {
+    return await offerWire.run(wire, offer);
+  } finally {
+    if (--activeOffers === 0) httpRequests.unsubscribe(observeOfferRequest);
+  }
+}
+
 /** Keep the caller's write fence through positive Guest scope or job exit.
- * Each exact exit check is bounded. Host shutdown cannot cancel the join. */
+ * Each exact exit check is bounded. Host shutdown cannot cancel the join.
+ * Only a scope acknowledgement leaves the original Guest available to read. */
 export async function joinFailedAccountPrompt(input: {
   closeScope(): Promise<void>;
   joinJob(signal: AbortSignal): Promise<void>;
@@ -22,7 +68,7 @@ export async function joinFailedAccountPrompt(input: {
 }) {
   try {
     await input.closeScope();
-    return;
+    return true;
   } catch (cause) {
     input.quarantine(cause);
   }
@@ -34,7 +80,7 @@ export async function joinFailedAccountPrompt(input: {
           AbortSignal.timeout(input.cleanupTimeoutMs),
         ]),
       );
-      return;
+      break;
     } catch {
       await delay(250, undefined, {
         signal: input.exactStop,
@@ -44,11 +90,14 @@ export async function joinFailedAccountPrompt(input: {
       });
     }
   }
+  return false;
 }
 
 /** The inbox write joins before returning its ACK. Its exact principal still
  * serves native Skill reads until the corresponding prompt ends or is dropped. */
-export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
+export async function withAccountPromptScope<
+  T extends { kind: 'accepted' | 'not-accepted' },
+>(
   owner: Pick<
     NativeWebOwner,
     'acquirePrincipal' | 'observeAccountPrompt' | 'modelAdapterId' | 'revoked'
@@ -131,7 +180,7 @@ export async function withAccountPromptScope<T extends { kind: 'accepted' }>(
         return offering;
       },
     );
-    accepted = true;
+    if (receipt.kind === 'accepted') accepted = true;
     return receipt;
   } finally {
     if (accepted && observer) {

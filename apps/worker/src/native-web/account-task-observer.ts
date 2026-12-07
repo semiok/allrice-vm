@@ -5,21 +5,60 @@ import {
   type DEntryTaskNativeAcceptance,
 } from '@allrice/database';
 import type { NativeProfileActivity } from './activity.js';
-import type { DEntryTaskNativeInbox } from './employee-task-queue.js';
+import type {
+  DEntryTaskInboxReceipt,
+  DEntryTaskNativeInbox,
+} from './employee-task-queue.js';
 import type { NativeInboxLookup } from './account-guest-control.js';
 import { sameDEntryAccountHost } from '@allrice/contracts';
 
+type ReadInbox = (
+  root: string,
+  wanted: NativeInboxLookup,
+  signal: AbortSignal,
+) => Promise<{
+  messageId: string;
+  cursor: number;
+  terminal: 'succeeded' | 'failed' | null;
+} | null>;
+
+export async function readAccountDispatchReceipt(
+  readInbox: ReadInbox,
+  task: DEntryTaskClaim,
+  signal: AbortSignal,
+  messageId?: string,
+): Promise<Extract<DEntryTaskInboxReceipt, { kind: 'accepted' }> | null> {
+  const { attempt, source } = task;
+  if (
+    attempt?.operation !== 'dispatch' ||
+    (source !== 'prompt' && source !== 'delegation')
+  )
+    return null;
+  const fact = await readInbox(
+    task.nativeSessionId,
+    {
+      source,
+      requestId: task.requestId,
+      scopeId: attempt.attemptId,
+      ...(messageId !== undefined && { messageId }),
+    },
+    signal,
+  );
+  if (!fact || (messageId !== undefined && fact.messageId !== messageId))
+    return null;
+  return {
+    kind: 'accepted',
+    executionId: task.id,
+    attemptId: attempt.attemptId,
+    receiptId: fact.messageId,
+    messageId: fact.messageId,
+    cursor: fact.cursor,
+  };
+}
+
 export function createAccountTaskObserver(input: {
   host: DEntryTaskHost;
-  readInbox(
-    root: string,
-    wanted: NativeInboxLookup,
-    signal: AbortSignal,
-  ): Promise<{
-    messageId: string;
-    cursor: number;
-    terminal: 'succeeded' | 'failed' | null;
-  } | null>;
+  readInbox: ReadInbox;
   readCheckpoint(
     task: DEntryTaskClaim,
     acceptance: DEntryTaskNativeAcceptance,
@@ -47,24 +86,11 @@ export function createAccountTaskObserver(input: {
     ) {
       // The immutable A4 request is unique for this account. Accept only a
       // positive durable splice in the exact current native Session.
-      const fact = await input.readInbox(
-        task.nativeSessionId,
-        {
-          source: 'prompt',
-          requestId: task.requestId,
-          scopeId: attempt.attemptId,
-        },
-        signal,
+      return (
+        (await readAccountDispatchReceipt(input.readInbox, task, signal)) ?? {
+          kind: 'unknown',
+        }
       );
-      if (!fact) return { kind: 'unknown' };
-      return {
-        kind: 'accepted',
-        executionId: task.id,
-        attemptId: attempt.attemptId,
-        receiptId: fact.messageId,
-        messageId: fact.messageId,
-        cursor: fact.cursor,
-      };
     }
     if (
       task.source === 'goal' ||

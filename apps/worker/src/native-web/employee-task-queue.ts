@@ -57,6 +57,7 @@ export function accountTaskDatabaseUnavailable(error: unknown) {
       'ECONNREFUSED',
       'ECONNRESET',
       'EPIPE',
+      'ETIMEDOUT',
     ].includes(code ?? '')
   );
 }
@@ -616,9 +617,22 @@ export function createEmployeeTaskDispatcher(input: {
         checkpoint,
       );
       if (receipt.kind === 'accepted') {
+        assertDEntryTaskNativeAcceptance(receipt);
         // The exact claim CAS serializes in PG. Publish the ACK without
         // waiting behind a different Session's checkpoint recovery.
-        await queue.accepted(host, armed, receipt);
+        await queue.accepted(host, armed, receipt).catch((error: unknown) => {
+          if (
+            armed.source !== 'prompt' ||
+            checkpoint ||
+            signal.aborted ||
+            !input.onUncertainDispatch ||
+            !accountTaskDatabaseUnavailable(error)
+          )
+            throw error;
+          // The native receipt is positive. A lost PG reply leaves the
+          // dispatch eligible for receipt observation without a failed RPC.
+          input.onUncertainDispatch(armed, error);
+        });
       } else if (receipt.kind === 'not-accepted') {
         await commit(() => disposeRejection(armed, receipt));
       } else {
