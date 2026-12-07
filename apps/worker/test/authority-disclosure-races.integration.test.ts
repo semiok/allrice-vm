@@ -365,6 +365,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nativeSessionId: root.nativeSessionId,
       };
       let scope = { accountId: randomUUID(), organizationId, workspaceId };
+      const connectedAccounts = new Set<string>();
       const directory: DEntryAccountDirectory = {
         revision: 1,
         workspace: {
@@ -380,12 +381,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         receipt: 'fixture-only-'.repeat(8_192),
       });
       function document(login: RequestContext): DEntryAccountDocument {
+        const documentScope = scope;
         return {
-          scope,
+          scope: documentScope,
           personId,
           loginSessionId: login.sessionId!,
           vmId: host.vmId,
           revoked: stop.signal,
+          setConnected(connected) {
+            if (connected) connectedAccounts.add(documentScope.accountId);
+            else connectedAccounts.delete(documentScope.accountId);
+          },
           browserPresence: {
             assertEligible: assertDEntryAccountBrowserRelease,
             track: async (_active, _checking, proof) => {
@@ -2142,6 +2148,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         ]);
         const replaced = navigation;
+        const closed = once(replaced.socket, 'close', {
+          signal: AbortSignal.timeout(4_000),
+        });
+        replaced.socket.close();
+        await closed;
+        await vi.waitFor(() =>
+          expect(connectedAccounts.has(scope.accountId)).toBe(false),
+        );
         navigation = await openNavigation(brandLogin);
         expect(navigation.connectionId).not.toBe(replaced.connectionId);
       } finally {
