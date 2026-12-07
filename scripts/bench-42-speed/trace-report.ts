@@ -1,6 +1,6 @@
 import { distribution } from './bench-42-report.ts';
 import type { PgWindow, Sample } from './bench-42-report.ts';
-import type { Probe } from './contracts.ts';
+import type { GuestTurnRead, Probe, ShortReadOrigin } from './contracts.ts';
 import { check } from './contracts.ts';
 
 export type WireEvent = {
@@ -32,6 +32,7 @@ export type WorkerEvent = {
   wireAttemptId?: number;
   authorizationId?: number;
   phase?: string;
+  claimKey?: string;
   a4WriteId?: number;
   hostKey?: string;
   shortReadId?: number;
@@ -40,6 +41,10 @@ export type WorkerEvent = {
   checkpoint?: string;
   code?: string;
   errorType?: string;
+  causeCode?: string;
+  innerReason?: string;
+  retryReason?: string;
+  proofInvalidation?: string;
   backendPid?: number;
   connectionId?: number;
   purpose?: string;
@@ -64,7 +69,7 @@ export type WorkerEvent = {
   missedWindows?: number;
   timerDriftMs?: number;
   writer?: { pending: number; dropped: number; peakPending: number };
-};
+} & Partial<ShortReadOrigin>;
 
 export async function readTraceEvents(
   lines: AsyncIterable<string> | Iterable<string>,
@@ -152,6 +157,31 @@ export function postgresAttribution(
       (event) => event.stage === 'pg.short_read_acquire' && within(event),
     );
     const requestScopes = acquisitions.map(requestOwner);
+    const logicalOrigins = new Map<
+      string,
+      Pick<ShortReadOrigin, 'logicalOrigin' | 'endpoint' | 'logicalKind'> & {
+        attempts: number;
+        queued: number;
+        rejected: number;
+      }
+    >();
+    for (const event of acquisitions) {
+      const logicalOrigin = event.logicalOrigin ?? 'unknown';
+      const { endpoint, logicalKind } = event;
+      const key = JSON.stringify([logicalOrigin, endpoint, logicalKind]);
+      const counts = logicalOrigins.get(key) ?? {
+        logicalOrigin,
+        endpoint,
+        logicalKind,
+        attempts: 0,
+        queued: 0,
+        rejected: 0,
+      };
+      counts.attempts++;
+      counts.queued += Number(event.queued === true);
+      counts.rejected += Number(event.outcome !== 'ok');
+      logicalOrigins.set(key, counts);
+    }
     const sampled = acquisitions.filter(
       (event) => event.callerStack !== undefined,
     );
@@ -191,6 +221,11 @@ export function postgresAttribution(
       workerPhysical: measured.length,
       shortRead: {
         attempts: acquisitions.length,
+        logicalOrigins: [...logicalOrigins.values()].sort(
+          (a, b) =>
+            b.attempts - a.attempts ||
+            a.logicalOrigin.localeCompare(b.logicalOrigin),
+        ),
         withReadIdentity: acquisitions.filter(
           ({ shortReadId }) => shortReadId !== undefined,
         ).length,
@@ -297,6 +332,20 @@ function authorizationKey({ workerPid, authorizationId }: WorkerEvent) {
     : workerPid + ':' + authorizationId;
 }
 
+type GuestTurnIdentity = {
+  sessionKey?: string;
+  requestKey?: string;
+  turnKey?: string;
+};
+
+type GuestTurnMark = GuestTurnIdentity & {
+  stage: 'guest.turn_read';
+  command: GuestTurnRead;
+  phase: 'start' | 'end' | 'error';
+  readKey: string;
+  atGuestMonoMs: number;
+};
+
 type GuestEvent =
   | {
       stage: 'guest.stream_fetch' | 'guest.frame';
@@ -304,11 +353,34 @@ type GuestEvent =
       referenceKey: string;
       atGuestMonoMs: number;
     }
-  | {
+  | ({
       stage: 'guest.reference_send' | 'guest.reference_recv';
       referenceRequestKey: string;
       atGuestMonoMs: number;
-    };
+    } & GuestTurnIdentity)
+  | GuestTurnMark;
+
+const isTraceKey = (value: unknown): value is string =>
+  typeof value === 'string' && /^[0-9a-f]{24}$/u.test(value);
+
+function readGuestTurnIdentity({
+  sessionKey,
+  requestKey,
+  turnKey,
+}: GuestTurnIdentity) {
+  check(
+    (sessionKey === undefined || isTraceKey(sessionKey)) &&
+      ((requestKey === undefined && turnKey === undefined) ||
+        (isTraceKey(sessionKey) &&
+          isTraceKey(requestKey) &&
+          isTraceKey(turnKey))),
+    'guest-trace-invalid',
+  );
+  return {
+    ...(sessionKey !== undefined && { sessionKey }),
+    ...(requestKey !== undefined && { requestKey, turnKey }),
+  };
+}
 
 export function guestEvents(output: string): GuestEvent[] {
   check(!output || output.endsWith('\n'), 'guest-trace-truncated');
@@ -325,15 +397,32 @@ export function guestEvents(output: string): GuestEvent[] {
         row.stage === 'guest.reference_send' ||
         row.stage === 'guest.reference_recv'
       ) {
-        check(
-          typeof row.referenceRequestKey === 'string' &&
-            /^[0-9a-f]{24}$/u.test(row.referenceRequestKey),
-          'guest-trace-invalid',
-        );
+        check(isTraceKey(row.referenceRequestKey), 'guest-trace-invalid');
         return {
           stage: row.stage,
           referenceRequestKey: row.referenceRequestKey,
           atGuestMonoMs: row.atGuestMonoMs,
+          ...readGuestTurnIdentity(row),
+        };
+      }
+      if (row.stage === 'guest.turn_read') {
+        check(
+          isTraceKey(row.readKey) &&
+            isTraceKey(row.sessionKey) &&
+            (row.command === 'read-turn-prep' ||
+              row.command === 'read-turn-dispatch') &&
+            (row.phase === 'start' ||
+              row.phase === 'end' ||
+              row.phase === 'error'),
+          'guest-trace-invalid',
+        );
+        return {
+          stage: row.stage,
+          command: row.command,
+          phase: row.phase,
+          readKey: row.readKey,
+          atGuestMonoMs: row.atGuestMonoMs,
+          ...readGuestTurnIdentity(row),
         };
       }
       check(
@@ -404,6 +493,157 @@ function one<T>(items: T[], where: (item: T) => boolean): T | undefined {
 
 function difference(start?: number, end?: number) {
   if (start !== undefined && end !== undefined) return end - start;
+}
+
+function orderedDifference(start?: number, end?: number) {
+  const span = difference(start, end);
+  return span !== undefined && span >= 0 ? span : undefined;
+}
+
+function guestTurnReads(marks: GuestTurnMark[]) {
+  const byRead = index(marks, (mark) => mark.readKey);
+  return [...new Set(marks.map((mark) => mark.readKey))].map((readKey) => {
+    const events = byRead(readKey);
+    const start = one(events, (mark) => mark.phase === 'start');
+    const end = one(events, (mark) => mark.phase !== 'start');
+    const joined =
+      start &&
+      end &&
+      start.command === end.command &&
+      start.turnKey === end.turnKey;
+    const durationMs = joined
+      ? orderedDifference(start.atGuestMonoMs, end.atGuestMonoMs)
+      : undefined;
+    return {
+      readKey,
+      turnKey: events[0]?.turnKey,
+      command: events[0]?.command,
+      startedMonoMs: start?.atGuestMonoMs,
+      endedMonoMs: end?.atGuestMonoMs,
+      outcome: durationMs === undefined ? 'unconfirmed' : end?.phase,
+      durationMs,
+    };
+  });
+}
+
+function guestPreparation(
+  reads: ReturnType<typeof guestTurnReads>,
+  turnKey: string,
+  guestSend: number,
+  ack: number | undefined,
+  offset: { lower: number; upper: number } | undefined,
+) {
+  const candidates = reads.filter(
+    (read) =>
+      read.turnKey === turnKey &&
+      (read.startedMonoMs === undefined || read.startedMonoMs <= guestSend),
+  );
+  const prep = one(candidates, (read) => read.command === 'read-turn-prep');
+  const dispatch = one(
+    candidates,
+    (read) => read.command === 'read-turn-dispatch',
+  );
+  const prepToDispatchMs = orderedDifference(
+    prep?.endedMonoMs,
+    dispatch?.startedMonoMs,
+  );
+  const dispatchToReferenceSendMs = orderedDifference(
+    dispatch?.endedMonoMs,
+    guestSend,
+  );
+  if (
+    prep?.outcome !== 'end' ||
+    dispatch?.outcome !== 'end' ||
+    prepToDispatchMs === undefined ||
+    dispatchToReferenceSendMs === undefined
+  )
+    return;
+  return {
+    turnKey,
+    prepReadKey: prep.readKey,
+    dispatchReadKey: dispatch.readKey,
+    ackToPrepMs:
+      ack !== undefined && offset && prep.startedMonoMs !== undefined
+        ? {
+            lower: prep.startedMonoMs + offset.lower - ack,
+            upper: prep.startedMonoMs + offset.upper - ack,
+          }
+        : undefined,
+    prepMs: prep.durationMs,
+    prepToDispatchMs,
+    dispatchMs: dispatch.durationMs,
+    dispatchToReferenceSendMs,
+  };
+}
+
+function a4InboxOffers(
+  events: WorkerEvent[],
+  commits: NonNullable<Sample['a4']>['commits'],
+  ack: number | undefined,
+  bridge: ClockBridge | undefined,
+) {
+  const offerKey = (event: WorkerEvent) =>
+    event.claimKey && event.workerPid + ':' + event.claimKey;
+  const offers = index(events, offerKey);
+  const marks = [...new Set(events.map(offerKey))].map((id) => {
+    const events = offers(id);
+    const claimKey = events[0]?.claimKey;
+    const started = one(events, (event) => event.phase === 'start');
+    const invoked = one(events, (event) => event.phase === 'invoke');
+    const armed = claimKey
+      ? one(
+          commits,
+          ({ stage, claim }) => stage === 'a4.arm_commit' && claim === claimKey,
+        )
+      : undefined;
+    const armMonoMs =
+      bridge && armed
+        ? armed.atEpochMs - bridge.hostEpochMs + bridge.hostMonoMs
+        : undefined;
+    const center = difference(armMonoMs, started?.atMonoMs);
+    const armUncertainty =
+      armMonoMs === undefined ? undefined : bridge?.uncertaintyMs;
+    const armToOfferBoundsMs =
+      center !== undefined &&
+      armUncertainty !== undefined &&
+      center + armUncertainty >= 0
+        ? {
+            lower: Math.max(0, center - armUncertainty),
+            upper: center + armUncertainty,
+          }
+        : undefined;
+    return {
+      workerPid: events[0]?.workerPid,
+      claimKey,
+      startedMonoMs: started?.atMonoMs,
+      invokedMonoMs: invoked?.atMonoMs,
+      startToInvokeMs: orderedDifference(started?.atMonoMs, invoked?.atMonoMs),
+      armMonoMs,
+      armToOfferMs: orderedDifference(armMonoMs, started?.atMonoMs),
+      armClockUncertaintyMs: armUncertainty,
+      armToOfferBoundsMs,
+    };
+  });
+  const receipt = one(
+    commits,
+    ({ stage }) => stage === 'a4.native_receipt_commit',
+  );
+  const offer = receipt?.claim
+    ? one(marks, (mark) => mark.claimKey === receipt.claim)
+    : undefined;
+  const split =
+    offer?.startToInvokeMs !== undefined
+      ? {
+          claimKey: offer.claimKey,
+          armMonoMs: offer.armMonoMs,
+          armToOfferMs: offer.armToOfferMs,
+          armClockUncertaintyMs: offer.armClockUncertaintyMs,
+          armToOfferBoundsMs: offer.armToOfferBoundsMs,
+          offerToInvokeMs: offer.startToInvokeMs,
+          invokeToAckMs: orderedDifference(offer.invokedMonoMs, ack),
+        }
+      : undefined;
+  return { marks, split };
 }
 
 /** Both directions constrain the same Guest-to-Host monotonic offset.
@@ -514,8 +754,20 @@ export function segmentedTraces(
   const byReference = index(guest, (event) =>
     'referenceKey' in event ? event.referenceKey : undefined,
   );
-  const byReferenceRequest = index(guest, (event) =>
-    'referenceRequestKey' in event ? event.referenceRequestKey : undefined,
+  const referenceRequests = guest.filter(
+    (event) => 'referenceRequestKey' in event,
+  );
+  const byReferenceRequest = index(
+    referenceRequests,
+    (event) => event.referenceRequestKey,
+  );
+  const firstSendsByTurn = index(
+    referenceRequests.filter((event) => event.stage === 'guest.reference_send'),
+    (event) => event.turnKey,
+  );
+  const guestReadsByRequest = index(
+    guest.filter((event) => event.stage === 'guest.turn_read'),
+    (event) => event.requestKey,
   );
   const ackByRequest = index(
     wire.filter((event) => event.stage === 'guest.inbox.accepted'),
@@ -577,6 +829,21 @@ export function segmentedTraces(
         : afterClick(browser?.ackMs);
     const scopedRequest = engine === 'allrice' ? requestKey : undefined;
     const scopedSession = engine === 'allrice' ? sessionKey : undefined;
+    const offers = a4InboxOffers(
+      byRequest(scopedRequest).filter(
+        (event) =>
+          event.stage === 'a4.inbox_offer' &&
+          event.sessionKey === scopedSession,
+      ),
+      sample.a4?.commits ?? [],
+      ack,
+      clocks.get('run'),
+    );
+    const turnReads = guestTurnReads(
+      guestReadsByRequest(scopedRequest).filter(
+        (event) => event.sessionKey === scopedSession,
+      ),
+    );
     const writers = new Set(
       byRequest(scopedRequest)
         .filter(
@@ -624,10 +891,11 @@ export function segmentedTraces(
       );
       const referenceRequestKey = selected?.referenceRequestKey;
       const guestRequest = byReferenceRequest(referenceRequestKey);
-      const guestSend = one(
+      const send = one(
         guestRequest,
         (event) => event.stage === 'guest.reference_send',
-      )?.atGuestMonoMs;
+      );
+      const guestSend = send?.atGuestMonoMs;
       const guestRecv = one(
         guestRequest,
         (event) => event.stage === 'guest.reference_recv',
@@ -645,6 +913,21 @@ export function segmentedTraces(
         guestRecv !== undefined
           ? referenceClockBounds(ack, entered, issuedAt, guestSend, guestRecv)
           : undefined;
+      const prep =
+        send?.turnKey &&
+        send.requestKey === scopedRequest &&
+        send.sessionKey === scopedSession &&
+        firstSendsByTurn(send.turnKey).every(
+          (event) => event === send || event.atGuestMonoMs > send.atGuestMonoMs,
+        )
+          ? guestPreparation(
+              turnReads,
+              send.turnKey,
+              send.atGuestMonoMs,
+              ack,
+              clockBounds?.guestToHostOffsetMs,
+            )
+          : undefined;
       return {
         referenceRequestKey,
         referenceAttemptKey: call.referenceAttemptKey,
@@ -659,6 +942,7 @@ export function segmentedTraces(
         hostEnterToSelectionMs: difference(entered, selectedAt),
         guestRoundTripMs: difference(guestSend, guestRecv),
         clockBounds,
+        guestPreparation: prep,
       };
     });
     const unissued = byRoot(scopedSession).filter(
@@ -858,6 +1142,7 @@ export function segmentedTraces(
             events,
             ({ phase }) => phase === 'end' || phase === 'error',
           );
+          const retry = one(events, ({ phase }) => phase === 'retry');
           const inWindow =
             linked &&
             start &&
@@ -893,7 +1178,18 @@ export function segmentedTraces(
             outcome,
             guardOutcome,
             code: end?.code,
+            errorType: end?.errorType,
+            causeCode: end?.causeCode,
+            innerReason:
+              end?.innerReason ?? guard?.innerReason ?? retry?.innerReason,
             guardCode: guard?.code,
+            guardCauseCode: guard?.causeCode,
+            proofInvalidation:
+              end?.proofInvalidation ?? guard?.proofInvalidation,
+            retryReason: retry?.retryReason,
+            retryCode: retry?.code,
+            retryCauseCode: retry?.causeCode,
+            retryMonoMs: retry?.atMonoMs,
             authorizationToReleaseMs: inWindow
               ? difference(start?.atMonoMs, release?.atMonoMs)
               : undefined,
@@ -1079,6 +1375,9 @@ export function segmentedTraces(
       ackMonoMs: ack,
       clickToAckMs: difference(origin, ack),
       a4WriterWait,
+      a4InboxOffers: offers.marks,
+      a4InboxOfferSplit: offers.split,
+      guestTurnReads: turnReads,
       acceptedAttempts: sample.provider.length,
       referenceAttempts,
       timelines,
@@ -1205,6 +1504,10 @@ export function traceSummary(
         .filter((row) => row.engine === engine)
         .flatMap((row) => row.timelines.flatMap((wire) => read(wire) ?? [])),
     );
+  const allriceStats = (values: number[]) => {
+    const stats = distribution(values);
+    return stats.n + ' · ' + fmt(stats.p50) + ' / ' + fmt(stats.p95);
+  };
   type Authorization = Timeline['firstWriteAuthorization'][number];
   const authorizationMetrics: [
     string,
@@ -1220,6 +1523,24 @@ export function traceSummary(
     ['放行正文 → socket 写入凭证', (row) => row.releaseToGuardMs],
     ['socket 写入凭证 → 外层结算', (row) => row.guardToSettlementMs],
   ];
+  const authorizations = measured.flatMap((row) =>
+    row.timelines.flatMap((timeline) => timeline.firstWriteAuthorization),
+  );
+  const firstWriteFailures = new Map<string, number>();
+  for (const authorization of authorizations) {
+    if (authorization.outcome !== 'error') continue;
+    const fields = [
+      authorization.retryReason ?? '—',
+      authorization.proofInvalidation ?? '—',
+      authorization.code ?? authorization.errorType ?? 'unknown',
+      authorization.innerReason ?? '—',
+      authorization.causeCode ??
+        authorization.guardCauseCode ??
+        authorization.guardCode ??
+        '—',
+    ].join(' | ');
+    firstWriteFailures.set(fields, (firstWriteFailures.get(fields) ?? 0) + 1);
+  }
   const metrics: [string, (row: Timeline) => number | undefined][] = [
     ['ACK → 首次可核对 fetch', (row) => row.ackToFetchMs],
     ['fetch → 首写', (row) => row.fetchToFirstBodyWriteMs],
@@ -1258,6 +1579,27 @@ export function traceSummary(
   ][] = [
     ['ACK → selection', (attempt) => attempt.ackToSelectionMs],
     [
+      'ACK → Guest prep 开始下界',
+      (attempt) => attempt.guestPreparation?.ackToPrepMs?.lower,
+    ],
+    [
+      'ACK → Guest prep 开始上界',
+      (attempt) => attempt.guestPreparation?.ackToPrepMs?.upper,
+    ],
+    ['Guest read-turn-prep', (attempt) => attempt.guestPreparation?.prepMs],
+    [
+      'Guest prep 完成 → dispatch 开始',
+      (attempt) => attempt.guestPreparation?.prepToDispatchMs,
+    ],
+    [
+      'Guest read-turn-dispatch',
+      (attempt) => attempt.guestPreparation?.dispatchMs,
+    ],
+    [
+      'Guest dispatch 完成 → 发起引用请求',
+      (attempt) => attempt.guestPreparation?.dispatchToReferenceSendMs,
+    ],
+    [
       'ACK → Guest 发起请求下界',
       (attempt) => attempt.clockBounds?.ackToGuestSendMs?.lower,
     ],
@@ -1275,6 +1617,10 @@ export function traceSummary(
     ],
     ['Guest 发起 → 收到响应头', (attempt) => attempt.guestRoundTripMs],
   ];
+  const offerMarks = measured.flatMap(({ a4InboxOffers }) => a4InboxOffers);
+  const offers = measured.flatMap(
+    ({ a4InboxOfferSplit }) => a4InboxOfferSplit ?? [],
+  );
   const gatewayGroups = index(
     gatewayTiming,
     (event) => (event.sealBranch ?? 'unobserved') + ' | ' + event.kind,
@@ -1328,11 +1674,37 @@ export function traceSummary(
     '表中聚合测量样本。定时工具调用和确认调用各占一条原始 wire，最后一条关联浏览器原生终帧。逐笔时标和失败检查点见 trace-segments.jsonl。',
     'A4 记录串行写入协程的排队时间，含派发、回执结算和终态写入，任务入库到领取另计。首写授权分别记录正文放行、写入凭证和外层结算。客户端先于请求头绑定连接，未送出请求头的 wire 可用 peerKey 和连接存活窗口核对 provider-connections.jsonl。',
     '',
+    '| 首写重试决策 | 证明失效 | 原始错误 | 内层原因 | 内层错误 | 失败尝试 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    ...[...firstWriteFailures.entries()].map(
+      ([fields, count]) => '| ' + fields + ' | ' + count + ' |',
+    ),
+    '',
+    '| A4 分段 | AllRice N · P50 / P95（ms） |',
+    '| --- | --- |',
+    '| arm commit → inbox-offer 下界 | ' +
+      allriceStats(
+        offerMarks.flatMap((offer) => offer.armToOfferBoundsMs?.lower ?? []),
+      ) +
+      ' |',
+    '| arm commit → inbox-offer 上界 | ' +
+      allriceStats(
+        offerMarks.flatMap((offer) => offer.armToOfferBoundsMs?.upper ?? []),
+      ) +
+      ' |',
+    '| inbox-offer → invoke | ' +
+      allriceStats(offerMarks.flatMap((offer) => offer.startToInvokeMs ?? [])) +
+      ' |',
+    '| invoke → ACK | ' +
+      allriceStats(offers.flatMap((offer) => offer.invokeToAckMs ?? [])) +
+      ' |',
+    '',
     'Guest 使用独立单调时钟。转发段使用相同 reference 的发送和接收顺序给出上下界。Worker 事件循环窗口与测量重叠时列出，窗口统计由同一 Worker 共享。PG 锁日志仅按唯一 backend PID 与 SQL 在途区间归属，歧义单列。',
     '',
     '## Guest 引用请求',
     '',
     'Host 入口和 selection 走同一单调时钟。Guest 的发送与响应头回执为两个时钟提供因果上下界。两段跨时钟区间共用同一个偏移，逐笔闭合核对见 trace-segments.jsonl。',
+    '同一原生轮次和唯一请求关联 prep、dispatch 与首个引用 POST。时间上下界为有符号差值。逐次读回执及未闭合时标保存在 trace-segments.jsonl 和 trace-guest.jsonl。',
     '',
     '| 分段 | AllRice N · P50 / P95（ms） |',
     '| --- | --- |',
@@ -1385,6 +1757,33 @@ export function traceSummary(
         ]
       : ['测量样本未收到 Gateway 计时事件。']),
     '',
+    ...(postgres.length
+      ? [
+          '## 短读取槽逻辑来源',
+          '',
+          '| 并发 / 宽度 | 来源 | Endpoint | 类别 | 取槽 / 窗口总数 | 排队 | 拒绝 |',
+          '| --- | --- | --- | --- | --- | --- | --- |',
+          ...postgres
+            .filter(({ phase }) => phase === 'measure')
+            .flatMap(({ concurrency, width, shortRead }) =>
+              shortRead.logicalOrigins.map(
+                (group) =>
+                  '| ' +
+                  [
+                    concurrency + ' / ' + width,
+                    group.logicalOrigin,
+                    group.endpoint ?? '—',
+                    group.logicalKind ?? '—',
+                    group.attempts + ' / ' + shortRead.attempts,
+                    group.queued,
+                    group.rejected,
+                  ].join(' | ') +
+                  ' |',
+              ),
+            ),
+          '',
+        ]
+      : []),
     ...(probe === 'heavy' && postgres.length
       ? [
           '## 物理 PG 连接调用方',

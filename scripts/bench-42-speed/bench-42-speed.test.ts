@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -31,6 +32,7 @@ import {
 import { connectionWindow, dispatchClaim } from './postgres.ts';
 import { joinRestart, restartJournal } from './owner.ts';
 import {
+  accountPreparationWaitMs,
   heartbeatOverdue,
   shutdownProbeSummary,
   watchdogDatabase,
@@ -55,9 +57,13 @@ import {
 import type { WireEvent } from './trace-report.ts';
 import {
   a4WriterSource,
+  accountModelRetrySource,
+  firstWriteFailures,
   firstWriteSource,
   guestReferenceSource,
   guestSource,
+  guestTurnControlSource,
+  logicalReadScopes,
   workerTraceHooks,
 } from './trace-probe.mjs';
 
@@ -75,9 +81,20 @@ describe('B0 anchors against the built workspace', () => {
   const common = [
     'apps/worker/dist/index.js',
     'apps/worker/dist/person-vm/native-model-turn/execution.js',
+    'apps/worker/dist/person-vm/model-authorization/account-model.js',
+    'apps/worker/dist/person-vm/production-scheduled-model.js',
     'apps/worker/dist/person-vm/production-host.js',
     'apps/worker/dist/native-web/launch.js',
     'apps/worker/dist/native-web/account-host/tasks.js',
+    'apps/worker/dist/native-web/account-host/document.js',
+    'apps/worker/dist/native-web/account-host/reverse-envelope.js',
+    'apps/worker/dist/native-web/production-account-carrier.js',
+    'apps/worker/dist/native-web/owner.js',
+    'apps/worker/dist/native-web/account-runtime.js',
+    'apps/worker/dist/native-web/account-host/native.js',
+    'apps/worker/dist/d-entry/account-workbench-http.js',
+    'apps/worker/dist/d-entry/account-workbench-owner.js',
+    'apps/worker/dist/d-entry/follow-authority.js',
     'apps/worker/dist/native-web/account-task-runtime.js',
     'apps/worker/dist/native-web/employee-task-queue.js',
     'apps/worker/dist/native-web/account-host-supervisor.js',
@@ -87,10 +104,9 @@ describe('B0 anchors against the built workspace', () => {
     'packages/model-gateway/dist/transport.js',
     'packages/model-gateway/dist/owned-transport.js',
     'packages/egress-gateway/dist/gateway.js',
+    'packages/person-vm/dist/postgres-short-read.js',
   ];
   const heavyOnly = [
-    'packages/person-vm/dist/postgres-short-read.js',
-    'apps/worker/dist/native-web/account-host/native.js',
     'packages/database/dist/core/notification-client.js',
     'packages/database/node_modules/postgres/src/index.js',
     'packages/database/node_modules/postgres/src/connection.js',
@@ -114,6 +130,44 @@ describe('B0 anchors against the built workspace', () => {
         expect(loaded.source).not.toBe(source);
         checkModule(loaded.source);
       }
+      if (path === 'packages/person-vm/dist/postgres-short-read.js') {
+        expect(loaded.source).toContain('.pgShortAcquire(');
+        expect(loaded.source.includes('.shortReadBegin(')).toBe(
+          probe === 'heavy',
+        );
+      }
+    });
+
+    it('stages the actual Guest adapters with reference and turn-read marks', () => {
+      const runId = 'a'.repeat(32);
+      const launcher = new URL(
+        'apps/worker/dist/native-web/launch.js',
+        checkout,
+      );
+      const hooks = workerTraceHooks(fileURLToPath(checkout), probe);
+      const staged = hooks.load(launcher.href, {}, () => ({
+        source: readFileSync(launcher, 'utf8'),
+      })).source;
+      expect(staged).toContain('.guestAccountFile)');
+      expect(staged).toContain('.guestReferenceSource(ownerSource)');
+      const adapter = readFileSync(
+        new URL('packages/model-gateway/dist/dsh-provider.js', checkout),
+        'utf8',
+      );
+      const owner = readFileSync(
+        new URL('apps/worker/dist/guest-native-web-owner.mjs', checkout),
+        'utf8',
+      );
+      const control = readFileSync(
+        new URL(
+          'apps/worker/dist/native-web/account-guest-control.js',
+          checkout,
+        ),
+        'utf8',
+      );
+      checkModule(guestSource(adapter, runId));
+      checkModule(guestReferenceSource(owner, runId));
+      checkModule(guestTurnControlSource(control, runId));
     });
   });
 
@@ -136,7 +190,7 @@ describe('B0 anchors against the built workspace', () => {
       expect(end).toBeGreaterThan(begin);
       const events: string[] = [];
       await runInNewContext(
-        '(async () => { let benchFirstWrite; ' +
+        '(async () => { let benchFirstWrite, reuseSettledProof = false; ' +
           rewritten.slice(begin, end) +
           ' })()',
         {
@@ -168,18 +222,411 @@ describe('B0 anchors against the built workspace', () => {
     },
   );
 
-  it('rewrites the Guest adapter and native owner that the launcher stages', () => {
-    const runId = 'a'.repeat(32);
-    const adapter = readFileSync(
-      new URL('packages/model-gateway/dist/dsh-provider.js', checkout),
+  it('preserves the first failed authorization and records the retry decision before a new attempt', async () => {
+    const source = readFileSync(
+      new URL('packages/model-gateway/dist/transport.js', checkout),
       'utf8',
     );
-    const owner = readFileSync(
-      new URL('apps/worker/dist/guest-native-web-owner.mjs', checkout),
-      'utf8',
+    const rewritten = firstWriteSource(source);
+    const begin = rewritten.indexOf(
+      'for (let retried = false;; retried = true) {',
     );
-    checkModule(guestSource(adapter, runId));
-    checkModule(guestReferenceSource(owner, runId));
+    const end = rewritten.indexOf('if (!wire.wroteBody)', begin);
+    const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+    const failed = Error('LEASE_CONFLICT');
+    const joinsPendingProof = source.includes('const joinsPendingProof =');
+    const events: unknown[][] = [];
+    let authorization = 0;
+    const execute = (error: Error) =>
+      runInNewContext(
+        '(async () => { let benchFirstWrite, reuseSettledProof = false; ' +
+          rewritten.slice(begin, end) +
+          ' })()',
+        {
+          wireSignal: new AbortController().signal,
+          retryBudget: undefined,
+          retriedWire: false,
+          observedDispatch: true,
+          authorized: false,
+          wire: { wroteBody: false },
+          proofPending,
+          options: {
+            canDispatchModel: () => true,
+            retryModelDelivery: () => false,
+            waitForModelDelivery: joinsPendingProof,
+            observeModelDelivery: async () => {},
+          },
+          waitForWire: (proof: Promise<void>) => proof,
+          setImmediate: async () => {},
+          dispatchFirst: async () => {
+            if (authorization === 1) throw error;
+          },
+          benchWire: {},
+          [Symbol.for('allrice.bench-42.trace')]: {
+            firstWriteStart() {
+              events.push(['start', ++authorization]);
+              return authorization;
+            },
+            firstWriteEnd: (id: number, error: unknown) =>
+              events.push(['error', id, error]),
+            firstWriteRetry: (id: number, error: unknown, reason: string) =>
+              events.push(['retry', id, error, reason]),
+          },
+        },
+      );
+    await execute(proofPending);
+    expect(events).toEqual([
+      ['start', 1],
+      ['error', 1, proofPending],
+      [
+        'retry',
+        1,
+        proofPending,
+        joinsPendingProof
+          ? 'join-pending-delivery-proof'
+          : 'delivery-proof-pending',
+      ],
+      ['start', 2],
+    ]);
+    events.length = 0;
+    authorization = 0;
+    await expect(execute(failed)).rejects.toBe(failed);
+    expect(events).toEqual([
+      ['start', 1],
+      ['error', 1, failed],
+    ]);
+  });
+
+  it('renews a model proof under its original call when another request publishes the change', async () => {
+    const file = new URL(
+      'apps/worker/dist/d-entry/follow-authority.js',
+      checkout,
+    );
+    const hooks = workerTraceHooks(fileURLToPath(checkout), 'heavy');
+    const { source } = hooks.load(file.href, {}, () => ({
+      source: readFileSync(file, 'utf8'),
+    }));
+    const clock = new AsyncLocalStorage<{
+      keys: { requestKey: string; referenceKey?: string };
+    }>();
+    const trace = logicalReadScopes(clock);
+    const open = runInNewContext(
+      source
+        .slice(source.indexOf('const continuityIntervalMs'))
+        .replaceAll('export ', '') + '\nopenFollowAuthority',
+      {
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        performance,
+        createLinkedAbortSignal: (signals: AbortSignal[]) => ({
+          signal: AbortSignal.any(signals),
+          dispose() {},
+        }),
+        waitForPromptFact: (read: Promise<void>) => read,
+        [Symbol.for('allrice.bench-42.trace')]: trace,
+      },
+    );
+    const model = {
+      keys: { requestKey: 'model-request', referenceKey: 'model-reference' },
+    };
+    const notifyingTask = { keys: { requestKey: 'notifying-task' } };
+    let changed = () => {};
+    const reads: unknown[][] = [];
+    const proof = await clock.run(model, () =>
+      open(
+        {
+          subscribe(listener: () => void) {
+            changed = listener;
+            return () => {};
+          },
+          async observeThroughCommit() {
+            expect(clock.getStore()).toBe(model);
+          },
+        },
+        new AbortController().signal,
+        async () => {
+          await Promise.resolve();
+          reads.push([clock.getStore(), trace.logicalCurrent()]);
+        },
+      ),
+    );
+    try {
+      await clock.run(notifyingTask, async () => {
+        changed();
+        await proof.pending();
+        expect(clock.getStore()).toBe(notifyingTask);
+      });
+      expect(reads).toEqual([
+        [
+          model,
+          {
+            logicalOrigin: 'model-stream',
+            logicalKind: 'initial',
+            logicalOperationId: 1,
+          },
+        ],
+        [
+          model,
+          {
+            logicalOrigin: 'model-stream',
+            logicalKind: 'renewal',
+            logicalOperationId: 2,
+          },
+        ],
+      ]);
+    } finally {
+      await proof.close();
+    }
+  });
+
+  it('correlates the original normalized error without mutating the thrown lease error', () => {
+    const file = new URL(
+      'apps/worker/dist/person-vm/model-authorization/account-model.js',
+      checkout,
+    );
+    const source = accountModelRetrySource(readFileSync(file, 'utf8'));
+    class DEntryA2WriteFrozenError extends Error {
+      readonly code = 'authorization_denied';
+    }
+    class NativePromptReprepare extends Error {}
+    class AccountAuthorityLeaseBusy extends Error {
+      readonly code = 'LEASE_CONFLICT';
+    }
+    const conversion =
+      /if \(error instanceof DEntryA2WriteFrozenError \|\|\s+error instanceof NativePromptReprepare\)\s+throw [^;]+;/u.exec(
+        source,
+      );
+    expect(conversion).toBeTruthy();
+    const failures = firstWriteFailures();
+    for (const [error, innerReason, causeCode] of [
+      [
+        new DEntryA2WriteFrozenError(),
+        'a2-write-frozen',
+        'authorization_denied',
+      ],
+      [new NativePromptReprepare(), 'native-prompt-reprepare', undefined],
+    ] as const) {
+      const thrown = runInNewContext(
+        '(() => { try { ' +
+          conversion?.[0] +
+          ' } catch (error) { return error; } })()',
+        {
+          error,
+          DEntryA2WriteFrozenError,
+          NativePromptReprepare,
+          AccountAuthorityLeaseBusy,
+          [Symbol.for('allrice.bench-42.trace')]: failures,
+        },
+      );
+      expect(thrown).toBeInstanceOf(AccountAuthorityLeaseBusy);
+      expect(thrown.cause).toBeUndefined();
+      expect(failures.describe(thrown)).toMatchObject({
+        code: 'LEASE_CONFLICT',
+        innerReason,
+        causeCode,
+      });
+    }
+    expect(
+      failures.describe(new AccountAuthorityLeaseBusy()),
+    ).not.toHaveProperty('innerReason');
+  });
+
+  it('binds the A4 request before an inbox read that returns without settlement', async () => {
+    const file = new URL(
+      'apps/worker/dist/native-web/employee-task-queue.js',
+      checkout,
+    );
+    const hooks = workerTraceHooks(fileURLToPath(checkout), 'light');
+    const { source } = hooks.load(file.href, {}, () => ({
+      source: readFileSync(file, 'utf8'),
+    }));
+    const start = source.indexOf('async function observe(task, active) {');
+    const end = source.indexOf('if (start) {', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const request = new AsyncLocalStorage<string>();
+    const observe = runInNewContext(source.slice(start, end) + '\nobserve', {
+      async observeInbox() {
+        expect(request.getStore()).toBe('request-id');
+        return { kind: 'unknown' };
+      },
+      [Symbol.for('allrice.bench-42.trace')]: {
+        withinTask(id: string, run: () => Promise<void>, kind: string) {
+          expect(kind).toBe('observation');
+          return request.run(id, run);
+        },
+      },
+    });
+    await observe(
+      {
+        requestId: 'request-id',
+        source: 'prompt',
+        state: 'running',
+        input: {},
+      },
+      new AbortController().signal,
+    );
+    expect(request.getStore()).toBeUndefined();
+  });
+
+  it('keeps the Guest preference lock reason on the exact retryable error', () => {
+    const file = new URL('apps/worker/dist/native-web/owner.js', checkout);
+    const hooks = workerTraceHooks(fileURLToPath(checkout), 'heavy');
+    const { source } = hooks.load(file.href, {}, () => ({
+      source: readFileSync(file, 'utf8'),
+    }));
+    const boundary = /if \(accepted === '"busy"'\)\s+throw [^;]+;/u.exec(
+      source,
+    );
+    expect(boundary).toBeTruthy();
+    class AccountAuthorityLeaseBusy extends Error {
+      readonly code = 'LEASE_CONFLICT';
+    }
+    const failures = firstWriteFailures();
+    const error = runInNewContext(
+      '(() => { try { ' +
+        boundary?.[0] +
+        ' } catch (error) { return error; } })()',
+      {
+        accepted: '"busy"',
+        AccountAuthorityLeaseBusy,
+        [Symbol.for('allrice.bench-42.trace')]: failures,
+      },
+    );
+    expect(error).toBeInstanceOf(AccountAuthorityLeaseBusy);
+    expect(failures.describe(error)).toMatchObject({
+      code: 'LEASE_CONFLICT',
+      innerReason: 'guest-team-preference-lock-busy',
+    });
+  });
+
+  it('binds the current-document request before the full VM and Host proof', async () => {
+    const file = new URL(
+      'apps/worker/dist/d-entry/account-workbench-owner.js',
+      checkout,
+    );
+    const hooks = workerTraceHooks(fileURLToPath(checkout), 'light');
+    const { source } = hooks.load(file.href, {}, () => ({
+      source: readFileSync(file, 'utf8'),
+    }));
+    const start = source.indexOf(
+      'async function assertCurrent(next, signal, observe) {',
+    );
+    const end = source.indexOf('let revision = 0;', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const trace = logicalReadScopes();
+    const current = {
+      requestId: 'document-request',
+      actor: { type: 'user', id: 'person' },
+      sessionId: 'login',
+      organizationId: 'org',
+      workspaceId: 'workspace',
+    };
+    const requestKey = createHash('sha256')
+      .update(current.requestId)
+      .digest('hex')
+      .slice(0, 24);
+    const observed: unknown[] = [];
+    const note = async (step: string) => {
+      await Promise.resolve();
+      observed.push([step, trace.logicalCurrent()]);
+    };
+    const control = { host: {}, jobId: 'job' };
+    const assertCurrent = runInNewContext(
+      source.slice(start, end) + '\nassertCurrent',
+      {
+        context: current,
+        scope: current,
+        identity: { personId: 'person' },
+        retiring: false,
+        revoked: new AbortController().signal,
+        binding: { personId: 'person' },
+        control,
+        sameDEntryAccountHost: (left: object, right: object) => left === right,
+        __addDisposableResource: (_env: object, value: object) => value,
+        __disposeResources() {},
+        createLinkedAbortSignal: (signals: AbortSignal[]) => ({
+          signal: AbortSignal.any(signals),
+        }),
+        PostgresPersonVmStore: {
+          withProofReadSignal: (
+            _id: string,
+            _signal: AbortSignal,
+            read: () => Promise<void>,
+          ) => read(),
+        },
+        runtime: {
+          service: { assertCurrentBinding: () => note('vm') },
+          async runningControl() {
+            await note('host');
+            return control;
+          },
+        },
+        carrier: { assertCurrent: () => note('carrier') },
+        [Symbol.for('allrice.bench-42.trace')]: trace,
+      },
+    );
+    const signal = new AbortController().signal;
+    await assertCurrent(current, signal);
+    const follow = trace.logicalMux('session/follow');
+    await trace.logicalPhase(follow, 'renewal', () =>
+      assertCurrent(current, signal),
+    );
+    for (const [steps, logicalOrigin] of [
+      [observed.slice(0, 3), 'current-document'],
+      [observed.slice(3), 'session/follow'],
+    ] as const) {
+      expect(steps).toMatchObject(
+        ['vm', 'host', 'carrier'].map((step) => [
+          step,
+          { logicalOrigin, logicalRequestKey: requestKey },
+        ]),
+      );
+    }
+  });
+});
+
+it('leaves navigation time for the existing editor gate after slow entry', () => {
+  expect(accountPreparationWaitMs(2_000)).toBe(60_000);
+  expect(accountPreparationWaitMs(70_000)).toBe(20_000);
+  expect(accountPreparationWaitMs(93_000)).toBe(0);
+});
+
+it('retains captured stream scope when renewal is triggered under another caller', async () => {
+  const trace = logicalReadScopes();
+  const follow = trace.logicalMux('session/follow');
+  const events = trace.logicalMux('$events');
+  const requestId = 'actual-document-request';
+  const requestKey = createHash('sha256')
+    .update(requestId)
+    .digest('hex')
+    .slice(0, 24);
+  await trace.logicalRun(events, async () => {
+    await trace.logicalPhase(follow, 'renewal', async () => {
+      await Promise.resolve();
+      expect(trace.logicalCurrent()).toMatchObject({
+        logicalOrigin: 'session/follow',
+        endpoint: 'session/follow',
+        logicalScopeId: follow.logicalScopeId,
+        logicalKind: 'renewal',
+      });
+      trace.logicalDocument(requestId, () => {
+        expect(trace.logicalCurrent()).toMatchObject({
+          logicalOrigin: 'session/follow',
+          logicalRequestKey: requestKey,
+        });
+      });
+    });
+    expect(trace.logicalCurrent()).toBe(events);
+  });
+  expect(trace.logicalCurrent()).toBeUndefined();
+  trace.logicalDocument(requestId, () => {
+    expect(trace.logicalCurrent()).toMatchObject({
+      logicalOrigin: 'current-document',
+      logicalRequestKey: requestKey,
+    });
   });
 });
 
@@ -1491,6 +1938,9 @@ it('attributes observed SQL by physical connection even when a backend PID is re
         outcome: 'ok',
         shortReadId: 3,
         sessionKey: 'known-session',
+        logicalOrigin: '$events',
+        endpoint: '$events',
+        logicalKind: 'item',
         callerStack: ['apps/worker/dist/native-web/example.js:20:5'],
       },
       {
@@ -1503,6 +1953,9 @@ it('attributes observed SQL by physical connection even when a backend PID is re
         shortReadId: 4,
         a4WriteId: 6,
         requestKey: 'known-request',
+        logicalOrigin: 'session/follow',
+        endpoint: 'session/follow',
+        logicalKind: 'renewal',
         callerStack: [],
       },
       {
@@ -1588,6 +2041,29 @@ it('attributes observed SQL by physical connection even when a backend PID is re
       ],
     },
   });
+  const shortRead = rows[0]!.shortRead;
+  expect(shortRead.logicalOrigins).toMatchObject([
+    {
+      logicalOrigin: '$events',
+      logicalKind: 'item',
+      attempts: 1,
+      queued: 1,
+      rejected: 0,
+    },
+    {
+      logicalOrigin: 'session/follow',
+      logicalKind: 'renewal',
+      attempts: 1,
+      queued: 0,
+      rejected: 1,
+    },
+    { logicalOrigin: 'unknown', attempts: 1, queued: 0, rejected: 0 },
+  ]);
+  for (const field of ['attempts', 'queued', 'rejected'] as const) {
+    expect(
+      shortRead.logicalOrigins.reduce((sum, row) => sum + row[field], 0),
+    ).toBe(shortRead[field]);
+  }
 });
 
 it('preserves other concurrent read proofs when one overlapping response fails validation', () => {
@@ -1708,7 +2184,14 @@ it('splits the reference request without imposing a common Guest and Host epoch'
 
 it('joins reference headers by attempt and Guest nonce digest, including before provider fetch', () => {
   const sample = run('allrice', 0, 60);
+  sample.requestKey = 'a'.repeat(24);
+  sample.sessionKey = 'd'.repeat(24);
   const requestKey = sample.requestKey!;
+  const turn = {
+    requestKey,
+    sessionKey: sample.sessionKey,
+    turnKey: 'e'.repeat(24),
+  };
   const ref = 'c'.repeat(24);
   const other = 'b'.repeat(24);
   const event = (stage: string, atMonoMs: number) => ({
@@ -1743,6 +2226,7 @@ it('joins reference headers by attempt and Guest nonce digest, including before 
         referenceRequestKey: other,
       },
       {
+        ...turn,
         stage: 'guest.reference_send',
         atGuestMonoMs: 220,
         referenceRequestKey: ref,
@@ -1752,6 +2236,21 @@ it('joins reference headers by attempt and Guest nonce digest, including before 
         atGuestMonoMs: 246,
         referenceRequestKey: ref,
       },
+      ...(
+        [
+          ['read-turn-prep', 'start', '1', 190],
+          ['read-turn-prep', 'end', '1', 198],
+          ['read-turn-dispatch', 'start', '2', 204],
+          ['read-turn-dispatch', 'end', '2', 211],
+        ] as const
+      ).map(([command, phase, id, atGuestMonoMs]) => ({
+        ...turn,
+        stage: 'guest.turn_read',
+        command,
+        phase,
+        readKey: id.repeat(24),
+        atGuestMonoMs,
+      })),
     ]
       .map((row) => JSON.stringify(row) + '\n')
       .join(''),
@@ -1769,7 +2268,37 @@ it('joins reference headers by attempt and Guest nonce digest, including before 
     hostEnterToSelectionMs: 11,
     guestRoundTripMs: 26,
     clockBounds: { guestSendToHostEnterMs: { lower: 0, upper: 12 } },
+    guestPreparation: {
+      prepMs: 8,
+      prepToDispatchMs: 6,
+      dispatchMs: 7,
+      dispatchToReferenceSendMs: 9,
+      ackToPrepMs: { lower: 488, upper: 500 },
+    },
   });
+  expect(observed([...guest, guest[3]!])?.guestPreparation).toBeUndefined();
+  const incomplete = {
+    ...turn,
+    stage: 'guest.turn_read',
+    command: 'read-turn-dispatch',
+    phase: 'start',
+    readKey: 'f'.repeat(24),
+    atGuestMonoMs: 214,
+  } as const;
+  expect(observed([...guest, incomplete])?.guestPreparation).toBeUndefined();
+  expect(
+    observed([...guest, { ...incomplete, atGuestMonoMs: 221 }])
+      ?.guestPreparation?.dispatchMs,
+  ).toBe(7);
+  const unrelatedRead = guest
+    .slice(3)
+    .map((event) => ({ ...event, sessionKey: 'f'.repeat(24) }));
+  expect(observed([...guest, ...unrelatedRead])?.guestPreparation?.prepMs).toBe(
+    8,
+  );
+  expect(
+    observed([...guest.slice(0, 3), ...unrelatedRead])?.guestPreparation,
+  ).toBeUndefined();
   expect(observed([...guest, guest[1]!])?.clockBounds).toBeUndefined();
   expect(
     observed(guest, [
@@ -1789,6 +2318,31 @@ it('joins reference headers by attempt and Guest nonce digest, including before 
 it('joins A4 and first-write authorization by exact identity and counts TLS setup once', () => {
   const sample = run('allrice', 0, 60);
   sample.sessionKey = 'shared-session';
+  const claimKey = 'c'.repeat(16);
+  sample.a4 = {
+    state: 'succeeded',
+    claims: 2,
+    commits: [
+      {
+        stage: 'a4.arm_commit',
+        claim: 'old-claim',
+        atEpochMs: 1005,
+        backendPid: 42,
+      },
+      {
+        stage: 'a4.arm_commit',
+        claim: claimKey,
+        atEpochMs: 1010,
+        backendPid: 42,
+      },
+      {
+        stage: 'a4.native_receipt_commit',
+        claim: claimKey,
+        atEpochMs: 1020,
+        backendPid: 42,
+      },
+    ],
+  };
   const provider = sample.provider[0]!;
   provider.tcpAcceptedMonoMs = 33;
   provider.tlsReadyMonoMs = 42;
@@ -1815,6 +2369,17 @@ it('joins A4 and first-write authorization by exact identity and counts TLS setu
     ...attempt,
   }));
   const requestKey = sample.requestKey;
+  wire.push({
+    stage: 'guest.inbox.accepted',
+    requestId: requestKey,
+    atMonoMs: 20,
+  });
+  const offer = {
+    stage: 'a4.inbox_offer',
+    requestKey,
+    sessionKey: sample.sessionKey,
+    claimKey,
+  };
   const write = {
     a4WriteId: 2,
     enqueuedMonoMs: 1,
@@ -1835,6 +2400,10 @@ it('joins A4 and first-write authorization by exact identity and counts TLS setu
   });
   const worker = [
     write,
+    { ...offer, phase: 'start', atMonoMs: 12 },
+    { ...offer, phase: 'invoke', atMonoMs: 16 },
+    { ...offer, claimKey: 'old-claim', phase: 'start', atMonoMs: 6 },
+    { ...offer, claimKey: 'old-claim', phase: 'invoke', atMonoMs: 8 },
     { ...write, stage: 'a4.write_task', requestKey },
     { ...write, a4WriteId: 3, stage: 'a4.write_task', requestKey: 'other' },
     { ...write, a4WriteId: 4, kind: 'observation', requestKey, atMonoMs: 15 },
@@ -1879,7 +2448,21 @@ it('joins A4 and first-write authorization by exact identity and counts TLS setu
     { stage: 'worker.native_call_bound', requestKey, atMonoMs: 20, ...attempt },
     { stage: 'worker.reference_issued', requestKey, atMonoMs: 25, ...attempt },
     authorize(1, 'start', 41),
-    { ...authorize(1, 'error', 46), code: 'LEASE_CONFLICT' },
+    {
+      ...authorize(1, 'error', 46),
+      code: 'LEASE_CONFLICT',
+      causeCode: '55P03',
+    },
+    {
+      ...authorize(1, 'retry', 47),
+      retryReason: 'authority-retry-budget',
+      code: 'LEASE_CONFLICT',
+    },
+    {
+      ...authorize(1, 'retry', 48),
+      retryReason: 'foreign-attempt',
+      wireAttemptId: 8,
+    },
     authorize(2, 'start', 51),
     authorize(2, 'release', 59),
     authorize(2, 'guard', 62),
@@ -1893,9 +2476,23 @@ it('joins A4 and first-write authorization by exact identity and counts TLS setu
       [...workerEvents, { ...write, workerPid: 8, atMonoMs: 99 }],
       [],
       [],
-      new Map(),
+      new Map([
+        ['run', { hostEpochMs: 1000, hostMonoMs: 0, uncertaintyMs: 1 }],
+      ]),
     ).rows[0];
   expect(read()).toMatchObject({
+    a4InboxOfferSplit: {
+      claimKey,
+      armToOfferMs: 2,
+      offerToInvokeMs: 4,
+      invokeToAckMs: 4,
+      armClockUncertaintyMs: 1,
+      armToOfferBoundsMs: { lower: 1, upper: 3 },
+    },
+    a4InboxOffers: [
+      { claimKey, armToOfferMs: 2, startToInvokeMs: 4 },
+      { claimKey: 'old-claim', armToOfferMs: 1, startToInvokeMs: 2 },
+    ],
     a4WriterWait: [
       { a4WriteId: 2, workerPid: 7, waitMs: 9 },
       { a4WriteId: 4, kind: 'observation', waitMs: 14 },
@@ -1915,7 +2512,14 @@ it('joins A4 and first-write authorization by exact identity and counts TLS setu
           clientTlsToHeadersMs: 2,
         },
         firstWriteAuthorization: [
-          { outcome: 'error', durationMs: 5, code: 'LEASE_CONFLICT' },
+          {
+            outcome: 'error',
+            durationMs: 5,
+            code: 'LEASE_CONFLICT',
+            causeCode: '55P03',
+            retryReason: 'authority-retry-budget',
+            retryMonoMs: 47,
+          },
           {
             outcome: 'end',
             guardOutcome: 'passed',
@@ -1928,6 +2532,18 @@ it('joins A4 and first-write authorization by exact identity and counts TLS setu
       },
     ],
   });
+  expect(
+    read(wire, [
+      ...worker,
+      { ...offer, phase: 'start', atMonoMs: 13, workerPid: 7 },
+    ])?.a4InboxOfferSplit,
+  ).toBeUndefined();
+  const arm = sample.a4.commits[1]!;
+  const originalArm = arm.atEpochMs;
+  arm.atEpochMs = 1012.4;
+  expect(read()?.a4InboxOfferSplit?.armToOfferBoundsMs?.lower).toBe(0);
+  expect(read()?.a4InboxOfferSplit?.armToOfferBoundsMs?.upper).toBeCloseTo(0.6);
+  arm.atEpochMs = originalArm;
   provider.reused = true;
   wire[1] = { ...wire[1]!, clientReused: true };
   const socket = read()?.timelines[0]?.socket;
