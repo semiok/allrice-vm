@@ -1220,6 +1220,17 @@ function workerPublicationSource(source) {
     use + '.publicationFrame("pg-end", pin?.id);await sent;',
     'worker-publication-pg-end',
   );
+  const socket = /void sent\.catch\(\(\) => \{\s*\}\);/u.exec(section)?.[0];
+  if (!socket)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication-socket');
+  section = replaceObservation(
+    section,
+    socket,
+    'void sent.then(() => ' +
+      use +
+      '.publicationFrame("socket-complete", pin?.id), () => {});',
+    'worker-publication-socket',
+  );
   return source.slice(0, start) + section + source.slice(end);
 }
 
@@ -1453,6 +1464,12 @@ async function bench42TurnRead(command, id, turn, read) {
 
 export function guestTurnStateSource(source, runId) {
   const path = guestTracePath(runId);
+  const dispatch =
+    /if \(prepared\s*&&\s*'authority' in prepared\.candidate\s*&&\s*!pushed\s*&&\s*input\.eligible\(agent\)\)/u.exec(
+      source,
+    )?.[0];
+  if (!dispatch)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-turn-state-dispatch');
   for (const [anchor, mark, label] of [
     [
       'const matching = pending && matchesOccurrence(pending, message);',
@@ -1465,7 +1482,7 @@ export function guestTurnStateSource(source, runId) {
       'enter',
     ],
     [
-      "if (prepared && 'authority' in prepared.candidate && !pushed && input.eligible(agent))",
+      dispatch,
       'bench42TurnState("dispatch", agent.session.id, prepared?.candidate, { turn: position?.turn, step: position?.step, callerMatches: prepared?.caller === signal, entered: !!prepared?.entered, pushed: !!pushed, wantsModel });',
       'dispatch',
     ],

@@ -715,6 +715,11 @@ export function publicationBreakdown(
             workerAt('pg-handoff'),
             workerAt('joined'),
           ),
+          workerSocketMs: difference(
+            workerAt('pg-handoff'),
+            workerAt('socket-complete'),
+          ),
+          workerToWebMs: difference(workerAt('pg-handoff'), webAt('pg-start')),
           webPgMs: difference(webAt('pg-start'), webAt('pg-handoff')),
           webPgReleaseMs: difference(webAt('pg-handoff'), webAt('pg-end')),
           webSocketMs: difference(
@@ -742,7 +747,7 @@ export function guestTimingBreakdown(guest: GuestEvent[]) {
     guest.filter((row) => row.stage === 'guest.managed_adoption'),
     (row) => row.sessionKey + ':' + row.turn,
   );
-  return phases
+  const nativePhases = phases
     .filter((row) => row.phase === 'start')
     .map((row) => {
       const ended = one(phaseEnds(row.phaseKey), () => true);
@@ -756,6 +761,34 @@ export function guestTimingBreakdown(guest: GuestEvent[]) {
         durationMs: difference(row.atGuestMonoMs, ended?.atGuestMonoMs),
       };
     });
+  const writes = guest.filter((row) => row.stage === 'guest.schedule_write');
+  const operations = index(writes, (row) => row.operationKey);
+  const boundaries = {
+    'register.start': 'register.end',
+    'native-execute.start': 'native-execute.end',
+    'receipt.join.start': 'receipt.join.end',
+  } as const;
+  const schedulePhases = writes.flatMap((row) => {
+    if (
+      row.phase !== 'register.start' &&
+      row.phase !== 'native-execute.start' &&
+      row.phase !== 'receipt.join.start'
+    )
+      return [];
+    const finalPhase = boundaries[row.phase];
+    const ended = one(
+      operations(row.operationKey),
+      (mark) => mark.phase === finalPhase,
+    );
+    return [
+      {
+        ...row,
+        outcome: ended?.phase,
+        durationMs: difference(row.atGuestMonoMs, ended?.atGuestMonoMs),
+      },
+    ];
+  });
+  return [...nativePhases, ...schedulePhases];
 }
 
 export function managedLegEvidence(

@@ -95,10 +95,17 @@ it('accepts only an exact v2 acknowledgement or a positive legacy acknowledgemen
   const next = openCarrier(registry, vm, signal);
   expect(first.confirm(first.proof)).toBe(false);
   expect(next.confirm(false)).toBe(false);
-  expect(next.confirm(null)).toBe(false);
-  expect(next.confirm({ ...next.proof, worker: randomUUID() })).toBe(false);
-  expect(next.confirm(next.proof)).toBe(true);
   expect(next.confirm(next.proof)).toBe(false);
+  const missing = openCarrier(registry, vm, signal);
+  expect(missing.confirm(null)).toBe(false);
+  expect(missing.confirm(missing.proof)).toBe(false);
+  const foreign = openCarrier(registry, vm, signal);
+  expect(foreign.confirm({ ...foreign.proof, worker: randomUUID() })).toBe(
+    false,
+  );
+  const current = openCarrier(registry, vm, signal);
+  expect(current.confirm(current.proof)).toBe(true);
+  expect(current.confirm(current.proof)).toBe(false);
   const legacy = openCarrier(registry, vm, signal);
   expect(legacy.confirm(true)).toBe(true);
 });

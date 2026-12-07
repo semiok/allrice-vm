@@ -112,12 +112,11 @@ export function createManagedStream(lifetime: AbortSignal) {
     return {
       proof,
       confirm(ack) {
-        if (
-          retired.aborted ||
-          pending.get(vm) !== owned ||
-          (ack !== true && !isDeepStrictEqual(ack, proof))
-        )
+        if (retired.aborted || pending.get(vm) !== owned) return false;
+        if (ack !== true && !isDeepStrictEqual(ack, proof)) {
+          owned.close();
           return false;
+        }
         pending.delete(vm);
         carriers.get(vm)?.close();
         if (ack === true) owned.close();

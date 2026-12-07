@@ -915,6 +915,7 @@ export function createAccountHostTaskRuntime(
                 stage = 'inbox-offer';
                 await assertAttached(active);
                 if (managed) {
+                  preparing.throwIfAborted();
                   const deadline = await readDEntryLoginDispatchDeadline(
                     tx,
                     authority.context,

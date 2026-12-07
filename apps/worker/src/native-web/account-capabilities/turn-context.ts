@@ -49,6 +49,7 @@ type Claim = {
   session: Agent['session'];
   turn: number;
   preparation?: ClaimedPreparation;
+  preparationRejected?: true;
 };
 const stagedPreparationMs = 6_000;
 const stagedPreparationLimit = 32;
@@ -239,8 +240,14 @@ export function createGuestTurnContext(input: {
     },
     claim(agent: Agent, message: NativeInput, turn: number) {
       const prior = currentClaim(agent);
+      const stagedCandidate = staged.get(agent.session.id)?.candidate;
       const pending = stagedFor(agent);
       const matching = pending && matchesOccurrence(pending, message);
+      const rejected =
+        !pending &&
+        stagedCandidate &&
+        'authority' in stagedCandidate &&
+        matchesOccurrence(stagedCandidate, message);
       if (matching) staged.delete(agent.session.id);
       if (prior?.turn === turn) {
         // A turn with more than one claimed input has its own read path.
@@ -250,6 +257,7 @@ export function createGuestTurnContext(input: {
       claimed.set(agent, {
         session: agent.session,
         turn,
+        ...(rejected && { preparationRejected: true }),
         preparation: matching
           ? { candidate: pending, messageId: message.id }
           : undefined,
@@ -382,7 +390,10 @@ export function createGuestTurnContext(input: {
         return assemble(enclosing.value?.modelRoute);
       }
       const turn = begin(agent, signal, owner);
-      const candidate = currentClaim(agent)?.preparation;
+      const claim = currentClaim(agent);
+      if (claim?.preparationRejected)
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      const candidate = claim?.preparation;
       const pushed =
         candidate &&
         canUsePreparation(candidate, wantsModel) &&
@@ -470,7 +481,10 @@ export function createGuestTurnContext(input: {
       // DSH publishes the request header after this waterfall returns.
       // Complete binding and model authorization after inner configuration.
       assertTurn(turn);
-      const prepared = currentClaim(agent)?.preparation;
+      const claim = currentClaim(agent);
+      if (claim?.preparationRejected)
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      const prepared = claim?.preparation;
       const pushed =
         prepared?.caller === signal &&
         prepared.entered &&
