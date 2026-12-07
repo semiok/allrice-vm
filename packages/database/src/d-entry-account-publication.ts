@@ -247,13 +247,20 @@ async function lockBrowser(
     )
     select (1000 * extract(epoch from (member.expires_at - clock_timestamp())))::float8 as remaining
     from member`;
+  const received = performance.now();
   if (!authorized) return deny();
   const { remaining } = authorized;
-  // Keep checking the locked sources and release before reporting an expired
-  // login so a concurrent authority denial still takes precedence.
-  return remaining !== null && Number.isFinite(remaining)
-    ? started + remaining
-    : -Infinity;
+  if (remaining === null || remaining <= 0)
+    return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  if (!Number.isFinite(remaining))
+    throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
+  // PG measured the remaining time between these two local observations.
+  // Stop sending at the earliest possible expiry. Claim expiry only once
+  // even the latest possible deadline has passed.
+  return {
+    publishBefore: started + remaining,
+    confirmedExpiredAt: received + remaining,
+  };
 }
 
 async function lockSources(
@@ -424,7 +431,7 @@ export async function publishDEntryAccountOutput(
   const scope = DEntryAccountPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
-  let observedLoginDeadline = Infinity;
+  let confirmedLoginExpiry = Infinity;
   let confirmedDenial: DataAccessError | undefined;
   const isDenial = (error: unknown): error is DataAccessError =>
     error instanceof DataAccessError &&
@@ -447,7 +454,10 @@ export async function publishDEntryAccountOutput(
         );
       else await assertDEntryCutoverAdmission(tx, 'account', active);
       const login = await lockBrowser(tx, scope, token);
-      observedLoginDeadline = Math.min(observedLoginDeadline, login);
+      confirmedLoginExpiry = Math.min(
+        confirmedLoginExpiry,
+        login.confirmedExpiredAt,
+      );
       if (scope.accountKind) {
         const admin = await isPlatformAdmin(
           { actor: { type: 'user', id: personId } },
@@ -463,19 +473,24 @@ export async function publishDEntryAccountOutput(
       )
         return deny();
       const issue = await lockSources(tx, scope);
-      return { login, issue };
+      return { publishBefore: login.publishBefore, issue };
     } catch (error) {
       if (isDenial(error)) confirmedDenial = error;
       throw error;
     }
   }
 
-  function write({ login, issue }: Awaited<ReturnType<typeof authorize>>) {
+  function write({
+    publishBefore,
+    issue,
+  }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
     if (confirmedDenial) throw confirmedDenial;
     const now = performance.now();
-    if (now >= Math.min(portal, login, observedLoginDeadline))
+    if (now >= Math.min(portal, confirmedLoginExpiry))
       throw new DataAccessError('authentication_required');
+    if (now >= publishBefore)
+      throw Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN');
     if (issue) throw issue;
     enqueue();
   }
@@ -492,7 +507,7 @@ export async function publishDEntryAccountOutput(
       )
         return deny();
       let authority: Awaited<ReturnType<typeof authorize>> = {
-        login: -Infinity,
+        publishBefore: -Infinity,
         issue: undefined,
       };
       await publishDEntryBrandMediaBootstrap(
@@ -539,7 +554,7 @@ export async function publishDEntryAccountOutput(
     // facts already established for this frame to decide its close reason.
     if (confirmedDenial) throw confirmedDenial;
     if (isDenial(error)) throw error;
-    if (performance.now() >= Math.min(portal, observedLoginDeadline))
+    if (performance.now() >= Math.min(portal, confirmedLoginExpiry))
       throw new DataAccessError('authentication_required');
     throw error;
   }

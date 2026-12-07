@@ -7,7 +7,10 @@ import {
   accountBrowserPresencePing,
   accountPortalDeadlineHeader,
 } from '@allrice/contracts';
-import { accountPublicationPeerHeader } from '@allrice/database';
+import {
+  accountPublicationPeerHeader,
+  DataAccessError,
+} from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
@@ -35,17 +38,16 @@ async function fixture(connect, installPublisher = true) {
       controlReady: true,
     }),
   );
+  const publishAccount = vi.fn(async (_proof, _token, signal, write) => {
+    signal.throwIfAborted();
+    write();
+  });
   vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', worker.origin);
   server.dEntryNativeGateway = createDEntryNativeGateway({
     port: server.address().port,
     probe,
     connect,
-    ...(installPublisher && {
-      publishAccount: async (_proof, _token, signal, write) => {
-        signal.throwIfAborted();
-        write();
-      },
-    }),
+    ...(installPublisher && { publishAccount }),
   });
   const next = vi.fn((_request, socket) => socket.destroy());
   server.on('upgrade', next);
@@ -61,6 +63,7 @@ async function fixture(connect, installPublisher = true) {
     server,
     origin,
     probe,
+    publishAccount,
     next,
     connect(extra = {}) {
       const peer = new WebSocket(
@@ -280,9 +283,26 @@ it.for([
   { closeCode: 4401, backpressured: true },
   { closeCode: 1011, backpressured: true, workerError: true },
   { closeCode: 4403, backpressured: true, announce: true, workerError: true },
+  {
+    closeCode: 1011,
+    backpressured: false,
+    publicationFailure: Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN'),
+  },
+  {
+    closeCode: 4401,
+    backpressured: false,
+    publicationFailure: new DataAccessError('authentication_required'),
+  },
 ])(
-  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia)',
-  async ({ closeCode, backpressured, announce, brandMedia, workerError }) => {
+  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia, publication failure: $publicationFailure)',
+  async ({
+    closeCode,
+    backpressured,
+    announce,
+    brandMedia,
+    workerError,
+    publicationFailure,
+  }) => {
     let upstream;
     const f = await fixture((url, options) => {
       upstream = new WebSocket(url, options);
@@ -370,6 +390,17 @@ it.for([
     const incoming = once(peer, 'message');
     browser.send('native prompt frame');
     expect((await incoming)[0].toString()).toBe('native prompt frame');
+    if (publicationFailure) {
+      f.publishAccount.mockRejectedValueOnce(publicationFailure);
+      const received = vi.fn();
+      browser.on('message', received);
+      const closed = once(browser, 'close');
+      peer.send(wrap(request, 'private frame'));
+      expect((await closed)[0]).toBe(closeCode);
+      expect(received).not.toHaveBeenCalled();
+      expect(f.publishAccount).toHaveBeenCalledTimes(2);
+      return;
+    }
     const frames = [],
       held = deferred(),
       release = deferred();

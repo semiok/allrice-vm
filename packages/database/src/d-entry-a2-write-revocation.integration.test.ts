@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
 import { DataAccessError } from './data.ts';
@@ -253,28 +254,61 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     });
     expect(portalEnqueue).toHaveBeenCalledOnce();
 
-    // Hold only this fixture schema's row. This publication is the sole
-    // transaction blocked by the holder after it has checked its login.
+    const waitForPublication = async (hold: TransactionSql, query: string) => {
+      const [holder] = await hold<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      if (!holder) throw Error('publication blocker missing');
+      return vi.waitFor(
+        async () => {
+          const rows = await db<
+            { pid: number }[]
+          >`select pid from pg_stat_activity
+            where usename=current_user and ${holder.pid}=any(pg_blocking_pids(pid))
+            and query like ${query}`;
+          expect(rows).toHaveLength(1);
+          return rows[0]!;
+        },
+        { timeout: 400, interval: 10 },
+      );
+    };
+    // The delay is injected only after PG has blocked on this fixture's
+    // member row. The session still has time left when PG returns.
+    const now = performance.now.bind(performance);
+    let queryDelayMs = 0;
+    const clock = vi
+      .spyOn(performance, 'now')
+      .mockImplementation(() => now() + queryDelayMs);
+    try {
+      const { outcome } = await db.begin(async (hold) => {
+        await hold`select id from allrice_memberships where organization_id=${f.org} and user_id=${f.user} for update`;
+        await db`update allrice_sessions
+          set expires_at=clock_timestamp()+interval '750 milliseconds'
+          where id=${context.sessionId}`;
+        const outcome = publish().catch((error: unknown) => error);
+        await waitForPublication(hold, '%with organization as materialized%');
+        queryDelayMs = 850;
+        return { outcome };
+      });
+      expect(await outcome).toMatchObject({
+        message: 'D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN',
+      });
+      const [session] = await db`select expires_at>clock_timestamp() as active
+        from allrice_sessions where id=${context.sessionId}`;
+      expect(session?.active).toBe(true);
+    } finally {
+      clock.mockRestore();
+      await db`update allrice_sessions
+        set expires_at=clock_timestamp()+interval '1 hour'
+        where id=${context.sessionId}`;
+    }
+
+    // Release is checked only after the login result has been recorded.
     const disconnectAfterLogin = () =>
       db.begin(async (hold) => {
         await hold`select key from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey} for update`;
-        const [holder] = await hold<
-          { pid: number }[]
-        >`select pg_backend_pid() as pid`;
-        if (!holder) throw Error('publication blocker missing');
         const outcome = publish().catch((error: unknown) => error);
-        const reader = await vi.waitFor(
-          async () => {
-            const rows = await db<
-              { pid: number }[]
-            >`select pid from pg_stat_activity
-          where usename=current_user and ${holder.pid}=any(pg_blocking_pids(pid))
-          and query like '%allrice_settings%'`;
-            expect(rows).toHaveLength(1);
-            return rows[0]!;
-          },
-          { timeout: 400, interval: 10 },
-        );
+        const reader = await waitForPublication(hold, '%allrice_settings%');
         const [stopped] = await db<
           { stopped: boolean }[]
         >`select pg_terminate_backend(${reader.pid}) as stopped`;
