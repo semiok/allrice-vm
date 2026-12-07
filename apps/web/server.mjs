@@ -16,6 +16,8 @@ import { bridgeSocketPath } from '@allrice/contracts';
 import {
   closeDatabase,
   createBridgeConnectionAuthority,
+  DataAccessError,
+  DEntryA2WriteFrozenError,
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
   installDevProducerLifecycle,
@@ -48,7 +50,7 @@ function accountHttpPath(request) {
     const path = decodeURIComponent(url.pathname)
       .replace(/\/{2,}/g, '/')
       .replace(/\/$/, '');
-    return (
+    if (
       path === '/chatflow/4.0/account' ||
       path.startsWith('/api/v1/d-entry/account/') ||
       (request.method === 'PATCH' &&
@@ -60,9 +62,10 @@ function accountHttpPath(request) {
           path,
         ) &&
         url.searchParams.get('operation') === 'bootstrap')
-    );
+    )
+      return path;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -84,7 +87,10 @@ export function handleDEntryBrowserHttp(
   handle,
   publish = publishDEntryAccountOutput,
 ) {
-  if (!accountHttpPath(request)) return handle();
+  const path = accountHttpPath(request);
+  if (!path) return handle();
+  const statusRead =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/status';
   return withDEntryAccountHttpPublication((current) => {
     const stop = new globalThis.AbortController();
     response.once('close', () => stop.abort());
@@ -116,7 +122,7 @@ export function handleDEntryBrowserHttp(
           response.statusCode !== 204)
       );
     }
-    function fail() {
+    function fail(error, boundStatus = false) {
       if (response.destroyed || response.writableEnded) return;
       stop.abort();
       if (response.headersSent) {
@@ -125,8 +131,22 @@ export function handleDEntryBrowserHttp(
       }
       for (const header of response.getHeaderNames())
         response.removeHeader(header);
+      let status = 403;
+      if (boundStatus) {
+        const denied =
+          error instanceof DataAccessError &&
+          !(error instanceof DEntryA2WriteFrozenError) &&
+          (error.code === 'authorization_denied' || error.code === 'not_found');
+        if (!denied)
+          status =
+            error instanceof DataAccessError &&
+            error.code === 'authentication_required'
+              ? 401
+              : 503;
+      }
       writeNative(() => {
-        nativeHead(403, { 'cache-control': 'private, no-store' });
+        response.statusMessage = undefined;
+        nativeHead(status, { 'cache-control': 'private, no-store' });
         nativeEnd();
       });
     }
@@ -152,7 +172,7 @@ export function handleDEntryBrowserHttp(
           if (notifyDrain && ready && !response.destroyed)
             response.emit('drain');
         })
-        .catch(fail);
+        .catch((error) => fail(error, statusRead && Boolean(scope && token)));
     }
     response.writeHead = (code, reason, headers) => {
       if (issuing) return nativeHead(code, reason, headers);

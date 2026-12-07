@@ -719,6 +719,86 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         heldResponse.receipts.filter(({ kind }) => kind === 'handoff'),
       ).toEqual([]);
 
+      for (const status of [503, 401, 403]) {
+        const login = await createSession(personId);
+        const context = await authenticateSession(login.token, {
+          organizationId,
+          workspaceId,
+        });
+        if (!context) throw Error('missing directory status login');
+        scope = { ...scope, accountId: randomUUID() };
+        owner = document(context);
+        const active = (trial = queueTrial('http-body', login, true));
+        active.holdAt = 0;
+        const directoryStatus = fetch(
+          origin + '/api/v1/d-entry/account/status',
+          {
+            method: 'POST',
+            headers: {
+              origin,
+              cookie: 'allrice_session=' + login.token,
+              'content-type': 'application/json',
+              'x-allrice-organization-id': organizationId,
+              'x-allrice-workspace-id': workspaceId,
+            },
+            body: JSON.stringify({ accountId: scope.accountId, workspaceId }),
+          },
+        );
+        await Promise.race([
+          active.atGate!.promise,
+          directoryStatus.then((reply) => {
+            throw Error(
+              'directory did not reach the Web gate: ' + reply.status,
+            );
+          }),
+        ]);
+        if (status === 503) {
+          // The Worker has published its directory. End only the Web PG
+          // reader stopped at this fixture schema's release row.
+          await db.begin(async (hold) => {
+            await hold`select key from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey} for update`;
+            const [blockedBy] = await hold<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            if (!blockedBy)
+              throw Error('directory publication blocker missing');
+            active.resume!.resolve();
+            const reader = await vi.waitFor(
+              async () => {
+                const readers = await db<
+                  { pid: number }[]
+                >`select pid from pg_stat_activity
+                where usename=current_user and ${blockedBy.pid}=any(pg_blocking_pids(pid))
+                and query like '%allrice_settings%'`;
+                expect(readers).toHaveLength(1);
+                return readers[0]!;
+              },
+              { timeout: 400, interval: 10 },
+            );
+            const [closed] = await db<
+              { stopped: boolean }[]
+            >`select pg_terminate_backend(${reader.pid}) as stopped`;
+            expect(closed?.stopped).toBe(true);
+          });
+        } else {
+          if (status === 401) await revokeSession(login.token);
+          if (status === 403)
+            await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+          active.resume!.resolve();
+        }
+        const response = await directoryStatus;
+        if (status === 403)
+          await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+        expect(response.status).toBe(status);
+        expect(await response.text()).toBe('');
+        expect(
+          active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+        ).toHaveLength(1);
+        expect(
+          active.receipts.filter(({ kind }) => kind === 'handoff'),
+        ).toHaveLength(0);
+      }
+
       const samples: AuthoritySample[] = [];
       for (const sink of authoritySinks)
         for (const revoked of [false, true]) {

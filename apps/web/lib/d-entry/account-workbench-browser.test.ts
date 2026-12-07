@@ -1139,6 +1139,32 @@ describe('account workbench browser focus', () => {
   });
 });
 
+it.each([
+  [503, undefined],
+  [401, 'sign-in'],
+  [403, 'denied'],
+] as const)(
+  'preserves the HTTP status classification after a 1011 close (%s)',
+  async (code, reason) => {
+    const f = fixture();
+    const original = globalThis.fetch;
+    const status = vi.fn(async () => new Response(null, { status: code }));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/status') ? status() : original(input, init),
+    );
+    f.socket().close(1011);
+    await vi.waitFor(() => expect(status).toHaveBeenCalledOnce());
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.workbench.signal.aborted).toBe(reason !== undefined);
+    expect(f.workbench.signal.reason).toBe(reason);
+    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+    if (reason === undefined) {
+      f.publishMux(f.mux(), crypto.randomUUID());
+      expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
+    }
+  },
+);
+
 describe('BrandMedia account navigation', () => {
   it.each(['management', 'reconnect'] as const)(
     'ignores a late %s denial once its physical connection is retired',
