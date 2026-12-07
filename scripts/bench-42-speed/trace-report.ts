@@ -35,6 +35,7 @@ export type WorkerEvent = {
   phase?: string;
   claimKey?: string;
   frameKey?: string;
+  streamKey?: string;
   a4WriteId?: number;
   hostKey?: string;
   shortReadId?: number;
@@ -430,6 +431,8 @@ type GuestFollowFrame = {
   frameKey: string;
   sessionKey: string;
   terminal: boolean;
+  snapshot?: true;
+  terminalCursors?: number[];
   cursor?: number;
   turn?: number;
   atGuestMonoMs: number;
@@ -576,6 +579,13 @@ export function guestEvents(output: string): GuestEvent[] {
           isTraceKey(row.sessionKey) &&
             isTraceKey(row.frameKey) &&
             typeof row.terminal === 'boolean' &&
+            (row.snapshot === undefined || row.snapshot === true) &&
+            (row.terminalCursors === undefined ||
+              (row.snapshot === true &&
+                Array.isArray(row.terminalCursors) &&
+                row.terminalCursors.every(
+                  (cursor) => Number.isSafeInteger(cursor) && cursor >= 0,
+                ))) &&
             [row.turn, row.cursor].every(
               (value) =>
                 value === undefined ||
@@ -690,55 +700,79 @@ export function publicationBreakdown(
   return guest
     .filter((row) => row.stage === 'guest.follow_frame')
     .flatMap((frame) => {
-      const sessionCursor = frame.sessionKey + ':' + frame.cursor;
-      const sample = one(bySessionCursor(sessionCursor), () => true);
-      const append = one(byAppend(sessionCursor), () => true);
-      return byFrame(frame.frameKey).map(({ claimKey, workerPid }) => {
-        const workerStages = byClaim(claimKey).filter(
-          (row) => row.workerPid === workerPid,
-        );
-        const webStages = webClaim(claimKey);
-        const workerAt = (phase: string) =>
-          one(workerStages, (row) => row.phase === phase)?.atMonoMs;
-        const webAt = (phase: string) =>
-          one(webStages, (row) => row.phase === phase)?.atMonoMs;
-        return {
-          ...frame,
-          claimKey,
-          requestKey: sample?.requestKey,
-          appendToOfferMs: difference(
-            append?.atGuestMonoMs,
-            frame.atGuestMonoMs,
-          ),
-          workerClaimMs: difference(workerAt('offer'), workerAt('claimed')),
-          workerPgMs: difference(workerAt('pg-start'), workerAt('pg-handoff')),
-          workerPgReleaseMs: difference(
-            workerAt('pg-handoff'),
-            workerAt('pg-end'),
-          ),
-          workerSendJoinMs: difference(
-            workerAt('pg-handoff'),
-            workerAt('joined'),
-          ),
-          workerSocketMs: difference(
-            workerAt('pg-handoff'),
-            workerAt('socket-complete'),
-          ),
-          workerToWebMs: difference(workerAt('pg-handoff'), webAt('pg-start')),
-          webPgMs: difference(webAt('pg-start'), webAt('pg-handoff')),
-          webPgReleaseMs: difference(webAt('pg-handoff'), webAt('pg-end')),
-          webSocketMs: difference(
-            webAt('pg-handoff'),
-            webAt('socket-complete'),
-          ),
-          webToNativeTerminalMs: difference(
-            webAt('pg-handoff'),
-            sample?.browser?.nativeTerminalMonoMs,
-          ),
-          workerStages,
-          webStages,
-        };
-      });
+      return byFrame(frame.frameKey).flatMap(
+        ({ claimKey, workerPid, streamKey }) => {
+          const workerStages = byClaim(claimKey).filter(
+            (row) => row.workerPid === workerPid,
+          );
+          const webStages = webClaim(claimKey);
+          const workerAt = (phase: string) =>
+            one(workerStages, (row) => row.phase === phase)?.atMonoMs;
+          const webAt = (phase: string) =>
+            one(webStages, (row) => row.phase === phase)?.atMonoMs;
+          const delivery = {
+            ...frame,
+            claimKey,
+            streamKey,
+            workerClaimMs: difference(workerAt('offer'), workerAt('claimed')),
+            workerPgMs: difference(
+              workerAt('pg-start'),
+              workerAt('pg-handoff'),
+            ),
+            workerPgReleaseMs: difference(
+              workerAt('pg-handoff'),
+              workerAt('pg-end'),
+            ),
+            workerSendJoinMs: difference(
+              workerAt('pg-handoff'),
+              workerAt('joined'),
+            ),
+            workerSocketMs: difference(
+              workerAt('pg-handoff'),
+              workerAt('socket-complete'),
+            ),
+            workerToWebMs: difference(
+              workerAt('pg-handoff'),
+              webAt('pg-start'),
+            ),
+            webPgMs: difference(webAt('pg-start'), webAt('pg-handoff')),
+            webPgReleaseMs: difference(webAt('pg-handoff'), webAt('pg-end')),
+            webSocketMs: difference(
+              webAt('pg-handoff'),
+              webAt('socket-complete'),
+            ),
+            workerStages,
+            webStages,
+          };
+          return (frame.terminalCursors ?? [frame.cursor]).map((cursor) => {
+            const sessionCursor = frame.sessionKey + ':' + cursor;
+            const sample = one(
+              bySessionCursor(sessionCursor),
+              ({ browser }) =>
+                browser?.nativeTerminalStreamKey === undefined ||
+                browser.nativeTerminalStreamKey === streamKey,
+            );
+            const append = one(byAppend(sessionCursor), () => true);
+            const webToNativeTerminalMs = orderedDifference(
+              webAt('pg-handoff'),
+              sample?.browser?.nativeTerminalMonoMs,
+            );
+            return {
+              ...delivery,
+              cursor,
+              requestKey:
+                webToNativeTerminalMs === undefined
+                  ? undefined
+                  : sample?.requestKey,
+              appendToOfferMs: orderedDifference(
+                append?.atGuestMonoMs,
+                frame.atGuestMonoMs,
+              ),
+              webToNativeTerminalMs,
+            };
+          });
+        },
+      );
     });
 }
 

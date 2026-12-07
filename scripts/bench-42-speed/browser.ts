@@ -341,6 +341,7 @@ type Attempt = {
   ackReceipt?: { requestId: string; epochMs: number };
   endedMonoMs?: number;
   endedCursor?: number;
+  endedStreamKey?: string;
   endedEpochMs?: number;
   turn?: number;
   error?: string;
@@ -533,6 +534,10 @@ function watchWire(
             recordAttemptError(run, 'native-turn-unconfirmed');
           run.endedMonoMs = monoMs();
           run.endedCursor = event.seq;
+          run.endedStreamKey = createHash('sha256')
+            .update(frame.streamId)
+            .digest('hex')
+            .slice(0, 24);
           if (epochOffsetMs !== undefined)
             run.endedEpochMs = epochOffsetMs + timestamp * 1000;
         }
@@ -1239,6 +1244,7 @@ export async function openLane(
             nativeTurnBound: attempt.turn !== undefined,
             nativeTerminalMonoMs: attempt.endedMonoMs,
             nativeTerminalCursor: attempt.endedCursor,
+            nativeTerminalStreamKey: attempt.endedStreamKey,
             nativeTerminalElapsedMs: terminal,
             finishedMs:
               attempt.error || painted === undefined || terminal === undefined

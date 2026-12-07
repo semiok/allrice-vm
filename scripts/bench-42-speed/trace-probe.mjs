@@ -1161,10 +1161,19 @@ export function guestFollowFrameSource(source, runId) {
 import { createHash as benchFollowHash } from 'node:crypto';
 function bench42FollowFrame(id, root, value) {
   const hash = (value) => benchFollowHash('sha256').update(value).digest('hex').slice(0, 24);
+  const snapshot = value?.type === 'snapshot';
+  const terminalCursors = snapshot && Array.isArray(value.records)
+    ? value.records.flatMap((record) => {
+        const event = record?.event;
+        return event?.type === 'turn/end' && Number.isSafeInteger(event.seq) ? [event.seq] : [];
+      })
+    : [];
   benchFollowAppend('${path}', JSON.stringify({
     stage: 'guest.follow_frame', frameKey: hash(id), sessionKey: hash(root),
     cursor: value?.event?.seq, turn: value?.event?.data?.turn,
-    terminal: value?.event?.type === 'turn/end',
+    terminal: value?.event?.type === 'turn/end' || terminalCursors.length > 0,
+    ...(snapshot && { snapshot }),
+    ...(terminalCursors.length && { terminalCursors }),
     atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
   }) + '\\n', { mode: 0o600 }, () => {});
 }
@@ -1181,7 +1190,9 @@ function followClaimSource(source) {
   return replaceObservation(
     source,
     anchor,
-    anchor + use + '.trackFollowClaim(signal, pinned.allriceFollowFrame);',
+    anchor +
+      use +
+      '.trackFollowClaim(signal, pinned.allriceFollowFrame, streamId);',
     'follow-claim',
   );
 }
@@ -2455,15 +2466,18 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     hashIdentity: key,
     guestReferenceSource: (source) => guestReferenceSource(source, runId),
     guestFollowFrameSource: (source) => guestFollowFrameSource(source, runId),
-    trackFollowClaim(signal, frame) {
-      followClaims.set(signal, key(frame));
+    trackFollowClaim(signal, frame, stream) {
+      followClaims.set(signal, {
+        frameKey: key(frame),
+        streamKey: key(stream),
+      });
     },
     publicationFrame(phase, claim, signal) {
       if (!claim) return;
       record('worker.follow_frame', {
         phase,
         claimKey: key(claim),
-        frameKey: signal && followClaims.get(signal),
+        ...(signal && followClaims.get(signal)),
       });
     },
     guestAccountFile: (file) =>

@@ -59,6 +59,7 @@ import {
   managedLegEvidence,
   pgLockEvents,
   postgresAttribution,
+  publicationBreakdown,
   readTraceEvents,
   referenceClockBounds,
   segmentedTraces,
@@ -162,6 +163,84 @@ it('joins a managed handle issuance and an actual first write to the v2 stage', 
       [{ stage: 'provider.first_body_write', nativeCallKey, atMonoMs: 12 }],
     ),
   ).toMatchObject([{ staged: 1, managed: 1, firstWrites: 1 }]);
+});
+
+it('uses the exact browser stream to time terminals received in a follow snapshot', () => {
+  const sessionKey = 'a'.repeat(24);
+  const requestKey = 'b'.repeat(24);
+  const frameKey = 'c'.repeat(24);
+  const firstClaim = 'd'.repeat(24);
+  const otherClaim = 'e'.repeat(24);
+  const streamKey = 'f'.repeat(24);
+  const sample: Sample = {
+    ...run('allrice', 1, 10),
+    sessionKey,
+    requestKey,
+    browser: {
+      actionEpochMs: 1_000,
+      nativeTurnBound: true,
+      nativeTerminalCursor: 18,
+      nativeTerminalMonoMs: 35,
+      nativeTerminalStreamKey: streamKey,
+      foreground: true,
+    },
+  };
+  const guest = guestEvents(
+    [
+      {
+        stage: 'guest.phase',
+        kind: 'event-append',
+        phase: 'end',
+        phaseKey: '1'.repeat(24),
+        sessionKey,
+        cursor: 18,
+        atGuestMonoMs: 9,
+      },
+      {
+        stage: 'guest.follow_frame',
+        frameKey,
+        sessionKey,
+        terminal: true,
+        snapshot: true,
+        terminalCursors: [18],
+        atGuestMonoMs: 12,
+      },
+    ]
+      .map((record) => JSON.stringify(record))
+      .join('\n') + '\n',
+  );
+  const claims = [
+    { claimKey: firstClaim, streamKey, atMonoMs: 26 },
+    { claimKey: otherClaim, streamKey: '2'.repeat(24), atMonoMs: 25 },
+  ];
+  const deliveries = publicationBreakdown(
+    [sample],
+    guest,
+    claims.map((claim) => ({
+      ...claim,
+      stage: 'worker.follow_frame',
+      phase: 'claimed',
+      frameKey,
+      workerPid: 1,
+    })),
+    claims.map(({ claimKey, atMonoMs }) => ({
+      stage: 'web.follow_frame',
+      phase: 'pg-handoff',
+      claimKey,
+      atMonoMs,
+      webPid: 2,
+    })),
+  );
+  expect(deliveries).toMatchObject([
+    {
+      frameKey,
+      requestKey,
+      cursor: 18,
+      appendToOfferMs: 3,
+      webToNativeTerminalMs: 9,
+    },
+    { frameKey, requestKey: undefined, webToNativeTerminalMs: undefined },
+  ]);
 });
 
 it('observes Guest prompt assembly before the preStep waterfall on both legs', async () => {
