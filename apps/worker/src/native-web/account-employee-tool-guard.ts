@@ -568,8 +568,8 @@ function installAccountScheduleToolAuthority(
   );
   ctx.on(
     'agent/created',
-    ({ agent }) => {
-      if (agent.session.header.parentSession !== undefined) return;
+    async ({ agent }) => {
+      if (agent.session.header.parentSession !== undefined) return undefined;
       const scoped = new Map<string, ToolDefinition>();
       definitions.set(agent, scoped);
       for (const name of scheduleMutations) {
@@ -621,8 +621,14 @@ function installAccountScheduleToolAuthority(
           },
         };
         scoped.set(name, definition);
-        agent.ctx.tools.register(definition);
       }
+      await agent.ctx.plugin({
+        inject: ['tools'],
+        apply(scope) {
+          for (const definition of scoped.values())
+            scope.tools.register(definition);
+        },
+      });
       return undefined;
     },
     { global: true },
