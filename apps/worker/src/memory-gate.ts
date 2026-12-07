@@ -184,8 +184,8 @@ export async function waitForVmStartupMemory(
     signal.throwIfAborted();
     const admission = await gate.admission();
     signal.throwIfAborted();
-    if (admission.claim === 'all') return;
-    // A VM is an indivisible claim. Wait before taking its physical lease.
+    if (admission.claim !== 'none') return;
+    // Wait before taking the VM's physical lease.
     await delay(darwinSampleMs, undefined, { signal, ref: false });
     if (await alreadyReady()) return;
   }
