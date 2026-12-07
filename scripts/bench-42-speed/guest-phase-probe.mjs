@@ -7,6 +7,8 @@ export function installGuestPhases(scope, unwrap, turnIdentity, hash, write) {
   const eventKinds = new Set([
     'turn/start',
     'turn/end',
+    'step/start',
+    'step/end',
     'system/message',
     'user/message',
     'request/header',
@@ -74,30 +76,80 @@ export function installGuestPhases(scope, unwrap, turnIdentity, hash, write) {
     });
   }
 
-  function bind({ agent, signal, turn, step }) {
-    const session = unwrap(agent.session);
-    const identity = {
+  function identify(session, turn, step) {
+    return {
       sessionKey: hash(session.id),
       turn,
       step,
       ...turnIdentity(session.id),
     };
+  }
+
+  function watchSession(session) {
+    if (observed.has(session)) return;
+    observed.add(session);
+    observe(
+      session,
+      'append',
+      ([event, data]) => {
+        if (event === 'turn/start') return identify(session, data.turn, 1);
+        if (eventKinds.has(event)) return sessions.get(session);
+      },
+      'event-append',
+      ([event]) => event,
+    );
+  }
+
+  function bind({ agent, signal, turn, step }) {
+    const session = unwrap(agent.session);
+    watchSession(session);
+    const identity = identify(session, turn, step);
     signals.set(signal, identity);
     sessions.set(session, identity);
-    if (!observed.has(session)) {
-      observed.add(session);
-      observe(
-        session,
-        'append',
-        ([event]) =>
-          eventKinds.has(event) ? sessions.get(session) : undefined,
-        'event-append',
-        ([event]) => event,
-      );
-    }
     return identity;
   }
   const hooks = { global: true, prepend: true };
+  scope.on(
+    'agent/created',
+    ({ agent }) => {
+      watchSession(unwrap(agent.session));
+    },
+    hooks,
+  );
+  scope.on(
+    'session/event',
+    (live, event) => {
+      const session = unwrap(live);
+      if (event.type === 'turn/start') {
+        sessions.set(session, identify(session, event.data.turn, 1));
+      } else if (event.type === 'step/end') {
+        sessions.set(
+          session,
+          identify(session, event.data.turn, event.data.step + 1),
+        );
+      } else if (event.type === 'turn/end') {
+        sessions.delete(session);
+      }
+    },
+    hooks,
+  );
+  observe(
+    unwrap(scope.systemPrompt),
+    'assemble',
+    ([context]) => {
+      if (!context?.agent || !context.signal) return;
+      const session = unwrap(context.agent.session);
+      const current = sessions.get(session);
+      if (current)
+        return bind({
+          agent: context.agent,
+          signal: context.signal,
+          turn: current.turn,
+          step: current.step,
+        });
+    },
+    'preStep-assembly',
+  );
   scope.on(
     'agent/pre-step',
     (payload, next) => mark('preStep', bind(payload), next),

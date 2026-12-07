@@ -403,11 +403,14 @@ type GuestManagedAdoption = {
 
 const guestPhaseKinds = [
   'preStep',
+  'preStep-assembly',
   'request-config',
   'prepareCall',
   'context-refresh',
   'event-append',
+  'model-proof-history',
   'vocational-history',
+  'vocational-receipt-history',
   'team-history',
 ] as const;
 type GuestPhaseMark = GuestTurnIdentity & {

@@ -1015,6 +1015,13 @@ function accountWatchSource(source) {
 }
 
 function nativeOwnerReadSource(source) {
+  const startup = 'function stage(next) {';
+  source = replaceObservation(
+    source,
+    startup,
+    startup + '\n' + use + '.nativeOwnerStartup(input.scope.binding, next);',
+    'native-owner-startup',
+  );
   const start = source.indexOf(
     'async function readCurrent(requestSignal, assertCurrent, read) {',
   );
@@ -1289,6 +1296,12 @@ export function guestReferenceSource(source, runId) {
   const path = guestTracePath(runId);
   source = replaceObservation(
     source,
+    "          'llm',\n          'connection',",
+    "          'llm',\n          'systemPrompt',\n          'connection',",
+    'guest-phase-system-prompt-provider',
+  );
+  source = replaceObservation(
+    source,
     '    toolTurn,\n    automationInput(id) {',
     `    toolTurn,
     bench42Turn(id) {
@@ -1319,6 +1332,14 @@ export function guestReferenceSource(source, runId) {
     'guest-phase-install',
   );
   for (const [pattern, kind] of [
+    [
+      /await observePromptOrigins\(\s*scope,\s*found\.session,\s*value\.cursor,\s*value\.turn,\s*value\.purpose,\s*delegations,\s*globalThis\.AbortSignal\.any/u,
+      'model-proof-history',
+    ],
+    [
+      /await observePromptOrigins\(\s*scope,\s*found\.session,\s*value\.cursor,\s*value\.turn,\s*value\.purpose,\s*delegations,\s*active,/u,
+      'vocational-receipt-history',
+    ],
     [
       /await observePromptOrigins\(\s*scope,\s*session,\s*session\.seq - 1,\s*turn,\s*request\.purpose \?\? 'assistant',/u,
       'vocational-history',
@@ -3018,6 +3039,12 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     },
     sealBranch(nativeCallId, kind) {
       record('gateway.seal_branch', { nativeCallKey: key(nativeCallId), kind });
+    },
+    nativeOwnerStartup(binding, phase) {
+      record('worker.native_owner_startup', {
+        hostKey: key(binding.vmId),
+        phase,
+      });
     },
     async supervisor(step, host, work) {
       const fields = {

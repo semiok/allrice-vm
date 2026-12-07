@@ -80,6 +80,7 @@ import {
   workerTraceHooks,
 } from './trace-probe.mjs';
 import { webPublicationSource } from './web-publication-trace.mjs';
+import { installGuestPhases } from './guest-phase-probe.mjs';
 
 const args = [
   '--person-vm-template',
@@ -89,6 +90,67 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+it('observes Guest prompt assembly before the preStep waterfall on both legs', async () => {
+  const marks: unknown[] = [];
+  const listeners = new Map<string, (...payload: unknown[]) => unknown>();
+  const notify = (event: string, ...payload: unknown[]) =>
+    listeners.get(event)?.(...payload);
+  let sequence = 0;
+  const session = {
+    id: 'session',
+    append(type: string, data: { turn: number; step?: number }) {
+      notify('session/event', session, { type, data });
+      return { seq: ++sequence };
+    },
+  };
+  const scope = {
+    on(name: string, handler: (...payload: unknown[]) => unknown) {
+      listeners.set(name, handler);
+    },
+    llm: { prepareCall: async () => undefined },
+    systemPrompt: {
+      assemble: async ({
+        agent,
+      }: {
+        agent: { session: typeof session };
+        signal: AbortSignal;
+      }) => agent.session.id,
+      refreshContext: () => undefined,
+    },
+  };
+  installGuestPhases(
+    scope,
+    (value: unknown) => value,
+    () => undefined,
+    (value: string) =>
+      createHash('sha256').update(value).digest('hex').slice(0, 24),
+    (mark: unknown) => marks.push(mark),
+  );
+  const signal = new AbortController().signal;
+  const agent = { session };
+  notify('agent/created', { agent });
+  session.append('turn/start', { turn: 1 });
+  await scope.systemPrompt.assemble({ agent, signal });
+  session.append('step/end', { turn: 1, step: 1 });
+  await scope.systemPrompt.assemble({ agent, signal });
+  session.append('turn/end', { turn: 1 });
+  await scope.systemPrompt.assemble({ agent, signal });
+  const phases = guestEvents(
+    marks.map((mark) => JSON.stringify(mark) + '\n').join(''),
+  );
+  expect(
+    phases.filter(
+      (mark) =>
+        mark.stage === 'guest.phase' &&
+        mark.phase === 'start' &&
+        mark.kind === 'preStep-assembly',
+    ),
+  ).toMatchObject([
+    { turn: 1, step: 1 },
+    { turn: 1, step: 2 },
+  ]);
+});
 
 describe('B0 anchors against the built workspace', () => {
   const checkout = new URL('../../', import.meta.url);
@@ -292,7 +354,11 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
         'const observe = bench42Guest(reference, managedSelection);',
       );
       checkModule(stagedAdapter);
-      checkModule(guestReferenceSource(owner, runId));
+      const stagedOwner = guestReferenceSource(owner, runId);
+      expect(stagedOwner).toContain(
+        "'llm',\n          'systemPrompt',\n          'connection',",
+      );
+      checkModule(stagedOwner);
       checkModule(guestTurnControlSource(control, runId));
       const worker = 'apps/worker/dist/native-web/';
       const emitted = (path: string) =>
