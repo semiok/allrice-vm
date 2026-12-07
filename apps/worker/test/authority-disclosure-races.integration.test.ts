@@ -151,6 +151,9 @@ type Trial = {
   atGate?: ReturnType<typeof deferred<void>>;
   resume?: ReturnType<typeof deferred<void>>;
   beforeWorkerPublication?: (proof: DEntryAccountPublication) => Promise<void>;
+  beforeBrandView?: () => Promise<void>;
+  attachmentRequestId?: string;
+  closeCode?: number;
   readDirectory?: (
     login: RequestContext,
     signal: AbortSignal,
@@ -194,6 +197,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     let handlers:
       ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
     let owner: DEntryAccountDocument | undefined;
+    let expiredDocument: DEntryAccountDocument | undefined;
     let trial: Trial | undefined;
     let browser: Browser | undefined;
     let guest: Awaited<ReturnType<typeof hostFixture>> | undefined;
@@ -408,6 +412,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
           async uploadAttachment(login, input, body, signal) {
             trial!.receipts.push({ kind: 'native-start' });
+            expect(input.sessionId).toBe(root.nativeSessionId);
+            trial!.attachmentRequestId = login.requestId;
             for await (const chunk of body(signal))
               expect(chunk.byteLength).toBeGreaterThan(0);
             return { sessionId: input.sessionId, requestId: login.requestId };
@@ -423,6 +429,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return Buffer.alloc(0);
           },
           async brandMediaBootstrap(context, { calendar }, signal, deliver) {
+            captureDEntryAccountPublicationSource(() => source);
+            await trial?.beforeBrandView?.();
             await publishDEntryBrandMediaBootstrap(
               context,
               brandRoot,
@@ -500,6 +508,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       const installed = {
         lookup: () => owner,
+        expired: (id: string) =>
+          expiredDocument?.scope.accountId === id ? expiredDocument : undefined,
         prepare: async () => ({ state: 'preparing' as const }),
         firstEntry: async () => ({ state: 'preparing' as const }),
         async bootstrap(): Promise<never> {
@@ -556,7 +566,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         signal,
         write,
       ) => {
-        if (!proof.owner && !proof.navigation)
+        if (!proof.owner && !proof.navigation && !proof.renewedAccountId)
           return publishDEntryAccountOutput(proof, token, signal, write, db);
         const active = trial!;
         const attempt = active.attempt++;
@@ -914,6 +924,84 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         employeeInstanceId: employee.id,
         threadId: thread.id,
       };
+      trial = queueTrial('http-body', boundLogin, false);
+      const allowedSelect = await fetch(
+        origin + '/api/v1/d-entry/account/select',
+        {
+          method: 'POST',
+          headers: requestHeaders,
+          body: JSON.stringify({ accountId: scope.accountId, selection }),
+        },
+      );
+      expect(allowedSelect.status).toBe(200);
+      expect(await allowedSelect.json()).toMatchObject({ threadId: thread.id });
+      const originalDocument = owner;
+      try {
+        owner = undefined;
+        for (const status of [409, 401, 410, 404]) {
+          const retiredLogin = await createSession(personId);
+          const retiredContext = await authenticateSession(retiredLogin.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!retiredContext) throw Error('missing retired account fixture');
+          expiredDocument = document(retiredContext);
+          const held = status === 401 || status === 410;
+          const active = (trial = queueTrial('http-body', retiredLogin, held));
+          active.holdAt = 0;
+          const proof = vi.fn(async (proof: DEntryAccountPublication) => {
+            expect(proof.renewedAccountId).toBe(scope.accountId);
+            expect(proof.loginSessionId).toBe(retiredContext.sessionId);
+            expect(proof.owner).toBeUndefined();
+          });
+          active.beforeWorkerPublication = proof;
+          const pending = fetch(origin + '/api/v1/d-entry/account/select', {
+            method: 'POST',
+            headers: {
+              ...requestHeaders,
+              cookie: 'allrice_session=' + retiredLogin.token,
+            },
+            body: JSON.stringify({
+              accountId: status === 404 ? randomUUID() : scope.accountId,
+              selection,
+            }),
+          });
+          if (held) {
+            await Promise.race([
+              active.atGate!.promise,
+              pending.then((reply) => {
+                throw Error(
+                  'renewal ended before the Web gate: ' + reply.status,
+                );
+              }),
+            ]);
+            if (status === 401) await revokeSession(retiredLogin.token);
+            else await setBrowserRelease(false);
+            active.resume!.resolve();
+          }
+          const reply = await pending;
+          expect(reply.status).toBe(status);
+          expect(reply.headers.has('x-allrice-account-renew')).toBe(
+            status === 409,
+          );
+          if (status === 409)
+            expect(await reply.json()).toEqual({ state: 'renew' });
+          if (held) expect(await reply.text()).toBe('');
+          expect(proof).toHaveBeenCalledTimes(Number(status !== 404));
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+          ).toHaveLength(Number(status !== 404));
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'handoff'),
+          ).toHaveLength(Number(status === 409));
+          if (status === 410) await setBrowserRelease(true);
+        }
+      } finally {
+        trial?.resume?.resolve();
+        expiredDocument = undefined;
+        owner = originalDocument;
+        await setBrowserRelease(true);
+      }
       for (const operation of ['prepare', 'first-entry'] as const) {
         const active = (trial = queueTrial('http-body', boundLogin, true));
         active.holdBeforeClaim = true;
@@ -964,7 +1052,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ? 'attachment?' +
               new URLSearchParams({
                 accountId: scope.accountId,
-                sessionId: randomUUID(),
+                sessionId: root.nativeSessionId,
               })
             : 'select';
           const pending = fetch(origin + '/api/v1/d-entry/account/' + path, {
@@ -1006,7 +1094,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const requestId = reply.headers.get(
                 accountAttachmentRequestIdHeader,
               );
-              expect(requestId).toMatch(/^[0-9a-f-]{36}$/u);
+              expect(active.attachmentRequestId).toMatch(/^[0-9a-f-]{36}$/u);
+              expect(requestId).toBe(active.attachmentRequestId);
               if (boundary === 'worker')
                 expect(JSON.parse(body).error.requestId).toBe(requestId);
             }
@@ -1601,51 +1690,54 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               completed = page
                 .evaluate(
                   ({ scope, sink }) =>
-                    new Promise<string[]>((resolve, reject) => {
-                      const target = new URL(
-                        '/api/v1/d-entry/account-mux',
-                        location.href,
-                      );
-                      target.protocol = 'ws:';
-                      target.search = new URLSearchParams(scope).toString();
-                      const peer = new WebSocket(target);
-                      const deadline = setTimeout(() => {
-                        peer.close();
-                        reject(Error('browser publication deadline'));
-                      }, 8_000);
-                      const frames: string[] = [];
-                      peer.onerror = () =>
-                        reject(Error('browser publication socket failed'));
-                      peer.onclose = () => {
-                        clearTimeout(deadline);
-                        resolve(frames);
-                      };
-                      peer.onmessage = ({ data }) => {
-                        const frame = String(data);
-                        if (frame.startsWith('allrice-account-v1 ')) {
-                          if (sink === 'directory') {
-                            frames.push(frame);
-                            peer.close();
+                    new Promise<{ frames: string[]; code: number }>(
+                      (resolve, reject) => {
+                        const target = new URL(
+                          '/api/v1/d-entry/account-mux',
+                          location.href,
+                        );
+                        target.protocol = 'ws:';
+                        target.search = new URLSearchParams(scope).toString();
+                        const peer = new WebSocket(target);
+                        const deadline = setTimeout(() => {
+                          peer.close();
+                          reject(Error('browser publication deadline'));
+                        }, 8_000);
+                        const frames: string[] = [];
+                        peer.onerror = () =>
+                          reject(Error('browser publication socket failed'));
+                        peer.onclose = ({ code }) => {
+                          clearTimeout(deadline);
+                          resolve({ frames, code });
+                        };
+                        peer.onmessage = ({ data }) => {
+                          const frame = String(data);
+                          if (frame.startsWith('allrice-account-v1 ')) {
+                            if (sink === 'directory') {
+                              frames.push(frame);
+                              peer.close();
+                            } else {
+                              peer.send(
+                                JSON.stringify({
+                                  type: 'open',
+                                  streamId: 'fixture-stream',
+                                  endpoint: 'session/follow',
+                                  payload: { args: {} },
+                                }),
+                              );
+                            }
                           } else {
-                            peer.send(
-                              JSON.stringify({
-                                type: 'open',
-                                streamId: 'fixture-stream',
-                                endpoint: 'session/follow',
-                                payload: { args: {} },
-                              }),
-                            );
+                            frames.push(frame);
+                            if (JSON.parse(frame).type === 'end') peer.close();
                           }
-                        } else {
-                          frames.push(frame);
-                          if (JSON.parse(frame).type === 'end') peer.close();
-                        }
-                      };
-                    }),
+                        };
+                      },
+                    ),
                   { scope, sink },
                 )
-                .then((frames) => {
+                .then(({ frames, code }) => {
                   active.observed.push(...frames);
+                  active.closeCode = code;
                 });
             }
           } else if (sink === 'http-body') {
@@ -1686,6 +1778,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { headers: { origin, cookie } },
             );
             peers.add(browser);
+            browser.once('close', (code) => {
+              active.closeCode = code;
+            });
             browser.on('error', () => {});
             completed = (async () => {
               for await (const [message] of on(browser, 'message', {
@@ -1733,6 +1828,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             active.resume!.resolve();
           }
           await completed;
+          if (revoked && (sink === 'ws-mux' || sink === 'native-terminal'))
+            expect(active.closeCode).toBe(1011);
+          if (revoked && sink === 'native-terminal') {
+            trial = queueTrial('directory', login, false);
+            const current = await readAccountResponse(login);
+            expect(current.status).toBe(200);
+            expect(await current.json()).toEqual(directory);
+          }
           if (revoked && sink === 'ws-mux')
             await db`update allrice_employee_assignments set active=true where id=${employee.assignmentId}`;
           if (revoked && sink === 'model-delta')
@@ -1996,24 +2099,60 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       scope = { ...scope, accountId: randomUUID() };
       owner = document(brandContext);
-      trial = queueTrial('directory', brandLogin, false);
-      const browserCookie = 'allrice_session=' + brandLogin.token;
-      const navigationSocket = new WsClient(
-        origin.replace('http:', 'ws:') +
-          '/api/v1/d-entry/account-mux?' +
-          new URLSearchParams({ ...scope, brandMedia: '1' }),
-        { headers: { origin, cookie: browserCookie } },
-      );
-      peers.add(navigationSocket);
-      const [directoryMessage] = await once(navigationSocket, 'message', {
-        signal: AbortSignal.timeout(5_000),
+      async function openNavigation(login: Trial['login']) {
+        trial = queueTrial('directory', login, false);
+        const socket = new WsClient(
+          origin.replace('http:', 'ws:') +
+            '/api/v1/d-entry/account-mux?' +
+            new URLSearchParams({ ...scope, brandMedia: '1' }),
+          { headers: { origin, cookie: 'allrice_session=' + login.token } },
+        );
+        peers.add(socket);
+        const [directoryMessage] = await once(socket, 'message', {
+          signal: AbortSignal.timeout(5_000),
+        });
+        const frame = JSON.parse(
+          directoryMessage.toString().slice('allrice-account-v1 '.length),
+        );
+        expect(frame.type).toBe('directory');
+        expect(typeof frame.brandMediaConnectionId).toBe('string');
+        return { socket, connectionId: String(frame.brandMediaConnectionId) };
+      }
+      let navigation = await openNavigation(brandLogin);
+      const heldSelect = (trial = queueTrial('http-body', brandLogin, true));
+      heldSelect.holdBeforeClaim = true;
+      const pendingSelect = fetch(origin + '/api/v1/d-entry/account/select', {
+        method: 'POST',
+        headers: {
+          ...requestHeaders,
+          cookie: 'allrice_session=' + brandLogin.token,
+          'x-allrice-expected-session-id': brandLogin.id,
+        },
+        body: JSON.stringify({
+          accountId: scope.accountId,
+          selection,
+          navigation: { connectionId: navigation.connectionId, sequence: 1 },
+        }),
       });
-      const directoryFrame = JSON.parse(
-        directoryMessage.toString().slice('allrice-account-v1 '.length),
-      );
-      expect(directoryFrame.type).toBe('directory');
-      expect(typeof directoryFrame.brandMediaConnectionId).toBe('string');
-      const brandBootstrap = (sequence: number) =>
+      try {
+        await Promise.race([
+          heldSelect.atGate!.promise,
+          pendingSelect.then(({ status }) => {
+            throw Error('select ended before the final gate: ' + status);
+          }),
+        ]);
+        const replaced = navigation;
+        navigation = await openNavigation(brandLogin);
+        expect(navigation.connectionId).not.toBe(replaced.connectionId);
+      } finally {
+        heldSelect.resume!.resolve();
+      }
+      const staleSelect = await pendingSelect;
+      expect(staleSelect.status).toBe(403);
+      expect(await staleSelect.text()).toBe('');
+      expect(heldSelect.receipts).toEqual([{ kind: 'worker-handoff' }]);
+
+      const brandBootstrap = (sequence: number, login = brandLogin) =>
         fetch(
           origin +
             '/api/v1/d-entry/panels/' +
@@ -2026,10 +2165,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             method: 'POST',
             headers: {
               origin,
-              cookie: browserCookie,
+              cookie: 'allrice_session=' + login.token,
               'content-type': 'application/json',
               'x-allrice-expected-viewer-id': personId,
-              'x-allrice-expected-session-id': brandContext.sessionId!,
+              'x-allrice-expected-session-id': login.id,
               'x-allrice-organization-id': organizationId,
               'x-allrice-workspace-id': workspaceId,
             },
@@ -2037,7 +2176,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               accountId: scope.accountId,
               calendar: { month: '2026-11', timezone: 'UTC' },
               navigation: {
-                connectionId: directoryFrame.brandMediaConnectionId,
+                connectionId: navigation.connectionId,
                 sequence,
               },
             }),
@@ -2079,7 +2218,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           throw Error('BrandMedia handoff ended early: ' + status);
         }),
       ]);
-      await setEmployeeInstanceModuleEnabled(
+      const disabledModule = await setEmployeeInstanceModuleEnabled(
         brandContext,
         {
           workspaceId,
@@ -2130,9 +2269,61 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       } finally {
         await setBrowserRelease(true);
       }
+      for (const boundary of ['worker', 'web'] as const) {
+        const active = (trial = queueTrial(
+          'http-body',
+          brandLogin,
+          boundary === 'web',
+        ));
+        active.holdAt = 0;
+        const withdrawTarget = () =>
+          db`update allrice_employee_assignments set active=false where id=${employee.assignmentId}`;
+        if (boundary === 'worker')
+          active.beforeWorkerPublication = async () => {
+            await withdrawTarget();
+          };
+        const opened = brandBootstrap(boundary === 'worker' ? 7 : 8);
+        try {
+          if (boundary === 'web') {
+            await Promise.race([
+              active.atGate!.promise,
+              opened.then(({ status }) => {
+                throw Error('BrandMedia source ended before Web: ' + status);
+              }),
+            ]);
+            await withdrawTarget();
+            active.resume!.resolve();
+          }
+          const reply = await opened;
+          expect(reply.status).toBe(403);
+          expect(await reply.text()).not.toContain(
+            '当前员工的品牌自媒体授权已撤回',
+          );
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+          ).toHaveLength(Number(boundary === 'web'));
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'handoff'),
+          ).toEqual([]);
+        } finally {
+          active.resume?.resolve();
+          await db`update allrice_employee_assignments set active=true where id=${employee.assignmentId}`;
+        }
+      }
+      const revokedView = (trial = queueTrial('http-body', brandLogin, false));
+      revokedView.beforeBrandView = async () => {
+        await setBrowserRelease(false);
+      };
+      try {
+        const reply = await brandBootstrap(9);
+        expect(reply.status).toBe(410);
+        expect(revokedView.receipts).toEqual([]);
+      } finally {
+        await setBrowserRelease(true);
+      }
       const heldError = (trial = queueTrial('http-body', brandLogin, true));
       heldError.holdAt = 0;
-      const privateError = brandBootstrap(7);
+      const privateError = brandBootstrap(10);
       await Promise.race([
         heldError.atGate!.promise,
         privateError.then(({ status }) => {
@@ -2145,7 +2336,52 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(withdrawnError.status).toBe(401);
       expect(await withdrawnError.text()).toBe('');
       expect(heldError.receipts).toEqual([{ kind: 'worker-handoff' }]);
-      navigationSocket.close();
+      navigation.socket.close();
+
+      const viewLogin = await createSession(personId);
+      const viewContext = await authenticateSession(viewLogin.token, {
+        organizationId,
+        workspaceId,
+      });
+      if (!viewContext) throw Error('missing BrandMedia view login');
+      await setEmployeeInstanceModuleEnabled(
+        viewContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          release: brandMediaRelease,
+          expectedRevision: disabledModule.binding.revision,
+          enabled: true,
+        },
+        {
+          identity: { ...identity, threadId: thread.id },
+          signal: AbortSignal.timeout(4_000),
+        },
+        db,
+      );
+      scope = { ...scope, accountId: randomUUID() };
+      owner = document(viewContext);
+      navigation = await openNavigation(viewLogin);
+      const heldView = (trial = queueTrial('http-body', viewLogin, true));
+      heldView.holdAt = 0;
+      const privateView = brandBootstrap(1, viewLogin);
+      try {
+        await Promise.race([
+          heldView.atGate!.promise,
+          privateView.then(({ status }) => {
+            throw Error('BrandMedia view ended before Web: ' + status);
+          }),
+        ]);
+        await revokeSession(viewLogin.token);
+      } finally {
+        heldView.resume!.resolve();
+      }
+      const signedOutView = await privateView;
+      expect(signedOutView.status).toBe(401);
+      expect(await signedOutView.text()).toBe('');
+      expect(heldView.receipts).toEqual([{ kind: 'worker-handoff' }]);
+      navigation.socket.close();
 
       const result = verifyAuthorityAcceptance(samples);
       expect(result).toHaveLength(10);

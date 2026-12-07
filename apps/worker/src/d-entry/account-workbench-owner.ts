@@ -49,6 +49,7 @@ import type { createAccountTaskRuntime } from '../native-web/account-task-runtim
 import {
   accountCarrierLost,
   accountNeedsPreparation,
+  captureDEntryAccountPublicationSource,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
@@ -843,6 +844,12 @@ export function createStageAAccountWorkbenchOwner(input: {
                 });
             const target = prepared?.root ?? activeRoot;
             await assertCurrent(next, active, true);
+            captureDEntryAccountPublicationSource(() => ({
+              employeeInstanceId: target.employeeInstanceId,
+              threadId: target.threadId,
+              nativeSessionId: target.nativeSessionId,
+              nativeWorkspaceId: target.nativeWorkspaceId,
+            }));
             let hostSnapshotConflict = false;
             await publishDEntryBrandMediaBootstrap(
               next,

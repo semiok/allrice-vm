@@ -20,6 +20,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
+  DEntryAccountPublicationSourceDenied,
   explainDEntryAccountBrowserDenial,
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
@@ -153,7 +154,9 @@ export function handleDEntryBrowserHttp(
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked)
           status =
-            !statusRead && !openingAccount && (scope.owner || scope.navigation)
+            !statusRead &&
+            !openingAccount &&
+            (scope.owner || scope.navigation || scope.renewedAccountId)
               ? 410
               : 403;
         else if (
@@ -165,6 +168,7 @@ export function handleDEntryBrowserHttp(
           const denied =
             error instanceof DataAccessError &&
             !(error instanceof DEntryA2WriteFrozenError) &&
+            !(error instanceof DEntryAccountPublicationSourceDenied) &&
             (error.code === 'authorization_denied' ||
               error.code === 'not_found');
           if (!denied) status = 503;

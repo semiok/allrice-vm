@@ -86,6 +86,7 @@ export const DEntryAccountPublicationSchema = z.strictObject({
   navigation: BrandMediaWorkspaceBootstrapInputSchema.shape.navigation
     .extend({ accountId: UuidSchema, peer: UuidSchema })
     .optional(),
+  renewedAccountId: UuidSchema.optional(),
   brandMedia: z
     .strictObject({
       root: DEntryAccountWorkbenchRootSchema,
@@ -275,6 +276,12 @@ async function lockBrowser(
 }
 
 export class DEntryAccountBrowserRevoked extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
+export class DEntryAccountPublicationSourceDenied extends DataAccessError {
   constructor() {
     super('authorization_denied');
   }
@@ -537,7 +544,16 @@ export async function publishDEntryAccountOutput(
         login.confirmedExpiredAt,
       );
       await lockBrowserRelease(tx, scope, active);
-      const issue = await lockSources(tx, scope);
+      if (
+        portalExpired() ||
+        performance.now() >=
+          Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
+      )
+        throw new DataAccessError('authentication_required');
+      const issue = await lockSources(tx, scope).catch((error: unknown) => {
+        if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
+        throw error;
+      });
       return { publishBefore: login.publishBefore, issue };
     } catch (error) {
       if (isDenial(error)) confirmedDenial = error;
@@ -618,14 +634,16 @@ export async function publishDEntryAccountOutput(
   } catch (error) {
     // A disconnect can reject BEGIN before its callback returns. Use the
     // facts already established for this frame to decide its close reason.
-    if (confirmedDenial) throw confirmedDenial;
-    if (isDenial(error)) throw error;
+    if (confirmedDenial instanceof DEntryAccountBrowserRevoked)
+      throw confirmedDenial;
+    if (error instanceof DEntryAccountBrowserRevoked) throw error;
     if (
       portalExpired() ||
       performance.now() >=
         Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
     )
       throw new DataAccessError('authentication_required');
+    if (confirmedDenial) throw confirmedDenial;
     throw error;
   }
 }

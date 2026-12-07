@@ -130,6 +130,13 @@ export function bindBrowserReply(
   selection: {
     workspaceId?: string | null | undefined;
     accountId?: string | undefined;
+    renewing?: true;
+    navigation?:
+      | Pick<
+          NonNullable<DEntryAccountPublication['navigation']>,
+          'connectionId' | 'sequence'
+        >
+      | undefined;
   },
   directory?: AccountDirectory,
 ) {
@@ -145,7 +152,21 @@ export function bindBrowserReply(
     receipt.organizationId !== context.organizationId ||
     ((selection.workspaceId ?? context.workspaceId) &&
       receipt.workspaceId !== (selection.workspaceId ?? context.workspaceId)) ||
-    (selection.accountId && receipt.owner?.accountId !== selection.accountId)
+    (selection.renewing
+      ? !selection.accountId ||
+        receipt.renewedAccountId !== selection.accountId ||
+        receipt.owner !== undefined ||
+        receipt.navigation !== undefined ||
+        receipt.brandMedia !== undefined ||
+        receipt.sources.length > 0
+      : receipt.renewedAccountId !== undefined ||
+        (selection.accountId &&
+          receipt.owner?.accountId !== selection.accountId)) ||
+    (selection.navigation &&
+      (receipt.navigation?.accountId !== selection.accountId ||
+        receipt.navigation?.connectionId !==
+          selection.navigation.connectionId ||
+        receipt.navigation?.sequence !== selection.navigation.sequence))
   )
     throw new DataAccessError('authorization_denied');
   bindBrowserScope(request, input, {
@@ -181,12 +202,27 @@ function assertDirectoryIdentity(
     throw new DataAccessError('authorization_denied');
 }
 
-function renewedDocument(upstream: Response) {
+export async function renewedDocument(
+  request: Request,
+  upstream: Response,
+  input: Pick<BrowserRequest, 'context'>,
+  selection: { accountId: string; workspaceId?: string | null | undefined },
+) {
+  const value = await readDEntryWorkerJson(
+    upstream,
+    z.strictObject({ state: z.literal('renew') }).parse,
+  );
+  if (
+    !bindBrowserReply(request, upstream, input, {
+      ...selection,
+      renewing: true,
+    })
+  )
+    throw new DataAccessError('authorization_denied');
   return reply(
-    new Response(upstream.body, {
-      status: upstream.status,
+    Response.json(value, {
+      status: 409,
       headers: {
-        'content-type': 'application/json',
         'x-allrice-account-renew': '1',
       },
     }),
@@ -425,7 +461,8 @@ export async function controlAccountWorkbench(
           operation,
           fields,
         );
-        if (accountRenewal(upstream)) return renewedDocument(upstream);
+        if (accountRenewal(upstream))
+          return await renewedDocument(request, upstream, input, fields);
         const directory = await readDEntryWorkerJson(
           upstream,
           accountDirectorySchema.parse,
@@ -450,7 +487,11 @@ export async function controlAccountWorkbench(
           ...fields,
           portalExpiresAt,
         });
-        if (accountRenewal(upstream)) return renewedDocument(upstream);
+        if (accountRenewal(upstream))
+          return await renewedDocument(request, upstream, input, {
+            accountId: fields.accountId,
+            workspaceId: fields.selection.workspaceId,
+          });
         const receipt = await readDEntryWorkerJson(
           upstream,
           accountSelectReceiptSchema.parse,
@@ -472,6 +513,7 @@ export async function controlAccountWorkbench(
           {
             accountId: fields.accountId,
             workspaceId: fields.selection.workspaceId,
+            navigation: fields.navigation,
           },
           receipt.directory,
         );
@@ -488,6 +530,8 @@ export async function controlAccountWorkbench(
           operation,
           fields,
         );
+        if (operation === 'rpc' && accountRenewal(upstream))
+          return await renewedDocument(request, upstream, input, fields);
         bindBrowserReply(request, upstream, input, fields);
         return reply(
           new Response(upstream.body, {
@@ -497,8 +541,6 @@ export async function controlAccountWorkbench(
                 operation === 'rpc'
                   ? (upstream.headers.get('content-type') ?? 'application/json')
                   : 'application/javascript',
-              ...(operation === 'rpc' &&
-                accountRenewal(upstream) && { 'x-allrice-account-renew': '1' }),
             },
           }),
         );

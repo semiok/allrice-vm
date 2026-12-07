@@ -49,7 +49,7 @@ import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
 import { getRequestContext, sessionCookieName } from '../identity/session';
 import { browserAccountPublication } from './brand-media-portal';
-import { bindBrowserReply } from './account-workbench-http';
+import { bindBrowserReply, renewedDocument } from './account-workbench-http';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
   DEntryWorkerProblem,
@@ -391,14 +391,29 @@ async function bootstrapEmployeeBrandMedia(
       .enum(['403', '409'])
       .nullable()
       .parse(upstream.headers.get(accountPublicationStatusHeader));
-    if (upstream.ok || renewal) {
+    if (renewal) {
+      if (problem) throw new DataAccessError('authorization_denied');
+      const reply = await renewedDocument(
+        request,
+        upstream,
+        { context },
+        {
+          accountId: fields.accountId,
+          workspaceId: selection.workspaceId,
+        },
+      );
+      for (const [header, value] of Object.entries(workbenchFileHeaders))
+        reply.headers.set(header, value);
+      return reply;
+    }
+    if (upstream.ok) {
       const receipt = bindBrowserReply(
         request,
         upstream,
         { context },
         {
           workspaceId: selection.workspaceId,
-          ...(upstream.ok && { accountId: fields.accountId }),
+          accountId: fields.accountId,
         },
       );
       const view = receipt?.brandMedia;
@@ -414,20 +429,25 @@ async function bootstrapEmployeeBrandMedia(
       if (
         !injectedRelay &&
         (!receipt ||
-          (renewal
-            ? Boolean(view || navigation || problem)
-            : navigation?.accountId !== fields.accountId ||
-              navigation.connectionId !== fields.navigation.connectionId ||
-              navigation.sequence !== fields.navigation.sequence ||
-              (problem
-                ? Boolean(view)
-                : !view ||
-                  view.root.employeeInstanceId !==
-                    selection.employeeInstanceId ||
-                  (selection.threadId !== undefined &&
-                    view.root.threadId !== selection.threadId) ||
-                  view.calendar.month !== fields.calendar.month ||
-                  view.calendar.timezone !== fields.calendar.timezone)))
+          navigation?.accountId !== fields.accountId ||
+          navigation.connectionId !== fields.navigation.connectionId ||
+          navigation.sequence !== fields.navigation.sequence ||
+          (problem
+            ? Boolean(view) ||
+              !receipt.sources.some(
+                (source) =>
+                  source.employeeInstanceId === selection.employeeInstanceId &&
+                  source.threadId !== undefined &&
+                  source.nativeSessionId !== undefined &&
+                  (selection.threadId === undefined ||
+                    source.threadId === selection.threadId),
+              )
+            : !view ||
+              view.root.employeeInstanceId !== selection.employeeInstanceId ||
+              (selection.threadId !== undefined &&
+                view.root.threadId !== selection.threadId) ||
+              view.calendar.month !== fields.calendar.month ||
+              view.calendar.timezone !== fields.calendar.timezone))
       ) {
         await upstream.body?.cancel();
         throw new DataAccessError('authorization_denied');
@@ -438,7 +458,6 @@ async function bootstrapEmployeeBrandMedia(
       headers: {
         ...workbenchFileHeaders,
         'content-type': 'application/json',
-        ...(renewal && { 'x-allrice-account-renew': '1' }),
       },
     });
   } catch (error) {

@@ -29,6 +29,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountPublicationSchema,
+  DEntryAccountPublicationSourceDenied,
   publishDEntryAccountOutput,
 } from '@allrice/database';
 import { createPendingWork } from './pending-work.mjs';
@@ -659,6 +660,7 @@ export function createDEntryNativeGateway({
                   const denied =
                     error instanceof DataAccessError &&
                     !(error instanceof DEntryA2WriteFrozenError) &&
+                    !(error instanceof DEntryAccountPublicationSourceDenied) &&
                     (error.code === 'authorization_denied' ||
                       error.code === 'not_found');
                   const expired =

@@ -71,6 +71,7 @@ import {
   DEntryAccountHostFenceError,
   DEntryAccountHostLeaseBusy,
   DEntryAccountBrowserRevoked,
+  DEntryAccountPublicationSourceDenied,
   explainDEntryAccountBrowserDenial,
   observeAccountRead,
   publishDEntryAccountOutput,
@@ -369,7 +370,10 @@ export function accountCarrierLost(reason: unknown) {
 }
 
 class AccountDocumentRenewal extends Error {
-  constructor(readonly login: RequestContext) {
+  constructor(
+    readonly login: RequestContext,
+    readonly accountId: string,
+  ) {
     super('The account carrier needs renewal');
   }
 }
@@ -802,13 +806,20 @@ export function createDEntryAccountWorkbenchHandlers(
     if (!matchesLogin(document) || !document) throw denied();
     const lifetime = createLinkedAbortSignal([signal, document.revoked]);
     const active = lifetime.signal;
-    function explainAuthorityDenial(check: AbortSignal): Promise<never> {
+    function explainAuthorityDenial(
+      check: AbortSignal,
+      portal?: Pick<
+        DEntryAccountPublication,
+        'accountKind' | 'portalExpiresAt'
+      >,
+    ): Promise<never> {
       return explainBrowserDenial(
         {
           organizationId: document!.scope.organizationId,
           workspaceId: document!.scope.workspaceId,
           personId: document!.personId,
           loginSessionId: document!.loginSessionId,
+          ...portal,
         },
         token,
         check,
@@ -886,7 +897,7 @@ export function createDEntryAccountWorkbenchHandlers(
       login.actor.id !== facts.personId
     )
       throw denied();
-    throw new AccountDocumentRenewal(login);
+    throw new AccountDocumentRenewal(login, facts.scope.accountId);
   }
 
   async function handle(
@@ -914,6 +925,8 @@ export function createDEntryAccountWorkbenchHandlers(
     let statusBound = false;
     let statusAdmitted = false;
     let explainDocumentDenial: (() => Promise<never>) | undefined;
+    let publishRenewal:
+      ((renewal: AccountDocumentRenewal) => Promise<void>) | undefined;
     let assertRenewalIntent: (() => void) | undefined;
     function assertPortal() {
       assertPortalDeadline(portalExpiresAt);
@@ -963,6 +976,61 @@ export function createDEntryAccountWorkbenchHandlers(
         request.headers['x-allrice-workspace-id'],
       );
       const capture = publicationCapture.getStore()!;
+      async function publishProof(
+        proof: DEntryAccountPublication,
+        delivery: AbortSignal,
+        write: () => void,
+        bodySources?: DEntryAccountPublicationSource[],
+      ) {
+        const wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
+        await publishAccount(
+          bodySources
+            ? { ...proof, sources: [...proof.sources, ...bodySources] }
+            : proof,
+          token,
+          delivery,
+          () => {
+            if (response.destroyed || response.writableEnded)
+              throw accountWorkbenchClientDisconnected;
+            response.setHeader(accountPublicationHeader, wire);
+            write();
+          },
+        );
+      }
+      publishRenewal = async ({ login, accountId }) => {
+        const write = (assertLogin?: () => void): undefined => {
+          json(response, { state: 'renew' }, 409, () => {
+            if (response.destroyed) throw accountWorkbenchClientDisconnected;
+            assertPortal();
+            assertRenewalIntent?.();
+            assertLogin?.();
+            response.setHeader('x-allrice-account-renew', '1');
+          });
+        };
+        if (requestedPublication || capture.owner) {
+          const proof = {
+            ...browserPublication(
+              login,
+              undefined,
+              portalExpiresAt,
+              [],
+              undefined,
+              accountKind,
+            ),
+            renewedAccountId: accountId,
+          };
+          await publishProof(proof, bootstrapSignal, write);
+        } else if (
+          operation === 'brand-media-bootstrap' ||
+          assertRenewalIntent
+        ) {
+          await publishDEntryBrandMediaLoginReceipt(
+            login,
+            bootstrapSignal,
+            write,
+          );
+        } else write();
+      };
       async function publishBody(
         login: RequestContext,
         accountId: string | undefined,
@@ -991,20 +1059,7 @@ export function createDEntryAccountWorkbenchHandlers(
           ),
           ...(navigationProof && { navigation: navigationProof }),
         };
-        const wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
-        await publishAccount(
-          bodySources
-            ? { ...proof, sources: [...proof.sources, ...bodySources] }
-            : proof,
-          token,
-          delivery,
-          () => {
-            if (response.destroyed || response.writableEnded)
-              throw accountWorkbenchClientDisconnected;
-            response.setHeader(accountPublicationHeader, wire);
-            write();
-          },
-        );
+        await publishProof(proof, delivery, write, bodySources);
       }
       async function publishJson(
         login: RequestContext,
@@ -1015,6 +1070,7 @@ export function createDEntryAccountWorkbenchHandlers(
           status?: number;
           sources?: DEntryAccountPublicationSource[];
           bodySources?: DEntryAccountPublicationSource[];
+          navigation?: DEntryAccountPublication['navigation'];
           assertLive?: () => void;
         } = {},
       ) {
@@ -1029,6 +1085,7 @@ export function createDEntryAccountWorkbenchHandlers(
           },
           options.sources,
           options.bodySources,
+          options.navigation,
         );
       }
       const brandMedia =
@@ -1155,7 +1212,11 @@ export function createDEntryAccountWorkbenchHandlers(
           document.scope.workspaceId !== publicationWorkspace
         )
           throw denied();
-        explainDocumentDenial = () => admission.explainAuthorityDenial(signal);
+        explainDocumentDenial = () =>
+          admission.explainAuthorityDenial(signal, {
+            accountKind,
+            portalExpiresAt,
+          });
         if (!document.uploadAttachment) throw denied();
         const login = await current(active, { recordActivity: true });
         active.addEventListener('abort', cancelBody, { once: true });
@@ -1432,7 +1493,8 @@ export function createDEntryAccountWorkbenchHandlers(
         !requestedWorkspace ||
         requestedWorkspace === document.scope.workspaceId
       )
-        explainDocumentDenial = () => explainAuthorityDenial(signal);
+        explainDocumentDenial = () =>
+          explainAuthorityDenial(signal, { accountKind, portalExpiresAt });
       if (renewable) loss = { revoked: document.revoked, renew };
       const authorize = (checking: AbortSignal) =>
         current(checking, observedNavigation ? { observe: true } : undefined);
@@ -1631,6 +1693,15 @@ export function createDEntryAccountWorkbenchHandlers(
           const problem = brandMediaFailure(error, login.requestId, true);
           if (requestedPublication || capture.owner) {
             if (!intent?.proof) throw denied();
+            const source = capture.sources.find(
+              (source) =>
+                source.employeeInstanceId === selection.employeeInstanceId &&
+                source.nativeSessionId !== undefined &&
+                source.threadId !== undefined &&
+                (selection.threadId === undefined ||
+                  source.threadId === selection.threadId),
+            );
+            if (!source) throw denied();
             await publishBody(
               login,
               accountId,
@@ -1643,7 +1714,7 @@ export function createDEntryAccountWorkbenchHandlers(
                 );
                 json(response, problem.value);
               },
-              [],
+              [source],
               undefined,
               intent.proof,
             );
@@ -1673,6 +1744,12 @@ export function createDEntryAccountWorkbenchHandlers(
         if (input.selection.workspaceId !== document.scope.workspaceId)
           throw denied();
         const focus = bindNavigation();
+        if (
+          navigation &&
+          !intent?.proof &&
+          (requestedPublication || capture.owner)
+        )
+          throw denied();
         await document.select(
           login,
           input,
@@ -1700,6 +1777,7 @@ export function createDEntryAccountWorkbenchHandlers(
               {
                 sources: [],
                 bodySources: accountDirectoryPublicationSources(selected),
+                navigation: intent?.proof,
                 assertLive: () => {
                   if (response.destroyed)
                     throw accountWorkbenchClientDisconnected;
@@ -1916,17 +1994,53 @@ export function createDEntryAccountWorkbenchHandlers(
         failure = await explainDocumentDenial().catch(
           (cause: unknown) => cause,
         );
+      else if (
+        explainDocumentDenial &&
+        operation === 'brand-media-bootstrap' &&
+        (requestedPublication || publicationCapture.getStore()?.owner) &&
+        failure instanceof DataAccessError &&
+        (failure.code === 'authorization_denied' ||
+          failure.code === 'not_found') &&
+        !(failure instanceof DEntryAccountBrowserRevoked) &&
+        !(failure instanceof DEntryAccountPublicationSourceDenied)
+      ) {
+        const cause = await explainDocumentDenial().catch(
+          (error: unknown) => error,
+        );
+        if (
+          cause instanceof DEntryAccountBrowserRevoked ||
+          (cause instanceof DataAccessError &&
+            cause.code === 'authentication_required')
+        )
+          failure = cause;
+      }
+      let documentBound = explainDocumentDenial !== undefined;
+      if (
+        failure instanceof AccountDocumentRenewal &&
+        publishRenewal &&
+        !response.destroyed &&
+        !response.headersSent
+      ) {
+        documentBound = true;
+        try {
+          await publishRenewal(failure);
+          return true;
+        } catch (reason) {
+          failure = reason;
+        }
+      }
       const documentRevoked =
-        explainDocumentDenial !== undefined &&
-        failure instanceof DEntryAccountBrowserRevoked;
+        documentBound && failure instanceof DEntryAccountBrowserRevoked;
       const statusDenied =
-        statusBound &&
-        (failure instanceof DEntryAccountBrowserRevoked ||
-          (failure instanceof IdentityError &&
+        operation === 'status' &&
+        (documentRevoked ||
+          (statusBound &&
+            failure instanceof IdentityError &&
             failure.code === 'tenant_context_invalid') ||
           (statusAdmitted &&
             failure instanceof DataAccessError &&
             !(failure instanceof DEntryA2WriteFrozenError) &&
+            !(failure instanceof DEntryAccountPublicationSourceDenied) &&
             (failure.code === 'authorization_denied' ||
               failure.code === 'not_found')));
       if (!statusDenied && !documentRevoked) {
@@ -1936,58 +2050,16 @@ export function createDEntryAccountWorkbenchHandlers(
           failure = cause;
         }
       }
-      if (
-        failure instanceof AccountDocumentRenewal &&
-        !response.destroyed &&
-        !response.headersSent
-      ) {
-        try {
-          const renewal = failure;
-          const brandMediaReceipt =
-            operation === 'brand-media-bootstrap' &&
-            (requestedPublication || publicationCapture.getStore()?.owner)
-              ? Buffer.from(
-                  JSON.stringify(
-                    browserPublication(
-                      renewal.login,
-                      undefined,
-                      portalExpiresAt,
-                      [],
-                    ),
-                  ),
-                ).toString('base64url')
-              : undefined;
-          const publish = (assertLogin?: () => void): undefined => {
-            json(response, { state: 'renew' }, 409, () => {
-              if (response.destroyed) throw accountWorkbenchClientDisconnected;
-              assertPortal();
-              assertRenewalIntent?.();
-              assertLogin?.();
-              if (brandMediaReceipt)
-                response.setHeader(accountPublicationHeader, brandMediaReceipt);
-              response.setHeader('x-allrice-account-renew', '1');
-            });
-          };
-          if (operation === 'brand-media-bootstrap' || assertRenewalIntent)
-            await publishDEntryBrandMediaLoginReceipt(
-              renewal.login,
-              bootstrapSignal,
-              publish,
-            );
-          else publish();
-          return true;
-        } catch (reason) {
-          failure = reason;
-        }
-      }
       if (!response.headersSent) {
         response.removeHeader(accountPublicationHeader);
         response.removeHeader(accountPublicationStatusHeader);
         response.removeHeader(accountInjectedRelayHeader);
+        response.removeHeader('x-allrice-account-renew');
       }
       if (
-        (teamRead || statusBound) &&
-        failure instanceof DEntryA2WriteFrozenError
+        ((teamRead || statusBound) &&
+          failure instanceof DEntryA2WriteFrozenError) ||
+        (statusBound && failure instanceof DEntryAccountPublicationSourceDenied)
       )
         failure = unavailable();
       const documentDenied = statusDenied
@@ -2021,10 +2093,17 @@ export function createDEntryAccountWorkbenchHandlers(
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === prefix + 'mux';
 
+  function muxFailureStatus(error: unknown) {
+    return error instanceof DEntryA2WriteFrozenError ||
+      error instanceof DEntryAccountPublicationSourceDenied
+      ? 503
+      : dEntryHttpProblem(error).status;
+  }
+
   function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
     if (peer.readyState !== WebSocket.OPEN) return;
     const revokedStatus = revoked?.aborted
-      ? dEntryHttpProblem(revoked.reason).status
+      ? muxFailureStatus(revoked.reason)
       : undefined;
     if (status === 404 || revokedStatus === 404) {
       peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
@@ -2161,7 +2240,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const onRevoke = () =>
         closePeer(
           ws,
-          dEntryHttpProblem(admitted.revoked.reason).status,
+          muxFailureStatus(admitted.revoked.reason),
           admitted.revoked,
         );
       const onStop = () => ws.terminate();
@@ -2180,7 +2259,7 @@ export function createDEntryAccountWorkbenchHandlers(
           return login;
         } catch (error) {
           if (!caller.aborted && !active.aborted) {
-            closePeer(ws, dEntryHttpProblem(error).status, admitted.revoked);
+            closePeer(ws, muxFailureStatus(error), admitted.revoked);
             stop.abort(error);
           }
           throw error;
@@ -2362,11 +2441,7 @@ export function createDEntryAccountWorkbenchHandlers(
           // A rejected or uncertain send terminates this delivery. Do not
           // silently drop a terminal or retry a frame with a new proof.
           if (!delivery.aborted && ws.readyState === WebSocket.OPEN) {
-            const status =
-              error instanceof DEntryA2WriteFrozenError
-                ? 503
-                : dEntryHttpProblem(error).status;
-            closePeer(ws, status, admitted.revoked);
+            closePeer(ws, muxFailureStatus(error), admitted.revoked);
             stop.abort(error);
           }
           throw error;
@@ -2391,11 +2466,7 @@ export function createDEntryAccountWorkbenchHandlers(
                   .catch((cause: unknown) => cause)
               : error;
             if (!active.aborted && ws.readyState === WebSocket.OPEN) {
-              closePeer(
-                ws,
-                dEntryHttpProblem(failure).status,
-                admitted.revoked,
-              );
+              closePeer(ws, muxFailureStatus(failure), admitted.revoked);
               stop.abort(failure);
             }
             throw failure;
@@ -2496,7 +2567,7 @@ export function createDEntryAccountWorkbenchHandlers(
               status +
               ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
           );
-      } else closePeer(peer, status, document?.revoked);
+      } else closePeer(peer, muxFailureStatus(error), document?.revoked);
     } finally {
       // An in-flight select can still observe this peer after mux exits.
       stop.abort();
