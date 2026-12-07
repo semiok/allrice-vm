@@ -1,8 +1,11 @@
 import { PersonVmError } from '@allrice/person-vm';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { promptModelMatches } from '../account-capabilities/model-wire.js';
-import { accountInboxFailureDiagnostic } from './tasks.js';
+import {
+  accountInboxFailureDiagnostic,
+  joinAccountModelSync,
+} from './tasks.js';
 
 const selected = {
   provider: 'openai-codex' as const,
@@ -29,6 +32,63 @@ it('skips the model write only when both live choices agree', () => {
     promptModelMatches(view({ ...selected, model: 'old' }), selected),
   ).toBe(false);
   expect(promptModelMatches(undefined, selected)).toBe(false);
+});
+
+it('waits for the original Guest exit when a model write loses its ACK', async () => {
+  const operation = { id: 'operation', scopeId: 'claim', requestId: 'request' };
+  const lost = new PersonVmError('PROVIDER_FAILED');
+  const retiring = Promise.withResolvers<void>();
+  const exited = Promise.withResolvers<void>();
+  const send = vi.fn(async (beforeSend: () => void) => {
+    beforeSend();
+    throw lost;
+  });
+  const result = joinAccountModelSync(operation, send, () => {
+    retiring.resolve();
+    return exited.promise;
+  });
+  const settled = vi.fn();
+  const completion = result.then(settled);
+  await retiring.promise;
+  expect(settled).not.toHaveBeenCalled();
+  exited.resolve();
+  await completion;
+  expect(settled).toHaveBeenCalledWith({
+    ok: false,
+    joined: true,
+    error: lost,
+  });
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('retains the model write fence when a queued Guest command cannot join', async () => {
+  const operation = { id: 'operation', scopeId: 'claim', requestId: 'request' };
+  const joinError = Error('physical exit unconfirmed');
+  const timeout = new DOMException('control deadline', 'TimeoutError');
+  const stopped = vi.fn().mockRejectedValue(joinError);
+  await expect(
+    joinAccountModelSync(
+      operation,
+      async (beforeSend) => {
+        beforeSend();
+        throw timeout;
+      },
+      stopped,
+    ),
+  ).resolves.toEqual({ ok: false, joined: false, error: timeout, joinError });
+  expect(stopped).toHaveBeenCalledOnce();
+
+  stopped.mockClear();
+  await expect(
+    joinAccountModelSync(
+      operation,
+      async () => {
+        throw timeout;
+      },
+      stopped,
+    ),
+  ).resolves.toEqual({ ok: false, joined: true, error: timeout });
+  expect(stopped).not.toHaveBeenCalled();
 });
 
 it('retains nested native offer and cancellation codes without logging reply data', () => {

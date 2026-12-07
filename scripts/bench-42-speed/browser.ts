@@ -350,6 +350,7 @@ type Attempt = {
   errorAtMonoMs?: number;
   requestFailure?: string;
   promptFollows?: FollowBinding[];
+  adoptedFollow?: FollowBinding & { requestKey: string };
   followedEvents: Map<number, NativeEvent>;
   assistant: boolean;
   schedule?: {
@@ -509,7 +510,16 @@ function watchWire(
           const turn = data.turn ?? stream.started;
           if (!Number.isSafeInteger(turn))
             recordAttemptError(run, 'unbound-native-turn');
-          else run.turn = turn;
+          else if (run.turn !== undefined && run.turn !== turn)
+            recordAttemptError(run, 'native-follow-replay-mismatch');
+          else {
+            run.turn = turn;
+            run.adoptedFollow ??= {
+              peerKey: socket.peerKey,
+              streamKey: traceKey(frame.streamId),
+              requestKey: traceKey(run.requestId),
+            };
+          }
         }
         if (run.turn === undefined || data.turn !== run.turn) continue;
         const observed = observeNativeFollowEvent(run.followedEvents, event);
@@ -697,6 +707,8 @@ function watchWire(
         follows: activeFollows(session),
         promptFollows:
           active?.session === session ? active.promptFollows : undefined,
+        adoptedFollow:
+          active?.session === session ? active.adoptedFollow : undefined,
         closed: wireClosures
           .filter((entry) => entry.session === session)
           .map(({ closeCode, atMonoMs, peerKey, streamKeys }) => ({
@@ -1292,15 +1304,25 @@ export async function openLane(
                       event.target instanceof Element
                         ? event.target.closest('button')
                         : null;
-                    if (!event.isTrusted || !target) return;
+                    if (!event.isTrusted || !target || window.__bench42Action)
+                      return;
+                    if (
+                      target
+                        .closest('[data-conversation-session]')
+                        ?.getAttribute('data-conversation-session') !==
+                      config.session
+                    )
+                      return;
+                    if (
+                      target !== button &&
+                      target.getAttribute('aria-label') !== '发送消息' &&
+                      target.textContent?.trim() !== '发送消息'
+                    )
+                      return;
                     window.__bench42Action = {
                       atEpochMs: performance.timeOrigin + performance.now(),
                       sameNode: target === trial,
-                      inRoot:
-                        target
-                          .closest('[data-conversation-session]')
-                          ?.getAttribute('data-conversation-session') ===
-                        config.session,
+                      inRoot: true,
                     };
                   },
                   { capture: true, signal: listener.signal },

@@ -134,10 +134,14 @@ it('nails each planned step to one native occurrence, recipient, and first write
     const nativeCallKey = String(20 + index).repeat(12);
     const referenceAttemptKey = String(30 + index).repeat(12);
     const referenceRequestKey = String(40 + index).repeat(12);
+    const nativeAttemptKey = String(50 + index).repeat(12);
+    const handleKey = String(60 + index).repeat(12);
     const worker = {
       ...identity,
       referenceKey,
       nativeCallKey,
+      nativeAttemptKey,
+      handleKey,
       referenceAttemptKey,
       workerPid: 1,
       atMonoMs: 10 + index,
@@ -172,6 +176,12 @@ it('nails each planned step to one native occurrence, recipient, and first write
           modelProtocol: 'managed' as const,
         },
         { ...worker, stage: 'worker.stream_fetch' },
+        { ...worker, stage: 'worker.managed_arrived' },
+        ...['consume', 'redeem', 'reserve'].map((phase) => ({
+          ...worker,
+          stage: 'worker.managed_checkpoint',
+          phase,
+        })),
       ],
       write: {
         engine: 'allrice' as const,
@@ -212,6 +222,43 @@ it('nails each planned step to one native occurrence, recipient, and first write
       { ...second.adoption, turnKey: 'f'.repeat(24) },
       second.guest[1]!,
     ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((row) => ({
+        ...row,
+        nativeAttemptKey: first.events[0]!.nativeAttemptKey,
+      })),
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((row) => ({
+        ...row,
+        handleKey: first.events[0]!.handleKey,
+      })),
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      ...events,
+      {
+        stage: 'worker.managed_arrived',
+        workerPid: 1,
+        atMonoMs: 20,
+        referenceAttemptKey: 'e'.repeat(24),
+      },
+    ]),
+  ).toMatchObject({ orphaned: true, ok: false });
+  expect(
+    verify(
+      guest,
+      events.filter((row) => !('phase' in row) || row.phase !== 'reserve'),
+    ).ok,
   ).toBe(false);
   expect(
     verify(guest, [
@@ -282,24 +329,27 @@ it('uses the exact browser stream to time terminals received in a follow snapsho
     { claimKey: firstClaim, streamKey, atMonoMs: 26 },
     { claimKey: otherClaim, streamKey: '2'.repeat(24), atMonoMs: 25 },
   ];
-  const deliveries = publicationBreakdown(
-    [sample],
-    guest,
-    claims.map((claim) => ({
+  const worker = claims.flatMap((claim) =>
+    ['claimed', 'pg-handoff'].map((phase) => ({
       ...claim,
       stage: 'worker.follow_frame',
-      phase: 'claimed',
+      phase,
+      atMonoMs: claim.atMonoMs - 2,
       frameKey,
       workerPid: 1,
     })),
-    claims.map(({ claimKey, atMonoMs }) => ({
-      stage: 'web.follow_frame',
-      phase: 'pg-handoff',
-      claimKey,
-      atMonoMs,
-      webPid: 2,
-    })),
   );
+  const web = claims.map(
+    ({ claimKey, atMonoMs }) =>
+      ({
+        stage: 'web.follow_frame',
+        phase: 'pg-handoff',
+        claimKey,
+        atMonoMs,
+        webPid: 2,
+      }) as const,
+  );
+  const deliveries = publicationBreakdown([sample], guest, worker, web);
   expect(deliveries).toMatchObject([
     {
       frameKey,
@@ -310,6 +360,21 @@ it('uses the exact browser stream to time terminals received in a follow snapsho
     },
     { frameKey, requestKey: undefined, webToNativeTerminalMs: undefined },
   ]);
+  const withoutWorkerHandoff = worker.filter(
+    (mark) => mark.phase === 'claimed',
+  );
+  expect(
+    publicationBreakdown([sample], guest, withoutWorkerHandoff, web),
+  ).toMatchObject([
+    { requestKey: undefined, webToNativeTerminalMs: undefined },
+    { requestKey: undefined, webToNativeTerminalMs: undefined },
+  ]);
+  expect(
+    publicationBreakdown([sample], guest, worker, [...web, web[0]!])[0],
+  ).toMatchObject({
+    requestKey: undefined,
+    webToNativeTerminalMs: undefined,
+  });
 });
 
 it('observes Guest prompt assembly before the preStep waterfall on both legs', async () => {
@@ -535,11 +600,17 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       }
       if (path.endsWith('/managed-stream.js')) {
         expect(loaded.source).toContain('.streamAdmission(request, signal,');
-        expect(loaded.source).toContain('.issueManaged(request);');
+        expect(loaded.source).toContain('.issueManaged(request, handle);');
+        expect(loaded.source).toContain(
+          '.managedCheckpoint(actual, "consume",',
+        );
       }
       if (path.endsWith('/native-model-turn/execution.js')) {
         expect(loaded.source).toContain(
           '.withinReference(request, () => run(signal, resolve))',
+        );
+        expect(loaded.source).toContain(
+          '.managedCheckpoint(request, "reserve",',
         );
       }
     });
@@ -682,7 +753,7 @@ const call = {
   vm,
   context: { actor: { type: 'user', id: vm.personId }, organizationId: vm.organizationId, memberships: [], requestId: 'request' },
   execution: {},
-  native: { callId: 'call', sessionId: 'session' },
+  native: { callId: 'call', sessionId: 'session', attemptId: 'native-attempt' },
 };
 const carrier = registry.openCarrier({
   host: { ...vm, generation: randomUUID() }, jobId: 'job', adapterId: 'b'.repeat(64), carrier: randomUUID(),
@@ -718,7 +789,7 @@ const service = createModelStreamService({
   resolveManaged: (request, vm, active) => registry.resolve(request, vm, active, (selection) =>
     trace.withinReference(request, async () => {
       trace.select(selection.sessionId, selection.recipient);
-      trace.bind(call.native.callId, call.context.requestId);
+      trace.bind(call.native, call.context.requestId);
       return { call, lifetime: signal, prepare: async () => {}, close() {} };
     })),
   redeemManaged: async () => {},
@@ -727,6 +798,7 @@ const service = createModelStreamService({
 const posts = [];
 const server = createServer(async (request, response) => {
   try {
+    trace.referenceEnter(request);
     posts.push(request.method + ' ' + request.url);
     assert.equal(request.headers.authorization, 'Bearer fixture');
     const resolved = await service.resolve(request, call.vm, signal);
@@ -790,6 +862,30 @@ process.exit(0);
           readFileSync(join(root, 'worker-trace.jsonl'), 'utf8').split('\n'),
         );
         expect(worker.invalid).toBe(false);
+        const issued = worker.events.find(
+          (row) => row.stage === 'worker.reference_issued',
+        );
+        expect(issued).toMatchObject({
+          modelProtocol: 'managed',
+          nativeAttemptKey: expect.stringMatching(/^[a-f0-9]{24}$/u),
+          handleKey: expect.stringMatching(/^[a-f0-9]{24}$/u),
+        });
+        expect(
+          worker.events.filter((row) => row.stage === 'worker.managed_arrived'),
+        ).toMatchObject([
+          {
+            referenceAttemptKey: issued?.referenceAttemptKey,
+            referenceKey: issued?.referenceKey,
+          },
+        ]);
+        expect(
+          worker.events.filter(
+            (row) => row.stage === 'worker.managed_checkpoint',
+          ),
+        ).toMatchObject([
+          { phase: 'consume', handleKey: issued?.handleKey },
+          { phase: 'redeem', handleKey: issued?.handleKey },
+        ]);
         const guest = guestEvents(readFileSync(guestPath, 'utf8'));
         expect(guest.map(({ stage }) => stage)).toEqual([
           'guest.stream_fetch',

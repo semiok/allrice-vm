@@ -164,6 +164,7 @@
       active = {
         button,
         root,
+        session: config.session,
         expected: clean(config.expected),
         schedule: config.schedule,
         schedulePaint: new Map(),
@@ -208,13 +209,21 @@
     'click',
     (event) => {
       const run = active;
+      if (!run || !event.isTrusted || run.started !== undefined) return;
+      const root = rootFor(run.session);
+      const button = event
+        .composedPath()
+        .find(
+          (node) => node instanceof HTMLElement && node.tagName === 'BUTTON',
+        );
+      if (!button || !root?.contains(button)) return;
       if (
-        !run ||
-        !event.isTrusted ||
-        run.started !== undefined ||
-        !event.composedPath().includes(run.button)
+        button !== run.button &&
+        button.getAttribute('aria-label') !== '发送消息' &&
+        button.textContent?.trim() !== '发送消息'
       )
         return;
+      run.root = root;
       run.started = performance.now();
       run.foreground = document.visibilityState === 'visible';
       requestAnimationFrame(() => sample(run));

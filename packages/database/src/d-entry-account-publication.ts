@@ -143,6 +143,12 @@ function deny(): never {
   throw new DataAccessError('authorization_denied');
 }
 
+export class DEntryAccountPublicationStale extends Error {
+  constructor() {
+    super('D_ENTRY_PUBLICATION_PICKER_CHANGED');
+  }
+}
+
 /** Record the session-change source before the owner can read native data.
  * Row versions distinguish a source that was changed and then set back to
  * the same values while the owner was running. The owner still authorizes
@@ -365,6 +371,7 @@ async function lockSources(
     })
   )
     return deny();
+  let stalePicker = false;
   for (const source of roots) {
     const target = {
       organizationId,
@@ -378,7 +385,7 @@ async function lockSources(
       await lockDEntryAccountModelSelection(tx, source);
       const selection = await readDEntryAccountModelSelection(target, tx, true);
       if ((selection?.revision ?? null) !== source.modelSelectionRevision)
-        return deny();
+        stalePicker = true;
     }
     if (!source.modelRoutes?.length) continue;
     // The actual model policies can change without editing the picker.
@@ -402,6 +409,7 @@ async function lockSources(
       )
         return deny();
   }
+  return stalePicker;
 }
 
 /** The callback enqueues bytes synchronously. Waiting for a socket or a
@@ -440,15 +448,19 @@ export async function publishDEntryAccountOutput(
       )
     )
       return deny();
-    await lockSources(tx, scope);
-    return login;
+    const stalePicker = await lockSources(tx, scope);
+    return { login, stalePicker };
   }
 
-  function write(login: number) {
+  function write({
+    login,
+    stalePicker,
+  }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
     const now = performance.now();
     if (now >= portal) return deny();
     if (now >= login) throw new DataAccessError('authentication_required');
+    if (stalePicker) throw new DEntryAccountPublicationStale();
     enqueue();
   }
 
@@ -462,7 +474,10 @@ export async function publishDEntryAccountOutput(
       root.personId !== personId
     )
       return deny();
-    let login = -Infinity;
+    let authority: Awaited<ReturnType<typeof authorize>> = {
+      login: -Infinity,
+      stalePicker: false,
+    };
     await publishDEntryBrandMediaBootstrap(
       {
         organizationId,
@@ -478,7 +493,7 @@ export async function publishDEntryAccountOutput(
       signal,
       async (tx) => {
         await assertDEntryBrandMediaCutoverAdmission(tx);
-        login = await authorize(tx, signal);
+        authority = await authorize(tx, signal);
       },
       (view, assertFresh) => {
         const body = JSON.stringify(
@@ -486,7 +501,7 @@ export async function publishDEntryAccountOutput(
         );
         if (dEntryAccountPublicationDigest(body) !== digest) return deny();
         assertFresh();
-        write(login);
+        write(authority);
         return undefined;
       },
       sql,
@@ -498,8 +513,8 @@ export async function publishDEntryAccountOutput(
     sql,
     signal,
     async (tx, publication) => {
-      const login = await authorize(tx, publication.signal);
-      publication.publish(() => write(login));
+      const authority = await authorize(tx, publication.signal);
+      publication.publish(() => write(authority));
     },
   );
 }

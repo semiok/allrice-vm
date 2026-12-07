@@ -1896,12 +1896,6 @@ export function createDEntryAccountWorkbenchHandlers(
       revoked.reason instanceof DEntryNativeHostReplaced
     ) {
       peer.close(1012);
-    } else if (
-      status < 500 ||
-      (revokedStatus !== undefined && revokedStatus < 500)
-    ) {
-      peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
-      peer.close(4403);
     } else peer.close(1011);
   }
 

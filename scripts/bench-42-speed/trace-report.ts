@@ -27,6 +27,8 @@ export type WorkerEvent = {
   nativeCallKey?: string;
   referenceKey?: string;
   referenceAttemptKey?: string;
+  nativeAttemptKey?: string;
+  handleKey?: string;
   referenceRequestKey?: string;
   modelProtocol?: 'managed';
   wire?: string;
@@ -746,24 +748,30 @@ export function publicationBreakdown(
           };
           return (frame.terminalCursors ?? [frame.cursor]).map((cursor) => {
             const sessionCursor = frame.sessionKey + ':' + cursor;
-            const sample = one(
-              bySessionCursor(sessionCursor),
-              ({ browser }) =>
-                browser?.nativeTerminalStreamKey === undefined ||
-                browser.nativeTerminalStreamKey === streamKey,
-            );
+            const sample =
+              streamKey &&
+              one(
+                bySessionCursor(sessionCursor),
+                ({ browser }) => browser?.nativeTerminalStreamKey === streamKey,
+              );
             const append = one(byAppend(sessionCursor), () => true);
-            const webToNativeTerminalMs = orderedDifference(
-              webAt('pg-handoff'),
-              sample?.browser?.nativeTerminalMonoMs,
-            );
+            const workerHandoff = workerAt('pg-handoff');
+            const webHandoff = webAt('pg-handoff');
+            const webToNativeTerminalMs =
+              sample &&
+              orderedDifference(workerHandoff, webHandoff) !== undefined
+                ? orderedDifference(
+                    webHandoff,
+                    sample.browser?.nativeTerminalMonoMs,
+                  )
+                : undefined;
             return {
               ...delivery,
               cursor,
               requestKey:
-                webToNativeTerminalMs === undefined
+                !sample || webToNativeTerminalMs === undefined
                   ? undefined
-                  : sample?.requestKey,
+                  : sample.requestKey,
               appendToOfferMs: orderedDifference(
                 append?.atGuestMonoMs,
                 frame.atGuestMonoMs,
@@ -862,6 +870,14 @@ export function managedLegEvidence(
     worker.filter((row) => row.stage === 'worker.reference_selected'),
     (row) => row.referenceAttemptKey,
   );
+  const arrivals = index(
+    worker.filter((row) => row.stage === 'worker.managed_arrived'),
+    (row) => row.referenceAttemptKey,
+  );
+  const checkpoints = index(
+    worker.filter((row) => row.stage === 'worker.managed_checkpoint'),
+    (row) => row.referenceAttemptKey,
+  );
   return guest
     .filter((row) => row.stage === 'guest.managed_adoption')
     .map((row) => {
@@ -885,6 +901,8 @@ export function managedLegEvidence(
           call.sessionKey === row.sessionKey &&
           call.referenceAttemptKey !== undefined &&
           call.referenceAttemptKey === bound[0]?.referenceAttemptKey &&
+          call.nativeAttemptKey !== undefined &&
+          call.nativeAttemptKey === bound[0]?.nativeAttemptKey &&
           call.referenceKey === row.referenceKey &&
           call.workerPid === bound[0]?.workerPid,
       );
@@ -898,12 +916,40 @@ export function managedLegEvidence(
           call.sessionKey === row.sessionKey &&
           call.workerPid === bound[0]?.workerPid,
       );
+      const nativeAttemptKey = nativeBound[0]?.nativeAttemptKey;
+      const handleKey = bound[0]?.handleKey;
+      const marks = checkpoints(referenceAttemptKey).filter(
+        (mark) =>
+          mark.workerPid === bound[0]?.workerPid &&
+          mark.nativeCallKey === nativeCallKey &&
+          mark.nativeAttemptKey === nativeAttemptKey &&
+          mark.handleKey === handleKey &&
+          mark.referenceKey === row.referenceKey &&
+          mark.requestKey === row.requestKey &&
+          mark.sessionKey === row.sessionKey,
+      );
+      const arrival = one(
+        arrivals(referenceAttemptKey),
+        (mark) =>
+          mark.workerPid === bound[0]?.workerPid &&
+          mark.referenceKey === row.referenceKey,
+      );
       return {
         ...row,
         staged: ack.length,
         managed: bound.length,
         nativeBound: nativeBound.length,
         nativeCallKey,
+        nativeAttemptKey,
+        handleKey,
+        arrival: arrival !== undefined,
+        joined:
+          marks.length === 3 &&
+          new Set(marks.map((mark) => mark.phase)).size === 3 &&
+          marks.every(
+            ({ phase }) =>
+              phase === 'reserve' || phase === 'redeem' || phase === 'consume',
+          ),
         referenceAttemptKey,
         recipientKey:
           selected.length === 1 ? selected[0]?.referenceRequestKey : undefined,
@@ -946,6 +992,8 @@ export function verifyManagedLegs(
   const claimedCalls = new Set<string>();
   const claimedReferences = new Set<string>();
   const claimedAttempts = new Set<string>();
+  const claimedNativeAttempts = new Set<string>();
+  const claimedHandles = new Set<string>();
   const claimedRecipients = new Set<string>();
   const failures: string[] = [];
   let verified = 0;
@@ -981,15 +1029,21 @@ export function verifyManagedLegs(
       if (
         !leg?.nativeCallKey ||
         !leg.referenceAttemptKey ||
+        !leg.nativeAttemptKey ||
+        !leg.handleKey ||
         !leg.recipientKey ||
         repeated ||
         leg.staged !== 1 ||
         leg.managed !== 1 ||
         leg.nativeBound !== 1 ||
+        !leg.arrival ||
+        !leg.joined ||
         leg.firstWrites !== 1 ||
         claimedCalls.has(leg.nativeCallKey) ||
         claimedReferences.has(leg.referenceKey) ||
         claimedAttempts.has(leg.referenceAttemptKey) ||
+        claimedNativeAttempts.has(leg.nativeAttemptKey) ||
+        claimedHandles.has(leg.handleKey) ||
         claimedRecipients.has(leg.recipientKey) ||
         bodies.filter((event) => event.nativeCallKey === leg.nativeCallKey)
           .length !== 1 ||
@@ -997,7 +1051,10 @@ export function verifyManagedLegs(
         workerFetch(leg.referenceKey).filter(
           (event) =>
             event.sessionKey === sample.sessionKey &&
-            event.nativeCallKey === leg.nativeCallKey,
+            event.nativeCallKey === leg.nativeCallKey &&
+            event.nativeAttemptKey === leg.nativeAttemptKey &&
+            event.handleKey === leg.handleKey &&
+            event.referenceAttemptKey === leg.referenceAttemptKey,
         ).length !== 1
       ) {
         failures.push(trace);
@@ -1006,6 +1063,8 @@ export function verifyManagedLegs(
       claimedCalls.add(leg.nativeCallKey);
       claimedReferences.add(leg.referenceKey);
       claimedAttempts.add(leg.referenceAttemptKey);
+      claimedNativeAttempts.add(leg.nativeAttemptKey);
+      claimedHandles.add(leg.handleKey);
       claimedRecipients.add(leg.recipientKey);
       verified++;
     }
@@ -1032,7 +1091,12 @@ export function verifyManagedLegs(
     legs.length !== verified ||
     writes.length !== verified ||
     nativeBinds.length !== verified ||
-    issued.length !== verified;
+    issued.length !== verified ||
+    worker.filter((event) => event.stage === 'worker.managed_arrived')
+      .length !== verified ||
+    worker.filter((event) => event.stage === 'worker.managed_checkpoint')
+      .length !==
+      3 * verified;
   return {
     expected,
     verified,

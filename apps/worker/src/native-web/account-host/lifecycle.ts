@@ -273,8 +273,8 @@ export function createAccountHostLifecycle(
           ? accountTurnPreparationV2
           : accountTurnPreparationCapability);
       entry.goalAvailable = goalAvailable;
-      entry.modelSyncLive = z
-        .object({ modelSyncLive: z.literal(true) })
+      entry.modelSyncV2 = z
+        .object({ modelSync: z.literal('a2-join-v2') })
         .safeParse(evidence).success;
       entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
     } catch (error) {

@@ -540,8 +540,15 @@ function executionSource(source) {
       bind,
       bind +
         use +
-        '.bind(call.native.callId, accountAdmission?.requestId ?? scope.requestId);',
+        '.bind(call.native, accountAdmission?.requestId ?? scope.requestId);',
       'reference-call-binding',
+    ],
+    [
+      'await host.reserveNativeModelCall(call);',
+      'await host.reserveNativeModelCall(call);\nif (managed) ' +
+        use +
+        '.managedCheckpoint(request, "reserve", call.native);',
+      'managed-reserve',
     ],
     [
       egress,
@@ -630,6 +637,8 @@ function streamAdmissionSource(source) {
   const dispatch = 'async dispatch(response, active) {';
   const redeem = 'await input.redeemManaged(call, active);';
   const issue = 'handles.set(handle, { request, signal, stream, expires });';
+  const consume =
+    'return { prepare: owned.stream.prepare, wake: owned.stream.wake };';
   const end = /managed\?\.close\(\);\s+throw error;\s+\}\s+(?=\},\s+\};)/u.exec(
     source,
   )?.[0];
@@ -656,13 +665,22 @@ function streamAdmissionSource(source) {
       redeem,
       'await ' +
         use +
-        '.withinReference(request, () => input.redeemManaged(call, active));',
+        '.withinReference(request, () => input.redeemManaged(call, active));\n' +
+        use +
+        '.managedCheckpoint(request, "redeem", call.native);',
       'stream-redeem',
     ],
     [
       issue,
-      issue + '\n' + use + '.issueManaged(request);',
+      issue + '\n' + use + '.issueManaged(request, handle);',
       'stream-managed-issue',
+    ],
+    [
+      consume,
+      use +
+        '.managedCheckpoint(actual, "consume", owned.stream.call.native, handle);\n' +
+        consume,
+      'stream-managed-consume',
     ],
   ])
     source = replaceObservation(source, anchor, change, label);
@@ -1247,7 +1265,7 @@ function workerPublicationSource(source) {
       'pg-start',
     ],
     [
-      'const receipt = JSON.stringify({ id: pin.id, remainingMs });',
+      `sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');`,
       '.publicationFrame("pg-handoff", pin.id);',
       true,
       'pg-handoff',
@@ -2577,7 +2595,23 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     },
     referenceEnter(request) {
       const entered = now();
-      if (request.method !== 'POST' || !referencePaths.has(request.url)) return;
+      if (request.method !== 'POST') return;
+      if (
+        request.url === '/v1/stream' &&
+        request.headers[managedSelectionHeader] !== undefined
+      ) {
+        const context = {
+          keys: {
+            referenceKey: streamReferenceKey(request),
+            referenceAttemptKey: key(randomUUID()),
+          },
+          managedStream: true,
+        };
+        requests.set(request, context);
+        record('worker.managed_arrived', {}, context, entered);
+        return;
+      }
+      if (!referencePaths.has(request.url)) return;
       const context = { keys: { referenceAttemptKey: key(randomUUID()) } };
       requests.set(request, context);
       record('host.reference_enter', {}, context, entered);
@@ -2596,9 +2630,10 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         referenceRequestKey: key(recipient),
       });
     },
-    bind(nativeCallId, requestId) {
+    bind(native, requestId) {
       Object.assign(clock.getStore().keys, {
-        nativeCallKey: key(nativeCallId),
+        nativeCallKey: key(native.callId),
+        nativeAttemptKey: key(native.attemptId),
         requestKey: key(requestId),
       });
       record('worker.native_call_bound');
@@ -2607,24 +2642,40 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       clock.getStore().keys.referenceKey = key(reference);
       record('worker.reference_issued');
     },
-    issueManaged(request) {
-      // The internal handle is issued on this stream request. Only its
-      // correlation key is recorded alongside the same call-binding stages.
+    issueManaged(request, handle) {
+      const context = requests.get(request);
+      context.keys.handleKey = key(handle);
+      record('worker.reference_issued', { modelProtocol: 'managed' }, context);
+    },
+    managedCheckpoint(request, phase, native, handle) {
+      const context = requests.get(request);
+      if (!context?.managedStream) return;
       record(
-        'worker.reference_issued',
-        { modelProtocol: 'managed' },
-        requests.get(request),
+        'worker.managed_checkpoint',
+        {
+          phase,
+          nativeCallKey: key(native.callId),
+          nativeAttemptKey: key(native.attemptId),
+          ...(handle && { handleKey: key(handle) }),
+        },
+        context,
       );
     },
     stream(request, binding, response, callback) {
+      const admission = requests.get(request);
       const keys = {
+        ...admission?.keys,
         sessionKey: key(binding?.native?.sessionId),
         nativeCallKey: key(binding?.native?.callId),
+        nativeAttemptKey: key(binding?.native?.attemptId),
         referenceKey:
-          requests.get(request)?.keys.referenceKey ??
-          streamReferenceKey(request),
+          admission?.keys.referenceKey ?? streamReferenceKey(request),
       };
-      const context = { keys, frames: new Set() };
+      const context = {
+        keys,
+        managedStream: admission?.managedStream,
+        frames: new Set(),
+      };
       return clock.run(context, () => {
         record('worker.stream_fetch');
         response.once('finish', () =>
@@ -2634,13 +2685,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       });
     },
     async streamAdmission(request, signal, callback) {
-      const referenceKey = streamReferenceKey(request);
       const managedStream =
-        referenceKey !== undefined &&
         request.headers[managedSelectionHeader] !== undefined;
-      const context = {
+      const context = requests.get(request) ?? {
         keys: {
-          referenceKey,
+          referenceKey: streamReferenceKey(request),
           referenceAttemptKey: managedStream ? key(randomUUID()) : undefined,
         },
         managedStream,
@@ -2663,7 +2712,8 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       if (request.url !== '/v1/stream' || request.method !== 'POST') return;
       const referenceKey = streamReferenceKey(request);
       if (!referenceKey) return;
-      requests.set(request, { keys: { referenceKey } });
+      if (!requests.has(request))
+        requests.set(request, { keys: { referenceKey } });
       globalThis[symbol].fault(checkpoint, error, signal, request);
     },
     nativeCallKey: () => clock.getStore()?.keys?.nativeCallKey,

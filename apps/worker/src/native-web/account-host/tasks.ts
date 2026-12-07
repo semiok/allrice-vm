@@ -23,6 +23,9 @@ import {
   dEntryBusinessRootDigest,
   dEntryTeamReturnRequestId,
   getDatabase,
+  finishDEntryA2Write,
+  lockDEntryA2AttachmentOperation,
+  recordDEntryA2Write,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryLoginDispatchDeadline,
@@ -102,6 +105,37 @@ export async function prepareDelegatedInboxPrompt(
   await prepare();
   await readCurrentWorkspaceWriteContext(context, workspaceId, tx);
   active.throwIfAborted();
+}
+
+type AccountModelSyncOperation = {
+  id: string;
+  scopeId: string;
+  requestId: string;
+};
+
+/** Local transport completion cannot join a potentially issued Guest write. */
+export async function joinAccountModelSync(
+  operation: AccountModelSyncOperation,
+  invoke: (beforeSend: () => void) => Promise<unknown>,
+  joinGuest: () => Promise<void>,
+) {
+  let sent = false;
+  try {
+    const receipt = await invoke(() => {
+      sent = true;
+    });
+    if (!isDeepStrictEqual(receipt, operation)) throw unavailable();
+    return { ok: true, joined: true } as const;
+  } catch (error) {
+    if (sent) {
+      try {
+        await joinGuest();
+      } catch (joinError) {
+        return { ok: false, joined: false, error, joinError } as const;
+      }
+    }
+    return { ok: false, joined: true, error } as const;
+  }
 }
 
 const inboxErrorCodes = new Set([
@@ -470,6 +504,9 @@ export function createAccountHostTaskRuntime(
         });
         let offered = false;
         let rejected = false;
+        let modelSyncRegistrationStarted = false;
+        let modelSyncJoined = true;
+        let modelSyncSession: string | undefined;
         let stage = 'authority';
         const started = performance.now();
         const reportInboxFailure = (
@@ -586,7 +623,7 @@ export function createAccountHostTaskRuntime(
             !report &&
             prompt.request.content.every((part) => part.type === 'text');
           if (
-            entry.modelSyncLive &&
+            entry.modelSyncV2 &&
             accountModelSelectionEnabled(entry.adapter, binding.nativeSessionId)
           ) {
             stage = 'prepare-model-sync';
@@ -639,6 +676,32 @@ export function createAccountHostTaskRuntime(
               const managed = prepareTurn && owner.managedStreamCarrier;
               if (managed && (!staged || !('authority' in staged)))
                 throw unavailable();
+              const modelSync =
+                entry.modelSyncV2 &&
+                accountModelSelectionEnabled(
+                  entry.adapter,
+                  binding.nativeSessionId,
+                )
+                  ? { id: task.id, scopeId, requestId: task.requestId }
+                  : undefined;
+              if (modelSync) {
+                await withInboxAuthority(async (active, tx) => {
+                  await assertEmployeeInboxClaim(tx, entry.host, task, active);
+                  await lockDEntryA2AttachmentOperation(tx, modelSync.id);
+                  active.throwIfAborted();
+                  modelSyncRegistrationStarted = true;
+                  await recordDEntryA2Write(
+                    tx,
+                    entry.host,
+                    job.jobId,
+                    binding,
+                    modelSync.id,
+                  );
+                });
+                // Only a confirmed insert owns the row. A conflict or an
+                // ambiguous commit cannot settle a prior attempt's write.
+                modelSyncSession = binding.nativeSessionId;
+              }
               const readPinnedInbox: Parameters<
                 typeof readAccountDispatchReceipt
               >[0] = async (root, wanted, active) =>
@@ -762,35 +825,53 @@ export function createAccountHostTaskRuntime(
                 // and continue to receive a synchronized selection.
                 if (receipts.length && !(await confirmAttachments(active)))
                   throw denied();
-                if (selected) {
+                if (selected && !modelSync && receipts.length)
+                  throw unavailable();
+                if (selected && modelSync) {
                   stage = 'sync-model';
-                  if (receipts.length && !entry.modelSyncLive)
-                    throw unavailable();
                   await readCurrentWorkspaceWriteContext(
                     authority.context,
                     binding.workspaceId,
                     tx,
                   );
                   active.throwIfAborted();
-                  await call(
-                    entry,
-                    'sync-model',
-                    {
-                      id: binding.nativeSessionId,
-                      selected,
-                      ...(entry.modelSyncLive && {
-                        binding,
-                        skipMatching: receipts.length === 0,
-                        ...(receipts.length && {
-                          receipts,
-                          requestId: task.requestId,
-                        }),
-                      }),
-                    },
-                    active,
-                    owner,
-                    assertAttached,
+                  modelSyncJoined = false;
+                  const result = await joinAccountModelSync(
+                    modelSync,
+                    (beforeSend) =>
+                      call(
+                        entry,
+                        'sync-model-v2',
+                        {
+                          id: binding.nativeSessionId,
+                          selected,
+                          binding,
+                          operation: modelSync,
+                          skipMatching: receipts.length === 0,
+                          ...(receipts.length && { receipts }),
+                        },
+                        active,
+                        owner,
+                        assertAttached,
+                        beforeSend,
+                      ),
+                    () =>
+                      job.cancelAndWait(
+                        AbortSignal.timeout(
+                          input.configuration.cleanupTimeoutMs,
+                        ),
+                      ),
                   );
+                  modelSyncJoined = result.joined;
+                  if (!result.joined) {
+                    const failure = new PersonVmError('CLEANUP_INCOMPLETE', {
+                      cause: result.joinError,
+                    });
+                    entry.failure = failure;
+                    entry.stop.abort(failure);
+                    reportInboxFailure('sync-model-join', failure, active);
+                  }
+                  if (!result.ok) throw result.error;
                 }
                 stage = 'inbox-authority';
                 if (
@@ -936,7 +1017,8 @@ export function createAccountHostTaskRuntime(
                     const inserted =
                       await observer.readInsertedMessageId(checking);
                     await assertAttached(checking);
-                    if (inserted === undefined) return noAcceptance(true);
+                    if (inserted === undefined)
+                      return noAcceptance(!modelSyncRegistrationStarted);
                   } catch (cause) {
                     reportInboxFailure('inbox-occurrence', cause, checking);
                   }
@@ -1001,6 +1083,7 @@ export function createAccountHostTaskRuntime(
           // ticket eligible for the next Host. A lost ACK took the branch above.
           const retryable =
             !offered &&
+            !modelSyncRegistrationStarted &&
             (timedOut ||
               retryAccountPromptPreparation(error, signal) ||
               (task.input.teamReturnToLead === true &&
@@ -1020,6 +1103,24 @@ export function createAccountHostTaskRuntime(
                   : 'PROMPT_PREPARATION_FAILED',
           });
           return noAcceptance(retryable);
+        } finally {
+          const joinedSession = modelSyncSession;
+          if (joinedSession && modelSyncJoined) {
+            try {
+              await getDatabase().begin((tx) =>
+                finishDEntryA2Write(
+                  tx,
+                  entry.host,
+                  job.jobId,
+                  joinedSession,
+                  task.id,
+                  'possibly-committed',
+                ),
+              );
+            } catch (error) {
+              reportInboxFailure('sync-model-write-completion', error, signal);
+            }
+          }
         }
       },
       observe: observeTask,

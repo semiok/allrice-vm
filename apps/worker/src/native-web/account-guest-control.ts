@@ -855,7 +855,7 @@ export async function apply(ctx: Context, config: Configuration) {
           ? accountTurnPreparationV2
           : accountTurnPreparationCapability,
       }),
-      ...(config.modelSelection && { modelSyncLive: true }),
+      ...(config.modelSelection && { modelSync: 'a2-join-v2' }),
       ...(config.modelSelection &&
         config.openAiSolHigh && {
           openAiSolHigh: config.openAiSolHigh,
@@ -1260,18 +1260,25 @@ export async function apply(ctx: Context, config: Configuration) {
       assertNativeEmployeeAgent(ctx, current.agent, binding);
       return null;
     },
-    'sync-model': async (
+    'sync-model-v2': async (
       args: {
         id: string;
-        binding?: DEntryEmployeeSessionBinding;
+        binding: DEntryEmployeeSessionBinding;
         selected: AccountModel;
         skipMatching?: true | false;
         receipts?: Parameters<Context['fileUploads']['bindPrompt']>[1];
-        requestId?: string;
+        operation: { id: string; scopeId: string; requestId: string };
       },
       signal: AbortSignal,
     ) => {
       const { selected } = args;
+      const operation = z
+        .strictObject({
+          id: z.uuid(),
+          scopeId: z.uuid(),
+          requestId: z.string().min(1).max(256),
+        })
+        .parse(args.operation);
       if (
         !config.modelSelection ||
         typeof args.id !== 'string' ||
@@ -1298,9 +1305,9 @@ export async function apply(ctx: Context, config: Configuration) {
       const agent = ctx.agents.get(id);
       if (!agent || ctx.sessions.get(id) !== agent.session)
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      if (args.binding) assertNativeEmployeeAgent(ctx, agent, args.binding);
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
       if (
-        args.binding &&
+        args.receipts === undefined &&
         args.skipMatching === true &&
         promptModelMatches(
           ctx.sessionProjections.snapshot(agent.session, ['modelSelection'])
@@ -1308,16 +1315,12 @@ export async function apply(ctx: Context, config: Configuration) {
           selected,
         )
       )
-        return null;
+        return operation;
       const live = agent.session;
-      const { receipts, binding, requestId } = args;
+      const { receipts } = args;
       if (
         receipts !== undefined &&
-        (!binding ||
-          typeof requestId !== 'string' ||
-          !requestId ||
-          requestId.length > 256 ||
-          !Array.isArray(receipts) ||
+        (!Array.isArray(receipts) ||
           !receipts.length ||
           !receipts.every(
             (receipt) =>
@@ -1330,10 +1333,9 @@ export async function apply(ctx: Context, config: Configuration) {
       // DSH owns receipt retention and serializes its native model write.
       // Bind the exact unoffered A4 occurrence while the controller awaits its
       // model checks. The Host retains admission authority until this joins.
-      const held =
-        receipts && requestId
-          ? ctx.fileUploads.bindPrompt(agent, receipts, requestId)
-          : undefined;
+      const held = receipts
+        ? ctx.fileUploads.bindPrompt(agent, receipts, operation.requestId)
+        : undefined;
       try {
         const result = await ctx.sessionController.selectModel({
           sessionId: id,
@@ -1352,7 +1354,7 @@ export async function apply(ctx: Context, config: Configuration) {
         )
           throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
         signal.throwIfAborted();
-        return null;
+        return operation;
       } finally {
         held?.[Symbol.dispose]();
       }

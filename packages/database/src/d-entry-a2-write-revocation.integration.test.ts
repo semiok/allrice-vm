@@ -13,7 +13,10 @@ import {
 } from './d-entry-a2-write-revocation.ts';
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
-import { publishDEntryAccountOutput } from './d-entry-account-publication.ts';
+import {
+  DEntryAccountPublicationStale,
+  publishDEntryAccountOutput,
+} from './d-entry-account-publication.ts';
 import {
   claimDEntryEmployeeSessionRoot,
   pinDEntryEmployeeSession,
@@ -162,8 +165,10 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     return { db, f, host, jobId, store, employeeSession, login, context };
   }
 
-  it('separates an expired browser login from a trusted publication denial', async () => {
-    const { db, f, login, context, host, jobId } = await setup();
+  it('separates picker drift, expired login, and trusted publication denial', async () => {
+    const { db, f, login, context, host, jobId, employeeSession } =
+      await setup();
+    const { binding } = await employeeSession('Publication picker');
     const cutover = createDEntryCutoverGateStore(db);
     const plan = {
       cutoverId: randomUUID(),
@@ -189,12 +194,26 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         leaseEpoch: host.leaseEpoch,
         jobId,
       },
-      sources: [],
+      sources: [
+        {
+          employeeInstanceId: binding.employeeInstanceId,
+          threadId: binding.threadId,
+          nativeSessionId: binding.nativeSessionId,
+          modelSelectionRevision: null,
+        },
+      ],
     };
     const enqueue = vi.fn();
-    const publish = () =>
+    const publish = (stale = false) =>
       publishDEntryAccountOutput(
-        proof,
+        stale
+          ? {
+              ...proof,
+              sources: [
+                { ...proof.sources[0]!, modelSelectionRevision: randomUUID() },
+              ],
+            }
+          : proof,
         login.token,
         new AbortController().signal,
         enqueue,
@@ -202,15 +221,18 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       );
     await expect(publish()).resolves.toBeUndefined();
     expect(enqueue).toHaveBeenCalledOnce();
+    await expect(publish(true)).rejects.toBeInstanceOf(
+      DEntryAccountPublicationStale,
+    );
     await db`update allrice_sessions
       set created_at=clock_timestamp() - interval '2 seconds',
           expires_at=clock_timestamp() - interval '1 second'
       where id=${context.sessionId}`;
-    await expect(publish()).rejects.toMatchObject({
+    await expect(publish(true)).rejects.toMatchObject({
       code: 'authentication_required',
     });
     await db`update allrice_memberships set active=false where organization_id=${f.org} and user_id=${f.user}`;
-    await expect(publish()).rejects.toMatchObject(denied);
+    await expect(publish(true)).rejects.toMatchObject(denied);
     expect(enqueue).toHaveBeenCalledOnce();
   });
 
